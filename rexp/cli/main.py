@@ -647,6 +647,7 @@ def retry(
             console.print(f"[red]Config not found: {p}[/red]")
             raise typer.Exit(1)
         snapshot = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8")).to_yaml_text()
+    new_cfg = ExperimentConfig.from_yaml_text(snapshot)
     new_id = store.next_run_id(old["project"], old["version"])
     rec = {
         **old,
@@ -667,6 +668,11 @@ def retry(
         "evaluation_results": None,
         "resume_requested": 0,
         "config_snapshot": snapshot,
+        "experiment_name": new_cfg.name,
+        "environment": new_cfg.environment,
+        "target_node": new_cfg.target.node,
+        "seed": new_cfg.seed,
+        "resources": json.dumps(new_cfg.resources.model_dump(mode="json")),
     }
     store.add_run(rec)
     create_run_dirs(paths, old["project"], old["version"], new_id)

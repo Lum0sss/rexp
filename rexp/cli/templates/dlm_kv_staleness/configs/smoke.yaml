@@ -3,7 +3,7 @@ experiment:
   version: 1
   seed: 42
   domain: [dlm, kv-cache]
-  environment: llm-platform
+  environment: default
   target:
     node: auto
   model:

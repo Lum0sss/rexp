@@ -47,3 +47,14 @@ class TestRetry(PlatformTestCase):
         store.close()
         self.assertEqual(old["status"], "FAILED")
 
+    def test_retry_replaces_environment_from_new_config(self):
+        self.create_project()
+        cfg = self.write_config("p1", "v1", "smoke", **{"experiment.environment": "some-env"})
+        self.submit(config_path=cfg)
+        ok_cfg = self.write_config("p1", "v1", "ok")
+        self.run_cli("retry", "run_001", "--config", str(ok_cfg))
+        store = self.store()
+        new_run = store.get_run("run_002")
+        store.close()
+        self.assertIsNone(new_run["environment"])
+

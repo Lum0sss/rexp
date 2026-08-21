@@ -3,7 +3,7 @@ experiment:
   version: 1
   seed: 42
   domain: [demo]
-  environment: llm-platform        # 省略则使用节点 default 环境
+  environment: default              # 省略则使用节点 default 环境
   target:
     node: auto
   resources:
