@@ -6,6 +6,10 @@
 ## 快速开始
 
 ```bash
+# 0. 运行 lab.py 的解释器需要平台核心依赖（pyyaml/pydantic/typer/rich）。
+#    用哪个环境跑平台，就先在那个环境执行下面这行（实验仍可指定其他环境运行）：
+python -m pip install pyyaml pydantic typer rich
+
 # 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里）
 python lab.py init --root D:\ResearchPlatform
 
