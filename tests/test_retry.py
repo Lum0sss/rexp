@@ -22,7 +22,12 @@ class TestRetry(PlatformTestCase):
         finally:
             self.stop_scheduler()
 
-        self.run_cli("retry", run_id)
+        ok_cfg = self.write_config(
+            "p1", "v1", "ok",
+            **{"experiment.generation.total_samples": 40,
+               "experiment.generation.sleep_seconds": 0.01},
+        )
+        self.run_cli("retry", run_id, "--config", str(ok_cfg))
         store = self.store()
         runs = store.list_runs(project="p1", version="v1")
         store.close()
@@ -37,6 +42,8 @@ class TestRetry(PlatformTestCase):
             self.assertEqual(done["progress"], 40)
         finally:
             self.stop_scheduler()
-        old = self.store().get_run(run_id)
+        store = self.store()
+        old = store.get_run(run_id)
+        store.close()
         self.assertEqual(old["status"], "FAILED")
 

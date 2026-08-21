@@ -25,6 +25,8 @@ class TestCrashRecovery(PlatformTestCase):
             store.close()
         self.sched.halt()
         self.sched = None
+        self._sched_store.close()
+        self._sched_store = None
         kill_process_tree(pid)
 
         # restart = "next morning"; crashed RUNNING run must become RECOVERABLE

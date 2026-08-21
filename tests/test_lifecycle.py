@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from tests.helpers import PlatformTestCase
 
@@ -11,10 +12,16 @@ class TestLifecycle(PlatformTestCase):
     def test_full_run_flow_and_no_pollution(self):
         self.create_project()
         run_id = self.submit()
+        run_dir = self.root / "runs" / "p1" / "v1" / run_id
         self.start_scheduler()
         try:
             r = self.wait_status(run_id, {"COMPLETED"})
             self.assertEqual(r["progress"], 40)
+            metrics_file = run_dir / "evaluation" / "metrics.json"
+            deadline = time.time() + 15
+            while not metrics_file.exists() and time.time() < deadline:
+                time.sleep(0.5)
+            self.assertTrue(metrics_file.exists(), "auto-evaluation should write metrics.json")
         finally:
             self.stop_scheduler()
 
@@ -57,7 +64,7 @@ class TestLifecycle(PlatformTestCase):
         run_a = self.submit("p1", "v1")
         run_b = self.submit("p1", "v2")
         self.assertEqual(run_a, "run_001")
-        self.assertEqual(run_b, "run_001")
+        self.assertEqual(run_b, "run_002")
         self.assertTrue((self.root / "research" / "p1" / "v1").exists())
         self.assertTrue((self.root / "research" / "p1" / "v2").exists())
 

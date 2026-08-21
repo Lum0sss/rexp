@@ -201,7 +201,7 @@ class StateStore:
         return self._query(sql, tuple(params))
 
     def next_run_id(self, project: str, version: str) -> str:
-        rows = self._query("SELECT run_id FROM runs WHERE project = ? AND version = ?", (project, version))
+        rows = self._query("SELECT run_id FROM runs")
         nums = []
         for r in rows:
             rid = r["run_id"]

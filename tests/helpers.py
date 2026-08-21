@@ -57,13 +57,17 @@ class PlatformTestCase(unittest.TestCase):
         from rexp.core.state_store import StateStore
         from rexp.scheduler.scheduler import Scheduler
 
-        self.sched = Scheduler(Paths(self.root), StateStore(Paths(self.root)))
+        self._sched_store = StateStore(Paths(self.root))
+        self.sched = Scheduler(Paths(self.root), self._sched_store)
         self.sched.start()
 
     def stop_scheduler(self):
         if getattr(self, "sched", None):
             self.sched.stop(timeout=90)
             self.sched = None
+        if getattr(self, "_sched_store", None):
+            self._sched_store.close()
+            self._sched_store = None
 
     # ---- project / config / submit -----------------------------------
     def create_project(self, project="p1", version="v1"):

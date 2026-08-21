@@ -67,6 +67,7 @@ class Scheduler:
         self._stop_flag = threading.Event()
         self._no_grace = False
         self._thread: Optional[threading.Thread] = None
+        self._procs: dict[str, subprocess.Popen] = {}
 
     # ---------------- lifecycle --------------------------------------
     def start(self) -> None:
@@ -146,6 +147,16 @@ class Scheduler:
                 self.paths.stop_request().unlink(missing_ok=True)
             except OSError:
                 pass
+            for proc in list(self._procs.values()):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            self._procs.clear()
             self.store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
 
     def _stop_requested(self) -> bool:
@@ -377,6 +388,7 @@ class Scheduler:
         finally:
             out_f.close()
             err_f.close()
+        self._procs[run["run_id"]] = proc
         node_info = self.store.get_node(node_cfg.node_id)
         self.store.update_run(
             run["run_id"],
@@ -390,7 +402,11 @@ class Scheduler:
         )
         updated = self.store.get_run(run["run_id"])
         cache = self.store.get_env_cache(env_name)
-        env_info = cache or environment_snapshot(python_exe)
+        if cache:
+            env_info = dict(cache)
+            env_info.setdefault("python_path", cache.get("python"))
+        else:
+            env_info = environment_snapshot(python_exe)
         write_run_provenance(self.paths, updated, node_info, env_info)
         if self.plugins:
             try:
@@ -403,6 +419,12 @@ class Scheduler:
         for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
             if is_process_alive(run.get("pid")):
                 continue
+            proc = self._procs.pop(run["run_id"], None)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
             cur = self.store.get_run(run["run_id"])
             if cur["status"] == ExperimentStatus.PAUSING.value:
                 self.store.update_run(

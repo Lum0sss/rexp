@@ -37,7 +37,7 @@ def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
         return None
     try:
         out = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+            ["git", "-c", f"safe.directory={repo}", "-C", str(repo), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
             timeout=10,
