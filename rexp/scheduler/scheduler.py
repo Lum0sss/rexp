@@ -197,25 +197,7 @@ class Scheduler:
             )
 
     def _resolve_python(self, node_cfg, env_name: str) -> Optional[str]:
-        if env_name == "default":
-            env = node_cfg.environments.get("default")
-            if env is None:
-                return sys.executable
-        else:
-            env = node_cfg.environments.get(env_name)
-            if env is None:
-                return None
-        if env.python:
-            p = Path(env.python).expanduser()
-            if p.exists():
-                return str(p)
-        if env.conda_env:
-            py = resolve_conda_python(env.conda_env)
-            if py:
-                return py
-        if env_name == "default":
-            return sys.executable
-        return None
+        return resolve_env_python(node_cfg, env_name)
 
     # ---------------- recovery / pause -------------------------------
     def _recover_crashes(self, cfg) -> None:
@@ -517,3 +499,25 @@ def _get_tz(name: str):
         if name == "Asia/Shanghai":
             return dt_timezone(timedelta(hours=8))
         return dt_timezone.utc
+
+def resolve_env_python(node_cfg, env_name: str) -> Optional[str]:
+    """Resolve an environment name to a concrete python executable."""
+    if env_name == "default":
+        env = node_cfg.environments.get("default")
+        if env is None:
+            return sys.executable
+    else:
+        env = node_cfg.environments.get(env_name)
+        if env is None:
+            return None
+    if env.python:
+        p = Path(env.python).expanduser()
+        if p.exists():
+            return str(p)
+    if env.conda_env:
+        py = resolve_conda_python(env.conda_env)
+        if py:
+            return py
+    if env_name == "default":
+        return sys.executable
+    return None

@@ -287,20 +287,49 @@ def node_env_add(
 
 @env_app.command("list")
 def node_env_list():
-    """List registered environments + cached detection."""
+    """List registered environments; probe them live when the cache is missing/stale."""
+    from datetime import datetime, timezone as dt_timezone
+
+    from rexp.core.provenance import environment_snapshot
+    from rexp.scheduler.scheduler import resolve_env_python
+
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
     node_cfg = load_nodes_config(paths)
+    for name, env in node_cfg.environments.items():
+        cache = store.get_env_cache(name)
+        stale = True
+        if cache and cache.get("detected_at"):
+            try:
+                age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
+                stale = age >= 300
+            except (ValueError, TypeError):
+                stale = True
+        if stale:
+            py = resolve_env_python(node_cfg, name)
+            if py:
+                try:
+                    info = environment_snapshot(py)
+                    store.set_env_cache(
+                        name,
+                        python=py,
+                        python_version=info.get("python"),
+                        torch=info.get("torch"),
+                        cuda=info.get("cuda"),
+                        cuda_available=int(bool(info.get("cuda_available"))),
+                    )
+                except Exception:
+                    pass
     table = Table(title="Node environments")
     for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
-        table.add_column(col)
+        table.add_column(col, overflow="fold" if col == "Python" else "ellipsis")
     for name, env in node_cfg.environments.items():
         cache = store.get_env_cache(name) or {}
         table.add_row(
             name,
             env.conda_env or "",
-            env.python or "",
+            cache.get("python") or env.python or "",
             str(cache.get("torch") or "?"),
             str(cache.get("cuda") or "?"),
             env.description or "",
