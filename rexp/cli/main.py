@@ -40,6 +40,12 @@ env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_h
 node_app.add_typer(env_app, name="env")
 app.add_typer(node_app, name="node")
 
+project_app = typer.Typer(help="Research project management.", no_args_is_help=True)
+app.add_typer(project_app, name="project")
+
+run_app = typer.Typer(help="Run management: show / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
+app.add_typer(run_app, name="run")
+
 
 def _paths(root: Optional[str] = None) -> Paths:
     try:
@@ -422,6 +428,7 @@ def node_schedule_set(
 
 
 @app.command("project-create")
+@project_app.command("create")
 def project_create(
     project: str,
     version: str = typer.Option("v1", "--version"),
@@ -542,6 +549,7 @@ def runs(
 
 
 @app.command("run-show")
+@run_app.command("show")
 def run_show(run_id: str):
     """Show one run record."""
     paths = _paths()
@@ -562,6 +570,7 @@ def run_show(run_id: str):
 
 
 @app.command()
+@run_app.command("resume")
 def resume(run_id: str):
     """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
     paths = _paths()
@@ -582,6 +591,7 @@ def resume(run_id: str):
 
 
 @app.command()
+@run_app.command("cancel")
 def cancel(run_id: str):
     """Cancel a run (running ones are paused and marked CANCELLED)."""
     paths = _paths()
@@ -591,6 +601,13 @@ def cancel(run_id: str):
     if not r:
         console.print(f"[red]Run {run_id} not found.[/red]")
         raise typer.Exit(1)
+    if r["status"] in (
+        ExperimentStatus.COMPLETED.value,
+        ExperimentStatus.FAILED.value,
+        ExperimentStatus.CANCELLED.value,
+    ):
+        console.print(f"[yellow]Run {run_id} is already {r['status']}; nothing to cancel.[/yellow]")
+        raise typer.Exit(1)
     store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
     pause_file = paths.run_dir(r["project"], r["version"], run_id) / "logs" / "pause.request"
     pause_file.write_text(now_iso(), encoding="utf-8")
@@ -599,6 +616,7 @@ def cancel(run_id: str):
 
 
 @app.command()
+@run_app.command("retry")
 def retry(
     run_id: str,
     config: Optional[str] = typer.Option(None, "--config", "-c", help="replacement config YAML"),
@@ -647,6 +665,7 @@ def retry(
 
 
 @app.command()
+@run_app.command("eval")
 def eval(
     run_id: str,
     evaluator: Optional[str] = typer.Option(None, "--evaluator"),
@@ -674,6 +693,7 @@ def eval(
 
 
 @app.command()
+@run_app.command("analyze")
 def analyze(
     run_id: str,
     script: Optional[str] = typer.Option(None, "--script"),

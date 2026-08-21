@@ -31,10 +31,11 @@ python lab.py start
 python lab.py status
 python lab.py queue
 python lab.py runs
-python lab.py resume <run_id>
-python lab.py retry <run_id>
-python lab.py eval <run_id>
-python lab.py analyze <run_id>
+python lab.py run show <run_id>
+python lab.py run resume <run_id>
+python lab.py run retry <run_id>
+python lab.py run eval <run_id>
+python lab.py run analyze <run_id>
 python lab.py stop
 ```
 
