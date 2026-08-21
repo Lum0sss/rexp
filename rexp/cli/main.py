@@ -42,7 +42,14 @@ app.add_typer(node_app, name="node")
 
 
 def _paths(root: Optional[str] = None) -> Paths:
-    return Paths(resolve_platform_root(root))
+    try:
+        return Paths(resolve_platform_root(root))
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        console.print(
+            "First initialize a platform root: `python lab.py init --root <directory>`"
+        )
+        raise typer.Exit(1)
 
 
 def _store(paths: Paths) -> StateStore:
