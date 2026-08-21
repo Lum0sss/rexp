@@ -472,6 +472,17 @@ def submit(
     config_path = Path(config).expanduser().resolve()
     if not config_path.exists():
         console.print(f"[red]Config not found: {config_path}[/red]")
+        console.print(f"Platform root is: {paths.root}")
+        expected = paths.project_dir(project, version) / "configs"
+        if expected.exists():
+            console.print(f"Configs available under {expected}:")
+            for name in sorted(p.name for p in expected.glob("*.yaml")):
+                console.print(f"  {name}")
+        else:
+            console.print(
+                f"No project directory at {expected}. "
+                f"Run `lab project create {project} --version {version}` first."
+            )
         raise typer.Exit(1)
     cfg = ExperimentConfig.from_yaml_text(config_path.read_text(encoding="utf-8"))
     store = _store(paths)
