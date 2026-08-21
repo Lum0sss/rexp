@@ -12,6 +12,7 @@ python lab.py init --root D:\ResearchPlatform
 # 2. 配置实验环境（例如把默认实验环境指向 llm-platform）
 python lab.py node env add default --conda-env llm-platform
 python lab.py node env list
+python lab.py node env install-deps default --research   # 给该环境补齐平台/科研依赖
 
 # 3. 创建研究项目（模板自带一个可跑的 toy experiment）
 python lab.py project create kv_temporal_locality --version v1 --domain dlm

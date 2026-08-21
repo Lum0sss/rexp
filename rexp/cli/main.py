@@ -311,6 +311,45 @@ def node_env_remove(name: str):
     console.print(f"Environment '{name}' removed.")
 
 
+@app.command("node-env-install-deps")
+def node_env_install_deps(
+    name: str,
+    research: bool = typer.Option(False, "--research", help="also install research deps (transformers etc.)"),
+):
+    """Install the platform runtime dependencies into an experiment environment."""
+    from rexp.scheduler.scheduler import resolve_conda_python
+
+    paths = _paths()
+    _require_initialized(paths)
+    node_cfg = load_nodes_config(paths)
+    env = node_cfg.environments.get(name) if name != "default" else node_cfg.environments.get("default")
+    if env is None:
+        console.print(
+            f"[red]Environment '{name}' is not registered. Run `lab node env add <name> --conda-env ...` first.[/red]"
+        )
+        raise typer.Exit(1)
+    py = None
+    if env.python and Path(env.python).expanduser().exists():
+        py = env.python
+    elif env.conda_env:
+        py = resolve_conda_python(env.conda_env)
+    if not py:
+        console.print(f"[red]Could not resolve python for environment '{name}'.[/red]")
+        raise typer.Exit(1)
+    pkgs = ["pyyaml", "pydantic", "typer", "rich"]
+    if research:
+        pkgs += [
+            "numpy", "transformers", "accelerate", "datasets",
+            "huggingface_hub", "safetensors", "einops", "tqdm",
+        ]
+    console.print(f"Installing into {py}: {' '.join(pkgs)}")
+    r = subprocess.run([py, "-m", "pip", "install", *pkgs])
+    if r.returncode != 0:
+        console.print("[red]pip install failed.[/red]")
+        raise typer.Exit(r.returncode)
+    console.print("[green]Dependencies installed. Start the platform (`lab start`) to refresh environment detection.[/green]")
+
+
 @app.command("node-schedule-set")
 def node_schedule_set(
     node_id: Optional[str] = typer.Option(None, "--node-id"),
