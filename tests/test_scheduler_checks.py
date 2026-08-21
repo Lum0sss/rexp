@@ -52,7 +52,7 @@ class TestSchedulerChecks(PlatformTestCase):
     def test_schedule_window_waits(self):
         self.create_project()
         self.run_cli(
-            "node-schedule-set", "--enabled",
+            "node", "schedule-set", "--enabled",
             "--latest-run-time", "23:59",
             "--pause-before-minutes", "5",
         )
@@ -77,7 +77,7 @@ class TestSchedulerChecks(PlatformTestCase):
         latest = (now + datetime.timedelta(minutes=40)).strftime("%H:%M")
         self.create_project()
         self.run_cli(
-            "node-schedule-set", "--enabled",
+            "node", "schedule-set", "--enabled",
             "--latest-run-time", latest,
             "--pause-before-minutes", "60",
         )

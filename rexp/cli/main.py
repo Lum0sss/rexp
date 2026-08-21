@@ -35,6 +35,11 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 
+node_app = typer.Typer(help="Node configuration: info / environment / schedule.", no_args_is_help=True)
+env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
+node_app.add_typer(env_app, name="env")
+app.add_typer(node_app, name="node")
+
 
 def _paths(root: Optional[str] = None) -> Paths:
     return Paths(resolve_platform_root(root))
@@ -237,7 +242,7 @@ def status():
     store.close()
 
 
-@app.command()
+@node_app.command("info")
 def node_info():
     """Show local node hardware."""
     paths = _paths()
@@ -252,7 +257,7 @@ def node_info():
     console.print(table)
 
 
-@app.command("node-env-add")
+@env_app.command("add")
 def node_env_add(
     name: str,
     conda_env: Optional[str] = typer.Option(None, "--conda-env", help="conda env name"),
@@ -273,7 +278,7 @@ def node_env_add(
     console.print(f"[green]Environment '{name}' registered.[/green]")
 
 
-@app.command("node-env-list")
+@env_app.command("list")
 def node_env_list():
     """List registered environments + cached detection."""
     paths = _paths()
@@ -297,7 +302,7 @@ def node_env_list():
     store.close()
 
 
-@app.command("node-env-remove")
+@env_app.command("remove")
 def node_env_remove(name: str):
     """Remove an environment registration."""
     paths = _paths()
@@ -311,7 +316,7 @@ def node_env_remove(name: str):
     console.print(f"Environment '{name}' removed.")
 
 
-@app.command("node-env-install-deps")
+@env_app.command("install-deps")
 def node_env_install_deps(
     name: str,
     research: bool = typer.Option(False, "--research", help="also install research deps (transformers etc.)"),
@@ -350,7 +355,7 @@ def node_env_install_deps(
     console.print("[green]Dependencies installed. Start the platform (`lab start`) to refresh environment detection.[/green]")
 
 
-@app.command("node-schedule-set")
+@node_app.command("schedule-set")
 def node_schedule_set(
     node_id: Optional[str] = typer.Option(None, "--node-id"),
     enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled"),

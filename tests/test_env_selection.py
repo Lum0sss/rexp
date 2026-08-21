@@ -31,7 +31,7 @@ class TestEnvSelection(PlatformTestCase):
         if not _dream_ready():
             self.skipTest("dream conda env is not ready (missing deps)")
         self.create_project()
-        self.run_cli("node-env-add", "dream-env", "--conda-env", "dream")
+        self.run_cli("node", "env", "add", "dream-env", "--conda-env", "dream")
         cfg = self.write_config(
             "p1", "v1", "smoke",
             **{"experiment.environment": "dream-env",
