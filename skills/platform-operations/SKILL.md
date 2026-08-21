@@ -1,0 +1,125 @@
+# Platform Operations Skill（REXP 平台操作）
+
+本 Skill 供 AI Agent 使用：在用户的科研平台上完成环境检查、项目创建、实验提交、
+运行状态查询、暂停/恢复/重试、评测与分析等日常操作。
+
+> 维护规则：本文件必须与 `docs/使用说明书.md` 保持一致。任何 CLI 命令/参数/行为变更，
+> 必须在同一提交内同步更新本文件与说明书，并跑通测试（见仓库根 `AGENTS.md`）。
+
+## 1. 平台是什么
+
+REXP = Research Experiment Platform：单节点、离线优先的个人科研实验平台。
+职责边界：Node / Scheduler / Queue / Run 生命周期 / Checkpoint / Storage / Provenance。
+科研逻辑（实验、评测、分析）在 Research Project 里，平台核心不绑定模型或研究方向。
+
+## 2. 关键概念
+
+- **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。解析优先级：
+  CLI `--root` > 环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml`。
+  用 `lab doctor` / `lab status` 确认当前根目录。
+- **Node**：一台运行平台的机器，记录硬件与 schedule（如 23:00 断电）。
+- **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
+  `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research]`。
+- **Research Project / Version**：`research/<project>/<version>/`，含 experiment /
+  evaluation / analysis / configs / tests / README.md。
+- **Run**：一次具体运行，`runs/<project>/<version>/run_XXX/`；失败 retry 建新 run，不覆盖历史。
+- **状态**：
+  - 平台：OFF / IDLE / RUNNING / STOPPING / SCHEDULE_BLOCKED / ERROR
+  - 实验：PENDING / WAITING_FOR_NODE / WAITING_FOR_RESOURCE / WAITING_FOR_SCHEDULE /
+    RUNNING / PAUSING / PAUSED / RECOVERABLE / COMPLETED / FAILED / CANCELLED
+
+## 3. 命令参考
+
+运行方式：`python lab.py <命令>`（仓库根目录下）。
+
+### 初始化与状态
+
+- `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
+- `lab doctor`：环境体检（Python/Git/Conda/PyTorch/GPU/根目录/已注册环境）。
+- `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
+- `lab status`：平台状态、节点硬件、run 状态汇总。
+- `lab version`：版本号。
+
+### 节点与环境
+
+- `lab node info`：本机硬件（GPU/显存/CPU/内存/驱动/torch）。
+- `lab node schedule-set [--node-id ID] [--enabled|--disabled] [--latest-run-time HH:MM]
+  [--timezone TZ] [--pause-before-minutes N]`：节点运行时间窗（如 23:00 断电）。
+- `lab node env add <name> --conda-env <env> | --python <path> [--description TEXT]`：注册环境。
+- `lab node env list`：列出环境并现场探测（torch/CUDA）。
+- `lab node env remove <name>`：删除环境注册。
+- `lab node env install-deps <name> [--research]`：给环境装平台核心依赖（+科研依赖）。
+
+### 项目与提交
+
+- `lab project create <project> --version <v> [--domain ...] [--template default|dlm_kv_staleness]`：
+  创建项目骨架（别名 `project-create`）。
+- `lab submit <project> <version> --config <yaml>`：校验并提交实验，生成新 run（PENDING）。
+  注意：先 `project create`，且配置文件里 `environment:` 必须在节点上已注册。
+- `lab queue`：排队中的实验；`lab runs [--project X] [--status S]`：运行记录列表。
+
+### 运行管理
+
+- `lab run show <run_id>`：run 详情（别名 `run-show`）。
+- `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
+- `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。
+- `lab run retry <run_id> [--config yaml]`：以新 run 重试（旧 run 保留；换配置时
+  environment/target/resources 会从新配置同步）。
+- `lab run eval <run_id> [--evaluator NAME]`：跑评测脚本，写 `evaluation/metrics.json`。
+- `lab run analyze <run_id> [--script NAME]`：跑分析脚本，写 `analysis/`。
+
+## 4. 典型操作模式
+
+### 首次使用
+
+```bash
+python -m pip install pyyaml pydantic typer rich   # 运行 lab.py 的环境需要核心依赖
+python lab.py init --root D:\ResearchPlatform
+python lab.py node env add default --conda-env llm-platform
+python lab.py node env install-deps default --research
+python lab.py project create my_idea --version v1 --domain dlm
+python lab.py submit my_idea v1 --config <root>\research\my_idea\v1\configs\smoke.yaml
+python lab.py start            # 前台运行；另开终端用 status/queue 查看
+```
+
+### 断电/异常恢复
+
+```bash
+python lab.py status           # 若 run 显示 RECOVERABLE
+python lab.py run resume <run_id>
+```
+
+### 实验失败后重试
+
+```bash
+python lab.py run show <run_id>          # 看 error_message
+python lab.py run retry <run_id>         # 建 run_XXX 新 run
+```
+
+### 23:00 自动暂停
+
+节点 schedule 开启且到暂停时间后，运行中实验自动 PAUSED。次日：
+
+```bash
+python lab.py start
+python lab.py run resume <run_id>
+```
+
+## 5. 排障
+
+- `No such command`：用 `python lab.py --help` 查看；嵌套与扁平写法（如
+  `project create` / `project-create`）都可用。
+- `Config not found`：报错会显示当前根目录与可用配置；先确认 `lab init` 的根目录，
+  再确认 `project create` 已执行。
+- `WAITING_FOR_RESOURCE`：看 wait_reason——环境未注册 → `node env add`；
+  显存/CUDA 不足 → 换 GPU 环境或改资源声明。
+- `WAITING_FOR_SCHEDULE`：超过 `latest_run_time`，改 schedule 或等窗口开放。
+- 实验 FAILED：`run show` 看 error_message；`node env install-deps` 补依赖后 retry。
+- 环境缺 torch/CUDA：`node env list` 看探测结果；换 cu12x+ 的环境。
+
+## 6. 边界与禁止
+
+- 不自动管理实验室 SSH/GPU；不自动开机运行；不迁移 target_node 指定的实验。
+- 不手动改 `runs/` 下的文件；不把运行产物写进 research/ 或仓库根目录。
+- 平台没有的能力优先用 Plugin / 项目内扩展，改 Core 必须遵守 `AGENTS.md` 的同步规则。
+

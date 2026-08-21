@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -414,6 +415,13 @@ def node_schedule_set(
     if enabled is not None:
         node_cfg.schedule.enabled = enabled
     if latest_run_time is not None:
+        if not re.fullmatch(r"\d{1,2}:\d{2}", latest_run_time):
+            console.print(f"[red]Invalid --latest-run-time '{latest_run_time}'; expected HH:MM (e.g. 23:00).[/red]")
+            raise typer.Exit(1)
+        hh, mm = latest_run_time.split(":")
+        if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+            console.print(f"[red]Invalid --latest-run-time '{latest_run_time}'; hours 00-23, minutes 00-59.[/red]")
+            raise typer.Exit(1)
         node_cfg.schedule.latest_run_time = latest_run_time
     if timezone:
         node_cfg.schedule.timezone = timezone
@@ -484,7 +492,19 @@ def submit(
                 f"Run `lab project create {project} --version {version}` first."
             )
         raise typer.Exit(1)
-    cfg = ExperimentConfig.from_yaml_text(config_path.read_text(encoding="utf-8"))
+    project_dir = paths.project_dir(project, version)
+    if not project_dir.exists():
+        console.print(
+            f"[red]Project directory not found: {project_dir}[/red]\n"
+            f"Run `lab project create {project} --version {version}` first."
+        )
+        raise typer.Exit(1)
+    try:
+        cfg = ExperimentConfig.from_yaml_text(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        console.print(f"[red]Invalid experiment config: {config_path}[/red]")
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
     store = _store(paths)
     run_id = store.next_run_id(project, version)
     platform_cfg = load_platform_config(paths)
@@ -646,7 +666,12 @@ def retry(
         if not p.exists():
             console.print(f"[red]Config not found: {p}[/red]")
             raise typer.Exit(1)
-        snapshot = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8")).to_yaml_text()
+        try:
+            snapshot = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8")).to_yaml_text()
+        except Exception as exc:
+            console.print(f"[red]Invalid config: {p}[/red]")
+            console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+            raise typer.Exit(1)
     new_cfg = ExperimentConfig.from_yaml_text(snapshot)
     new_id = store.next_run_id(old["project"], old["version"])
     rec = {
@@ -700,7 +725,11 @@ def eval(
     if not names:
         console.print("[yellow]No evaluators configured; pass --evaluator <name>.[/yellow]")
         raise typer.Exit(1)
-    results = run_evaluations(paths, r, names)
+    try:
+        results = run_evaluations(paths, r, names)
+    except Exception as exc:
+        console.print(f"[red]Evaluation failed: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
     store.update_run(run_id, evaluation_results=json.dumps(results, ensure_ascii=False))
     console.print(
         f"[green]Evaluation written: {paths.run_dir(r['project'], r['version'], run_id) / 'evaluation' / 'metrics.json'}[/green]"
@@ -728,7 +757,11 @@ def analyze(
     if not names:
         console.print("[yellow]No analysis scripts configured; pass --script <name>.[/yellow]")
         raise typer.Exit(1)
-    summary = run_analysis(paths, r, names)
+    try:
+        summary = run_analysis(paths, r, names)
+    except Exception as exc:
+        console.print(f"[red]Analysis failed: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
     console.print(
         f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"
     )

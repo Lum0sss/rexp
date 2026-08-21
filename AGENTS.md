@@ -1,0 +1,20 @@
+# REXP 仓库开发约定
+
+本仓库是 **Research Experiment Platform (REXP)** 的代码仓库（Python 包 `rexp`，CLI 为 `lab.py` / `lab`）。
+
+## 迭代时必须同步更新
+
+任何涉及以下内容的改动，必须**同一次提交内**同步更新对应文档，否则视为未完成：
+
+- CLI 命令/参数/行为变化 → 更新 [skills/platform-operations/SKILL.md](skills/platform-operations/SKILL.md) 与 [docs/使用说明书.md](docs/使用说明书.md)
+- 实验编写约定（Experiment API / 目录规范 / config schema）变化 → 更新 [skills/experiment-authoring/SKILL.md](skills/experiment-authoring/SKILL.md)
+- 架构/Schema 变化 → 更新 [docs/architecture.md](docs/architecture.md) 与 [docs/schemas.md](docs/schemas.md)
+- 新增/修改功能 → 补充或修改 [tests/](tests/) 中的用例，并保证 `python -m unittest discover -s tests` 全绿
+
+## 基本约束
+
+- 平台离线优先；不自动管理实验室 SSH/GPU；不自动开机运行实验。
+- 所有运行产物只进 `PLATFORM_ROOT/runs/...`，禁止写入代码仓库或 research/ 项目目录。
+- 平台核心不得绑定具体模型/研究方向（LLaDA/Dream 只是 Model Adapter）。
+- 新能力优先做成 Plugin / 项目内扩展；确需改 Core 时按上述文档同步规则执行。
+
