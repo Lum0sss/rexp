@@ -1,0 +1,95 @@
+"""Scheduler precondition checks: resource / node / schedule / env."""
+
+from __future__ import annotations
+
+from tests.helpers import PlatformTestCase
+
+
+class TestSchedulerChecks(PlatformTestCase):
+    def test_resource_mismatch_waits(self):
+        self.create_project()
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.resources.gpu_count": 1,
+               "experiment.resources.min_vram_gb": 99999},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            r = self.wait_status(run_id, {"WAITING_FOR_RESOURCE"})
+            self.assertIn("VRAM", r["wait_reason"])
+        finally:
+            self.stop_scheduler()
+
+    def test_target_node_waits(self):
+        self.create_project()
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.target.node": "lab-workstation"},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            r = self.wait_status(run_id, {"WAITING_FOR_NODE"})
+            self.assertIn("lab-workstation", r["wait_reason"])
+        finally:
+            self.stop_scheduler()
+
+    def test_unknown_environment_waits(self):
+        self.create_project()
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.environment": "nope"},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            r = self.wait_status(run_id, {"WAITING_FOR_RESOURCE"})
+            self.assertIn("nope", r["wait_reason"])
+        finally:
+            self.stop_scheduler()
+
+    def test_schedule_window_waits(self):
+        self.create_project()
+        self.run_cli(
+            "node-schedule-set", "--enabled",
+            "--latest-run-time", "23:59",
+            "--pause-before-minutes", "5",
+        )
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.estimated_minutes": 9999},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            r = self.wait_status(run_id, {"WAITING_FOR_SCHEDULE"})
+            self.assertIn("latest run time", r["wait_reason"])
+        finally:
+            self.stop_scheduler()
+
+    def test_auto_pause_at_window_cutoff(self):
+        # cutoff = latest_run_time - pause_before; choose latest 40 min in the
+        # future and pause_before 60 min -> cutoff is already in the past.
+        import datetime
+
+        now = datetime.datetime.now()
+        latest = (now + datetime.timedelta(minutes=40)).strftime("%H:%M")
+        self.create_project()
+        self.run_cli(
+            "node-schedule-set", "--enabled",
+            "--latest-run-time", latest,
+            "--pause-before-minutes", "60",
+        )
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.generation.total_samples": 500,
+               "experiment.generation.sleep_seconds": 0.02},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            self.wait_status(run_id, {"PAUSED"}, timeout=90)
+        finally:
+            self.stop_scheduler()
+

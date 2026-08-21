@@ -1,0 +1,42 @@
+"""Failed run -> retry creates a NEW run; old run preserved."""
+
+from __future__ import annotations
+
+from tests.helpers import PlatformTestCase
+
+
+class TestRetry(PlatformTestCase):
+    def test_retry_creates_new_run(self):
+        self.create_project()
+        cfg = self.write_config(
+            "p1", "v1", "smoke",
+            **{"experiment.generation.total_samples": 40,
+               "experiment.generation.sleep_seconds": 0.01,
+               "experiment.generation.fail_after": 5},
+        )
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            failed = self.wait_status(run_id, {"FAILED"})
+            self.assertIn("intentional failure", failed["error_message"])
+        finally:
+            self.stop_scheduler()
+
+        self.run_cli("retry", run_id)
+        store = self.store()
+        runs = store.list_runs(project="p1", version="v1")
+        store.close()
+        self.assertEqual(len(runs), 2)
+        new_id = [r["run_id"] for r in runs if r["run_id"] != run_id][0]
+        self.assertEqual(new_id, "run_002")
+        self.assertEqual([r for r in runs if r["run_id"] == new_id][0]["prev_run_id"], run_id)
+
+        self.start_scheduler()
+        try:
+            done = self.wait_status(new_id, {"COMPLETED"})
+            self.assertEqual(done["progress"], 40)
+        finally:
+            self.stop_scheduler()
+        old = self.store().get_run(run_id)
+        self.assertEqual(old["status"], "FAILED")
+

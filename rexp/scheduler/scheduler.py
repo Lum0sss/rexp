@@ -1,0 +1,497 @@
+"""Single-node scheduler: queue dispatch, resource/env checks, schedule window,
+graceful pause, crash recovery and run monitoring."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone as dt_timezone
+from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+from rexp.core.config import load_nodes_config, load_platform_config
+from rexp.core.paths import Paths
+from rexp.core.process import is_process_alive
+from rexp.core.provenance import environment_snapshot, write_run_provenance
+from rexp.core.schemas import ExperimentConfig
+from rexp.core.state_store import StateStore, now_iso
+from rexp.core.states import (
+    ACTIVE_RUN_STATUSES,
+    QUEUED_STATUSES,
+    ExperimentStatus,
+    PlatformStatus,
+)
+from rexp.core.storage import create_run_dirs
+from rexp.evaluation.base import run_evaluations
+from rexp.node import local as node_local
+
+
+_conda_cache: dict[str, str] = {}
+
+
+def resolve_conda_python(env_name: str) -> Optional[str]:
+    """Resolve a conda env name to its python executable (cached on success)."""
+    if env_name in _conda_cache:
+        return _conda_cache[env_name]
+    conda_exe = os.environ.get("CONDA_EXE") or shutil.which("conda")
+    if not conda_exe:
+        return None
+    try:
+        out = subprocess.run([conda_exe, "info", "--json"], capture_output=True, text=True, timeout=30)
+        if out.returncode != 0:
+            return None
+        info = json.loads(out.stdout)
+        for env_dir in info.get("envs", []):
+            p = Path(env_dir)
+            if p.name == env_name or str(p) == str(Path(env_name)):
+                py = p / ("python.exe" if os.name == "nt" else "bin/python")
+                if py.exists():
+                    _conda_cache[env_name] = str(py)
+                    return str(py)
+    except Exception:
+        return None
+    return None
+
+
+class Scheduler:
+    def __init__(self, paths: Paths, store: StateStore, plugins=None):
+        self.paths = paths
+        self.store = store
+        self.plugins = plugins
+        self._stop_flag = threading.Event()
+        self._no_grace = False
+        self._thread: Optional[threading.Thread] = None
+
+    # ---------------- lifecycle --------------------------------------
+    def start(self) -> None:
+        """Start the scheduler loop in a background thread (for embedding/tests)."""
+        state = self.store.get_platform_status() or {}
+        if state.get("status") not in (None, PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
+            raise RuntimeError(
+                f"Platform already running ({state.get('status')}). Run `lab stop` first."
+            )
+        self._stop_flag.clear()
+        self._no_grace = False
+        self.store.set_platform_status(
+            PlatformStatus.RUNNING.value, started_at=now_iso(), scheduler_pid=os.getpid()
+        )
+        self._thread = threading.Thread(target=self._loop, name="rexp-scheduler", daemon=True)
+        self._thread.start()
+
+    def run_forever(self) -> None:
+        """Foreground loop used by `lab start`."""
+        self._stop_flag.clear()
+        self._no_grace = False
+        self.store.set_platform_status(
+            PlatformStatus.RUNNING.value, started_at=now_iso(), scheduler_pid=os.getpid()
+        )
+        try:
+            self._loop()
+        except KeyboardInterrupt:
+            self._stop_flag.set()
+            self._graceful_pause_all()
+            raise
+
+    def stop(self, timeout: Optional[float] = None) -> None:
+        """Graceful stop: pause running experiments, then OFF."""
+        self._stop_flag.set()
+        self.store.set_platform_status(PlatformStatus.STOPPING.value)
+        if self._thread:
+            self._thread.join(timeout=timeout or 180.0)
+
+    def halt(self) -> None:
+        """Ungraceful stop (tests/emergency): stop the loop, leave run states as-is."""
+        self._no_grace = True
+        self._stop_flag.set()
+        if self._thread:
+            self._thread.join(timeout=30.0)
+
+    # ---------------- main loop --------------------------------------
+    def _loop(self) -> None:
+        last_node_refresh = 0.0
+        last_env_refresh = 0.0
+        try:
+            while True:
+                if self._stop_requested():
+                    if not self._no_grace:
+                        self._graceful_pause_all()
+                    break
+                cfg = load_platform_config(self.paths)
+                node_cfg = load_nodes_config(self.paths)
+                now = time.time()
+                if now - last_node_refresh >= 60:
+                    self._refresh_node(node_cfg, cfg)
+                    last_node_refresh = now
+                if now - last_env_refresh >= 60:
+                    self._refresh_envs(node_cfg)
+                    last_env_refresh = now
+                self._recover_crashes(cfg)
+                self._auto_pause(node_cfg)
+                self._dispatch(node_cfg, cfg)
+                self._monitor_running(cfg)
+                self._maybe_evaluate_all(cfg)
+                self._update_platform_status(node_cfg)
+                time.sleep(cfg.poll_interval_seconds)
+        except Exception as exc:  # noqa: BLE001
+            self.store.set_platform_status(PlatformStatus.ERROR.value, last_error=str(exc))
+            raise
+        finally:
+            try:
+                self.paths.stop_request().unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
+
+    def _stop_requested(self) -> bool:
+        return self._stop_flag.is_set() or self.paths.stop_request().exists()
+
+    # ---------------- node / env refresh ------------------------------
+    def _refresh_node(self, node_cfg, cfg) -> None:
+        det = node_local.detect_local_node(cfg.platform_version)
+        det["node_id"] = node_cfg.node_id
+        det["status"] = "ONLINE"
+        self.store.upsert_node(**det)
+
+    def _refresh_envs(self, node_cfg) -> None:
+        names = set(node_cfg.environments) | {"default"}
+        for name in names:
+            py = self._resolve_python(node_cfg, name)
+            if not py:
+                continue
+            cache = self.store.get_env_cache(name)
+            if cache and cache.get("python") == py and cache.get("detected_at"):
+                try:
+                    age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
+                    if age < 300:
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            try:
+                info = environment_snapshot(py)
+            except Exception:
+                continue
+            self.store.set_env_cache(
+                name,
+                python=py,
+                python_version=info.get("python"),
+                torch=info.get("torch"),
+                cuda=info.get("cuda"),
+                cuda_available=int(bool(info.get("cuda_available"))),
+            )
+
+    def _resolve_python(self, node_cfg, env_name: str) -> Optional[str]:
+        if env_name == "default":
+            env = node_cfg.environments.get("default")
+            if env is None:
+                return sys.executable
+        else:
+            env = node_cfg.environments.get(env_name)
+            if env is None:
+                return None
+        if env.python:
+            p = Path(env.python).expanduser()
+            if p.exists():
+                return str(p)
+        if env.conda_env:
+            py = resolve_conda_python(env.conda_env)
+            if py:
+                return py
+        if env_name == "default":
+            return sys.executable
+        return None
+
+    # ---------------- recovery / pause -------------------------------
+    def _recover_crashes(self, cfg) -> None:
+        for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
+            if not is_process_alive(run.get("pid")):
+                self.store.update_run(
+                    run["run_id"],
+                    status=ExperimentStatus.RECOVERABLE.value,
+                    wait_reason="node restarted or process died unexpectedly; checkpoint available",
+                    finished_at=now_iso(),
+                )
+
+    def _auto_pause(self, node_cfg) -> None:
+        sched = node_cfg.schedule
+        if not sched.enabled or not sched.latest_run_time:
+            return
+        cutoff = self._cutoff_datetime(sched)
+        if cutoff is None:
+            return
+        if datetime.now(cutoff.tzinfo) >= cutoff:
+            for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
+                self._request_pause(run)
+
+    def _request_pause(self, run) -> None:
+        if run["status"] not in (ExperimentStatus.RUNNING.value, ExperimentStatus.PAUSING.value):
+            return
+        self.store.update_run(run["run_id"], status=ExperimentStatus.PAUSING.value)
+        pause_file = (
+            self.paths.run_dir(run["project"], run["version"], run["run_id"])
+            / "logs"
+            / "pause.request"
+        )
+        pause_file.write_text(now_iso(), encoding="utf-8")
+
+    def _graceful_pause_all(self) -> None:
+        active = self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES])
+        for run in active:
+            self._request_pause(run)
+        cfg = load_platform_config(self.paths)
+        deadline = time.time() + cfg.stop_timeout_seconds
+        while time.time() < deadline:
+            remaining = self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES])
+            if not remaining:
+                return
+            time.sleep(1.0)
+
+    # ---------------- dispatch ----------------------------------------
+    def _dispatch(self, node_cfg, cfg) -> None:
+        candidates = self.store.list_runs(status=[s.value for s in QUEUED_STATUSES])
+        node_info = self.store.get_node(node_cfg.node_id) or node_local.detect_local_node(
+            cfg.platform_version
+        )
+        for run in candidates:
+            decision = self._check_can_start(run, node_cfg, node_info, cfg)
+            if decision is None:
+                self._start_run(run, node_cfg, cfg)
+                return
+            new_status, reason = decision
+            if run["status"] != new_status or run.get("wait_reason") != reason:
+                self.store.update_run(run["run_id"], status=new_status, wait_reason=reason)
+
+    def _check_can_start(self, run, node_cfg, node_info, cfg):
+        target = run.get("target_node") or "auto"
+        if target != "auto" and target != node_cfg.node_id:
+            return (
+                ExperimentStatus.WAITING_FOR_NODE.value,
+                f"target node '{target}' is not this node ('{node_cfg.node_id}')",
+            )
+        env_name = run.get("environment") or "default"
+        if env_name != "default" and env_name not in node_cfg.environments:
+            return (
+                ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                f"environment '{env_name}' is not configured on node {node_cfg.node_id}",
+            )
+        py = self._resolve_python(node_cfg, env_name)
+        if not py:
+            return (
+                ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                f"environment '{env_name}' could not be resolved (conda env missing on disk?)",
+            )
+        exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
+        res = exp_cfg.resources
+        if res.gpu_count > 0:
+            gpu_count = node_info.get("gpu_count") or 0
+            if gpu_count < res.gpu_count:
+                return (
+                    ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                    f"not enough GPUs: need {res.gpu_count}, node has {gpu_count}",
+                )
+            vram_mb = node_info.get("gpu_vram_mb") or 0
+            if res.min_vram_gb and vram_mb and res.min_vram_gb > vram_mb / 1024:
+                return (
+                    ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                    f"VRAM too small: need {res.min_vram_gb}GB, node has {vram_mb / 1024:.1f}GB",
+                )
+            cache = self.store.get_env_cache(env_name)
+            if cache and cache.get("cuda_available") == 0:
+                return (
+                    ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                    f"environment '{env_name}' has no CUDA-capable PyTorch",
+                )
+        if res.cpu_cores and (node_info.get("cpu_cores") or 0) < res.cpu_cores:
+            return (
+                ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                f"not enough CPU cores: need {res.cpu_cores}, node has {node_info.get('cpu_cores') or 0}",
+            )
+        if res.ram_gb and (node_info.get("ram_gb") or 0) < res.ram_gb:
+            return (
+                ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                f"not enough RAM: need {res.ram_gb}GB, node has {node_info.get('ram_gb') or 0}GB",
+            )
+        sched = node_cfg.schedule
+        if sched.enabled and sched.latest_run_time:
+            decision = self._schedule_check(sched, exp_cfg, cfg)
+            if decision:
+                return decision
+        return None
+
+    def _schedule_check(self, sched, exp_cfg, cfg):
+        tz = _get_tz(sched.timezone)
+        now_local = datetime.now(tz)
+        try:
+            hh, mm = sched.latest_run_time.split(":")
+            latest = now_local.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        except Exception:
+            return None
+        if now_local >= latest:
+            return (
+                ExperimentStatus.WAITING_FOR_SCHEDULE.value,
+                f"latest run time {latest:%H:%M} already passed",
+            )
+        est = exp_cfg.estimate_minutes(cfg.default_estimate_minutes)
+        finish = now_local + timedelta(minutes=est)
+        if finish > latest:
+            return (
+                ExperimentStatus.WAITING_FOR_SCHEDULE.value,
+                f"would finish {finish:%H:%M}, after latest run time {latest:%H:%M}",
+            )
+        return None
+
+    def _start_run(self, run, node_cfg, cfg) -> None:
+        env_name = run.get("environment") or "default"
+        python_exe = self._resolve_python(node_cfg, env_name)
+        repo = cfg.platform_repo or str(Path(__file__).resolve().parents[2])
+        run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
+        pause_file = run_dir / "logs" / "pause.request"
+        if pause_file.exists():
+            try:
+                pause_file.unlink()
+            except OSError:
+                pass
+        cmd = [
+            python_exe,
+            "-m",
+            "rexp.runner.runner",
+            "--root",
+            str(self.paths.root),
+            "--run-id",
+            run["run_id"],
+        ]
+        if run.get("resume_requested"):
+            cmd.append("--resume")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = repo + os.pathsep + env.get("PYTHONPATH", "")
+        env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
+        out_f = (run_dir / "logs" / "runner.out").open("ab")
+        err_f = (run_dir / "logs" / "runner.err").open("ab")
+        try:
+            proc = subprocess.Popen(cmd, cwd=repo, env=env, stdout=out_f, stderr=err_f)
+        finally:
+            out_f.close()
+            err_f.close()
+        node_info = self.store.get_node(node_cfg.node_id)
+        self.store.update_run(
+            run["run_id"],
+            status=ExperimentStatus.RUNNING.value,
+            pid=proc.pid,
+            started_at=now_iso(),
+            heartbeat_at=now_iso(),
+            wait_reason=None,
+            resume_requested=0,
+            python_executable=python_exe,
+        )
+        updated = self.store.get_run(run["run_id"])
+        cache = self.store.get_env_cache(env_name)
+        env_info = cache or environment_snapshot(python_exe)
+        write_run_provenance(self.paths, updated, node_info, env_info)
+        if self.plugins:
+            try:
+                self.plugins.trigger("before_run_start", run_id=run["run_id"], pid=proc.pid)
+            except Exception:
+                pass
+
+    # ---------------- monitoring --------------------------------------
+    def _monitor_running(self, cfg) -> None:
+        for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
+            if is_process_alive(run.get("pid")):
+                continue
+            cur = self.store.get_run(run["run_id"])
+            if cur["status"] == ExperimentStatus.PAUSING.value:
+                self.store.update_run(
+                    run["run_id"],
+                    status=ExperimentStatus.PAUSED.value,
+                    finished_at=now_iso(),
+                )
+            elif cur["status"] == ExperimentStatus.RUNNING.value:
+                if cur.get("checkpoint_meta"):
+                    self.store.update_run(
+                        run["run_id"],
+                        status=ExperimentStatus.RECOVERABLE.value,
+                        wait_reason="runner died unexpectedly; checkpoint available",
+                        finished_at=now_iso(),
+                    )
+                else:
+                    self.store.update_run(
+                        run["run_id"],
+                        status=ExperimentStatus.FAILED.value,
+                        error_message=f"runner process exited unexpectedly (pid {run.get('pid')})",
+                        finished_at=now_iso(),
+                    )
+                if self.plugins:
+                    try:
+                        self.plugins.trigger("after_run_failed", run_id=run["run_id"])
+                    except Exception:
+                        pass
+
+    def _maybe_evaluate_all(self, cfg) -> None:
+        if not cfg.auto_evaluate:
+            return
+        for run in self.store.list_runs(status=ExperimentStatus.COMPLETED.value):
+            if run.get("evaluation_results") is not None:
+                continue
+            try:
+                exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
+            except Exception:
+                continue
+            names = exp_cfg.evaluation or []
+            if not names:
+                continue
+            try:
+                results = run_evaluations(self.paths, run, names)
+                self.store.update_run(
+                    run["run_id"], evaluation_results=json.dumps(results, ensure_ascii=False)
+                )
+                if self.plugins:
+                    try:
+                        self.plugins.trigger("after_run_complete", run_id=run["run_id"], metrics=results)
+                    except Exception:
+                        pass
+            except Exception as exc:  # noqa: BLE001
+                self.store.update_run(
+                    run["run_id"],
+                    error_message=f"evaluation failed: {exc}",
+                    evaluation_results="{}",
+                )
+
+    def _update_platform_status(self, node_cfg) -> None:
+        state = self.store.get_platform_status() or {}
+        if state.get("status") == PlatformStatus.STOPPING.value:
+            return
+        active = self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES])
+        if active:
+            self.store.set_platform_status(PlatformStatus.RUNNING.value)
+            return
+        sched = node_cfg.schedule
+        if sched.enabled and sched.latest_run_time:
+            cutoff = self._cutoff_datetime(sched)
+            if cutoff and datetime.now(cutoff.tzinfo) >= cutoff:
+                self.store.set_platform_status(PlatformStatus.SCHEDULE_BLOCKED.value)
+                return
+        self.store.set_platform_status(PlatformStatus.IDLE.value)
+
+    @staticmethod
+    def _cutoff_datetime(sched):
+        tz = _get_tz(sched.timezone)
+        try:
+            hh, mm = sched.latest_run_time.split(":")
+            latest = datetime.now(tz).replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        except Exception:
+            return None
+        return latest - timedelta(minutes=sched.pause_before_minutes)
+
+def _get_tz(name: str):
+    """ZoneInfo with Windows fallback (tzdata may be missing)."""
+    try:
+        return ZoneInfo(name)
+    except Exception:
+        if name == "Asia/Shanghai":
+            return dt_timezone(timedelta(hours=8))
+        return dt_timezone.utc

@@ -1,0 +1,112 @@
+"""Git commit and environment provenance."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional
+
+from rexp.core.storage import write_json, write_text_atomic
+
+
+ENV_PROBE = r"""
+import json, platform, sys
+out = {"python": sys.version.split()[0], "python_path": sys.executable, "os": platform.platform()}
+try:
+    import torch
+    out["torch"] = torch.__version__
+    out["cuda"] = torch.version.cuda
+    out["cuda_available"] = bool(torch.cuda.is_available())
+except Exception:
+    out["torch"] = None
+    out["cuda"] = None
+    out["cuda_available"] = False
+try:
+    import transformers
+    out["transformers"] = transformers.__version__
+except Exception:
+    out["transformers"] = None
+print(json.dumps(out))
+"""
+
+
+def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
+    if not repo:
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return out.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def environment_snapshot(python_executable: Optional[str] = None) -> dict:
+    """Probe a python interpreter (subprocess) or the current one."""
+    if python_executable:
+        try:
+            out = subprocess.run(
+                [str(python_executable), "-c", ENV_PROBE],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if out.returncode == 0:
+                lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
+                if lines:
+                    return json.loads(lines[-1])
+        except Exception:
+            pass
+        return {"python": "unknown", "python_path": str(python_executable), "os": sys.platform}
+
+    info = {"python": sys.version.split()[0], "python_path": sys.executable, "os": sys.platform}
+    try:
+        import torch
+
+        info["torch"] = torch.__version__
+        info["cuda"] = torch.version.cuda
+        info["cuda_available"] = bool(torch.cuda.is_available())
+    except Exception:
+        info["torch"] = None
+        info["cuda"] = None
+        info["cuda_available"] = False
+    try:
+        import transformers
+
+        info["transformers"] = transformers.__version__
+    except Exception:
+        info["transformers"] = None
+    return info
+
+
+def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info: Optional[dict] = None) -> None:
+    meta_dir = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(meta_dir / "config.yaml", run.get("config_snapshot") or "")
+    prov = {
+        "run_id": run["run_id"],
+        "project": run["project"],
+        "version": run["version"],
+        "experiment_name": run.get("experiment_name"),
+        "seed": run.get("seed"),
+        "target_node": run.get("target_node"),
+        "environment": run.get("environment"),
+        "platform_git_commit": run.get("git_commit"),
+        "submitted_at": run.get("submitted_at"),
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "status": run.get("status"),
+        "prev_run_id": run.get("prev_run_id"),
+        "python_executable": run.get("python_executable"),
+        "node": node,
+    }
+    write_json(meta_dir / "provenance.json", prov)
+    if env_info:
+        write_json(meta_dir / "environment.json", env_info)
+

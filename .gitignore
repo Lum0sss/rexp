@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+build/
+dist/
+.venv/
+
+# Runtime data (only when PLATFORM_ROOT happens to live inside this repo)
+.platform/
+runs/
+models_store/
+datasets_store/
+cache/
+tmp/
+

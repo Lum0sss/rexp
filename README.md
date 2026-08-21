@@ -1,0 +1,51 @@
+# Research Experiment Platform (REXP)
+
+服务于个人科研的、可恢复、可复现、可扩展的实验平台（offline-first，第一版单节点）。
+不是 DLM 专用平台：核心抽象是 Research Project → Experiment → Run → Artifact → Evaluation → Analysis。
+
+## 快速开始
+
+```bash
+# 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里）
+python lab.py init --root D:\ResearchPlatform
+
+# 2. 配置实验环境（例如把默认实验环境指向 llm-platform）
+python lab.py node env add default --conda-env llm-platform
+python lab.py node env list
+
+# 3. 创建研究项目（模板自带一个可跑的 toy experiment）
+python lab.py project create kv_temporal_locality --version v1 --domain dlm
+
+# 4. 提交实验
+python lab.py submit kv_temporal_locality v1 --config D:\ResearchPlatform\research\kv_temporal_locality\v1\configs\smoke.yaml
+
+# 5. 启动平台（前台运行；另一终端可随时查看状态）
+python lab.py start
+
+# 其他终端：
+python lab.py status
+python lab.py queue
+python lab.py runs
+python lab.py resume <run_id>
+python lab.py retry <run_id>
+python lab.py eval <run_id>
+python lab.py analyze <run_id>
+python lab.py stop
+```
+
+## 关键设计
+
+- **PLATFORM_ROOT**：所有数据（research / runs / models_store / datasets_store / cache / tmp）都由根目录派生，
+  优先级：CLI `--root` > 环境变量 `PLATFORM_ROOT` > 配置文件。首次 `lab init` 交互式选择。
+- **Node 与实验环境**：每个节点可配置多个 Python/conda 环境；实验通过 `environment:` 字段选择，
+  缺省使用 `default` 环境（未配置时用平台自身 Python）。provenance 会记录实际使用的解释器。
+- **状态机**：平台 OFF / IDLE / RUNNING / STOPPING / SCHEDULE_BLOCKED / ERROR；
+  实验 PENDING / WAITING_FOR_NODE / WAITING_FOR_RESOURCE / WAITING_FOR_SCHEDULE / RUNNING /
+  PAUSING / PAUSED / RECOVERABLE / COMPLETED / FAILED / CANCELLED。
+- **调度**：尊重 `target_node`，默认不迁移；检查资源（GPU/显存/CPU/内存）与环境 CUDA 能力；
+  支持 `latest_run_time`（如 23:00）与到点自动优雅暂停。
+- **可恢复**：checkpoint 原子写入 + 校验和 + manifest；断电后重启自动标记 RECOVERABLE，可续跑。
+- **不污染**：所有运行产物进入 `runs/<project>/<version>/<run_id>/`，禁止写入 research/ 或仓库根目录。
+
+文档：[架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
+

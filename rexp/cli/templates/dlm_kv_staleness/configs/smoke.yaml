@@ -1,0 +1,34 @@
+experiment:
+  name: kv_staleness
+  version: 1
+  seed: 42
+  domain: [dlm, kv-cache]
+  environment: llm-platform
+  target:
+    node: auto
+  model:
+    provider: llada
+    name: LLaDA-8B
+    checkpoint: models_store/llada   # 相对 PLATFORM_ROOT
+  resources:
+    gpu_count: 1
+    min_vram_gb: 16
+    cpu_cores: 2
+    ram_gb: 8
+    estimated_minutes: 5
+  generation:
+    steps: 2
+    batch_size: 1
+    max_length: 64
+  checkpoint:
+    enabled: true
+    interval_samples: 1
+  save:
+    kv:
+      enabled: true
+      mode: selected
+      layers: [0]
+      steps: all
+  evaluation: [kv_error]
+  analysis: [analyze]
+

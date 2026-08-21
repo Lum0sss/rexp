@@ -1,0 +1,96 @@
+# Experiment Authoring Skill
+
+本 Skill 供科研 AI Agent 使用：把用户的科研 Idea 变成规范的 Research Project、
+Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录与资源纪律。
+
+## 1. 工作流
+
+1. 理解 Research Question，明确 Hypothesis。
+2. 定义 Variables、Baseline、Metrics、Expected Result。
+3. 在 `PLATFORM_ROOT/research/<project>/<version>/` 下创建或修改项目。
+4. 编写 experiment / evaluation / analysis / configs / tests。
+5. 先跑 Smoke Test（1 sample、1 layer、2 diffusion steps、小序列），通过后再 Small，
+   最后 Full。禁止一上来就跑数小时实验。
+6. 每次运行通过平台 CLI 提交，禁止手动散落脚本。
+
+## 2. 目录规范（强制）
+
+```
+research/<project>/<version>/
+├── experiment/   experiment.py + README.md
+├── evaluation/   evaluate_*.py / kv_error.py / metrics.py
+├── analysis/     analyze.py / plots.py
+├── configs/      smoke.yaml / small.yaml / full.yaml
+├── tests/        test_experiment.py
+└── README.md     必须记录 Research Question / Hypothesis / Method / Baseline /
+                  Variables / Metrics / Expected Result / Current Result /
+                  Current Conclusion / Known Problems / Future Work
+```
+
+禁止创建 `test_final.py`、`test2.py`、`result_new.pt`、`final_final.csv` 这类文件。
+
+## 3. 平台命令
+
+```bash
+lab project create <project> --version v1 --domain dlm
+lab submit <project> <version> --config configs/smoke.yaml
+lab start | lab stop | lab status | lab queue | lab runs
+lab resume <run_id> | lab cancel <run_id> | lab retry <run_id>
+lab eval <run_id> | lab analyze <run_id>
+lab node env add <name> --conda-env <env>   # 配置实验环境
+lab doctor                                    # 环境体检
+```
+
+## 4. Experiment API
+
+`experiment/experiment.py` 必须提供 `Experiment` 类：
+
+```python
+class Experiment:
+    def __init__(self, config, ctx): ...      # config: ExperimentConfig
+    def setup(self, ctx): ...                  # 加载模型/数据、预检查
+    def run(self, ctx): ...                    # 主循环
+    def resume(self, ctx, checkpoint): ...     # 从 checkpoint 续跑（progress 不重来）
+    def finalize(self, ctx): ...               # 收尾、写最终 artifact
+    def cleanup(self, ctx): ...                # 释放资源
+```
+
+ctx 提供：
+
+- `ctx.logger`：日志（同时写入 run logs/experiment.log）
+- `ctx.heartbeat()`：心跳，每步至少一次
+- `ctx.checkpoint(progress, payload)`：原子保存 checkpoint；平台要求暂停时会抛出
+  `PauseRequested`（此时 checkpoint 已保存）
+- `ctx.artifact(name, data)`：保存运行产物到 `runs/<project>/<version>/<run_id>/artifacts/`
+- `ctx.latest_checkpoint()`：读取最新有效 checkpoint
+- `ctx.should_pause()`：主动查询是否被要求暂停
+
+## 5. Config 要点
+
+- `environment:` 选择节点上的实验环境；省略则用 `default`。
+- `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
+- `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
+  `estimated_minutes` 影响 23:00 调度窗口判断。
+- `save.kv.mode:` 只允许 none / summary / selected / full，配合 `layers` 与 `steps`
+  控制数据量，禁止默认保存全部 tensor。
+- `evaluation:` / `analysis:` 列出 run 完成后要执行的脚本名。
+
+## 6. 资源安全
+
+写实验前先估算：
+
+- GPU 显存（OOM 预防）：模型 + batch + seq len + KV/attention buffer。
+- 磁盘：artifact 大小 = steps × layers × tokens × bytes；按 save.kv 裁剪。
+- runtime：与 `estimated_minutes` 一致，避免 23:00 断电前跑不完。
+- 先 smoke，确认 model/dataset/checkpoint/evaluation 全部正常再放大规模。
+
+## 7. 纪律
+
+- 所有运行产物进 `runs/<project>/<version>/<run_id>/`，禁止污染 research/ 与仓库根目录。
+- 失败 retry 由平台创建新 run（`lab retry`），禁止覆盖旧结果。
+- 实验、评测、分析严格分离：experiment 只产生 raw artifacts，evaluation 只算 metrics，
+  analysis 只读数据出 summary/plots。
+- 平台没有的功能，优先做成 Plugin / 项目内扩展；确需改 Core 时必须 git commit +
+  测试 + 记录原因。
+- 当前平台 offline-first：模型/数据集必须本地存在，不依赖网络。
+

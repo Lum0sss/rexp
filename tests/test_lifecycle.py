@@ -1,0 +1,63 @@
+"""End-to-end lifecycle: init -> project -> submit -> start -> complete."""
+
+from __future__ import annotations
+
+import json
+
+from tests.helpers import PlatformTestCase
+
+
+class TestLifecycle(PlatformTestCase):
+    def test_full_run_flow_and_no_pollution(self):
+        self.create_project()
+        run_id = self.submit()
+        self.start_scheduler()
+        try:
+            r = self.wait_status(run_id, {"COMPLETED"})
+            self.assertEqual(r["progress"], 40)
+        finally:
+            self.stop_scheduler()
+
+        run_dir = self.root / "runs" / "p1" / "v1" / run_id
+        for sub in (
+            "metadata", "logs", "checkpoints", "artifacts",
+            "evaluation", "analysis", "analysis/plots",
+        ):
+            self.assertTrue((run_dir / sub).is_dir(), sub)
+        self.assertTrue((run_dir / "metadata" / "config.yaml").exists())
+        self.assertTrue((run_dir / "metadata" / "provenance.json").exists())
+        self.assertTrue((run_dir / "metadata" / "environment.json").exists())
+        self.assertTrue((run_dir / "logs" / "experiment.log").exists())
+
+        prov = self.read_json(f"runs/p1/v1/{run_id}/metadata/provenance.json")
+        self.assertEqual(prov["run_id"], run_id)
+        self.assertEqual(prov["project"], "p1")
+        self.assertTrue(prov["platform_git_commit"], "git provenance should be recorded")
+        self.assertTrue(prov["python_executable"])
+
+        env = self.read_json(f"runs/p1/v1/{run_id}/metadata/environment.json")
+        self.assertIn("python", env)
+
+        metrics = self.read_json(f"runs/p1/v1/{run_id}/evaluation/metrics.json")
+        self.assertIn("summarize", metrics)
+        self.assertEqual(metrics["summarize"]["samples"], 40)
+
+        # pollution checks: no runtime files in research/ or root
+        research_files = list((self.root / "research").rglob("*"))
+        for f in research_files:
+            self.assertNotIn(f.suffix, {".log", ".pt", ".npy", ".csv"}, f)
+        stray = [p for p in self.root.iterdir() if p.name not in
+                 {"configs", "research", "runs", "models_store", "datasets_store",
+                  "cache", "tmp", "docs", "skills", "plugins", ".platform"}]
+        self.assertEqual(stray, [])
+
+    def test_multiple_runs_and_versions_coexist(self):
+        self.create_project("p1", "v1")
+        self.create_project("p1", "v2")
+        run_a = self.submit("p1", "v1")
+        run_b = self.submit("p1", "v2")
+        self.assertEqual(run_a, "run_001")
+        self.assertEqual(run_b, "run_001")
+        self.assertTrue((self.root / "research" / "p1" / "v1").exists())
+        self.assertTrue((self.root / "research" / "p1" / "v2").exists())
+

@@ -1,0 +1,53 @@
+# REXP 架构设计（v0.1）
+
+## 分层
+
+```
+CLI (lab)  ──►  Application Service (scheduler / submit / eval / analyze)
+                   │
+                   ├── State Store (SQLite, PLATFORM_ROOT/.platform/state.db)
+                   ├── Storage (PLATFORM_ROOT/{research,runs,models_store,datasets_store,cache,tmp})
+                   └── Runner (子进程，使用实验指定的 Python 环境)
+                         └── research/<project>/<version>/experiment/experiment.py
+```
+
+CLI 只做参数解析，业务逻辑全部在 Application Service 层，未来 UI / Remote API 直接复用这一层。
+
+## 核心概念
+
+- **Research Project**：科研工作的基本单位（一个 Idea 对应一个 project），下含版本 v1/v2/...，每个版本含
+  experiment / evaluation / analysis / configs / tests / README.md。
+- **Run**：一次具体运行，目录 `runs/<project>/<version>/run_XXX/`，含 metadata / logs / checkpoints /
+  artifacts / evaluation / analysis。失败重试创建新 run（run_001 不覆盖）。
+- **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与 schedule（如 latest_run_time 23:00）。
+- **Environment**：Node 上的 Python 执行环境（conda env 或显式 python 路径）。实验通过
+  `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。
+
+## 状态机
+
+平台：OFF → (start) → RUNNING → (空闲) IDLE → (到点) SCHEDULE_BLOCKED → (手动/异常) STOPPING/OFF。
+实验：submit → PENDING → RUNNING；条件不满足时进入 WAITING_FOR_NODE / WAITING_FOR_RESOURCE /
+WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → RECOVERABLE；完成 COMPLETED；
+失败 FAILED；取消 CANCELLED。平台状态与实验状态完全分离。
+
+## 调度逻辑（单节点 v0.1）
+
+1. 启动时扫描 RUNNING/PAUSING 且进程已死或心跳过期的 run → RECOVERABLE。
+2. 每 tick：刷新节点硬件与环境缓存（60s 一次），重新加载 nodes.yaml。
+3. 按 submitted_at 顺序取候选 run：target_node → environment 可解析 → 资源（GPU 数/显存/CPU/内存/
+   环境 CUDA 能力）→ 调度窗口（now + estimated_minutes <= latest_run_time）。
+4. 通过检查则启动子进程 runner；每 tick 监控进程存活与心跳，自动暂停/回收。
+5. 到 pause 时间（latest_run_time - pause_before_minutes）请求运行中实验优雅暂停。
+
+## 可恢复性
+
+- checkpoint 原子写入（临时文件 + os.replace），带 SHA-256 校验，manifest.jsonl 记录历史。
+- 断电/强杀后：runner 心跳停止 + 进程消失 → 下次 start 标记 RECOVERABLE；`lab resume` 从最新有效
+  checkpoint 继续，不从头开始。
+
+## 扩展
+
+- Model / Dataset / Evaluation / Plugin：注册表 + 基类，LLaDA/Dream 只是 Model Adapter。
+- Plugins 目录：PLATFORM_ROOT/plugins/<name>/plugin.py，通过 register(registry) 挂接。
+- 平台核心不出现 `if model == "LLaDA"` 之类的方向绑定逻辑。
+

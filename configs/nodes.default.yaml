@@ -1,0 +1,15 @@
+# Default node configuration; `lab init` seeds a copy into PLATFORM_ROOT/configs/
+# Environments map a name (referenced by experiment config `environment:`) to a
+# conda env or an explicit python executable on this node.
+node_id: local
+schedule:
+  enabled: false
+  timezone: Asia/Shanghai
+  latest_run_time: null
+  pause_before_minutes: 5
+environments:
+  # example:
+  # default:
+  #   conda_env: llm-platform
+  #   description: primary experiment environment
+

@@ -1,0 +1,22 @@
+experiment:
+  name: toy
+  version: 1
+  seed: 42
+  domain: [demo]
+  environment: llm-platform        # 省略则使用节点 default 环境
+  target:
+    node: auto
+  resources:
+    gpu_count: 0                   # CPU smoke test
+    cpu_cores: 1
+    ram_gb: 1
+    estimated_minutes: 2
+  generation:
+    total_samples: 50
+    sleep_seconds: 0.02
+  checkpoint:
+    enabled: true
+    interval_samples: 1
+  evaluation: [summarize]
+  analysis: [analyze]
+

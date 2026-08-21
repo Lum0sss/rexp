@@ -1,0 +1,634 @@
+"""REXP CLI: `lab <command>`. Thin layer over Application Service logic."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from rexp.analysis.base import run_analysis
+from rexp.core.config import (
+    init_platform,
+    load_nodes_config,
+    load_platform_config,
+    save_nodes_config,
+)
+from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
+from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
+from rexp.core.schemas import ExperimentConfig, NodeEnvironment
+from rexp.core.state_store import StateStore, now_iso
+from rexp.core.states import QUEUED_STATUSES, ExperimentStatus, PlatformStatus
+from rexp.core.storage import create_run_dirs
+from rexp.evaluation.base import run_evaluations
+from rexp.node import local as node_local
+from rexp.version import __version__
+
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
+console = Console()
+
+
+def _paths(root: Optional[str] = None) -> Paths:
+    return Paths(resolve_platform_root(root))
+
+
+def _store(paths: Paths) -> StateStore:
+    return StateStore(paths)
+
+
+def _require_initialized(paths: Paths) -> None:
+    if not paths.platform_config().exists():
+        console.print("[red]Platform not initialized. Run `lab init --root <directory>` first.[/red]")
+        raise typer.Exit(1)
+
+
+def _repo_dir() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _pretty_status(status: str) -> str:
+    colors = {
+        "RUNNING": "green",
+        "COMPLETED": "green",
+        "PAUSED": "yellow",
+        "PAUSING": "yellow",
+        "FAILED": "red",
+        "RECOVERABLE": "red",
+        "WAITING_FOR_NODE": "cyan",
+        "WAITING_FOR_RESOURCE": "cyan",
+        "WAITING_FOR_SCHEDULE": "cyan",
+        "PENDING": "blue",
+        "CANCELLED": "dim",
+    }
+    color = colors.get(status, "white")
+    return f"[{color}]{status}[/{color}]"
+
+
+def _write_provenance(paths: Paths, rec: dict) -> None:
+    write_run_provenance(paths, rec, None, environment_snapshot())
+
+
+@app.command()
+def init(
+    root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
+    node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
+):
+    """Initialize a new platform root."""
+    if not root and not yes and sys.stdin.isatty():
+        try:
+            root = str(resolve_platform_root(None, interactive=True))
+        except RuntimeError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+    try:
+        resolved = resolve_platform_root(root)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    commit = get_git_commit(_repo_dir())
+    try:
+        paths = init_platform(resolved, node_id=node_id, git_commit=commit, repo_dir=str(_repo_dir()))
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    cfg = load_platform_config(paths)
+    store = _store(paths)
+    det = node_local.detect_local_node(cfg.platform_version)
+    det["node_id"] = cfg.node_id
+    det["status"] = "ONLINE"
+    store.upsert_node(**det)
+    store.close()
+    if not os.environ.get("PLATFORM_ROOT"):
+        write_user_config_root(paths.root)
+    console.print(f"[green]Platform initialized at {paths.root}[/green]")
+    console.print(f"Node id: {cfg.node_id}")
+    console.print("Next: `lab node env add default --conda-env llm-platform`, then `lab project create ...`")
+
+
+@app.command()
+def doctor():
+    """Environment / GPU / dependencies check."""
+    rows = []
+    rows.append(("Python", sys.version.split()[0], sys.executable))
+    git = shutil.which("git")
+    rows.append(("Git", "available" if git else "missing", git or ""))
+    conda = os.environ.get("CONDA_EXE") or shutil.which("conda")
+    rows.append(("Conda", "available" if conda else "missing", conda or ""))
+    try:
+        import torch
+
+        rows.append(("PyTorch", torch.__version__, f"CUDA: {torch.version.cuda or 'none'} | available: {torch.cuda.is_available()}"))
+    except Exception as exc:
+        rows.append(("PyTorch", "missing", str(exc)))
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        gpu = out.stdout.strip().replace("\n", " | ") or "none detected"
+        rows.append(("GPU", gpu, "nvidia-smi"))
+    except Exception:
+        rows.append(("GPU", "nvidia-smi unavailable", ""))
+    try:
+        root = resolve_platform_root(None)
+        rows.append(("Platform root", str(root), ""))
+        paths = Paths(root)
+        if paths.platform_config().exists():
+            cfg = load_platform_config(paths)
+            node_cfg = load_nodes_config(paths)
+            rows.append(("Node id", cfg.node_id, ""))
+            for name, env in node_cfg.environments.items():
+                rows.append((f"Env [{name}]", env.conda_env or env.python or "(default)", env.description or ""))
+    except RuntimeError:
+        rows.append(("Platform root", "not set", "run `lab init --root <dir>`"))
+    table = Table(title="REXP doctor")
+    for col in ("Item", "Value", "Detail"):
+        table.add_column(col)
+    for item, value, detail in rows:
+        table.add_row(item, value, detail)
+    console.print(table)
+
+
+@app.command()
+def start():
+    """Start the scheduler (foreground). Ctrl+C stops gracefully."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    state = store.get_platform_status() or {}
+    if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"):
+        console.print(f"[red]Platform already running ({state.get('status')}). Use `lab stop` first.[/red]")
+        raise typer.Exit(1)
+    from rexp.plugins.registry import discover_plugins
+    from rexp.scheduler.scheduler import Scheduler
+
+    sched = Scheduler(paths, store, plugins=discover_plugins(paths))
+    console.print("[green]Platform started. Ctrl+C to stop.[/green]")
+    try:
+        sched.run_forever()
+    except KeyboardInterrupt:
+        pass
+    console.print("Platform stopped.")
+
+
+@app.command()
+def stop():
+    """Request a graceful stop (pause running experiments, then OFF)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    cfg = load_platform_config(paths)
+    state = store.get_platform_status() or {}
+    if state.get("status") in (None, PlatformStatus.OFF.value):
+        console.print("Platform is already OFF.")
+        return
+    console.print("Requesting graceful stop (pausing running experiments)...")
+    paths.stop_request().write_text(now_iso(), encoding="utf-8")
+    deadline = time.time() + cfg.stop_timeout_seconds
+    while time.time() < deadline:
+        cur = store.get_platform_status() or {}
+        if cur.get("status") == PlatformStatus.OFF.value:
+            console.print("[green]Platform stopped.[/green]")
+            return
+        time.sleep(1.0)
+    console.print("[yellow]Timed out waiting for platform to stop; check `lab status`.[/yellow]")
+    raise typer.Exit(1)
+
+
+@app.command()
+def status():
+    """Show platform / node / queue / run summary."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    cfg = load_platform_config(paths)
+    state = store.get_platform_status() or {}
+    node = store.get_node(cfg.node_id) or {}
+    console.print(
+        f"Platform: {_pretty_status(state.get('status', 'OFF'))}  (node: {cfg.node_id}, version {cfg.platform_version})"
+    )
+    if node:
+        console.print(
+            f"Node: {node.get('hostname')} | GPU: {node.get('gpu_name') or 'none'} x{node.get('gpu_count') or 0} "
+            f"({node.get('gpu_vram_mb') or 0}MB) | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB"
+        )
+    runs = store.list_runs()
+    counts: dict[str, int] = {}
+    for r in runs:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    console.print(
+        "Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none")
+    )
+    for r in runs[-10:]:
+        extra = f" progress={r.get('progress')}" if r.get("progress") is not None else ""
+        reason = f" [dim]({r.get('wait_reason')})[/dim]" if r.get("wait_reason") else ""
+        console.print(f"  {r['run_id']} {r['project']}/{r['version']} {_pretty_status(r['status'])}{extra}{reason}")
+    store.close()
+
+
+@app.command()
+def node_info():
+    """Show local node hardware."""
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    det = node_local.detect_local_node(cfg.platform_version)
+    table = Table(title="Local node")
+    table.add_column("Property")
+    table.add_column("Value")
+    for k, v in det.items():
+        table.add_row(k, str(v))
+    console.print(table)
+
+
+@app.command("node-env-add")
+def node_env_add(
+    name: str,
+    conda_env: Optional[str] = typer.Option(None, "--conda-env", help="conda env name"),
+    python: Optional[str] = typer.Option(None, "--python", help="explicit python executable"),
+    description: Optional[str] = typer.Option(None, "--description"),
+):
+    """Register an experiment environment on this node."""
+    if not conda_env and not python:
+        console.print("[red]Provide --conda-env or --python.[/red]")
+        raise typer.Exit(1)
+    paths = _paths()
+    _require_initialized(paths)
+    node_cfg = load_nodes_config(paths)
+    node_cfg.environments[name] = NodeEnvironment(
+        name=name, conda_env=conda_env, python=python, description=description
+    )
+    save_nodes_config(paths, node_cfg)
+    console.print(f"[green]Environment '{name}' registered.[/green]")
+
+
+@app.command("node-env-list")
+def node_env_list():
+    """List registered environments + cached detection."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    node_cfg = load_nodes_config(paths)
+    table = Table(title="Node environments")
+    for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
+        table.add_column(col)
+    for name, env in node_cfg.environments.items():
+        cache = store.get_env_cache(name) or {}
+        table.add_row(
+            name,
+            env.conda_env or "",
+            env.python or "",
+            str(cache.get("torch") or "?"),
+            str(cache.get("cuda") or "?"),
+            env.description or "",
+        )
+    console.print(table)
+    store.close()
+
+
+@app.command("node-env-remove")
+def node_env_remove(name: str):
+    """Remove an environment registration."""
+    paths = _paths()
+    _require_initialized(paths)
+    node_cfg = load_nodes_config(paths)
+    if name not in node_cfg.environments:
+        console.print(f"[yellow]Environment '{name}' is not registered.[/yellow]")
+        raise typer.Exit(1)
+    del node_cfg.environments[name]
+    save_nodes_config(paths, node_cfg)
+    console.print(f"Environment '{name}' removed.")
+
+
+@app.command("node-schedule-set")
+def node_schedule_set(
+    node_id: Optional[str] = typer.Option(None, "--node-id"),
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled"),
+    latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help='HH:MM, e.g. "23:00"'),
+    timezone: Optional[str] = typer.Option(None, "--timezone"),
+    pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes"),
+):
+    """Configure the node schedule window (e.g. dorm 23:00 shutdown)."""
+    paths = _paths()
+    _require_initialized(paths)
+    node_cfg = load_nodes_config(paths)
+    if node_id:
+        node_cfg.node_id = node_id
+    if enabled is not None:
+        node_cfg.schedule.enabled = enabled
+    if latest_run_time is not None:
+        node_cfg.schedule.latest_run_time = latest_run_time
+    if timezone:
+        node_cfg.schedule.timezone = timezone
+    if pause_before_minutes is not None:
+        node_cfg.schedule.pause_before_minutes = pause_before_minutes
+    save_nodes_config(paths, node_cfg)
+    s = node_cfg.schedule
+    console.print(
+        f"Schedule: enabled={s.enabled} latest_run_time={s.latest_run_time} tz={s.timezone} "
+        f"pause_before={s.pause_before_minutes}min"
+    )
+
+
+@app.command("project-create")
+def project_create(
+    project: str,
+    version: str = typer.Option("v1", "--version"),
+    domain: list[str] = typer.Option([], "--domain"),
+    template: str = typer.Option("default", "--template"),
+):
+    """Scaffold research/<project>/<version>/ from a template."""
+    paths = _paths()
+    _require_initialized(paths)
+    dest = paths.project_dir(project, version)
+    if dest.exists() and any(dest.iterdir()):
+        console.print(f"[red]Project dir already exists and is not empty: {dest}[/red]")
+        raise typer.Exit(1)
+    tpl_dir = _repo_dir() / "rexp" / "cli" / "templates" / template
+    if not tpl_dir.exists():
+        available = [p.name for p in (_repo_dir() / "rexp" / "cli" / "templates").iterdir() if p.is_dir()]
+        console.print(f"[red]Template '{template}' not found. Available: {available}[/red]")
+        raise typer.Exit(1)
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in tpl_dir.rglob("*"):
+        if src.is_dir():
+            continue
+        target = dest / src.relative_to(tpl_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = src.read_text(encoding="utf-8")
+        text = text.replace("{{project}}", project).replace("{{version}}", version)
+        target.write_text(text, encoding="utf-8")
+    console.print(f"[green]Project created: {dest}[/green]")
+    console.print("Edit configs/*.yaml, then `lab submit ...`")
+
+
+@app.command()
+def submit(
+    project: str,
+    version: str,
+    config: str = typer.Option(..., "--config", "-c", help="path to experiment YAML"),
+):
+    """Submit an experiment (creates runs/<project>/<version>/run_XXX)."""
+    paths = _paths()
+    _require_initialized(paths)
+    config_path = Path(config).expanduser().resolve()
+    if not config_path.exists():
+        console.print(f"[red]Config not found: {config_path}[/red]")
+        raise typer.Exit(1)
+    cfg = ExperimentConfig.from_yaml_text(config_path.read_text(encoding="utf-8"))
+    store = _store(paths)
+    run_id = store.next_run_id(project, version)
+    platform_cfg = load_platform_config(paths)
+    commit = get_git_commit(platform_cfg.platform_repo or _repo_dir())
+    rec = {
+        "run_id": run_id,
+        "project": project,
+        "version": version,
+        "experiment_name": cfg.name,
+        "status": ExperimentStatus.PENDING.value,
+        "target_node": cfg.target.node,
+        "environment": cfg.environment,
+        "seed": cfg.seed,
+        "config_snapshot": cfg.to_yaml_text(),
+        "resources": json.dumps(cfg.resources.model_dump(mode="json")),
+        "submitted_at": now_iso(),
+        "git_commit": commit,
+    }
+    store.add_run(rec)
+    create_run_dirs(paths, project, version, run_id)
+    _write_provenance(paths, rec)
+    store.close()
+    console.print(f"[green]Submitted {project}/{version}/{run_id}[/green] (status PENDING)")
+
+
+@app.command()
+def queue():
+    """List queued experiments."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    runs = store.list_runs(status=[s.value for s in QUEUED_STATUSES])
+    table = Table(title="Queue")
+    for col in ("run_id", "project/version", "experiment", "status", "wait_reason"):
+        table.add_column(col)
+    for r in runs:
+        table.add_row(
+            r["run_id"],
+            f"{r['project']}/{r['version']}",
+            r["experiment_name"] or "",
+            _pretty_status(r["status"]),
+            r.get("wait_reason") or "",
+        )
+    console.print(table)
+    store.close()
+
+
+@app.command()
+def runs(
+    project: Optional[str] = typer.Option(None, "--project"),
+    status_filter: Optional[str] = typer.Option(None, "--status"),
+):
+    """List runs."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    rows = store.list_runs(project=project, status=status_filter)
+    table = Table(title="Runs")
+    for col in ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted"):
+        table.add_column(col)
+    for r in rows:
+        table.add_row(
+            r["run_id"],
+            f"{r['project']}/{r['version']}",
+            r["experiment_name"] or "",
+            _pretty_status(r["status"]),
+            str(r.get("progress") or ""),
+            r.get("environment") or "default",
+            (r.get("submitted_at") or "")[:19],
+        )
+    console.print(table)
+    store.close()
+
+
+@app.command("run-show")
+def run_show(run_id: str):
+    """Show one run record."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    r = store.get_run(run_id)
+    if not r:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    for k in (
+        "run_id", "project", "version", "experiment_name", "status", "target_node",
+        "environment", "seed", "progress", "pid", "python_executable", "submitted_at",
+        "started_at", "finished_at", "error_message", "wait_reason", "git_commit", "prev_run_id",
+    ):
+        if r.get(k) is not None:
+            console.print(f"{k}: {r[k]}")
+    store.close()
+
+
+@app.command()
+def resume(run_id: str):
+    """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    r = store.get_run(run_id)
+    if not r:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    if r["status"] not in (ExperimentStatus.PAUSED.value, ExperimentStatus.RECOVERABLE.value):
+        console.print(
+            f"[red]Only PAUSED/RECOVERABLE runs can be resumed (current: {r['status']}).[/red]"
+        )
+        raise typer.Exit(1)
+    store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None, resume_requested=1)
+    console.print(f"[green]{run_id} queued for resume.[/green]")
+    store.close()
+
+
+@app.command()
+def cancel(run_id: str):
+    """Cancel a run (running ones are paused and marked CANCELLED)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    r = store.get_run(run_id)
+    if not r:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
+    pause_file = paths.run_dir(r["project"], r["version"], run_id) / "logs" / "pause.request"
+    pause_file.write_text(now_iso(), encoding="utf-8")
+    console.print(f"{run_id} cancelled.")
+    store.close()
+
+
+@app.command()
+def retry(
+    run_id: str,
+    config: Optional[str] = typer.Option(None, "--config", "-c", help="replacement config YAML"),
+):
+    """Retry a run as a NEW run (run_XXX); the old run is preserved."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    old = store.get_run(run_id)
+    if not old:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    snapshot = old["config_snapshot"]
+    if config:
+        p = Path(config).expanduser().resolve()
+        if not p.exists():
+            console.print(f"[red]Config not found: {p}[/red]")
+            raise typer.Exit(1)
+        snapshot = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8")).to_yaml_text()
+    new_id = store.next_run_id(old["project"], old["version"])
+    rec = {
+        **old,
+        "run_id": new_id,
+        "status": ExperimentStatus.PENDING.value,
+        "prev_run_id": old["run_id"],
+        "submitted_at": now_iso(),
+        "started_at": None,
+        "finished_at": None,
+        "pid": None,
+        "exit_code": None,
+        "error_message": None,
+        "wait_reason": None,
+        "progress": None,
+        "checkpoint_meta": None,
+        "heartbeat_at": None,
+        "python_executable": None,
+        "evaluation_results": None,
+        "resume_requested": 0,
+        "config_snapshot": snapshot,
+    }
+    store.add_run(rec)
+    create_run_dirs(paths, old["project"], old["version"], new_id)
+    _write_provenance(paths, rec)
+    console.print(f"[green]Retry created {new_id} (previous {run_id} kept as {old['status']}).[/green]")
+    store.close()
+
+
+@app.command()
+def eval(
+    run_id: str,
+    evaluator: Optional[str] = typer.Option(None, "--evaluator"),
+):
+    """Run evaluation scripts for a run (writes runs/.../evaluation/metrics.json)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    r = store.get_run(run_id)
+    if not r:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    cfg = ExperimentConfig.from_yaml_text(r["config_snapshot"])
+    names = [evaluator] if evaluator else (cfg.evaluation or [])
+    if not names:
+        console.print("[yellow]No evaluators configured; pass --evaluator <name>.[/yellow]")
+        raise typer.Exit(1)
+    results = run_evaluations(paths, r, names)
+    store.update_run(run_id, evaluation_results=json.dumps(results, ensure_ascii=False))
+    console.print(
+        f"[green]Evaluation written: {paths.run_dir(r['project'], r['version'], run_id) / 'evaluation' / 'metrics.json'}[/green]"
+    )
+    console.print(json.dumps(results, ensure_ascii=False, indent=2))
+    store.close()
+
+
+@app.command()
+def analyze(
+    run_id: str,
+    script: Optional[str] = typer.Option(None, "--script"),
+):
+    """Run analysis scripts for a run (writes runs/.../analysis/)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    r = store.get_run(run_id)
+    if not r:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    cfg = ExperimentConfig.from_yaml_text(r["config_snapshot"])
+    names = [script] if script else (cfg.analysis or [])
+    if not names:
+        console.print("[yellow]No analysis scripts configured; pass --script <name>.[/yellow]")
+        raise typer.Exit(1)
+    summary = run_analysis(paths, r, names)
+    console.print(
+        f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"
+    )
+    console.print(json.dumps(summary, ensure_ascii=False, indent=2))
+    store.close()
+
+
+@app.command()
+def version():
+    """Show platform version."""
+    console.print(f"REXP {__version__}")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
+
