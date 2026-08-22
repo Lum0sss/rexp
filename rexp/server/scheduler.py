@@ -28,8 +28,8 @@ from rexp.core.states import (
     PlatformStatus,
 )
 from rexp.core.storage import create_run_dirs
-from rexp.evaluation.base import run_evaluations
-from rexp.node import local as node_local
+from rexp.server.evaluation import run_evaluations
+from rexp.server import node as node_local
 
 
 _conda_cache: dict[str, str] = {}
@@ -370,7 +370,7 @@ class Scheduler:
         cmd = [
             python_exe,
             "-m",
-            "rexp.runner.runner",
+            "rexp.server.runner",
             "--root",
             str(self.paths.root),
             "--run-id",

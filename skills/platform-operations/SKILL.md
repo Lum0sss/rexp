@@ -13,6 +13,10 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 职责边界：Node / Scheduler / Queue / Run 生命周期 / Checkpoint / Storage / Provenance。
 科研逻辑（实验、评测、分析）在 Research Project 里，平台核心不绑定模型或研究方向。
 
+代码分层：`rexp/core`（共享）、`rexp/models` / `rexp/datasets`（共享适配器）、
+`rexp/server`（服务端：调度/运行/API）、`rexp/client`（客户端库与离线工具）、
+`rexp/cli`（lab 命令）。业务逻辑集中在 `rexp.server.services`。
+
 ## 2. 关键概念
 
 - **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。解析优先级：
@@ -42,6 +46,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab agent-kit export [--out PATH]`：导出离线 Agent Kit（Skill + 平台事实 +
   模板 + 说明书），供另一台电脑上的 Agent 离线设计实验。
 - `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
+- `lab server [--host 127.0.0.1] [--port 8765]`：启动服务端（调度器 + HTTP API），
+  供客户端通过 `/api/v1/*` 下发任务；客户端库见 `rexp.client.PlatformClient`。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 

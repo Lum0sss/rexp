@@ -3,7 +3,7 @@
 Every experiment must implement the Experiment class with these lifecycle hooks:
     setup(ctx) / run(ctx) / resume(ctx, checkpoint) / finalize(ctx) / cleanup(ctx)
 
-ctx (rexp.runner.runner.ExperimentContext) provides:
+ctx (rexp.server.runner.ExperimentContext) provides:
     ctx.logger            -> logger (also written to logs/experiment.log)
     ctx.heartbeat()       -> platform liveness signal
     ctx.checkpoint(progress, payload) -> atomic checkpoint + optional graceful pause

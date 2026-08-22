@@ -70,7 +70,7 @@ class PlatformTestCase(unittest.TestCase):
     def start_scheduler(self):
         from rexp.core.paths import Paths
         from rexp.core.state_store import StateStore
-        from rexp.scheduler.scheduler import Scheduler
+        from rexp.server.scheduler import Scheduler
 
         self._sched_store = StateStore(Paths(self.root))
         self.sched = Scheduler(Paths(self.root), self._sched_store)

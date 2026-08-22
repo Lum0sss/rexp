@@ -53,6 +53,8 @@ python lab.py stop
 - **可恢复**：checkpoint 原子写入 + 校验和 + manifest；断电后重启自动标记 RECOVERABLE，可续跑。
 - **不污染**：所有运行产物进入 `runs/<project>/<version>/<run_id>/`，禁止写入 research/ 或仓库根目录。
 
+服务端一键部署：`python lab.py server`（调度器 + HTTP API，`/api/v1/*`）；客户端见 `rexp.client`。
+
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
 Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)

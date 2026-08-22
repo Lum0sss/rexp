@@ -3,15 +3,20 @@
 ## 分层
 
 ```
-CLI (lab)  ──►  Application Service (scheduler / submit / eval / analyze)
-                   │
-                   ├── State Store (SQLite, PLATFORM_ROOT/.platform/state.db)
-                   ├── Storage (PLATFORM_ROOT/{research,runs,models_store,datasets_store,cache,tmp})
-                   └── Runner (子进程，使用实验指定的 Python 环境)
-                         └── research/<project>/<version>/experiment/experiment.py
+clients: lab CLI │ HTTP client (rexp.client) │ 离线 Agent Kit（另一台电脑）
+                │
+                ▼
+rexp/server ── Application Service（rexp.server.services）
+   ├── Scheduler / Runner / Node / Plugins / Evaluation / Analysis
+   ├── HTTP API（rexp.server.api，stdlib，/api/v1/*）
+   └── State Store (SQLite) + Storage (PLATFORM_ROOT/...)
+                │
+                └── research/<project>/<version>/experiment/experiment.py
 ```
 
-CLI 只做参数解析，业务逻辑全部在 Application Service 层，未来 UI / Remote API 直接复用这一层。
+CLI 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Service；未来客户端只需
+对接 `rexp.client` 与 `/api/v1/*`，无需改动核心。共享的 `rexp.core`、`rexp.models`、
+`rexp.datasets` 被服务端与实验代码复用。
 
 ## 核心概念
 

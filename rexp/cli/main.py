@@ -16,7 +16,8 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from rexp.analysis.base import run_analysis
+from rexp.server.analysis import run_analysis
+from rexp.server.services import platform_facts, probe_env_cache, submit_run
 from rexp.core.config import (
     init_platform,
     load_nodes_config,
@@ -29,8 +30,8 @@ from rexp.core.schemas import ExperimentConfig, NodeEnvironment
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import QUEUED_STATUSES, ExperimentStatus, PlatformStatus
 from rexp.core.storage import create_run_dirs
-from rexp.evaluation.base import run_evaluations
-from rexp.node import local as node_local
+from rexp.server.evaluation import run_evaluations
+from rexp.server import node as node_local
 from rexp.version import __version__
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
@@ -101,86 +102,6 @@ def _write_provenance(paths: Paths, rec: dict) -> None:
     write_run_provenance(paths, rec, None, environment_snapshot())
 
 
-def _probe_env_cache(store, node_cfg, name: str) -> None:
-    """Refresh env detection when the cache is missing or stale (>5 min)."""
-    from datetime import datetime, timezone as dt_timezone
-
-    from rexp.core.provenance import environment_snapshot
-    from rexp.scheduler.scheduler import resolve_env_python
-
-    cache = store.get_env_cache(name)
-    stale = True
-    if cache and cache.get("detected_at"):
-        try:
-            age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
-            stale = age >= 300
-        except (ValueError, TypeError):
-            stale = True
-    if not stale:
-        return
-    py = resolve_env_python(node_cfg, name)
-    if not py:
-        return
-    try:
-        info = environment_snapshot(py)
-        store.set_env_cache(
-            name,
-            python=py,
-            python_version=info.get("python"),
-            torch=info.get("torch"),
-            cuda=info.get("cuda"),
-            cuda_available=int(bool(info.get("cuda_available"))),
-        )
-    except Exception:
-        pass
-
-
-def _platform_facts(paths: Paths, store, cfg, node_cfg) -> dict:
-    """Build the stable platform-facts dict (hardware + environments + schedule)."""
-    for name in node_cfg.environments:
-        _probe_env_cache(store, node_cfg, name)
-    det = node_local.detect_local_node(cfg.platform_version)
-    envs = []
-    for name, env in node_cfg.environments.items():
-        cache = store.get_env_cache(name) or {}
-        envs.append({
-            "name": name,
-            "conda_env": env.conda_env,
-            "python": cache.get("python") or env.python,
-            "torch": cache.get("torch"),
-            "cuda": cache.get("cuda"),
-            "cuda_available": bool(cache.get("cuda_available")),
-            "description": env.description,
-        })
-    return {
-        "schema_version": "0.1",
-        "platform_version": __version__,
-        "platform_root": str(paths.root),
-        "node_id": cfg.node_id,
-        "timezone": cfg.timezone,
-        "node": {
-            "hostname": det.get("hostname"),
-            "os": det.get("os"),
-            "cpu_cores": det.get("cpu_cores"),
-            "ram_gb": det.get("ram_gb"),
-            "gpu_name": det.get("gpu_name"),
-            "gpu_count": det.get("gpu_count"),
-            "gpu_vram_mb": det.get("gpu_vram_mb"),
-            "gpu_driver": det.get("gpu_driver"),
-            "cuda": det.get("cuda"),
-            "torch": det.get("torch"),
-            "python": det.get("python"),
-        },
-        "schedule": {
-            "enabled": node_cfg.schedule.enabled,
-            "timezone": node_cfg.schedule.timezone,
-            "latest_run_time": node_cfg.schedule.latest_run_time,
-            "pause_before_minutes": node_cfg.schedule.pause_before_minutes,
-        },
-        "environments": envs,
-    }
-
-
 @platform_app.command("info")
 def platform_info(
     json_output: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
@@ -188,11 +109,7 @@ def platform_info(
     """Show platform facts: node hardware, environments, schedule (stable schema for agents)."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    cfg = load_platform_config(paths)
-    node_cfg = load_nodes_config(paths)
-    facts = _platform_facts(paths, store, cfg, node_cfg)
-    store.close()
+    facts = platform_facts(paths)
     if json_output:
         console.print(json.dumps(facts, ensure_ascii=False, indent=2))
         return
@@ -212,7 +129,7 @@ def platform_info(
     table = Table(title="Environments")
     for col in ("name", "conda_env", "python", "torch", "cuda", "cuda_available"):
         table.add_column(col, overflow="fold" if col == "python" else "ellipsis")
-    for e in envs:
+    for e in facts["environments"]:
         table.add_row(
             e["name"],
             e["conda_env"] or "",
@@ -277,11 +194,7 @@ def agent_kit_export(
    """Export a self-contained offline kit: skills + platform facts + templates + manual."""
    paths = _paths()
    _require_initialized(paths)
-   store = _store(paths)
-   cfg = load_platform_config(paths)
-   node_cfg = load_nodes_config(paths)
-   facts = _platform_facts(paths, store, cfg, node_cfg)
-   store.close()
+   facts = platform_facts(paths)
 
    out_dir = Path(out).expanduser().resolve() if out else paths.root / "agent-kit"
    repo = _repo_dir()
@@ -408,8 +321,8 @@ def start():
     if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"):
         console.print(f"[red]Platform already running ({state.get('status')}). Use `lab stop` first.[/red]")
         raise typer.Exit(1)
-    from rexp.plugins.registry import discover_plugins
-    from rexp.scheduler.scheduler import Scheduler
+    from rexp.server.plugins import discover_plugins
+    from rexp.server.scheduler import Scheduler
 
     sched = Scheduler(paths, store, plugins=discover_plugins(paths))
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
@@ -506,7 +419,7 @@ def node_env_add(
     node_cfg = load_nodes_config(paths)
     env = NodeEnvironment(name=name, conda_env=conda_env, python=python, description=description)
     if conda_env and not python:
-        from rexp.scheduler.scheduler import resolve_conda_python
+        from rexp.server.scheduler import resolve_conda_python
 
         resolved = resolve_conda_python(conda_env)
         if resolved:
@@ -532,7 +445,7 @@ def node_env_list():
     store = _store(paths)
     node_cfg = load_nodes_config(paths)
     for name in node_cfg.environments:
-        _probe_env_cache(store, node_cfg, name)
+        probe_env_cache(store, node_cfg, name)
     table = Table(title="Node environments")
     for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
         table.add_column(col, overflow="fold" if col == "Python" else "ellipsis")
@@ -570,7 +483,7 @@ def node_env_install_deps(
     research: bool = typer.Option(False, "--research", help="also install research deps (transformers etc.)"),
 ):
     """Install the platform runtime dependencies into an experiment environment."""
-    from rexp.scheduler.scheduler import resolve_conda_python
+    from rexp.server.scheduler import resolve_conda_python
 
     paths = _paths()
     _require_initialized(paths)
@@ -683,9 +596,10 @@ def submit(
     paths = _paths()
     _require_initialized(paths)
     config_path = Path(config).expanduser().resolve()
-    if not config_path.exists():
-        console.print(f"[red]Config not found: {config_path}[/red]")
-        console.print(f"Platform root is: {paths.root}")
+    try:
+        rec = submit_run(paths, project, version, str(config_path))
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
         expected = paths.project_dir(project, version) / "configs"
         if expected.exists():
             console.print(f"Configs available under {expected}:")
@@ -693,46 +607,17 @@ def submit(
                 console.print(f"  {name}")
         else:
             console.print(
-                f"No project directory at {expected}. "
                 f"Run `lab project create {project} --version {version}` first."
             )
         raise typer.Exit(1)
-    project_dir = paths.project_dir(project, version)
-    if not project_dir.exists():
+    except Exception as exc:
         console.print(
-            f"[red]Project directory not found: {project_dir}[/red]\n"
-            f"Run `lab project create {project} --version {version}` first."
+            f"[red]Invalid config or submit failed: {type(exc).__name__}: {exc}[/red]"
         )
         raise typer.Exit(1)
-    try:
-        cfg = ExperimentConfig.from_yaml_text(config_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        console.print(f"[red]Invalid experiment config: {config_path}[/red]")
-        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
-        raise typer.Exit(1)
-    store = _store(paths)
-    run_id = store.next_run_id(project, version)
-    platform_cfg = load_platform_config(paths)
-    commit = get_git_commit(platform_cfg.platform_repo or _repo_dir())
-    rec = {
-        "run_id": run_id,
-        "project": project,
-        "version": version,
-        "experiment_name": cfg.name,
-        "status": ExperimentStatus.PENDING.value,
-        "target_node": cfg.target.node,
-        "environment": cfg.environment,
-        "seed": cfg.seed,
-        "config_snapshot": cfg.to_yaml_text(),
-        "resources": json.dumps(cfg.resources.model_dump(mode="json")),
-        "submitted_at": now_iso(),
-        "git_commit": commit,
-    }
-    store.add_run(rec)
-    create_run_dirs(paths, project, version, run_id)
-    _write_provenance(paths, rec)
-    store.close()
-    console.print(f"[green]Submitted {project}/{version}/{run_id}[/green] (status PENDING)")
+    console.print(
+        f"[green]Submitted {project}/{version}/{rec['run_id']}[/green] (status PENDING)"
+    )
 
 
 @app.command()
@@ -972,6 +857,40 @@ def analyze(
     )
     console.print(json.dumps(summary, ensure_ascii=False, indent=2))
     store.close()
+
+
+@app.command()
+def server(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8765, "--port"),
+):
+    """Run the experiment server: scheduler + HTTP API (Ctrl+C to stop)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    from rexp.server.api import PlatformApiServer
+    from rexp.server.plugins import discover_plugins
+    from rexp.server.scheduler import Scheduler
+
+    sched = Scheduler(paths, store, plugins=discover_plugins(paths))
+    api = PlatformApiServer(paths, store, sched)
+    api.start(host=host, port=port)
+    console.print(
+        f"[green]Server running: http://{host}:{port} (scheduler active). Ctrl+C to stop.[/green]"
+    )
+    console.print(
+        "API: /api/v1/platform/info  /api/v1/runs  /api/v1/runs/<id>  "
+        "POST /api/v1/runs  POST /api/v1/control/stop"
+    )
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        api.stop()
+        store.close()
+    console.print("Server stopped.")
 
 
 @app.command()
