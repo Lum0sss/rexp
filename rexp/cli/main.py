@@ -47,6 +47,9 @@ app.add_typer(project_app, name="project")
 run_app = typer.Typer(help="Run management: show / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
 
+platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
+app.add_typer(platform_app, name="platform")
+
 
 def _paths(root: Optional[str] = None) -> Paths:
     try:
@@ -93,6 +96,125 @@ def _pretty_status(status: str) -> str:
 
 def _write_provenance(paths: Paths, rec: dict) -> None:
     write_run_provenance(paths, rec, None, environment_snapshot())
+
+
+def _probe_env_cache(store, node_cfg, name: str) -> None:
+    """Refresh env detection when the cache is missing or stale (>5 min)."""
+    from datetime import datetime, timezone as dt_timezone
+
+    from rexp.core.provenance import environment_snapshot
+    from rexp.scheduler.scheduler import resolve_env_python
+
+    cache = store.get_env_cache(name)
+    stale = True
+    if cache and cache.get("detected_at"):
+        try:
+            age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
+            stale = age >= 300
+        except (ValueError, TypeError):
+            stale = True
+    if not stale:
+        return
+    py = resolve_env_python(node_cfg, name)
+    if not py:
+        return
+    try:
+        info = environment_snapshot(py)
+        store.set_env_cache(
+            name,
+            python=py,
+            python_version=info.get("python"),
+            torch=info.get("torch"),
+            cuda=info.get("cuda"),
+            cuda_available=int(bool(info.get("cuda_available"))),
+        )
+    except Exception:
+        pass
+
+
+@platform_app.command("info")
+def platform_info(
+    json_output: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+):
+    """Show platform facts: node hardware, environments, schedule (stable schema for agents)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    cfg = load_platform_config(paths)
+    node_cfg = load_nodes_config(paths)
+    for name in node_cfg.environments:
+        _probe_env_cache(store, node_cfg, name)
+    det = node_local.detect_local_node(cfg.platform_version)
+    envs = []
+    for name, env in node_cfg.environments.items():
+        cache = store.get_env_cache(name) or {}
+        envs.append({
+            "name": name,
+            "conda_env": env.conda_env,
+            "python": cache.get("python") or env.python,
+            "torch": cache.get("torch"),
+            "cuda": cache.get("cuda"),
+            "cuda_available": bool(cache.get("cuda_available")),
+            "description": env.description,
+        })
+    facts = {
+        "schema_version": "0.1",
+        "platform_version": __version__,
+        "platform_root": str(paths.root),
+        "node_id": cfg.node_id,
+        "timezone": cfg.timezone,
+        "node": {
+            "hostname": det.get("hostname"),
+            "os": det.get("os"),
+            "cpu_cores": det.get("cpu_cores"),
+            "ram_gb": det.get("ram_gb"),
+            "gpu_name": det.get("gpu_name"),
+            "gpu_count": det.get("gpu_count"),
+            "gpu_vram_mb": det.get("gpu_vram_mb"),
+            "gpu_driver": det.get("gpu_driver"),
+            "cuda": det.get("cuda"),
+            "torch": det.get("torch"),
+            "python": det.get("python"),
+        },
+        "schedule": {
+            "enabled": node_cfg.schedule.enabled,
+            "timezone": node_cfg.schedule.timezone,
+            "latest_run_time": node_cfg.schedule.latest_run_time,
+            "pause_before_minutes": node_cfg.schedule.pause_before_minutes,
+        },
+        "environments": envs,
+    }
+    store.close()
+    if json_output:
+        console.print(json.dumps(facts, ensure_ascii=False, indent=2))
+        return
+    console.print(f"Platform: REXP {facts['platform_version']}  root: {facts['platform_root']}")
+    console.print(f"Node: {facts['node_id']}  tz: {facts['timezone']}")
+    n = facts["node"]
+    console.print(
+        f"Hardware: GPU {n['gpu_name'] or 'none'} x{n['gpu_count'] or 0} "
+        f"({n['gpu_vram_mb'] or 0}MB) | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB | "
+        f"torch {n['torch'] or '-'} | cuda {n['cuda'] or '-'}"
+    )
+    s = facts["schedule"]
+    console.print(
+        f"Schedule: enabled={s['enabled']} latest_run_time={s['latest_run_time']} "
+        f"pause_before={s['pause_before_minutes']}min"
+    )
+    table = Table(title="Environments")
+    for col in ("name", "conda_env", "python", "torch", "cuda", "cuda_available"):
+        table.add_column(col, overflow="fold" if col == "python" else "ellipsis")
+    for e in envs:
+        table.add_row(
+            e["name"],
+            e["conda_env"] or "",
+            e["python"] or "",
+            str(e["torch"] or "?"),
+            str(e["cuda"] or "?"),
+            str(e["cuda_available"]),
+        )
+    console.print(table)
+    console.print("Tip: agents should use `lab platform info --json` before designing experiments.")
 
 
 @app.command()
@@ -285,49 +407,35 @@ def node_env_add(
     paths = _paths()
     _require_initialized(paths)
     node_cfg = load_nodes_config(paths)
-    node_cfg.environments[name] = NodeEnvironment(
-        name=name, conda_env=conda_env, python=python, description=description
-    )
+    env = NodeEnvironment(name=name, conda_env=conda_env, python=python, description=description)
+    if conda_env and not python:
+        from rexp.scheduler.scheduler import resolve_conda_python
+
+        resolved = resolve_conda_python(conda_env)
+        if resolved:
+            env.python = resolved
+            console.print(f"[green]Environment '{name}' registered (python: {resolved}).[/green]")
+        else:
+            console.print(
+                f"[yellow]Environment '{name}' registered, but conda env '{conda_env}' could not be "
+                f"resolved in this shell. Run from a conda-activated terminal, or re-add with "
+                f"--python <path>.[/yellow]"
+            )
+    else:
+        console.print(f"[green]Environment '{name}' registered.[/green]")
+    node_cfg.environments[name] = env
     save_nodes_config(paths, node_cfg)
-    console.print(f"[green]Environment '{name}' registered.[/green]")
 
 
 @env_app.command("list")
 def node_env_list():
     """List registered environments; probe them live when the cache is missing/stale."""
-    from datetime import datetime, timezone as dt_timezone
-
-    from rexp.core.provenance import environment_snapshot
-    from rexp.scheduler.scheduler import resolve_env_python
-
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
     node_cfg = load_nodes_config(paths)
-    for name, env in node_cfg.environments.items():
-        cache = store.get_env_cache(name)
-        stale = True
-        if cache and cache.get("detected_at"):
-            try:
-                age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
-                stale = age >= 300
-            except (ValueError, TypeError):
-                stale = True
-        if stale:
-            py = resolve_env_python(node_cfg, name)
-            if py:
-                try:
-                    info = environment_snapshot(py)
-                    store.set_env_cache(
-                        name,
-                        python=py,
-                        python_version=info.get("python"),
-                        torch=info.get("torch"),
-                        cuda=info.get("cuda"),
-                        cuda_available=int(bool(info.get("cuda_available"))),
-                    )
-                except Exception:
-                    pass
+    for name in node_cfg.environments:
+        _probe_env_cache(store, node_cfg, name)
     table = Table(title="Node environments")
     for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
         table.add_column(col, overflow="fold" if col == "Python" else "ellipsis")

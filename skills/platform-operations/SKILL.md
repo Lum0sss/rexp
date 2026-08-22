@@ -37,6 +37,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 - `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
 - `lab doctor`：环境体检（Python/Git/Conda/PyTorch/GPU/根目录/已注册环境）。
+- `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
+  `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
 - `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
@@ -82,6 +84,15 @@ python lab.py project create my_idea --version v1 --domain dlm
 python lab.py submit my_idea v1 --config <root>\research\my_idea\v1\configs\smoke.yaml
 python lab.py start            # 前台运行；另开终端用 status/queue 查看
 ```
+
+### Agent 设计实验前
+
+```bash
+python lab.py platform info --json
+```
+
+把返回的 GPU/显存/环境/CUDA/调度窗口事实交给实验设计 Skill；
+环境变化无需改 Skill，事实每次实时获取。
 
 ### 断电/异常恢复
 

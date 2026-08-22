@@ -3,6 +3,34 @@
 本 Skill 供科研 AI Agent 使用：把用户的科研 Idea 变成规范的 Research Project、
 Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录与资源纪律。
 
+## 0. 设计前必读：获取平台事实（必须）
+
+设计 config 之前，先获取平台当前的事实（硬件/环境/CUDA/调度窗口），
+不要凭空假设 GPU、显存或环境名：
+
+```bash
+python lab.py platform info --json   # 结构化的平台事实
+```
+
+返回的关键字段（schema_version 0.1）：
+
+- `node.gpu_count` / `node.gpu_vram_mb`：GPU 数量与单卡显存
+- `node.cuda` / `node.torch`：平台自身环境的 CUDA/torch
+- `environments[]`：节点上已注册的实验环境（name / python / torch / cuda /
+  cuda_available / conda_env / description）
+- `schedule.latest_run_time` / `pause_before_minutes`：最晚运行时间与提前暂停分钟数
+
+据此决策：
+
+1. `environment:` 只能填 `environments[].name` 中的名字；省略 = `default`。
+2. `resources.gpu_count` 与 `min_vram_gb` 不得超过 `node.gpu_count` 与
+   `node.gpu_vram_mb/1024`；`cuda_available=false` 的环境不能声明 `gpu_count>0`。
+3. `estimated_minutes` 必须满足：now + estimated_minutes <= latest_run_time
+   （并预留 pause_before_minutes），否则调度器会 `WAITING_FOR_SCHEDULE`。
+4. 显存预算：模型权重 + batch×seq×dtype + KV/attention buffer < 单卡显存。
+
+未来客户端/服务端模式下，同一 JSON schema 改由服务端提供，本 Skill 无需改动。
+
 ## 1. 工作流
 
 1. 理解 Research Question，明确 Hypothesis。
@@ -69,7 +97,7 @@ ctx 提供：
 
 ## 5. Config 要点
 
-- `environment:` 选择节点上的实验环境；省略则用 `default`。
+- `environment:` 选择节点上的实验环境（见 §0 事实），省略则用 `default`。
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
   `estimated_minutes` 影响 23:00 调度窗口判断。

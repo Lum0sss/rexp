@@ -35,11 +35,29 @@ from rexp.node import local as node_local
 _conda_cache: dict[str, str] = {}
 
 
+def _find_conda_exe():
+    """Locate a conda executable: CONDA_EXE > PATH > sys.prefix."""
+    exe = os.environ.get("CONDA_EXE")
+    if exe:
+        return exe
+    exe = shutil.which("conda")
+    if exe:
+        return exe
+    for candidate in (
+        Path(sys.prefix) / "Scripts" / "conda.exe",
+        Path(sys.prefix) / "Scripts" / "conda",
+        Path(sys.prefix) / "bin" / "conda",
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
 def resolve_conda_python(env_name: str) -> Optional[str]:
     """Resolve a conda env name to its python executable (cached on success)."""
     if env_name in _conda_cache:
         return _conda_cache[env_name]
-    conda_exe = os.environ.get("CONDA_EXE") or shutil.which("conda")
+    conda_exe = _find_conda_exe()
     if not conda_exe:
         return None
     try:

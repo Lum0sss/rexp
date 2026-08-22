@@ -16,6 +16,7 @@
 - [x] Model / Dataset / Evaluation / Plugin 接口与注册表
 - [x] Git provenance（platform_git_commit / config snapshot / environment）
 - [x] Experiment Authoring Skill（skills/experiment-authoring/SKILL.md）
+- [x] 平台事实接口 `lab platform info --json`（稳定 schema；未来客户端/服务端复用同一接口）
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /
       restart / schedule block / auto pause / retry / target_node / resource mismatch /
@@ -25,6 +26,8 @@
 ## 下一阶段（v0.2，待用户确认）
 
 - [ ] MacBook Controller / Remote API（Application Service 已按此分层，CLI 不直连底层）
+- [ ] 客户端/服务端模式：`lab platform info` 同一 JSON schema 改由服务端提供，
+      客户端代理给 Agent 获取平台事实
 - [ ] 多 Node（每 Node 独立实例，仓库间同步解耦）
 - [ ] LLaDA / Dream 真实权重接入与 KV 分析 demo 完整跑通（需要 CUDA 环境）
 - [ ] Storage 插件（NAS / SSH / 远程同步，失败不影响实验）

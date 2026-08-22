@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-from tests.helpers import PlatformTestCase
+from tests.helpers import PlatformTestCase, find_conda_exe
 
 DREAM_PY = Path("D:/conda/envs/dream/python.exe")
 
@@ -30,6 +31,11 @@ class TestEnvSelection(PlatformTestCase):
     def test_experiment_uses_selected_env(self):
         if not _dream_ready():
             self.skipTest("dream conda env is not ready (missing deps)")
+        conda = find_conda_exe()
+        if conda:
+            os.environ["CONDA_EXE"] = conda
+        else:
+            self.skipTest("no conda executable found for this test")
         self.create_project()
         self.run_cli("node", "env", "add", "dream-env", "--conda-env", "dream")
         cfg = self.write_config(
