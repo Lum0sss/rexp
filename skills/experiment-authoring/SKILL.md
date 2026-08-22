@@ -31,6 +31,10 @@ python lab.py platform info --json   # 结构化的平台事实
 
 未来客户端/服务端模式下，同一 JSON schema 改由服务端提供，本 Skill 无需改动。
 
+项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
+`<version>/facts/`），或测试内调用 `lab platform info --json`；不要依赖 Agent Kit
+的目录结构（部署到平台根目录后 kit 布局不成立）。
+
 ## 1. 工作流
 
 1. 理解 Research Question，明确 Hypothesis。
@@ -49,6 +53,7 @@ research/<project>/<version>/
 ├── evaluation/   kv_error.py / accuracy.py   ← 文件名必须与 config 的 evaluation: 列表同名
 ├── analysis/     analyze.py / plots.py       ← 文件名必须与 config 的 analysis: 列表同名
 ├── configs/      smoke.yaml / small.yaml / full.yaml
+├── data/         项目专属数据集（如 diagnostic_prompts.jsonl），可选
 ├── tests/        test_experiment.py
 └── README.md     必须记录 Research Question / Hypothesis / Method / Baseline /
                   Variables / Metrics / Expected Result / Current Result /
