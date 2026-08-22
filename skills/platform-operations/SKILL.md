@@ -39,6 +39,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab doctor`：环境体检（Python/Git/Conda/PyTorch/GPU/根目录/已注册环境）。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
+- `lab agent-kit export [--out PATH]`：导出离线 Agent Kit（Skill + 平台事实 +
+  模板 + 说明书），供另一台电脑上的 Agent 离线设计实验。
 - `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。

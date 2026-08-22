@@ -69,18 +69,12 @@ class TestSchedulerChecks(PlatformTestCase):
             self.stop_scheduler()
 
     def test_auto_pause_at_window_cutoff(self):
-        # cutoff = latest_run_time - pause_before; choose latest 40 min in the
-        # future and pause_before 60 min -> cutoff is already in the past.
+        # Deterministic: let the run start with no schedule, then enable a
+        # schedule whose pause cutoff is already in the past. The scheduler
+        # reloads nodes.yaml every tick, so the running experiment gets paused.
         import datetime
 
-        now = datetime.datetime.now()
-        latest = (now + datetime.timedelta(minutes=40)).strftime("%H:%M")
         self.create_project()
-        self.run_cli(
-            "node", "schedule-set", "--enabled",
-            "--latest-run-time", latest,
-            "--pause-before-minutes", "60",
-        )
         cfg = self.write_config(
             "p1", "v1", "smoke",
             **{"experiment.generation.total_samples": 500,
@@ -89,6 +83,14 @@ class TestSchedulerChecks(PlatformTestCase):
         run_id = self.submit(config_path=cfg)
         self.start_scheduler()
         try:
+            self.wait_running_progress(run_id, 10)
+            now = datetime.datetime.now()
+            latest = (now - datetime.timedelta(minutes=20)).strftime("%H:%M")
+            self.run_cli(
+                "node", "schedule-set", "--enabled",
+                "--latest-run-time", latest,
+                "--pause-before-minutes", "60",
+            )
             self.wait_status(run_id, {"PAUSED"}, timeout=90)
         finally:
             self.stop_scheduler()

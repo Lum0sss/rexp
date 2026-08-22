@@ -50,6 +50,9 @@ app.add_typer(run_app, name="run")
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
 
+agent_kit_app = typer.Typer(help="Offline agent kit: export / (future) import.", no_args_is_help=True)
+app.add_typer(agent_kit_app, name="agent-kit")
+
 
 def _paths(root: Optional[str] = None) -> Paths:
     try:
@@ -132,16 +135,8 @@ def _probe_env_cache(store, node_cfg, name: str) -> None:
         pass
 
 
-@platform_app.command("info")
-def platform_info(
-    json_output: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
-):
-    """Show platform facts: node hardware, environments, schedule (stable schema for agents)."""
-    paths = _paths()
-    _require_initialized(paths)
-    store = _store(paths)
-    cfg = load_platform_config(paths)
-    node_cfg = load_nodes_config(paths)
+def _platform_facts(paths: Paths, store, cfg, node_cfg) -> dict:
+    """Build the stable platform-facts dict (hardware + environments + schedule)."""
     for name in node_cfg.environments:
         _probe_env_cache(store, node_cfg, name)
     det = node_local.detect_local_node(cfg.platform_version)
@@ -157,7 +152,7 @@ def platform_info(
             "cuda_available": bool(cache.get("cuda_available")),
             "description": env.description,
         })
-    facts = {
+    return {
         "schema_version": "0.1",
         "platform_version": __version__,
         "platform_root": str(paths.root),
@@ -184,6 +179,19 @@ def platform_info(
         },
         "environments": envs,
     }
+
+
+@platform_app.command("info")
+def platform_info(
+    json_output: bool = typer.Option(False, "--json", help="machine-readable JSON output"),
+):
+    """Show platform facts: node hardware, environments, schedule (stable schema for agents)."""
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    cfg = load_platform_config(paths)
+    node_cfg = load_nodes_config(paths)
+    facts = _platform_facts(paths, store, cfg, node_cfg)
     store.close()
     if json_output:
         console.print(json.dumps(facts, ensure_ascii=False, indent=2))
@@ -217,6 +225,87 @@ def platform_info(
     console.print("Tip: agents should use `lab platform info --json` before designing experiments.")
 
 
+KIT_README = r"""# REXP Agent Kit（离线版）
+
+这是一个自包含的离线工具包，供**另一台电脑上的 Agent** 设计实验和编写测试脚本使用。
+平台机与远端机之间不需要网络：把本文件夹整体拷过去即可。
+
+## 目录
+
+- `skills/`：Agent 必须完整阅读的两个 Skill
+ - `experiment-authoring/SKILL.md`：设计实验的规范（**第 0 节"获取平台事实"最重要**）
+ - `platform-operations/SKILL.md`：平台命令与操作规范
+- `facts/platform_facts.json`：平台当前事实快照（硬件/环境/CUDA/调度窗口）。
+ 远端没有平台时，把它当作 `lab platform info --json` 的输出使用。
+- `facts/schemas.md`：实验配置 schema 说明。
+- `templates/`：项目模板（default / dlm_kv_staleness），按此结构生成项目。
+- `docs/使用说明书.md`：完整平台说明书（人类阅读）。
+
+## 远端 Agent 工作流
+
+1. 完整阅读 `skills/experiment-authoring/SKILL.md`（尤其 §0）与
+  `skills/platform-operations/SKILL.md`。
+2. 读取 `facts/platform_facts.json`，按其中的 GPU/显存/环境/CUDA/调度窗口设计
+  `environment` / `resources` / `estimated_minutes`。
+3. 按 `templates/default/` 的结构生成研究项目：
+  `research/<project>/<version>/`，内含 experiment/、evaluation/、analysis/、
+  configs/（smoke.yaml 必须）、tests/、README.md。
+4. 测试脚本放 `tests/test_experiment.py`（unittest 风格即可，运行时 `python -m unittest`）。
+5. 把生成的项目目录**原样拷回**平台机的 `PLATFORM_ROOT/research/` 下。
+
+## 平台机收到后
+
+```bash
+python lab.py submit <project> <version> --config <root>\research\<project>\<version>\configs\smoke.yaml
+python lab.py start
+```
+
+## 事实过期
+
+硬件/环境/调度变化后，在平台机重新导出：
+
+```bash
+python lab.py agent-kit export
+```
+"""
+
+
+@agent_kit_app.command("export")
+def agent_kit_export(
+   out: Optional[str] = typer.Option(None, "--out", "-o", help="output directory (default: PLATFORM_ROOT/agent-kit)"),
+):
+   """Export a self-contained offline kit: skills + platform facts + templates + manual."""
+   paths = _paths()
+   _require_initialized(paths)
+   store = _store(paths)
+   cfg = load_platform_config(paths)
+   node_cfg = load_nodes_config(paths)
+   facts = _platform_facts(paths, store, cfg, node_cfg)
+   store.close()
+
+   out_dir = Path(out).expanduser().resolve() if out else paths.root / "agent-kit"
+   repo = _repo_dir()
+   targets = {
+       "skills/experiment-authoring": repo / "skills" / "experiment-authoring" / "SKILL.md",
+       "skills/platform-operations": repo / "skills" / "platform-operations" / "SKILL.md",
+       "facts": repo / "docs" / "schemas.md",
+       "docs": repo / "docs" / "使用说明书.md",
+   }
+   for sub, src in targets.items():
+       dest = out_dir / sub
+       dest.mkdir(parents=True, exist_ok=True)
+       shutil.copy2(src, dest / src.name)
+   shutil.copytree(repo / "rexp" / "cli" / "templates", out_dir / "templates", dirs_exist_ok=True)
+   facts_file = out_dir / "facts" / "platform_facts.json"
+   facts_file.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
+   (out_dir / "README.md").write_text(KIT_README, encoding="utf-8")
+   console.print(f"[green]Agent kit exported to {out_dir}[/green]")
+   console.print(f"  skills: {out_dir / 'skills'}")
+   console.print(f"  facts:  {facts_file}")
+   console.print(f"  templates: {out_dir / 'templates'}")
+   console.print("Copy the whole folder to the remote machine; regenerate with `lab agent-kit export` when facts change.")
+
+
 @app.command()
 def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
@@ -235,6 +324,14 @@ def init(
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
+    from rexp.core.paths import read_user_config_root
+
+    current_root = read_user_config_root()
+    if current_root and current_root != resolved:
+        console.print(
+            f"[yellow]Note: the saved platform root is {current_root}; "
+            f"initializing here will switch it to {resolved}.[/yellow]"
+        )
     commit = get_git_commit(_repo_dir())
     try:
         paths = init_platform(resolved, node_id=node_id, git_commit=commit, repo_dir=str(_repo_dir()))
