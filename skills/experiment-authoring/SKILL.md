@@ -18,8 +18,8 @@ Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录�
 ```
 research/<project>/<version>/
 ├── experiment/   experiment.py + README.md
-├── evaluation/   evaluate_*.py / kv_error.py / metrics.py
-├── analysis/     analyze.py / plots.py
+├── evaluation/   kv_error.py / accuracy.py   ← 文件名必须与 config 的 evaluation: 列表同名
+├── analysis/     analyze.py / plots.py       ← 文件名必须与 config 的 analysis: 列表同名
 ├── configs/      smoke.yaml / small.yaml / full.yaml
 ├── tests/        test_experiment.py
 └── README.md     必须记录 Research Question / Hypothesis / Method / Baseline /
@@ -35,8 +35,9 @@ research/<project>/<version>/
 lab project create <project> --version v1 --domain dlm
 lab submit <project> <version> --config configs/smoke.yaml
 lab start | lab stop | lab status | lab queue | lab runs
-lab resume <run_id> | lab cancel <run_id> | lab retry <run_id>
-lab eval <run_id> | lab analyze <run_id>
+lab run resume <run_id> | lab run cancel <run_id> | lab run retry <run_id>
+lab run eval <run_id> | lab run analyze <run_id>
+（扁平写法 lab resume / lab cancel / lab eval / lab analyze 同样可用）
 lab node env add <name> --conda-env <env>   # 配置实验环境
 lab doctor                                    # 环境体检
 ```
@@ -50,7 +51,8 @@ class Experiment:
     def __init__(self, config, ctx): ...      # config: ExperimentConfig
     def setup(self, ctx): ...                  # 加载模型/数据、预检查
     def run(self, ctx): ...                    # 主循环
-    def resume(self, ctx, checkpoint): ...     # 从 checkpoint 续跑（progress 不重来）
+    def resume(self, ctx, checkpoint): ...     # checkpoint 为 dict，含 progress 与
+    #                                              # payload；从 progress 续跑，禁止重头跑
     def finalize(self, ctx): ...               # 收尾、写最终 artifact
     def cleanup(self, ctx): ...                # 释放资源
 ```
@@ -71,9 +73,10 @@ ctx 提供：
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
   `estimated_minutes` 影响 23:00 调度窗口判断。
-- `save.kv.mode:` 只允许 none / summary / selected / full，配合 `layers` 与 `steps`
-  控制数据量，禁止默认保存全部 tensor。
-- `evaluation:` / `analysis:` 列出 run 完成后要执行的脚本名。
+- `save.kv.mode:` 约定取值 none / summary / selected / full，配合 `layers` 与 `steps`
+  控制数据量，禁止默认保存全部 tensor（平台不强制校验，由实验代码遵守）。
+- `evaluation:` / `analysis:` 列出 run 完成后要执行的脚本名；`evaluation/<名字>.py`、
+  `analysis/<名字>.py` 必须存在且与列表同名。
 
 ## 6. 资源安全
 
@@ -87,7 +90,7 @@ ctx 提供：
 ## 7. 纪律
 
 - 所有运行产物进 `runs/<project>/<version>/<run_id>/`，禁止污染 research/ 与仓库根目录。
-- 失败 retry 由平台创建新 run（`lab retry`），禁止覆盖旧结果。
+- 失败 retry 由平台创建新 run（`lab run retry`），禁止覆盖旧结果。
 - 实验、评测、分析严格分离：experiment 只产生 raw artifacts，evaluation 只算 metrics，
   analysis 只读数据出 summary/plots。
 - 平台没有的功能，优先做成 Plugin / 项目内扩展；确需改 Core 时必须 git commit +

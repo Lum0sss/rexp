@@ -3,8 +3,9 @@
 本 Skill 供 AI Agent 使用：在用户的科研平台上完成环境检查、项目创建、实验提交、
 运行状态查询、暂停/恢复/重试、评测与分析等日常操作。
 
-> 维护规则：本文件必须与 `docs/使用说明书.md` 保持一致。任何 CLI 命令/参数/行为变更，
-> 必须在同一提交内同步更新本文件与说明书，并跑通测试（见仓库根 `AGENTS.md`）。
+> 维护规则：本文件必须与仓库根 `docs/使用说明书.md`（即 `../../docs/使用说明书.md`）
+> 保持一致。任何 CLI 命令/参数/行为变更，必须在同一提交内同步更新本文件与说明书，
+> 并跑通测试（见仓库根 `AGENTS.md`）。
 
 ## 1. 平台是什么
 
@@ -16,7 +17,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 - **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。解析优先级：
   CLI `--root` > 环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml`。
-  用 `lab doctor` / `lab status` 确认当前根目录。
+  用 `lab doctor` 确认当前根目录（`lab status` 不显示根目录）。
 - **Node**：一台运行平台的机器，记录硬件与 schedule（如 23:00 断电）。
 - **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
   `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research]`。
