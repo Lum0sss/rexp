@@ -30,9 +30,22 @@ class LLaDAAdapter(ModelAdapter):
         self.tokenizer = AutoTokenizer.from_pretrained(
             checkpoint, trust_remote_code=True, local_files_only=True
         )
-        self.model = AutoModel.from_pretrained(
-            checkpoint, trust_remote_code=True, local_files_only=True
-        ).to("cuda")
+        load_kwargs = dict(kwargs)
+        load_kwargs.setdefault("trust_remote_code", True)
+        load_kwargs.setdefault("local_files_only", True)
+        load_kwargs.setdefault("attn_implementation", "eager")
+        load_kwargs.setdefault("low_cpu_mem_usage", True)
+        if torch.cuda.is_available() and "dtype" not in load_kwargs and "torch_dtype" not in load_kwargs:
+            import transformers as _transformers
+
+            if int(_transformers.__version__.split(".")[0]) >= 5:
+                load_kwargs.setdefault("dtype", torch.bfloat16)
+            else:
+                load_kwargs.setdefault("torch_dtype", torch.bfloat16)
+        if "device_map" not in load_kwargs and torch.cuda.is_available():
+            load_kwargs["device_map"] = "auto"
+            load_kwargs.setdefault("max_memory", {0: "15GiB", "cpu": "12GiB"})
+        self.model = AutoModel.from_pretrained(checkpoint, **load_kwargs).eval()
         return self
 
     def get_logits(self, input_ids, **kwargs):

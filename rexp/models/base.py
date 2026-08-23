@@ -50,6 +50,11 @@ def register_model(provider: str):
 
 def get_model_adapter(provider: str) -> type[ModelAdapter]:
     if provider not in _MODEL_REGISTRY:
+        if provider == "llada":
+            from rexp.models import llada  # noqa: F401
+        elif provider == "dream":
+            from rexp.models import dream  # noqa: F401
+    if provider not in _MODEL_REGISTRY:
         raise KeyError(
             f"model provider '{provider}' is not registered. Available: {sorted(_MODEL_REGISTRY) or 'none'}. "
             "Add a Model Plugin under PLATFORM_ROOT/plugins/."

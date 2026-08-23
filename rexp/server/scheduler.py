@@ -221,12 +221,20 @@ class Scheduler:
     def _recover_crashes(self, cfg) -> None:
         for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
             if not is_process_alive(run.get("pid")):
-                self.store.update_run(
-                    run["run_id"],
-                    status=ExperimentStatus.RECOVERABLE.value,
-                    wait_reason="node restarted or process died unexpectedly; checkpoint available",
-                    finished_at=now_iso(),
-                )
+                if run.get("checkpoint_meta"):
+                    self.store.update_run(
+                        run["run_id"],
+                        status=ExperimentStatus.RECOVERABLE.value,
+                        wait_reason="node restarted or process died unexpectedly; checkpoint available",
+                        finished_at=now_iso(),
+                    )
+                else:
+                    self.store.update_run(
+                        run["run_id"],
+                        status=ExperimentStatus.FAILED.value,
+                        error_message="runner process died before any checkpoint was saved",
+                        finished_at=now_iso(),
+                    )
 
     def _auto_pause(self, node_cfg) -> None:
         sched = node_cfg.schedule
