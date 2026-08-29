@@ -110,6 +110,8 @@ ctx 提供：
   控制数据量，禁止默认保存全部 tensor（平台不强制校验，由实验代码遵守）。
 - `evaluation:` / `analysis:` 列出 run 完成后要执行的脚本名；`evaluation/<名字>.py`、
   `analysis/<名字>.py` 必须存在且与列表同名。
+- `run eval` 写 `evaluation/metrics.json` 时按评测器名嵌套（`{"<评测器>": {...}}`）；
+  analysis 脚本读取时要先解包（兼容嵌套与平铺两种结构）。
 - LLaDA 等不支持 SDPA 的模型：`generation.attn_implementation` 用 `eager`
   （平台 llada 适配器默认 eager）。
 
