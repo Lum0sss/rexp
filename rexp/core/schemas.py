@@ -127,12 +127,20 @@ class NodeConfig(BaseModel):
     environments: dict[str, NodeEnvironment] = Field(default_factory=dict)
 
 
+class ServerConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
 class PlatformConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     platform_root: str
     node_id: str = "local"
     timezone: str = "Asia/Shanghai"
+    server: ServerConfig = Field(default_factory=ServerConfig)
     poll_interval_seconds: float = 2.0
     heartbeat_timeout_seconds: float = 30.0
     stop_timeout_seconds: float = 120.0

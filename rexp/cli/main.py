@@ -23,6 +23,7 @@ from rexp.core.config import (
     load_nodes_config,
     load_platform_config,
     save_nodes_config,
+    save_platform_config,
 )
 from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
@@ -53,6 +54,15 @@ app.add_typer(platform_app, name="platform")
 
 agent_kit_app = typer.Typer(help="Offline agent kit: export / (future) import.", no_args_is_help=True)
 app.add_typer(agent_kit_app, name="agent-kit")
+
+server_app = typer.Typer(help="Experiment server: run / set-host / set-port / config.", no_args_is_help=False, invoke_without_command=True)
+app.add_typer(server_app, name="server")
+
+client_app = typer.Typer(help="Client: configure and talk to a server.", no_args_is_help=True)
+app.add_typer(client_app, name="client")
+
+client_cfg_app = typer.Typer(help="Client config.", no_args_is_help=True)
+client_app.add_typer(client_cfg_app, name="config")
 
 
 def _paths(root: Optional[str] = None) -> Paths:
@@ -223,6 +233,8 @@ def agent_kit_export(
 def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
+    host: str = typer.Option("127.0.0.1", "--host", help="server bind host"),
+    port: int = typer.Option(8765, "--port", help="server port (1-65535)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
 ):
     """Initialize a new platform root."""
@@ -247,7 +259,7 @@ def init(
         )
     commit = get_git_commit(_repo_dir())
     try:
-        paths = init_platform(resolved, node_id=node_id, git_commit=commit, repo_dir=str(_repo_dir()))
+        paths = init_platform(resolved, node_id=node_id, git_commit=commit, repo_dir=str(_repo_dir()), host=host, port=port)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
@@ -859,12 +871,7 @@ def analyze(
     store.close()
 
 
-@app.command()
-def server(
-    host: str = typer.Option("127.0.0.1", "--host"),
-    port: int = typer.Option(8765, "--port"),
-):
-    """Run the experiment server: scheduler + HTTP API (Ctrl+C to stop)."""
+def _server_run(host: str, port: int) -> None:
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -891,6 +898,134 @@ def server(
         api.stop()
         store.close()
     console.print("Server stopped.")
+
+
+@server_app.callback(invoke_without_command=True)
+def server_callback(
+    ctx: typer.Context,
+    host: Optional[str] = typer.Option(None, "--host"),
+    port: Optional[int] = typer.Option(None, "--port"),
+):
+    """Run the experiment server with the configured host/port (or overrides)."""
+    if ctx.invoked_subcommand is not None:
+        return
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    _server_run(host or cfg.server.host, port or cfg.server.port)
+
+
+@server_app.command("run")
+def server_run(
+    host: Optional[str] = typer.Option(None, "--host"),
+    port: Optional[int] = typer.Option(None, "--port"),
+):
+    """Run the experiment server (scheduler + HTTP API)."""
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    _server_run(host or cfg.server.host, port or cfg.server.port)
+
+
+@server_app.command("set-port")
+def server_set_port(port: int = typer.Argument(..., help="new server port (1-65535)")):
+    """Change the server port in the platform config."""
+    if not (1 <= port <= 65535):
+        console.print("[red]Port must be between 1 and 65535.[/red]")
+        raise typer.Exit(1)
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    cfg.server.port = port
+    save_platform_config(paths, cfg)
+    console.print(
+        f"Server port set to {port} (configs/platform.yaml). Restart `lab server` to apply."
+    )
+
+
+@server_app.command("set-host")
+def server_set_host(host: str = typer.Argument(..., help="bind host, e.g. 0.0.0.0 or 127.0.0.1")):
+    """Change the server bind host in the platform config."""
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    cfg.server.host = host
+    save_platform_config(paths, cfg)
+    console.print(f"Server host set to {host}. Restart `lab server` to apply.")
+
+
+@server_app.command("config")
+def server_config():
+    """Show the configured server host/port."""
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    console.print(f"Server: http://{cfg.server.host}:{cfg.server.port}")
+
+
+@client_cfg_app.command("show")
+def client_config_show():
+    """Show the client server URL."""
+    from rexp.client.config import server_url
+
+    console.print(f"Server URL: {server_url()}")
+
+
+@client_cfg_app.command("set")
+def client_config_set(
+    url: Optional[str] = typer.Option(None, "--url", help="full server URL, e.g. http://host:port"),
+    host: Optional[str] = typer.Option(None, "--host", help="server host"),
+    port: Optional[int] = typer.Option(None, "--port", help="server port (1-65535)"),
+):
+    """Set the server the client connects to."""
+    from rexp.client.config import set_server_host, set_server_port, set_server_url
+
+    try:
+        if url:
+            new_url = set_server_url(url)
+        elif host:
+            new_url = set_server_host(host)
+        elif port is not None:
+            new_url = set_server_port(port)
+        else:
+            console.print("[red]Provide --url, --host or --port.[/red]")
+            raise typer.Exit(1)
+        console.print(f"Server URL set to {new_url}")
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+
+@client_app.command("ping")
+def client_ping():
+    """Check connectivity to the configured server."""
+    from rexp.client.api import PlatformClient
+    from rexp.client.config import server_url
+
+    url = server_url()
+    try:
+        info = PlatformClient(url).health()
+        console.print(f"[green]OK[/green] {url} status={info.get('status')}")
+    except Exception as exc:
+        console.print(f"[red]Cannot reach {url}: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@client_app.command("info")
+def client_info():
+    """Fetch platform facts from the configured server."""
+    import json as _json
+
+    from rexp.client.api import PlatformClient
+    from rexp.client.config import server_url
+
+    url = server_url()
+    try:
+        facts = PlatformClient(url).platform_info()
+        console.print(_json.dumps(facts, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        console.print(f"[red]Cannot reach {url}: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
 
 
 @app.command()

@@ -18,6 +18,10 @@ CLI 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Serv
 对接 `rexp.client` 与 `/api/v1/*`，无需改动核心。共享的 `rexp.core`、`rexp.models`、
 `rexp.datasets` 被服务端与实验代码复用。
 
+服务端 host/port 存于 `configs/platform.yaml` 的 `server:` 段（`lab init --port` 指定，
+`lab server set-port/set-host` 修改）；客户端连接地址存于 `~/.rexp/client.yaml`
+（`lab client config set` 修改，`REXP_CLIENT_CONFIG` 可覆盖路径）。
+
 ## 核心概念
 
 - **Research Project**：科研工作的基本单位（一个 Idea 对应一个 project），下含版本 v1/v2/...，每个版本含

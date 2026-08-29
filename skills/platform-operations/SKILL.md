@@ -46,8 +46,10 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab agent-kit export [--out PATH]`：导出离线 Agent Kit（Skill + 平台事实 +
   模板 + 说明书），供另一台电脑上的 Agent 离线设计实验。
 - `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
-- `lab server [--host 127.0.0.1] [--port 8765]`：启动服务端（调度器 + HTTP API），
-  供客户端通过 `/api/v1/*` 下发任务；客户端库见 `rexp.client.PlatformClient`。
+- `lab server [--host H] [--port P]`：启动服务端（调度器 + HTTP API），默认读平台配置
+  的 `server.host/port`（`lab init --port` 指定，`lab server set-port` / `set-host` 修改）。
+- `lab client config set --url http://host:port` / `--host` / `--port`：配置客户端连接的服务端；
+  `lab client ping` / `info` 验证连通与获取平台事实；配置存 `~/.rexp/client.yaml`。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 

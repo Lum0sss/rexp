@@ -20,6 +20,8 @@
 - [x] 服务端/客户端代码分层：`rexp/server`、`rexp/client`、`rexp/core`（共享）
 - [x] 服务层 `rexp.server.services`（CLI 与 API 共用）
 - [x] 预留 HTTP API `rexp.server.api` + 客户端库 `rexp.client.api` + `lab server`
+- [x] 服务端 host/port 可配置（`lab init --port` / `lab server set-port|set-host`）与
+      客户端连接地址可配置（`lab client config set` / `ping` / `info`）
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /
       restart / schedule block / auto pause / retry / target_node / resource mismatch /
