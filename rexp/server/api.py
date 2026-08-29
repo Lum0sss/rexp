@@ -14,7 +14,28 @@ from urllib.parse import parse_qs, urlparse
 from rexp.core.paths import Paths
 from rexp.core.state_store import StateStore
 from rexp.server.scheduler import Scheduler
-from rexp.server.services import get_run, list_runs, platform_facts, submit_run
+from rexp.server.services import (
+    analyze_run,
+    cancel_run,
+    create_project,
+    doctor_info,
+    env_list,
+    eval_run,
+    get_run,
+    list_projects,
+    list_runs,
+    list_skills,
+    node_info,
+    platform_config,
+    platform_facts,
+    queue_runs,
+    resume_run,
+    retry_run,
+    run_analysis_result,
+    run_metrics,
+    submit_run,
+    upload_project_files,
+)
 
 
 class PlatformApiServer:
@@ -52,6 +73,20 @@ class PlatformApiServer:
                         return self._send({"ok": True, "status": state.get("status")})
                     if parts.path == "/api/v1/platform/info":
                         return self._send(platform_facts(server.paths))
+                    if parts.path == "/api/v1/platform/config":
+                        return self._send(platform_config(server.paths))
+                    if parts.path == "/api/v1/skills":
+                        return self._send(list_skills(server.paths))
+                    if parts.path == "/api/v1/queue":
+                        return self._send({"runs": queue_runs(server.paths)})
+                    if parts.path == "/api/v1/projects":
+                        return self._send({"projects": list_projects(server.paths)})
+                    if parts.path == "/api/v1/node":
+                        return self._send(node_info(server.paths))
+                    if parts.path == "/api/v1/envs":
+                        return self._send({"environments": env_list(server.paths)})
+                    if parts.path == "/api/v1/doctor":
+                        return self._send(doctor_info())
                     if parts.path == "/api/v1/runs":
                         query = parse_qs(parts.query)
                         runs = list_runs(
@@ -61,12 +96,20 @@ class PlatformApiServer:
                         )
                         return self._send({"runs": runs})
                     if parts.path.startswith("/api/v1/runs/"):
-                        run_id = parts.path.rsplit("/", 1)[-1]
-                        run = get_run(server.paths, run_id)
-                        if run is None:
-                            return self._error("run not found", 404)
-                        return self._send(run)
+                        segments = parts.path.strip("/").split("/")
+                        run_id = segments[3]
+                        if len(segments) == 4:
+                            run = get_run(server.paths, run_id)
+                            if run is None:
+                                return self._error("run not found", 404)
+                            return self._send(run)
+                        if len(segments) == 5 and segments[4] == "metrics":
+                            return self._send(run_metrics(server.paths, run_id))
+                        if len(segments) == 5 and segments[4] == "analysis":
+                            return self._send(run_analysis_result(server.paths, run_id))
                     return self._error("not found", 404)
+                except FileNotFoundError as exc:
+                    return self._error(str(exc), 404)
                 except Exception as exc:  # noqa: BLE001
                     return self._error(f"{type(exc).__name__}: {exc}", 500)
 
@@ -87,6 +130,33 @@ class PlatformApiServer:
                             body["config_path"],
                         )
                         return self._send(rec, 201)
+                    if parts.path == "/api/v1/projects":
+                        rec = create_project(
+                            server.paths,
+                            body["project"],
+                            body.get("version", "v1"),
+                            body.get("template", "default"),
+                        )
+                        return self._send(rec, 201)
+                    if parts.path.startswith("/api/v1/projects/") and parts.path.endswith("/upload"):
+                        segments = parts.path.strip("/").split("/")
+                        project, version = segments[3], segments[4]
+                        result = upload_project_files(server.paths, project, version, body.get("files", {}))
+                        return self._send(result, 201)
+                    if parts.path.startswith("/api/v1/runs/"):
+                        segments = parts.path.strip("/").split("/")
+                        run_id = segments[3]
+                        action = segments[4] if len(segments) > 4 else None
+                        if action == "resume":
+                            return self._send(resume_run(server.paths, run_id))
+                        if action == "cancel":
+                            return self._send(cancel_run(server.paths, run_id))
+                        if action == "retry":
+                            return self._send(retry_run(server.paths, run_id, body.get("config_path")))
+                        if action == "eval":
+                            return self._send(eval_run(server.paths, run_id, body.get("evaluator")))
+                        if action == "analyze":
+                            return self._send(analyze_run(server.paths, run_id, body.get("script")))
                     if parts.path == "/api/v1/control/stop":
                         threading.Thread(target=server.stop, daemon=True).start()
                         return self._send({"ok": True})

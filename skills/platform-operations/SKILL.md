@@ -50,6 +50,10 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   的 `server.host/port`（`lab init --port` 指定，`lab server set-port` / `set-host` 修改）。
 - `lab client config set --url http://host:port` / `--host` / `--port`：配置客户端连接的服务端；
   `lab client ping` / `info` 验证连通与获取平台事实；配置存 `~/.rexp/client.yaml`。
+- `lab client submit/queue/runs/run/resume/cancel/retry/eval/analyze/metrics/analysis/projects/
+  project-create/upload/skills/node/envs/doctor`：远程调用服务端 API 执行对应操作。
+- `lab client mcp`：把客户端作为 MCP Server（stdio）供 Agent 自动化控制（拉取 facts/skills →
+  设计 → upload → submit → 监控 → eval/analyze 取结果）。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 

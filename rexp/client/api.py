@@ -53,3 +53,59 @@ class PlatformClient:
     def stop(self) -> dict:
         return self._post("/api/v1/control/stop", {})
 
+
+    # ---- extended remote surface ------------------------------------
+    def platform_config(self) -> dict:
+        return self._get("/api/v1/platform/config")
+
+    def skills(self) -> dict:
+        return self._get("/api/v1/skills")
+
+    def queue(self) -> dict:
+        return self._get("/api/v1/queue")
+
+    def projects(self) -> dict:
+        return self._get("/api/v1/projects")
+
+    def create_project(self, project: str, version: str = "v1", template: str = "default") -> dict:
+        return self._post(
+            "/api/v1/projects",
+            {"project": project, "version": version, "template": template},
+        )
+
+    def upload(self, project: str, version: str, files: dict) -> dict:
+        """files: {relative_path: base64-encoded content}."""
+        return self._post(
+            f"/api/v1/projects/{project}/{version}/upload",
+            {"files": files},
+        )
+
+    def node_info(self) -> dict:
+        return self._get("/api/v1/node")
+
+    def envs(self) -> dict:
+        return self._get("/api/v1/envs")
+
+    def doctor(self) -> dict:
+        return self._get("/api/v1/doctor")
+
+    def run_metrics(self, run_id: str) -> dict:
+        return self._get(f"/api/v1/runs/{run_id}/metrics")
+
+    def run_analysis(self, run_id: str) -> dict:
+        return self._get(f"/api/v1/runs/{run_id}/analysis")
+
+    def resume(self, run_id: str) -> dict:
+        return self._post(f"/api/v1/runs/{run_id}/resume", {})
+
+    def cancel(self, run_id: str) -> dict:
+        return self._post(f"/api/v1/runs/{run_id}/cancel", {})
+
+    def retry(self, run_id: str, config_path=None) -> dict:
+        return self._post(f"/api/v1/runs/{run_id}/retry", {"config_path": config_path})
+
+    def eval(self, run_id: str, evaluator=None) -> dict:
+        return self._post(f"/api/v1/runs/{run_id}/eval", {"evaluator": evaluator})
+
+    def analyze(self, run_id: str, script=None) -> dict:
+        return self._post(f"/api/v1/runs/{run_id}/analyze", {"script": script})

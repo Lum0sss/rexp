@@ -27,6 +27,7 @@ research = [
   "einops",
   "tqdm",
 ]
+client = ["mcp>=1.0"]
 dev = ["pytest"]
 
 [project.scripts]

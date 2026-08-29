@@ -1028,6 +1028,131 @@ def client_info():
         raise typer.Exit(1)
 
 
+def _remote_client():
+    from rexp.client.api import PlatformClient
+    from rexp.client.config import server_url
+
+    return PlatformClient(server_url())
+
+
+def _print_result(data) -> None:
+    console.print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@client_app.command("mcp")
+def client_mcp():
+    """Run the client as an MCP server (stdio) for agents."""
+    from rexp.client.mcp import _run
+
+    console.print("Starting REXP client MCP server (stdio)...")
+    _run()
+
+
+@client_app.command("submit")
+def client_submit(project: str, version: str, config: str = typer.Option(..., "--config", "-c")):
+    """Submit an experiment to the remote server (config path is server-side)."""
+    _print_result(_remote_client().submit(project, version, config))
+
+
+@client_app.command("queue")
+def client_queue():
+    """List queued runs on the remote server."""
+    _print_result(_remote_client().queue())
+
+
+@client_app.command("runs")
+def client_runs(project: Optional[str] = typer.Option(None, "--project"), status: Optional[str] = typer.Option(None, "--status")):
+    """List runs on the remote server."""
+    _print_result(_remote_client().list_runs(project=project, status=status))
+
+
+@client_app.command("run")
+def client_run(run_id: str):
+    """Show one run from the remote server."""
+    _print_result(_remote_client().get_run(run_id))
+
+
+@client_app.command("resume")
+def client_resume(run_id: str):
+    _print_result(_remote_client().resume(run_id))
+
+
+@client_app.command("cancel")
+def client_cancel(run_id: str):
+    _print_result(_remote_client().cancel(run_id))
+
+
+@client_app.command("retry")
+def client_retry(run_id: str, config: Optional[str] = typer.Option(None, "--config", "-c")):
+    _print_result(_remote_client().retry(run_id, config))
+
+
+@client_app.command("eval")
+def client_eval(run_id: str, evaluator: Optional[str] = typer.Option(None, "--evaluator")):
+    _print_result(_remote_client().eval(run_id, evaluator))
+
+
+@client_app.command("analyze")
+def client_analyze(run_id: str, script: Optional[str] = typer.Option(None, "--script")):
+    _print_result(_remote_client().analyze(run_id, script))
+
+
+@client_app.command("metrics")
+def client_metrics(run_id: str):
+    _print_result(_remote_client().run_metrics(run_id))
+
+
+@client_app.command("analysis")
+def client_analysis(run_id: str):
+    _print_result(_remote_client().run_analysis(run_id))
+
+
+@client_app.command("projects")
+def client_projects():
+    _print_result(_remote_client().projects())
+
+
+@client_app.command("project-create")
+def client_project_create(project: str, version: str = typer.Option("v1", "--version"), template: str = typer.Option("default", "--template")):
+    _print_result(_remote_client().create_project(project, version, template))
+
+
+@client_app.command("upload")
+def client_upload(project: str, version: str, directory: str):
+    """Upload a local project directory to the remote server."""
+    import base64
+
+    from rexp.client.api import PlatformClient
+
+    root = Path(directory).resolve()
+    files = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            rel = str(p.relative_to(root)).replace("\\", "/")
+            files[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+    _print_result(_remote_client().upload(project, version, files))
+
+
+@client_app.command("skills")
+def client_skills():
+    _print_result(_remote_client().skills())
+
+
+@client_app.command("node")
+def client_node():
+    _print_result(_remote_client().node_info())
+
+
+@client_app.command("envs")
+def client_envs():
+    _print_result(_remote_client().envs())
+
+
+@client_app.command("doctor")
+def client_doctor():
+    _print_result(_remote_client().doctor())
+
+
 @app.command()
 def version():
     """Show platform version."""

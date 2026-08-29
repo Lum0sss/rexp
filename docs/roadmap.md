@@ -22,6 +22,8 @@
 - [x] 预留 HTTP API `rexp.server.api` + 客户端库 `rexp.client.api` + `lab server`
 - [x] 服务端 host/port 可配置（`lab init --port` / `lab server set-port|set-host`）与
       客户端连接地址可配置（`lab client config set` / `ping` / `info`）
+- [x] 服务端 API 覆盖全部 CLI 操作（项目/上传/提交/控制/评测/分析/结果/配置/Skill）
+- [x] 客户端 MCP Server（`lab client mcp`）：Agent 全链路自动化（拉取 facts/skills → 设计 → 上传 → 提交 → 监控 → 取结果）
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /
       restart / schedule block / auto pause / retry / target_node / resource mismatch /
