@@ -7,7 +7,7 @@
 
 ```bash
 # 完整平台（服务端 + 本地 CLI）：
-pip install rexp
+pip install rexp-server
 
 # 仅远程客户端（MacBook / Agent，轻量）：
 pip install rexp-client

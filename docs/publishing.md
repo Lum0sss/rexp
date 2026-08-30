@@ -3,8 +3,10 @@
 平台以两个 PyPI 包发布，一个仓库、两个分发物：
 
 | 包 | 安装场景 | 内容 | 依赖 |
+
+> PyPI/npm 上 `rexp` 已被占用，发行名采用 `rexp-server` + `rexp-client` 配对；代码 import 包仍为 `rexp`。
 |---|---|---|---|
-| `rexp` | 跑实验的机器（服务端） | 平台完整功能 + 本地 CLI（`lab`）+ HTTP API + 客户端薄封装 | pyyaml/pydantic/typer/rich |
+| `rexp-server` | 跑实验的机器（服务端） | 平台完整功能 + 本地 CLI（`lab`）+ HTTP API + 客户端薄封装 | pyyaml/pydantic/typer/rich |
 | `rexp-client` | 不跑实验的机器（MacBook/Agent） | 轻量远程客户端 CLI（`rexp-client`）+ MCP Server | mcp + pyyaml |
 
 ## 本机构建
@@ -26,11 +28,11 @@ twine upload client/dist/*           # client 的 dist
 ## 用户安装
 
 ```bash
-pip install rexp            # 服务端/完整平台
+pip install rexp-server      # 服务端/完整平台
 pip install rexp-client      # 仅远程客户端（MacBook / Agent）
 ```
 
-`rexp` 的 `client` extra 会自动带上 `rexp-client`：`pip install "rexp[client]"`。
+`rexp-server` 的 `client` extra 会自动带上 `rexp-client`：`pip install "rexp-server[client]"`。
 
 ## 配置全部用户化（无写死信息）
 
