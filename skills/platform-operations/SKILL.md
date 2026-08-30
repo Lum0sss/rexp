@@ -39,7 +39,9 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 初始化与状态
 
-- `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
+- `lab init [--root PATH] [--node-id ID] [--repo PATH] [--yes]`：初始化根目录（交互式或指定；
+  `--repo` 指定代码仓库，源码运行时自动识别，pip 安装时可不指定）。
+- `lab repo show` / `lab repo set <path>`：查看 / 设置平台代码仓库（skills/项目模板来源）。
 - `lab doctor`：环境体检（Python/Git/Conda/PyTorch/GPU/根目录/已注册环境）。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。

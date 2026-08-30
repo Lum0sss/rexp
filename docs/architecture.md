@@ -29,6 +29,11 @@ set-port/set-host` 修改），`client.yaml` 保存客户端连接地址。旧�
 客户端代码位于独立轻量包 `client/`（`rexp_client`，依赖仅 mcp + pyyaml），可单独安装到
 不跑实验的机器（如 MacBook）；平台侧 `rexp/client/*` 是该包的薄封装。
 
+Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级：
+`platform_repo/skills`（`lab repo set` 指定，可覆盖）→ 源码仓库 `skills/`（源码运行时自动识别）
+→ 安装包内置 `rexp/skills/`（`python tools/sync_skills.py` 与仓库 `skills/` 保持同步）。
+远端 Agent 经 MCP 拉取到的是同一份内容。
+
 ## 核心概念
 
 - **Research Project**：科研工作的基本单位（一个 Idea 对应一个 project），下含版本 v1/v2/...，每个版本含

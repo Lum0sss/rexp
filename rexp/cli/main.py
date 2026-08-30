@@ -55,6 +55,9 @@ app.add_typer(platform_app, name="platform")
 agent_kit_app = typer.Typer(help="Offline agent kit: export / (future) import.", no_args_is_help=True)
 app.add_typer(agent_kit_app, name="agent-kit")
 
+repo_app = typer.Typer(help="Platform code repo (skills/templates source).", no_args_is_help=True)
+app.add_typer(repo_app, name="repo")
+
 server_app = typer.Typer(help="Experiment server: run / set-host / set-port / config.", no_args_is_help=False, invoke_without_command=True)
 app.add_typer(server_app, name="server")
 
@@ -88,6 +91,12 @@ def _require_initialized(paths: Paths) -> None:
 
 def _repo_dir() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def _source_repo_dir() -> Optional[Path]:
+    """Return the source checkout when running from the repo, else None (installed)."""
+    candidate = Path(__file__).resolve().parents[2]
+    return candidate if (candidate / "skills").is_dir() else None
 
 
 def _pretty_status(status: str) -> str:
@@ -235,6 +244,7 @@ def init(
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
     host: str = typer.Option("127.0.0.1", "--host", help="server bind host"),
     port: int = typer.Option(8765, "--port", help="server port (1-65535)"),
+    repo: Optional[str] = typer.Option(None, "--repo", help="platform code repo directory (default: auto-detect when running from source)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
 ):
     """Initialize a new platform root."""
@@ -257,9 +267,18 @@ def init(
             f"[yellow]Note: the saved platform root is {current_root}; "
             f"initializing here will switch it to {resolved}.[/yellow]"
         )
-    commit = get_git_commit(_repo_dir())
+    src_repo = _source_repo_dir()
+    repo_dir = Path(repo).expanduser().resolve() if repo else src_repo
+    commit = get_git_commit(repo_dir) if repo_dir else None
     try:
-        paths = init_platform(resolved, node_id=node_id, git_commit=commit, repo_dir=str(_repo_dir()), host=host, port=port)
+        paths = init_platform(
+            resolved,
+            node_id=node_id,
+            git_commit=commit,
+            repo_dir=str(repo_dir) if repo_dir else None,
+            host=host,
+            port=port,
+        )
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
@@ -1031,6 +1050,29 @@ def server_config():
     from rexp.core.machine import MACHINE_CONFIG
 
     console.print(f"Server: http://{host}:{port}  (machine config: {MACHINE_CONFIG})")
+
+
+@repo_app.command("show")
+def repo_show():
+    """Show the configured platform code repo directory."""
+    paths = _paths()
+    _require_initialized(paths)
+    cfg = load_platform_config(paths)
+    console.print(cfg.platform_repo or "(empty; skills fall back to bundled package)")
+
+
+@repo_app.command("set")
+def repo_set(repo: str = typer.Argument(..., help="platform code repo directory")):
+    """Set the platform code repo directory (source of skills/templates)."""
+    paths = _paths()
+    _require_initialized(paths)
+    resolved = Path(repo).expanduser().resolve()
+    cfg = load_platform_config(paths)
+    cfg.platform_repo = str(resolved)
+    save_platform_config(paths, cfg)
+    if not (resolved / "skills").is_dir():
+        console.print(f"[yellow]Warning: {resolved} has no skills/ directory; skills will fall back to bundled package.[/yellow]")
+    console.print(f"Platform repo set to {resolved}. Restart `lab server` to apply.")
 
 
 @client_cfg_app.command("show")

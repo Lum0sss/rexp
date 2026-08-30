@@ -398,13 +398,26 @@ def platform_config(paths: Paths) -> dict:
 
 
 def list_skills(paths: Paths) -> dict[str, str]:
-    repo = _repo_dir(paths)
-    skills_root = repo / "skills"
-    out = {}
-    if skills_root.exists():
+    """Return SKILL.md contents: platform_repo/skills, then source checkout
+    skills, then skills bundled with the installed package (first wins)."""
+    out: dict[str, str] = {}
+    here = Path(__file__).resolve()
+    candidates = []
+    cfg = load_platform_config(paths)
+    if cfg.platform_repo:
+        candidates.append(Path(cfg.platform_repo) / "skills")
+    source_skills = here.parents[2] / "skills"
+    if source_skills.is_dir() and source_skills not in candidates:
+        candidates.append(source_skills)
+    bundled = here.parent / "skills"
+    if bundled.is_dir() and bundled not in candidates:
+        candidates.append(bundled)
+    for skills_root in candidates:
+        if not skills_root.is_dir():
+            continue
         for skill_dir in sorted(d for d in skills_root.iterdir() if d.is_dir()):
             md = skill_dir / "SKILL.md"
-            if md.exists():
+            if md.exists() and skill_dir.name not in out:
                 out[skill_dir.name] = md.read_text(encoding="utf-8")
     return out
 

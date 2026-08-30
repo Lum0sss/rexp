@@ -24,8 +24,9 @@ pip install rexp-client
 # 0. 安装：pip 会自动装好依赖；源码开发时才对运行解释器执行：
 python -m pip install pyyaml pydantic typer rich
 
-# 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里；--port 顺手指定服务端端口）
-lab init --root D:\ResearchPlatform --port 9000
+# 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里；--port 顺手指定服务端端口；
+#    --repo 指向代码仓库以提供 skills/项目模板，pip 安装且不指定时用包内置版本）
+lab init --root D:\ResearchPlatform --port 9000 --repo F:\path\to\rexp
 
 # 2. 配置实验环境（例如把默认实验环境指向 llm-platform）
 lab node env add default --conda-env llm-platform
