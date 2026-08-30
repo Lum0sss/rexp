@@ -91,6 +91,24 @@ class Scheduler:
     def start(self) -> None:
         """Start the scheduler loop in a background thread (for embedding/tests)."""
         state = self.store.get_platform_status() or {}
+        stale = state.get("status") in (
+            PlatformStatus.RUNNING.value,
+            PlatformStatus.IDLE.value,
+            PlatformStatus.SCHEDULE_BLOCKED.value,
+            PlatformStatus.STOPPING.value,
+        ) and state.get("scheduler_pid") and not is_process_alive(state.get("scheduler_pid"))
+        if stale:
+            # The scheduler process died without cleaning up; reset the stale state.
+            self.store.set_platform_status(
+                PlatformStatus.OFF.value,
+                stopped_at=now_iso(),
+                last_error="previous scheduler process is no longer alive; state reset",
+            )
+            try:
+                self.paths.stop_request().unlink(missing_ok=True)
+            except OSError:
+                pass
+            state = self.store.get_platform_status() or {}
         if state.get("status") not in (None, PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
             raise RuntimeError(
                 f"Platform already running ({state.get('status')}). Run `lab stop` first."
@@ -120,7 +138,9 @@ class Scheduler:
     def stop(self, timeout: Optional[float] = None) -> None:
         """Graceful stop: pause running experiments, then OFF."""
         self._stop_flag.set()
-        self.store.set_platform_status(PlatformStatus.STOPPING.value)
+        state = self.store.get_platform_status() or {}
+        if state.get("status") != PlatformStatus.OFF.value:
+            self.store.set_platform_status(PlatformStatus.STOPPING.value)
         if self._thread:
             self._thread.join(timeout=timeout or 180.0)
 

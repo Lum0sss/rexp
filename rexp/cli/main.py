@@ -366,12 +366,33 @@ def stop():
     if state.get("status") in (None, PlatformStatus.OFF.value):
         console.print("Platform is already OFF.")
         return
+    from rexp.core.process import is_process_alive
+
+    stale = state.get("status") in (
+        PlatformStatus.RUNNING.value,
+        PlatformStatus.IDLE.value,
+        PlatformStatus.SCHEDULE_BLOCKED.value,
+        PlatformStatus.STOPPING.value,
+    ) and state.get("scheduler_pid") and not is_process_alive(state.get("scheduler_pid"))
+    if stale:
+        store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
+        paths.stop_request().unlink(missing_ok=True)
+        console.print("Platform was already down (stale state cleaned).")
+        return
     console.print("Requesting graceful stop (pausing running experiments)...")
     paths.stop_request().write_text(now_iso(), encoding="utf-8")
+    recorded_pid = (store.get_platform_status() or {}).get("scheduler_pid")
     deadline = time.time() + cfg.stop_timeout_seconds
     while time.time() < deadline:
         cur = store.get_platform_status() or {}
         if cur.get("status") == PlatformStatus.OFF.value:
+            console.print("[green]Platform stopped.[/green]")
+            return
+        # The scheduler process exited but the DB still shows a transitional
+        # state (e.g. STOPPING): finalize it as OFF.
+        if recorded_pid and not is_process_alive(recorded_pid):
+            store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
+            paths.stop_request().unlink(missing_ok=True)
             console.print("[green]Platform stopped.[/green]")
             return
         time.sleep(1.0)
