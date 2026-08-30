@@ -86,10 +86,12 @@ rexp-client ping
 
 ## Agent 接入（MCP）
 
-`rexp-client` 自带 MCP Server，注册到任意支持 MCP 的 Agent 即可全链路自动化
-（拉取平台事实/Skill → 设计 → 上传 → 提交 → 监控 → 评测/分析 → 拿结果）。
+REXP 提供两个 MCP Server，工具名一致：
+- **服务端原生 MCP（`lab mcp`）**：服务端机器上本地直连平台（不走 HTTP）；
+- **客户端 MCP（`rexp-client mcp`）**：远端（MacBook/Agent）HTTP 远程调用；
+- 服务端机器走 HTTP 的等价项：`lab client mcp`。
 
-前置（Agent 所在机器）：
+前置（远端 Agent 机器）：
 
 ```bash
 pip install rexp-client
@@ -97,12 +99,12 @@ rexp-client config set --url http://<服务端地址>:<端口>
 rexp-client ping          # 必须 OK
 ```
 
-通用 stdio 配置（服务端机器用 `lab client mcp`，远端用 `rexp-client mcp`，两者等价）：
+通用 stdio 配置：
 
 ```text
 name    = rexp
-command = rexp-client      # 服务端机器写 lab
-args    = ["mcp"]          # 服务端机器写 ["client", "mcp"]
+command = rexp-client      # 服务端机器（原生 MCP）写 lab
+args    = ["mcp"]          # 远端客户端写 ["mcp"]；服务端走 HTTP 时写 ["client", "mcp"]
 ```
 
 Codex（`~/.codex/config.toml`）：

@@ -1,0 +1,126 @@
+"""Server-native MCP server: agents on the SERVER machine access the local
+platform directly (no HTTP loopback). Remote machines use the client MCP
+(`rexp-client mcp`), which talks to the server over HTTP.
+
+Same tool names as the client MCP, so agents can use either interchangeably.
+"""
+
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+from typing import Optional
+
+from rexp.core.paths import Paths
+from rexp.server import services
+
+
+def build_mcp(paths: Paths):
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("rexp-server")
+
+    @mcp.tool()
+    def platform_info() -> dict:
+        return services.platform_facts(paths)
+
+    @mcp.tool()
+    def platform_config() -> dict:
+        return services.platform_config(paths)
+
+    @mcp.tool()
+    def skills() -> dict:
+        return services.list_skills(paths)
+
+    @mcp.tool()
+    def node_info() -> dict:
+        return services.node_info(paths)
+
+    @mcp.tool()
+    def envs() -> dict:
+        return services.env_list(paths)
+
+    @mcp.tool()
+    def doctor() -> dict:
+        return services.doctor_info()
+
+    @mcp.tool()
+    def list_runs(project: Optional[str] = None, status: Optional[str] = None) -> dict:
+        return {"runs": services.list_runs(paths, project=project, status=status)}
+
+    @mcp.tool()
+    def get_run(run_id: str) -> dict:
+        run = services.get_run(paths, run_id)
+        if run is None:
+            raise ValueError(f"run not found: {run_id}")
+        return run
+
+    @mcp.tool()
+    def queue() -> dict:
+        return {"runs": services.queue_runs(paths)}
+
+    @mcp.tool()
+    def metrics(run_id: str) -> dict:
+        return services.run_metrics(paths, run_id)
+
+    @mcp.tool()
+    def analysis(run_id: str) -> dict:
+        return services.run_analysis_result(paths, run_id)
+
+    @mcp.tool()
+    def projects() -> dict:
+        return {"projects": services.list_projects(paths)}
+
+    @mcp.tool()
+    def create_project(project: str, version: str = "v1", template: str = "default") -> dict:
+        return services.create_project(paths, project, version, template)
+
+    @mcp.tool()
+    def upload_project(project: str, version: str, local_dir: str) -> dict:
+        root = Path(local_dir)
+        files = {}
+        for p in sorted(root.rglob("*")):
+            if p.is_file():
+                rel = str(p.relative_to(root)).replace("\\", "/")
+                files[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+        return services.upload_project_files(paths, project, version, files)
+
+    @mcp.tool()
+    def submit(project: str, version: str, config_path: str) -> dict:
+        return services.submit_run(paths, project, version, config_path)
+
+    @mcp.tool()
+    def resume(run_id: str) -> dict:
+        return services.resume_run(paths, run_id)
+
+    @mcp.tool()
+    def cancel(run_id: str) -> dict:
+        return services.cancel_run(paths, run_id)
+
+    @mcp.tool()
+    def retry(run_id: str, config_path: Optional[str] = None) -> dict:
+        return services.retry_run(paths, run_id, config_path)
+
+    @mcp.tool()
+    def eval(run_id: str, evaluator: Optional[str] = None) -> dict:
+        return services.eval_run(paths, run_id, evaluator)
+
+    @mcp.tool()
+    def analyze(run_id: str, script: Optional[str] = None) -> dict:
+        return services.analyze_run(paths, run_id, script)
+
+    return mcp
+
+
+def _run() -> None:
+    from rexp.core.paths import resolve_platform_root
+
+    root = resolve_platform_root(None)
+    paths = Paths(root)
+    # Warm up on the main thread before serving: heavy imports, environment
+    # probes and the node snapshot must not run inside FastMCP worker threads
+    # (they can deadlock under anyio). After this, tool calls are in-memory.
+    services.platform_facts(paths)
+    services.doctor_info()
+    build_mcp(paths).run(transport="stdio")
+

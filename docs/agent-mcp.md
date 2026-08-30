@@ -1,13 +1,16 @@
 # Agent 接入指南（MCP）
 
-`rexp-client` 自带 MCP Server（stdio 传输）。把下面任一条命令注册到任意支持 MCP 的
-Agent 客户端，Agent 就能直接调用平台的全部远程能力：
-拉取平台事实/Skill → 设计实验 → 上传项目 → 提交 → 监控 → 评测/分析 → 拿结果。
+REXP 提供**两个 MCP Server**，工具名一致（platform_info、skills、submit、upload_project、
+metrics 等），Agent 用哪个取决于运行位置：
 
-- **远端轻量客户端**（MacBook / Agent 专用机器）：`rexp-client mcp`
-- **服务端机器**（安装了 `rexp-server`，自带客户端）：`lab client mcp`
+| MCP | 命令 | 运行位置 | 访问方式 |
+|---|---|---|---|
+| **服务端原生 MCP** | `lab mcp` | 服务端机器 | **本地直连平台**（不走 HTTP），用于本机操作平台 |
+| **客户端 MCP** | `rexp-client mcp` | 远端（MacBook/Agent 机器） | **HTTP 远程调用**服务端 |
+| （服务端机器走 HTTP 的等价项） | `lab client mcp` | 服务端机器 | 与 `rexp-client mcp` 等价，仅在需要 HTTP 回路时用 |
 
-两者等价（`lab client mcp` 内部就是同一个 MCP server），本指南已用该方式实测通过。
+服务端机器上建议用 `lab mcp`（本地直连，不绕 HTTP）；远端用 `rexp-client mcp`。
+两条路径都能覆盖：拉取平台事实/Skill → 设计实验 → 上传项目 → 提交 → 监控 → 评测/分析 → 拿结果。
 
 ## 0. 前置
 
@@ -46,12 +49,12 @@ env = { "REXP_CLIENT_CONFIG" = "/绝对路径/client.yaml" }
 
 ```toml
 [mcp_servers.rexp]
-command = "rexp-client"
-args = ["mcp"]
+command = "rexp-client"      # 服务端机器写 lab（原生 MCP）
+args = ["mcp"]               # 服务端机器写 ["mcp"] 即 lab mcp
 ```
 
-（Windows 下建议写绝对路径，例如 `command = "D:\Python\Scripts\rexp-client.exe"`；
-本指南已在 Windows Codex 配置中实测该格式可用。）
+（Windows 下建议写绝对路径，例如 `command = "D:\Python\Scripts\lab.exe"`、
+`args = ["mcp"]`；本指南已在 Windows Codex 配置中实测该格式可用。）
 
 也可以用命令添加（效果同上）：
 

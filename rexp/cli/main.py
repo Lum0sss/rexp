@@ -1233,6 +1233,14 @@ def client_doctor():
     _print_result(_remote_client().doctor())
 
 
+@app.command("mcp")
+def server_mcp():
+    """Run the server-native MCP server (local platform access, stdio)."""
+    from rexp.server.mcp import _run
+
+    _run()
+
+
 @app.command()
 def version():
     """Show platform version."""
