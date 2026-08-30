@@ -84,6 +84,52 @@ rexp-client ping
 
 注意：`localhost`/`127.0.0.1` 只在本机有效；远端必须用服务端可达的地址（局域网 IP 或 UU 映射地址）。
 
+## Agent 接入（MCP）
+
+`rexp-client` 自带 MCP Server，注册到任意支持 MCP 的 Agent 即可全链路自动化
+（拉取平台事实/Skill → 设计 → 上传 → 提交 → 监控 → 评测/分析 → 拿结果）。
+
+前置（Agent 所在机器）：
+
+```bash
+pip install rexp-client
+rexp-client config set --url http://<服务端地址>:<端口>
+rexp-client ping          # 必须 OK
+```
+
+通用 stdio 配置（服务端机器用 `lab client mcp`，远端用 `rexp-client mcp`，两者等价）：
+
+```text
+name    = rexp
+command = rexp-client      # 服务端机器写 lab
+args    = ["mcp"]          # 服务端机器写 ["client", "mcp"]
+```
+
+Codex（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.rexp]
+command = "rexp-client"
+args = ["mcp"]
+```
+
+（Windows 建议用绝对路径，如 `command = "D:\\Python\\Scripts\\lab.exe"`、`args = ["client", "mcp"]`；
+也可 `codex mcp add rexp -- rexp-client mcp`。）
+
+Claude Desktop（`~/Library/Application Support/Claude/claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "rexp": { "command": "rexp-client", "args": ["mcp"] }
+  }
+}
+```
+
+验证：重启 Agent 后工具列表出现 `rexp_*` 工具（platform_info、skills、submit、upload_project、
+metrics 等），让 Agent 调用 `platform_info` 能返回服务端数据即成功。
+完整指南（含 Cursor/其他客户端与排障）：[docs/agent-mcp.md](docs/agent-mcp.md)。
+
 ## 关键设计
 
 - **PLATFORM_ROOT**：所有数据（research / runs / models_store / datasets_store / cache / tmp）都由根目录派生，
@@ -102,5 +148,5 @@ rexp-client ping
 
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
-Agent 用：[Agent 接入 MCP 指南](docs/agent-mcp.md) · [平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)
+Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md) · [MCP 完整指南](docs/agent-mcp.md)
 
