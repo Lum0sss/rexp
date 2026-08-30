@@ -13,7 +13,7 @@ default_estimate_minutes: 30.0
 auto_evaluate: true
 platform_version: 0.1.0
 git_commit: abc1234
-platform_repo: F:\Projects\codex\platform
+platform_repo: <repo-root>   # 代码仓库位置（运行 lab 的机器）
 ```
 
 ## 节点配置 configs/nodes.yaml

@@ -15,18 +15,19 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 
-CONDA_CANDIDATES = [
-    os.environ.get("CONDA_EXE", ""),
-    r"D:\miniconda\Scripts\conda.exe",
-    r"C:\ProgramData\miniconda3\Scripts\conda.exe",
-    r"C:\Users\%USERNAME%\miniconda3\Scripts\conda.exe",
-]
-
-
 def find_conda_exe() -> str | None:
-    """Locate a conda executable for tests (CONDA_EXE > common locations)."""
-    for candidate in CONDA_CANDIDATES:
-        if candidate and "%" not in candidate and Path(candidate).exists():
+    """Locate a conda executable for tests (CONDA_EXE > PATH > sys.prefix)."""
+    import shutil
+
+    candidates = [
+        os.environ.get("CONDA_EXE", ""),
+        shutil.which("conda") or "",
+        str(Path(sys.prefix) / "Scripts" / "conda.exe"),
+        str(Path(sys.prefix) / "Scripts" / "conda"),
+        str(Path(sys.prefix) / "bin" / "conda"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
             return candidate
     return None
 

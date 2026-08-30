@@ -44,7 +44,10 @@ class LLaDAAdapter(ModelAdapter):
                 load_kwargs.setdefault("torch_dtype", torch.bfloat16)
         if "device_map" not in load_kwargs and torch.cuda.is_available():
             load_kwargs["device_map"] = "auto"
-            load_kwargs.setdefault("max_memory", {0: "15GiB", "cpu": "12GiB"})
+            if "max_memory" not in load_kwargs:
+                _total_mb = torch.cuda.get_device_properties(0).total_memory / 1024**2
+                _gpu_gb = max(1, int((_total_mb * 0.9) / 1024))
+                load_kwargs["max_memory"] = {0: f"{_gpu_gb}GiB"}
         self.model = AutoModel.from_pretrained(checkpoint, **load_kwargs).eval()
         return self
 

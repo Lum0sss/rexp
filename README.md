@@ -3,6 +3,19 @@
 服务于个人科研的、可恢复、可复现、可扩展的实验平台（offline-first，第一版单节点）。
 不是 DLM 专用平台：核心抽象是 Research Project → Experiment → Run → Artifact → Evaluation → Analysis。
 
+## 安装
+
+```bash
+# 完整平台（服务端 + 本地 CLI）：
+pip install rexp
+
+# 仅远程客户端（MacBook / Agent，轻量）：
+pip install rexp-client
+```
+
+所有路径与配置均由用户指定（根目录/服务端端口/客户端地址/实验环境），无写死信息；
+详见 [发布与安装](docs/publishing.md)。
+
 ## 快速开始
 
 ```bash

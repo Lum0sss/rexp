@@ -3,11 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "research-experiment-platform"
+name = "rexp"
 version = "0.1.0"
-description = "A personal, recoverable, reproducible, extensible research experiment platform (offline-first, single-node first)."
+description = "Research Experiment Platform: a recoverable, reproducible, extensible experiment platform with a full HTTP API and agent (MCP) automation."
 readme = "README.md"
 requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "REXP contributors"}]
+keywords = ["research", "experiment", "scheduler", "mcp", "agent", "dlm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+]
 dependencies = [
   "PyYAML>=6.0",
   "pydantic>=2.0",
@@ -27,7 +34,7 @@ research = [
   "einops",
   "tqdm",
 ]
-client = ["mcp>=1.0"]
+client = ["rexp-client>=0.1.0"]
 dev = ["pytest"]
 
 [project.scripts]

@@ -1,0 +1,48 @@
+# 发布与安装（公共分发）
+
+平台以两个 PyPI 包发布，一个仓库、两个分发物：
+
+| 包 | 安装场景 | 内容 | 依赖 |
+|---|---|---|---|
+| `rexp` | 跑实验的机器（服务端） | 平台完整功能 + 本地 CLI（`lab`）+ HTTP API + 客户端薄封装 | pyyaml/pydantic/typer/rich |
+| `rexp-client` | 不跑实验的机器（MacBook/Agent） | 轻量远程客户端 CLI（`rexp-client`）+ MCP Server | mcp + pyyaml |
+
+## 本机构建
+
+```bash
+pip install build
+python -m build                      # 生成 rexp 的 sdist/wheel（仓库根）
+python -m build ./client             # 生成 rexp-client 的 sdist/wheel
+```
+
+## 发布（PyPI）
+
+```bash
+pip install twine
+twine upload dist/*                  # 仓库根的 dist
+twine upload client/dist/*           # client 的 dist
+```
+
+## 用户安装
+
+```bash
+pip install rexp            # 服务端/完整平台
+pip install rexp-client      # 仅远程客户端（MacBook / Agent）
+```
+
+`rexp` 的 `client` extra 会自动带上 `rexp-client`：`pip install "rexp[client]"`。
+
+## 配置全部用户化（无写死信息）
+
+- 平台根目录：`lab init --root <dir>` 或环境变量 `PLATFORM_ROOT`
+- 服务端 host/port：`lab init --host/--port`，运行期 `lab server set-host/set-port`
+- 客户端服务端地址：`lab client config set --url http://<host>:<port>`（存 `~/.rexp/client.yaml`，
+  可用 `REXP_CLIENT_CONFIG` 覆盖路径）
+- 实验环境：`lab node env add <name> --conda-env <env>` 或 `--python <path>`
+- 模型/数据集路径：实验 config 中相对 `PLATFORM_ROOT` 或绝对路径
+- 节点 schedule、模型加载显存上限等均在配置中设置
+
+## 说明
+
+- 公开发行物不包含个人提示词与个人环境问题记录（见 MANIFEST.in）。
+- npm 发布为未来 JS 客户端/UI 的选项，当前 Python 客户端即远程接口。

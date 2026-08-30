@@ -10,7 +10,17 @@ from pathlib import Path
 
 from tests.helpers import PlatformTestCase, find_conda_exe
 
-DREAM_PY = Path("D:/conda/envs/dream/python.exe")
+def _dream_py() -> Path:
+    try:
+        from rexp.server.scheduler import resolve_conda_python
+
+        resolved = resolve_conda_python("dream")
+        return Path(resolved) if resolved else Path("")
+    except Exception:
+        return Path("")
+
+
+DREAM_PY = _dream_py()
 
 
 def _dream_ready() -> bool:
