@@ -17,6 +17,34 @@ python -m build                      # 生成 rexp 的 sdist/wheel（仓库根�
 python -m build ./client             # 生成 rexp-client 的 sdist/wheel
 ```
 
+## 通过 GitHub 发布（推荐）
+
+仓库内置 GitHub Actions，push 代码后即可自动构建并发布，不需要本机 twine。
+
+1. 在 GitHub 创建仓库（公开或私有均可），把本仓库推上去：
+
+   ```bash
+   git remote add origin https://github.com/<你的账号>/<仓库名>.git
+   git push -u origin master
+   ```
+
+2. 生成 PyPI API Token：
+   - PyPI → Account settings → API tokens → Add API token（scope 可选"整个账号"或仅两个项目）；
+   - TestPyPI 同样生成一个（可选）。
+
+3. 把 Token 加到仓库 Secrets（Settings → Secrets and variables → Actions）：
+   - `PYPI_TOKEN`（发布到正式 PyPI）
+   - `TEST_PYPI_TOKEN`（发布到 TestPyPI，可选）
+
+4. 发布方式二选一：
+   - **打标签自动发布**：`git tag v0.1.0 && git push --tags` → workflow 自动构建两个包并发布到 PyPI；
+   - **手动触发**：Actions → Publish to PyPI → Run workflow → target 选 `testpypi` 或 `pypi`。
+
+5. 版本管理：发版前把根 `pyproject.toml` 与 `client/pyproject.toml` 的 `version` 同步更新，
+   并提交；发布后建议补一个 git tag 对齐。
+
+> CI（`python -m unittest`）也会在每个 push/PR 上自动运行。
+
 ## 发布（PyPI）
 
 ```bash
@@ -24,6 +52,8 @@ pip install twine
 twine upload dist/*                  # 仓库根的 dist
 twine upload client/dist/*           # client 的 dist
 ```
+
+（走 GitHub Actions 后，本机 twine 步骤不再需要。）
 
 ## 用户安装
 
