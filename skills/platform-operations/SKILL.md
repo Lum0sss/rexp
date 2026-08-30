@@ -35,7 +35,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ## 3. 命令参考
 
-运行方式：`python lab.py <命令>`（仓库根目录下）。
+运行方式：`lab <命令>`（仓库根目录下）。
 
 ### 初始化与状态
 
@@ -94,18 +94,18 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ```bash
 python -m pip install pyyaml pydantic typer rich   # 运行 lab.py 的环境需要核心依赖
-python lab.py init --root D:\ResearchPlatform
-python lab.py node env add default --conda-env llm-platform
-python lab.py node env install-deps default --research
-python lab.py project create my_idea --version v1 --domain dlm
-python lab.py submit my_idea v1 --config <root>\research\my_idea\v1\configs\smoke.yaml
-python lab.py start            # 前台运行；另开终端用 status/queue 查看
+lab init --root D:\ResearchPlatform
+lab node env add default --conda-env llm-platform
+lab node env install-deps default --research
+lab project create my_idea --version v1 --domain dlm
+lab submit my_idea v1 --config <root>\research\my_idea\v1\configs\smoke.yaml
+lab start            # 前台运行；另开终端用 status/queue 查看
 ```
 
 ### Agent 设计实验前
 
 ```bash
-python lab.py platform info --json
+lab platform info --json
 ```
 
 把返回的 GPU/显存/环境/CUDA/调度窗口事实交给实验设计 Skill；
@@ -114,15 +114,15 @@ python lab.py platform info --json
 ### 断电/异常恢复
 
 ```bash
-python lab.py status           # 若 run 显示 RECOVERABLE
-python lab.py run resume <run_id>
+lab status           # 若 run 显示 RECOVERABLE
+lab run resume <run_id>
 ```
 
 ### 实验失败后重试
 
 ```bash
-python lab.py run show <run_id>          # 看 error_message
-python lab.py run retry <run_id>         # 建 run_XXX 新 run
+lab run show <run_id>          # 看 error_message
+lab run retry <run_id>         # 建 run_XXX 新 run
 ```
 
 ### 23:00 自动暂停
@@ -130,13 +130,13 @@ python lab.py run retry <run_id>         # 建 run_XXX 新 run
 节点 schedule 开启且到暂停时间后，运行中实验自动 PAUSED。次日：
 
 ```bash
-python lab.py start
-python lab.py run resume <run_id>
+lab start
+lab run resume <run_id>
 ```
 
 ## 5. 排障
 
-- `No such command`：用 `python lab.py --help` 查看；嵌套与扁平写法（如
+- `No such command`：用 `lab --help` 查看；嵌套与扁平写法（如
   `project create` / `project-create`）都可用。
 - `Config not found`：报错会显示当前根目录与可用配置；先确认 `lab init` 的根目录，
   再确认 `project create` 已执行。

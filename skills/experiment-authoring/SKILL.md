@@ -9,7 +9,7 @@ Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录�
 不要凭空假设 GPU、显存或环境名：
 
 ```bash
-python lab.py platform info --json   # 结构化的平台事实
+lab platform info --json   # 结构化的平台事实（源码运行时用 python lab.py）
 ```
 
 返回的关键字段（schema_version 0.1）：

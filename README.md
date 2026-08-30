@@ -18,38 +18,40 @@ pip install rexp-client
 
 ## 快速开始
 
+> 通过 pip 安装后，命令是 `lab`；从源码开发运行时才用 `python lab.py`。
+
 ```bash
 # 0. 运行 lab.py 的解释器需要平台核心依赖（pyyaml/pydantic/typer/rich）。
 #    用哪个环境跑平台，就先在那个环境执行下面这行（实验仍可指定其他环境运行）：
 python -m pip install pyyaml pydantic typer rich
 
 # 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里）
-python lab.py init --root D:\ResearchPlatform
+lab init --root D:\ResearchPlatform
 
 # 2. 配置实验环境（例如把默认实验环境指向 llm-platform）
-python lab.py node env add default --conda-env llm-platform
-python lab.py node env list
-python lab.py node env install-deps default --research   # 给该环境补齐平台/科研依赖
+lab node env add default --conda-env llm-platform
+lab node env list
+lab node env install-deps default --research   # 给该环境补齐平台/科研依赖
 
 # 3. 创建研究项目（模板自带一个可跑的 toy experiment）
-python lab.py project create kv_temporal_locality --version v1 --domain dlm
+lab project create kv_temporal_locality --version v1 --domain dlm
 
 # 4. 提交实验
-python lab.py submit kv_temporal_locality v1 --config D:\ResearchPlatform\research\kv_temporal_locality\v1\configs\smoke.yaml
+lab submit kv_temporal_locality v1 --config D:\ResearchPlatform\research\kv_temporal_locality\v1\configs\smoke.yaml
 
 # 5. 启动平台（前台运行；另一终端可随时查看状态）
-python lab.py start
+lab start
 
 # 其他终端：
-python lab.py status
-python lab.py queue
-python lab.py runs
-python lab.py run show <run_id>
-python lab.py run resume <run_id>
-python lab.py run retry <run_id>
-python lab.py run eval <run_id>
-python lab.py run analyze <run_id>
-python lab.py stop
+lab status
+lab queue
+lab runs
+lab run show <run_id>
+lab run resume <run_id>
+lab run retry <run_id>
+lab run eval <run_id>
+lab run analyze <run_id>
+lab stop
 ```
 
 ## 关键设计
@@ -66,7 +68,7 @@ python lab.py stop
 - **可恢复**：checkpoint 原子写入 + 校验和 + manifest；断电后重启自动标记 RECOVERABLE，可续跑。
 - **不污染**：所有运行产物进入 `runs/<project>/<version>/<run_id>/`，禁止写入 research/ 或仓库根目录。
 
-服务端一键部署：`python lab.py server`（调度器 + HTTP API，`/api/v1/*`）；客户端见 `rexp.client`。
+服务端一键部署：`lab server`（调度器 + HTTP API，`/api/v1/*`）；客户端见 `rexp.client`。
 
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
