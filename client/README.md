@@ -5,11 +5,23 @@
 
 ## 安装
 
+正式发布后，从 PyPI 安装（MacBook 等直接可用）：
+
+```bash
+pip install rexp-client
+```
+
+本地开发 / 从源码安装（在 REXP 仓库目录下）：
+
 ```bash
 pip install ./client
 ```
 
-（在 REXP 仓库目录下执行；或把 `client/` 拷到 MacBook 后 `pip install ./client`。）
+预发布测试（TestPyPI）：
+
+```bash
+pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ rexp-client
+```
 
 ## 配置
 

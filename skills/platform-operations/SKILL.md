@@ -55,8 +55,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   project-create/upload/skills/node/envs/doctor`：远程调用服务端 API 执行对应操作。
 - `lab client mcp`：把客户端作为 MCP Server（stdio）供 Agent 自动化控制（拉取 facts/skills →
   设计 → upload → submit → 监控 → eval/analyze 取结果）。
-- 独立客户端（MacBook 等）：拷贝仓库 `client/` 后 `pip install ./client`，用 `rexp-client` 命令
-  执行同样的远程操作与 MCP（`rexp-client mcp`）；依赖仅 mcp + pyyaml。
+- 独立客户端（MacBook 等）：`pip install rexp-client`（本地开发可用 `pip install ./client`），用
+  `rexp-client` 命令执行远程操作与 MCP（`rexp-client mcp`）；依赖仅 mcp + pyyaml。
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 

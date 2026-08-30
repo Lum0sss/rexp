@@ -24,7 +24,7 @@
       客户端连接地址可配置（`lab client config set` / `ping` / `info`）
 - [x] 服务端 API 覆盖全部 CLI 操作（项目/上传/提交/控制/评测/分析/结果/配置/Skill）
 - [x] 客户端 MCP Server（`lab client mcp`）：Agent 全链路自动化（拉取 facts/skills → 设计 → 上传 → 提交 → 监控 → 取结果）
-- [x] 独立轻量客户端包 `client/`（rexp-client）：MacBook 等只装客户端，`pip install ./client`
+- [x] 独立轻量客户端包 `client/`（rexp-client）：MacBook 等只装客户端，`pip install rexp-client`
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /
       restart / schedule block / auto pause / retry / target_node / resource mismatch /
