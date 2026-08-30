@@ -18,9 +18,10 @@ CLI 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Serv
 对接 `rexp.client` 与 `/api/v1/*`，无需改动核心。共享的 `rexp.core`、`rexp.models`、
 `rexp.datasets` 被服务端与实验代码复用。
 
-服务端 host/port 存于 `configs/platform.yaml` 的 `server:` 段（`lab init --port` 指定，
-`lab server set-port/set-host` 修改）；客户端连接地址存于 `~/.rexp/client.yaml`
-（`lab client config set` 修改，`REXP_CLIENT_CONFIG` 可覆盖路径）。
+本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
+`config.yaml` 保存服务端配置（platform_root / node_id / server host+port，`lab server
+set-port/set-host` 修改），`client.yaml` 保存客户端连接地址。旧安装写在
+`configs/platform.yaml` 的 `server:` 段仍作为回退读取。
 
 客户端还提供 MCP Server（`lab client mcp`，stdio）：Agent 以 MCP 工具形式调用平台的全部
 远程能力（平台事实/Skill/项目上传/提交/控制/评测/分析/取结果），实现全链路自动化。

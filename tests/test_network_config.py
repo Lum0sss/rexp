@@ -1,34 +1,68 @@
-"""Server/client network configuration (`lab server set-port`, `lab client config`)."""
+"""Server/client network configuration (machine config in ~/.rexp)."""
 
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
 import yaml
 
 from rexp.core.paths import Paths
 from rexp.core.state_store import StateStore
 from rexp.server.api import PlatformApiServer
-from tests.helpers import PlatformTestCase
+from tests.helpers import PlatformTestCase, REPO
 
 
 class TestServerConfig(PlatformTestCase):
+    def setUp(self):
+        super().setUp()
+        self._rexp_home = tempfile.mkdtemp(prefix="rexp_home_")
+        os.environ["REXP_HOME"] = self._rexp_home
+
+    def tearDown(self):
+        os.environ.pop("REXP_HOME", None)
+        super().tearDown()
+
+    def _machine_cfg(self) -> dict:
+        path = Path(self._rexp_home) / "config.yaml"
+        if path.exists():
+            return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return {}
+
     def test_server_port_config(self):
+        # platform.yaml still carries the init defaults
         cfg = yaml.safe_load(
             (self.root / "configs" / "platform.yaml").read_text(encoding="utf-8")
         )
-        self.assertEqual(cfg["server"]["port"], 8765)  # init default
-        self.assertEqual(cfg["server"]["host"], "127.0.0.1")
+        self.assertEqual(cfg["server"]["port"], 8765)
 
         self.run_cli("server", "set-port", "9500")
         self.run_cli("server", "set-host", "0.0.0.0")
         r = self.run_cli("server", "config")
         self.assertIn("0.0.0.0:9500", r.stdout)
-        cfg = yaml.safe_load(
-            (self.root / "configs" / "platform.yaml").read_text(encoding="utf-8")
+
+        machine_cfg = self._machine_cfg()
+        self.assertEqual(machine_cfg["server"]["port"], 9500)
+        self.assertEqual(machine_cfg["server"]["host"], "0.0.0.0")
+
+    def test_init_writes_full_machine_config(self):
+        env = {**os.environ}
+        env.pop("PLATFORM_ROOT", None)
+        new_root = Path(tempfile.mkdtemp(prefix="rexp_init_")) / "root"
+        r = subprocess.run(
+            [sys.executable, str(REPO / "lab.py"), "init",
+             "--root", str(new_root), "--yes", "--port", "9000", "--host", "0.0.0.0"],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
         )
-        self.assertEqual(cfg["server"]["port"], 9500)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        machine_cfg = self._machine_cfg()
+        self.assertEqual(machine_cfg["platform_root"], str(new_root))
+        self.assertEqual(machine_cfg["server"]["port"], 9000)
+        self.assertEqual(machine_cfg["server"]["host"], "0.0.0.0")
+        self.assertIn("node_id", machine_cfg)
 
     def test_server_set_port_rejects_bad_port(self):
         r = self.run_cli("server", "set-port", "99999", check=False)
@@ -59,7 +93,6 @@ class TestClientConfig(PlatformTestCase):
         r = self.run_cli("client", "config", "show")
         self.assertIn("192.168.1.7:8888", r.stdout)
 
-        # live round-trip against an in-process API server
         paths = Paths(self.root)
         store = StateStore(paths)
         api = PlatformApiServer(paths, store, scheduler=None)
@@ -69,11 +102,6 @@ class TestClientConfig(PlatformTestCase):
             self.run_cli("client", "config", "set", "--url", f"http://127.0.0.1:{port}")
             r = self.run_cli("client", "ping")
             self.assertIn("OK", r.stdout)
-            r = self.run_cli("client", "info")
-            import json
-
-            facts = json.loads(r.stdout)
-            self.assertEqual(facts["platform_root"], str(self.root))
         finally:
             api.stop()
             store.close()

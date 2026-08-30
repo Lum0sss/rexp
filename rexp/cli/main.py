@@ -271,7 +271,17 @@ def init(
     store.upsert_node(**det)
     store.close()
     if not os.environ.get("PLATFORM_ROOT"):
-        write_user_config_root(paths.root)
+        from rexp.core.machine import load_machine_config, save_machine_config
+
+        machine_cfg = load_machine_config()
+        machine_cfg.update(
+            {
+                "platform_root": str(paths.root),
+                "node_id": cfg.node_id,
+                "server": {"host": host, "port": port},
+            }
+        )
+        save_machine_config(machine_cfg)
     console.print(f"[green]Platform initialized at {paths.root}[/green]")
     console.print(f"Node id: {cfg.node_id}")
     console.print("Next: `lab node env add default --conda-env llm-platform`, then `lab project create ...`")
@@ -871,6 +881,31 @@ def analyze(
     store.close()
 
 
+def _machine_server(paths) -> dict:
+    from rexp.core.machine import load_machine_config
+
+    return load_machine_config().get("server") or {}
+
+
+def _effective_server(paths) -> tuple[str, int]:
+    platform_cfg = load_platform_config(paths)
+    machine_server = _machine_server(paths)
+    host = machine_server.get("host") or platform_cfg.server.host
+    port = machine_server.get("port") or platform_cfg.server.port
+    return host, port
+
+
+def _save_machine_server(paths, **fields) -> dict:
+    from rexp.core.machine import load_machine_config, save_machine_config
+
+    machine_cfg = load_machine_config()
+    server = dict(machine_cfg.get("server") or {})
+    server.update({k: v for k, v in fields.items() if v is not None})
+    machine_cfg["server"] = server
+    save_machine_config(machine_cfg)
+    return server
+
+
 def _server_run(host: str, port: int) -> None:
     paths = _paths()
     _require_initialized(paths)
@@ -911,8 +946,8 @@ def server_callback(
         return
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    _server_run(host or cfg.server.host, port or cfg.server.port)
+    default_host, default_port = _effective_server(paths)
+    _server_run(host or default_host, port or default_port)
 
 
 @server_app.command("run")
@@ -923,8 +958,8 @@ def server_run(
     """Run the experiment server (scheduler + HTTP API)."""
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    _server_run(host or cfg.server.host, port or cfg.server.port)
+    default_host, default_port = _effective_server(paths)
+    _server_run(host or default_host, port or default_port)
 
 
 @server_app.command("set-port")
@@ -935,11 +970,11 @@ def server_set_port(port: int = typer.Argument(..., help="new server port (1-655
         raise typer.Exit(1)
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    cfg.server.port = port
-    save_platform_config(paths, cfg)
+    _save_machine_server(paths, port=port)
+    from rexp.core.machine import MACHINE_CONFIG
+
     console.print(
-        f"Server port set to {port} (configs/platform.yaml). Restart `lab server` to apply."
+        f"Server port set to {port} ({MACHINE_CONFIG}). Restart `lab server` to apply."
     )
 
 
@@ -948,10 +983,12 @@ def server_set_host(host: str = typer.Argument(..., help="bind host, e.g. 0.0.0.
     """Change the server bind host in the platform config."""
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    cfg.server.host = host
-    save_platform_config(paths, cfg)
-    console.print(f"Server host set to {host}. Restart `lab server` to apply.")
+    _save_machine_server(paths, host=host)
+    from rexp.core.machine import MACHINE_CONFIG
+
+    console.print(
+        f"Server host set to {host} ({MACHINE_CONFIG}). Restart `lab server` to apply."
+    )
 
 
 @server_app.command("config")
@@ -959,8 +996,10 @@ def server_config():
     """Show the configured server host/port."""
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    console.print(f"Server: http://{cfg.server.host}:{cfg.server.port}")
+    host, port = _effective_server(paths)
+    from rexp.core.machine import MACHINE_CONFIG
+
+    console.print(f"Server: http://{host}:{port}  (machine config: {MACHINE_CONFIG})")
 
 
 @client_cfg_app.command("show")

@@ -35,7 +35,8 @@ pip install rexp-client      # 仅远程客户端（MacBook / Agent）
 ## 配置全部用户化（无写死信息）
 
 - 平台根目录：`lab init --root <dir>` 或环境变量 `PLATFORM_ROOT`
-- 服务端 host/port：`lab init --host/--port`，运行期 `lab server set-host/set-port`
+- 服务端 host/port：`lab init --host/--port`，运行期 `lab server set-host/set-port`；
+  本机配置保存在 `~/.rexp/config.yaml`（目录可用 `REXP_HOME` 覆盖）
 - 客户端服务端地址：`lab client config set --url http://<host>:<port>`（存 `~/.rexp/client.yaml`，
   可用 `REXP_CLIENT_CONFIG` 覆盖路径）
 - 实验环境：`lab node env add <name> --conda-env <env>` 或 `--python <path>`

@@ -9,9 +9,8 @@ import os
 from pathlib import Path
 from urllib.parse import urlparse
 
-CLIENT_CONFIG = Path(
-    os.environ.get("REXP_CLIENT_CONFIG", Path.home() / ".rexp" / "client.yaml")
-)
+_HOME = Path(os.environ.get("REXP_HOME", Path.home() / ".rexp"))
+CLIENT_CONFIG = Path(os.environ.get("REXP_CLIENT_CONFIG", _HOME / "client.yaml"))
 DEFAULT_SERVER_URL = "http://127.0.0.1:8765"
 
 

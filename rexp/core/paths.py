@@ -11,7 +11,7 @@ from pathlib import Path
 
 ENV_PLATFORM_ROOT = "PLATFORM_ROOT"
 INTERNAL_DIR = ".platform"
-USER_CONFIG = Path.home() / ".rexp" / "config.yaml"
+from rexp.core.machine import MACHINE_CONFIG as USER_CONFIG  # noqa: E402
 
 
 class Paths:
@@ -130,28 +130,18 @@ def resolve_platform_root(cli_root: str | None = None, interactive: bool = False
 
 
 def read_user_config_root() -> Path | None:
-    try:
-        if USER_CONFIG.exists():
-            import yaml
+    from rexp.core.machine import machine_platform_root
 
-            data = yaml.safe_load(USER_CONFIG.read_text(encoding="utf-8")) or {}
-            root = data.get("platform_root")
-            if root:
-                return Path(root).expanduser().resolve()
-    except Exception:
-        pass
+    root = machine_platform_root()
+    if root:
+        return Path(root).expanduser().resolve()
     return None
 
 
 def write_user_config_root(root: Path) -> None:
-    try:
-        import yaml
+    from rexp.core.machine import load_machine_config, save_machine_config
 
-        USER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-        USER_CONFIG.write_text(
-            yaml.safe_dump({"platform_root": str(root)}, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+    cfg = load_machine_config()
+    cfg["platform_root"] = str(root)
+    save_machine_config(cfg)
 
