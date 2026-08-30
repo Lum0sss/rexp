@@ -1,8 +1,13 @@
 # Agent 接入指南（MCP）
 
-`rexp-client` 自带 MCP Server（`rexp-client mcp`，stdio 传输）。把这条命令注册到任意支持
-MCP 的 Agent 客户端，Agent 就能直接调用平台的全部远程能力：
+`rexp-client` 自带 MCP Server（stdio 传输）。把下面任一条命令注册到任意支持 MCP 的
+Agent 客户端，Agent 就能直接调用平台的全部远程能力：
 拉取平台事实/Skill → 设计实验 → 上传项目 → 提交 → 监控 → 评测/分析 → 拿结果。
+
+- **远端轻量客户端**（MacBook / Agent 专用机器）：`rexp-client mcp`
+- **服务端机器**（安装了 `rexp-server`，自带客户端）：`lab client mcp`
+
+两者等价（`lab client mcp` 内部就是同一个 MCP server），本指南已用该方式实测通过。
 
 ## 0. 前置
 
@@ -44,6 +49,9 @@ env = { "REXP_CLIENT_CONFIG" = "/绝对路径/client.yaml" }
 command = "rexp-client"
 args = ["mcp"]
 ```
+
+（Windows 下建议写绝对路径，例如 `command = "D:\Python\Scripts\rexp-client.exe"`；
+本指南已在 Windows Codex 配置中实测该格式可用。）
 
 也可以用命令添加（效果同上）：
 
@@ -92,5 +100,6 @@ codex mcp list          # 确认已注册
 ## 6. 说明
 
 - 也可以直接用 Python 模块方式启动：`python -m rexp_client.mcp`（等价于 `rexp-client mcp`）；
+- 依赖的 `mcp` SDK 钉在 1.x（`mcp>=1.0,<2`）：本 MCP server 使用 v1 `FastMCP` API；
 - `rexp-client mcp` 连接的是 `~/.rexp/client.yaml` 里配置的服务端地址；换服务端就改
   `rexp-client config set --url ...`，Agent 无需改配置。

@@ -56,3 +56,6 @@ rexp-client mcp
 
 把这条命令注册为 Agent 的 stdio MCP server 即可全链路自动化：
 拉取 facts/skills → 设计 → 上传 → 提交 → 监控 → 评测/分析 → 取结果。
+服务端机器（装了 rexp-server）用等价的 `lab client mcp`。
+各 Agent（Codex / Claude Desktop / Cursor 等）的配置示例见
+[Agent 接入指南](../docs/agent-mcp.md)。

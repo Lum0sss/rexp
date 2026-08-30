@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexp-client"
-version = "0.1.4"
+version = "0.1.5"
 description = "Standalone lightweight client for the REXP experiment platform (remote control + MCP for agents)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "mcp>=1.0",
+  "mcp>=1.0,<2",  # v1 API (FastMCP); mcp 2.x renamed FastMCP -> MCPServer
   "PyYAML>=6.0",
 ]
 
