@@ -64,6 +64,26 @@ lab stop
 
 > 说明：`lab server` 是网络服务（供远程/客户端连接）；`lab start` 只是本机调度器，不带 HTTP API。
 
+## UU 远程（TCP 端口映射）
+
+HTTP API 基于 TCP，UU 只支持 TCP 端口映射也能直接使用：
+
+```bash
+# 1. 服务端（宿舍机）：
+lab server set-host 0.0.0.0
+lab server set-port 9000
+lab server
+
+# 2. UU 客户端：添加 TCP 端口映射，映射本地 9000 端口
+
+# 3. 远端（MacBook）：
+pip install rexp-client
+rexp-client config set --url http://<UU分配的地址>:<映射端口>
+rexp-client ping
+```
+
+注意：`localhost`/`127.0.0.1` 只在本机有效；远端必须用服务端可达的地址（局域网 IP 或 UU 映射地址）。
+
 ## 关键设计
 
 - **PLATFORM_ROOT**：所有数据（research / runs / models_store / datasets_store / cache / tmp）都由根目录派生，

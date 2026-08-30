@@ -48,6 +48,9 @@ python -m build ./client             # 生成 rexp-client 的 sdist/wheel
 
 > CI（`python -m unittest`）也会在每个 push/PR 上自动运行。
 
+> 远程访问：HTTP API 基于 TCP，兼容 UU 等仅支持 TCP 端口映射的工具（服务端绑 0.0.0.0，
+> 客户端使用映射后的公网地址）。
+
 ## 发布（PyPI）
 
 ```bash

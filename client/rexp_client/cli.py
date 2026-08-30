@@ -35,6 +35,18 @@ def _client() -> PlatformClient:
     return PlatformClient(server_url())
 
 
+def _conn_hint(exc: Exception) -> str:
+    name = type(exc).__name__
+    msg = str(exc)
+    if name == "RemoteDisconnected":
+        return "（对端关闭连接：地址可能不是 REXP 服务端，或 UU 映射未生效）"
+    if "Connection refused" in msg or name == "ConnectionRefusedError":
+        return "（连接被拒：服务端未启动或端口不对）"
+    if "timed out" in msg or name in ("TimeoutError", "socket.timeout"):
+        return "（连接超时：地址不可达，检查网络/防火墙/UU 映射）"
+    return ""
+
+
 def _out(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -61,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     for name in ("ping", "info", "skills", "node", "envs", "doctor", "queue", "projects", "mcp"):
         sub.add_parser(name)
+    sub.choices["ping"].add_argument("--url", help="temporarily test this URL instead of the configured one")
 
     p = sub.add_parser("submit")
     p.add_argument("project")
@@ -107,8 +120,13 @@ def main(argv=None) -> int:
                 print("Provide --url, --host or --port", file=sys.stderr)
                 return 1
         elif args.cmd == "ping":
-            info = _client().health()
-            print(f"OK {server_url()} status={info.get('status')}")
+            url = args.url or server_url()
+            try:
+                info = PlatformClient(url).health()
+                print(f"OK {url} status={info.get('status')}")
+            except Exception as exc:
+                print(f"Error: {type(exc).__name__}: {exc} {_conn_hint(exc)}", file=sys.stderr)
+                return 1
         elif args.cmd == "info":
             _out(_client().platform_info())
         elif args.cmd == "skills":

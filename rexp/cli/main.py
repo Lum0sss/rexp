@@ -926,6 +926,9 @@ def _server_run(host: str, port: int) -> None:
         "API: /api/v1/platform/info  /api/v1/runs  /api/v1/runs/<id>  "
         "POST /api/v1/runs  POST /api/v1/control/stop"
     )
+    console.print(
+        "对外访问：HTTP 基于 TCP，UU/路由器映射端口后，客户端使用映射出的地址:端口即可"
+    )
     try:
         while True:
             time.sleep(3600)
@@ -1038,17 +1041,26 @@ def client_config_set(
 
 
 @client_app.command("ping")
-def client_ping():
+def client_ping(url: Optional[str] = typer.Option(None, "--url", help="temporarily test this URL")):
     """Check connectivity to the configured server."""
     from rexp.client.api import PlatformClient
     from rexp.client.config import server_url
 
-    url = server_url()
+    target = url or server_url()
     try:
-        info = PlatformClient(url).health()
-        console.print(f"[green]OK[/green] {url} status={info.get('status')}")
+        info = PlatformClient(target).health()
+        console.print(f"[green]OK[/green] {target} status={info.get('status')}")
     except Exception as exc:
-        console.print(f"[red]Cannot reach {url}: {type(exc).__name__}: {exc}[/red]")
+        name = type(exc).__name__
+        msg = str(exc)
+        hint = ""
+        if name == "RemoteDisconnected":
+            hint = " (地址可能不是 REXP 服务端，或 UU 映射未生效)"
+        elif "Connection refused" in msg:
+            hint = " (服务端未启动或端口不对)"
+        elif "timed out" in msg:
+            hint = " (地址不可达，检查网络/防火墙/UU 映射)"
+        console.print(f"[red]Cannot reach {target}: {name}: {exc}{hint}[/red]")
         raise typer.Exit(1)
 
 

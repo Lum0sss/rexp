@@ -172,6 +172,7 @@ class PlatformApiServer:
                 pass
 
         self._httpd = ThreadingHTTPServer((host, port), Handler)
+        self._httpd.daemon_threads = True
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
         return self
