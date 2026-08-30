@@ -1,0 +1,46 @@
+# rexp-client（独立客户端）
+
+给**不跑实验的机器**（如 MacBook）用的轻量客户端：通过 HTTP 远程控制 REXP 服务端，
+也可以作为 MCP Server 供 Agent 自动化使用。依赖只有 `mcp` 和 `pyyaml`，不含服务端代码。
+
+## 安装
+
+```bash
+pip install ./client
+```
+
+（在 REXP 仓库目录下执行；或把 `client/` 拷到 MacBook 后 `pip install ./client`。）
+
+## 配置
+
+```bash
+rexp-client config set --url http://<服务器>:<端口>
+rexp-client config show
+```
+
+## 常用命令
+
+```bash
+rexp-client ping                          # 连通测试
+rexp-client info                          # 平台事实（硬件/环境/调度）
+rexp-client skills                        # 拉取服务端 Skill（Agent 设计实验用）
+rexp-client projects                      # 项目列表
+rexp-client project-create demo --version v1
+rexp-client upload demo v1 ./demo         # 上传本地项目目录
+rexp-client submit demo v1 --config <服务端上的config路径>
+rexp-client queue                         # 排队中的实验
+rexp-client runs                          # 全部实验
+rexp-client run run_001
+rexp-client resume run_001 | cancel | retry
+rexp-client eval run_001 | analyze run_001
+rexp-client metrics run_001 | analysis run_001
+```
+
+## Agent（MCP）
+
+```bash
+rexp-client mcp
+```
+
+把这条命令注册为 Agent 的 stdio MCP server 即可全链路自动化：
+拉取 facts/skills → 设计 → 上传 → 提交 → 监控 → 评测/分析 → 取结果。

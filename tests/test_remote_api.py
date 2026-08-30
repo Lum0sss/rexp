@@ -79,7 +79,7 @@ class TestMCPModule(unittest.TestCase):
         from rexp.client import mcp as mcp_module
 
         self.assertTrue(hasattr(mcp_module, "_run"))
-        self.assertTrue(hasattr(mcp_module, "server_url"))
+        self.assertTrue(hasattr(mcp_module, "_client"))
 
 
 if __name__ == "__main__":

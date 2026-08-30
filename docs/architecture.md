@@ -25,6 +25,9 @@ CLI 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Serv
 客户端还提供 MCP Server（`lab client mcp`，stdio）：Agent 以 MCP 工具形式调用平台的全部
 远程能力（平台事实/Skill/项目上传/提交/控制/评测/分析/取结果），实现全链路自动化。
 
+客户端代码位于独立轻量包 `client/`（`rexp_client`，依赖仅 mcp + pyyaml），可单独安装到
+不跑实验的机器（如 MacBook）；平台侧 `rexp/client/*` 是该包的薄封装。
+
 ## 核心概念
 
 - **Research Project**：科研工作的基本单位（一个 Idea 对应一个 project），下含版本 v1/v2/...，每个版本含
