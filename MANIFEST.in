@@ -3,3 +3,7 @@ exclude 提示词.md
 exclude docs/环境问题记录.md
 exclude .codex
 exclude .agents
+
+# Exclude caches and build leftovers from sdists
+global-exclude __pycache__ *.py[cod]
+recursive-exclude * __pycache__

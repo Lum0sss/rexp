@@ -599,6 +599,8 @@ def project_create(
     for src in tpl_dir.rglob("*"):
         if src.is_dir():
             continue
+        if "__pycache__" in src.parts or src.suffix in (".pyc", ".pyo"):
+            continue
         target = dest / src.relative_to(tpl_dir)
         target.parent.mkdir(parents=True, exist_ok=True)
         text = src.read_text(encoding="utf-8")
