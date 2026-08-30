@@ -102,5 +102,5 @@ rexp-client ping
 
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
-Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)
+Agent 用：[Agent 接入 MCP 指南](docs/agent-mcp.md) · [平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)
 
