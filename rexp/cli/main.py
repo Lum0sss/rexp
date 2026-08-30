@@ -931,7 +931,12 @@ def _server_run(host: str, port: int) -> None:
     )
     try:
         while True:
-            time.sleep(3600)
+            # Exit when `lab stop` (or an external stop request) turned the
+            # scheduler OFF; otherwise we would keep holding the port.
+            state = store.get_platform_status() or {}
+            if state.get("status") == "OFF":
+                break
+            time.sleep(1)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1097,7 +1102,8 @@ def client_mcp():
     """Run the client as an MCP server (stdio) for agents."""
     from rexp.client.mcp import _run
 
-    console.print("Starting REXP client MCP server (stdio)...")
+    # MCP stdio requires stdout to carry only JSON-RPC; any banner must go to stderr.
+    sys.stderr.write("Starting REXP client MCP server (stdio)...\n")
     _run()
 
 
