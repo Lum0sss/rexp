@@ -21,12 +21,11 @@ pip install rexp-client
 > 通过 pip 安装后，命令是 `lab`；从源码开发运行时才用 `python lab.py`。
 
 ```bash
-# 0. 运行 lab.py 的解释器需要平台核心依赖（pyyaml/pydantic/typer/rich）。
-#    用哪个环境跑平台，就先在那个环境执行下面这行（实验仍可指定其他环境运行）：
+# 0. 安装：pip 会自动装好依赖；源码开发时才对运行解释器执行：
 python -m pip install pyyaml pydantic typer rich
 
-# 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里）
-lab init --root D:\ResearchPlatform
+# 1. 初始化平台根目录（根目录可随时更换，模型/数据都放这里；--port 顺手指定服务端端口）
+lab init --root D:\ResearchPlatform --port 9000
 
 # 2. 配置实验环境（例如把默认实验环境指向 llm-platform）
 lab node env add default --conda-env llm-platform
@@ -39,10 +38,19 @@ lab project create kv_temporal_locality --version v1 --domain dlm
 # 4. 提交实验
 lab submit kv_temporal_locality v1 --config D:\ResearchPlatform\research\kv_temporal_locality\v1\configs\smoke.yaml
 
-# 5. 启动平台（前台运行；另一终端可随时查看状态）
-lab start
+# 5. 配置并启动服务端（调度器 + HTTP API，前台运行）
+lab server set-host 0.0.0.0        # 远程访问必须绑 0.0.0.0
+lab server set-port 9000           # 修改端口（可选，默认 8765；写入 ~/.rexp/config.yaml）
+lab server config                  # 查看当前 host/port
+lab server                         # 启动；Ctrl+C 停止
 
-# 其他终端：
+# 6. 客户端连接（另一台机器 / MacBook / Agent）：
+pip install rexp-client
+rexp-client config set --url http://<服务器IP或映射地址>:9000
+rexp-client ping                    # 验证连通
+rexp-client info                    # 拉取平台事实
+
+# 本机查看状态（服务端运行时，另开终端）：
 lab status
 lab queue
 lab runs
@@ -53,6 +61,8 @@ lab run eval <run_id>
 lab run analyze <run_id>
 lab stop
 ```
+
+> 说明：`lab server` 是网络服务（供远程/客户端连接）；`lab start` 只是本机调度器，不带 HTTP API。
 
 ## 关键设计
 
