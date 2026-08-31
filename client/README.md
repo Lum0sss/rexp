@@ -38,6 +38,7 @@ rexp-client info                          # 平台事实（硬件/环境/调度�
 rexp-client skills                        # 拉取服务端 Skill（Agent 设计实验用）
 rexp-client projects                      # 项目列表
 rexp-client model list | dataset list       # 模型/数据集列表（add/update/remove 同理）
+rexp-client model show <name>                 # 含下载状态/进度（downloading/ready/failed）
 rexp-client project-create demo --version v1
 rexp-client upload demo v1 ./demo         # 上传本地项目目录
 rexp-client submit demo v1 --config <服务端上的config路径>

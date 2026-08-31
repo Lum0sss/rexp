@@ -76,6 +76,9 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   `models/get_model/add_model/update_model/remove_model` 与 datasets 同名工具。
 - 实验引用：`platform_facts` 的 `models[]` / `datasets[]` 带绝对 `path`，实验代码用该路径
   加载即可，不要写死 AutoModel 下载到系统缓存；`--repo-id` 下载优先 modelscope。
+- 下载是服务端后台任务：`add --repo-id` 立即返回 `status=downloading`，用
+  `model show` / `dataset show`（或 MCP `get_model/get_dataset`）看
+  `download.downloaded_bytes` 进度；`status=ready` 表示完成，`status=failed` 看 `download.error`。
 
 ### 节点与环境
 

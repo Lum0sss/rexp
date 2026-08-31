@@ -677,7 +677,6 @@ def _asset_show_one(info: dict) -> None:
     console.print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
-@app.command("model-list")
 @model_app.command("list")
 def model_list():
     """List models in models_store."""
@@ -686,7 +685,6 @@ def model_list():
     _show_assets(asset_registry.list_models(paths))
 
 
-@app.command("model-show")
 @model_app.command("show")
 def model_show(name: str):
     """Show one model asset (manifest + path)."""
@@ -699,7 +697,6 @@ def model_show(name: str):
         raise typer.Exit(1)
 
 
-@app.command("model-add")
 @model_app.command("add")
 def model_add(
     name: str,
@@ -719,7 +716,6 @@ def model_add(
     console.print(f"[green]Model added: {info['path']}[/green]")
 
 
-@app.command("model-update")
 @model_app.command("update")
 def model_update(
     name: str,
@@ -737,7 +733,6 @@ def model_update(
         raise typer.Exit(1)
 
 
-@app.command("model-remove")
 @model_app.command("remove")
 def model_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
     """Delete a model asset (models_store/<name>)."""
@@ -753,7 +748,6 @@ def model_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help=
     console.print(f"[green]Removed: {info['name']}[/green]")
 
 
-@app.command("dataset-list")
 @dataset_app.command("list")
 def dataset_list():
     """List datasets in datasets_store."""
@@ -762,7 +756,6 @@ def dataset_list():
     _show_assets(asset_registry.list_datasets(paths))
 
 
-@app.command("dataset-show")
 @dataset_app.command("show")
 def dataset_show(name: str):
     """Show one dataset asset."""
@@ -775,7 +768,6 @@ def dataset_show(name: str):
         raise typer.Exit(1)
 
 
-@app.command("dataset-add")
 @dataset_app.command("add")
 def dataset_add(
     name: str,
@@ -795,7 +787,6 @@ def dataset_add(
     console.print(f"[green]Dataset added: {info['path']}[/green]")
 
 
-@app.command("dataset-update")
 @dataset_app.command("update")
 def dataset_update(
     name: str,
@@ -813,7 +804,6 @@ def dataset_update(
         raise typer.Exit(1)
 
 
-@app.command("dataset-remove")
 @dataset_app.command("remove")
 def dataset_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
     """Delete a dataset asset (datasets_store/<name>)."""

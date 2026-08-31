@@ -26,6 +26,14 @@ repo_id: GSAI-ML/LLaDA-8B-Instruct   # 下载来源；local 时为空
 description: ""
 added_at: "2026-08-31T09:00:00+00:00"
 updated_at: "2026-08-31T09:00:00+00:00"
+status: ready          # ready | downloading | failed
+download:              # 仅 --repo-id 下载期间/之后有值
+  started_at: "..."
+  finished_at: "..."   # 完成后
+  downloaded_bytes: 0  # 进度（字节）
+  total_bytes: null
+  message: "downloaded 123 bytes"
+  error: null          # failed 时带原因
 size_bytes: 17179869184
 file_count: 6
 ```

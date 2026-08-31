@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexp-client"
-version = "0.1.18"
+version = "0.1.19"
 description = "Standalone lightweight client for the REXP experiment platform (remote control + MCP for agents)."
 readme = "README.md"
 requires-python = ">=3.10"

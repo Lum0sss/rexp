@@ -71,6 +71,51 @@ class TestAssets(PlatformTestCase):
         self.assertEqual([d["name"] for d in facts["datasets"]], ["d1"])
         self.assertTrue(str(self.root) in facts["models"][0]["path"])
 
+    def test_repo_download_is_async_with_status(self):
+        import time
+        from unittest import mock
+
+        from rexp.server import assets as assets_mod
+
+        def fake_download(repo_id, source, dest):
+            time.sleep(0.3)
+            (dest / "model.safetensors").write_bytes(b"y" * 1000)
+
+        with mock.patch.object(assets_mod, "_download", side_effect=fake_download):
+            info = assets_mod.add_model(self._paths(), "dl-model", source="huggingface", repo_id="x/y")
+            self.assertEqual(info["status"], "downloading")
+            deadline = time.time() + 10
+            got = info
+            while time.time() < deadline:
+                got = assets_mod.get_model(self._paths(), "dl-model")
+                if got.get("status") == "ready":
+                    break
+                time.sleep(0.2)
+        self.assertEqual(got["status"], "ready")
+        self.assertGreater(got["size_bytes"], 0)
+        self.assertEqual(got["download"]["message"], "download complete")
+
+    def test_download_failure_sets_status(self):
+        import time
+        from unittest import mock
+
+        from rexp.server import assets as assets_mod
+
+        def boom(repo_id, source, dest):
+            raise RuntimeError("network down")
+
+        with mock.patch.object(assets_mod, "_download", side_effect=boom):
+            assets_mod.add_model(self._paths(), "bad-model", source="huggingface", repo_id="x/y")
+            deadline = time.time() + 10
+            got = {}
+            while time.time() < deadline:
+                got = assets_mod.get_model(self._paths(), "bad-model")
+                if got.get("status") == "failed":
+                    break
+                time.sleep(0.2)
+        self.assertEqual(got["status"], "failed")
+        self.assertIn("network down", got["download"]["error"])
+
     def test_http_api_surface(self):
         from rexp.core.state_store import StateStore
         from rexp.server.api import PlatformApiServer

@@ -6,8 +6,11 @@ Layout:
 
 Every asset is a directory with an asset.yaml manifest, so experiment code can
 reference the absolute path from platform facts and never auto-downloads into
-system caches. Best-effort download (modelscope / huggingface) is supported when
-the matching SDK is installed on the server.
+system caches.
+
+Downloads (--repo-id) run in a background thread and report status through the
+manifest: status = downloading -> ready | failed, plus downloaded_bytes progress
+so remote clients can poll `model show` / `dataset show` for progress.
 """
 
 from __future__ import annotations
@@ -15,6 +18,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -26,6 +31,7 @@ from rexp.core.paths import Paths
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 MANIFEST = "asset.yaml"
 _SOURCES = ("local", "modelscope", "huggingface")
+_PROGRESS_INTERVAL = 1.5
 
 
 def _now() -> str:
@@ -34,6 +40,10 @@ def _now() -> str:
 
 def _dir_size(root: Path) -> int:
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+def _file_count(root: Path) -> int:
+    return sum(1 for p in root.rglob("*") if p.is_file())
 
 
 def _manifest_path(root: Path) -> Path:
@@ -114,6 +124,64 @@ def _download(repo_id: str, source: str, dest: Path) -> None:
         snapshot_download(repo_id, local_dir=str(dest))
 
 
+def _monitor_progress(dest: Path, stop: threading.Event) -> None:
+    while not stop.wait(_PROGRESS_INTERVAL):
+        if not dest.exists():
+            return
+        try:
+            meta = _read_manifest(dest)
+        except Exception:
+            continue
+        if meta.get("status") != "downloading":
+            return
+        try:
+            size = _dir_size(dest)
+            meta.setdefault("download", {})["downloaded_bytes"] = size
+            meta["download"]["message"] = f"downloaded {size} bytes"
+            meta["updated_at"] = _now()
+            _write_manifest(dest, meta)
+        except Exception:
+            pass
+
+
+def _finalize_download(dest: Path, error: Optional[str]) -> None:
+    if not dest.exists():
+        return  # asset removed while downloading
+    try:
+        meta = _read_manifest(dest)
+    except Exception:
+        return
+    dl = meta.setdefault("download", {})
+    dl["finished_at"] = _now()
+    if error:
+        meta["status"] = "failed"
+        dl["error"] = error
+        dl["message"] = "download failed"
+    else:
+        meta["status"] = "ready"
+        dl["message"] = "download complete"
+        meta["size_bytes"] = _dir_size(dest)
+        meta["file_count"] = _file_count(dest)
+    meta["updated_at"] = _now()
+    _write_manifest(dest, meta)
+
+
+def _run_download(dest: Path, meta: dict) -> None:
+    stop = threading.Event()
+    monitor = threading.Thread(target=_monitor_progress, args=(dest, stop), daemon=True)
+    monitor.start()
+    try:
+        _download(meta["repo_id"], meta["source"], dest)
+    except Exception as exc:  # noqa: BLE001
+        error = f"{type(exc).__name__}: {exc}"
+    else:
+        error = None
+    finally:
+        stop.set()
+    monitor.join(timeout=3)
+    _finalize_download(dest, error)
+
+
 def _add_asset(
     store_dir: Path,
     kind: str,
@@ -130,15 +198,6 @@ def _add_asset(
     dest = _ensure_inside(store_dir, store_dir / name)
     if dest.exists():
         raise ValueError(f"asset already exists: {name} (use update or remove first)")
-    if path:
-        src = Path(path).expanduser().resolve()
-        if not src.is_dir():
-            raise ValueError(f"local path is not a directory: {src}")
-        shutil.copytree(src, dest)
-    elif repo_id:
-        _download(repo_id, source, dest)
-    else:
-        raise ValueError("provide --path (local directory) or --repo-id (download)")
     now = _now()
     meta = {
         "kind": kind,
@@ -148,12 +207,35 @@ def _add_asset(
         "description": description or "",
         "added_at": now,
         "updated_at": now,
-        "size_bytes": _dir_size(dest),
-        "file_count": sum(1 for p in dest.rglob("*") if p.is_file()),
+        "status": "ready",
+        "download": None,
+        "size_bytes": 0,
+        "file_count": 0,
     }
-    _write_manifest(dest, meta)
-    meta["path"] = str(dest)
-    return meta
+    if path:
+        src = Path(path).expanduser().resolve()
+        if not src.is_dir():
+            raise ValueError(f"local path is not a directory: {src}")
+        shutil.copytree(src, dest)
+        meta["size_bytes"] = _dir_size(dest)
+        meta["file_count"] = _file_count(dest)
+        _write_manifest(dest, meta)
+        meta["path"] = str(dest)
+        return meta
+    if repo_id:
+        dest.mkdir(parents=True, exist_ok=True)
+        meta["status"] = "downloading"
+        meta["download"] = {
+            "started_at": now,
+            "downloaded_bytes": 0,
+            "total_bytes": None,
+            "message": "download started",
+        }
+        _write_manifest(dest, meta)
+        threading.Thread(target=_run_download, args=(dest, meta), daemon=True).start()
+        meta["path"] = str(dest)
+        return meta
+    raise ValueError("provide --path (local directory) or --repo-id (download)")
 
 
 def _update_asset(
@@ -176,8 +258,9 @@ def _update_asset(
     if repo_id is not None:
         meta["repo_id"] = repo_id
     meta["updated_at"] = _now()
-    meta["size_bytes"] = _dir_size(dest)
-    meta["file_count"] = sum(1 for p in dest.rglob("*") if p.is_file())
+    if meta.get("status") == "ready":
+        meta["size_bytes"] = _dir_size(dest)
+        meta["file_count"] = _file_count(dest)
     _write_manifest(dest, meta)
     meta["path"] = str(dest)
     return meta
