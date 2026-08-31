@@ -64,6 +64,19 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab status`：平台状态、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 
+### 模型与数据集
+
+- `lab model list` / `lab model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）。
+- `lab model add <name> --path <服务器本地目录>`：把本地模型目录复制进平台存储；
+  `--source modelscope|huggingface --repo-id <repo>` 可让服务端下载到平台存储（SDK 需已安装）。
+- `lab model update <name> --description ... --source ... --repo-id ...`：改元信息。
+- `lab model remove <name> --yes`：删除模型资产（先确认，`--yes` 跳过）。
+- `lab dataset list/show/add/update/remove`：数据集同模型（存 `datasets_store/<name>`）。
+- 远端：`lab client model|dataset ...` 或 `rexp-client model|dataset ...`；Agent 经 MCP 用
+  `models/get_model/add_model/update_model/remove_model` 与 datasets 同名工具。
+- 实验引用：`platform_facts` 的 `models[]` / `datasets[]` 带绝对 `path`，实验代码用该路径
+  加载即可，不要写死 AutoModel 下载到系统缓存；`--repo-id` 下载优先 modelscope。
+
 ### 节点与环境
 
 - `lab node info`：本机硬件（GPU/显存/CPU/内存/驱动/torch）。

@@ -105,6 +105,48 @@ def _run() -> None:
     def analyze(run_id: str, script: Optional[str] = None) -> dict:
         return _client().analyze(run_id, script)
 
+
+    @mcp.tool()
+    def models() -> dict:
+        return {"models": _client().models().get("models", [])}
+
+    @mcp.tool()
+    def get_model(name: str) -> dict:
+        return _client().model(name)
+
+    @mcp.tool()
+    def add_model(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+        return _client().add_model(name, source=source, repo_id=repo_id, path=path, description=description)
+
+    @mcp.tool()
+    def update_model(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:
+        return _client().update_model(name, description=description, source=source, repo_id=repo_id)
+
+    @mcp.tool()
+    def remove_model(name: str) -> dict:
+        return _client().remove_model(name)
+
+    @mcp.tool()
+    def datasets() -> dict:
+        return {"datasets": _client().datasets().get("datasets", [])}
+
+    @mcp.tool()
+    def get_dataset(name: str) -> dict:
+        return _client().dataset(name)
+
+    @mcp.tool()
+    def add_dataset(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+        return _client().add_dataset(name, source=source, repo_id=repo_id, path=path, description=description)
+
+    @mcp.tool()
+    def update_dataset(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:
+        return _client().update_dataset(name, description=description, source=source, repo_id=repo_id)
+
+    @mcp.tool()
+    def remove_dataset(name: str) -> dict:
+        return _client().remove_dataset(name)
+
+
     mcp.run(transport="stdio")
 
 

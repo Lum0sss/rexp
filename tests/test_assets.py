@@ -1,0 +1,111 @@
+"""Model/dataset asset registry: services CRUD + HTTP API + facts."""
+
+import json
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+from rexp.core.paths import Paths
+from rexp.server import assets
+from rexp.server.services import platform_facts
+from tests.helpers import PlatformTestCase
+
+
+class TestAssets(PlatformTestCase):
+    def _paths(self) -> Paths:
+        return Paths(self.root)
+
+    def _make_local_dir(self, name: str = "src") -> Path:
+        d = Path(tempfile.mkdtemp(prefix="rexp_asset_")) / name
+        d.mkdir(parents=True)
+        (d / "weights.bin").write_bytes(b"x" * 100)
+        (d / "config.json").write_text("{}", encoding="utf-8")
+        return d
+
+    def test_model_crud(self):
+        src = self._make_local_dir()
+        info = assets.add_model(self._paths(), "my-model", path=str(src), description="test model")
+        self.assertEqual(info["name"], "my-model")
+        self.assertTrue((self.root / "models_store" / "my-model" / "weights.bin").exists())
+
+        self.assertEqual([m["name"] for m in assets.list_models(self._paths())], ["my-model"])
+
+        got = assets.get_model(self._paths(), "my-model")
+        self.assertEqual(got["source"], "local")
+        self.assertEqual(got["description"], "test model")
+
+        upd = assets.update_model(self._paths(), "my-model", description="updated", source="huggingface", repo_id="x/y")
+        self.assertEqual(upd["description"], "updated")
+        self.assertEqual(upd["repo_id"], "x/y")
+
+        with self.assertRaises(ValueError):
+            assets.add_model(self._paths(), "my-model", path=str(src))
+
+        rem = assets.remove_model(self._paths(), "my-model")
+        self.assertTrue(rem["removed"])
+        self.assertFalse((self.root / "models_store" / "my-model").exists())
+
+    def test_dataset_crud(self):
+        src = self._make_local_dir()
+        assets.add_dataset(self._paths(), "ds1", path=str(src))
+        self.assertEqual([d["name"] for d in assets.list_datasets(self._paths())], ["ds1"])
+        self.assertTrue((self.root / "datasets_store" / "ds1" / "weights.bin").exists())
+        assets.remove_dataset(self._paths(), "ds1")
+
+    def test_name_validation_and_traversal_guard(self):
+        with self.assertRaises(ValueError):
+            assets.add_model(self._paths(), "../evil", path=str(self._make_local_dir()))
+        with self.assertRaises(ValueError):
+            assets.add_model(self._paths(), "bad/name", path=str(self._make_local_dir()))
+        with self.assertRaises(ValueError):
+            assets.remove_model(self._paths(), "..")
+        with self.assertRaises(FileNotFoundError):
+            assets.remove_model(self._paths(), "missing")
+
+    def test_facts_include_assets(self):
+        assets.add_model(self._paths(), "m1", path=str(self._make_local_dir()))
+        assets.add_dataset(self._paths(), "d1", path=str(self._make_local_dir()))
+        facts = platform_facts(self._paths())
+        self.assertEqual([m["name"] for m in facts["models"]], ["m1"])
+        self.assertEqual([d["name"] for d in facts["datasets"]], ["d1"])
+        self.assertTrue(str(self.root) in facts["models"][0]["path"])
+
+    def test_http_api_surface(self):
+        from rexp.core.state_store import StateStore
+        from rexp.server.api import PlatformApiServer
+
+        store = StateStore(self._paths())
+        api = PlatformApiServer(self._paths(), store, scheduler=None)
+        api.start(host="127.0.0.1", port=8891)
+        try:
+            src = self._make_local_dir()
+            req = urllib.request.Request(
+                "http://127.0.0.1:8891/api/v1/models",
+                data=json.dumps({"name": "api-model", "path": str(src)}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                self.assertEqual(resp.status, 201)
+            with urllib.request.urlopen("http://127.0.0.1:8891/api/v1/models", timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual([m["name"] for m in data["models"]], ["api-model"])
+            with urllib.request.urlopen("http://127.0.0.1:8891/api/v1/models/api-model", timeout=30) as resp:
+                got = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(got["name"], "api-model")
+            req = urllib.request.Request(
+                "http://127.0.0.1:8891/api/v1/models/api-model/remove",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                self.assertEqual(resp.status, 200)
+        finally:
+            api.stop()
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

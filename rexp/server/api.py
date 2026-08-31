@@ -16,13 +16,19 @@ from rexp.core.paths import Paths
 from rexp.core.state_store import StateStore
 from rexp.server.scheduler import Scheduler
 from rexp.server.services import (
+    add_dataset,
+    add_model,
     analyze_run,
     cancel_run,
     create_project,
     doctor_info,
     env_list,
     eval_run,
+    get_dataset,
+    get_model,
     get_run,
+    list_datasets,
+    list_models,
     list_projects,
     list_runs,
     list_skills,
@@ -30,11 +36,15 @@ from rexp.server.services import (
     platform_config,
     platform_facts,
     queue_runs,
+    remove_dataset,
+    remove_model,
     resume_run,
     retry_run,
     run_analysis_result,
     run_metrics,
     submit_run,
+    update_dataset,
+    update_model,
     upload_project_files,
 )
 
@@ -94,6 +104,18 @@ class PlatformApiServer:
                         return self._send(node_info(server.paths))
                     if parts.path == "/api/v1/envs":
                         return self._send({"environments": env_list(server.paths)})
+                    if parts.path == "/api/v1/models":
+                        return self._send({"models": list_models(server.paths)})
+                    if parts.path == "/api/v1/datasets":
+                        return self._send({"datasets": list_datasets(server.paths)})
+                    if parts.path.startswith("/api/v1/models/"):
+                        segments = parts.path.strip("/").split("/")
+                        if len(segments) == 4:
+                            return self._send(get_model(server.paths, segments[3]))
+                    if parts.path.startswith("/api/v1/datasets/"):
+                        segments = parts.path.strip("/").split("/")
+                        if len(segments) == 4:
+                            return self._send(get_dataset(server.paths, segments[3]))
                     if parts.path == "/api/v1/doctor":
                         return self._send(doctor_info())
                     if parts.path == "/api/v1/runs":
@@ -147,6 +169,40 @@ class PlatformApiServer:
                             body.get("template", "default"),
                         )
                         return self._send(rec, 201)
+                    if parts.path == "/api/v1/models":
+                        rec = add_model(
+                            server.paths,
+                            body["name"],
+                            body.get("source", "local"),
+                            body.get("repo_id"),
+                            body.get("path"),
+                            body.get("description"),
+                        )
+                        return self._send(rec, 201)
+                    if parts.path == "/api/v1/datasets":
+                        rec = add_dataset(
+                            server.paths,
+                            body["name"],
+                            body.get("source", "local"),
+                            body.get("repo_id"),
+                            body.get("path"),
+                            body.get("description"),
+                        )
+                        return self._send(rec, 201)
+                    if parts.path.startswith("/api/v1/models/"):
+                        segments = parts.path.strip("/").split("/")
+                        name, action = segments[3], (segments[4] if len(segments) > 4 else None)
+                        if action == "update":
+                            return self._send(update_model(server.paths, name, body.get("description"), body.get("source"), body.get("repo_id")))
+                        if action == "remove":
+                            return self._send(remove_model(server.paths, name))
+                    if parts.path.startswith("/api/v1/datasets/"):
+                        segments = parts.path.strip("/").split("/")
+                        name, action = segments[3], (segments[4] if len(segments) > 4 else None)
+                        if action == "update":
+                            return self._send(update_dataset(server.paths, name, body.get("description"), body.get("source"), body.get("repo_id")))
+                        if action == "remove":
+                            return self._send(remove_dataset(server.paths, name))
                     if parts.path.startswith("/api/v1/projects/") and parts.path.endswith("/upload"):
                         segments = parts.path.strip("/").split("/")
                         project, version = segments[3], segments[4]

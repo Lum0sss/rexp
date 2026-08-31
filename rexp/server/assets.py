@@ -1,0 +1,259 @@
+"""Model / dataset asset registry stored under PLATFORM_ROOT.
+
+Layout:
+  models_store/<name>/asset.yaml + files
+  datasets_store/<name>/asset.yaml + files
+
+Every asset is a directory with an asset.yaml manifest, so experiment code can
+reference the absolute path from platform facts and never auto-downloads into
+system caches. Best-effort download (modelscope / huggingface) is supported when
+the matching SDK is installed on the server.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import yaml
+
+from rexp.core.paths import Paths
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+MANIFEST = "asset.yaml"
+_SOURCES = ("local", "modelscope", "huggingface")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _dir_size(root: Path) -> int:
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+
+def _manifest_path(root: Path) -> Path:
+    return root / MANIFEST
+
+
+def _read_manifest(root: Path) -> dict:
+    p = _manifest_path(root)
+    if not p.exists():
+        raise FileNotFoundError(f"no asset manifest at {p}")
+    return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+
+
+def _write_manifest(root: Path, meta: dict) -> None:
+    _manifest_path(root).write_text(
+        yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+
+
+def _validate_name(name: str) -> str:
+    name = (name or "").strip()
+    if not _NAME_RE.match(name) or name in (".", ".."):
+        raise ValueError(f"invalid asset name: {name!r} (use letters/digits/._- only)")
+    return name
+
+
+def _ensure_inside(store_root: Path, target: Path) -> Path:
+    target = target.resolve()
+    root_res = store_root.resolve()
+    if os.path.commonpath([str(root_res), str(target)]) != str(root_res):
+        raise ValueError(f"refusing path outside {store_root.name}: {target}")
+    return target
+
+
+def _scan(store_dir: Path, kind: str) -> list[dict]:
+    if not store_dir.is_dir():
+        return []
+    out = []
+    for d in sorted(p for p in store_dir.iterdir() if p.is_dir()):
+        try:
+            meta = _read_manifest(d)
+        except FileNotFoundError:
+            continue
+        meta.setdefault("kind", kind)
+        meta.setdefault("name", d.name)
+        meta["path"] = str(d)
+        out.append(meta)
+    return out
+
+
+def _get_asset(store_dir: Path, name: str) -> dict:
+    dest = _ensure_inside(store_dir, store_dir / _validate_name(name))
+    if not dest.exists():
+        raise FileNotFoundError(f"asset not found: {name}")
+    meta = _read_manifest(dest)
+    meta["path"] = str(dest)
+    return meta
+
+
+def _download(repo_id: str, source: str, dest: Path) -> None:
+    if source == "modelscope":
+        try:
+            from modelscope import snapshot_download  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "modelscope SDK not installed on the server; run "
+                "`pip install modelscope` (server python), or add from a local --path"
+            ) from exc
+        snapshot_download(repo_id, local_dir=str(dest))
+    else:
+        try:
+            from huggingface_hub import snapshot_download  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "huggingface_hub not installed on the server; run "
+                "`pip install huggingface_hub`, or add from a local --path"
+            ) from exc
+        snapshot_download(repo_id, local_dir=str(dest))
+
+
+def _add_asset(
+    store_dir: Path,
+    kind: str,
+    name: str,
+    source: str = "local",
+    repo_id: Optional[str] = None,
+    path: Optional[str] = None,
+    description: Optional[str] = None,
+) -> dict:
+    name = _validate_name(name)
+    if source not in _SOURCES:
+        raise ValueError(f"source must be one of {sorted(_SOURCES)}")
+    store_dir.mkdir(parents=True, exist_ok=True)
+    dest = _ensure_inside(store_dir, store_dir / name)
+    if dest.exists():
+        raise ValueError(f"asset already exists: {name} (use update or remove first)")
+    if path:
+        src = Path(path).expanduser().resolve()
+        if not src.is_dir():
+            raise ValueError(f"local path is not a directory: {src}")
+        shutil.copytree(src, dest)
+    elif repo_id:
+        _download(repo_id, source, dest)
+    else:
+        raise ValueError("provide --path (local directory) or --repo-id (download)")
+    now = _now()
+    meta = {
+        "kind": kind,
+        "name": name,
+        "source": source,
+        "repo_id": repo_id,
+        "description": description or "",
+        "added_at": now,
+        "updated_at": now,
+        "size_bytes": _dir_size(dest),
+        "file_count": sum(1 for p in dest.rglob("*") if p.is_file()),
+    }
+    _write_manifest(dest, meta)
+    meta["path"] = str(dest)
+    return meta
+
+
+def _update_asset(
+    store_dir: Path,
+    name: str,
+    description: Optional[str] = None,
+    source: Optional[str] = None,
+    repo_id: Optional[str] = None,
+) -> dict:
+    dest = _ensure_inside(store_dir, store_dir / _validate_name(name))
+    if not dest.exists():
+        raise FileNotFoundError(f"asset not found: {name}")
+    meta = _read_manifest(dest)
+    if description is not None:
+        meta["description"] = description
+    if source is not None:
+        if source not in _SOURCES:
+            raise ValueError(f"source must be one of {sorted(_SOURCES)}")
+        meta["source"] = source
+    if repo_id is not None:
+        meta["repo_id"] = repo_id
+    meta["updated_at"] = _now()
+    meta["size_bytes"] = _dir_size(dest)
+    meta["file_count"] = sum(1 for p in dest.rglob("*") if p.is_file())
+    _write_manifest(dest, meta)
+    meta["path"] = str(dest)
+    return meta
+
+
+def _remove_asset(store_dir: Path, name: str) -> dict:
+    dest = _ensure_inside(store_dir, store_dir / _validate_name(name))
+    if not dest.exists():
+        raise FileNotFoundError(f"asset not found: {name}")
+    shutil.rmtree(dest)
+    return {"name": name, "removed": True}
+
+
+# ---------------- models ----------------
+def list_models(paths: Paths) -> list[dict]:
+    return _scan(paths.models_dir(), "model")
+
+
+def get_model(paths: Paths, name: str) -> dict:
+    return _get_asset(paths.models_dir(), name)
+
+
+def add_model(
+    paths: Paths,
+    name: str,
+    source: str = "local",
+    repo_id: Optional[str] = None,
+    path: Optional[str] = None,
+    description: Optional[str] = None,
+) -> dict:
+    return _add_asset(paths.models_dir(), "model", name, source, repo_id, path, description)
+
+
+def update_model(
+    paths: Paths,
+    name: str,
+    description: Optional[str] = None,
+    source: Optional[str] = None,
+    repo_id: Optional[str] = None,
+) -> dict:
+    return _update_asset(paths.models_dir(), name, description, source, repo_id)
+
+
+def remove_model(paths: Paths, name: str) -> dict:
+    return _remove_asset(paths.models_dir(), name)
+
+
+# ---------------- datasets ----------------
+def list_datasets(paths: Paths) -> list[dict]:
+    return _scan(paths.datasets_dir(), "dataset")
+
+
+def get_dataset(paths: Paths, name: str) -> dict:
+    return _get_asset(paths.datasets_dir(), name)
+
+
+def add_dataset(
+    paths: Paths,
+    name: str,
+    source: str = "local",
+    repo_id: Optional[str] = None,
+    path: Optional[str] = None,
+    description: Optional[str] = None,
+) -> dict:
+    return _add_asset(paths.datasets_dir(), "dataset", name, source, repo_id, path, description)
+
+
+def update_dataset(
+    paths: Paths,
+    name: str,
+    description: Optional[str] = None,
+    source: Optional[str] = None,
+    repo_id: Optional[str] = None,
+) -> dict:
+    return _update_asset(paths.datasets_dir(), name, description, source, repo_id)
+
+
+def remove_dataset(paths: Paths, name: str) -> dict:
+    return _remove_asset(paths.datasets_dir(), name)

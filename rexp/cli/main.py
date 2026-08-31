@@ -32,6 +32,7 @@ from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import QUEUED_STATUSES, ExperimentStatus, PlatformStatus
 from rexp.core.storage import create_run_dirs
 from rexp.server.evaluation import run_evaluations
+from rexp.server import assets as asset_registry
 from rexp.server import node as node_local
 from rexp.version import __version__
 
@@ -45,6 +46,12 @@ app.add_typer(node_app, name="node")
 
 project_app = typer.Typer(help="Research project management.", no_args_is_help=True)
 app.add_typer(project_app, name="project")
+
+model_app = typer.Typer(help="Model assets in models_store.", no_args_is_help=True)
+app.add_typer(model_app, name="model")
+
+dataset_app = typer.Typer(help="Dataset assets in datasets_store.", no_args_is_help=True)
+app.add_typer(dataset_app, name="dataset")
 
 run_app = typer.Typer(help="Run management: show / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
@@ -648,6 +655,178 @@ def project_create(
         target.write_text(text, encoding="utf-8")
     console.print(f"[green]Project created: {dest}[/green]")
     console.print("Edit configs/*.yaml, then `lab submit ...`")
+
+def _show_assets(items: list[dict]) -> None:
+    if not items:
+        console.print("(empty)")
+        return
+    table = Table("Name", "Source", "Repo id", "Size", "Description")
+    for it in items:
+        size = f"{it.get('size_bytes', 0) / 1e6:.1f} MB" if it.get("size_bytes") else "-"
+        table.add_row(
+            it.get("name", "?"),
+            it.get("source", "?"),
+            it.get("repo_id") or "-",
+            size,
+            it.get("description") or "",
+        )
+    console.print(table)
+
+
+def _asset_show_one(info: dict) -> None:
+    console.print(json.dumps(info, ensure_ascii=False, indent=2))
+
+
+@app.command("model-list")
+@model_app.command("list")
+def model_list():
+    """List models in models_store."""
+    paths = _paths()
+    _require_initialized(paths)
+    _show_assets(asset_registry.list_models(paths))
+
+
+@app.command("model-show")
+@model_app.command("show")
+def model_show(name: str):
+    """Show one model asset (manifest + path)."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        _asset_show_one(asset_registry.get_model(paths, name))
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("model-add")
+@model_app.command("add")
+def model_add(
+    name: str,
+    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
+    path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+):
+    """Add a model: copy a local dir or download a repo into models_store/<name>."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        info = asset_registry.add_model(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]Model added: {info['path']}[/green]")
+
+
+@app.command("model-update")
+@model_app.command("update")
+def model_update(
+    name: str,
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+    source: Optional[str] = typer.Option(None, "--source"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+):
+    """Update model metadata (description / source / repo id)."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        _asset_show_one(asset_registry.update_model(paths, name, description=description, source=source, repo_id=repo_id))
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("model-remove")
+@model_app.command("remove")
+def model_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
+    """Delete a model asset (models_store/<name>)."""
+    paths = _paths()
+    _require_initialized(paths)
+    if not yes and not typer.confirm(f"Remove model '{name}'? This deletes models_store/{name}."):
+        raise typer.Exit(0)
+    try:
+        info = asset_registry.remove_model(paths, name)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]Removed: {info['name']}[/green]")
+
+
+@app.command("dataset-list")
+@dataset_app.command("list")
+def dataset_list():
+    """List datasets in datasets_store."""
+    paths = _paths()
+    _require_initialized(paths)
+    _show_assets(asset_registry.list_datasets(paths))
+
+
+@app.command("dataset-show")
+@dataset_app.command("show")
+def dataset_show(name: str):
+    """Show one dataset asset."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        _asset_show_one(asset_registry.get_dataset(paths, name))
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("dataset-add")
+@dataset_app.command("add")
+def dataset_add(
+    name: str,
+    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
+    path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+):
+    """Add a dataset: copy a local dir or download a repo into datasets_store/<name>."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        info = asset_registry.add_dataset(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]Dataset added: {info['path']}[/green]")
+
+
+@app.command("dataset-update")
+@dataset_app.command("update")
+def dataset_update(
+    name: str,
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+    source: Optional[str] = typer.Option(None, "--source"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+):
+    """Update dataset metadata."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        _asset_show_one(asset_registry.update_dataset(paths, name, description=description, source=source, repo_id=repo_id))
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("dataset-remove")
+@dataset_app.command("remove")
+def dataset_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
+    """Delete a dataset asset (datasets_store/<name>)."""
+    paths = _paths()
+    _require_initialized(paths)
+    if not yes and not typer.confirm(f"Remove dataset '{name}'? This deletes datasets_store/{name}."):
+        raise typer.Exit(0)
+    try:
+        info = asset_registry.remove_dataset(paths, name)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]Removed: {info['name']}[/green]")
 
 
 @app.command()
@@ -1258,6 +1437,88 @@ def client_upload(project: str, version: str, directory: str):
 @client_app.command("skills")
 def client_skills():
     _print_result(_remote_client().skills())
+
+client_model_app = typer.Typer(help="Remote model assets.", no_args_is_help=True)
+client_app.add_typer(client_model_app, name="model")
+
+client_dataset_app = typer.Typer(help="Remote dataset assets.", no_args_is_help=True)
+client_app.add_typer(client_dataset_app, name="dataset")
+
+
+@client_model_app.command("list")
+def client_model_list():
+    _print_result(_remote_client().models())
+
+
+@client_model_app.command("show")
+def client_model_show(name: str):
+    _print_result(_remote_client().model(name))
+
+
+@client_model_app.command("add")
+def client_model_add(
+    name: str,
+    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+    path: Optional[str] = typer.Option(None, "--path", help="server-local directory"),
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+):
+    _print_result(_remote_client().add_model(name, source=source, repo_id=repo_id, path=path, description=description))
+
+
+@client_model_app.command("update")
+def client_model_update(
+    name: str,
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+    source: Optional[str] = typer.Option(None, "--source"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+):
+    _print_result(_remote_client().update_model(name, description=description, source=source, repo_id=repo_id))
+
+
+@client_model_app.command("remove")
+def client_model_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
+    if not yes and not typer.confirm(f"Remove remote model '{name}'?"):
+        raise typer.Exit(0)
+    _print_result(_remote_client().remove_model(name))
+
+
+@client_dataset_app.command("list")
+def client_dataset_list():
+    _print_result(_remote_client().datasets())
+
+
+@client_dataset_app.command("show")
+def client_dataset_show(name: str):
+    _print_result(_remote_client().dataset(name))
+
+
+@client_dataset_app.command("add")
+def client_dataset_add(
+    name: str,
+    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+    path: Optional[str] = typer.Option(None, "--path", help="server-local directory"),
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+):
+    _print_result(_remote_client().add_dataset(name, source=source, repo_id=repo_id, path=path, description=description))
+
+
+@client_dataset_app.command("update")
+def client_dataset_update(
+    name: str,
+    description: Optional[str] = typer.Option(None, "--description", "-d"),
+    source: Optional[str] = typer.Option(None, "--source"),
+    repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+):
+    _print_result(_remote_client().update_dataset(name, description=description, source=source, repo_id=repo_id))
+
+
+@client_dataset_app.command("remove")
+def client_dataset_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation")):
+    if not yes and not typer.confirm(f"Remove remote dataset '{name}'?"):
+        raise typer.Exit(0)
+    _print_result(_remote_client().remove_dataset(name))
 
 
 @client_app.command("node")

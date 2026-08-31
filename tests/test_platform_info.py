@@ -7,6 +7,9 @@ import os
 
 import yaml
 
+from rexp.core.config import load_platform_config
+from rexp.core.paths import Paths
+from rexp.version import __version__ as installed_version
 from tests.helpers import PlatformTestCase, find_conda_exe
 
 
@@ -26,6 +29,18 @@ class TestPlatformInfo(PlatformTestCase):
             self.assertIn(key, facts["node"])
         self.assertIn("enabled", facts["schedule"])
         self.assertIsInstance(facts["environments"], list)
+
+    def test_platform_version_syncs_on_load(self):
+        cfg_path = self.root / "configs" / "platform.yaml"
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        raw["platform_version"] = "0.0.1"
+        cfg_path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+
+        cfg = load_platform_config(Paths(self.root))
+        self.assertEqual(cfg.platform_version, installed_version)
+
+        again = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(again["platform_version"], installed_version)
 
     def test_env_add_stores_resolved_python(self):
         # simulate a conda-activated shell so the env name resolves to a python path

@@ -100,6 +100,48 @@ class PlatformClient:
     def run_metrics(self, run_id: str) -> dict:
         return self._get(f"/api/v1/runs/{run_id}/metrics")
 
+    # ---- model assets ----
+    def models(self) -> dict:
+        return self._get("/api/v1/models")
+
+    def model(self, name: str) -> dict:
+        return self._get(f"/api/v1/models/{name}")
+
+    def add_model(self, name: str, source="local", repo_id=None, path=None, description=None) -> dict:
+        return self._post("/api/v1/models", {
+            "name": name, "source": source, "repo_id": repo_id,
+            "path": path, "description": description,
+        })
+
+    def update_model(self, name: str, description=None, source=None, repo_id=None) -> dict:
+        return self._post(f"/api/v1/models/{name}/update", {
+            "description": description, "source": source, "repo_id": repo_id,
+        })
+
+    def remove_model(self, name: str) -> dict:
+        return self._post(f"/api/v1/models/{name}/remove", {})
+
+    # ---- dataset assets ----
+    def datasets(self) -> dict:
+        return self._get("/api/v1/datasets")
+
+    def dataset(self, name: str) -> dict:
+        return self._get(f"/api/v1/datasets/{name}")
+
+    def add_dataset(self, name: str, source="local", repo_id=None, path=None, description=None) -> dict:
+        return self._post("/api/v1/datasets", {
+            "name": name, "source": source, "repo_id": repo_id,
+            "path": path, "description": description,
+        })
+
+    def update_dataset(self, name: str, description=None, source=None, repo_id=None) -> dict:
+        return self._post(f"/api/v1/datasets/{name}/update", {
+            "description": description, "source": source, "repo_id": repo_id,
+        })
+
+    def remove_dataset(self, name: str) -> dict:
+        return self._post(f"/api/v1/datasets/{name}/remove", {})
+
     def run_analysis(self, run_id: str) -> dict:
         return self._get(f"/api/v1/runs/{run_id}/analysis")
 

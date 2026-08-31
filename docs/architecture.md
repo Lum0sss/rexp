@@ -43,6 +43,11 @@ Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级
 - **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与 schedule（如 latest_run_time 23:00）。
 - **Environment**：Node 上的 Python 执行环境（conda env 或显式 python 路径）。实验通过
   `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。
+- **Model / Dataset Asset**：平台托管的模型与数据集，分别存于 PLATFORM_ROOT 的
+  `models_store/<name>/`、`datasets_store/<name>/`，每个资产目录带 `asset.yaml` manifest。
+  `lab model|dataset`（服务端 CLI）、`/api/v1/models|datasets`（HTTP）、`rexp-client model|dataset`
+  与 MCP 工具均可增删改查；`platform_facts` 返回 `models[]`/`datasets[]`（含绝对 path），
+  实验代码引用该路径加载，避免 AutoModel 下载到系统缓存。下载优先 modelscope（SDK 缺失时报错提示）。
 
 ## 状态机
 

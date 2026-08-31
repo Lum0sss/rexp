@@ -11,10 +11,26 @@ heartbeat_timeout_seconds: 30.0
 stop_timeout_seconds: 120.0
 default_estimate_minutes: 30.0
 auto_evaluate: true
-platform_version: 0.1.0
+platform_version: 0.1.0  # 写入时为安装包版本；加载时若与当前安装版本不一致会自动同步（升级后无需手改）
 git_commit: abc1234
 platform_repo: <repo-root>   # 代码仓库位置（运行 lab 的机器；空则用安装包内置 skills/模板）
 ```
+
+## 资产清单 models_store/<name>/asset.yaml、datasets_store/<name>/asset.yaml
+
+```yaml
+kind: model            # model | dataset
+name: llada-8b
+source: local          # local | modelscope | huggingface
+repo_id: GSAI-ML/LLaDA-8B-Instruct   # 下载来源；local 时为空
+description: ""
+added_at: "2026-08-31T09:00:00+00:00"
+updated_at: "2026-08-31T09:00:00+00:00"
+size_bytes: 17179869184
+file_count: 6
+```
+
+`platform_facts` 顶层新增 `models[]` 与 `datasets[]`（每项含上述字段 + 绝对 `path`）。
 
 ## 节点配置 configs/nodes.yaml
 

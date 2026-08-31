@@ -25,7 +25,14 @@ def load_platform_config(paths: Paths) -> PlatformConfig:
     p = paths.platform_config()
     if not p.exists():
         raise FileNotFoundError(f"Platform not initialized: {p}. Run `lab init` first.")
-    return PlatformConfig.model_validate(yaml.safe_load(p.read_text(encoding="utf-8")) or {})
+    cfg = PlatformConfig.model_validate(yaml.safe_load(p.read_text(encoding="utf-8")) or {})
+    # The stored version was baked at `lab init`; keep it in sync with the
+    # installed package so `lab status` / node records show the real platform
+    # version after an upgrade (one-time write, then stable).
+    if cfg.platform_version != __version__:
+        cfg.platform_version = __version__
+        save_platform_config(paths, cfg)
+    return cfg
 
 
 def save_platform_config(paths: Paths, cfg: PlatformConfig) -> None:

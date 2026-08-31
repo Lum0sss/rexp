@@ -24,6 +24,19 @@ from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import ExperimentStatus
 from rexp.core.storage import create_run_dirs
 from rexp.server import node as node_local
+from rexp.server import assets
+from rexp.server.assets import (
+    add_dataset,
+    add_model,
+    get_dataset,
+    get_model,
+    list_datasets,
+    list_models,
+    remove_dataset,
+    remove_model,
+    update_dataset,
+    update_model,
+)
 from rexp.server.scheduler import resolve_env_python
 from rexp.version import __version__
 
@@ -111,6 +124,8 @@ def platform_facts(paths: Paths) -> dict:
                 "pause_before_minutes": node_cfg.schedule.pause_before_minutes,
             },
             "environments": envs,
+            "models": assets.list_models(paths),
+            "datasets": assets.list_datasets(paths),
         }
     finally:
         store.close()

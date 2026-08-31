@@ -109,6 +109,48 @@ def build_mcp(paths: Paths):
     def analyze(run_id: str, script: Optional[str] = None) -> dict:
         return services.analyze_run(paths, run_id, script)
 
+
+    @mcp.tool()
+    def models() -> dict:
+        return {"models": services.list_models(paths).get("models", [])}
+
+    @mcp.tool()
+    def get_model(name: str) -> dict:
+        return services.model(name)
+
+    @mcp.tool()
+    def add_model(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+        return services.add_model(name, source=source, repo_id=repo_id, path=path, description=description)
+
+    @mcp.tool()
+    def update_model(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:
+        return services.update_model(name, description=description, source=source, repo_id=repo_id)
+
+    @mcp.tool()
+    def remove_model(name: str) -> dict:
+        return services.remove_model(name)
+
+    @mcp.tool()
+    def datasets() -> dict:
+        return {"datasets": services.list_datasets(paths).get("datasets", [])}
+
+    @mcp.tool()
+    def get_dataset(name: str) -> dict:
+        return services.dataset(name)
+
+    @mcp.tool()
+    def add_dataset(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+        return services.add_dataset(name, source=source, repo_id=repo_id, path=path, description=description)
+
+    @mcp.tool()
+    def update_dataset(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:
+        return services.update_dataset(name, description=description, source=source, repo_id=repo_id)
+
+    @mcp.tool()
+    def remove_dataset(name: str) -> dict:
+        return services.remove_dataset(name)
+
+
     return mcp
 
 

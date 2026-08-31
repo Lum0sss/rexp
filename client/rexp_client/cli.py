@@ -101,7 +101,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("version")
     p.add_argument("directory")
 
+    for kind in ("model", "dataset"):
+        p = sub.add_parser(kind)
+        p.add_argument("action", choices=["list", "show", "add", "update", "remove"])
+        p.add_argument("name", nargs="?")
+        p.add_argument("--source", default="local", help="local | modelscope | huggingface")
+        p.add_argument("--repo-id")
+        p.add_argument("--path", help="server-local directory to copy in")
+        p.add_argument("--description", "-d")
+        p.add_argument("--yes", "-y", action="store_true", help="skip confirmation")
+
     return parser
+
+
+
+
+def _dispatch_asset(args, client) -> None:
+    is_model = args.cmd == "model"
+    if args.action == "list":
+        return _out(client.models() if is_model else client.datasets())
+    if args.action == "show":
+        if not args.name:
+            raise ValueError("name is required for show")
+        return _out(client.model(args.name) if is_model else client.dataset(args.name))
+    if args.action == "add":
+        if not args.name:
+            raise ValueError("name is required for add")
+        return _out(
+            client.add_model(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
+            if is_model
+            else client.add_dataset(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
+        )
+    if args.action == "update":
+        if not args.name:
+            raise ValueError("name is required for update")
+        return _out(
+            client.update_model(args.name, description=args.description, source=args.source, repo_id=args.repo_id)
+            if is_model
+            else client.update_dataset(args.name, description=args.description, source=args.source, repo_id=args.repo_id)
+        )
+    if args.action == "remove":
+        if not args.name:
+            raise ValueError("name is required for remove")
+        if not args.yes:
+            print(f"Removing {args.cmd} '{args.name}'... (--yes to skip)", file=sys.stderr)
+        return _out(client.remove_model(args.name) if is_model else client.remove_dataset(args.name))
 
 
 def main(argv=None) -> int:
@@ -165,6 +209,8 @@ def main(argv=None) -> int:
             _out(_client().create_project(args.project, args.version, args.template))
         elif args.cmd == "upload":
             _out(_upload(args.project, args.version, args.directory))
+        elif args.cmd in ("model", "dataset"):
+            _dispatch_asset(args, _client())
         elif args.cmd == "mcp":
             from rexp_client.mcp import _run
 
