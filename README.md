@@ -131,7 +131,7 @@ Claude Desktop（`~/Library/Application Support/Claude/claude_desktop_config.jso
 
 验证：重启 Agent 后工具列表出现 `rexp_*` 工具（platform_info、skills、submit、upload_project、
 metrics 等），让 Agent 调用 `platform_info` 能返回服务端数据即成功。
-完整指南（含 Cursor/其他客户端与排障）：[docs/agent-mcp.md](docs/agent-mcp.md)。
+Cursor/其他 stdio 客户端：同一套字段照抄（`type: "stdio"` + `command` + `args`）；排障先 `rexp-client ping` 确认连通。
 
 ## 关键设计
 
@@ -151,5 +151,5 @@ metrics 等），让 Agent 调用 `platform_info` 能返回服务端数据即成
 
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
-Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md) · [MCP 完整指南](docs/agent-mcp.md)
+Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)；MCP 接入见上文“Agent 接入（MCP）”一节
 
