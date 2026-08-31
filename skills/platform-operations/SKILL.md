@@ -152,7 +152,8 @@ lab run resume <run_id>
 - 远端 `ping` OK 但 `info` 报 `RemoteDisconnected` 且后续请求卡住：多为服务端首次
   `platform_facts` 重活（torch 导入 + conda 环境探测，最长 180s）占住请求线程所致。
   0.1.16 起 `lab server` 启动时自动预热；旧版本先在本机 `lab platform info --json`
-  热一次再重启服务端。客户端请求带 60s 超时，地址不可达会报错而不是无限等待。
+  热一次再重启服务端。客户端请求带 60s 超时，瞬时断连自动重试一次；
+`lab server` 输出逐行记录请求，可据此判断请求是否到达服务端。
 
 ## 6. 边界与禁止
 

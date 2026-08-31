@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import time
 import urllib.error
 import urllib.request
+
+# Transient transport errors: relays (UU etc.) may reset the first connection
+# after an idle/closed session; retrying once usually succeeds.
+# urllib.error.RemoteDisconnected (when present) subclasses ConnectionResetError,
+# so catching ConnectionResetError covers it portably.
+_TRANSIENT_ERRORS = (
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+    TimeoutError,
+    socket.timeout,
+    http.client.BadStatusLine,
+    http.client.IncompleteRead,
+)
 
 
 class PlatformClient:
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
 
+    def _open(self, url_or_req, timeout: float):
+        try:
+            return urllib.request.urlopen(url_or_req, timeout=timeout)
+        except _TRANSIENT_ERRORS:
+            time.sleep(0.5)
+            return urllib.request.urlopen(url_or_req, timeout=timeout)
+
     def _get(self, path: str) -> dict:
         # Scalar timeout covers connect + read (60s); urllib on current Pythons
         # does not accept a (connect, read) tuple here.
-        with urllib.request.urlopen(self.base_url + path, timeout=60) as resp:
+        with self._open(self.base_url + path, 60) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _post(self, path: str, payload: dict) -> dict:
@@ -25,7 +49,7 @@ class PlatformClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with self._open(req, 120) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def health(self) -> dict:

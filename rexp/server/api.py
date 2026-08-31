@@ -7,6 +7,7 @@ contracts mirror the CLI/application-service layer (rexp.server.services).
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -176,8 +177,13 @@ class PlatformApiServer:
                 except Exception as exc:  # noqa: BLE001
                     return self._error(f"{type(exc).__name__}: {exc}", 500)
 
-            def log_message(self, *args) -> None:
-                pass
+            def log_message(self, fmt: str, *args) -> None:
+                # One line per request to stderr (visible in `lab server` output
+                # or its redirected log), so remote flakiness can be diagnosed.
+                sys.stderr.write(
+                    "%s - - [%s] %s\n"
+                    % (self.client_address[0], self.log_date_time_string(), fmt % args)
+                )
 
         self._httpd = ThreadingHTTPServer((host, port), Handler)
         self._httpd.daemon_threads = True
