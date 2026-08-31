@@ -17,7 +17,8 @@ from rich.console import Console
 from rich.table import Table
 
 from rexp.server.analysis import run_analysis
-from rexp.server.services import platform_facts, probe_env_cache, submit_run
+from rexp.server import envprobe
+from rexp.server.services import platform_facts, submit_run
 from rexp.core.config import (
     init_platform,
     load_nodes_config,
@@ -514,7 +515,7 @@ def node_env_list():
     store = _store(paths)
     node_cfg = load_nodes_config(paths)
     for name in node_cfg.environments:
-        probe_env_cache(store, node_cfg, name)
+        envprobe.probe_env(store, node_cfg, name, paths)
     table = Table(title="Node environments")
     for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
         table.add_column(col, overflow="fold" if col == "Python" else "ellipsis")

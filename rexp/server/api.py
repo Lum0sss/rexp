@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -85,6 +86,7 @@ class PlatformApiServer:
                 self._send({"error": msg}, code)
 
             def do_GET(self) -> None:
+                self._t0 = time.perf_counter()
                 parts = urlparse(self.path)
                 try:
                     if parts.path == "/api/v1/health":
@@ -145,6 +147,7 @@ class PlatformApiServer:
                     return self._error(f"{type(exc).__name__}: {exc}", 500)
 
             def do_POST(self) -> None:
+                self._t0 = time.perf_counter()
                 parts = urlparse(self.path)
                 try:
                     length = int(self.headers.get("Content-Length", 0))
@@ -235,10 +238,15 @@ class PlatformApiServer:
 
             def log_message(self, fmt: str, *args) -> None:
                 # One line per request to stderr (visible in `lab server` output
-                # or its redirected log), so remote flakiness can be diagnosed.
+                # or its redirected log), with duration so slow requests are easy
+                # to spot.
+                elapsed = ""
+                t0 = getattr(self, "_t0", None)
+                if t0 is not None:
+                    elapsed = " [%dms]" % int((time.perf_counter() - t0) * 1000)
                 sys.stderr.write(
-                    "%s - - [%s] %s\n"
-                    % (self.client_address[0], self.log_date_time_string(), fmt % args)
+                    "%s - - [%s] %s%s\n"
+                    % (self.client_address[0], self.log_date_time_string(), fmt % args, elapsed)
                 )
 
         self._httpd = ThreadingHTTPServer((host, port), Handler)

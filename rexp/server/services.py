@@ -25,6 +25,7 @@ from rexp.core.states import ExperimentStatus
 from rexp.core.storage import create_run_dirs
 from rexp.server import node as node_local
 from rexp.server import assets
+from rexp.server import envprobe
 from rexp.server.assets import (
     add_dataset,
     add_model,
@@ -37,42 +38,7 @@ from rexp.server.assets import (
     update_dataset,
     update_model,
 )
-from rexp.server.scheduler import resolve_env_python
 from rexp.version import __version__
-
-
-def probe_env_cache(store: StateStore, node_cfg, name: str) -> None:
-    """Refresh env detection when the cache is missing or stale (>5 min)."""
-    from datetime import datetime, timezone as dt_timezone
-
-    cache = store.get_env_cache(name)
-    stale = True
-    if cache and cache.get("detected_at"):
-        try:
-            age = (
-                datetime.now(dt_timezone.utc)
-                - datetime.fromisoformat(cache["detected_at"])
-            ).total_seconds()
-            stale = age >= 300
-        except (ValueError, TypeError):
-            stale = True
-    if not stale:
-        return
-    py = resolve_env_python(node_cfg, name)
-    if not py:
-        return
-    try:
-        info = environment_snapshot(py)
-        store.set_env_cache(
-            name,
-            python=py,
-            python_version=info.get("python"),
-            torch=info.get("torch"),
-            cuda=info.get("cuda"),
-            cuda_available=int(bool(info.get("cuda_available"))),
-        )
-    except Exception:
-        pass
 
 
 def platform_facts(paths: Paths) -> dict:
@@ -82,7 +48,7 @@ def platform_facts(paths: Paths) -> dict:
     store = StateStore(paths)
     try:
         for name in node_cfg.environments:
-            probe_env_cache(store, node_cfg, name)
+            envprobe.probe_env(store, node_cfg, name, paths)
         det = node_local.detect_local_node(cfg.platform_version)
         envs = []
         for name, env in node_cfg.environments.items():
@@ -381,7 +347,7 @@ def env_list(paths: Paths) -> list[dict]:
     try:
         envs = []
         for name, env in node_cfg.environments.items():
-            probe_env_cache(store, node_cfg, name)
+            envprobe.probe_env(store, node_cfg, name, paths)
             cache = store.get_env_cache(name) or {}
             envs.append({
                 "name": name,

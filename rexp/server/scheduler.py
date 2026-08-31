@@ -208,31 +208,12 @@ class Scheduler:
         self.store.upsert_node(**det)
 
     def _refresh_envs(self, node_cfg) -> None:
-        names = set(node_cfg.environments) | {"default"}
-        for name in names:
-            py = self._resolve_python(node_cfg, name)
-            if not py:
-                continue
-            cache = self.store.get_env_cache(name)
-            if cache and cache.get("python") == py and cache.get("detected_at"):
-                try:
-                    age = (datetime.now(dt_timezone.utc) - datetime.fromisoformat(cache["detected_at"])).total_seconds()
-                    if age < 300:
-                        continue
-                except (ValueError, TypeError):
-                    pass
-            try:
-                info = environment_snapshot(py)
-            except Exception:
-                continue
-            self.store.set_env_cache(
-                name,
-                python=py,
-                python_version=info.get("python"),
-                torch=info.get("torch"),
-                cuda=info.get("cuda"),
-                cuda_available=int(bool(info.get("cuda_available"))),
-            )
+        # Never block the scheduler loop on env probes (subprocess can take
+        # minutes); serve/refresh through the shared non-blocking probe.
+        from rexp.server import envprobe
+
+        for name in set(node_cfg.environments) | {"default"}:
+            envprobe.probe_env(self.store, node_cfg, name, self.paths)
 
     def _resolve_python(self, node_cfg, env_name: str) -> Optional[str]:
         return resolve_env_python(node_cfg, env_name)
