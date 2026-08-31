@@ -109,7 +109,8 @@ def _get_asset(store_dir: Path, name: str) -> dict:
     return meta
 
 
-def _download(repo_id: str, source: str, dest: Path) -> None:
+def _download(repo_id: str, source: str, dest: Path, kind: str = "model") -> None:
+    repo_type = "dataset" if kind == "dataset" else None
     if source == "modelscope":
         try:
             from modelscope import snapshot_download  # type: ignore
@@ -118,7 +119,7 @@ def _download(repo_id: str, source: str, dest: Path) -> None:
                 "modelscope SDK not installed on the server; run "
                 "`pip install modelscope` (server python), or add from a local --path"
             ) from exc
-        snapshot_download(repo_id, local_dir=str(dest))
+        snapshot_download(repo_id, local_dir=str(dest), repo_type=repo_type)
     else:
         try:
             from huggingface_hub import snapshot_download  # type: ignore
@@ -142,7 +143,7 @@ def _download(repo_id: str, source: str, dest: Path) -> None:
                     _hhc.ENDPOINT = _HF_MIRROR
                 except Exception:
                     pass
-        snapshot_download(repo_id, local_dir=str(dest))
+        snapshot_download(repo_id, local_dir=str(dest), repo_type=repo_type)
 
 
 def _monitor_progress(dest: Path, stop: threading.Event) -> None:
@@ -211,7 +212,7 @@ def _run_download(dest: Path, meta: dict) -> None:
     monitor = threading.Thread(target=_monitor_progress, args=(dest, stop), daemon=True)
     monitor.start()
     try:
-        _download(meta["repo_id"], meta["source"], dest)
+        _download(meta["repo_id"], meta["source"], dest, kind=meta.get("kind", "model"))
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"
     else:

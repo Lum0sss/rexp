@@ -77,7 +77,7 @@ class TestAssets(PlatformTestCase):
 
         from rexp.server import assets as assets_mod
 
-        def fake_download(repo_id, source, dest):
+        def fake_download(repo_id, source, dest, kind=None):
             time.sleep(0.3)
             (dest / "model.safetensors").write_bytes(b"y" * 1000)
 
@@ -101,7 +101,7 @@ class TestAssets(PlatformTestCase):
 
         from rexp.server import assets as assets_mod
 
-        def boom(repo_id, source, dest):
+        def boom(repo_id, source, dest, kind=None):
             raise RuntimeError("network down")
 
         with mock.patch.object(assets_mod, "_download", side_effect=boom):
@@ -115,6 +115,26 @@ class TestAssets(PlatformTestCase):
                 time.sleep(0.2)
         self.assertEqual(got["status"], "failed")
         self.assertIn("network down", got["download"]["error"])
+
+    def test_dataset_download_uses_repo_type_dataset(self):
+        from unittest import mock
+
+        from rexp.server import assets as assets_mod
+        import modelscope
+
+        calls = {}
+
+        def fake_mscope(repo_id, local_dir=None, repo_type=None, **kw):
+            calls["repo_type"] = repo_type
+            return str(local_dir)
+
+        with mock.patch.object(modelscope, "snapshot_download", side_effect=fake_mscope):
+            assets_mod._download("modelscope/gsm8k", "modelscope", Path("x"), kind="dataset")
+        self.assertEqual(calls["repo_type"], "dataset")
+
+        with mock.patch.object(modelscope, "snapshot_download", side_effect=fake_mscope):
+            assets_mod._download("some/model", "modelscope", Path("x"), kind="model")
+        self.assertIsNone(calls["repo_type"])
 
     def test_mark_stale_downloads_on_startup(self):
         from rexp.server.assets import get_model, mark_stale_downloads
@@ -153,7 +173,7 @@ class TestAssets(PlatformTestCase):
 
         from rexp.server import assets as assets_mod
 
-        def never_progress(repo_id, source, dest):
+        def never_progress(repo_id, source, dest, kind=None):
             time.sleep(5)  # never writes files; monitor should declare a stall
 
         with mock.patch.object(assets_mod, "_PROGRESS_INTERVAL", 0.1), mock.patch.object(
