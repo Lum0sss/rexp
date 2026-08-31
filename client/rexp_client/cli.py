@@ -127,11 +127,19 @@ def _dispatch_asset(args, client) -> None:
     if args.action == "add":
         if not args.name:
             raise ValueError("name is required for add")
-        return _out(
-            client.add_model(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
-            if is_model
-            else client.add_dataset(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
-        )
+        try:
+            return _out(
+                client.add_model(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
+                if is_model
+                else client.add_dataset(args.name, source=args.source, repo_id=args.repo_id, path=args.path, description=args.description)
+            )
+        except Exception as exc:
+            print(f"Error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(
+                f"提示：add 超时不代表失败——服务端可能已开始下载。用 '{args.cmd} show {args.name}' 查看状态。",
+                file=sys.stderr,
+            )
+            return 1
     if args.action == "update":
         if not args.name:
             raise ValueError("name is required for update")
@@ -210,7 +218,7 @@ def main(argv=None) -> int:
         elif args.cmd == "upload":
             _out(_upload(args.project, args.version, args.directory))
         elif args.cmd in ("model", "dataset"):
-            _dispatch_asset(args, _client())
+            return _dispatch_asset(args, _client())
         elif args.cmd == "mcp":
             from rexp_client.mcp import _run
 

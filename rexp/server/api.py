@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from rexp.core.paths import Paths
 from rexp.core.state_store import StateStore
 from rexp.server.scheduler import Scheduler
+from rexp.server import assets
 from rexp.server.services import (
     add_dataset,
     add_model,
@@ -69,11 +70,20 @@ class PlatformApiServer:
         # keeps every request fast, same as `lab mcp` does.
         platform_facts(self.paths)
         doctor_info()
+        assets.mark_stale_downloads(self.paths)
         if self.scheduler is not None:
             self.scheduler.start()
         server = self
 
         class Handler(BaseHTTPRequestHandler):
+            # HTTP/1.1 keep-alive lets remote clients (MCP over UU relays) reuse
+            # one TCP connection instead of churning a new one per request.
+            protocol_version = "HTTP/1.1"
+            # Bound every request socket so a stuck peer (relay drops, client
+            # vanishes) cannot leak handler threads forever; 600s covers large
+            # project uploads while still erroring out dead connections.
+            timeout = 600
+
             def _send(self, obj, code: int = 200) -> None:
                 data = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
                 self.send_response(code)

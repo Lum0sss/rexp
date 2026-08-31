@@ -116,6 +116,20 @@ class TestAssets(PlatformTestCase):
         self.assertEqual(got["status"], "failed")
         self.assertIn("network down", got["download"]["error"])
 
+    def test_mark_stale_downloads_on_startup(self):
+        from rexp.server.assets import get_model, mark_stale_downloads
+
+        d = self.root / "models_store" / "zombie"
+        d.mkdir(parents=True)
+        (d / "asset.yaml").write_text(
+            "kind: model\nname: zombie\nstatus: downloading\n", encoding="utf-8"
+        )
+        marked = mark_stale_downloads(self._paths())
+        self.assertEqual(marked, 1)
+        got = get_model(self._paths(), "zombie")
+        self.assertEqual(got["status"], "failed")
+        self.assertIn("restart", got["download"]["error"])
+
     def test_default_source_is_modelscope_for_download_local_for_path(self):
         import time
         from unittest import mock

@@ -10,8 +10,16 @@ from rexp_client.api import PlatformClient
 from rexp_client.config import server_url
 
 
+_CLIENT: PlatformClient | None = None
+
+
 def _client() -> PlatformClient:
-    return PlatformClient(server_url())
+    # Reuse one keep-alive client for the whole MCP session: remote relays are
+    # much happier with a single long-lived connection than one per tool call.
+    global _CLIENT
+    if _CLIENT is None:
+        _CLIENT = PlatformClient(server_url())
+    return _CLIENT
 
 
 def _run() -> None:

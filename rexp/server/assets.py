@@ -310,6 +310,35 @@ def _update_asset(
     return meta
 
 
+def mark_stale_downloads(paths: Paths) -> int:
+    """On server start: any asset still 'downloading' lost its download thread
+    (the server restarted); mark it failed so it is not stuck forever."""
+    marked = 0
+    for store_dir in (paths.models_dir(), paths.datasets_dir()):
+        if not store_dir.is_dir():
+            continue
+        for d in store_dir.iterdir():
+            if not d.is_dir():
+                continue
+            try:
+                meta = _read_manifest(d)
+            except Exception:
+                continue
+            if meta.get("status") != "downloading":
+                continue
+            dl = meta.setdefault("download", {})
+            dl["error"] = "server restarted during download; remove and re-add"
+            dl["message"] = "download interrupted"
+            meta["status"] = "failed"
+            meta["updated_at"] = _now()
+            try:
+                _write_manifest(d, meta)
+                marked += 1
+            except Exception:
+                pass
+    return marked
+
+
 def _remove_asset(store_dir: Path, name: str) -> dict:
     dest = _ensure_inside(store_dir, store_dir / _validate_name(name))
     if not dest.exists():
