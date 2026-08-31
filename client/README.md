@@ -136,8 +136,9 @@ codex mcp list          # 确认已注册
 
 ### 验证
 
-- 重启 Agent 后，工具列表里出现 `rexp_*` 前缀工具（platform_info、skills、submit、
-  upload_project、list_runs、metrics 等）；
+- 重启 Agent 后，工具列表里出现 `rexp_*` 前缀工具（platform_info、skills、models、
+  get_model、add_model、update_model、remove_model、datasets、get_dataset、add_dataset、
+  update_dataset、remove_dataset、submit、upload_project、list_runs、metrics 等）；
 - 让 Agent 调用 `platform_info`，能返回服务端数据即接入成功；
 - 典型闭环：`skills`（读平台规范）→ `create_project`/`upload_project` → `submit` →
   `queue`/`get_run` → `eval`/`analyze` → `metrics`/`analysis`。

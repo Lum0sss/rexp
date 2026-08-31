@@ -18,6 +18,8 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 - `node.cuda` / `node.torch`：平台自身环境的 CUDA/torch
 - `environments[]`：节点上已注册的实验环境（name / python / torch / cuda /
   cuda_available / conda_env / description）
+- `models[]` / `datasets[]`：平台已登记的模型/数据集资产（name / source / repo_id /
+  status / path），`path` 是服务端绝对路径，实验代码直接引用
 - `schedule.latest_run_time` / `pause_before_minutes`：最晚运行时间与提前暂停分钟数
 
 据此决策：
@@ -28,6 +30,9 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 3. `estimated_minutes` 必须满足：now + estimated_minutes <= latest_run_time
    （并预留 pause_before_minutes），否则调度器会 `WAITING_FOR_SCHEDULE`。
 4. 显存预算：模型权重 + batch×seq×dtype + KV/attention buffer < 单卡显存。
+5. 模型/数据集**必须**用平台已登记的资产：实验代码引用 `models[]`/`datasets[]` 的
+   `path`（`local_files_only=True` 加载），禁止写死 AutoModel/数据集 URL 下载到系统缓存。
+   需要的资产不存在时，先添加（见 §3 资产命令），再设计实验。
 
 未来客户端/服务端模式下，同一 JSON schema 改由服务端提供，本 Skill 无需改动。
 
@@ -73,7 +78,27 @@ lab run eval <run_id> | lab run analyze <run_id>
 （扁平写法 lab resume / lab cancel / lab eval / lab analyze 同样可用）
 lab node env add <name> --conda-env <env>   # 配置实验环境
 lab doctor                                    # 环境体检
+
+# 模型/数据集资产（远端用 rexp-client model|dataset ... 或 MCP 同名工具）
+lab model list | lab model show <name> | lab model add <name> --path <目录>
+lab model add <name> --source modelscope|huggingface --repo-id <repo>   # 后台下载
+lab model update <name> --description ... | lab model remove <name> --yes
+lab dataset list | show | add | update | remove                          # 数据集同理
 ```
+
+## 3.5 模型/数据集资产用法
+
+Agent 侧（客户端 MCP）等价工具：`models` / `get_model` / `add_model` / `update_model` /
+`remove_model` 与 `datasets` / `get_dataset` / `add_dataset` / `update_dataset` /
+`remove_dataset`。
+
+- 查：先 `models` / `datasets`（或 `rexp-client model list`）看有哪些资产及 `status`；
+  也可从 `platform_facts` 的 `models[]`/`datasets[]` 直接拿 `path`。
+- 缺：`add_model(name, source, repo_id)`（或 `lab model add --repo-id`）让服务端后台下载；
+  返回 `status=downloading`，用 `get_model(name)` 轮询 `download.downloaded_bytes` 进度，
+  `status=ready` 才可用；`status=failed` 看 `download.error`（如 SDK 未装）。
+- 用：experiment 代码把 `path` 当本地目录用（transformers `from_pretrained(path,
+  local_files_only=True)`；数据集读 `path` 下文件），不要触发网络下载。
 
 ## 4. Experiment API
 
@@ -132,5 +157,6 @@ ctx 提供：
   analysis 只读数据出 summary/plots。
 - 平台没有的功能，优先做成 Plugin / 项目内扩展；确需改 Core 时必须 git commit +
   测试 + 记录原因。
-- 当前平台 offline-first：模型/数据集必须本地存在，不依赖网络。
+- 当前平台 offline-first：模型/数据集先登记到 `models_store/` / `datasets_store/`
+  （`lab model|dataset add`），实验引用资产 `path`，不依赖网络、不写死下载到系统缓存。
 

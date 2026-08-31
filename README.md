@@ -129,8 +129,9 @@ Claude Desktop（`~/Library/Application Support/Claude/claude_desktop_config.jso
 }
 ```
 
-验证：重启 Agent 后工具列表出现 `rexp_*` 工具（platform_info、skills、submit、upload_project、
-metrics 等），让 Agent 调用 `platform_info` 能返回服务端数据即成功。
+验证：重启 Agent 后工具列表出现 `rexp_*` 工具（platform_info、skills、models、datasets、
+get_model、add_model、submit、upload_project、metrics 等），让 Agent 调用 `platform_info`
+能返回服务端数据即成功。
 Cursor/其他 stdio 客户端：同一套字段照抄（`type: "stdio"` + `command` + `args`）；排障先 `rexp-client ping` 确认连通。
 
 ## 关键设计

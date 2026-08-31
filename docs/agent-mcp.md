@@ -1,7 +1,7 @@
 # Agent 接入指南（MCP）
 
-REXP 提供**两个 MCP Server**，工具名一致（platform_info、skills、submit、upload_project、
-metrics 等），Agent 用哪个取决于运行位置：
+REXP 提供**两个 MCP Server**，工具名一致（platform_info、skills、models、datasets、
+submit、upload_project、metrics 等），Agent 用哪个取决于运行位置：
 
 | MCP | 命令 | 运行位置 | 访问方式 |
 |---|---|---|---|
@@ -94,11 +94,14 @@ codex mcp list          # 确认已注册
 
 ## 5. 验证
 
-- 重启 Agent 后，工具列表里应出现 `rexp_*` 前缀的工具（platform_info、skills、submit、
-  upload_project、list_runs、metrics 等）；
+- 重启 Agent 后，工具列表里应出现 `rexp_*` 前缀的工具（platform_info、skills、models、
+  get_model、add_model、update_model、remove_model、datasets、get_dataset、add_dataset、
+  update_dataset、remove_dataset、submit、upload_project、list_runs、metrics 等）；
 - 让 Agent 调用 `platform_info` 或 `ping`，能返回服务端数据即接入成功；
-- 接入后 Agent 的典型闭环：`skills`（读平台规范）→ `create_project`/`upload_project` →
-  `submit` → `queue`/`get_run` → `eval`/`analyze` → `metrics`/`analysis`。
+- 接入后 Agent 的典型闭环：`skills`（读平台规范）→ `models`/`datasets`（看可用资产，
+  缺则 `add_model`/`add_dataset` 后台下载，`get_model`/`get_dataset` 查进度）→
+  `create_project`/`upload_project` → `submit` → `queue`/`get_run` →
+  `eval`/`analyze` → `metrics`/`analysis`。
 
 ## 6. 说明
 
