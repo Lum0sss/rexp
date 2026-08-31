@@ -68,7 +68,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 - `lab model list` / `lab model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）。
 - `lab model add <name> --path <服务器本地目录>`：把本地模型目录复制进平台存储；
-  `--source modelscope|huggingface --repo-id <repo>` 可让服务端下载到平台存储（SDK 需已安装）。
+  `--repo-id <repo>` 默认走 **modelscope**（`--source huggingface` 可切换），服务端后台下载；
+  SDK 需已安装（服务端默认环境已装 modelscope）。
 - `lab model update <name> --description ... --source ... --repo-id ...`：改元信息。
 - `lab model remove <name> --yes`：删除模型资产（先确认，`--yes` 跳过）。
 - `lab dataset list/show/add/update/remove`：数据集同模型（存 `datasets_store/<name>`）。
@@ -79,6 +80,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - 下载是服务端后台任务：`add --repo-id` 立即返回 `status=downloading`，用
   `model show` / `dataset show`（或 MCP `get_model/get_dataset`）看
   `download.downloaded_bytes` 进度；`status=ready` 表示完成，`status=failed` 看 `download.error`。
+- 下载长时间无进展会自动 failed（0.1.22：120s 停滞检测）；huggingface.co 不通时服务端
+  自动回退 hf-mirror，也可 `--source modelscope`（先 `pip install modelscope`）。
 
 ### 节点与环境
 

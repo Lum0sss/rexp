@@ -176,7 +176,7 @@ class PlatformApiServer:
                         rec = add_model(
                             server.paths,
                             body["name"],
-                            body.get("source", "local"),
+                            body.get("source"),
                             body.get("repo_id"),
                             body.get("path"),
                             body.get("description"),
@@ -186,7 +186,7 @@ class PlatformApiServer:
                         rec = add_dataset(
                             server.paths,
                             body["name"],
-                            body.get("source", "local"),
+                            body.get("source"),
                             body.get("repo_id"),
                             body.get("path"),
                             body.get("description"),

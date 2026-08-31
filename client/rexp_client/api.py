@@ -107,7 +107,7 @@ class PlatformClient:
     def model(self, name: str) -> dict:
         return self._get(f"/api/v1/models/{name}")
 
-    def add_model(self, name: str, source="local", repo_id=None, path=None, description=None) -> dict:
+    def add_model(self, name: str, source=None, repo_id=None, path=None, description=None) -> dict:
         return self._post("/api/v1/models", {
             "name": name, "source": source, "repo_id": repo_id,
             "path": path, "description": description,
@@ -128,7 +128,7 @@ class PlatformClient:
     def dataset(self, name: str) -> dict:
         return self._get(f"/api/v1/datasets/{name}")
 
-    def add_dataset(self, name: str, source="local", repo_id=None, path=None, description=None) -> dict:
+    def add_dataset(self, name: str, source=None, repo_id=None, path=None, description=None) -> dict:
         return self._post("/api/v1/datasets", {
             "name": name, "source": source, "repo_id": repo_id,
             "path": path, "description": description,

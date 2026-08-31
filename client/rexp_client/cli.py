@@ -105,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(kind)
         p.add_argument("action", choices=["list", "show", "add", "update", "remove"])
         p.add_argument("name", nargs="?")
-        p.add_argument("--source", default="local", help="local | modelscope | huggingface")
+        p.add_argument("--source", default=None, help="local | modelscope | huggingface (default: modelscope for --repo-id, local for --path)")
         p.add_argument("--repo-id")
         p.add_argument("--path", help="server-local directory to copy in")
         p.add_argument("--description", "-d")

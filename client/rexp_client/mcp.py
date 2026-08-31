@@ -115,7 +115,7 @@ def _run() -> None:
         return _client().model(name)
 
     @mcp.tool()
-    def add_model(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+    def add_model(name: str, source: Optional[str] = None, repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
         return _client().add_model(name, source=source, repo_id=repo_id, path=path, description=description)
 
     @mcp.tool()
@@ -135,7 +135,7 @@ def _run() -> None:
         return _client().dataset(name)
 
     @mcp.tool()
-    def add_dataset(name: str, source: str = "local", repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
+    def add_dataset(name: str, source: Optional[str] = None, repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
         return _client().add_dataset(name, source=source, repo_id=repo_id, path=path, description=description)
 
     @mcp.tool()

@@ -32,6 +32,8 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 MANIFEST = "asset.yaml"
 _SOURCES = ("local", "modelscope", "huggingface")
 _PROGRESS_INTERVAL = 1.5
+_STALL_SECONDS = 120
+_HF_MIRROR = "https://hf-mirror.com"
 
 
 def _now() -> str:
@@ -58,9 +60,13 @@ def _read_manifest(root: Path) -> dict:
 
 
 def _write_manifest(root: Path, meta: dict) -> None:
-    _manifest_path(root).write_text(
-        yaml.safe_dump(meta, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
+    # Atomic write: the progress monitor rewrites this file every ~1.5s while
+    # requests may be reading it; a plain truncate would lock the file on
+    # Windows and surface PermissionError to readers.
+    text = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    tmp = _manifest_path(root).with_name(MANIFEST + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(_manifest_path(root))
 
 
 def _validate_name(name: str) -> str:
@@ -121,10 +127,27 @@ def _download(repo_id: str, source: str, dest: Path) -> None:
                 "huggingface_hub not installed on the server; run "
                 "`pip install huggingface_hub`, or add from a local --path"
             ) from exc
+        if not os.environ.get("HF_ENDPOINT"):
+            # Campus/China networks often cannot reach huggingface.co; fall back
+            # to the community mirror when the official endpoint is unreachable.
+            try:
+                import urllib.request
+
+                urllib.request.urlopen("https://huggingface.co", timeout=3)
+            except Exception:
+                os.environ["HF_ENDPOINT"] = _HF_MIRROR
+                try:
+                    import huggingface_hub.constants as _hhc  # type: ignore
+
+                    _hhc.ENDPOINT = _HF_MIRROR
+                except Exception:
+                    pass
         snapshot_download(repo_id, local_dir=str(dest))
 
 
 def _monitor_progress(dest: Path, stop: threading.Event) -> None:
+    last_bytes = -1
+    last_change = time.time()
     while not stop.wait(_PROGRESS_INTERVAL):
         if not dest.exists():
             return
@@ -134,8 +157,23 @@ def _monitor_progress(dest: Path, stop: threading.Event) -> None:
             continue
         if meta.get("status") != "downloading":
             return
+        size = _dir_size(dest)
+        now = time.time()
+        if size != last_bytes:
+            last_bytes = size
+            last_change = now
+        elif now - last_change >= _STALL_SECONDS:
+            # No progress for a while: snapshot_download has no timeout and can
+            # hang forever on an unreachable endpoint. Surface it as failed.
+            _finalize_download(
+                dest,
+                error=(
+                    f"download stalled: no progress for {int(_STALL_SECONDS)}s; "
+                    "check network / use modelscope or a reachable HF mirror"
+                ),
+            )
+            return
         try:
-            size = _dir_size(dest)
             meta.setdefault("download", {})["downloaded_bytes"] = size
             meta["download"]["message"] = f"downloaded {size} bytes"
             meta["updated_at"] = _now()
@@ -151,6 +189,8 @@ def _finalize_download(dest: Path, error: Optional[str]) -> None:
         meta = _read_manifest(dest)
     except Exception:
         return
+    if meta.get("status") != "downloading":
+        return  # already finalized (e.g., stall detection marked it failed)
     dl = meta.setdefault("download", {})
     dl["finished_at"] = _now()
     if error:
@@ -186,12 +226,16 @@ def _add_asset(
     store_dir: Path,
     kind: str,
     name: str,
-    source: str = "local",
+    source: Optional[str] = None,
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,
 ) -> dict:
     name = _validate_name(name)
+    # Default source: modelscope for downloads (domestic-friendly), local for
+    # path registration. Explicit values must be one of the supported sources.
+    if source is None:
+        source = "modelscope" if repo_id else "local"
     if source not in _SOURCES:
         raise ValueError(f"source must be one of {sorted(_SOURCES)}")
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -286,7 +330,7 @@ def get_model(paths: Paths, name: str) -> dict:
 def add_model(
     paths: Paths,
     name: str,
-    source: str = "local",
+    source: Optional[str] = None,
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,
@@ -320,7 +364,7 @@ def get_dataset(paths: Paths, name: str) -> dict:
 def add_dataset(
     paths: Paths,
     name: str,
-    source: str = "local",
+    source: Optional[str] = None,
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,

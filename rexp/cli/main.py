@@ -701,7 +701,7 @@ def model_show(name: str):
 @model_app.command("add")
 def model_add(
     name: str,
-    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    source: Optional[str] = typer.Option(None, "--source", help="local | modelscope | huggingface (default: modelscope for --repo-id, local for --path)"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),
@@ -772,7 +772,7 @@ def dataset_show(name: str):
 @dataset_app.command("add")
 def dataset_add(
     name: str,
-    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    source: Optional[str] = typer.Option(None, "--source", help="local | modelscope | huggingface (default: modelscope for --repo-id, local for --path)"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),
@@ -1449,7 +1449,7 @@ def client_model_show(name: str):
 @client_model_app.command("add")
 def client_model_add(
     name: str,
-    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    source: Optional[str] = typer.Option(None, "--source", help="local | modelscope | huggingface (default: modelscope for --repo-id, local for --path)"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),
@@ -1487,7 +1487,7 @@ def client_dataset_show(name: str):
 @client_dataset_app.command("add")
 def client_dataset_add(
     name: str,
-    source: str = typer.Option("local", "--source", help="local | modelscope | huggingface"),
+    source: Optional[str] = typer.Option(None, "--source", help="local | modelscope | huggingface (default: modelscope for --repo-id, local for --path)"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),

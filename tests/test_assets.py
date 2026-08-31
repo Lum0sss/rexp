@@ -116,6 +116,46 @@ class TestAssets(PlatformTestCase):
         self.assertEqual(got["status"], "failed")
         self.assertIn("network down", got["download"]["error"])
 
+    def test_default_source_is_modelscope_for_download_local_for_path(self):
+        import time
+        from unittest import mock
+
+        from rexp.server import assets as assets_mod
+
+        # repo-id without source -> modelscope
+        with mock.patch.object(assets_mod, "_download", side_effect=lambda *a: (_ for _ in ()).throw(RuntimeError("nope"))):
+            info = assets_mod.add_model(self._paths(), "dl-default", repo_id="x/y")
+        self.assertEqual(info["source"], "modelscope")
+        assets_mod.remove_model(self._paths(), "dl-default")
+
+        # path without source -> local
+        info2 = assets_mod.add_model(self._paths(), "path-default", path=str(self._make_local_dir()))
+        self.assertEqual(info2["source"], "local")
+        assets_mod.remove_model(self._paths(), "path-default")
+
+    def test_download_stall_marks_failed(self):
+        import time
+        from unittest import mock
+
+        from rexp.server import assets as assets_mod
+
+        def never_progress(repo_id, source, dest):
+            time.sleep(5)  # never writes files; monitor should declare a stall
+
+        with mock.patch.object(assets_mod, "_PROGRESS_INTERVAL", 0.1), mock.patch.object(
+            assets_mod, "_STALL_SECONDS", 0.5
+        ), mock.patch.object(assets_mod, "_download", side_effect=never_progress):
+            assets_mod.add_model(self._paths(), "stall-model", source="huggingface", repo_id="x/y")
+            deadline = time.time() + 8
+            got = {}
+            while time.time() < deadline:
+                got = assets_mod.get_model(self._paths(), "stall-model")
+                if got.get("status") == "failed":
+                    break
+                time.sleep(0.1)
+        self.assertEqual(got["status"], "failed")
+        self.assertIn("stalled", got["download"]["error"])
+
     def test_http_api_surface(self):
         from rexp.core.state_store import StateStore
         from rexp.server.api import PlatformApiServer
