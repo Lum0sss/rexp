@@ -12,6 +12,8 @@ class PlatformClient:
         self.base_url = base_url.rstrip("/")
 
     def _get(self, path: str) -> dict:
+        # Scalar timeout covers connect + read (60s); urllib on current Pythons
+        # does not accept a (connect, read) tuple here.
         with urllib.request.urlopen(self.base_url + path, timeout=60) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
