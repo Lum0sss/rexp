@@ -1,6 +1,6 @@
 # 发布与安装（SSH MCP 分支）
 
-本分支只发布 `rexp-server`。它提供被控端 `lab` 命令、调度器、服务端原生 MCP 和可选 HTTP API；控制端由 Handfree SSH MCP 提供，不再发布 `rexp-client`。
+本分支只发布 `rexp-server`。它提供被控端 `lab` 命令、调度器和本机原生 MCP；控制端由 Handfree SSH MCP 提供，不再发布 `rexp-client`。
 
 ## 本地构建
 
@@ -21,7 +21,7 @@ lab init --root /绝对路径/平台根目录 --yes
 
 `pip install` 在所选 Python 环境注册全局 `lab` 命令。平台根目录由用户用 `lab init --root` 指定，也可由 `PLATFORM_ROOT` 在单次命令中覆盖；被控端实验环境用 `lab node env add` 登记。控制端在 Handfree 配置中填写对应的 `platformRoot` 和 `labPath`，传输遵守 Handfree 的 SSH/SFTP 路径策略。
 
-`lab mcp` 需要 `mcp>=1.0,<2`，已由服务端包直接依赖。`lab server` 启动服务端 HTTP API 与调度器；SSH MCP 流程只需 `lab start`。
+`lab mcp` 需要 `mcp>=1.0,<2`，已由服务端包直接依赖。SSH MCP 流程用 `lab start` 启动调度器。
 
 ## 自动发布
 

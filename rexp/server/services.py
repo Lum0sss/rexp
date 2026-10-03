@@ -1,6 +1,6 @@
-"""Application service layer: server-side operations shared by CLI and HTTP API.
+"""Application service layer: server-side operations shared by CLI and native MCP.
 
-CLI, native MCP, and the optional HTTP API call these functions.
+CLI and native MCP call these functions.
 """
 
 from __future__ import annotations
@@ -372,7 +372,6 @@ def platform_config(paths: Paths) -> dict:
     facts = platform_facts(paths)
     cfg = load_platform_config(paths)
     node_cfg = load_nodes_config(paths)
-    facts["server"] = {"host": cfg.server.host, "port": cfg.server.port}
     facts["schedule"] = {
         "enabled": node_cfg.schedule.enabled,
         "timezone": node_cfg.schedule.timezone,

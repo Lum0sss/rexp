@@ -42,4 +42,4 @@ args = ["mcp"]
 ```
 
 此入口直接访问本机平台。跨主机使用时，按上面的 Handfree SSH MCP 配置。
-可选的 `lab server` 提供 HTTP API；SSH 流程不要求开启它。
+跨主机控制由 Handfree SSH MCP 提供；被控端只需启动 `lab start` 来运行调度器。

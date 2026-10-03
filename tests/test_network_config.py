@@ -1,7 +1,8 @@
-"""Server network configuration (machine config in ~/.rexp)."""
+"""Machine config compatibility after removing the unused HTTP listener."""
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -10,58 +11,56 @@ from pathlib import Path
 
 import yaml
 
+from rexp.server.services import platform_config
+from rexp.core.paths import Paths
 from tests.helpers import PlatformTestCase, REPO
 
 
-class TestServerConfig(PlatformTestCase):
+class TestMachineConfig(PlatformTestCase):
     def setUp(self):
+        self._old_home = os.environ.get("REXP_HOME")
+        self._home = tempfile.TemporaryDirectory(prefix="rexp_home_")
+        os.environ["REXP_HOME"] = self._home.name
         super().setUp()
-        self._rexp_home = tempfile.mkdtemp(prefix="rexp_home_")
-        os.environ["REXP_HOME"] = self._rexp_home
 
     def tearDown(self):
-        os.environ.pop("REXP_HOME", None)
         super().tearDown()
+        if self._old_home is None:
+            os.environ.pop("REXP_HOME", None)
+        else:
+            os.environ["REXP_HOME"] = self._old_home
+        self._home.cleanup()
 
-    def _machine_cfg(self) -> dict:
-        path = Path(self._rexp_home) / "config.yaml"
-        if path.exists():
-            return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        return {}
-
-    def test_server_port_config(self):
-        # platform.yaml still carries the init defaults
-        cfg = yaml.safe_load(
-            (self.root / "configs" / "platform.yaml").read_text(encoding="utf-8")
-        )
-        self.assertEqual(cfg["server"]["port"], 8765)
-
-        self.run_cli("server", "set-port", "9500")
-        self.run_cli("server", "set-host", "0.0.0.0")
-        r = self.run_cli("server", "config")
-        self.assertIn("0.0.0.0:9500", r.stdout)
-
-        machine_cfg = self._machine_cfg()
-        self.assertEqual(machine_cfg["server"]["port"], 9500)
-        self.assertEqual(machine_cfg["server"]["host"], "0.0.0.0")
-
-    def test_init_writes_full_machine_config(self):
+    def test_init_writes_only_machine_identity(self):
+        new_root = Path(self._home.name) / "new-root"
         env = {**os.environ}
         env.pop("PLATFORM_ROOT", None)
-        new_root = Path(tempfile.mkdtemp(prefix="rexp_init_")) / "root"
-        r = subprocess.run(
-            [sys.executable, str(REPO / "lab.py"), "init",
-             "--root", str(new_root), "--yes", "--port", "9000", "--host", "0.0.0.0"],
+        result = subprocess.run(
+            [sys.executable, str(REPO / "lab.py"), "init", "--root", str(new_root), "--yes"],
             cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        machine_cfg = self._machine_cfg()
-        self.assertEqual(machine_cfg["platform_root"], str(new_root))
-        self.assertEqual(machine_cfg["server"]["port"], 9000)
-        self.assertEqual(machine_cfg["server"]["host"], "0.0.0.0")
-        self.assertIn("node_id", machine_cfg)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        machine = yaml.safe_load((Path(self._home.name) / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(machine["platform_root"], str(new_root))
+        self.assertIn("node_id", machine)
+        self.assertNotIn("server", machine)
+        platform = yaml.safe_load((new_root / "configs" / "platform.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("server", platform)
 
-    def test_server_set_port_rejects_bad_port(self):
-        r = self.run_cli("server", "set-port", "99999", check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("1 and 65535", r.stdout + r.stderr)
+    def test_old_http_settings_do_not_appear_in_platform_facts(self):
+        config_file = self.root / "configs" / "platform.yaml"
+        old = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+        old["server"] = {"host": "0.0.0.0", "port": 9000}
+        config_file.write_text(yaml.safe_dump(old), encoding="utf-8")
+        facts = platform_config(Paths(self.root))
+        self.assertNotIn("server", facts)
+        self.assertEqual(facts["platform_root"], str(self.root))
+        info = json.loads(self.run_cli("platform", "info", "--json").stdout)
+        self.assertNotIn("server", info)
+
+    def test_http_commands_are_absent(self):
+        self.assertNotIn("--host", self.run_cli("init", "--help").stdout)
+        self.assertNotIn("--port", self.run_cli("init", "--help").stdout)
+        missing = self.run_cli("server", "--help", check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("No such command", missing.stdout + missing.stderr)

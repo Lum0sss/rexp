@@ -62,15 +62,11 @@ app.add_typer(run_app, name="run")
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
 
-agent_kit_app = typer.Typer(help="Offline agent kit: export / (future) import.", no_args_is_help=True)
+agent_kit_app = typer.Typer(help="Offline agent kit export.", no_args_is_help=True)
 app.add_typer(agent_kit_app, name="agent-kit")
 
 repo_app = typer.Typer(help="Platform code repo (skills/templates source).", no_args_is_help=True)
 app.add_typer(repo_app, name="repo")
-
-server_app = typer.Typer(help="Experiment server: run / set-host / set-port / config.", no_args_is_help=False, invoke_without_command=True)
-app.add_typer(server_app, name="server")
-
 
 def _paths(root: Optional[str] = None) -> Paths:
     try:
@@ -78,7 +74,7 @@ def _paths(root: Optional[str] = None) -> Paths:
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         console.print(
-            "First initialize a platform root: `python lab.py init --root <directory>`"
+            "First initialize a platform root: `lab init --root <directory>`"
         )
         raise typer.Exit(1)
 
@@ -264,8 +260,6 @@ def agent_kit_export(
 def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
-    host: str = typer.Option("127.0.0.1", "--host", help="server bind host"),
-    port: int = typer.Option(8765, "--port", help="server port (1-65535)"),
     repo: Optional[str] = typer.Option(None, "--repo", help="platform code repo directory (default: auto-detect when running from source)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
 ):
@@ -304,8 +298,6 @@ def init(
             node_id=node_id,
             git_commit=commit,
             repo_dir=str(repo_dir) if repo_dir else None,
-            host=host,
-            port=port,
         )
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -325,7 +317,6 @@ def init(
             {
                 "platform_root": str(paths.root),
                 "node_id": cfg.node_id,
-                "server": {"host": host, "port": port},
             }
         )
         save_machine_config(machine_cfg)
@@ -380,6 +371,19 @@ def start():
     _require_initialized(paths)
     store = _store(paths)
     state = store.get_platform_status() or {}
+    from rexp.core.process import is_process_alive
+
+    if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING") and (
+        state.get("scheduler_pid") and not is_process_alive(state["scheduler_pid"])
+    ):
+        store.set_platform_status(
+            PlatformStatus.OFF.value,
+            stopped_at=now_iso(),
+            last_error="previous scheduler process is no longer alive; state reset",
+        )
+        paths.stop_request().unlink(missing_ok=True)
+        console.print("Previous scheduler is no longer running; recovering its state.")
+        state = store.get_platform_status() or {}
     if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"):
         console.print(f"[red]Platform already running ({state.get('status')}). Use `lab stop` first.[/red]")
         raise typer.Exit(1)
@@ -732,11 +736,13 @@ def model_add(
     paths = _paths()
     _require_initialized(paths)
     try:
-        info = asset_registry.add_model(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+        info = asset_registry.add_model(paths, name, source=source, repo_id=repo_id, path=path, description=description, background=False)
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    console.print(f"[green]Model added: {info['path']}[/green]")
+    _asset_show_one(info)
+    if info["status"] == "failed":
+        raise typer.Exit(1)
 
 
 @model_app.command("update")
@@ -803,11 +809,13 @@ def dataset_add(
     paths = _paths()
     _require_initialized(paths)
     try:
-        info = asset_registry.add_dataset(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+        info = asset_registry.add_dataset(paths, name, source=source, repo_id=repo_id, path=path, description=description, background=False)
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    console.print(f"[green]Dataset added: {info['path']}[/green]")
+    _asset_show_one(info)
+    if info["status"] == "failed":
+        raise typer.Exit(1)
 
 
 @dataset_app.command("update")
@@ -1149,135 +1157,6 @@ def analyze(
     store.close()
 
 
-def _machine_server(paths) -> dict:
-    from rexp.core.machine import load_machine_config
-
-    return load_machine_config().get("server") or {}
-
-
-def _effective_server(paths) -> tuple[str, int]:
-    platform_cfg = load_platform_config(paths)
-    machine_server = _machine_server(paths)
-    host = machine_server.get("host") or platform_cfg.server.host
-    port = machine_server.get("port") or platform_cfg.server.port
-    return host, port
-
-
-def _save_machine_server(paths, **fields) -> dict:
-    from rexp.core.machine import load_machine_config, save_machine_config
-
-    machine_cfg = load_machine_config()
-    server = dict(machine_cfg.get("server") or {})
-    server.update({k: v for k, v in fields.items() if v is not None})
-    machine_cfg["server"] = server
-    save_machine_config(machine_cfg)
-    return server
-
-
-def _server_run(host: str, port: int) -> None:
-    paths = _paths()
-    _require_initialized(paths)
-    store = _store(paths)
-    from rexp.server.api import PlatformApiServer
-    from rexp.server.plugins import discover_plugins
-    from rexp.server.scheduler import Scheduler
-
-    sched = Scheduler(paths, store, plugins=discover_plugins(paths))
-    api = PlatformApiServer(paths, store, sched)
-    api.start(host=host, port=port)
-    console.print(
-        f"[green]Server running: http://{host}:{port} (scheduler active). Ctrl+C to stop.[/green]"
-    )
-    console.print(
-        "API: /api/v1/platform/info  /api/v1/runs  /api/v1/runs/<id>  "
-        "POST /api/v1/runs  POST /api/v1/control/stop"
-    )
-    console.print(
-        "对外访问：HTTP 基于 TCP，UU/路由器映射端口后，客户端使用映射出的地址:端口即可"
-    )
-    try:
-        while True:
-            # Exit when `lab stop` (or an external stop request) turned the
-            # scheduler OFF; otherwise we would keep holding the port.
-            state = store.get_platform_status() or {}
-            if state.get("status") == "OFF":
-                break
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        api.stop()
-        store.close()
-    console.print("Server stopped.")
-
-
-@server_app.callback(invoke_without_command=True)
-def server_callback(
-    ctx: typer.Context,
-    host: Optional[str] = typer.Option(None, "--host"),
-    port: Optional[int] = typer.Option(None, "--port"),
-):
-    """Run the experiment server with the configured host/port (or overrides)."""
-    if ctx.invoked_subcommand is not None:
-        return
-    paths = _paths()
-    _require_initialized(paths)
-    default_host, default_port = _effective_server(paths)
-    _server_run(host or default_host, port or default_port)
-
-
-@server_app.command("run")
-def server_run(
-    host: Optional[str] = typer.Option(None, "--host"),
-    port: Optional[int] = typer.Option(None, "--port"),
-):
-    """Run the experiment server (scheduler + HTTP API)."""
-    paths = _paths()
-    _require_initialized(paths)
-    default_host, default_port = _effective_server(paths)
-    _server_run(host or default_host, port or default_port)
-
-
-@server_app.command("set-port")
-def server_set_port(port: int = typer.Argument(..., help="new server port (1-65535)")):
-    """Change the server port in the platform config."""
-    if not (1 <= port <= 65535):
-        console.print("[red]Port must be between 1 and 65535.[/red]")
-        raise typer.Exit(1)
-    paths = _paths()
-    _require_initialized(paths)
-    _save_machine_server(paths, port=port)
-    from rexp.core.machine import MACHINE_CONFIG
-
-    console.print(
-        f"Server port set to {port} ({MACHINE_CONFIG}). Restart `lab server` to apply."
-    )
-
-
-@server_app.command("set-host")
-def server_set_host(host: str = typer.Argument(..., help="bind host, e.g. 0.0.0.0 or 127.0.0.1")):
-    """Change the server bind host in the platform config."""
-    paths = _paths()
-    _require_initialized(paths)
-    _save_machine_server(paths, host=host)
-    from rexp.core.machine import MACHINE_CONFIG
-
-    console.print(
-        f"Server host set to {host} ({MACHINE_CONFIG}). Restart `lab server` to apply."
-    )
-
-
-@server_app.command("config")
-def server_config():
-    """Show the configured server host/port."""
-    paths = _paths()
-    _require_initialized(paths)
-    host, port = _effective_server(paths)
-    from rexp.core.machine import MACHINE_CONFIG
-
-    console.print(f"Server: http://{host}:{port}  (machine config: {MACHINE_CONFIG})")
-
-
 @repo_app.command("show")
 def repo_show():
     """Show the configured platform code repo directory."""
@@ -1298,7 +1177,7 @@ def repo_set(repo: str = typer.Argument(..., help="platform code repo directory"
     save_platform_config(paths, cfg)
     if not (resolved / "skills").is_dir():
         console.print(f"[yellow]Warning: {resolved} has no skills/ directory; skills will fall back to bundled package.[/yellow]")
-    console.print(f"Platform repo set to {resolved}. Restart `lab server` to apply.")
+    console.print(f"Platform repo set to {resolved}.")
 
 
 @app.command("mcp")

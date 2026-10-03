@@ -41,6 +41,5 @@ lab run analyze run_001
 
 - `lab`：被控端本地命令，Handfree 插件通过 SSH 调用。
 - `lab mcp`：服务端本机的原生 MCP stdio 接口。
-- `lab server`：服务端 HTTP API 与调度器，需要 HTTP 接口时才启动；SSH MCP 流程只需 `lab start`。
 
 完整命令见 [使用说明书](docs/使用说明书.md)，配置与数据结构见 [架构](docs/architecture.md) 和 [Schema](docs/schemas.md)。

@@ -1,7 +1,7 @@
 """Per-machine local config stored in the user home directory (like ~/.codex).
 
 Folder: ~/.rexp/  (override the base directory with the REXP_HOME env var)
-  config.yaml  — server/machine config: platform_root, node_id, server {host, port}
+  config.yaml  — machine config: platform_root, node_id
 """
 
 from __future__ import annotations
@@ -41,8 +41,3 @@ def save_machine_config(cfg: dict) -> None:
 
 def machine_platform_root() -> str | None:
     return load_machine_config().get("platform_root")
-
-
-def machine_server() -> dict:
-    server = load_machine_config().get("server") or {}
-    return {"host": server.get("host"), "port": server.get("port")}

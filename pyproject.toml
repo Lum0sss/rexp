@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rexp-server"
 version = "0.1.34"
-description = "Research Experiment Platform: a recoverable, reproducible, extensible experiment platform with a full HTTP API and agent (MCP) automation."
+description = "Research Experiment Platform: a recoverable, reproducible experiment worker with SSH MCP integration."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

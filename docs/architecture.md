@@ -10,33 +10,31 @@
 控制端：Handfree SSH MCP + REXP 插件（SSH 命令 / SFTP 文件）
                 │
                 ▼
-被控端：lab CLI │ lab mcp（本机原生）│ 可选 HTTP API
+被控端：lab CLI │ lab mcp（本机原生）
                 │
                 ▼
 rexp/server ── Application Service（rexp.server.services）
    ├── Scheduler / Runner / Node / Plugins / Evaluation / Analysis
-   ├── HTTP API（rexp.server.api，stdlib，/api/v1/*）
    └── State Store (SQLite) + Storage (PLATFORM_ROOT/...)
                 │
                 └── research/<project>/<version>/experiment/experiment.py
 ```
 
-CLI、原生 MCP 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Service。
+CLI 与原生 MCP 只做参数/传输，业务逻辑集中在 Application Service。
 `rexp.core`、`rexp.models`、`rexp.datasets` 被服务端与实验代码复用。
 
 本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
-`config.yaml` 保存服务端配置（platform_root / node_id / server host+port，`lab server
-set-port/set-host` 修改）。旧安装写在
-`configs/platform.yaml` 的 `server:` 段仍作为回退读取。
+`config.yaml` 保存本机平台根目录和节点 ID。旧安装留下的 `server.host/port`
+在此分支中不再使用，加载旧配置不会要求重新初始化平台。
 
 控制端不安装 REXP Python 客户端。Handfree 的 SSH 主机列表是唯一的连接来源；插件
 `platformRoot` / `labPath` 固定数据根目录和命令路径，并在上传前核对平台根目录。
-服务端仍提供 `lab mcp`（本机 stdio）和可选 `lab server`（HTTP API）。
+被控端还提供 `lab mcp`（本机 stdio）；远程控制走 Handfree SSH MCP。
 
-Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级：
+本机原生 MCP 的 `skills` 工具返回可用的 Skill 内容，来源优先级：
 `platform_repo/skills`（`lab repo set` 指定，可覆盖）→ 源码仓库 `skills/`（源码运行时自动识别）
 → 安装包内置 `rexp/skills/`（`python tools/sync_skills.py` 与仓库 `skills/` 保持同步）。
-服务端原生 MCP 返回同一份内容；Handfree 插件可通过 SSH 调用服务端命令。
+Handfree 插件通过 SSH 调用被控端命令。
 
 ## 核心概念
 
@@ -56,7 +54,7 @@ Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级
   已注册的 `default` 如果解释器失效则等待资源修复；重新登记环境会清除旧探测缓存。
 - **Model / Dataset Asset**：平台托管的模型与数据集，分别存于 PLATFORM_ROOT 的
   `models_store/<name>/`、`datasets_store/<name>/`，每个资产目录带 `asset.yaml` manifest。
-  `lab model|dataset`（服务端 CLI）、`/api/v1/models|datasets`（HTTP）与服务端 MCP 工具
+  `lab model` / `lab dataset`（服务端 CLI）与本机 MCP 工具
   均可增删改查；`platform_facts` 返回 `models[]`/`datasets[]`（含绝对 path），
   实验代码引用该路径加载，避免 AutoModel 下载到系统缓存。下载优先 modelscope（SDK 缺失时报错提示）。
 

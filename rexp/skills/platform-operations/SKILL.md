@@ -14,7 +14,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 科研逻辑（实验、评测、分析）在 Research Project 里，平台核心不绑定模型或研究方向。
 
 代码分层：`rexp/core`（共享）、`rexp/models` / `rexp/datasets`（共享适配器）、
-`rexp/server`（服务端：调度/运行/API）、
+`rexp/server`（服务端：调度/运行/本机 MCP）、
 `rexp/cli`（lab 命令）。业务逻辑集中在 `rexp.server.services`。
 
 ## 2. 关键概念
@@ -42,17 +42,16 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab init [--root PATH] [--node-id ID] [--repo PATH] [--yes]`：初始化根目录（交互式或指定；
   `--repo` 指定代码仓库，源码运行时自动识别，pip 安装时可不指定）。设置 `PLATFORM_ROOT`
   时只影响当前命令，不会改已保存的默认根目录。
-- `lab repo show` / `lab repo set <path>`：查看 / 设置可选的源码仓库；未设置时使用安装包自带的 Skills、模板和说明文档。
+- `lab repo show` / `lab repo set <path>`：查看 / 设置可选的源码仓库；平台运行无需 Git，
+  未设置时使用安装包自带的 Skills、模板和说明文档。
 - `lab doctor`：分别查看平台 Python、主机硬件和实验环境。平台 Python 无需 PyTorch；
   实验的 PyTorch/CUDA 能力看 `lab node env list`。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
 - `lab agent-kit export [--out PATH]`：导出离线 Agent Kit（Skill + 平台事实 +
   模板 + 说明书），供另一台电脑上的 Agent 离线设计实验；pip 安装后无需下载源码仓库。
-- `lab start`：前台启动调度器；`lab stop` 优雅停止（先暂停实验）。
-- `lab server [--host H] [--port P]`：启动服务端（调度器 + HTTP API），默认读本机配置
-  `~/.rexp/config.yaml` 的 `server.host/port`（`lab init --port` 写入，`lab server set-port` /
-  `set-host` 修改；旧 `configs/platform.yaml` 回退）。
+- `lab start`：前台启动调度器；上次进程异常退出时自动清理旧状态再启动。
+  `lab stop` 优雅停止（先暂停实验）。
 - `lab mcp`：服务端原生 MCP Server（stdio，本机直连平台）；控制端用 Handfree SSH MCP
   的 `rexp.*` 插件工具，经 SSH 下发命令和 SFTP 传输文件。接入方式见
   [Agent 接入指南](../../docs/agent-mcp.md)。
@@ -66,19 +65,19 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 - `lab model list` / `lab model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）。
 - `lab model add <name> --path <服务器本地目录>`：把本地模型目录复制进平台存储；
-  `--repo-id <repo>` 默认走 **modelscope**（`--source huggingface` 可切换），服务端后台下载；
-  SDK 需已安装（服务端默认环境已装 modelscope）。
+  `--repo-id <repo>` 默认走 **modelscope**（`--source huggingface` 可切换），命令等待下载完成；
+  先在平台运行环境安装对应的下载 SDK。
 - `lab model update <name> --description ... --source ... --repo-id ...`：改元信息。
 - `lab model remove <name> --yes`：删除模型资产（先确认，`--yes` 跳过）。
 - `lab dataset list/show/add/update/remove`：数据集同模型（存 `datasets_store/<name>`）。
-- 控制端可通过 Handfree SSH 命令执行 `lab model|dataset ...`；服务端原生 MCP 提供
+- 控制端可通过 Handfree SSH 分别执行 `lab model ...` 或 `lab dataset ...`；本机 MCP 提供
   `models/get_model/add_model/update_model/remove_model` 与 datasets 同名工具。
 - 实验引用：`platform_facts` 的 `models[]` / `datasets[]` 带绝对 `path`，实验代码用该路径
   加载即可，不要写死 AutoModel 下载到系统缓存；`--repo-id` 下载优先 modelscope。
-- 下载是服务端后台任务：`add --repo-id` 立即返回 `status=downloading`，用
-  `model show` / `dataset show`（或 MCP `get_model/get_dataset`）看
-  `download.downloaded_bytes` 进度；`status=ready` 表示完成，`status=failed` 看 `download.error`。
-- 下载长时间无进展会自动 failed（0.1.22：120s 停滞检测）；huggingface.co 不通时服务端
+- `lab model/dataset add --repo-id` 与本机 MCP 添加工具会等待下载完成并返回
+  `status=ready` 或 `status=failed`；失败的 CLI 命令以非零状态退出，原因见
+  `download.error`。通过 SSH 执行时要留足命令超时时间。
+- 下载长时间无进展会自动 failed（默认 120s 停滞检测）；huggingface.co 不通时服务端
   自动回退 hf-mirror，也可 `--source modelscope`（先 `pip install modelscope`）。
 
 ### 节点与环境
@@ -87,7 +86,8 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab node schedule-set [--enabled|--disabled] [--latest-run-time HH:MM]
   [--timezone TZ] [--pause-before-minutes N]`：节点运行时间窗（如 23:00 断电）。
   节点 ID 在初始化时由 `lab init --node-id` 指定，不能通过调整时间窗来改名。
-- `lab node env add <name> --conda-env <env> | --python <path> [--description TEXT]`：注册环境。
+- `lab node env add <name> --conda-env <env>` 或
+  `lab node env add <name> --python <path>`（均可加 `--description TEXT`）：注册环境。
 - `lab node env list`：列出环境并探测（torch/CUDA）；重新登记同名环境会清除旧探测缓存。
 - `lab node env remove <name>`：删除环境注册。
 - `lab node env install-deps <name> [--research]`：给环境装平台核心依赖（+科研依赖）；

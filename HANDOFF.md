@@ -1,5 +1,9 @@
 # REXP 会话交接文档（2026-10-01）
 
+> **历史记录（原客户端 / HTTP 方案）**：下文描述的是旧方案的交接状态，
+> 不代表 `integration/handfree-ssh-mcp` 分支当前命令。当前 SSH 方案请看
+> [使用说明书](docs/使用说明书.md) 与 [SSH MCP 接入说明](docs/ssh-mcp-integration.md)。
+
 > **用途**：把当前会话的全部上下文固化成一个文件，让**另一台电脑上的 Codex / Agent 直接接手继续开发**。
 > 新电脑上的第一步：把本仓库 + `AGENTS.md` + 本文件一起给 Codex，说一句「按 HANDOFF.md 接手继续开发」即可。
 >

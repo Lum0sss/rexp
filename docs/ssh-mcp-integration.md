@@ -30,4 +30,4 @@ plugins:
 3. `rexp.upload` 上传项目，`rexp.submit` 提交配置；在被控主机运行 `lab start` 启动调度器。
 4. 用 `rexp.queue`、`rexp.runs`、`rexp.logs` 监控；完成后 `rexp.eval`、`rexp.analyze`，再用 `rexp.collect` 取回日志、产物和结果。
 
-`rexp-server` 包只包含服务端代码、`lab` 和服务端原生 MCP。Handfree 插件位于 Handfree 项目 `plugins/rexp.mjs`，不打进 Python 包。本分支保留服务端 HTTP API 作为可选接口；没有独立的 REXP 客户端包或 `lab client` 命令。
+`rexp-server` 包只包含被控端代码、`lab` 和本机原生 MCP。Handfree 插件位于 Handfree 项目 `plugins/rexp.mjs`，不打进 Python 包。本分支没有独立的 REXP 客户端包、`lab client` 或 HTTP 服务命令。

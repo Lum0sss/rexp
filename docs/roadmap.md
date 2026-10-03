@@ -18,10 +18,8 @@
 - [x] Experiment Authoring Skill（skills/experiment-authoring/SKILL.md）
 - [x] 平台事实接口 `lab platform info --json`（稳定 schema；Handfree 插件据此核对根目录）
 - [x] 服务端代码分层：`rexp/server`、`rexp/core`（共享）
-- [x] 服务层 `rexp.server.services`（CLI 与 API 共用）
-- [x] 可选 HTTP API `rexp.server.api` + `lab server`
-- [x] 服务端 host/port 可配置（`lab init --port` / `lab server set-port|set-host`）
-- [x] 服务端 API 覆盖全部 CLI 操作（项目/上传/提交/控制/评测/分析/结果/配置/Skill）
+- [x] 服务层 `rexp.server.services`（CLI 与本机 MCP 共用）
+- [x] SSH MCP 分支移除旧 HTTP 监听命令及其 host/port 配置
 - [x] 服务端原生 MCP（`lab mcp`）；Handfree SSH MCP 插件承担跨主机控制和文件传输
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /

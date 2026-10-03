@@ -8,9 +8,9 @@ Every asset is a directory with an asset.yaml manifest, so experiment code can
 reference the absolute path from platform facts and never auto-downloads into
 system caches.
 
-Downloads (--repo-id) run in a background thread and report status through the
-manifest: status = downloading -> ready | failed, plus downloaded_bytes progress
-so remote clients can poll `model show` / `dataset show` for progress.
+Direct service calls can download in a background thread and report progress
+through the manifest. Short-lived CLI and stdio MCP calls use a blocking download
+so their process cannot exit before the asset reaches ready or failed.
 """
 
 from __future__ import annotations
@@ -204,7 +204,12 @@ def _finalize_download(dest: Path, error: Optional[str]) -> None:
         meta["size_bytes"] = _dir_size(dest)
         meta["file_count"] = _file_count(dest)
     meta["updated_at"] = _now()
-    _write_manifest(dest, meta)
+    try:
+        _write_manifest(dest, meta)
+    except FileNotFoundError:
+        if dest.exists():
+            raise
+        # A user removed the asset while the download was finishing.
 
 
 def _run_download(dest: Path, meta: dict) -> None:
@@ -231,6 +236,7 @@ def _add_asset(
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,
+    background: bool = True,
 ) -> dict:
     name = _validate_name(name)
     # Default source: modelscope for downloads (domestic-friendly), local for
@@ -277,7 +283,11 @@ def _add_asset(
             "message": "download started",
         }
         _write_manifest(dest, meta)
-        threading.Thread(target=_run_download, args=(dest, meta), daemon=True).start()
+        if background:
+            threading.Thread(target=_run_download, args=(dest, meta), daemon=True).start()
+        else:
+            _run_download(dest, meta)
+            meta = _read_manifest(dest)
         meta["path"] = str(dest)
         return meta
     raise ValueError("provide --path (local directory) or --repo-id (download)")
@@ -364,8 +374,9 @@ def add_model(
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,
+    background: bool = True,
 ) -> dict:
-    return _add_asset(paths.models_dir(), "model", name, source, repo_id, path, description)
+    return _add_asset(paths.models_dir(), "model", name, source, repo_id, path, description, background)
 
 
 def update_model(
@@ -398,8 +409,9 @@ def add_dataset(
     repo_id: Optional[str] = None,
     path: Optional[str] = None,
     description: Optional[str] = None,
+    background: bool = True,
 ) -> dict:
-    return _add_asset(paths.datasets_dir(), "dataset", name, source, repo_id, path, description)
+    return _add_asset(paths.datasets_dir(), "dataset", name, source, repo_id, path, description, background)
 
 
 def update_dataset(

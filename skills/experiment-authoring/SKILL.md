@@ -73,22 +73,39 @@ research/<project>/<version>/
 
 ## 3. 平台命令
 
-```bash
-lab project create <project> --version v1 --domain dlm
-lab submit <project> <version> --config configs/smoke.yaml
-lab start | lab stop | lab status | lab queue | lab runs
-lab run resume <run_id> | lab run cancel <run_id> | lab run retry <run_id>
-lab run eval <run_id> | lab run analyze <run_id>
-（扁平写法 lab resume / lab cancel / lab eval / lab analyze 同样可用）
-lab node env add <name> --conda-env <env>   # 配置实验环境
-lab doctor                                    # 环境体检
+以下每行是独立命令示例，尖括号中的值由实际项目替换：
 
-# 模型/数据集资产（控制端可经 Handfree SSH 执行以下服务端命令）
-lab model list | lab model show <name> | lab model add <name> --path <目录>
-lab model add <name> --source modelscope|huggingface --repo-id <repo>   # 后台下载
-lab model update <name> --description ... | lab model remove <name> --yes
-lab dataset list | show | add | update | remove                          # 数据集同理
+```text
+lab project create <project> --version v1 --domain dlm
+lab submit <project> v1 --config <PLATFORM_ROOT>/research/<project>/v1/configs/smoke.yaml
+lab start
+lab status
+lab queue
+lab runs
+lab run show <run_id>
+lab run logs <run_id>
+lab run resume <run_id>
+lab run cancel <run_id>
+lab run retry <run_id>
+lab run eval <run_id>
+lab run analyze <run_id>
+lab node env add <name> --conda-env <env>
+lab doctor
+
+lab model list
+lab model show <name>
+lab model add <name> --path <服务器本地目录>
+lab model add <name> --source modelscope --repo-id <repo>
+lab model update <name> --description <文字>
+lab model remove <name> --yes
+lab dataset list
+lab dataset show <name>
 ```
+
+模型和数据集的 `add/update/remove` 形式相同；网络源也可选
+`--source huggingface`，相应 SDK 必须安装在平台运行环境。控制端可经 Handfree SSH
+执行这些服务端命令。`lab resume` / `lab cancel` / `lab eval` / `lab analyze`
+是对应 `lab run ...` 的扁平别名。
 
 ## 3.5 模型/数据集资产用法
 
@@ -98,9 +115,9 @@ lab dataset list | show | add | update | remove                          # 数�
 
 - 查：先 `lab model list` / `lab dataset list`（或服务端 MCP 对应工具）看资产及 `status`；
   也可从 `platform_facts` 的 `models[]`/`datasets[]` 直接拿 `path`。
-- 缺：`add_model(name, source, repo_id)`（或 `lab model add --repo-id`）让服务端后台下载；
-  返回 `status=downloading`，用 `get_model(name)` 轮询 `download.downloaded_bytes` 进度，
-  `status=ready` 才可用；`status=failed` 看 `download.error`（如 SDK 未装）。
+- 缺：用 `add_model(name, source, repo_id)`（或 `lab model add <name> --repo-id <repo>`）
+  下载到平台目录。命令会等待下载完成；确认返回 `status=ready` 后使用。
+  `status=failed` 时查看 `download.error`（如 SDK 未安装）。
 - 用：experiment 代码把 `path` 当本地目录用（transformers `from_pretrained(path,
   local_files_only=True)`；数据集读 `path` 下文件），不要触发网络下载。
 
@@ -162,4 +179,5 @@ ctx 提供：
 - 平台没有的功能，优先做成 Plugin / 项目内扩展；确需改 Core 时必须 git commit +
   测试 + 记录原因。
 - 当前平台 offline-first：模型/数据集先登记到 `models_store/` / `datasets_store/`
-  （`lab model|dataset add`），实验引用资产 `path`，不依赖网络、不写死下载到系统缓存。
+  （分别使用 `lab model add` 或 `lab dataset add`），实验引用资产 `path`，
+  不依赖网络、不写死下载到系统缓存。

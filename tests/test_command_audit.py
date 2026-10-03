@@ -20,6 +20,28 @@ from tests.helpers import PlatformTestCase, REPO
 
 
 class TestCommandAudit(PlatformTestCase):
+    def test_start_recovers_stale_scheduler_state(self):
+        from rexp.cli.main import start
+
+        store = self.store()
+        store.set_platform_status("RUNNING", scheduler_pid=99999999)
+        store.close()
+        stop_request = Paths(self.root).stop_request()
+        stop_request.write_text("old request", encoding="utf-8")
+
+        observed = []
+        def fake_run_forever(_scheduler):
+            check = self.store()
+            observed.append(check.get_platform_status()["status"])
+            check.close()
+
+        with mock.patch.dict(os.environ, {"PLATFORM_ROOT": str(self.root)}), mock.patch(
+            "rexp.server.scheduler.Scheduler.run_forever", fake_run_forever
+        ):
+            start()
+        self.assertEqual(observed, ["OFF"])
+        self.assertFalse(stop_request.exists())
+
     def test_client_commands_are_absent_on_ssh_branch(self):
         help_text = self.run_cli("--help").stdout
         self.assertNotIn("client", help_text)

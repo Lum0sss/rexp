@@ -118,7 +118,7 @@ def build_mcp(paths: Paths):
 
     @mcp.tool()
     def add_model(name: str, source: Optional[str] = None, repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
-        return services.add_model(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+        return services.add_model(paths, name, source=source, repo_id=repo_id, path=path, description=description, background=False)
 
     @mcp.tool()
     def update_model(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:
@@ -138,7 +138,7 @@ def build_mcp(paths: Paths):
 
     @mcp.tool()
     def add_dataset(name: str, source: Optional[str] = None, repo_id: Optional[str] = None, path: Optional[str] = None, description: Optional[str] = None) -> dict:
-        return services.add_dataset(paths, name, source=source, repo_id=repo_id, path=path, description=description)
+        return services.add_dataset(paths, name, source=source, repo_id=repo_id, path=path, description=description, background=False)
 
     @mcp.tool()
     def update_dataset(name: str, description: Optional[str] = None, source: Optional[str] = None, repo_id: Optional[str] = None) -> dict:

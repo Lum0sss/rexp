@@ -9,7 +9,7 @@ from typing import Optional
 import yaml
 
 from rexp.core.paths import Paths
-from rexp.core.schemas import NodeConfig, PlatformConfig, ServerConfig
+from rexp.core.schemas import NodeConfig, PlatformConfig
 from rexp.core.state_store import StateStore
 from rexp.version import __version__
 
@@ -61,8 +61,6 @@ def init_platform(
     node_id: Optional[str] = None,
     git_commit: Optional[str] = None,
     repo_dir: Optional[str] = None,
-    host: str = "127.0.0.1",
-    port: int = 8765,
 ) -> Paths:
     """Create the runtime skeleton under PLATFORM_ROOT (never inside the code repo)."""
     paths = Paths(root)
@@ -75,7 +73,6 @@ def init_platform(
     cfg = PlatformConfig(
         platform_root=str(paths.root),
         node_id=node_id or socket.gethostname(),
-        server=ServerConfig(host=host, port=port),
         platform_version=__version__,
         git_commit=git_commit,
         platform_repo=str(Path(repo_dir).resolve()) if repo_dir else "",
@@ -86,4 +83,3 @@ def init_platform(
     store.init_schema()
     store.close()
     return paths
-

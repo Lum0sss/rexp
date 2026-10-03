@@ -1,10 +1,8 @@
-"""Model/dataset asset registry: services CRUD + HTTP API + facts."""
+"""Model/dataset asset registry: services CRUD and platform facts."""
 
-import json
 import sys
 import tempfile
 import unittest
-import urllib.request
 from pathlib import Path
 from types import ModuleType
 
@@ -118,6 +116,35 @@ class TestAssets(PlatformTestCase):
         self.assertEqual(got["status"], "failed")
         self.assertIn("network down", got["download"]["error"])
 
+    def test_blocking_download_finishes_before_return(self):
+        from unittest import mock
+
+        def fake_download(repo_id, source, dest, kind=None):
+            (dest / "weights.bin").write_bytes(b"done")
+
+        with mock.patch.object(assets, "_download", side_effect=fake_download):
+            info = assets.add_model(self._paths(), "blocking", repo_id="x/y", background=False)
+        self.assertEqual(info["status"], "ready")
+        self.assertGreaterEqual(info["size_bytes"], 4)
+        self.assertEqual((self.root / "models_store" / "blocking" / "weights.bin").read_bytes(), b"done")
+        self.assertEqual(assets.get_model(self._paths(), "blocking")["status"], "ready")
+
+    def test_finalize_ignores_asset_removed_during_write(self):
+        import shutil
+        from unittest import mock
+
+        dest = self.root / "models_store" / "removed-while-finishing"
+        dest.mkdir(parents=True)
+        (dest / "asset.yaml").write_text("status: downloading\n", encoding="utf-8")
+
+        def remove_then_fail(*args):
+            shutil.rmtree(dest)
+            raise FileNotFoundError(dest)
+
+        with mock.patch.object(assets, "_write_manifest", side_effect=remove_then_fail):
+            assets._finalize_download(dest, None)
+        self.assertFalse(dest.exists())
+
     def test_dataset_download_uses_repo_type_dataset(self):
         from unittest import mock
 
@@ -162,6 +189,9 @@ class TestAssets(PlatformTestCase):
         with mock.patch.object(assets_mod, "_download", side_effect=lambda *a: (_ for _ in ()).throw(RuntimeError("nope"))):
             info = assets_mod.add_model(self._paths(), "dl-default", repo_id="x/y")
         self.assertEqual(info["source"], "modelscope")
+        deadline = time.time() + 5
+        while assets_mod.get_model(self._paths(), "dl-default")["status"] == "downloading" and time.time() < deadline:
+            time.sleep(0.05)
         assets_mod.remove_model(self._paths(), "dl-default")
 
         # path without source -> local
@@ -191,41 +221,6 @@ class TestAssets(PlatformTestCase):
                 time.sleep(0.1)
         self.assertEqual(got["status"], "failed")
         self.assertIn("stalled", got["download"]["error"])
-
-    def test_http_api_surface(self):
-        from rexp.core.state_store import StateStore
-        from rexp.server.api import PlatformApiServer
-
-        store = StateStore(self._paths())
-        api = PlatformApiServer(self._paths(), store, scheduler=None)
-        api.start(host="127.0.0.1", port=8891)
-        try:
-            src = self._make_local_dir()
-            req = urllib.request.Request(
-                "http://127.0.0.1:8891/api/v1/models",
-                data=json.dumps({"name": "api-model", "path": str(src)}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                self.assertEqual(resp.status, 201)
-            with urllib.request.urlopen("http://127.0.0.1:8891/api/v1/models", timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual([m["name"] for m in data["models"]], ["api-model"])
-            with urllib.request.urlopen("http://127.0.0.1:8891/api/v1/models/api-model", timeout=30) as resp:
-                got = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(got["name"], "api-model")
-            req = urllib.request.Request(
-                "http://127.0.0.1:8891/api/v1/models/api-model/remove",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                self.assertEqual(resp.status, 200)
-        finally:
-            api.stop()
-            store.close()
 
 
 if __name__ == "__main__":
