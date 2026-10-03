@@ -1,7 +1,7 @@
 """Minimal HTTP API for the platform server (stdlib-only, no new dependencies).
 
-This is the transport layer a future client/server deployment reuses. The JSON
-contracts mirror the CLI/application-service layer (rexp.server.services).
+The JSON contracts mirror the CLI/application-service layer
+(rexp.server.services). The SSH integration does not require this listener.
 """
 
 from __future__ import annotations

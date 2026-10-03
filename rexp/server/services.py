@@ -1,7 +1,6 @@
 """Application service layer: server-side operations shared by CLI and HTTP API.
 
-CLI and the future HTTP API both call these functions, so the client-facing
-surface stays consistent regardless of transport.
+CLI, native MCP, and the optional HTTP API call these functions.
 """
 
 from __future__ import annotations

@@ -27,8 +27,6 @@ jobs:
         run: pip install build
       - name: Build server package (rexp-server)
         run: python -m build --outdir dist
-      - name: Build client package (rexp-client)
-        run: python -m build --outdir dist ./client
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -40,4 +38,3 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_TOKEN }}
-

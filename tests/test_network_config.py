@@ -1,4 +1,4 @@
-"""Server/client network configuration (machine config in ~/.rexp)."""
+"""Server network configuration (machine config in ~/.rexp)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,6 @@ from pathlib import Path
 
 import yaml
 
-from rexp.core.paths import Paths
-from rexp.core.state_store import StateStore
-from rexp.server.api import PlatformApiServer
 from tests.helpers import PlatformTestCase, REPO
 
 
@@ -68,40 +65,3 @@ class TestServerConfig(PlatformTestCase):
         r = self.run_cli("server", "set-port", "99999", check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("1 and 65535", r.stdout + r.stderr)
-
-
-class TestClientConfig(PlatformTestCase):
-    def setUp(self):
-        super().setUp()
-        self._client_cfg = tempfile.mkdtemp(prefix="rexp_client_") + "/client.yaml"
-        os.environ["REXP_CLIENT_CONFIG"] = self._client_cfg
-
-    def tearDown(self):
-        os.environ.pop("REXP_CLIENT_CONFIG", None)
-        super().tearDown()
-
-    def test_set_show_ping_info(self):
-        self.run_cli("client", "config", "set", "--url", "http://10.0.0.5:9999")
-        r = self.run_cli("client", "config", "show")
-        self.assertIn("10.0.0.5:9999", r.stdout)
-
-        self.run_cli("client", "config", "set", "--port", "8888")
-        r = self.run_cli("client", "config", "show")
-        self.assertIn("10.0.0.5:8888", r.stdout)
-
-        self.run_cli("client", "config", "set", "--host", "192.168.1.7")
-        r = self.run_cli("client", "config", "show")
-        self.assertIn("192.168.1.7:8888", r.stdout)
-
-        paths = Paths(self.root)
-        store = StateStore(paths)
-        api = PlatformApiServer(paths, store, scheduler=None)
-        api.start(host="127.0.0.1", port=0)
-        try:
-            port = api._httpd.server_address[1]
-            self.run_cli("client", "config", "set", "--url", f"http://127.0.0.1:{port}")
-            r = self.run_cli("client", "ping")
-            self.assertIn("OK", r.stdout)
-        finally:
-            api.stop()
-            store.close()

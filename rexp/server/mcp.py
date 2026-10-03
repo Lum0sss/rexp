@@ -1,8 +1,6 @@
-"""Server-native MCP server: agents on the SERVER machine access the local
-platform directly (no HTTP loopback). Remote machines use the client MCP
-(`rexp-client mcp`), which talks to the server over HTTP.
+"""Server-native MCP server for local access to the platform (stdio).
 
-Same tool names as the client MCP, so agents can use either interchangeably.
+Remote control in the SSH integration uses Handfree SSH MCP to invoke ``lab``.
 """
 
 from __future__ import annotations

@@ -38,7 +38,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
    `path`（`local_files_only=True` 加载），禁止写死 AutoModel/数据集 URL 下载到系统缓存。
    需要的资产不存在时，先添加（见 §3 资产命令），再设计实验。
 
-未来客户端/服务端模式下，同一 JSON schema 改由服务端提供，本 Skill 无需改动。
+控制端可通过 Handfree SSH MCP 的 `rexp.inspect` 从当前 SSH 主机读取同一平台事实。
 
 项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
 `<version>/facts/`），或测试内调用 `lab platform info --json`；不要依赖 Agent Kit
@@ -83,7 +83,7 @@ lab run eval <run_id> | lab run analyze <run_id>
 lab node env add <name> --conda-env <env>   # 配置实验环境
 lab doctor                                    # 环境体检
 
-# 模型/数据集资产（远端用 rexp-client model|dataset ... 或 MCP 同名工具）
+# 模型/数据集资产（控制端可经 Handfree SSH 执行以下服务端命令）
 lab model list | lab model show <name> | lab model add <name> --path <目录>
 lab model add <name> --source modelscope|huggingface --repo-id <repo>   # 后台下载
 lab model update <name> --description ... | lab model remove <name> --yes
@@ -92,11 +92,11 @@ lab dataset list | show | add | update | remove                          # 数�
 
 ## 3.5 模型/数据集资产用法
 
-Agent 侧（客户端 MCP）等价工具：`models` / `get_model` / `add_model` / `update_model` /
+服务端原生 MCP 等价工具：`models` / `get_model` / `add_model` / `update_model` /
 `remove_model` 与 `datasets` / `get_dataset` / `add_dataset` / `update_dataset` /
 `remove_dataset`。
 
-- 查：先 `models` / `datasets`（或 `rexp-client model list`）看有哪些资产及 `status`；
+- 查：先 `lab model list` / `lab dataset list`（或服务端 MCP 对应工具）看资产及 `status`；
   也可从 `platform_facts` 的 `models[]`/`datasets[]` 直接拿 `path`。
 - 缺：`add_model(name, source, repo_id)`（或 `lab model add --repo-id`）让服务端后台下载；
   返回 `status=downloading`，用 `get_model(name)` 轮询 `download.downloaded_bytes` 进度，

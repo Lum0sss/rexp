@@ -20,6 +20,13 @@ from tests.helpers import PlatformTestCase, REPO
 
 
 class TestCommandAudit(PlatformTestCase):
+    def test_client_commands_are_absent_on_ssh_branch(self):
+        help_text = self.run_cli("--help").stdout
+        self.assertNotIn("client", help_text)
+        missing = self.run_cli("client", "--help", check=False)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("No such command", missing.stdout + missing.stderr)
+
     def test_project_status_and_run_output_discovery(self):
         empty = self.run_cli("project", "list")
         self.assertIn("No projects", empty.stdout)

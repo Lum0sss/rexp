@@ -2,12 +2,15 @@
 
 本分支的控制端入口是 Handfree SSH MCP 插件：SSH 下发 `lab` 命令，SFTP 传输项目与
 结果，REXP 在被控端继续执行排队、运行、评测和分析。详见
-[Handfree SSH MCP 接入](ssh-mcp-integration.md)。下方 HTTP 客户端结构保留为兼容路径。
+[Handfree SSH MCP 接入](ssh-mcp-integration.md)。
 
 ## 分层
 
 ```
-clients: lab CLI │ HTTP client (rexp.client) │ 离线 Agent Kit（另一台电脑）
+控制端：Handfree SSH MCP + REXP 插件（SSH 命令 / SFTP 文件）
+                │
+                ▼
+被控端：lab CLI │ lab mcp（本机原生）│ 可选 HTTP API
                 │
                 ▼
 rexp/server ── Application Service（rexp.server.services）
@@ -18,25 +21,22 @@ rexp/server ── Application Service（rexp.server.services）
                 └── research/<project>/<version>/experiment/experiment.py
 ```
 
-CLI 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Service；未来客户端只需
-对接 `rexp.client` 与 `/api/v1/*`，无需改动核心。共享的 `rexp.core`、`rexp.models`、
-`rexp.datasets` 被服务端与实验代码复用。
+CLI、原生 MCP 与 HTTP API 都只做参数/传输，业务逻辑集中在 Application Service。
+`rexp.core`、`rexp.models`、`rexp.datasets` 被服务端与实验代码复用。
 
 本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
 `config.yaml` 保存服务端配置（platform_root / node_id / server host+port，`lab server
-set-port/set-host` 修改），`client.yaml` 保存客户端连接地址。旧安装写在
+set-port/set-host` 修改）。旧安装写在
 `configs/platform.yaml` 的 `server:` 段仍作为回退读取。
 
-客户端还提供 MCP Server（`lab client mcp`，stdio）：Agent 以 MCP 工具形式调用平台的全部
-远程能力（平台事实/Skill/项目上传/提交/控制/评测/分析/取结果），实现全链路自动化。
-
-客户端代码位于独立轻量包 `client/`（`rexp_client`，依赖仅 mcp + pyyaml），可单独安装到
-不跑实验的机器（如 MacBook）；平台侧 `rexp/client/*` 是该包的薄封装。
+控制端不安装 REXP Python 客户端。Handfree 的 SSH 主机列表是唯一的连接来源；插件
+`platformRoot` / `labPath` 固定数据根目录和命令路径，并在上传前核对平台根目录。
+服务端仍提供 `lab mcp`（本机 stdio）和可选 `lab server`（HTTP API）。
 
 Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级：
 `platform_repo/skills`（`lab repo set` 指定，可覆盖）→ 源码仓库 `skills/`（源码运行时自动识别）
 → 安装包内置 `rexp/skills/`（`python tools/sync_skills.py` 与仓库 `skills/` 保持同步）。
-远端 Agent 经 MCP 拉取到的是同一份内容。
+服务端原生 MCP 返回同一份内容；Handfree 插件可通过 SSH 调用服务端命令。
 
 ## 核心概念
 
@@ -56,8 +56,8 @@ Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级
   已注册的 `default` 如果解释器失效则等待资源修复；重新登记环境会清除旧探测缓存。
 - **Model / Dataset Asset**：平台托管的模型与数据集，分别存于 PLATFORM_ROOT 的
   `models_store/<name>/`、`datasets_store/<name>/`，每个资产目录带 `asset.yaml` manifest。
-  `lab model|dataset`（服务端 CLI）、`/api/v1/models|datasets`（HTTP）、`rexp-client model|dataset`
-  与 MCP 工具均可增删改查；`platform_facts` 返回 `models[]`/`datasets[]`（含绝对 path），
+  `lab model|dataset`（服务端 CLI）、`/api/v1/models|datasets`（HTTP）与服务端 MCP 工具
+  均可增删改查；`platform_facts` 返回 `models[]`/`datasets[]`（含绝对 path），
   实验代码引用该路径加载，避免 AutoModel 下载到系统缓存。下载优先 modelscope（SDK 缺失时报错提示）。
 
 ## 状态机

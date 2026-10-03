@@ -2,7 +2,6 @@
 
 Folder: ~/.rexp/  (override the base directory with the REXP_HOME env var)
   config.yaml  — server/machine config: platform_root, node_id, server {host, port}
-  client.yaml  — client connection config (managed by rexp.client.config)
 """
 
 from __future__ import annotations
@@ -47,4 +46,3 @@ def machine_platform_root() -> str | None:
 def machine_server() -> dict:
     server = load_machine_config().get("server") or {}
     return {"host": server.get("host"), "port": server.get("port")}
-

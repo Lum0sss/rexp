@@ -14,14 +14,14 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 科研逻辑（实验、评测、分析）在 Research Project 里，平台核心不绑定模型或研究方向。
 
 代码分层：`rexp/core`（共享）、`rexp/models` / `rexp/datasets`（共享适配器）、
-`rexp/server`（服务端：调度/运行/API）、`rexp/client`（客户端库与离线工具）、
+`rexp/server`（服务端：调度/运行/API）、
 `rexp/cli`（lab 命令）。业务逻辑集中在 `rexp.server.services`。
 
 ## 2. 关键概念
 
 - **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。解析优先级：
   CLI `--root` > 环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml`。
-  用 `lab doctor` 确认当前根目录（`lab status` 不显示根目录）。
+  用 `lab doctor` 或 `lab status` 确认当前根目录。
 - **Node**：一台运行平台的机器，记录硬件与 schedule（如 23:00 断电）。
 - **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
   `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research]`。
@@ -35,7 +35,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ## 3. 命令参考
 
-运行方式：`lab <命令>`（仓库根目录下）。
+运行方式：安装 `rexp-server` 后执行 `lab <命令>`。
 
 ### 初始化与状态
 
@@ -53,16 +53,12 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab server [--host H] [--port P]`：启动服务端（调度器 + HTTP API），默认读本机配置
   `~/.rexp/config.yaml` 的 `server.host/port`（`lab init --port` 写入，`lab server set-port` /
   `set-host` 修改；旧 `configs/platform.yaml` 回退）。
-- `lab client config set --url http://host:port` / `--host` / `--port`：配置客户端连接的服务端；
-  `lab client ping` / `info` 验证连通与获取平台事实；配置存 `~/.rexp/client.yaml`。
-- `lab client submit/queue/runs/run/resume/cancel/retry/eval/analyze/metrics/analysis/projects/
-  project-create/upload/skills/node/envs/doctor`：远程调用服务端 API 执行对应操作。
-- `lab mcp`：服务端原生 MCP Server（stdio，本地直连平台，不走 HTTP）；远端用
-  `rexp-client mcp`（HTTP 远程），服务端走 HTTP 的等价项是 `lab client mcp`。供 Agent 自动化
-  控制（拉取 facts/skills → 设计 → upload → submit → 监控 → eval/analyze 取结果）。
-  各 Agent 配置见 [Agent 接入指南](../../docs/agent-mcp.md)。
-- 独立客户端（MacBook 等）：`pip install rexp-client`（本地开发可用 `pip install ./client`），用
-  `rexp-client` 命令执行远程操作与 MCP（`rexp-client mcp`）；依赖仅 mcp + pyyaml。
+- `lab mcp`：服务端原生 MCP Server（stdio，本机直连平台）；控制端用 Handfree SSH MCP
+  的 `rexp.*` 插件工具，经 SSH 下发命令和 SFTP 传输文件。接入方式见
+  [Agent 接入指南](../../docs/agent-mcp.md)。
+- Handfree 负责选择 SSH 主机；插件的 `platformRoot` 和 `labPath` 必填，多台主机路径
+  不同时可用 `pathsByConnection` 覆盖。每条命令显式设置 `PLATFORM_ROOT`，上传前核对
+  根目录。多台主机调用时指定 Handfree 的 `connectionName`。
 - `lab status`：平台状态、当前根目录、节点硬件、run 状态汇总。
 - `lab version`：版本号。
 
@@ -75,7 +71,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab model update <name> --description ... --source ... --repo-id ...`：改元信息。
 - `lab model remove <name> --yes`：删除模型资产（先确认，`--yes` 跳过）。
 - `lab dataset list/show/add/update/remove`：数据集同模型（存 `datasets_store/<name>`）。
-- 远端：`lab client model|dataset ...` 或 `rexp-client model|dataset ...`；Agent 经 MCP 用
+- 控制端可通过 Handfree SSH 命令执行 `lab model|dataset ...`；服务端原生 MCP 提供
   `models/get_model/add_model/update_model/remove_model` 与 datasets 同名工具。
 - 实验引用：`platform_facts` 的 `models[]` / `datasets[]` 带绝对 `path`，实验代码用该路径
   加载即可，不要写死 AutoModel 下载到系统缓存；`--repo-id` 下载优先 modelscope。
@@ -126,12 +122,12 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 ### 首次使用
 
 ```bash
-python -m pip install pyyaml pydantic typer rich   # 运行 lab.py 的环境需要核心依赖
-lab init --root D:\ResearchPlatform
+python -m pip install rexp-server
+lab init --root /srv/rexp --yes
 lab node env add default --conda-env llm-platform
 lab node env install-deps default --research
 lab project create my_idea --version v1 --domain dlm
-lab submit my_idea v1 --config <root>\research\my_idea\v1\configs\smoke.yaml
+lab submit my_idea v1 --config /srv/rexp/research/my_idea/v1/configs/smoke.yaml
 lab start            # 前台运行；另开终端用 status/queue 查看
 ```
 
@@ -178,11 +174,8 @@ lab run resume <run_id>
 - `WAITING_FOR_SCHEDULE`：超过 `latest_run_time`，改 schedule 或等窗口开放。
 - 实验 FAILED：`run show` 看 error_message；`node env install-deps` 补依赖后 retry。
 - 环境缺 torch/CUDA：`node env list` 看探测结果；换 cu12x+ 的环境。
-- 远端 `ping` OK 但 `info` 报 `RemoteDisconnected` 且后续请求卡住：多为服务端首次
-  `platform_facts` 重活（torch 导入 + conda 环境探测，最长 180s）占住请求线程所致。
-  0.1.16 起 `lab server` 启动时自动预热；旧版本先在本机 `lab platform info --json`
-  热一次再重启服务端。客户端请求带 60s 超时，瞬时断连自动重试一次；
-`lab server` 输出逐行记录请求，可据此判断请求是否到达服务端。
+- `rexp.inspect` 报根目录不一致：确认插件 `platformRoot` 与被控端初始化目录一致，
+  再用 `lab platform info --json` 核对；不要向未知目录上传实验。
 
 ## 6. 边界与禁止
 

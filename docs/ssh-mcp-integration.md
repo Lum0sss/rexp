@@ -1,26 +1,33 @@
 # Handfree SSH MCP 接入
 
-本分支把 REXP 用作被控服务器上的实验 worker。控制端由 Handfree SSH MCP 的
-`plugins/rexp.mjs` 提供 `rexp.*` 工具；它通过 SSH 调用被控端的 `lab`，通过 SFTP
-上传项目和取回结果。提交、排队、运行、评测与分析仍由 REXP 负责。这个流程不需要
-启动 REXP HTTP 服务，也不需要在控制端安装 `rexp-client`。
+本分支把 REXP 用作被控主机上的实验 worker。Handfree SSH MCP 选择主机；`rexp.*` 插件在同一条 SSH 连接上执行该主机的 `lab`，通过 SFTP 传输项目和结果。REXP 负责排队、运行、评测、分析及运行期间的存储。SSH 流程只需启动 `lab start`，无需 REXP HTTP 服务。
 
-## 分工
+## 配置边界
 
-1. 在被控服务器的选定 Python 环境中安装 `rexp-server`，用 `lab init --root <绝对路径>`
-   初始化一次，并用 `lab node env add` 登记实验环境。`lab start` 启动调度器。
-2. 在控制端的 Handfree 配置中声明 SSH 服务器别名，并在插件 `targets` 中为每个别名
-   配置该服务器的平台根目录和 `lab` 可执行文件绝对路径。别名由使用者自定。
-3. 每次调用 `rexp.*` 工具时传 `server`，先用 `rexp.inspect` 核对目标与实验环境，
-   再依次 `upload`、`submit`、查看 `queue`/`runs`/`logs`、`eval`/`analyze`、`collect`。
-   文件传输受 Handfree 的本地与远端允许目录约束。
+- Handfree 的 `servers` 是唯一的 SSH 主机列表。只启用一台时，`rexp.*` 可以不传 `connectionName`；启用多台时，与 Handfree 其他工具一样，每次指定 `connectionName`。
+- 插件配置的绝对路径 `platformRoot` 是该主机唯一的数据根目录，`labPath` 是已经安装的 `lab` 可执行文件。插件每次执行 `lab` 都显式设置 `PLATFORM_ROOT`，上传前先核对 `lab platform info --json` 报告的根目录；不一致时停止传输。
+- 如果另一台 SSH 主机的安装路径不同，可在 `pathsByConnection.<SSH别名>` 下覆盖 `platformRoot` 和 `labPath`。此映射只提供路径，不注册或选择主机。
+- SFTP 上传和下载继续受 Handfree 的 `allowedLocalDirectories`、`allowedRemoteDirectories` 限制。远端允许目录应包含该主机配置的 `platformRoot`。
 
-Handfree 插件属于 Handfree 项目，不复制进 REXP Python 包。当前本机实现位于
-`handfree-ssh-mcp-main/plugins/rexp.mjs`；它支持多个 `targets`，可选 `defaultServer`。
-本分支保留已有 HTTP API 与客户端代码以兼容旧流程，但 SSH MCP 接入不调用它们。
+```yaml
+servers:
+  gpu-a:
+    host: 192.0.2.10
+    username: researcher
+    allowedRemoteDirectories: [/srv/rexp]
+    allowedLocalDirectories: [/local/projects, /local/results]
+plugins:
+  - module: ./plugins/rexp.mjs
+    config:
+      platformRoot: /srv/rexp
+      labPath: /opt/conda/bin/lab
+```
 
-## 验证范围
+## 工作流
 
-已在 Ubuntu 主机上用一次性平台根目录完成项目上传、提交、调度、日志读取、评测、
-分析和结果取回，并验证从安装包运行 `lab project create` 与 `lab agent-kit export`。
-正式平台根目录和实验数据目录由使用者指定，测试不应写入正式根目录。
+1. 在被控主机安装 `rexp-server`，用 `lab init --root /srv/rexp` 初始化，并用 `lab node env add` 登记实验环境。
+2. 控制端调用 `rexp.inspect`，核对 `server_alias`、`platform_root`、实验环境和 GPU 能力。
+3. `rexp.upload` 上传项目，`rexp.submit` 提交配置；在被控主机运行 `lab start` 启动调度器。
+4. 用 `rexp.queue`、`rexp.runs`、`rexp.logs` 监控；完成后 `rexp.eval`、`rexp.analyze`，再用 `rexp.collect` 取回日志、产物和结果。
+
+`rexp-server` 包只包含服务端代码、`lab` 和服务端原生 MCP。Handfree 插件位于 Handfree 项目 `plugins/rexp.mjs`，不打进 Python 包。本分支保留服务端 HTTP API 作为可选接口；没有独立的 REXP 客户端包或 `lab client` 命令。
