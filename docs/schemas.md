@@ -1,4 +1,24 @@
-# Schema 说明（v0.1）
+# Schema 说明
+
+## 平台事实（`lab platform info --json`，schema_version 0.2）
+
+```json
+{
+  "schema_version": "0.2",
+  "platform_runtime": {"python_version": "3.14.7", "python_executable": "/path/to/base/bin/python"},
+  "node": {"hostname": "host", "gpu_name": "GPU", "gpu_count": 1, "gpu_driver": "595.91"},
+  "default_experiment_environment": {"name": "default", "registered": false, "uses_platform_runtime": true},
+  "environments": [{"name": "py312", "python": "/path/to/py312/bin/python", "python_version": "3.12.14", "torch": "2.x", "cuda": "13.0", "cuda_available": true}]
+}
+```
+
+示例省略了其余硬件、调度和资产字段。`node` 不含 Python/PyTorch/CUDA 运行时字段；
+`environments[].cuda` 是该环境中 PyTorch 的编译 CUDA 版本，`cuda_available` 是实际探测结果，
+未知时为 `null`。平台 Python 不需要 PyTorch。未注册名为 `default` 的实验环境时，
+未指定 `environment:` 的实验使用平台 Python。
+如果已注册 `default`，但它的解释器无法解析，实验会等待资源修复，不会回退到平台 Python。
+
+项目名与版本名必须是单个目录名，不能包含路径分隔符；项目上传文件的相对路径必须留在该项目目录内。
 
 ## 平台配置 configs/platform.yaml
 
@@ -116,4 +136,3 @@ runs/<project>/<version>/<run_id>/
 ├── evaluation/  metrics.json
 └── analysis/    summary.json + plots/
 ```
-

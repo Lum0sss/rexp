@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import time
 
-from tests.helpers import PlatformTestCase
+from rexp.core.provenance import get_git_commit
+from tests.helpers import PlatformTestCase, REPO
 
 
 class TestLifecycle(PlatformTestCase):
@@ -39,7 +40,7 @@ class TestLifecycle(PlatformTestCase):
         prov = self.read_json(f"runs/p1/v1/{run_id}/metadata/provenance.json")
         self.assertEqual(prov["run_id"], run_id)
         self.assertEqual(prov["project"], "p1")
-        self.assertTrue(prov["platform_git_commit"], "git provenance should be recorded")
+        self.assertEqual(prov["platform_git_commit"], get_git_commit(REPO))
         self.assertTrue(prov["python_executable"])
 
         env = self.read_json(f"runs/p1/v1/{run_id}/metadata/environment.json")
@@ -67,4 +68,3 @@ class TestLifecycle(PlatformTestCase):
         self.assertEqual(run_b, "run_002")
         self.assertTrue((self.root / "research" / "p1" / "v1").exists())
         self.assertTrue((self.root / "research" / "p1" / "v2").exists())
-

@@ -274,6 +274,8 @@ class StateStore:
         rows = self._query("SELECT * FROM env_cache WHERE name = ?", (name,))
         return rows[0] if rows else None
 
+    def delete_env_cache(self, name: str) -> None:
+        self._execute("DELETE FROM env_cache WHERE name = ?", (name,))
+
     def list_env_cache(self) -> list[dict]:
         return self._query("SELECT * FROM env_cache ORDER BY name")
-

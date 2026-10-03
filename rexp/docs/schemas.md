@@ -1,0 +1,138 @@
+# Schema 说明
+
+## 平台事实（`lab platform info --json`，schema_version 0.2）
+
+```json
+{
+  "schema_version": "0.2",
+  "platform_runtime": {"python_version": "3.14.7", "python_executable": "/path/to/base/bin/python"},
+  "node": {"hostname": "host", "gpu_name": "GPU", "gpu_count": 1, "gpu_driver": "595.91"},
+  "default_experiment_environment": {"name": "default", "registered": false, "uses_platform_runtime": true},
+  "environments": [{"name": "py312", "python": "/path/to/py312/bin/python", "python_version": "3.12.14", "torch": "2.x", "cuda": "13.0", "cuda_available": true}]
+}
+```
+
+示例省略了其余硬件、调度和资产字段。`node` 不含 Python/PyTorch/CUDA 运行时字段；
+`environments[].cuda` 是该环境中 PyTorch 的编译 CUDA 版本，`cuda_available` 是实际探测结果，
+未知时为 `null`。平台 Python 不需要 PyTorch。未注册名为 `default` 的实验环境时，
+未指定 `environment:` 的实验使用平台 Python。
+如果已注册 `default`，但它的解释器无法解析，实验会等待资源修复，不会回退到平台 Python。
+
+项目名与版本名必须是单个目录名，不能包含路径分隔符；项目上传文件的相对路径必须留在该项目目录内。
+
+## 平台配置 configs/platform.yaml
+
+```yaml
+platform_root: D:\ResearchPlatform
+node_id: dorm-5060ti
+timezone: Asia/Shanghai
+poll_interval_seconds: 2.0
+heartbeat_timeout_seconds: 30.0
+stop_timeout_seconds: 120.0
+default_estimate_minutes: 30.0
+auto_evaluate: true
+platform_version: 0.1.0  # 写入时为安装包版本；加载时若与当前安装版本不一致会自动同步（升级后无需手改）
+git_commit: abc1234
+platform_repo: <repo-root>   # 代码仓库位置（运行 lab 的机器；空则用安装包内置 skills/模板）
+```
+
+## 资产清单 models_store/<name>/asset.yaml、datasets_store/<name>/asset.yaml
+
+```yaml
+kind: model            # model | dataset
+name: llada-8b
+source: local          # local | modelscope | huggingface
+repo_id: GSAI-ML/LLaDA-8B-Instruct   # 下载来源；local 时为空
+description: ""
+added_at: "2026-08-31T09:00:00+00:00"
+updated_at: "2026-08-31T09:00:00+00:00"
+status: ready          # ready | downloading | failed
+download:              # 仅 --repo-id 下载期间/之后有值
+  started_at: "..."
+  finished_at: "..."   # 完成后
+  downloaded_bytes: 0  # 进度（字节）
+  total_bytes: null
+  message: "downloaded 123 bytes"
+  error: null          # failed 时带原因
+size_bytes: 17179869184
+file_count: 6
+```
+
+`platform_facts` 顶层新增 `models[]` 与 `datasets[]`（每项含上述字段 + 绝对 `path`）。
+
+## 节点配置 configs/nodes.yaml
+
+```yaml
+node_id: dorm-5060ti
+schedule:
+  enabled: true
+  timezone: Asia/Shanghai
+  latest_run_time: "23:00"     # 最晚运行时间，属节点配置而非实验配置
+  pause_before_minutes: 5      # 23:00 前 5 分钟开始优雅暂停
+environments:
+  default:
+    conda_env: llm-platform
+    description: 主要实验环境
+  dream-env:
+    conda_env: dream
+```
+
+`conda_env` 与 `python`（显式解释器路径）二选一或都给；`python` 优先。
+
+## 实验配置（YAML，顶层 `experiment:` 可选）
+
+```yaml
+experiment:
+  name: kv_temporal_locality
+  version: 1
+  seed: 42
+  domain: [dlm, kv-cache]
+  environment: llm-platform      # 可选；省略则用节点 default 环境
+  estimated_minutes: 120          # 可选，调度窗口判断用
+  target:
+    node: dorm-5060ti             # 或 auto；默认 auto，且默认不迁移
+  resources:
+    gpu_count: 1
+    min_vram_gb: 16
+    cpu_cores: 4
+    ram_gb: 16
+  model: {provider: llada, name: LLaDA-8B, checkpoint: models_store/llada}
+  dataset: {provider: local_jsonl, path: datasets/example.jsonl, max_samples: 100}
+  generation:
+    steps: 20
+    batch_size: 1
+    max_length: 512
+    total_samples: 1000          # 自定义字段，实验代码自己读
+  checkpoint:
+    enabled: true
+    interval_samples: 10
+  save:
+    kv:
+      enabled: true
+      mode: selected             # none | summary | selected | full
+      layers: [0, 8, 16, 24]
+      steps: all
+  evaluation: [kv_error, accuracy]
+  analysis: [analyze]
+```
+
+`experiment:` 顶层键存在时自动解包；字段允许 extra，实验代码通过 `config.generation` 等读自定义项。
+
+## Run 记录（SQLite runs 表）
+
+run_id / project / version / experiment_name / status / target_node / environment / seed /
+config_snapshot / resources(JSON) / submitted_at / started_at / finished_at / pid / exit_code /
+error_message / wait_reason / git_commit / prev_run_id / progress / checkpoint_meta /
+heartbeat_at / python_executable / evaluation_results / resume_requested。
+
+## Run 目录
+
+```
+runs/<project>/<version>/<run_id>/
+├── metadata/    config.yaml + provenance.json + environment.json
+├── logs/        experiment.log + runner.out/err
+├── checkpoints/ ckpt_<progress>.json/.pt + manifest.jsonl
+├── artifacts/   *.json / *.pt / 其他实验产物
+├── evaluation/  metrics.json
+└── analysis/    summary.json + plots/
+```

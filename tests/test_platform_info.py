@@ -21,14 +21,55 @@ class TestPlatformInfo(PlatformTestCase):
         r = self.run_cli("platform", "info", "--json")
         facts = json.loads(r.stdout)
         for key in ("schema_version", "platform_version", "platform_root", "node_id",
-                    "timezone", "node", "schedule", "environments"):
+                    "timezone", "platform_runtime", "node", "schedule", "environments",
+                    "default_experiment_environment"):
             self.assertIn(key, facts)
-        self.assertEqual(facts["platform_root"], str(self.root))
+        self.assertEqual(facts["schema_version"], "0.2")
+        self.assertEqual(facts["platform_root"], str(self.root.resolve()))
+        self.assertIn("python_executable", facts["platform_runtime"])
+        self.assertIn("python_version", facts["platform_runtime"])
         for key in ("gpu_count", "gpu_name", "gpu_vram_mb", "cpu_cores", "ram_gb",
-                    "cuda", "torch", "python", "hostname"):
+                    "gpu_driver", "hostname"):
             self.assertIn(key, facts["node"])
+        for key in ("cuda", "torch", "python"):
+            self.assertNotIn(key, facts["node"])
+        self.assertTrue(facts["default_experiment_environment"]["uses_platform_runtime"])
         self.assertIn("enabled", facts["schedule"])
         self.assertIsInstance(facts["environments"], list)
+
+    def test_doctor_scopes_runtime_hardware_and_experiment_env(self):
+        import sys
+
+        from rexp.server.services import doctor_info
+
+        self.run_cli("node", "env", "add", "test-env", "--python", sys.executable)
+        info = doctor_info(Paths(self.root))
+        self.assertEqual(info["platform_runtime"]["python_executable"], sys.executable)
+        self.assertEqual(info["platform_root"], str(self.root.resolve()))
+        self.assertNotIn("torch", info["platform_runtime"])
+        self.assertNotIn("cuda", info["node"])
+        self.assertNotIn("torch", info["node"])
+        self.assertEqual(info["environments"][0]["name"], "test-env")
+        self.assertIn("python_version", info["environments"][0])
+        self.assertIn("cuda_available", info["environments"][0])
+
+    def test_doctor_finds_conda_in_platform_prefix_without_path(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from rexp.server.services import doctor_info
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conda = Path(tmp) / ("Scripts/conda.exe" if os.name == "nt" else "bin/conda")
+            conda.parent.mkdir(parents=True)
+            conda.touch()
+            with mock.patch.dict(os.environ, {"CONDA_EXE": ""}), \
+                 mock.patch("shutil.which", return_value=None), \
+                 mock.patch.object(sys, "prefix", tmp):
+                info = doctor_info()
+            self.assertEqual(info["conda_executable"], str(conda))
 
     def test_platform_version_syncs_on_load(self):
         cfg_path = self.root / "configs" / "platform.yaml"
@@ -105,13 +146,17 @@ class TestPlatformInfo(PlatformTestCase):
         if not conda:
             self.skipTest("no conda executable found for this test")
         os.environ["CONDA_EXE"] = conda
+        from rexp.server.scheduler import resolve_conda_python
+
+        if not resolve_conda_python("dream"):
+            self.skipTest("dream conda env is not installed")
         self.run_cli("node", "env", "add", "default", "--conda-env", "dream")
         nodes = yaml.safe_load(
             (self.root / "configs" / "nodes.yaml").read_text(encoding="utf-8")
         )
         python = nodes["environments"]["default"].get("python")
+        expected = "python.exe" if os.name == "nt" else "bin/python"
         self.assertTrue(
-            python and python.replace("\\", "/").endswith("envs/dream/python.exe"),
+            python and python.replace("\\", "/").endswith(f"envs/dream/{expected}"),
             python,
         )
-

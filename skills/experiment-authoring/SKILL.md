@@ -12,12 +12,15 @@ Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录�
 lab platform info --json   # 结构化的平台事实（源码运行时用 python lab.py）
 ```
 
-返回的关键字段（schema_version 0.1）：
+返回的关键字段（schema_version 0.2）：
 
 - `node.gpu_count` / `node.gpu_vram_mb`：GPU 数量与单卡显存
-- `node.cuda` / `node.torch`：平台自身环境的 CUDA/torch
-- `environments[]`：节点上已注册的实验环境（name / python / torch / cuda /
-  cuda_available / conda_env / description）
+- `platform_runtime.python_version` / `python_executable`：平台调度器的 Python，
+  不代表实验环境，也无需安装 PyTorch
+- `environments[]`：节点上已注册的实验环境（name / python / python_version /
+  torch / cuda / cuda_available / conda_env / description）；PyTorch/CUDA 能力只看这里
+- `default_experiment_environment.uses_platform_runtime`：为 true 时，未指定
+  `environment:` 的实验会用平台 Python；需要特定依赖时显式选择已注册环境
 - `models[]` / `datasets[]`：平台已登记的模型/数据集资产（name / source / repo_id /
   status / path），`path` 是服务端绝对路径，实验代码直接引用
 - `schedule.latest_run_time` / `pause_before_minutes`：最晚运行时间与提前暂停分钟数
@@ -26,7 +29,8 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 
 1. `environment:` 只能填 `environments[].name` 中的名字；省略 = `default`。
 2. `resources.gpu_count` 与 `min_vram_gb` 不得超过 `node.gpu_count` 与
-   `node.gpu_vram_mb/1024`；`cuda_available=false` 的环境不能声明 `gpu_count>0`。
+  `node.gpu_vram_mb/1024`；`cuda_available=false` 的环境不能声明 `gpu_count>0`，
+  `null` 表示尚未探测，需先检查环境。
 3. `estimated_minutes` 必须满足：now + estimated_minutes <= latest_run_time
    （并预留 pause_before_minutes），否则调度器会 `WAITING_FOR_SCHEDULE`。
 4. 显存预算：模型权重 + batch×seq×dtype + KV/attention buffer < 单卡显存。
@@ -159,4 +163,3 @@ ctx 提供：
   测试 + 记录原因。
 - 当前平台 offline-first：模型/数据集先登记到 `models_store/` / `datasets_store/`
   （`lab model|dataset add`），实验引用资产 `path`，不依赖网络、不写死下载到系统缓存。
-

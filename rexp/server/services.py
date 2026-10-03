@@ -14,6 +14,7 @@ from typing import Optional
 
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.paths import Paths
+from rexp.core.resources import template_root
 from rexp.core.provenance import (
     environment_snapshot,
     get_git_commit,
@@ -42,7 +43,7 @@ from rexp.version import __version__
 
 
 def platform_facts(paths: Paths) -> dict:
-    """Return the stable platform-facts dict (hardware + environments + schedule)."""
+    """Return separate platform-runtime, host-hardware and experiment-env facts."""
     cfg = load_platform_config(paths)
     node_cfg = load_nodes_config(paths)
     store = StateStore(paths)
@@ -58,30 +59,28 @@ def platform_facts(paths: Paths) -> dict:
                     "name": name,
                     "conda_env": env.conda_env,
                     "python": cache.get("python") or env.python,
+                    "python_version": cache.get("python_version"),
                     "torch": cache.get("torch"),
                     "cuda": cache.get("cuda"),
-                    "cuda_available": bool(cache.get("cuda_available")),
+                    "cuda_available": (
+                        None if cache.get("cuda_available") is None
+                        else bool(cache["cuda_available"])
+                    ),
                     "description": env.description,
                 }
             )
         return {
-            "schema_version": "0.1",
+            "schema_version": "0.2",
             "platform_version": __version__,
             "platform_root": str(paths.root),
             "node_id": cfg.node_id,
             "timezone": cfg.timezone,
-            "node": {
-                "hostname": det.get("hostname"),
-                "os": det.get("os"),
-                "cpu_cores": det.get("cpu_cores"),
-                "ram_gb": det.get("ram_gb"),
-                "gpu_name": det.get("gpu_name"),
-                "gpu_count": det.get("gpu_count"),
-                "gpu_vram_mb": det.get("gpu_vram_mb"),
-                "gpu_driver": det.get("gpu_driver"),
-                "cuda": det.get("cuda"),
-                "torch": det.get("torch"),
-                "python": det.get("python"),
+            "platform_runtime": platform_runtime(),
+            "node": node_local.public_hardware(det),
+            "default_experiment_environment": {
+                "name": "default",
+                "registered": "default" in node_cfg.environments,
+                "uses_platform_runtime": "default" not in node_cfg.environments,
             },
             "schedule": {
                 "enabled": node_cfg.schedule.enabled,
@@ -302,8 +301,7 @@ def create_project(paths: Paths, project: str, version: str, template: str = "de
     dest = paths.project_dir(project, version)
     if dest.exists() and any(dest.iterdir()):
         raise ValueError(f"Project dir already exists and is not empty: {dest}")
-    repo = _repo_dir(paths)
-    tpl_dir = repo / "rexp" / "cli" / "templates" / template
+    tpl_dir = template_root(paths) / template
     if not tpl_dir.exists():
         raise FileNotFoundError(f"Template '{template}' not found")
     dest.mkdir(parents=True, exist_ok=True)
@@ -323,22 +321,26 @@ def upload_project_files(paths: Paths, project: str, version: str, files: dict[s
     """files: {relative_path: base64-encoded content}."""
     import base64
 
-    project_dir = paths.project_dir(project, version)
-    project_dir.mkdir(parents=True, exist_ok=True)
-    written = []
+    project_dir = paths.project_dir(project, version).resolve()
+    targets = []
     for rel, b64 in files.items():
         target = (project_dir / rel).resolve()
-        if not str(target).startswith(str(project_dir.resolve())):
+        if target == project_dir or not target.is_relative_to(project_dir):
             raise ValueError(f"refusing path outside project: {rel}")
+        targets.append((rel, base64.b64decode(b64, validate=True), target))
+    project_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for rel, content, target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(base64.b64decode(b64))
+        target.write_bytes(content)
         written.append(rel)
     return {"written": written, "count": len(written)}
 
 
 def node_info(paths: Paths) -> dict:
     cfg = load_platform_config(paths)
-    return node_local.detect_local_node(cfg.platform_version)
+    det = node_local.detect_local_node(cfg.platform_version)
+    return {"node_id": cfg.node_id, **node_local.public_hardware(det)}
 
 
 def env_list(paths: Paths) -> list[dict]:
@@ -353,9 +355,13 @@ def env_list(paths: Paths) -> list[dict]:
                 "name": name,
                 "conda_env": env.conda_env,
                 "python": cache.get("python") or env.python,
+                "python_version": cache.get("python_version"),
                 "torch": cache.get("torch"),
                 "cuda": cache.get("cuda"),
-                "cuda_available": bool(cache.get("cuda_available")),
+                "cuda_available": (
+                    None if cache.get("cuda_available") is None
+                    else bool(cache["cuda_available"])
+                ),
                 "description": env.description,
             })
         return envs
@@ -390,7 +396,7 @@ def list_skills(paths: Paths) -> dict[str, str]:
     source_skills = here.parents[2] / "skills"
     if source_skills.is_dir() and source_skills not in candidates:
         candidates.append(source_skills)
-    bundled = here.parent / "skills"
+    bundled = here.parents[1] / "skills"
     if bundled.is_dir() and bundled not in candidates:
         candidates.append(bundled)
     for skills_root in candidates:
@@ -403,21 +409,36 @@ def list_skills(paths: Paths) -> dict[str, str]:
     return out
 
 
-def doctor_info() -> dict:
+def platform_runtime() -> dict:
+    return {"python_version": sys.version.split()[0], "python_executable": sys.executable}
+
+
+def doctor_info(paths: Optional[Paths] = None) -> dict:
     import shutil as _shutil
 
-    info = {"python": sys.version.split()[0], "python_path": sys.executable}
-    info["git"] = "available" if _shutil.which("git") else "missing"
-    info["conda"] = "available" if (os.environ.get("CONDA_EXE") or _shutil.which("conda")) else "missing"
-    try:
-        import torch
-        info["torch"] = torch.__version__
-        info["cuda"] = torch.version.cuda
-        info["cuda_available"] = bool(torch.cuda.is_available())
-    except Exception as exc:
-        info["torch"] = None
-        info["torch_error"] = str(exc)
-    info["node"] = node_local.detect_local_node("")
+    conda = os.environ.get("CONDA_EXE") or _shutil.which("conda")
+    if not conda:
+        exe = "conda.exe" if os.name == "nt" else "conda"
+        candidate = Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin") / exe
+        if candidate.is_file():
+            conda = str(candidate)
+    info = {
+        "platform_runtime": platform_runtime(),
+        "conda_executable": conda,
+        "node": node_local.public_hardware(node_local.detect_local_node("")),
+        "platform_root": str(paths.root) if paths else None,
+        "environments": [],
+    }
+    if paths and paths.platform_config().exists():
+        cfg = load_platform_config(paths)
+        node_cfg = load_nodes_config(paths)
+        info["node_id"] = cfg.node_id
+        info["default_experiment_environment"] = {
+            "name": "default",
+            "registered": "default" in node_cfg.environments,
+            "uses_platform_runtime": "default" not in node_cfg.environments,
+        }
+        info["environments"] = env_list(paths)
     return info
 
 
@@ -441,8 +462,3 @@ def run_analysis_result(paths: Paths, run_id: str) -> dict:
         raise FileNotFoundError(f"summary.json not found for {run_id}; run analysis first")
     import json as _json
     return _json.loads(summary_file.read_text(encoding="utf-8"))
-
-
-def _repo_dir(paths: Paths) -> Path:
-    cfg = load_platform_config(paths)
-    return Path(cfg.platform_repo) if cfg.platform_repo else Path(__file__).resolve().parents[2]

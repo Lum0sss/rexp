@@ -17,8 +17,9 @@ from rich.console import Console
 from rich.table import Table
 
 from rexp.server.analysis import run_analysis
-from rexp.server import envprobe
-from rexp.server.services import platform_facts, submit_run
+from rexp.server.services import (
+    doctor_info, env_list, list_skills, node_info as service_node_info, platform_facts, submit_run,
+)
 from rexp.core.config import (
     init_platform,
     load_nodes_config,
@@ -27,6 +28,7 @@ from rexp.core.config import (
     save_platform_config,
 )
 from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
+from rexp.core.resources import documentation_file, template_root
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
 from rexp.core.schemas import ExperimentConfig, NodeEnvironment
 from rexp.core.state_store import StateStore, now_iso
@@ -54,7 +56,7 @@ app.add_typer(model_app, name="model")
 dataset_app = typer.Typer(help="Dataset assets in datasets_store.", no_args_is_help=True)
 app.add_typer(dataset_app, name="dataset")
 
-run_app = typer.Typer(help="Run management: show / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
+run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
 
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
@@ -95,10 +97,6 @@ def _require_initialized(paths: Paths) -> None:
     if not paths.platform_config().exists():
         console.print("[red]Platform not initialized. Run `lab init --root <directory>` first.[/red]")
         raise typer.Exit(1)
-
-
-def _repo_dir() -> Path:
-    return Path(__file__).resolve().parents[2]
 
 
 def _source_repo_dir() -> Optional[Path]:
@@ -142,31 +140,55 @@ def platform_info(
         return
     console.print(f"Platform: REXP {facts['platform_version']}  root: {facts['platform_root']}")
     console.print(f"Node: {facts['node_id']}  tz: {facts['timezone']}")
+    runtime = facts["platform_runtime"]
+    console.print(f"Platform Python: {runtime['python_version']}  {runtime['python_executable']}")
     n = facts["node"]
     console.print(
         f"Hardware: GPU {n['gpu_name'] or 'none'} x{n['gpu_count'] or 0} "
-        f"({n['gpu_vram_mb'] or 0}MB) | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB | "
-        f"torch {n['torch'] or '-'} | cuda {n['cuda'] or '-'}"
+        f"({n['gpu_vram_mb'] or 0}MB) | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
     )
     s = facts["schedule"]
     console.print(
         f"Schedule: enabled={s['enabled']} latest_run_time={s['latest_run_time']} "
         f"pause_before={s['pause_before_minutes']}min"
     )
-    table = Table(title="Environments")
-    for col in ("name", "conda_env", "python", "torch", "cuda", "cuda_available"):
-        table.add_column(col, overflow="fold" if col == "python" else "ellipsis")
-    for e in facts["environments"]:
-        table.add_row(
-            e["name"],
-            e["conda_env"] or "",
-            e["python"] or "",
-            str(e["torch"] or "?"),
-            str(e["cuda"] or "?"),
-            str(e["cuda_available"]),
-        )
-    console.print(table)
+    _print_environment_report(facts["environments"])
+    _print_default_env_note(facts.get("default_experiment_environment"))
     console.print("Tip: agents should use `lab platform info --json` before designing experiments.")
+
+
+def _environment_table(environments: list[dict]) -> Table:
+    table = Table(title="Experiment environments (selected per run)")
+    for col in ("Name", "Conda env", "Python", "PyTorch", "PyTorch CUDA", "CUDA usable"):
+        table.add_column(col)
+    for env in environments:
+        available = env.get("cuda_available")
+        table.add_row(
+            env["name"],
+            env.get("conda_env") or "",
+            env.get("python_version") or "unknown",
+            env.get("torch") or "not installed",
+            env.get("cuda") or "none",
+            "unknown" if available is None else ("yes" if available else "no"),
+        )
+    return table
+
+
+def _print_environment_report(environments: list[dict]) -> None:
+    console.print(_environment_table(environments))
+    for env in environments:
+        console.print(f"  {env['name']} interpreter: {env.get('python') or 'unresolved'}")
+        if env.get("description"):
+            console.print(f"  {env['name']} description: {env['description']}")
+
+
+def _print_default_env_note(default: Optional[dict]) -> None:
+    if default and default.get("uses_platform_runtime"):
+        console.print(
+            "[yellow]No experiment environment named 'default' is registered. "
+            "Runs without `environment:` use the platform Python; select a registered "
+            "environment explicitly for experiments.[/yellow]"
+        )
 
 
 KIT_README = r"""# REXP Agent Kit（离线版）
@@ -224,18 +246,16 @@ def agent_kit_export(
    facts = platform_facts(paths)
 
    out_dir = Path(out).expanduser().resolve() if out else paths.root / "agent-kit"
-   repo = _repo_dir()
-   targets = {
-       "skills/experiment-authoring": repo / "skills" / "experiment-authoring" / "SKILL.md",
-       "skills/platform-operations": repo / "skills" / "platform-operations" / "SKILL.md",
-       "facts": repo / "docs" / "schemas.md",
-       "docs": repo / "docs" / "使用说明书.md",
-   }
-   for sub, src in targets.items():
-       dest = out_dir / sub
-       dest.mkdir(parents=True, exist_ok=True)
-       shutil.copy2(src, dest / src.name)
-   shutil.copytree(repo / "rexp" / "cli" / "templates", out_dir / "templates", dirs_exist_ok=True)
+   for name, body in list_skills(paths).items():
+       dest = out_dir / "skills" / name / "SKILL.md"
+       dest.parent.mkdir(parents=True, exist_ok=True)
+       dest.write_text(body, encoding="utf-8")
+   for sub, name in (("facts", "schemas.md"), ("docs", "使用说明书.md")):
+       src = documentation_file(paths, name)
+       dest = out_dir / sub / name
+       dest.parent.mkdir(parents=True, exist_ok=True)
+       shutil.copy2(src, dest)
+   shutil.copytree(template_root(paths), out_dir / "templates", dirs_exist_ok=True)
    facts_file = out_dir / "facts" / "platform_facts.json"
    facts_file.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
    (out_dir / "README.md").write_text(KIT_README, encoding="utf-8")
@@ -271,10 +291,16 @@ def init(
 
     current_root = read_user_config_root()
     if current_root and current_root != resolved:
-        console.print(
-            f"[yellow]Note: the saved platform root is {current_root}; "
-            f"initializing here will switch it to {resolved}.[/yellow]"
-        )
+        if os.environ.get("PLATFORM_ROOT"):
+            console.print(
+                f"[yellow]Note: PLATFORM_ROOT is set for this command; "
+                f"the saved platform root remains {current_root}.[/yellow]"
+            )
+        else:
+            console.print(
+                f"[yellow]Note: the saved platform root is {current_root}; "
+                f"initializing here will switch it to {resolved}.[/yellow]"
+            )
     src_repo = _source_repo_dir()
     repo_dir = Path(repo).expanduser().resolve() if repo else src_repo
     commit = get_git_commit(repo_dir) if repo_dir else None
@@ -311,53 +337,46 @@ def init(
         save_machine_config(machine_cfg)
     console.print(f"[green]Platform initialized at {paths.root}[/green]")
     console.print(f"Node id: {cfg.node_id}")
-    console.print("Next: `lab node env add default --conda-env llm-platform`, then `lab project create ...`")
+    console.print("Next: register an experiment environment with `lab node env add <name> --conda-env <env>`, then create a project.")
 
 
 @app.command()
 def doctor():
-    """Environment / GPU / dependencies check."""
-    rows = []
-    rows.append(("Python", sys.version.split()[0], sys.executable))
-    git = shutil.which("git")
-    rows.append(("Git", "available" if git else "missing", git or ""))
-    conda = os.environ.get("CONDA_EXE") or shutil.which("conda")
-    rows.append(("Conda", "available" if conda else "missing", conda or ""))
+    """Show platform runtime, host hardware and experiment envs separately."""
+    paths = None
     try:
-        import torch
-
-        rows.append(("PyTorch", torch.__version__, f"CUDA: {torch.version.cuda or 'none'} | available: {torch.cuda.is_available()}"))
-    except Exception as exc:
-        rows.append(("PyTorch", "missing", str(exc)))
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        gpu = out.stdout.strip().replace("\n", " | ") or "none detected"
-        rows.append(("GPU", gpu, "nvidia-smi"))
-    except Exception:
-        rows.append(("GPU", "nvidia-smi unavailable", ""))
-    try:
-        root = resolve_platform_root(None)
-        rows.append(("Platform root", str(root), ""))
-        paths = Paths(root)
-        if paths.platform_config().exists():
-            cfg = load_platform_config(paths)
-            node_cfg = load_nodes_config(paths)
-            rows.append(("Node id", cfg.node_id, ""))
-            for name, env in node_cfg.environments.items():
-                rows.append((f"Env [{name}]", env.conda_env or env.python or "(default)", env.description or ""))
+        paths = Paths(resolve_platform_root(None))
     except RuntimeError:
-        rows.append(("Platform root", "not set", "run `lab init --root <dir>`"))
-    table = Table(title="REXP doctor")
-    for col in ("Item", "Value", "Detail"):
-        table.add_column(col)
-    for item, value, detail in rows:
-        table.add_row(item, value, detail)
+        pass
+    info = doctor_info(paths)
+    runtime = info["platform_runtime"]
+    table = Table(title="Platform runtime (does not need PyTorch)")
+    table.add_column("Item")
+    table.add_column("Value", overflow="fold")
+    for item, value in (
+        ("Python", runtime["python_version"]),
+        ("Executable", runtime["python_executable"]),
+        ("Platform root", info["platform_root"] or "not set; run `lab init --root <dir>`"),
+        ("Node id", info.get("node_id") or "not initialized"),
+        ("Conda CLI", info["conda_executable"] or "not found"),
+    ):
+        table.add_row(item, value)
     console.print(table)
+    hardware = info["node"]
+    table = Table(title="Host hardware")
+    table.add_column("Item")
+    table.add_column("Value")
+    for item, value in (
+        ("CPU cores", hardware["cpu_cores"]),
+        ("RAM (GB)", hardware["ram_gb"]),
+        ("GPU", f"{hardware['gpu_name'] or 'none'} x{hardware['gpu_count'] or 0}"),
+        ("GPU VRAM (MB)", hardware["gpu_vram_mb"]),
+        ("GPU driver", hardware["gpu_driver"] or "unknown"),
+    ):
+        table.add_row(item, str(value))
+    console.print(table)
+    _print_environment_report(info["environments"])
+    _print_default_env_note(info.get("default_experiment_environment"))
 
 
 @app.command()
@@ -439,6 +458,7 @@ def status():
     console.print(
         f"Platform: {_pretty_status(state.get('status', 'OFF'))}  (node: {cfg.node_id}, version {cfg.platform_version})"
     )
+    console.print(f"Root: {paths.root}")
     if node:
         console.print(
             f"Node: {node.get('hostname')} | GPU: {node.get('gpu_name') or 'none'} x{node.get('gpu_count') or 0} "
@@ -463,12 +483,13 @@ def node_info():
     """Show local node hardware."""
     paths = _paths()
     _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    det = node_local.detect_local_node(cfg.platform_version)
-    table = Table(title="Local node")
+    det = service_node_info(paths)
+    table = Table(title=f"Host hardware — {det['node_id']}")
     table.add_column("Property")
     table.add_column("Value")
     for k, v in det.items():
+        if k == "node_id":
+            continue
         table.add_row(k, str(v))
     console.print(table)
 
@@ -505,6 +526,9 @@ def node_env_add(
         console.print(f"[green]Environment '{name}' registered.[/green]")
     node_cfg.environments[name] = env
     save_nodes_config(paths, node_cfg)
+    store = _store(paths)
+    store.delete_env_cache(name)
+    store.close()
 
 
 @env_app.command("list")
@@ -512,25 +536,7 @@ def node_env_list():
     """List registered environments; probe them live when the cache is missing/stale."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    node_cfg = load_nodes_config(paths)
-    for name in node_cfg.environments:
-        envprobe.probe_env(store, node_cfg, name, paths)
-    table = Table(title="Node environments")
-    for col in ("Name", "Conda env", "Python", "Torch", "CUDA", "Description"):
-        table.add_column(col, overflow="fold" if col == "Python" else "ellipsis")
-    for name, env in node_cfg.environments.items():
-        cache = store.get_env_cache(name) or {}
-        table.add_row(
-            name,
-            env.conda_env or "",
-            cache.get("python") or env.python or "",
-            str(cache.get("torch") or "?"),
-            str(cache.get("cuda") or "?"),
-            env.description or "",
-        )
-    console.print(table)
-    store.close()
+    _print_environment_report(env_list(paths))
 
 
 @env_app.command("remove")
@@ -544,6 +550,9 @@ def node_env_remove(name: str):
         raise typer.Exit(1)
     del node_cfg.environments[name]
     save_nodes_config(paths, node_cfg)
+    store = _store(paths)
+    store.delete_env_cache(name)
+    store.close()
     console.print(f"Environment '{name}' removed.")
 
 
@@ -583,12 +592,14 @@ def node_env_install_deps(
     if r.returncode != 0:
         console.print("[red]pip install failed.[/red]")
         raise typer.Exit(r.returncode)
-    console.print("[green]Dependencies installed. Start the platform (`lab start`) to refresh environment detection.[/green]")
+    store = _store(paths)
+    store.delete_env_cache(name)
+    store.close()
+    console.print("[green]Dependencies installed. Run `lab node env list` to verify the refreshed environment.[/green]")
 
 
 @node_app.command("schedule-set")
 def node_schedule_set(
-    node_id: Optional[str] = typer.Option(None, "--node-id"),
     enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled"),
     latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help='HH:MM, e.g. "23:00"'),
     timezone: Optional[str] = typer.Option(None, "--timezone"),
@@ -598,8 +609,6 @@ def node_schedule_set(
     paths = _paths()
     _require_initialized(paths)
     node_cfg = load_nodes_config(paths)
-    if node_id:
-        node_cfg.node_id = node_id
     if enabled is not None:
         node_cfg.schedule.enabled = enabled
     if latest_run_time is not None:
@@ -638,9 +647,10 @@ def project_create(
     if dest.exists() and any(dest.iterdir()):
         console.print(f"[red]Project dir already exists and is not empty: {dest}[/red]")
         raise typer.Exit(1)
-    tpl_dir = _repo_dir() / "rexp" / "cli" / "templates" / template
+    templates = template_root(paths)
+    tpl_dir = templates / template
     if not tpl_dir.exists():
-        available = [p.name for p in (_repo_dir() / "rexp" / "cli" / "templates").iterdir() if p.is_dir()]
+        available = [p.name for p in templates.iterdir() if p.is_dir()]
         console.print(f"[red]Template '{template}' not found. Available: {available}[/red]")
         raise typer.Exit(1)
     dest.mkdir(parents=True, exist_ok=True)
@@ -656,6 +666,24 @@ def project_create(
         target.write_text(text, encoding="utf-8")
     console.print(f"[green]Project created: {dest}[/green]")
     console.print("Edit configs/*.yaml, then `lab submit ...`")
+
+
+@project_app.command("list")
+def project_list():
+    """List projects and their versions in the platform root."""
+    from rexp.server.services import list_projects
+
+    paths = _paths()
+    _require_initialized(paths)
+    projects = list_projects(paths)
+    table = Table(title="Projects")
+    table.add_column("Project")
+    table.add_column("Versions")
+    for project in projects:
+        table.add_row(project["project"], ", ".join(project["versions"]) or "(none)")
+    console.print(table)
+    if not projects:
+        console.print("No projects. Create one with `lab project create <name> --version v1`.")
 
 def _show_assets(items: list[dict]) -> None:
     if not items:
@@ -852,6 +880,14 @@ def submit(
     console.print(
         f"[green]Submitted {project}/{version}/{rec['run_id']}[/green] (status PENDING)"
     )
+    if not rec.get("environment"):
+        node_cfg = load_nodes_config(paths)
+        if "default" not in node_cfg.environments:
+            console.print(
+                "[yellow]This run will use the platform Python because `environment:` is omitted "
+                "and no 'default' experiment environment is registered. "
+                "For GPU experiments, set `environment:` to a registered environment.[/yellow]"
+            )
 
 
 @app.command()
@@ -895,7 +931,7 @@ def runs(
             f"{r['project']}/{r['version']}",
             r["experiment_name"] or "",
             _pretty_status(r["status"]),
-            str(r.get("progress") or ""),
+            "" if r.get("progress") is None else str(r["progress"]),
             r.get("environment") or "default",
             (r.get("submitted_at") or "")[:19],
         )
@@ -921,7 +957,33 @@ def run_show(run_id: str):
     ):
         if r.get(k) is not None:
             console.print(f"{k}: {r[k]}")
+    run_dir = paths.run_dir(r["project"], r["version"], run_id)
+    console.print(f"run_dir: {run_dir}")
+    console.print(f"log: {run_dir / 'logs' / 'experiment.log'}")
+    console.print(f"results: {run_dir / 'artifacts'} | {run_dir / 'evaluation'} | {run_dir / 'analysis'}")
     store.close()
+
+
+@run_app.command("logs")
+def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, max=1000)):
+    """Show the last lines of an experiment log."""
+    from collections import deque
+
+    paths = _paths()
+    _require_initialized(paths)
+    store = _store(paths)
+    run = store.get_run(run_id)
+    store.close()
+    if not run:
+        console.print(f"[red]Run {run_id} not found.[/red]")
+        raise typer.Exit(1)
+    log = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "experiment.log"
+    if not log.is_file():
+        console.print(f"[yellow]No experiment log yet for {run_id} (status: {run['status']}).[/yellow]")
+        return
+    with log.open(encoding="utf-8", errors="replace") as handle:
+        tail = deque(handle, maxlen=lines)
+    console.print("".join(tail), end="", markup=False, highlight=False)
 
 
 @app.command()
@@ -1547,4 +1609,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

@@ -63,13 +63,13 @@ class PlatformApiServer:
 
     def start(self, host: str = "127.0.0.1", port: int = 8765) -> "PlatformApiServer":
         # Warm up heavy detection on the main thread BEFORE serving: the first
-        # platform_facts call imports torch and probes conda environments (a
+        # platform_facts call probes conda environments (a subprocess can
         # subprocess may take up to 180s). Running that inside a request thread
         # blocks the request, and while torch initializes it holds the GIL, so
         # remote clients see RemoteDisconnected / hanging ping. Warming up here
         # keeps every request fast, same as `lab mcp` does.
         platform_facts(self.paths)
-        doctor_info()
+        doctor_info(self.paths)
         assets.mark_stale_downloads(self.paths)
         if self.scheduler is not None:
             self.scheduler.start()
@@ -129,7 +129,7 @@ class PlatformApiServer:
                         if len(segments) == 4:
                             return self._send(get_dataset(server.paths, segments[3]))
                     if parts.path == "/api/v1/doctor":
-                        return self._send(doctor_info())
+                        return self._send(doctor_info(server.paths))
                     if parts.path == "/api/v1/runs":
                         query = parse_qs(parts.query)
                         runs = list_runs(
@@ -272,4 +272,3 @@ class PlatformApiServer:
             self._httpd = None
         if self.scheduler is not None:
             self.scheduler.stop(timeout=60)
-

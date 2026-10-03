@@ -6,6 +6,8 @@ import ctypes
 import os
 import signal
 import subprocess
+import sys
+from pathlib import Path
 from typing import Optional
 
 
@@ -24,6 +26,17 @@ def is_process_alive(pid: Optional[int]) -> bool:
         os.kill(pid, 0)
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        try:
+            # A zombie still has a PID and passes kill(pid, 0), but cannot run.
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            state = stat.rsplit(") ", 1)[-1].split()[0]
+            if state in {"Z", "X"}:
+                return False
+        except FileNotFoundError:
+            return False
+        except (OSError, IndexError):
+            pass
     return True
 
 
@@ -32,10 +45,14 @@ def kill_process_tree(pid: int) -> None:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)
     else:
         try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            # Only signal the whole group when the target leads it. Otherwise
+            # a child sharing our process group could kill the caller too.
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
         except Exception:
             try:
                 os.kill(pid, signal.SIGKILL)
             except Exception:
                 pass
-

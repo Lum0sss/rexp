@@ -41,7 +41,10 @@ class TestRemoteApi(PlatformTestCase):
         self.assertIn("platform-operations", skills)
         self.assertEqual(client.node_info()["hostname"], socket.gethostname())
         self.assertIsInstance(client.envs()["environments"], list)
-        self.assertIn("torch", client.doctor())
+        doctor = client.doctor()
+        self.assertIn("platform_runtime", doctor)
+        self.assertIn("node", doctor)
+        self.assertNotIn("torch", doctor["node"])
 
         client.create_project("p1", "v1")
         projects = client.projects()["projects"]

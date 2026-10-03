@@ -7,7 +7,17 @@ import os
 import platform as _platform
 import socket
 import subprocess
-from typing import Optional
+
+
+HARDWARE_FIELDS = (
+    "hostname", "os", "cpu_cores", "ram_gb", "gpu_name", "gpu_count",
+    "gpu_vram_mb", "gpu_driver",
+)
+
+
+def public_hardware(detected: dict) -> dict:
+    """Return host facts without the platform interpreter's legacy DB fields."""
+    return {key: detected.get(key) for key in HARDWARE_FIELDS}
 
 
 def detect_local_node(platform_version: str = "") -> dict:
@@ -15,7 +25,6 @@ def detect_local_node(platform_version: str = "") -> dict:
     cpu_cores = os.cpu_count() or 1
     ram_gb = _total_ram_gb()
     gpu_name, gpu_count, gpu_vram_mb, driver = _detect_gpus()
-    cuda, torch_ver = _torch_info()
     return {
         "hostname": hostname,
         "os": _platform.platform(),
@@ -25,8 +34,9 @@ def detect_local_node(platform_version: str = "") -> dict:
         "gpu_count": gpu_count,
         "gpu_vram_mb": gpu_vram_mb,
         "gpu_driver": driver,
-        "cuda": cuda,
-        "torch": torch_ver,
+        # Keep legacy DB columns cleared; CUDA/PyTorch belong to experiment envs.
+        "cuda": None,
+        "torch": None,
         "python": _platform.python_version(),
         "platform_version": platform_version,
     }
@@ -84,13 +94,3 @@ def _detect_gpus() -> tuple[str, int, int, str]:
         return ", ".join(names), len(lines), (max(vrams) if vrams else 0), driver
     except Exception:
         return "", 0, 0, ""
-
-
-def _torch_info() -> tuple[Optional[str], Optional[str]]:
-    try:
-        import torch
-
-        return torch.version.cuda, torch.__version__
-    except Exception:
-        return None, None
-

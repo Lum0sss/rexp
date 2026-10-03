@@ -1,5 +1,9 @@
 # REXP 架构设计（v0.1）
 
+本分支的控制端入口是 Handfree SSH MCP 插件：SSH 下发 `lab` 命令，SFTP 传输项目与
+结果，REXP 在被控端继续执行排队、运行、评测和分析。详见
+[Handfree SSH MCP 接入](ssh-mcp-integration.md)。下方 HTTP 客户端结构保留为兼容路径。
+
 ## 分层
 
 ```
@@ -43,6 +47,13 @@ Agent 的 `skills` 工具返回服务端可用的 Skill 内容，来源优先级
 - **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与 schedule（如 latest_run_time 23:00）。
 - **Environment**：Node 上的 Python 执行环境（conda env 或显式 python 路径）。实验通过
   `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。
+  安装包运行时仅把 `rexp` 包通过 `PLATFORM_ROOT/cache/runner_import/` 暴露给实验解释器，
+  依赖仍从所选环境加载，避免平台 Python 与实验 Python 版本不同造成二进制包冲突。
+- 平台事实将运行环境与计算环境分开：`platform_runtime` 只说明运行调度器的 Python；
+  `node` 只说明主机硬件和 GPU 驱动；`environments[]` 才说明每个实验环境的 Python、
+  PyTorch、PyTorch CUDA 版本与 CUDA 可用性。未注册 `default` 时，省略实验的
+  `environment:` 会回退到平台 Python，需显式选择其他已注册环境才能使用其依赖。
+  已注册的 `default` 如果解释器失效则等待资源修复；重新登记环境会清除旧探测缓存。
 - **Model / Dataset Asset**：平台托管的模型与数据集，分别存于 PLATFORM_ROOT 的
   `models_store/<name>/`、`datasets_store/<name>/`，每个资产目录带 `asset.yaml` manifest。
   `lab model|dataset`（服务端 CLI）、`/api/v1/models|datasets`（HTTP）、`rexp-client model|dataset`
@@ -65,6 +76,9 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 4. 通过检查则启动子进程 runner；每 tick 监控进程存活与心跳，自动暂停/回收。
 5. 到 pause 时间（latest_run_time - pause_before_minutes）请求运行中实验优雅暂停。
 
+在 POSIX 系统中，每个 runner 使用独立进程会话与进程组，停止进程树时不会误伤调度器。
+调度器会回收已退出的子进程；Linux 上的僵尸进程不视为仍在运行，以便及时标记异常退出的 run。
+
 ## 可恢复性
 
 - checkpoint 原子写入（临时文件 + os.replace），带 SHA-256 校验，manifest.jsonl 记录历史。
@@ -76,4 +90,3 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 - Model / Dataset / Evaluation / Plugin：注册表 + 基类，LLaDA/Dream 只是 Model Adapter。
 - Plugins 目录：PLATFORM_ROOT/plugins/<name>/plugin.py，通过 register(registry) 挂接。
 - 平台核心不出现 `if model == "LLaDA"` 之类的方向绑定逻辑。
-

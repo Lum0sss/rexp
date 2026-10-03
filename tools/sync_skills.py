@@ -1,4 +1,4 @@
-"""Sync repo-root skills/ (canonical) into rexp/skills/ so wheels ship them.
+"""Sync public skills and agent-kit documents into the wheel package.
 
 Run this after editing skills/<name>/SKILL.md, then rebuild/upload the package.
 Usage: python tools/sync_skills.py
@@ -25,7 +25,13 @@ def main() -> None:
         shutil.copy2(md, dest)
         print(f"synced {md} -> {dest}")
         synced += 1
-    print(f"done ({synced} skills)")
+    for name in ("schemas.md", "使用说明书.md"):
+        src = ROOT / "docs" / name
+        dest = ROOT / "rexp" / "docs" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        print(f"synced {src} -> {dest}")
+    print(f"done ({synced} skills, 2 documents)")
 
 
 if __name__ == "__main__":

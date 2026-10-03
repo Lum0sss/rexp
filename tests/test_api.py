@@ -46,8 +46,17 @@ class TestApi(PlatformTestCase):
         self._start_api()
 
         info = self._get("/api/v1/platform/info")
-        self.assertEqual(info["platform_root"], str(self.root))
+        self.assertEqual(info["platform_root"], str(self.root.resolve()))
         self.assertIn("node", info)
+        self.assertIn("platform_runtime", info)
+        self.assertNotIn("torch", info["node"])
+        doctor = self._get("/api/v1/doctor")
+        self.assertIn("platform_runtime", doctor)
+        self.assertNotIn("torch", doctor["platform_runtime"])
+        self.assertNotIn("cuda", doctor["node"])
+        node = self._get("/api/v1/node")
+        self.assertIn("gpu_count", node)
+        self.assertNotIn("torch", node)
 
         health = self._get("/api/v1/health")
         self.assertTrue(health["ok"])
@@ -62,4 +71,3 @@ class TestApi(PlatformTestCase):
         runs = self._get("/api/v1/runs")["runs"]
         self.assertEqual(len(runs), 1)
         self.assertEqual(self._get("/api/v1/runs/run_001")["status"], "PENDING")
-

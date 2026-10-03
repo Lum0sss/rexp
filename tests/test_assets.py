@@ -1,10 +1,12 @@
 """Model/dataset asset registry: services CRUD + HTTP API + facts."""
 
 import json
+import sys
 import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from types import ModuleType
 
 from rexp.core.paths import Paths
 from rexp.server import assets
@@ -69,7 +71,7 @@ class TestAssets(PlatformTestCase):
         facts = platform_facts(self._paths())
         self.assertEqual([m["name"] for m in facts["models"]], ["m1"])
         self.assertEqual([d["name"] for d in facts["datasets"]], ["d1"])
-        self.assertTrue(str(self.root) in facts["models"][0]["path"])
+        self.assertTrue(str(self.root.resolve()) in facts["models"][0]["path"])
 
     def test_repo_download_is_async_with_status(self):
         import time
@@ -120,19 +122,19 @@ class TestAssets(PlatformTestCase):
         from unittest import mock
 
         from rexp.server import assets as assets_mod
-        import modelscope
-
         calls = {}
 
         def fake_mscope(repo_id, local_dir=None, repo_type=None, **kw):
             calls["repo_type"] = repo_type
             return str(local_dir)
 
-        with mock.patch.object(modelscope, "snapshot_download", side_effect=fake_mscope):
+        fake_module = ModuleType("modelscope")
+        fake_module.snapshot_download = fake_mscope
+        with mock.patch.dict(sys.modules, {"modelscope": fake_module}):
             assets_mod._download("modelscope/gsm8k", "modelscope", Path("x"), kind="dataset")
         self.assertEqual(calls["repo_type"], "dataset")
 
-        with mock.patch.object(modelscope, "snapshot_download", side_effect=fake_mscope):
+        with mock.patch.dict(sys.modules, {"modelscope": fake_module}):
             assets_mod._download("some/model", "modelscope", Path("x"), kind="model")
         self.assertIsNone(calls["repo_type"])
 

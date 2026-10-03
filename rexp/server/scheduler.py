@@ -30,9 +30,31 @@ from rexp.core.states import (
 from rexp.core.storage import create_run_dirs
 from rexp.server.evaluation import run_evaluations
 from rexp.server import node as node_local
+from rexp.version import __version__
 
 
 _conda_cache: dict[str, str] = {}
+
+
+def runner_import_root(paths: Paths, repo: str) -> Path:
+    """Expose only REXP, not the platform interpreter's site-packages, to runners."""
+    repo_path = Path(repo)
+    if (repo_path / "pyproject.toml").is_file() and (repo_path / "rexp").is_dir():
+        return repo_path
+
+    package_dir = Path(__file__).resolve().parents[1]
+    import_root = paths.cache_dir() / "runner_import" / __version__
+    import_root.mkdir(parents=True, exist_ok=True)
+    package_link = import_root / "rexp"
+    if package_link.is_symlink():
+        if package_link.resolve() != package_dir:
+            package_link.unlink()
+    if not package_link.exists():
+        try:
+            package_link.symlink_to(package_dir, target_is_directory=True)
+        except OSError:
+            shutil.copytree(package_dir, package_link)
+    return import_root
 
 
 def _find_conda_exe():
@@ -170,6 +192,7 @@ class Scheduler:
                 if now - last_env_refresh >= 60:
                     self._refresh_envs(node_cfg)
                     last_env_refresh = now
+                self._reap_exited_runners()
                 self._recover_crashes(cfg)
                 self._auto_pause(node_cfg)
                 self._dispatch(node_cfg, cfg)
@@ -199,6 +222,13 @@ class Scheduler:
 
     def _stop_requested(self) -> bool:
         return self._stop_flag.is_set() or self.paths.stop_request().exists()
+
+    def _reap_exited_runners(self) -> None:
+        # Reap finished children even after they wrote a terminal run status.
+        # On Linux, an unreaped zombie still passes kill(pid, 0).
+        for run_id, proc in list(self._procs.items()):
+            if proc.poll() is not None:
+                self._procs.pop(run_id, None)
 
     # ---------------- node / env refresh ------------------------------
     def _refresh_node(self, node_cfg, cfg) -> None:
@@ -369,6 +399,7 @@ class Scheduler:
         env_name = run.get("environment") or "default"
         python_exe = self._resolve_python(node_cfg, env_name)
         repo = cfg.platform_repo or str(Path(__file__).resolve().parents[2])
+        import_root = runner_import_root(self.paths, repo)
         run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
         pause_file = run_dir / "logs" / "pause.request"
         if pause_file.exists():
@@ -388,12 +419,15 @@ class Scheduler:
         if run.get("resume_requested"):
             cmd.append("--resume")
         env = dict(os.environ)
-        env["PYTHONPATH"] = repo + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
         env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
         out_f = (run_dir / "logs" / "runner.out").open("ab")
         err_f = (run_dir / "logs" / "runner.err").open("ab")
         try:
-            proc = subprocess.Popen(cmd, cwd=repo, env=env, stdout=out_f, stderr=err_f)
+            proc = subprocess.Popen(
+                cmd, cwd=import_root, env=env, stdout=out_f, stderr=err_f,
+                start_new_session=(os.name != "nt"),
+            )
         finally:
             out_f.close()
             err_f.close()
@@ -545,6 +579,4 @@ def resolve_env_python(node_cfg, env_name: str) -> Optional[str]:
         py = resolve_conda_python(env.conda_env)
         if py:
             return py
-    if env_name == "default":
-        return sys.executable
     return None

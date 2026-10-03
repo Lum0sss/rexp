@@ -42,7 +42,7 @@ def build_mcp(paths: Paths):
 
     @mcp.tool()
     def doctor() -> dict:
-        return services.doctor_info()
+        return services.doctor_info(paths)
 
     @mcp.tool()
     def list_runs(project: Optional[str] = None, status: Optional[str] = None) -> dict:
@@ -159,10 +159,9 @@ def _run() -> None:
 
     root = resolve_platform_root(None)
     paths = Paths(root)
-    # Warm up on the main thread before serving: heavy imports, environment
-    # probes and the node snapshot must not run inside FastMCP worker threads
+    # Warm up on the main thread before serving: environment probes and the
+    # node snapshot must not run inside FastMCP worker threads
     # (they can deadlock under anyio). After this, tool calls are in-memory.
     services.platform_facts(paths)
-    services.doctor_info()
+    services.doctor_info(paths)
     build_mcp(paths).run(transport="stdio")
-

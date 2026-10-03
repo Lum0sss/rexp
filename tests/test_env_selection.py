@@ -10,6 +10,13 @@ from pathlib import Path
 
 from tests.helpers import PlatformTestCase, find_conda_exe
 
+
+def _packaged_import_root(root: Path) -> Path:
+    from rexp.core.paths import Paths
+    from rexp.server.scheduler import runner_import_root
+
+    return runner_import_root(Paths(root), str(root / "foreign-site-packages"))
+
 def _dream_py() -> Path:
     try:
         from rexp.server.scheduler import resolve_conda_python
@@ -38,6 +45,36 @@ def _dream_ready() -> bool:
 
 
 class TestEnvSelection(PlatformTestCase):
+    def test_packaged_runner_exposes_only_platform_package(self):
+        import_root = _packaged_import_root(self.root)
+        self.assertEqual((import_root / "rexp").resolve(), Path(__file__).resolve().parents[1] / "rexp")
+        self.assertFalse((import_root / "pydantic").exists())
+
+    def test_packaged_runner_uses_selected_python(self):
+        target_python = os.environ.get("REXP_CROSS_ENV_PY")
+        if not target_python or not Path(target_python).is_file():
+            self.skipTest("REXP_CROSS_ENV_PY is not set to a second Python interpreter")
+        from rexp.core.config import load_platform_config, save_platform_config
+        from rexp.core.paths import Paths
+
+        paths = Paths(self.root)
+        platform = load_platform_config(paths)
+        platform.platform_repo = str(self.root / "not-a-source-checkout")
+        save_platform_config(paths, platform)
+        self.create_project()
+        self.run_cli("node", "env", "add", "cross", "--python", target_python)
+        cfg = self.write_config("p1", "v1", "cross", **{
+            "experiment.environment": "cross",
+            "experiment.generation.total_samples": 10,
+        })
+        run_id = self.submit(config_path=cfg)
+        self.start_scheduler()
+        try:
+            run = self.wait_status(run_id, {"COMPLETED"})
+            self.assertEqual(run["python_executable"], target_python)
+        finally:
+            self.stop_scheduler()
+
     def test_experiment_uses_selected_env(self):
         if not _dream_ready():
             self.skipTest("dream conda env is not ready (missing deps)")
@@ -57,8 +94,9 @@ class TestEnvSelection(PlatformTestCase):
         self.start_scheduler()
         try:
             r = self.wait_status(run_id, {"COMPLETED"})
+            expected = "python.exe" if os.name == "nt" else "bin/python"
             self.assertTrue(
-                r["python_executable"].replace("\\", "/").endswith("envs/dream/python.exe"),
+                r["python_executable"].replace("\\", "/").endswith(f"envs/dream/{expected}"),
                 r["python_executable"],
             )
         finally:
@@ -79,4 +117,3 @@ class TestEnvSelection(PlatformTestCase):
             self.assertEqual(r["python_executable"], sys.executable)
         finally:
             self.stop_scheduler()
-

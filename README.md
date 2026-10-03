@@ -3,6 +3,13 @@
 服务于个人科研的、可恢复、可复现、可扩展的实验平台（offline-first，第一版单节点）。
 不是 DLM 专用平台：核心抽象是 Research Project → Experiment → Run → Artifact → Evaluation → Analysis。
 
+## 本分支：SSH MCP 接入
+
+本分支使用 Handfree SSH MCP 作为控制端，经 SSH 调用被控端的 `lab`，经 SFTP
+上传项目和取回结果；REXP 在被控端负责排队、运行、评测与分析。
+接入步骤与边界见 [Handfree SSH MCP 接入](docs/ssh-mcp-integration.md)。
+下面的 HTTP 客户端说明保留供原有流程使用；该流程的主线仍在 `master` 分支。
+
 ## 安装
 
 ```bash
@@ -153,4 +160,3 @@ Cursor/其他 stdio 客户端：同一套字段照抄（`type: "stdio"` + `comma
 文档：[使用说明书](docs/使用说明书.md) · [架构设计](docs/architecture.md) · [Schema 说明](docs/schemas.md) · [开发计划](docs/roadmap.md)
 
 Agent 用：[平台操作 Skill](skills/platform-operations/SKILL.md) · [实验编写 Skill](skills/experiment-authoring/SKILL.md)；MCP 接入见上文“Agent 接入（MCP）”一节
-

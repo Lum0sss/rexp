@@ -66,6 +66,9 @@ class Paths:
 
     # ---- project / run paths ---------------------------------------
     def project_dir(self, project: str, version: str) -> Path:
+        for label, value in (("project", project), ("version", version)):
+            if not value or value in (".", "..") or any(char in value for char in ("/", "\\", "\0", ":")):
+                raise ValueError(f"invalid {label}: {value!r} (use a single directory name)")
         return self.research_dir() / project / version
 
     def experiment_dir(self, project: str, version: str) -> Path:
@@ -144,4 +147,3 @@ def write_user_config_root(root: Path) -> None:
     cfg = load_machine_config()
     cfg["platform_root"] = str(root)
     save_machine_config(cfg)
-

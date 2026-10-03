@@ -73,6 +73,7 @@ class TestSchedulerChecks(PlatformTestCase):
         # schedule whose pause cutoff is already in the past. The scheduler
         # reloads nodes.yaml every tick, so the running experiment gets paused.
         import datetime
+        from zoneinfo import ZoneInfo
 
         self.create_project()
         cfg = self.write_config(
@@ -84,8 +85,11 @@ class TestSchedulerChecks(PlatformTestCase):
         self.start_scheduler()
         try:
             self.wait_running_progress(run_id, 10)
-            now = datetime.datetime.now()
-            latest = (now - datetime.timedelta(minutes=20)).strftime("%H:%M")
+            # Match the schedule's timezone, which can differ from the host's.
+            now = datetime.datetime.now(ZoneInfo("Asia/Shanghai"))
+            # Keep the cutoff in the past even across midnight: latest is
+            # twenty minutes ahead, and pausing starts sixty minutes before it.
+            latest = (now + datetime.timedelta(minutes=20)).strftime("%H:%M")
             self.run_cli(
                 "node", "schedule-set", "--enabled",
                 "--latest-run-time", latest,
@@ -94,4 +98,3 @@ class TestSchedulerChecks(PlatformTestCase):
             self.wait_status(run_id, {"PAUSED"}, timeout=90)
         finally:
             self.stop_scheduler()
-

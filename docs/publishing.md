@@ -43,8 +43,9 @@ python -m build ./client             # 生成 rexp-client 的 sdist/wheel
    - **打标签自动发布**：`git tag v0.1.0 && git push --tags` → workflow 自动构建两个包并发布到 PyPI；
    - **手动触发**：Actions → Publish to PyPI → Run workflow → target 选 `testpypi` 或 `pypi`。
 
-5. 版本管理：发版前把根 `pyproject.toml` 与 `client/pyproject.toml` 的 `version` 同步更新，
-   并提交；发布后建议补一个 git tag 对齐。
+5. 版本管理：服务端与客户端可独立发版。修改服务端时更新根 `pyproject.toml` 与
+   `rexp/version.py`；修改客户端时更新 `client/pyproject.toml`。若服务端需要新版客户端，
+   同步提高 `rexp-client` 依赖下限。发布后建议补一个 git tag 对齐。
 
 > CI（`python -m unittest`）也会在每个 push/PR 上自动运行。
 
