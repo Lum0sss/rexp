@@ -47,6 +47,10 @@ Handfree 插件通过 SSH 调用被控端命令。
   `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。
   安装包运行时仅把 `rexp` 包通过 `PLATFORM_ROOT/cache/runner_import/` 暴露给实验解释器，
   依赖仍从所选环境加载，避免平台 Python 与实验 Python 版本不同造成二进制包冲突。
+  评测和分析也作为子进程使用 run 记录的解释器；脚本运行日志写到该 run 的 `logs/`。
+  项目 `requirements.txt` 可先检查、再经显式确认安装到已注册且空闲的实验环境；
+  安装审计写入 `PLATFORM_ROOT/.platform/dependency-installs/`。
+  每次运行的 `runs/.../metadata/environment.json` 还保存所选解释器当时的包版本清单。
 - 平台事实将运行环境与计算环境分开：`platform_runtime` 只说明运行调度器的 Python；
   `node` 只说明主机硬件和 GPU 驱动；`environments[]` 才说明每个实验环境的 Python、
   PyTorch、PyTorch CUDA 版本与 CUDA 可用性。未注册 `default` 时，省略实验的
@@ -57,6 +61,8 @@ Handfree 插件通过 SSH 调用被控端命令。
   `lab model` / `lab dataset`（服务端 CLI）与本机 MCP 工具
   均可增删改查；`platform_facts` 返回 `models[]`/`datasets[]`（含绝对 path），
   实验代码引用该路径加载，避免 AutoModel 下载到系统缓存。下载优先 modelscope（SDK 缺失时报错提示）。
+  SDK 预检在创建资产目录前完成；失败的网络下载可原名重试，历史错误保留在清单的
+  `attempts[]`。Hugging Face 的显式或自动选择端点写入 `download.endpoint`。
 
 ## 状态机
 

@@ -60,11 +60,22 @@ download:              # 仅 --repo-id 下载期间/之后有值
   total_bytes: null
   message: "downloaded 123 bytes"
   error: null          # failed 时带原因
+  endpoint: https://hf-mirror.com  # Hugging Face 下载时实际选择的端点
+attempts: []          # 原名 retry 前各次失败的下载记录（含原 error）
 size_bytes: 17179869184
 file_count: 6
 ```
 
 `platform_facts` 顶层新增 `models[]` 与 `datasets[]`（每项含上述字段 + 绝对 `path`）。
+
+## 项目依赖清单
+
+`research/<project>/<version>/requirements.txt` 可声明普通 PEP 508 包及版本约束。
+`lab project deps check ... --environment <name>` 返回目标 `python`、清单 `sha256`、
+逐项 `satisfied/missing/version_conflict/skipped`、
+`active_runs` 和 `scheduler_status`。`install` 必须携带相同 SHA-256 与 `--yes`；
+调度器运行时或目标是平台 Python 时拒绝安装。安装记录保存在
+`PLATFORM_ROOT/.platform/dependency-installs/`。
 
 ## 节点配置 configs/nodes.yaml
 

@@ -28,6 +28,9 @@ plugins:
 1. 在被控主机安装 `rexp-server`，用 `lab init --root /srv/rexp` 初始化，并用 `lab node env add` 登记实验环境。
 2. 控制端调用 `rexp.inspect`，核对 `server_alias`、`platform_root`、实验环境和 GPU 能力。
 3. `rexp.upload` 上传项目，`rexp.submit` 提交配置；在被控主机运行 `lab start` 启动调度器。
+   若项目有 `requirements.txt`，先通过 Handfree 普通 SSH 命令执行
+   `lab project deps check <project> <version> --environment <name>`；确认报告后，
+   停止调度器并带检查返回的 SHA-256 执行 `lab project deps install ... --yes`。
 4. 用 `rexp.queue`、`rexp.runs`、`rexp.logs` 监控；完成后 `rexp.eval`、`rexp.analyze`，再用 `rexp.collect` 取回日志、产物和结果。
 
 `rexp-server` 包只包含被控端代码、`lab` 和本机原生 MCP。Handfree 插件位于 Handfree 项目 `plugins/rexp.mjs`，不打进 Python 包。本分支没有独立的 REXP 客户端包、`lab client` 或 HTTP 服务命令。

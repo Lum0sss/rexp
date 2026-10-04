@@ -32,6 +32,24 @@ print(json.dumps(out))
 """
 
 
+def installed_packages(python_executable: str) -> dict:
+    """Freeze package versions from the run's interpreter for provenance."""
+    script = (
+        "import importlib.metadata as m, json; "
+        "print(json.dumps({d.metadata['Name']: d.version for d in m.distributions() "
+        "if d.metadata.get('Name')}, sort_keys=True))"
+    )
+    try:
+        result = subprocess.run(
+            [python_executable, "-c", script], capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 0:
+            return {"packages": json.loads(result.stdout)}
+        return {"packages": {}, "package_inventory_error": result.stderr[-1000:]}
+    except Exception as exc:
+        return {"packages": {}, "package_inventory_error": f"{type(exc).__name__}: {exc}"}
+
+
 def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
     if not repo:
         return None
@@ -109,4 +127,3 @@ def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info
     write_json(meta_dir / "provenance.json", prov)
     if env_info:
         write_json(meta_dir / "environment.json", env_info)
-

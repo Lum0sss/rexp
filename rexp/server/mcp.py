@@ -70,6 +70,22 @@ def build_mcp(paths: Paths):
         return {"projects": services.list_projects(paths)}
 
     @mcp.tool()
+    def check_project_dependencies(project: str, version: str, environment: str) -> dict:
+        from rexp.server.dependencies import check_project_dependencies as check
+
+        return check(paths, project, version, environment)
+
+    @mcp.tool()
+    def install_project_dependencies(
+        project: str, version: str, environment: str, expected_sha256: str, confirm: bool = False,
+    ) -> dict:
+        from rexp.server.dependencies import install_project_dependencies as install
+
+        if not confirm:
+            raise ValueError("review check_project_dependencies first and pass confirm=true")
+        return install(paths, project, version, environment, expected_sha256)
+
+    @mcp.tool()
     def create_project(project: str, version: str = "v1", template: str = "default") -> dict:
         return services.create_project(paths, project, version, template)
 
@@ -129,6 +145,10 @@ def build_mcp(paths: Paths):
         return services.remove_model(paths, name)
 
     @mcp.tool()
+    def retry_model(name: str) -> dict:
+        return services.retry_model(paths, name, background=False)
+
+    @mcp.tool()
     def datasets() -> dict:
         return {"datasets": services.list_datasets(paths)}
 
@@ -147,6 +167,10 @@ def build_mcp(paths: Paths):
     @mcp.tool()
     def remove_dataset(name: str) -> dict:
         return services.remove_dataset(paths, name)
+
+    @mcp.tool()
+    def retry_dataset(name: str) -> dict:
+        return services.retry_dataset(paths, name, background=False)
 
 
     return mcp

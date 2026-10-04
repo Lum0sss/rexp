@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexp-server"
-version = "0.1.35"
+version = "0.1.36"
 description = "Research Experiment Platform: a recoverable, reproducible experiment worker with SSH MCP integration."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ dependencies = [
   "typer>=0.12",
   "rich>=13.0",
   "mcp>=1.0,<2",
+  "packaging>=24",
 ]
 
 [project.optional-dependencies]

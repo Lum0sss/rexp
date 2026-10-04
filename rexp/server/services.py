@@ -35,6 +35,8 @@ from rexp.server.assets import (
     list_models,
     remove_dataset,
     remove_model,
+    retry_model,
+    retry_dataset,
     update_dataset,
     update_model,
 )

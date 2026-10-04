@@ -62,6 +62,7 @@ research/<project>/<version>/
 ├── evaluation/   kv_error.py / accuracy.py   ← 文件名必须与 config 的 evaluation: 列表同名
 ├── analysis/     analyze.py / plots.py       ← 文件名必须与 config 的 analysis: 列表同名
 ├── configs/      smoke.yaml / small.yaml / full.yaml
+├── requirements.txt   可选：本项目实验环境所需的版本约束（普通 PEP 508 包规格）
 ├── data/         项目专属数据集（如 diagnostic_prompts.jsonl），可选
 ├── tests/        test_experiment.py
 └── README.md     必须记录 Research Question / Hypothesis / Method / Baseline /
@@ -90,19 +91,21 @@ lab run retry <run_id>
 lab run eval <run_id>
 lab run analyze <run_id>
 lab node env add <name> --conda-env <env>
+lab project deps check <project> v1 --environment <name>
 lab doctor
 
 lab model list
 lab model show <name>
 lab model add <name> --path <服务器本地目录>
 lab model add <name> --source modelscope --repo-id <repo>
+lab model retry <name>
 lab model update <name> --description <文字>
 lab model remove <name> --yes
 lab dataset list
 lab dataset show <name>
 ```
 
-模型和数据集的 `add/update/remove` 形式相同；网络源也可选
+模型和数据集的 `add/update/retry/remove` 形式相同；网络源也可选
 `--source huggingface`，相应 SDK 必须安装在平台运行环境。控制端可经 Handfree SSH
 执行这些服务端命令。`lab resume` / `lab cancel` / `lab eval` / `lab analyze`
 是对应 `lab run ...` 的扁平别名。
@@ -110,14 +113,15 @@ lab dataset show <name>
 ## 3.5 模型/数据集资产用法
 
 服务端原生 MCP 等价工具：`models` / `get_model` / `add_model` / `update_model` /
-`remove_model` 与 `datasets` / `get_dataset` / `add_dataset` / `update_dataset` /
-`remove_dataset`。
+`remove_model` / `retry_model` 与 `datasets` / `get_dataset` / `add_dataset` /
+`update_dataset` / `remove_dataset` / `retry_dataset`。
 
 - 查：先 `lab model list` / `lab dataset list`（或服务端 MCP 对应工具）看资产及 `status`；
   也可从 `platform_facts` 的 `models[]`/`datasets[]` 直接拿 `path`。
 - 缺：用 `add_model(name, source, repo_id)`（或 `lab model add <name> --repo-id <repo>`）
   下载到平台目录。命令会等待下载完成；确认返回 `status=ready` 后使用。
-  `status=failed` 时查看 `download.error`（如 SDK 未安装）。
+  缺 SDK 时平台会在登记前提示应安装到哪个平台 Python；网络失败的登记用原名
+  `lab model retry <name>`，旧错误留在 `attempts[]`。
 - 用：experiment 代码把 `path` 当本地目录用（transformers `from_pretrained(path,
   local_files_only=True)`；数据集读 `path` 下文件），不要触发网络下载。
 
@@ -149,6 +153,10 @@ ctx 提供：
 ## 5. Config 要点
 
 - `environment:` 选择节点上的实验环境（见 §0 事实），省略则用 `default`。
+- 项目依赖放在 `requirements.txt`；用 `lab project deps check <project> <version>
+  --environment <name>` 检查。安装需明确选择已注册环境，并使用检查结果的 SHA-256
+  调用 `lab project deps install ... --sha256 <值> --yes`；安装时调度器须停止，
+  平台 Python 不作为项目依赖目标。
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
   `estimated_minutes` 影响 23:00 调度窗口判断。
@@ -157,7 +165,8 @@ ctx 提供：
 - `evaluation:` / `analysis:` 列出 run 完成后要执行的脚本名；`evaluation/<名字>.py`、
   `analysis/<名字>.py` 必须存在且与列表同名。
 - `run eval` 写 `evaluation/metrics.json` 时按评测器名嵌套（`{"<评测器>": {...}}`）；
-  analysis 脚本读取时要先解包（兼容嵌套与平铺两种结构）。
+  analysis 脚本读取时要先解包（兼容嵌套与平铺两种结构）。评测与分析使用
+  run 记录的实验解释器，不要假定平台 Python 中也有 NumPy、PyTorch 等依赖。
 - LLaDA 等不支持 SDPA 的模型：`generation.attn_implementation` 用 `eager`
   （平台 llada 适配器默认 eager）。
 

@@ -16,8 +16,10 @@ so their process cannot exit before the asset reaches ready or failed.
 from __future__ import annotations
 
 import os
+import importlib.util
 import re
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -34,6 +36,33 @@ _SOURCES = ("local", "modelscope", "huggingface")
 _PROGRESS_INTERVAL = 1.5
 _STALL_SECONDS = 120
 _HF_MIRROR = "https://hf-mirror.com"
+
+
+def _require_download_sdk(source: str) -> None:
+    module = "modelscope" if source == "modelscope" else "huggingface_hub"
+    if importlib.util.find_spec(module) is None:
+        raise RuntimeError(
+            f"{module} SDK is missing from the platform Python {sys.executable}; "
+            f"install it with `{sys.executable} -m pip install {module}` and retry the same asset name"
+        )
+
+
+def _hf_endpoint() -> str:
+    configured = os.environ.get("HF_ENDPOINT")
+    if configured:
+        return configured
+    try:
+        import urllib.request
+
+        with urllib.request.urlopen(
+            urllib.request.Request("https://huggingface.co", method="HEAD"), timeout=3
+        ):
+            pass
+        os.environ["HF_ENDPOINT"] = "https://huggingface.co"
+        return "https://huggingface.co"
+    except Exception:
+        os.environ["HF_ENDPOINT"] = _HF_MIRROR
+        return _HF_MIRROR
 
 
 def _now() -> str:
@@ -121,6 +150,7 @@ def _download(repo_id: str, source: str, dest: Path, kind: str = "model") -> Non
             ) from exc
         snapshot_download(repo_id, local_dir=str(dest), repo_type=repo_type)
     else:
+        endpoint = _hf_endpoint()
         try:
             from huggingface_hub import snapshot_download  # type: ignore
         except ImportError as exc:
@@ -128,22 +158,7 @@ def _download(repo_id: str, source: str, dest: Path, kind: str = "model") -> Non
                 "huggingface_hub not installed on the server; run "
                 "`pip install huggingface_hub`, or add from a local --path"
             ) from exc
-        if not os.environ.get("HF_ENDPOINT"):
-            # Campus/China networks often cannot reach huggingface.co; fall back
-            # to the community mirror when the official endpoint is unreachable.
-            try:
-                import urllib.request
-
-                urllib.request.urlopen("https://huggingface.co", timeout=3)
-            except Exception:
-                os.environ["HF_ENDPOINT"] = _HF_MIRROR
-                try:
-                    import huggingface_hub.constants as _hhc  # type: ignore
-
-                    _hhc.ENDPOINT = _HF_MIRROR
-                except Exception:
-                    pass
-        snapshot_download(repo_id, local_dir=str(dest), repo_type=repo_type)
+        snapshot_download(repo_id, local_dir=str(dest), repo_type=repo_type, endpoint=endpoint)
 
 
 def _monitor_progress(dest: Path, stop: threading.Event) -> None:
@@ -245,10 +260,18 @@ def _add_asset(
         source = "modelscope" if repo_id else "local"
     if source not in _SOURCES:
         raise ValueError(f"source must be one of {sorted(_SOURCES)}")
-    store_dir.mkdir(parents=True, exist_ok=True)
+    if bool(path) == bool(repo_id):
+        raise ValueError("provide exactly one of --path or --repo-id")
+    if path and source != "local":
+        raise ValueError("--path requires --source local")
+    if repo_id and source == "local":
+        raise ValueError("--repo-id requires --source modelscope or huggingface")
     dest = _ensure_inside(store_dir, store_dir / name)
     if dest.exists():
         raise ValueError(f"asset already exists: {name} (use update or remove first)")
+    if repo_id:
+        _require_download_sdk(source)
+    store_dir.mkdir(parents=True, exist_ok=True)
     now = _now()
     meta = {
         "kind": kind,
@@ -282,6 +305,8 @@ def _add_asset(
             "total_bytes": None,
             "message": "download started",
         }
+        if source == "huggingface":
+            meta["download"]["endpoint"] = _hf_endpoint()
         _write_manifest(dest, meta)
         if background:
             threading.Thread(target=_run_download, args=(dest, meta), daemon=True).start()
@@ -291,6 +316,39 @@ def _add_asset(
         meta["path"] = str(dest)
         return meta
     raise ValueError("provide --path (local directory) or --repo-id (download)")
+
+
+def _retry_asset(store_dir: Path, name: str, background: bool = True) -> dict:
+    dest = _ensure_inside(store_dir, store_dir / _validate_name(name))
+    meta = _read_manifest(dest)
+    if meta.get("status") != "failed":
+        raise ValueError(f"asset '{name}' is {meta.get('status')}; only failed downloads can be retried")
+    source, repo_id = meta.get("source"), meta.get("repo_id")
+    if source not in ("modelscope", "huggingface") or not repo_id:
+        raise ValueError(f"asset '{name}' has no network download to retry")
+    _require_download_sdk(source)
+    attempts = list(meta.get("attempts") or [])
+    attempts.append({"status": "failed", **(meta.get("download") or {})})
+    now = _now()
+    meta["attempts"] = attempts
+    meta["status"] = "downloading"
+    meta["updated_at"] = now
+    meta["download"] = {
+        "started_at": now,
+        "downloaded_bytes": 0,
+        "total_bytes": None,
+        "message": "download restarted",
+    }
+    if source == "huggingface":
+        meta["download"]["endpoint"] = _hf_endpoint()
+    _write_manifest(dest, meta)
+    if background:
+        threading.Thread(target=_run_download, args=(dest, meta), daemon=True).start()
+    else:
+        _run_download(dest, meta)
+        meta = _read_manifest(dest)
+    meta["path"] = str(dest)
+    return meta
 
 
 def _update_asset(
@@ -393,6 +451,10 @@ def remove_model(paths: Paths, name: str) -> dict:
     return _remove_asset(paths.models_dir(), name)
 
 
+def retry_model(paths: Paths, name: str, background: bool = True) -> dict:
+    return _retry_asset(paths.models_dir(), name, background)
+
+
 # ---------------- datasets ----------------
 def list_datasets(paths: Paths) -> list[dict]:
     return _scan(paths.datasets_dir(), "dataset")
@@ -426,3 +488,7 @@ def update_dataset(
 
 def remove_dataset(paths: Paths, name: str) -> dict:
     return _remove_asset(paths.datasets_dir(), name)
+
+
+def retry_dataset(paths: Paths, name: str, background: bool = True) -> dict:
+    return _retry_asset(paths.datasets_dir(), name, background)

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive
-from rexp.core.provenance import environment_snapshot, write_run_provenance
+from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
 from rexp.core.schemas import ExperimentConfig
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import (
@@ -450,6 +450,7 @@ class Scheduler:
             env_info.setdefault("python_path", cache.get("python"))
         else:
             env_info = environment_snapshot(python_exe)
+        env_info.update(installed_packages(python_exe))
         write_run_provenance(self.paths, updated, node_info, env_info)
         if self.plugins:
             try:

@@ -45,6 +45,7 @@ class TestLifecycle(PlatformTestCase):
 
         env = self.read_json(f"runs/p1/v1/{run_id}/metadata/environment.json")
         self.assertIn("python", env)
+        self.assertIn("packages", env)
 
         metrics = self.read_json(f"runs/p1/v1/{run_id}/evaluation/metrics.json")
         self.assertIn("summarize", metrics)

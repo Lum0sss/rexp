@@ -4,16 +4,34 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 
 import yaml
 
 from rexp.core.config import load_platform_config
 from rexp.core.paths import Paths
 from rexp.version import __version__ as installed_version
-from tests.helpers import PlatformTestCase, find_conda_exe
+from tests.helpers import PlatformTestCase, REPO, find_conda_exe
 
 
 class TestPlatformInfo(PlatformTestCase):
+    def test_json_stays_parseable_with_narrow_terminal_and_multiline_error(self):
+        asset = self.root / "models_store" / "broken"
+        asset.mkdir(parents=True)
+        error = "下载失败：" + "very-long-error-" * 30 + "\nsecond line\twith tab"
+        (asset / "asset.yaml").write_text(
+            yaml.safe_dump({"name": "broken", "status": "failed", "download": {"error": error}}),
+            encoding="utf-8",
+        )
+        env = {**os.environ, "PLATFORM_ROOT": str(self.root), "COLUMNS": "20", "FORCE_COLOR": "1"}
+        result = subprocess.run(
+            [sys.executable, str(REPO / "lab.py"), "platform", "info", "--json"],
+            env=env, cwd=REPO, capture_output=True, text=True, check=True,
+        )
+        facts = json.loads(result.stdout)
+        self.assertEqual(facts["models"][0]["download"]["error"], error)
+
     def run_cli(self, *args, root=None, timeout=180, check=True):
         return super().run_cli(*args, root=root, timeout=timeout, check=check)
 

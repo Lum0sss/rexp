@@ -19,8 +19,9 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ## 2. 关键概念
 
-- **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。解析优先级：
-  CLI `--root` > 环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml`。
+- **PLATFORM_ROOT**：平台根目录，所有数据从这里派生。`--root` 只用于 `lab init`；
+  其他命令按环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml` 解析，
+  不支持全局 `lab --root`。
   用 `lab doctor` 或 `lab status` 确认当前根目录。
 - **Node**：一台运行平台的机器，记录硬件与 schedule（如 23:00 断电）。
 - **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
@@ -63,13 +64,16 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 模型与数据集
 
-- `lab model list` / `lab model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）。
+- `lab model list` / `lab model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）；
+  列表显示 `status`，大小自动用 B/KiB/MiB/GiB，详情有原始 `size_bytes`。
 - `lab model add <name> --path <服务器本地目录>`：把本地模型目录复制进平台存储；
   `--repo-id <repo>` 默认走 **modelscope**（`--source huggingface` 可切换），命令等待下载完成；
   先在平台运行环境安装对应的下载 SDK。
 - `lab model update <name> --description ... --source ... --repo-id ...`：改元信息。
+- `lab model retry <name>`：同名重试失败的网络下载；前次错误保留在 `attempts[]`，不会覆盖 ready 资产。
 - `lab model remove <name> --yes`：删除模型资产（先确认，`--yes` 跳过）。
 - `lab dataset list/show/add/update/remove`：数据集同模型（存 `datasets_store/<name>`）。
+- `lab dataset retry <name>`：同名重试失败的数据集下载。
 - 控制端可通过 Handfree SSH 分别执行 `lab model ...` 或 `lab dataset ...`；本机 MCP 提供
   `models/get_model/add_model/update_model/remove_model` 与 datasets 同名工具。
 - 实验引用：`platform_facts` 的 `models[]` / `datasets[]` 带绝对 `path`，实验代码用该路径
@@ -98,6 +102,11 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab project create <project> --version <v> [--domain ...] [--template default|dlm_kv_staleness]`：
   创建项目骨架（别名 `project-create`）。
 - `lab project list`：列出平台中的项目和版本。
+- `lab project deps check <project> <version> --environment <name>`：检查项目
+  `requirements.txt` 在已注册实验环境中的缺包和版本冲突；返回解释器、SHA-256 和受影响 run。
+- `lab project deps install <project> <version> --environment <name> --sha256 <check返回值> --yes`：
+  显式安装检查过的依赖；调度器必须已停止，目标不能是平台 Python。结果记在
+  `PLATFORM_ROOT/.platform/dependency-installs/`。Handfree 可通过普通 SSH 命令调用。
 - `lab submit <project> <version> --config <yaml>`：校验并提交实验，生成新 run（PENDING）。
   注意：先 `project create`。省略 `environment:` 且未注册 `default` 时会提示该 run 将使用平台 Python；
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
@@ -112,8 +121,9 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。
 - `lab run retry <run_id> [--config yaml]`：以新 run 重试（旧 run 保留；换配置时
   environment/target/resources 会从新配置同步）。
-- `lab run eval <run_id> [--evaluator NAME]`：跑评测脚本，写 `evaluation/metrics.json`。
-- `lab run analyze <run_id> [--script NAME]`：跑分析脚本，写 `analysis/`。
+- `lab run eval <run_id> [--evaluator NAME]`：在该 run 记录的实验 Python 中跑评测，
+  写 `evaluation/metrics.json`，日志在同一 run 的 `logs/`。
+- `lab run analyze <run_id> [--script NAME]`：在同一实验 Python 中跑分析，写 `analysis/`。
 
 已登记的 `default` 环境如果解释器失效，run 会等待资源修复，不会退回平台 Python。
 

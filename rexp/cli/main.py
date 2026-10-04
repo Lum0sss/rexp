@@ -49,6 +49,8 @@ app.add_typer(node_app, name="node")
 
 project_app = typer.Typer(help="Research project management.", no_args_is_help=True)
 app.add_typer(project_app, name="project")
+deps_app = typer.Typer(help="Check or install project requirements in a registered experiment environment.", no_args_is_help=True)
+project_app.add_typer(deps_app, name="deps")
 
 model_app = typer.Typer(help="Model assets in models_store.", no_args_is_help=True)
 app.add_typer(model_app, name="model")
@@ -126,7 +128,7 @@ def platform_info(
     _require_initialized(paths)
     facts = platform_facts(paths)
     if json_output:
-        console.print(json.dumps(facts, ensure_ascii=False, indent=2))
+        sys.stdout.write(json.dumps(facts, ensure_ascii=False, indent=2) + "\n")
         return
     console.print(f"Platform: REXP {facts['platform_version']}  root: {facts['platform_root']}")
     console.print(f"Node: {facts['node_id']}  tz: {facts['timezone']}")
@@ -683,15 +685,57 @@ def project_list():
     if not projects:
         console.print("No projects. Create one with `lab project create <name> --version v1`.")
 
+
+@deps_app.command("check")
+def project_deps_check(
+    project: str, version: str,
+    environment: str = typer.Option(..., "--environment", help="registered experiment environment"),
+):
+    """Read requirements.txt and report missing or conflicting packages."""
+    from rexp.server.dependencies import check_project_dependencies
+
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        report = check_project_dependencies(paths, project, version, environment)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+
+
+@deps_app.command("install")
+def project_deps_install(
+    project: str, version: str,
+    environment: str = typer.Option(..., "--environment", help="registered experiment environment"),
+    sha256: str = typer.Option(..., "--sha256", help="requirements hash returned by deps check"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="confirm changes to this environment"),
+):
+    """Install checked requirements into an idle, registered experiment environment."""
+    from rexp.server.dependencies import install_project_dependencies
+
+    if not yes:
+        console.print("[red]Review `lab project deps check` first, then pass its --sha256 and --yes.[/red]")
+        raise typer.Exit(1)
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        report = install_project_dependencies(paths, project, version, environment, sha256)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+
 def _show_assets(items: list[dict]) -> None:
     if not items:
         console.print("(empty)")
         return
-    table = Table("Name", "Source", "Repo id", "Size", "Description")
+    table = Table("Name", "Status", "Source", "Repo id", "Size", "Description")
     for it in items:
-        size = f"{it.get('size_bytes', 0) / 1e6:.1f} MB" if it.get("size_bytes") else "-"
+        size = _human_size(it.get("size_bytes"))
         table.add_row(
             it.get("name", "?"),
+            it.get("status", "?"),
             it.get("source", "?"),
             it.get("repo_id") or "-",
             size,
@@ -701,7 +745,20 @@ def _show_assets(items: list[dict]) -> None:
 
 
 def _asset_show_one(info: dict) -> None:
-    console.print(json.dumps(info, ensure_ascii=False, indent=2))
+    sys.stdout.write(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+
+
+def _human_size(size: int | None) -> str:
+    if size is None:
+        return "-"
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+    raise AssertionError("unreachable")
 
 
 @model_app.command("list")
@@ -759,6 +816,21 @@ def model_update(
         _asset_show_one(asset_registry.update_model(paths, name, description=description, source=source, repo_id=repo_id))
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@model_app.command("retry")
+def model_retry(name: str):
+    """Retry a failed model download under the same asset name."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        info = asset_registry.retry_model(paths, name, background=False)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    _asset_show_one(info)
+    if info["status"] == "failed":
         raise typer.Exit(1)
 
 
@@ -832,6 +904,21 @@ def dataset_update(
         _asset_show_one(asset_registry.update_dataset(paths, name, description=description, source=source, repo_id=repo_id))
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@dataset_app.command("retry")
+def dataset_retry(name: str):
+    """Retry a failed dataset download under the same asset name."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        info = asset_registry.retry_dataset(paths, name, background=False)
+    except Exception as exc:
+        console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+    _asset_show_one(info)
+    if info["status"] == "failed":
         raise typer.Exit(1)
 
 
@@ -1116,7 +1203,7 @@ def eval(
     try:
         results = run_evaluations(paths, r, names)
     except Exception as exc:
-        console.print(f"[red]Evaluation failed: {type(exc).__name__}: {exc}[/red]")
+        sys.stderr.write(f"Evaluation failed: {type(exc).__name__}: {exc}\n")
         raise typer.Exit(1)
     store.update_run(run_id, evaluation_results=json.dumps(results, ensure_ascii=False))
     console.print(
@@ -1148,7 +1235,7 @@ def analyze(
     try:
         summary = run_analysis(paths, r, names)
     except Exception as exc:
-        console.print(f"[red]Analysis failed: {type(exc).__name__}: {exc}[/red]")
+        sys.stderr.write(f"Analysis failed: {type(exc).__name__}: {exc}\n")
         raise typer.Exit(1)
     console.print(
         f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"

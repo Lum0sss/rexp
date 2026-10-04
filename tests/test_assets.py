@@ -13,6 +13,58 @@ from tests.helpers import PlatformTestCase
 
 
 class TestAssets(PlatformTestCase):
+    def test_human_size_never_rounds_nonempty_assets_to_zero(self):
+        from rexp.cli.main import _human_size
+
+        self.assertEqual(_human_size(0), "0 B")
+        self.assertEqual(_human_size(1), "1 B")
+        self.assertEqual(_human_size(39887), "39.0 KiB")
+        self.assertEqual(_human_size(1024), "1.0 KiB")
+        self.assertEqual(_human_size(1024 ** 2), "1.0 MiB")
+        self.assertEqual(_human_size(1024 ** 3), "1.0 GiB")
+
+    def test_missing_download_sdk_does_not_reserve_asset_name(self):
+        from unittest import mock
+
+        with mock.patch.object(assets.importlib.util, "find_spec", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "platform Python"):
+                assets.add_model(self._paths(), "can-reuse-name", repo_id="x/y")
+        self.assertFalse((self.root / "models_store" / "can-reuse-name").exists())
+
+    def test_failed_download_retries_same_name_and_keeps_error(self):
+        from unittest import mock
+
+        with mock.patch.object(assets, "_require_download_sdk"):
+            with mock.patch.object(assets, "_download", side_effect=RuntimeError("first attempt failed")):
+                first = assets.add_model(self._paths(), "retry-me", repo_id="x/y", background=False)
+            self.assertEqual(first["status"], "failed")
+            self.assertIn("failed", self.run_cli("model", "list").stdout)
+
+            def success(repo_id, source, dest, kind=None):
+                (dest / "weights.bin").write_bytes(b"ready")
+
+            with mock.patch.object(assets, "_download", side_effect=success):
+                second = assets.retry_model(self._paths(), "retry-me", background=False)
+        self.assertEqual(second["status"], "ready")
+        self.assertIn("first attempt failed", second["attempts"][0]["error"])
+        self.assertEqual([item["name"] for item in assets.list_models(self._paths())], ["retry-me"])
+        with self.assertRaisesRegex(ValueError, "only failed"):
+            assets.retry_model(self._paths(), "retry-me", background=False)
+
+    def test_huggingface_endpoint_selected_before_sdk_download(self):
+        import os
+        import urllib.request
+        from unittest import mock
+
+        calls = {}
+        fake = ModuleType("huggingface_hub")
+        fake.snapshot_download = lambda *args, **kwargs: calls.update(kwargs)
+        with mock.patch.dict(os.environ, {"HF_ENDPOINT": ""}), mock.patch.object(
+            urllib.request, "urlopen", side_effect=OSError("offline")
+        ), mock.patch.dict(sys.modules, {"huggingface_hub": fake}):
+            assets._download("x/y", "huggingface", Path("/tmp/unused"))
+        self.assertEqual(calls["endpoint"], "https://hf-mirror.com")
+
     def _paths(self) -> Paths:
         return Paths(self.root)
 
@@ -81,7 +133,9 @@ class TestAssets(PlatformTestCase):
             time.sleep(0.3)
             (dest / "model.safetensors").write_bytes(b"y" * 1000)
 
-        with mock.patch.object(assets_mod, "_download", side_effect=fake_download):
+        with mock.patch.object(assets_mod, "_require_download_sdk"), mock.patch.object(
+            assets_mod, "_hf_endpoint", return_value="https://example.test"
+        ), mock.patch.object(assets_mod, "_download", side_effect=fake_download):
             info = assets_mod.add_model(self._paths(), "dl-model", source="huggingface", repo_id="x/y")
             self.assertEqual(info["status"], "downloading")
             deadline = time.time() + 10
@@ -104,7 +158,9 @@ class TestAssets(PlatformTestCase):
         def boom(repo_id, source, dest, kind=None):
             raise RuntimeError("network down")
 
-        with mock.patch.object(assets_mod, "_download", side_effect=boom):
+        with mock.patch.object(assets_mod, "_require_download_sdk"), mock.patch.object(
+            assets_mod, "_hf_endpoint", return_value="https://example.test"
+        ), mock.patch.object(assets_mod, "_download", side_effect=boom):
             assets_mod.add_model(self._paths(), "bad-model", source="huggingface", repo_id="x/y")
             deadline = time.time() + 10
             got = {}
@@ -122,7 +178,9 @@ class TestAssets(PlatformTestCase):
         def fake_download(repo_id, source, dest, kind=None):
             (dest / "weights.bin").write_bytes(b"done")
 
-        with mock.patch.object(assets, "_download", side_effect=fake_download):
+        with mock.patch.object(assets, "_require_download_sdk"), mock.patch.object(
+            assets, "_download", side_effect=fake_download
+        ):
             info = assets.add_model(self._paths(), "blocking", repo_id="x/y", background=False)
         self.assertEqual(info["status"], "ready")
         self.assertGreaterEqual(info["size_bytes"], 4)
@@ -186,7 +244,9 @@ class TestAssets(PlatformTestCase):
         from rexp.server import assets as assets_mod
 
         # repo-id without source -> modelscope
-        with mock.patch.object(assets_mod, "_download", side_effect=lambda *a: (_ for _ in ()).throw(RuntimeError("nope"))):
+        with mock.patch.object(assets_mod, "_require_download_sdk"), mock.patch.object(
+            assets_mod, "_download", side_effect=lambda *a: (_ for _ in ()).throw(RuntimeError("nope"))
+        ):
             info = assets_mod.add_model(self._paths(), "dl-default", repo_id="x/y")
         self.assertEqual(info["source"], "modelscope")
         deadline = time.time() + 5
@@ -208,7 +268,9 @@ class TestAssets(PlatformTestCase):
         def never_progress(repo_id, source, dest, kind=None):
             time.sleep(5)  # never writes files; monitor should declare a stall
 
-        with mock.patch.object(assets_mod, "_PROGRESS_INTERVAL", 0.1), mock.patch.object(
+        with mock.patch.object(assets_mod, "_require_download_sdk"), mock.patch.object(
+            assets_mod, "_hf_endpoint", return_value="https://example.test"
+        ), mock.patch.object(assets_mod, "_PROGRESS_INTERVAL", 0.1), mock.patch.object(
             assets_mod, "_STALL_SECONDS", 0.5
         ), mock.patch.object(assets_mod, "_download", side_effect=never_progress):
             assets_mod.add_model(self._paths(), "stall-model", source="huggingface", repo_id="x/y")
