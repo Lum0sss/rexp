@@ -12,7 +12,8 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 {
   "schema_version": "0.2",
   "platform_runtime": {"python_version": "3.14.7", "python_executable": "/path/to/base/bin/python"},
-  "node": {"hostname": "host", "gpu_name": "GPU", "gpu_count": 1, "gpu_driver": "595.91"},
+  "node": {"hostname": "host", "gpu_name": "GPU", "gpu_count": 1, "gpu_driver": "595.91", "gpu_devices": [{"index": 0, "uuid": "GPU-...", "name": "GPU", "memory_mb": 22528}]},
+  "auto_evaluate": false,
   "default_experiment_environment": {"name": "default", "registered": false, "uses_platform_runtime": true},
   "environments": [{"name": "py312", "python": "/path/to/py312/bin/python", "python_version": "3.12.14", "torch": "2.x", "cuda": "13.0", "cuda_available": true}]
 }
@@ -22,6 +23,10 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 `environments[].cuda` 是该环境中 PyTorch 的编译 CUDA 版本，`cuda_available` 是实际探测结果，
 未知时为 `null`。平台 Python 不需要 PyTorch。未注册名为 `default` 的实验环境时，
 未指定 `environment:` 的实验使用平台 Python。
+`gpu_devices[]` 给出每张卡的编号和显存；平台调度器按单卡独占分配，
+`run show` 的 `allocated_gpu_ids` 显示本次分到的物理编号。声明 `gpu_count: 0`
+的 CPU 实验不可见 GPU。`min_vram_gb` 是每张所需卡的最低显存，
+不是多卡显存相加。
 如果已注册 `default`，但它的解释器无法解析，实验会等待资源修复，不会回退到平台 Python。
 
 项目名与版本名必须是单个目录名，不能包含路径分隔符；项目上传文件的相对路径必须留在该项目目录内。

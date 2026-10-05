@@ -76,6 +76,7 @@ def platform_facts(paths: Paths) -> dict:
             "platform_root": str(paths.root),
             "node_id": cfg.node_id,
             "timezone": cfg.timezone,
+            "auto_evaluate": cfg.auto_evaluate,
             "platform_runtime": platform_runtime(),
             "node": node_local.public_hardware(det),
             "default_experiment_environment": {
@@ -177,7 +178,8 @@ def resume_run(paths: Paths, run_id: str) -> dict:
             ExperimentStatus.RECOVERABLE.value,
         ):
             raise ValueError(f"Only PAUSED/RECOVERABLE runs can be resumed (current: {run['status']})")
-        store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None, resume_requested=1)
+        store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None,
+                         resume_requested=1, allocated_gpu_ids=None)
         return store.get_run(run_id)
     finally:
         store.close()
@@ -238,6 +240,7 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             "heartbeat_at": None,
             "python_executable": None,
             "evaluation_results": None,
+            "allocated_gpu_ids": None,
             "resume_requested": 0,
             "config_snapshot": snapshot,
             "experiment_name": new_cfg.name,

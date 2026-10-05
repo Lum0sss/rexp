@@ -129,6 +129,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             ctx.logger.info(f"Starting run {args.run_id} (experiment={ctx.config.name})")
             experiment.setup(ctx)
             experiment.run(ctx)
+        if (store.get_run(args.run_id) or {}).get("status") == ExperimentStatus.CANCELLED.value:
+            ctx.logger.info("Run cancelled before finalization")
+            return 0
         if hasattr(experiment, "finalize"):
             experiment.finalize(ctx)
         ctx.heartbeat()
@@ -174,4 +177,3 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

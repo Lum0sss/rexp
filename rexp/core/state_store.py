@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from rexp.core.paths import Paths
-from rexp.core.states import ExperimentStatus, PlatformStatus
+from rexp.core.process import is_process_alive, is_process_group_alive
+from rexp.core.states import ACTIVE_RUN_STATUSES, ExperimentStatus, PlatformStatus, QUEUED_STATUSES
 
 
 def now_iso() -> str:
@@ -21,6 +23,7 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested",
+    "allocated_gpu_ids",
 ]
 
 
@@ -75,7 +78,8 @@ class StateStore:
                     heartbeat_at TEXT,
                     python_executable TEXT,
                     evaluation_results TEXT,
-                    resume_requested INTEGER DEFAULT 0
+                    resume_requested INTEGER DEFAULT 0,
+                    allocated_gpu_ids TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
                 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project, version);
@@ -86,6 +90,7 @@ class StateStore:
                     gpu_count INTEGER DEFAULT 0,
                     gpu_vram_mb INTEGER DEFAULT 0,
                     gpu_driver TEXT,
+                    gpu_devices TEXT,
                     cpu_cores INTEGER,
                     ram_gb REAL,
                     cuda TEXT,
@@ -111,6 +116,11 @@ class StateStore:
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
             if "gpu_driver" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_driver TEXT")
+            if "gpu_devices" not in cols:
+                self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_devices TEXT")
+            run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "allocated_gpu_ids" not in run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN allocated_gpu_ids TEXT")
             self._conn.commit()
 
     # ---- helpers -----------------------------------------------------
@@ -157,6 +167,34 @@ class StateStore:
         rows = self._query("SELECT * FROM platform_state WHERE id = 1")
         return rows[0] if rows else None
 
+    def claim_scheduler(self, pid: int) -> bool:
+        """Allow only one live scheduler to own dispatch, even on concurrent starts."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                state = self._conn.execute(
+                    "SELECT status,scheduler_pid FROM platform_state WHERE id = 1"
+                ).fetchone()
+                if state and state[0] not in (PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
+                    if state[1] is None or is_process_alive(state[1]):
+                        self._conn.rollback()
+                        return False
+                if state:
+                    self._conn.execute(
+                        "UPDATE platform_state SET status=?,started_at=?,scheduler_pid=?,last_error=NULL "
+                        "WHERE id=1", (PlatformStatus.RUNNING.value, now_iso(), pid),
+                    )
+                else:
+                    self._conn.execute(
+                        "INSERT INTO platform_state (id,status,started_at,scheduler_pid) "
+                        "VALUES (1,?,?,?)", (PlatformStatus.RUNNING.value, now_iso(), pid),
+                    )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
     # ---- runs --------------------------------------------------------
     def add_run(self, rec: dict) -> None:
         rec = dict(rec)
@@ -172,6 +210,77 @@ class StateStore:
             return
         sets = ", ".join(f"{k}=?" for k in fields)
         self._execute(f"UPDATE runs SET {sets} WHERE run_id = ?", (*fields.values(), run_id))
+
+    def reserve_run(self, run_id: str, scheduler_pid: int, gpu_ids: list[int],
+                    cpu_cores: int, ram_gb: float, node_cpu: int, node_ram: float) -> bool:
+        """Claim one queued run for the current scheduler before spawning it."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                owner = self._conn.execute(
+                    "SELECT scheduler_pid FROM platform_state WHERE id = 1"
+                ).fetchone()
+                row = self._conn.execute(
+                    "SELECT status FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if (not owner or owner[0] != scheduler_pid or not row or
+                        row[0] not in {s.value for s in QUEUED_STATUSES}):
+                    self._conn.rollback()
+                    return False
+                reserved_cpu = 0
+                reserved_ram = 0.0
+                for holder in self._conn.execute(
+                    "SELECT run_id,status,pid,allocated_gpu_ids,resources FROM runs WHERE run_id != ?",
+                    (run_id,),
+                ):
+                    if not ((holder[2] and is_process_group_alive(holder[2])) or
+                            (holder[1] in {s.value for s in ACTIVE_RUN_STATUSES} and not holder[2])):
+                        continue
+                    resources = json.loads(holder[4] or "{}")
+                    reserved_cpu += resources.get("cpu_cores", 0)
+                    reserved_ram += resources.get("ram_gb", 0)
+                    if gpu_ids and resources.get("gpu_count", 0) > 0:
+                        # Old runs have no assignment: conservatively treat every card as busy.
+                        assigned = json.loads(holder[3]) if holder[3] is not None else None
+                        if assigned is None or set(assigned).intersection(gpu_ids):
+                            self._conn.rollback()
+                            return False
+                if reserved_cpu + cpu_cores > node_cpu or reserved_ram + ram_gb > node_ram:
+                    self._conn.rollback()
+                    return False
+                self._conn.execute(
+                    "UPDATE runs SET status = ?, allocated_gpu_ids = ?, wait_reason = NULL "
+                    "WHERE run_id = ?",
+                    (ExperimentStatus.RUNNING.value, json.dumps(gpu_ids), run_id),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def finish_run_launch(self, run_id: str, pid: int, python_executable: str) -> bool:
+        """Publish the child PID without undoing a concurrent cancellation."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT status FROM runs WHERE run_id=?", (run_id,)
+                ).fetchone()
+                active = bool(row and row[0] == ExperimentStatus.RUNNING.value)
+                if active:
+                    self._conn.execute(
+                        "UPDATE runs SET pid=?,started_at=?,heartbeat_at=?,wait_reason=NULL,"
+                        "resume_requested=0,python_executable=? WHERE run_id=?",
+                        (pid, now_iso(), now_iso(), python_executable, run_id),
+                    )
+                else:
+                    self._conn.execute("UPDATE runs SET pid=? WHERE run_id=?", (pid, run_id))
+                self._conn.commit()
+                return active
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def get_run(self, run_id: str) -> Optional[dict]:
         rows = self._query("SELECT * FROM runs WHERE run_id = ?", (run_id,))

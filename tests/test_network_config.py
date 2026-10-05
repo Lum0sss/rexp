@@ -41,7 +41,7 @@ class TestMachineConfig(PlatformTestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         machine = yaml.safe_load((Path(self._home.name) / "config.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(machine["platform_root"], str(new_root))
+        self.assertEqual(machine["platform_root"], str(new_root.resolve()))
         self.assertIn("node_id", machine)
         self.assertNotIn("server", machine)
         platform = yaml.safe_load((new_root / "configs" / "platform.yaml").read_text(encoding="utf-8"))
@@ -54,7 +54,7 @@ class TestMachineConfig(PlatformTestCase):
         config_file.write_text(yaml.safe_dump(old), encoding="utf-8")
         facts = platform_config(Paths(self.root))
         self.assertNotIn("server", facts)
-        self.assertEqual(facts["platform_root"], str(self.root))
+        self.assertEqual(facts["platform_root"], str(self.root.resolve()))
         info = json.loads(self.run_cli("platform", "info", "--json").stdout)
         self.assertNotIn("server", info)
 

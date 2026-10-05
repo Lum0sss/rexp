@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.paths import Paths
-from rexp.core.process import is_process_alive
+from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
 from rexp.core.schemas import ExperimentConfig
 from rexp.core.state_store import StateStore, now_iso
@@ -137,9 +137,8 @@ class Scheduler:
             )
         self._stop_flag.clear()
         self._no_grace = False
-        self.store.set_platform_status(
-            PlatformStatus.RUNNING.value, started_at=now_iso(), scheduler_pid=os.getpid()
-        )
+        if not self.store.claim_scheduler(os.getpid()):
+            raise RuntimeError("another live scheduler already owns this platform")
         self._thread = threading.Thread(target=self._loop, name="rexp-scheduler", daemon=True)
         self._thread.start()
 
@@ -147,9 +146,8 @@ class Scheduler:
         """Foreground loop used by `lab start`."""
         self._stop_flag.clear()
         self._no_grace = False
-        self.store.set_platform_status(
-            PlatformStatus.RUNNING.value, started_at=now_iso(), scheduler_pid=os.getpid()
-        )
+        if not self.store.claim_scheduler(os.getpid()):
+            raise RuntimeError("another live scheduler already owns this platform")
         try:
             self._loop()
         except KeyboardInterrupt:
@@ -194,6 +192,7 @@ class Scheduler:
                     last_env_refresh = now
                 self._reap_exited_runners()
                 self._recover_crashes(cfg)
+                self._release_finished_allocations()
                 self._auto_pause(node_cfg)
                 self._dispatch(node_cfg, cfg)
                 self._monitor_running(cfg)
@@ -218,7 +217,8 @@ class Scheduler:
                 except Exception:
                     pass
             self._procs.clear()
-            self.store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
+            if (self.store.get_platform_status() or {}).get("scheduler_pid") == os.getpid():
+                self.store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
 
     def _stop_requested(self) -> bool:
         return self._stop_flag.is_set() or self.paths.stop_request().exists()
@@ -303,75 +303,121 @@ class Scheduler:
 
     # ---------------- dispatch ----------------------------------------
     def _dispatch(self, node_cfg, cfg) -> None:
+        if (self.store.get_platform_status() or {}).get("scheduler_pid") != os.getpid():
+            return
         candidates = self.store.list_runs(status=[s.value for s in QUEUED_STATUSES])
         node_info = self.store.get_node(node_cfg.node_id) or node_local.detect_local_node(
             cfg.platform_version
         )
+        holders = self._resource_holders()
         for run in candidates:
-            decision = self._check_can_start(run, node_cfg, node_info, cfg)
+            decision, gpu_ids = self._check_can_start(run, node_cfg, node_info, cfg, holders)
             if decision is None:
-                self._start_run(run, node_cfg, cfg)
+                self._start_run(run, node_cfg, node_info, cfg, gpu_ids)
                 return
             new_status, reason = decision
             if run["status"] != new_status or run.get("wait_reason") != reason:
                 self.store.update_run(run["run_id"], status=new_status, wait_reason=reason)
 
-    def _check_can_start(self, run, node_cfg, node_info, cfg):
+    def _resource_holders(self) -> list[dict]:
+        holders = []
+        for run in self.store.list_runs():
+            pid = run.get("pid")
+            if ((pid and is_process_group_alive(pid)) or
+                    (run["status"] in {s.value for s in ACTIVE_RUN_STATUSES} and not pid)):
+                holders.append(run)
+        return holders
+
+    def _release_finished_allocations(self) -> None:
+        for run in self.store.list_runs():
+            if run.get("allocated_gpu_ids") is not None and run.get("pid"):
+                if not is_process_group_alive(run["pid"]):
+                    self.store.update_run(run["run_id"], pid=None)
+
+    def _check_can_start(self, run, node_cfg, node_info, cfg, holders):
+        def wait(status, reason):
+            return (status, reason), []
+
         target = run.get("target_node") or "auto"
         if target != "auto" and target != node_cfg.node_id:
-            return (
+            return wait(
                 ExperimentStatus.WAITING_FOR_NODE.value,
                 f"target node '{target}' is not this node ('{node_cfg.node_id}')",
             )
         env_name = run.get("environment") or "default"
         if env_name != "default" and env_name not in node_cfg.environments:
-            return (
+            return wait(
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
                 f"environment '{env_name}' is not configured on node {node_cfg.node_id}",
             )
         py = self._resolve_python(node_cfg, env_name)
         if not py:
-            return (
+            return wait(
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
                 f"environment '{env_name}' could not be resolved (conda env missing on disk?)",
             )
         exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
+        gpu_ids = []
         if res.gpu_count > 0:
             gpu_count = node_info.get("gpu_count") or 0
             if gpu_count < res.gpu_count:
-                return (
+                return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
                     f"not enough GPUs: need {res.gpu_count}, node has {gpu_count}",
                 )
-            vram_mb = node_info.get("gpu_vram_mb") or 0
-            if res.min_vram_gb and vram_mb and res.min_vram_gb > vram_mb / 1024:
-                return (
+            devices = json.loads(node_info.get("gpu_devices") or "[]")
+            if not devices:
+                devices = [{"index": i, "memory_mb": node_info.get("gpu_vram_mb") or 0}
+                           for i in range(gpu_count)]
+            capable = [device for device in devices
+                       if not res.min_vram_gb or
+                       device["memory_mb"] >= res.min_vram_gb * 1024]
+            if len(capable) < res.gpu_count:
+                return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"VRAM too small: need {res.min_vram_gb}GB, node has {vram_mb / 1024:.1f}GB",
+                    f"VRAM too small: need {res.gpu_count} GPU(s) with at least "
+                    f"{res.min_vram_gb}GB each; found {len(capable)}",
                 )
             cache = self.store.get_env_cache(env_name)
             if cache and cache.get("cuda_available") == 0:
-                return (
+                return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
                     f"environment '{env_name}' has no CUDA-capable PyTorch",
                 )
-        if res.cpu_cores and (node_info.get("cpu_cores") or 0) < res.cpu_cores:
-            return (
+            occupied = {}
+            for holder in holders:
+                ids = holder.get("allocated_gpu_ids")
+                if ids is None and json.loads(holder.get("resources") or "{}").get("gpu_count", 0) > 0:
+                    ids = json.dumps([device["index"] for device in devices])
+                for gpu_id in json.loads(ids or "[]"):
+                    occupied[gpu_id] = holder["run_id"]
+            gpu_ids = [device["index"] for device in capable
+                       if device["index"] not in occupied][:res.gpu_count]
+            if len(gpu_ids) < res.gpu_count:
+                owners = ", ".join(f"GPU {gpu}: {owner}" for gpu, owner in sorted(occupied.items()))
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            f"need {res.gpu_count} free GPU(s); reserved by {owners}")
+        reserved_cpu = sum(json.loads(h.get("resources") or "{}").get("cpu_cores", 0)
+                           for h in holders)
+        reserved_ram = sum(json.loads(h.get("resources") or "{}").get("ram_gb", 0)
+                           for h in holders)
+        if res.cpu_cores and (node_info.get("cpu_cores") or 0) - reserved_cpu < res.cpu_cores:
+            return wait(
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                f"not enough CPU cores: need {res.cpu_cores}, node has {node_info.get('cpu_cores') or 0}",
+                f"not enough free CPU cores: need {res.cpu_cores}, reserved {reserved_cpu}",
             )
-        if res.ram_gb and (node_info.get("ram_gb") or 0) < res.ram_gb:
-            return (
+        if res.ram_gb and (node_info.get("ram_gb") or 0) - reserved_ram < res.ram_gb:
+            return wait(
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                f"not enough RAM: need {res.ram_gb}GB, node has {node_info.get('ram_gb') or 0}GB",
+                f"not enough free RAM: need {res.ram_gb}GB, reserved {reserved_ram}GB",
             )
         sched = node_cfg.schedule
         if sched.enabled and sched.latest_run_time:
             decision = self._schedule_check(sched, exp_cfg, cfg)
             if decision:
-                return decision
-        return None
+                return decision, []
+        return None, gpu_ids
 
     def _schedule_check(self, sched, exp_cfg, cfg):
         tz = _get_tz(sched.timezone)
@@ -395,54 +441,56 @@ class Scheduler:
             )
         return None
 
-    def _start_run(self, run, node_cfg, cfg) -> None:
+    def _start_run(self, run, node_cfg, node_info, cfg, gpu_ids: list[int]) -> None:
+        resources = ExperimentConfig.from_yaml_text(run["config_snapshot"]).resources
+        if not self.store.reserve_run(
+            run["run_id"], os.getpid(), gpu_ids,
+            resources.cpu_cores, resources.ram_gb,
+            node_info.get("cpu_cores") or 0, node_info.get("ram_gb") or 0,
+        ):
+            return
         env_name = run.get("environment") or "default"
-        python_exe = self._resolve_python(node_cfg, env_name)
-        repo = cfg.platform_repo or str(Path(__file__).resolve().parents[2])
-        import_root = runner_import_root(self.paths, repo)
-        run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
-        pause_file = run_dir / "logs" / "pause.request"
-        if pause_file.exists():
-            try:
-                pause_file.unlink()
-            except OSError:
-                pass
-        cmd = [
-            python_exe,
-            "-m",
-            "rexp.server.runner",
-            "--root",
-            str(self.paths.root),
-            "--run-id",
-            run["run_id"],
-        ]
-        if run.get("resume_requested"):
-            cmd.append("--resume")
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
-        env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
-        out_f = (run_dir / "logs" / "runner.out").open("ab")
-        err_f = (run_dir / "logs" / "runner.err").open("ab")
         try:
-            proc = subprocess.Popen(
-                cmd, cwd=import_root, env=env, stdout=out_f, stderr=err_f,
-                start_new_session=(os.name != "nt"),
+            python_exe = self._resolve_python(node_cfg, env_name)
+            if not python_exe:
+                raise FileNotFoundError(f"experiment Python for {env_name} disappeared")
+            repo = cfg.platform_repo or str(Path(__file__).resolve().parents[2])
+            import_root = runner_import_root(self.paths, repo)
+            run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
+            pause_file = run_dir / "logs" / "pause.request"
+            pause_file.unlink(missing_ok=True)
+            cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(self.paths.root),
+                   "--run-id", run["run_id"]]
+            if run.get("resume_requested"):
+                cmd.append("--resume")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
+            env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
+            devices = json.loads(node_info.get("gpu_devices") or "[]")
+            visibility = {device["index"]: device.get("uuid") or str(device["index"])
+                          for device in devices}
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(
+                visibility.get(index, str(index)) for index in gpu_ids
             )
-        finally:
-            out_f.close()
-            err_f.close()
+            with (run_dir / "logs" / "runner.out").open("ab") as out_f, \
+                    (run_dir / "logs" / "runner.err").open("ab") as err_f:
+                proc = subprocess.Popen(
+                    cmd, cwd=import_root, env=env, stdout=out_f, stderr=err_f,
+                    start_new_session=(os.name != "nt"),
+                )
+        except Exception as exc:
+            if (self.store.get_run(run["run_id"]) or {}).get("status") != ExperimentStatus.CANCELLED.value:
+                self.store.update_run(
+                    run["run_id"], status=ExperimentStatus.FAILED.value,
+                    allocated_gpu_ids=None, error_message=f"runner launch failed: {exc}",
+                    finished_at=now_iso(),
+                )
+            return
         self._procs[run["run_id"]] = proc
+        if not self.store.finish_run_launch(run["run_id"], proc.pid, python_exe):
+            kill_process_tree(proc.pid)
+            return
         node_info = self.store.get_node(node_cfg.node_id)
-        self.store.update_run(
-            run["run_id"],
-            status=ExperimentStatus.RUNNING.value,
-            pid=proc.pid,
-            started_at=now_iso(),
-            heartbeat_at=now_iso(),
-            wait_reason=None,
-            resume_requested=0,
-            python_executable=python_exe,
-        )
         updated = self.store.get_run(run["run_id"])
         cache = self.store.get_env_cache(env_name)
         if cache:

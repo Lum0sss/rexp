@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest import mock
+
 from tests.helpers import PlatformTestCase
 
 
@@ -14,12 +16,18 @@ class TestSchedulerChecks(PlatformTestCase):
                "experiment.resources.min_vram_gb": 99999},
         )
         run_id = self.submit(config_path=cfg)
-        self.start_scheduler()
-        try:
-            r = self.wait_status(run_id, {"WAITING_FOR_RESOURCE"})
-            self.assertIn("VRAM", r["wait_reason"])
-        finally:
-            self.stop_scheduler()
+        from rexp.server import node as node_local
+
+        hardware = node_local.detect_local_node()
+        hardware.update(gpu_count=1, gpu_vram_mb=8192,
+                        gpu_devices='[{"index":0,"name":"test","memory_mb":8192}]')
+        with mock.patch.object(node_local, "detect_local_node", return_value=hardware):
+            self.start_scheduler()
+            try:
+                r = self.wait_status(run_id, {"WAITING_FOR_RESOURCE"})
+                self.assertIn("VRAM", r["wait_reason"])
+            finally:
+                self.stop_scheduler()
 
     def test_target_node_waits(self):
         self.create_project()

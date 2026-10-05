@@ -115,7 +115,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 运行管理
 
-- `lab run show <run_id>`：run 详情以及日志和产物目录（别名 `run-show`）。
+- `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录（别名 `run-show`）。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
 - `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。
@@ -180,7 +180,12 @@ lab run resume <run_id>
 - `Config not found`：报错会显示当前根目录与可用配置；先确认 `lab init` 的根目录，
   再确认 `project create` 已执行。
 - `WAITING_FOR_RESOURCE`：看 wait_reason——环境未注册 → `node env add`；
-  显存/CUDA 不足 → 换 GPU 环境或改资源声明。
+  显存/CUDA 不足 → 换 GPU 环境或改资源声明；GPU 被其他 run 预留 → 等待其进程退出。
+  一张 GPU 默认独占；多卡主机可让不同 run 分别运行。`min_vram_gb` 按每张卡计算，
+  CPU/RAM 也会扣除已有 run 的预留量。推理 COMPLETED 不等于评测通过；
+  `evaluation: recorded` 仅代表结果已登记，后续项目门槛应显式核对指标。
+  若 run 没有默认 analysis，先读命令列出的可用脚本，并核对与该 run 配置快照是否匹配，
+  再显式使用 `lab run analyze <run_id> --script <name>`。
 - `WAITING_FOR_SCHEDULE`：超过 `latest_run_time`，改 schedule 或等窗口开放。
 - 实验 FAILED：`run show` 看 error_message；`node env install-deps` 补依赖后 retry。
 - 环境缺 torch/CUDA：`node env list` 看探测结果；换 cu12x+ 的环境。

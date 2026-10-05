@@ -32,5 +32,17 @@ class TestCLI(PlatformTestCase):
         self.assertIn(run_id, r.stdout)
         r = self.run_cli("run-show", run_id)
         self.assertIn("status: PENDING", r.stdout)
+        self.assertIn("evaluation: waiting for execution to complete", r.stdout)
         r = self.run_cli("status")
         self.assertIn("PENDING", r.stdout)
+        self.assertIn("Automatic evaluation: on", r.stdout)
+
+    def test_analyze_without_default_lists_available_scripts(self):
+        self.create_project()
+        config = self.write_config(**{"experiment.analysis": []})
+        run_id = self.submit(config_path=config)
+        result = self.run_cli("run", "analyze", run_id, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no default analysis", result.stdout)
+        self.assertIn("analyze", result.stdout)
+        self.assertIn("--script", result.stdout)

@@ -40,6 +40,24 @@ def is_process_alive(pid: Optional[int]) -> bool:
     return True
 
 
+def is_process_group_alive(pgid: Optional[int]) -> bool:
+    """Keep a runner's reservation while a child in its process group lives."""
+    if not pgid:
+        return False
+    if sys.platform.startswith("linux"):
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text(encoding="utf-8").rsplit(") ", 1)[-1].split()
+                if fields[0] not in {"Z", "X"} and int(fields[2]) == int(pgid):
+                    return True
+            except (OSError, IndexError, ValueError):
+                continue
+        return False
+    return is_process_alive(pgid)
+
+
 def kill_process_tree(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30)

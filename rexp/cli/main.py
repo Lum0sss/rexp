@@ -132,6 +132,7 @@ def platform_info(
         return
     console.print(f"Platform: REXP {facts['platform_version']}  root: {facts['platform_root']}")
     console.print(f"Node: {facts['node_id']}  tz: {facts['timezone']}")
+    console.print(f"Automatic evaluation: {'on' if facts['auto_evaluate'] else 'off'}")
     runtime = facts["platform_runtime"]
     console.print(f"Platform Python: {runtime['python_version']}  {runtime['python_executable']}")
     n = facts["node"]
@@ -459,6 +460,7 @@ def status():
         f"Platform: {_pretty_status(state.get('status', 'OFF'))}  (node: {cfg.node_id}, version {cfg.platform_version})"
     )
     console.print(f"Root: {paths.root}")
+    console.print(f"Automatic evaluation: {'on' if cfg.auto_evaluate else 'off'}")
     if node:
         console.print(
             f"Node: {node.get('hostname')} | GPU: {node.get('gpu_name') or 'none'} x{node.get('gpu_count') or 0} "
@@ -1041,11 +1043,24 @@ def run_show(run_id: str):
         raise typer.Exit(1)
     for k in (
         "run_id", "project", "version", "experiment_name", "status", "target_node",
-        "environment", "seed", "progress", "pid", "python_executable", "submitted_at",
+        "environment", "allocated_gpu_ids", "seed", "progress", "pid", "python_executable", "submitted_at",
         "started_at", "finished_at", "error_message", "wait_reason", "git_commit", "prev_run_id",
     ):
         if r.get(k) is not None:
             console.print(f"{k}: {r[k]}")
+    configured = ExperimentConfig.from_yaml_text(r["config_snapshot"])
+    if not configured.evaluation:
+        evaluation_state = "not configured"
+    elif (r.get("error_message") or "").startswith("evaluation failed:"):
+        evaluation_state = "failed"
+    elif r.get("evaluation_results") is not None:
+        evaluation_state = "recorded"
+    elif r["status"] != ExperimentStatus.COMPLETED.value:
+        evaluation_state = "waiting for execution to complete"
+    else:
+        evaluation_state = "pending (automatic evaluation off)" if not load_platform_config(paths).auto_evaluate else "pending"
+    console.print(f"evaluation: {evaluation_state}; configured: {configured.evaluation}")
+    console.print(f"analysis scripts configured: {configured.analysis or 'none'}")
     run_dir = paths.run_dir(r["project"], r["version"], run_id)
     console.print(f"run_dir: {run_dir}")
     console.print(f"log: {run_dir / 'logs' / 'experiment.log'}")
@@ -1091,7 +1106,8 @@ def resume(run_id: str):
             f"[red]Only PAUSED/RECOVERABLE runs can be resumed (current: {r['status']}).[/red]"
         )
         raise typer.Exit(1)
-    store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None, resume_requested=1)
+    store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None,
+                     resume_requested=1, allocated_gpu_ids=None)
     console.print(f"[green]{run_id} queued for resume.[/green]")
     store.close()
 
@@ -1166,6 +1182,7 @@ def retry(
         "heartbeat_at": None,
         "python_executable": None,
         "evaluation_results": None,
+        "allocated_gpu_ids": None,
         "resume_requested": 0,
         "config_snapshot": snapshot,
         "experiment_name": new_cfg.name,
@@ -1230,7 +1247,13 @@ def analyze(
     cfg = ExperimentConfig.from_yaml_text(r["config_snapshot"])
     names = [script] if script else (cfg.analysis or [])
     if not names:
-        console.print("[yellow]No analysis scripts configured; pass --script <name>.[/yellow]")
+        available = sorted(p.stem for p in paths.analysis_dir(r["project"], r["version"]).glob("*.py")
+                           if p.stem != "__init__")
+        console.print(
+            f"[yellow]Run {run_id} has no default analysis in its saved config. "
+            f"Available scripts: {', '.join(available) or 'none'}. "
+            f"Use `lab run analyze {run_id} --script <name>` if appropriate.[/yellow]"
+        )
         raise typer.Exit(1)
     try:
         summary = run_analysis(paths, r, names)

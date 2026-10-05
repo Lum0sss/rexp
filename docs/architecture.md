@@ -75,9 +75,17 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 
 1. 启动时扫描 RUNNING/PAUSING 且进程已死或心跳过期的 run → RECOVERABLE。
 2. 每 tick：刷新节点硬件与环境缓存（60s 一次），重新加载 nodes.yaml。
-3. 按 submitted_at 顺序取候选 run：target_node → environment 可解析 → 资源（GPU 数/显存/CPU/内存/
-   环境 CUDA 能力）→ 调度窗口（now + estimated_minutes <= latest_run_time）。
-4. 通过检查则启动子进程 runner；每 tick 监控进程存活与心跳，自动暂停/回收。
+3. 按 submitted_at 顺序取候选 run：target_node → environment 可解析 → 资源（逐卡显存、
+   空闲 GPU、扣除在运行进程预留后的 CPU/内存、环境 CUDA 能力）→ 调度窗口。
+   一张 GPU 默认只分配给一个 run；多 GPU 主机可把不同 run 分给不同卡。
+4. 在 SQLite 写事务中再次核对资源并把 run 原子改为 RUNNING，持久保存分配的 GPU 编号，
+   再启动 runner，并在 run provenance 中记录分配编号。子进程通过
+   `CUDA_VISIBLE_DEVICES` 中的设备 UUID 只看见分配的卡；
+   CPU 任务看不见 GPU。
+   已标记 COMPLETED/FAILED/CANCELLED 的 runner 若进程组尚未退出，预留仍保留。
+   调度器重启后根据持久记录和进程组重建占用，进程组退出后释放；旧版未记录分卡的
+   GPU run 存活时保守占用全部 GPU。
+5. 每 tick 监控进程存活与心跳，自动暂停/回收。
 5. 到 pause 时间（latest_run_time - pause_before_minutes）请求运行中实验优雅暂停。
 
 在 POSIX 系统中，每个 runner 使用独立进程会话与进程组，停止进程树时不会误伤调度器。

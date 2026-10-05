@@ -115,6 +115,9 @@ def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info
         "seed": run.get("seed"),
         "target_node": run.get("target_node"),
         "environment": run.get("environment"),
+        "allocated_gpu_ids": (
+            json.loads(run["allocated_gpu_ids"]) if run.get("allocated_gpu_ids") is not None else None
+        ),
         "platform_git_commit": run.get("git_commit"),
         "submitted_at": run.get("submitted_at"),
         "started_at": run.get("started_at"),

@@ -14,7 +14,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 
 返回的关键字段（schema_version 0.2）：
 
-- `node.gpu_count` / `node.gpu_vram_mb`：GPU 数量与单卡显存
+- `node.gpu_count` / `node.gpu_devices[]`：GPU 数量及逐卡显存；`node.gpu_vram_mb` 是最大单卡显存
 - `platform_runtime.python_version` / `python_executable`：平台调度器的 Python，
   不代表实验环境，也无需安装 PyTorch
 - `environments[]`：节点上已注册的实验环境（name / python / python_version /
@@ -28,8 +28,8 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 据此决策：
 
 1. `environment:` 只能填 `environments[].name` 中的名字；省略 = `default`。
-2. `resources.gpu_count` 与 `min_vram_gb` 不得超过 `node.gpu_count` 与
-  `node.gpu_vram_mb/1024`；`cuda_available=false` 的环境不能声明 `gpu_count>0`，
+2. `resources.gpu_count` 不得超过可用卡数，至少有该数量的卡分别满足
+  `min_vram_gb`；`cuda_available=false` 的环境不能声明 `gpu_count>0`，
   `null` 表示尚未探测，需先检查环境。
 3. `estimated_minutes` 必须满足：now + estimated_minutes <= latest_run_time
    （并预留 pause_before_minutes），否则调度器会 `WAITING_FOR_SCHEDULE`。
@@ -159,6 +159,7 @@ ctx 提供：
   平台 Python 不作为项目依赖目标。
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
+  一张 GPU 默认只运行一个实验，`min_vram_gb` 是每卡容量下限；不要把多卡显存相加。
   `estimated_minutes` 影响 23:00 调度窗口判断。
 - `save.kv.mode:` 约定取值 none / summary / selected / full，配合 `layers` 与 `steps`
   控制数据量，禁止默认保存全部 tensor（平台不强制校验，由实验代码遵守）。

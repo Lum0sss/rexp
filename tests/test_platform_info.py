@@ -44,10 +44,11 @@ class TestPlatformInfo(PlatformTestCase):
             self.assertIn(key, facts)
         self.assertEqual(facts["schema_version"], "0.2")
         self.assertEqual(facts["platform_root"], str(self.root.resolve()))
+        self.assertTrue(facts["auto_evaluate"])
         self.assertIn("python_executable", facts["platform_runtime"])
         self.assertIn("python_version", facts["platform_runtime"])
         for key in ("gpu_count", "gpu_name", "gpu_vram_mb", "cpu_cores", "ram_gb",
-                    "gpu_driver", "hostname"):
+                    "gpu_driver", "gpu_devices", "hostname"):
             self.assertIn(key, facts["node"])
         for key in ("cuda", "torch", "python"):
             self.assertNotIn(key, facts["node"])

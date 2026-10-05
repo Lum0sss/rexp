@@ -13,10 +13,10 @@ from rexp.core.states import ExperimentStatus
 class Resources(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    gpu_count: int = 1
-    min_vram_gb: float = 0.0
-    cpu_cores: int = 1
-    ram_gb: float = 1.0
+    gpu_count: int = Field(default=1, ge=0)
+    min_vram_gb: float = Field(default=0.0, ge=0)
+    cpu_cores: int = Field(default=1, ge=0)
+    ram_gb: float = Field(default=1.0, ge=0)
     estimated_minutes: Optional[float] = None
 
 
