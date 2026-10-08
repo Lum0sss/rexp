@@ -5,7 +5,7 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 `connectionName` 只由 Handfree 的 SSH 主机配置解析，不是平台事实 schema 的字段。
 本分支不使用 HTTP 监听配置。旧 `~/.rexp/config.yaml` 中的 `server`
 会在首次读取时移除；旧 `configs/platform.yaml` 中的 `server` 也会在加载时移除。
-新初始化不再生成这些字段。
+新初始化不再生成这些字段；旧 `platform_repo` 字段也会在加载时清除。
 
 ## 平台事实（`lab platform info --json`，schema_version 0.2）
 
@@ -45,7 +45,6 @@ default_estimate_minutes: 30.0
 auto_evaluate: true
 platform_version: 0.1.0  # 写入时为安装包版本；加载时若与当前安装版本不一致会自动同步（升级后无需手改）
 git_commit: abc1234
-platform_repo: <repo-root>   # 代码仓库位置（运行 lab 的机器；空则用安装包内置 skills/模板）
 ```
 
 ## 资产清单 models_store/<name>/asset.yaml、datasets_store/<name>/asset.yaml

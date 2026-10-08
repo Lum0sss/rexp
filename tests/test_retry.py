@@ -27,7 +27,7 @@ class TestRetry(PlatformTestCase):
             **{"experiment.generation.total_samples": 40,
                "experiment.generation.sleep_seconds": 0.01},
         )
-        self.run_cli("retry", run_id, "--config", str(ok_cfg))
+        self.run_cli("run", "retry", run_id, "--config", str(ok_cfg))
         store = self.store()
         runs = store.list_runs(project="p1", version="v1")
         store.close()
@@ -52,7 +52,7 @@ class TestRetry(PlatformTestCase):
         cfg = self.write_config("p1", "v1", "smoke", **{"experiment.environment": "some-env"})
         self.submit(config_path=cfg)
         ok_cfg = self.write_config("p1", "v1", "ok")
-        self.run_cli("retry", "run_001", "--config", str(ok_cfg))
+        self.run_cli("run", "retry", "run_001", "--config", str(ok_cfg))
         store = self.store()
         new_run = store.get_run("run_002")
         store.close()

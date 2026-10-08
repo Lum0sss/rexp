@@ -54,8 +54,8 @@
 lab submit {{project}} {{version}} --config configs/smoke.yaml
 lab start
 lab status
-lab eval <run_id>
-lab analyze <run_id>
+lab run eval <run_id>
+lab run analyze <run_id>
 ```
 
 Smoke Test 通过后再跑 `configs/full.yaml`。

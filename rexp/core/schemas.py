@@ -140,7 +140,6 @@ class PlatformConfig(BaseModel):
     auto_evaluate: bool = True
     platform_version: str = ""
     git_commit: Optional[str] = None
-    platform_repo: str = ""
 
 
 class RunRecord(BaseModel):

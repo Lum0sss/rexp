@@ -37,7 +37,7 @@ class TestBundledSkills(unittest.TestCase):
 
     def test_list_skills_serves_repo_skills(self):
         with tempfile.TemporaryDirectory() as tmp:
-            paths = init_platform(Path(tmp) / "root", repo_dir=str(ROOT))
+            paths = init_platform(Path(tmp) / "root")
             skills = list_skills(paths)
             self.assertIn("experiment-authoring", skills)
             self.assertIn("platform-operations", skills)

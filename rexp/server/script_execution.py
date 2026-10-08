@@ -9,7 +9,6 @@ import subprocess
 from pathlib import Path
 from uuid import uuid4
 
-from rexp.core.config import load_platform_config
 from rexp.core.paths import Paths
 
 
@@ -41,9 +40,7 @@ def run_project_script(paths: Paths, run: dict, category: str, name: str) -> obj
 
     from rexp.server.scheduler import runner_import_root
 
-    platform = load_platform_config(paths)
-    repo = platform.platform_repo or str(Path(__file__).resolve().parents[2])
-    import_root = runner_import_root(paths, repo)
+    import_root = runner_import_root(paths, str(Path(__file__).resolve().parents[2]))
     env = dict(os.environ)
     env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
     env["REXP_PLATFORM_ROOT"] = str(paths.root)

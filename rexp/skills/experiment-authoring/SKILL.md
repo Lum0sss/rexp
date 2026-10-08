@@ -41,8 +41,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 控制端可通过 Handfree SSH MCP 的 `rexp.inspect` 从当前 SSH 主机读取同一平台事实。
 
 项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
-`<version>/facts/`），或测试内调用 `lab platform info --json`；不要依赖 Agent Kit
-的目录结构（部署到平台根目录后 kit 布局不成立）。
+`<version>/facts/`），或测试内调用 `lab platform info --json`。
 
 ## 1. 工作流
 
@@ -107,8 +106,7 @@ lab dataset show <name>
 
 模型和数据集的 `add/update/retry/remove` 形式相同；网络源也可选
 `--source huggingface`，相应 SDK 必须安装在平台运行环境。控制端可经 Handfree SSH
-执行这些服务端命令。`lab resume` / `lab cancel` / `lab eval` / `lab analyze`
-是对应 `lab run ...` 的扁平别名。
+执行这些服务端命令。运行管理统一使用 `lab run show/logs/resume/cancel/retry/eval/analyze`。
 
 ## 3.5 模型/数据集资产用法
 

@@ -110,9 +110,7 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
     store = StateStore(paths)
     try:
         run_id = store.next_run_id(project, version)
-        platform_cfg = load_platform_config(paths)
-        repo = platform_cfg.platform_repo or str(Path(__file__).resolve().parents[2])
-        commit = get_git_commit(repo)
+        commit = get_git_commit(Path(__file__).resolve().parents[2])
         rec = {
             "run_id": run_id,
             "project": project,
@@ -375,7 +373,6 @@ def env_list(paths: Paths) -> list[dict]:
 
 def platform_config(paths: Paths) -> dict:
     facts = platform_facts(paths)
-    cfg = load_platform_config(paths)
     node_cfg = load_nodes_config(paths)
     facts["schedule"] = {
         "enabled": node_cfg.schedule.enabled,
@@ -383,19 +380,14 @@ def platform_config(paths: Paths) -> dict:
         "latest_run_time": node_cfg.schedule.latest_run_time,
         "pause_before_minutes": node_cfg.schedule.pause_before_minutes,
     }
-    facts["platform_repo"] = cfg.platform_repo
     return facts
 
 
 def list_skills(paths: Paths) -> dict[str, str]:
-    """Return SKILL.md contents: platform_repo/skills, then source checkout
-    skills, then skills bundled with the installed package (first wins)."""
+    """Return SKILL.md contents from the source checkout or installed package."""
     out: dict[str, str] = {}
     here = Path(__file__).resolve()
     candidates = []
-    cfg = load_platform_config(paths)
-    if cfg.platform_repo:
-        candidates.append(Path(cfg.platform_repo) / "skills")
     source_skills = here.parents[2] / "skills"
     if source_skills.is_dir() and source_skills not in candidates:
         candidates.append(source_skills)

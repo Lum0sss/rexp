@@ -1,4 +1,4 @@
-"""Sync public skills and agent-kit documents into the wheel package.
+"""Sync public skills and documentation into the wheel package.
 
 Run this after editing skills/<name>/SKILL.md, then rebuild/upload the package.
 Usage: python tools/sync_skills.py

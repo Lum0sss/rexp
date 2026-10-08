@@ -40,17 +40,13 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 初始化与状态
 
-- `lab init [--root PATH] [--node-id ID] [--repo PATH] [--yes]`：初始化根目录（交互式或指定；
-  `--repo` 指定代码仓库，源码运行时自动识别，pip 安装时可不指定）。设置 `PLATFORM_ROOT`
-  时只影响当前命令，不会改已保存的默认根目录。
-- `lab repo show` / `lab repo set <path>`：查看 / 设置可选的源码仓库；平台运行无需 Git，
-  未设置时使用安装包自带的 Skills、模板和说明文档。
+- `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
+  设置 `PLATFORM_ROOT` 时只影响当前命令，不会改已保存的默认根目录。
+  平台运行无需 Git，Skill 与项目模板随安装包提供。
 - `lab doctor`：分别查看平台 Python、主机硬件和实验环境。平台 Python 无需 PyTorch；
   实验的 PyTorch/CUDA 能力看 `lab node env list`。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
-- `lab agent-kit export [--out PATH]`：导出离线 Agent Kit（Skill + 平台事实 +
-  模板 + 说明书），供另一台电脑上的 Agent 离线设计实验；pip 安装后无需下载源码仓库。
 - `lab start`：前台启动调度器；上次进程异常退出时自动清理旧状态再启动。
   `lab stop` 优雅停止（先暂停实验）。
 - `lab mcp`：服务端原生 MCP Server（stdio，本机直连平台）；控制端用 Handfree SSH MCP
@@ -115,7 +111,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 运行管理
 
-- `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录（别名 `run-show`）。
+- `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
 - `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -18,7 +17,7 @@ from rich.table import Table
 
 from rexp.server.analysis import run_analysis
 from rexp.server.services import (
-    doctor_info, env_list, list_skills, node_info as service_node_info, platform_facts, submit_run,
+    doctor_info, env_list, node_info as service_node_info, platform_facts, submit_run,
 )
 from rexp.core.config import (
     init_platform,
@@ -28,7 +27,7 @@ from rexp.core.config import (
     save_platform_config,
 )
 from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
-from rexp.core.resources import documentation_file, template_root
+from rexp.core.resources import template_root
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
 from rexp.core.schemas import ExperimentConfig, NodeEnvironment
 from rexp.core.state_store import StateStore, now_iso
@@ -64,11 +63,6 @@ app.add_typer(run_app, name="run")
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
 
-agent_kit_app = typer.Typer(help="Offline agent kit export.", no_args_is_help=True)
-app.add_typer(agent_kit_app, name="agent-kit")
-
-repo_app = typer.Typer(help="Platform code repo (skills/templates source).", no_args_is_help=True)
-app.add_typer(repo_app, name="repo")
 
 def _paths(root: Optional[str] = None) -> Paths:
     try:
@@ -184,86 +178,10 @@ def _print_default_env_note(default: Optional[dict]) -> None:
         )
 
 
-KIT_README = r"""# REXP Agent Kit（离线版）
-
-这是一个自包含的离线工具包，供**另一台电脑上的 Agent** 设计实验和编写测试脚本使用。
-平台机与远端机之间不需要网络：把本文件夹整体拷过去即可。
-
-## 目录
-
-- `skills/`：Agent 必须完整阅读的两个 Skill
- - `experiment-authoring/SKILL.md`：设计实验的规范（**第 0 节"获取平台事实"最重要**）
- - `platform-operations/SKILL.md`：平台命令与操作规范
-- `facts/platform_facts.json`：平台当前事实快照（硬件/环境/CUDA/调度窗口）。
- 远端没有平台时，把它当作 `lab platform info --json` 的输出使用。
-- `facts/schemas.md`：实验配置 schema 说明。
-- `templates/`：项目模板（default / dlm_kv_staleness），按此结构生成项目。
-- `docs/使用说明书.md`：完整平台说明书（人类阅读）。
-
-## 远端 Agent 工作流
-
-1. 完整阅读 `skills/experiment-authoring/SKILL.md`（尤其 §0）与
-  `skills/platform-operations/SKILL.md`。
-2. 读取 `facts/platform_facts.json`，按其中的 GPU/显存/环境/CUDA/调度窗口设计
-  `environment` / `resources` / `estimated_minutes`。
-3. 按 `templates/default/` 的结构生成研究项目：
-  `research/<project>/<version>/`，内含 experiment/、evaluation/、analysis/、
-  configs/（smoke.yaml 必须）、tests/、README.md。
-4. 测试脚本放 `tests/test_experiment.py`（unittest 风格即可，运行时 `python -m unittest`）。
-5. 把生成的项目目录**原样拷回**平台机的 `PLATFORM_ROOT/research/` 下。
-
-## 平台机收到后
-
-```bash
-python lab.py submit <project> <version> --config <root>\research\<project>\<version>\configs\smoke.yaml
-python lab.py start
-```
-
-## 事实过期
-
-硬件/环境/调度变化后，在平台机重新导出：
-
-```bash
-python lab.py agent-kit export
-```
-"""
-
-
-@agent_kit_app.command("export")
-def agent_kit_export(
-   out: Optional[str] = typer.Option(None, "--out", "-o", help="output directory (default: PLATFORM_ROOT/agent-kit)"),
-):
-   """Export a self-contained offline kit: skills + platform facts + templates + manual."""
-   paths = _paths()
-   _require_initialized(paths)
-   facts = platform_facts(paths)
-
-   out_dir = Path(out).expanduser().resolve() if out else paths.root / "agent-kit"
-   for name, body in list_skills(paths).items():
-       dest = out_dir / "skills" / name / "SKILL.md"
-       dest.parent.mkdir(parents=True, exist_ok=True)
-       dest.write_text(body, encoding="utf-8")
-   for sub, name in (("facts", "schemas.md"), ("docs", "使用说明书.md")):
-       src = documentation_file(paths, name)
-       dest = out_dir / sub / name
-       dest.parent.mkdir(parents=True, exist_ok=True)
-       shutil.copy2(src, dest)
-   shutil.copytree(template_root(paths), out_dir / "templates", dirs_exist_ok=True)
-   facts_file = out_dir / "facts" / "platform_facts.json"
-   facts_file.write_text(json.dumps(facts, ensure_ascii=False, indent=2), encoding="utf-8")
-   (out_dir / "README.md").write_text(KIT_README, encoding="utf-8")
-   console.print(f"[green]Agent kit exported to {out_dir}[/green]")
-   console.print(f"  skills: {out_dir / 'skills'}")
-   console.print(f"  facts:  {facts_file}")
-   console.print(f"  templates: {out_dir / 'templates'}")
-   console.print("Copy the whole folder to the remote machine; regenerate with `lab agent-kit export` when facts change.")
-
-
 @app.command()
 def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
-    repo: Optional[str] = typer.Option(None, "--repo", help="platform code repo directory (default: auto-detect when running from source)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
 ):
     """Initialize a new platform root."""
@@ -292,15 +210,13 @@ def init(
                 f"[yellow]Note: the saved platform root is {current_root}; "
                 f"initializing here will switch it to {resolved}.[/yellow]"
             )
-    src_repo = _source_repo_dir()
-    repo_dir = Path(repo).expanduser().resolve() if repo else src_repo
-    commit = get_git_commit(repo_dir) if repo_dir else None
+    source_checkout = _source_repo_dir()
+    commit = get_git_commit(source_checkout) if source_checkout else None
     try:
         paths = init_platform(
             resolved,
             node_id=node_id,
             git_commit=commit,
-            repo_dir=str(repo_dir) if repo_dir else None,
         )
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
@@ -1029,7 +945,6 @@ def runs(
     store.close()
 
 
-@app.command("run-show")
 @run_app.command("show")
 def run_show(run_id: str):
     """Show one run record."""
@@ -1089,7 +1004,6 @@ def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, 
     console.print("".join(tail), end="", markup=False, highlight=False)
 
 
-@app.command()
 @run_app.command("resume")
 def resume(run_id: str):
     """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
@@ -1111,7 +1025,6 @@ def resume(run_id: str):
     store.close()
 
 
-@app.command()
 @run_app.command("cancel")
 def cancel(run_id: str):
     """Cancel a run (running ones are paused and marked CANCELLED)."""
@@ -1136,7 +1049,6 @@ def cancel(run_id: str):
     store.close()
 
 
-@app.command()
 @run_app.command("retry")
 def retry(
     run_id: str,
@@ -1197,7 +1109,6 @@ def retry(
     store.close()
 
 
-@app.command()
 @run_app.command("eval")
 def eval(
     run_id: str,
@@ -1229,7 +1140,6 @@ def eval(
     store.close()
 
 
-@app.command()
 @run_app.command("analyze")
 def analyze(
     run_id: str,
@@ -1264,29 +1174,6 @@ def analyze(
     )
     console.print(json.dumps(summary, ensure_ascii=False, indent=2))
     store.close()
-
-
-@repo_app.command("show")
-def repo_show():
-    """Show the configured platform code repo directory."""
-    paths = _paths()
-    _require_initialized(paths)
-    cfg = load_platform_config(paths)
-    console.print(cfg.platform_repo or "(empty; skills fall back to bundled package)")
-
-
-@repo_app.command("set")
-def repo_set(repo: str = typer.Argument(..., help="platform code repo directory")):
-    """Set the platform code repo directory (source of skills/templates)."""
-    paths = _paths()
-    _require_initialized(paths)
-    resolved = Path(repo).expanduser().resolve()
-    cfg = load_platform_config(paths)
-    cfg.platform_repo = str(resolved)
-    save_platform_config(paths, cfg)
-    if not (resolved / "skills").is_dir():
-        console.print(f"[yellow]Warning: {resolved} has no skills/ directory; skills will fall back to bundled package.[/yellow]")
-    console.print(f"Platform repo set to {resolved}.")
 
 
 @app.command("mcp")

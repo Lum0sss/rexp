@@ -26,7 +26,7 @@ class TestPauseResume(PlatformTestCase):
         self.assertTrue((ckpt_dir / "manifest.jsonl").exists())
 
         # resume through CLI
-        self.run_cli("resume", run_id)
+        self.run_cli("run", "resume", run_id)
         self.start_scheduler()
         try:
             r = self.wait_status(run_id, {"COMPLETED"})

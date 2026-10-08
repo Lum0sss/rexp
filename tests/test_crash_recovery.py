@@ -37,7 +37,7 @@ class TestCrashRecovery(PlatformTestCase):
         finally:
             self.stop_scheduler()
 
-        self.run_cli("resume", run_id)
+        self.run_cli("run", "resume", run_id)
         self.start_scheduler()
         try:
             done = self.wait_status(run_id, {"COMPLETED"})

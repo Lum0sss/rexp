@@ -46,6 +46,7 @@ class TestMachineConfig(PlatformTestCase):
         self.assertNotIn("server", machine)
         platform = yaml.safe_load((new_root / "configs" / "platform.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("server", platform)
+        self.assertNotIn("platform_repo", platform)
 
     def test_legacy_machine_server_settings_are_removed_on_read(self):
         machine_path = Path(self._home.name) / "config.yaml"
@@ -68,14 +69,24 @@ class TestMachineConfig(PlatformTestCase):
         config_file = self.root / "configs" / "platform.yaml"
         old = yaml.safe_load(config_file.read_text(encoding="utf-8"))
         old["server"] = {"host": "0.0.0.0", "port": 9000}
+        old["platform_repo"] = "/obsolete/source/checkout"
         config_file.write_text(yaml.safe_dump(old), encoding="utf-8")
         facts = platform_config(Paths(self.root))
         cleaned = yaml.safe_load(config_file.read_text(encoding="utf-8"))
         self.assertNotIn("server", cleaned)
+        self.assertNotIn("platform_repo", cleaned)
         self.assertNotIn("server", facts)
         self.assertEqual(facts["platform_root"], str(self.root.resolve()))
         info = json.loads(self.run_cli("platform", "info", "--json").stdout)
         self.assertNotIn("server", info)
+
+    def test_removed_commands_are_absent(self):
+        for command in ("repo", "agent-kit"):
+            missing = self.run_cli(command, "--help", check=False)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("No such command", missing.stdout + missing.stderr)
+        init_help = self.run_cli("init", "--help").stdout
+        self.assertNotIn("--repo", init_help)
 
     def test_http_commands_are_absent(self):
         self.assertNotIn("--host", self.run_cli("init", "--help").stdout)

@@ -54,13 +54,6 @@ class TestEnvSelection(PlatformTestCase):
         target_python = os.environ.get("REXP_CROSS_ENV_PY")
         if not target_python or not Path(target_python).is_file():
             self.skipTest("REXP_CROSS_ENV_PY is not set to a second Python interpreter")
-        from rexp.core.config import load_platform_config, save_platform_config
-        from rexp.core.paths import Paths
-
-        paths = Paths(self.root)
-        platform = load_platform_config(paths)
-        platform.platform_repo = str(self.root / "not-a-source-checkout")
-        save_platform_config(paths, platform)
         self.create_project()
         self.run_cli("node", "env", "add", "cross", "--python", target_python)
         cfg = self.write_config("p1", "v1", "cross", **{

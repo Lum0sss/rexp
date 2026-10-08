@@ -32,9 +32,8 @@ CLI 与原生 MCP 只做参数/传输，业务逻辑集中在 Application Servic
 `platformRoot` / `labPath` 固定数据根目录和命令路径，并在上传前核对平台根目录。
 被控端还提供 `lab mcp`（本机 stdio）；远程控制走 Handfree SSH MCP。
 
-本机原生 MCP 的 `skills` 工具返回可用的 Skill 内容，来源优先级：
-`platform_repo/skills`（`lab repo set` 指定，可覆盖）→ 源码仓库 `skills/`（源码运行时自动识别）
-→ 安装包内置 `rexp/skills/`（`python tools/sync_skills.py` 与仓库 `skills/` 保持同步）。
+本机原生 MCP 的 `skills` 工具返回可用的 Skill 内容：源码开发时读取仓库 `skills/`，
+安装运行时读取包内 `rexp/skills/`（由 `python tools/sync_skills.py` 与仓库保持同步）。
 Handfree 插件通过 SSH 调用被控端命令。
 
 ## 核心概念
@@ -95,7 +94,7 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 ## 可恢复性
 
 - checkpoint 原子写入（临时文件 + os.replace），带 SHA-256 校验，manifest.jsonl 记录历史。
-- 断电/强杀后：runner 心跳停止 + 进程消失 → 下次 start 标记 RECOVERABLE；`lab resume` 从最新有效
+- 断电/强杀后：runner 心跳停止 + 进程消失 → 下次 start 标记 RECOVERABLE；`lab run resume` 从最新有效
   checkpoint 继续，不从头开始。
 
 ## 扩展

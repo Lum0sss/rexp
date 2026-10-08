@@ -453,8 +453,7 @@ class Scheduler:
             python_exe = self._resolve_python(node_cfg, env_name)
             if not python_exe:
                 raise FileNotFoundError(f"experiment Python for {env_name} disappeared")
-            repo = cfg.platform_repo or str(Path(__file__).resolve().parents[2])
-            import_root = runner_import_root(self.paths, repo)
+            import_root = runner_import_root(self.paths, str(Path(__file__).resolve().parents[2]))
             run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
             pause_file = run_dir / "logs" / "pause.request"
             pause_file.unlink(missing_ok=True)
