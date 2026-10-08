@@ -47,6 +47,23 @@ class TestMachineConfig(PlatformTestCase):
         platform = yaml.safe_load((new_root / "configs" / "platform.yaml").read_text(encoding="utf-8"))
         self.assertNotIn("server", platform)
 
+    def test_legacy_machine_server_settings_are_removed_on_read(self):
+        machine_path = Path(self._home.name) / "config.yaml"
+        machine_path.write_text(yaml.safe_dump({
+            "platform_root": str(self.root),
+            "node_id": "legacy-node",
+            "server": {"host": "127.0.0.1", "port": 8765},
+        }), encoding="utf-8")
+        env = {**os.environ}
+        env.pop("PLATFORM_ROOT", None)
+        result = subprocess.run(
+            [sys.executable, str(REPO / "lab.py"), "status"],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        machine = yaml.safe_load(machine_path.read_text(encoding="utf-8"))
+        self.assertEqual(machine, {"platform_root": str(self.root), "node_id": "legacy-node"})
+
     def test_old_http_settings_do_not_appear_in_platform_facts(self):
         config_file = self.root / "configs" / "platform.yaml"
         old = yaml.safe_load(config_file.read_text(encoding="utf-8"))

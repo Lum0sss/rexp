@@ -13,7 +13,7 @@
 - [x] 手动 start / stop；异常关闭恢复（RECOVERABLE）
 - [x] Checkpoint / Resume（原子写、校验和、manifest、断电续跑）
 - [x] Run 与 Research Project 分离；失败 retry 建新 run
-- [x] Model / Dataset / Evaluation / Plugin 接口与注册表
+- [x] Model / Dataset / Evaluation 适配器与项目内脚本
 - [x] Git provenance（platform_git_commit / config snapshot / environment）
 - [x] Experiment Authoring Skill（skills/experiment-authoring/SKILL.md）
 - [x] 平台事实接口 `lab platform info --json`（稳定 schema；Handfree 插件据此核对根目录）
@@ -33,7 +33,7 @@
 - [ ] 多主机按 SSH `connectionName` 选择，保持各主机平台根目录独立
 - [ ] 多 Node（每 Node 独立实例，仓库间同步解耦）
 - [ ] LLaDA / Dream 真实权重接入与 KV 分析 demo 完整跑通（需要 CUDA 环境）
-- [ ] Storage 插件（NAS / SSH / 远程同步，失败不影响实验）
+- [ ] 可选存储后端（NAS / SSH / 远程同步，失败不影响实验）
 - [ ] 未来：搜索/过滤/统计 domain，UI
 
 ## 明确不做（第一版）

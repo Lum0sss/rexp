@@ -57,8 +57,10 @@ class TestLifecycle(PlatformTestCase):
             self.assertNotIn(f.suffix, {".log", ".pt", ".npy", ".csv"}, f)
         stray = [p for p in self.root.iterdir() if p.name not in
                  {"configs", "research", "runs", "models_store", "datasets_store",
-                  "cache", "tmp", "docs", "skills", "plugins", ".platform"}]
+                  "cache", "docs", "skills", ".platform"}]
         self.assertEqual(stray, [])
+        self.assertFalse((self.root / "plugins").exists())
+        self.assertFalse((self.root / "tmp").exists())
 
     def test_multiple_runs_and_versions_coexist(self):
         self.create_project("p1", "v1")

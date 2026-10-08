@@ -390,10 +390,9 @@ def start():
     if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"):
         console.print(f"[red]Platform already running ({state.get('status')}). Use `lab stop` first.[/red]")
         raise typer.Exit(1)
-    from rexp.server.plugins import discover_plugins
     from rexp.server.scheduler import Scheduler
 
-    sched = Scheduler(paths, store, plugins=discover_plugins(paths))
+    sched = Scheduler(paths, store)
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
     try:
         sched.run_forever()

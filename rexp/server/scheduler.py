@@ -100,10 +100,9 @@ def resolve_conda_python(env_name: str) -> Optional[str]:
 
 
 class Scheduler:
-    def __init__(self, paths: Paths, store: StateStore, plugins=None):
+    def __init__(self, paths: Paths, store: StateStore):
         self.paths = paths
         self.store = store
-        self.plugins = plugins
         self._stop_flag = threading.Event()
         self._no_grace = False
         self._thread: Optional[threading.Thread] = None
@@ -500,11 +499,6 @@ class Scheduler:
             env_info = environment_snapshot(python_exe)
         env_info.update(installed_packages(python_exe))
         write_run_provenance(self.paths, updated, node_info, env_info)
-        if self.plugins:
-            try:
-                self.plugins.trigger("before_run_start", run_id=run["run_id"], pid=proc.pid)
-            except Exception:
-                pass
 
     # ---------------- monitoring --------------------------------------
     def _monitor_running(self, cfg) -> None:
@@ -539,11 +533,6 @@ class Scheduler:
                         error_message=f"runner process exited unexpectedly (pid {run.get('pid')})",
                         finished_at=now_iso(),
                     )
-                if self.plugins:
-                    try:
-                        self.plugins.trigger("after_run_failed", run_id=run["run_id"])
-                    except Exception:
-                        pass
 
     def _maybe_evaluate_all(self, cfg) -> None:
         if not cfg.auto_evaluate:
@@ -563,11 +552,6 @@ class Scheduler:
                 self.store.update_run(
                     run["run_id"], evaluation_results=json.dumps(results, ensure_ascii=False)
                 )
-                if self.plugins:
-                    try:
-                        self.plugins.trigger("after_run_complete", run_id=run["run_id"], metrics=results)
-                    except Exception:
-                        pass
             except Exception as exc:  # noqa: BLE001
                 self.store.update_run(
                     run["run_id"],

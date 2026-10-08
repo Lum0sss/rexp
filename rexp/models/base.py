@@ -1,5 +1,5 @@
-"""Model provider interface. All model-specific code must live in adapters/plugins,
-never in platform core."""
+"""Model provider interface. Model-specific code belongs in adapters,
+not in platform core."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def get_model_adapter(provider: str) -> type[ModelAdapter]:
     if provider not in _MODEL_REGISTRY:
         raise KeyError(
             f"model provider '{provider}' is not registered. Available: {sorted(_MODEL_REGISTRY) or 'none'}. "
-            "Add a Model Plugin under PLATFORM_ROOT/plugins/."
+            "Register a model adapter in the calling process."
         )
     return _MODEL_REGISTRY[provider]
 

@@ -1,1 +1,1 @@
-"""Experiment server: scheduler, runner, node, plugins, evaluation, analysis."""
+"""Experiment server: scheduler, runner, node, evaluation, analysis."""

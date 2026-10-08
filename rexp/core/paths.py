@@ -34,9 +34,6 @@ class Paths:
     def cache_dir(self) -> Path:
         return self.root / "cache"
 
-    def tmp_dir(self) -> Path:
-        return self.root / "tmp"
-
     def config_dir(self) -> Path:
         return self.root / "configs"
 
@@ -45,9 +42,6 @@ class Paths:
 
     def skills_dir(self) -> Path:
         return self.root / "skills"
-
-    def plugins_dir(self) -> Path:
-        return self.root / "plugins"
 
     def internal_dir(self) -> Path:
         return self.root / INTERNAL_DIR
@@ -102,10 +96,8 @@ class Paths:
             self.models_dir(),
             self.datasets_dir(),
             self.cache_dir(),
-            self.tmp_dir(),
             self.config_dir(),
             self.internal_dir(),
-            self.plugins_dir(),
         ):
             d.mkdir(parents=True, exist_ok=True)
 

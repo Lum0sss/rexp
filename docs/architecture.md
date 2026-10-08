@@ -14,7 +14,7 @@
                 │
                 ▼
 rexp/server ── Application Service（rexp.server.services）
-   ├── Scheduler / Runner / Node / Plugins / Evaluation / Analysis
+   ├── Scheduler / Runner / Node / Evaluation / Analysis
    └── State Store (SQLite) + Storage (PLATFORM_ROOT/...)
                 │
                 └── research/<project>/<version>/experiment/experiment.py
@@ -25,7 +25,7 @@ CLI 与原生 MCP 只做参数/传输，业务逻辑集中在 Application Servic
 
 本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
 `config.yaml` 保存本机平台根目录和节点 ID。旧安装留下的 `server.host/port`
-在此分支中不再使用，加载旧配置不会要求重新初始化平台。
+首次读取时自动移除，不需要重新初始化平台。
 
 控制端不安装 REXP Python 客户端。Handfree 的 SSH 主机列表是唯一的连接来源；插件
 `platformRoot` / `labPath` 固定数据根目录和命令路径，并在上传前核对平台根目录。
@@ -99,6 +99,5 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 
 ## 扩展
 
-- Model / Dataset / Evaluation / Plugin：注册表 + 基类，LLaDA/Dream 只是 Model Adapter。
-- Plugins 目录：PLATFORM_ROOT/plugins/<name>/plugin.py，通过 register(registry) 挂接。
+- Model / Dataset / Evaluation：使用各自的适配器和项目内脚本，LLaDA/Dream 只是 Model Adapter。
 - 平台核心不出现 `if model == "LLaDA"` 之类的方向绑定逻辑。
