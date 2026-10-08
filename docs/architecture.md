@@ -25,7 +25,8 @@ CLI 与原生 MCP 只做参数/传输，业务逻辑集中在 Application Servic
 
 本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
 `config.yaml` 保存本机平台根目录和节点 ID。旧安装留下的 `server.host/port`
-首次读取时自动移除，不需要重新初始化平台。
+首次读取时自动移除；`configs/platform.yaml` 中的旧 `server` 字段也在加载时移除。
+不需要重新初始化平台。
 
 控制端不安装 REXP Python 客户端。Handfree 的 SSH 主机列表是唯一的连接来源；插件
 `platformRoot` / `labPath` 固定数据根目录和命令路径，并在上传前核对平台根目录。

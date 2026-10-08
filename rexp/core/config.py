@@ -25,11 +25,15 @@ def load_platform_config(paths: Paths) -> PlatformConfig:
     p = paths.platform_config()
     if not p.exists():
         raise FileNotFoundError(f"Platform not initialized: {p}. Run `lab init` first.")
-    cfg = PlatformConfig.model_validate(yaml.safe_load(p.read_text(encoding="utf-8")) or {})
+    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    had_legacy_server = "server" in raw
+    if had_legacy_server:
+        raw.pop("server")
+    cfg = PlatformConfig.model_validate(raw)
     # The stored version was baked at `lab init`; keep it in sync with the
     # installed package so `lab status` / node records show the real platform
     # version after an upgrade (one-time write, then stable).
-    if cfg.platform_version != __version__:
+    if cfg.platform_version != __version__ or had_legacy_server:
         cfg.platform_version = __version__
         save_platform_config(paths, cfg)
     return cfg

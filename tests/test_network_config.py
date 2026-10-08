@@ -70,6 +70,8 @@ class TestMachineConfig(PlatformTestCase):
         old["server"] = {"host": "0.0.0.0", "port": 9000}
         config_file.write_text(yaml.safe_dump(old), encoding="utf-8")
         facts = platform_config(Paths(self.root))
+        cleaned = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+        self.assertNotIn("server", cleaned)
         self.assertNotIn("server", facts)
         self.assertEqual(facts["platform_root"], str(self.root.resolve()))
         info = json.loads(self.run_cli("platform", "info", "--json").stdout)

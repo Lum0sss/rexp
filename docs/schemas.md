@@ -4,7 +4,7 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 `platform_root` 必须与该连接配置的绝对 `platformRoot` 一致；否则插件拒绝上传。
 `connectionName` 只由 Handfree 的 SSH 主机配置解析，不是平台事实 schema 的字段。
 本分支不使用 HTTP 监听配置。旧 `~/.rexp/config.yaml` 中的 `server`
-会在首次读取时移除；旧 `configs/platform.yaml` 中的 `server` 会被忽略，
+会在首次读取时移除；旧 `configs/platform.yaml` 中的 `server` 也会在加载时移除。
 新初始化不再生成这些字段。
 
 ## 平台事实（`lab platform info --json`，schema_version 0.2）
