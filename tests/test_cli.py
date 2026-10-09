@@ -66,6 +66,10 @@ class TestCLI(PlatformTestCase):
         with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
             listing = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn("2026-10-09T16:33:21+08:00", listing)
+        with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
+            narrow = self.run_cli("runs", "--project", "p1").stdout
+        self.assertIn(run_id, narrow)
+        self.assertIn("2026-10-09T16:33:21+08:00", narrow)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()

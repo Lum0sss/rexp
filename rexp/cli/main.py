@@ -988,19 +988,25 @@ def runs(
     store = _store(paths)
     rows = store.list_runs(project=project, status=status_filter)
     display_tz = load_platform_config(paths).timezone
+    compact = console.width < 150
     table = Table(title="Runs")
-    for col in ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted"):
-        table.add_column(col)
+    columns = (
+        ("run_id", "project/version", "status", "submitted") if compact else
+        ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")
+    )
+    for col in columns:
+        table.add_column(col, no_wrap=col in {"run_id", "submitted"})
     for r in rows:
-        table.add_row(
-            r["run_id"],
-            f"{r['project']}/{r['version']}",
-            r["experiment_name"] or "",
-            _pretty_status(r["status"]),
-            "" if r.get("progress") is None else str(r["progress"]),
-            r.get("environment") or "default",
-            _display_timestamp(r.get("submitted_at"), display_tz),
-        )
+        display = {
+            "run_id": r["run_id"],
+            "project/version": f"{r['project']}/{r['version']}",
+            "experiment": r["experiment_name"] or "",
+            "status": _pretty_status(r["status"]),
+            "progress": "" if r.get("progress") is None else str(r["progress"]),
+            "env": r.get("environment") or "default",
+            "submitted": _display_timestamp(r.get("submitted_at"), display_tz),
+        }
+        table.add_row(*(display[col] for col in columns))
     console.print(table)
     store.close()
 
