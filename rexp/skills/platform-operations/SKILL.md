@@ -96,7 +96,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 ### 项目与提交
 
 - `lab project create <project> --version <v> [--domain ...] [--template default|dlm_kv_staleness]`：
-  创建项目骨架（别名 `project-create`）。
+  创建项目骨架。
 - `lab project list`：列出平台中的项目和版本。
 - `lab project deps check <project> <version> --environment <name>`：检查项目
   `requirements.txt` 在已注册实验环境中的缺包和版本冲突；返回解释器、SHA-256 和受影响 run。
@@ -171,8 +171,8 @@ lab run resume <run_id>
 
 ## 5. 排障
 
-- `No such command`：用 `lab --help` 查看；嵌套与扁平写法（如
-  `project create` / `project-create`）都可用。
+- `No such command`：用 `lab --help` 查看顶层命令，再用 `lab project --help`
+  或 `lab run --help` 查看对应子命令。
 - `Config not found`：报错会显示当前根目录与可用配置；先确认 `lab init` 的根目录，
   再确认 `project create` 已执行。
 - `WAITING_FOR_RESOURCE`：看 wait_reason——环境未注册 → `node env add`；

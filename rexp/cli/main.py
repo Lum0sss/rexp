@@ -549,7 +549,6 @@ def node_schedule_set(
     )
 
 
-@app.command("project-create")
 @project_app.command("create")
 def project_create(
     project: str,

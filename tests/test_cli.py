@@ -43,6 +43,12 @@ class TestCLI(PlatformTestCase):
         self.assertIn("PENDING", r.stdout)
         self.assertIn("Automatic evaluation: on", r.stdout)
 
+    def test_project_create_only_has_nested_entry(self):
+        self.assertEqual(self.run_cli("project", "create", "--help").returncode, 0)
+        legacy = self.run_cli("project-create", "--help", check=False)
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("No such command", legacy.stdout + legacy.stderr)
+
     def test_run_flat_aliases_are_not_exposed(self):
         for command in ("run-show", "resume", "cancel", "retry", "eval", "analyze"):
             with self.subTest(command=command):

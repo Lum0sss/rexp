@@ -87,7 +87,7 @@ class PlatformTestCase(unittest.TestCase):
 
     # ---- project / config / submit -----------------------------------
     def create_project(self, project="p1", version="v1"):
-        self.run_cli("project-create", project, "--version", version)
+        self.run_cli("project", "create", project, "--version", version)
 
     def write_config(self, project="p1", version="v1", name="smoke", **overrides):
         cfg = {
