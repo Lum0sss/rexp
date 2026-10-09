@@ -357,6 +357,12 @@ class Scheduler:
             )
         exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
+        if node_cfg.max_gpus_per_run is not None and res.gpu_count > node_cfg.max_gpus_per_run:
+            return wait(
+                ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                f"run requests {res.gpu_count} GPUs; node allows at most "
+                f"{node_cfg.max_gpus_per_run} GPU(s) per run",
+            )
         gpu_ids = []
         if res.gpu_count > 0:
             gpu_count = node_info.get("gpu_count") or 0

@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 from rich.console import Console
@@ -27,6 +29,7 @@ from rexp.core.config import (
     save_platform_config,
 )
 from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
+from rexp.core.process import is_process_alive
 from rexp.core.resources import template_root
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
 from rexp.core.schemas import ExperimentConfig, NodeEnvironment
@@ -41,7 +44,7 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 
-node_app = typer.Typer(help="Node configuration: info / environment / schedule.", no_args_is_help=True)
+node_app = typer.Typer(help="Node configuration: info / environment / schedule / gpu-limit.", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
 node_app.add_typer(env_app, name="env")
 app.add_typer(node_app, name="node")
@@ -107,6 +110,34 @@ def _pretty_status(status: str) -> str:
     }
     color = colors.get(status, "white")
     return f"[{color}]{status}[/{color}]"
+
+
+def _display_timestamp(value: str | None, timezone_name: str) -> str:
+    """Render stored offset-aware timestamps in the platform's display timezone."""
+    if not value:
+        return ""
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if timestamp.tzinfo is None:
+        return value  # An old naive value has no reliable timezone to convert.
+    try:
+        display_tz = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        display_tz = timezone(timedelta(hours=8)) if timezone_name == "Asia/Shanghai" else timezone.utc
+    return timestamp.astimezone(display_tz).isoformat(timespec="seconds")
+
+
+def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
+    """Read the real scheduler state without rewriting its persisted record."""
+    recorded = state.get("status") or PlatformStatus.OFF.value
+    active = {
+        PlatformStatus.RUNNING.value, PlatformStatus.IDLE.value,
+        PlatformStatus.SCHEDULE_BLOCKED.value, PlatformStatus.STOPPING.value,
+    }
+    stale = recorded in active and not is_process_alive(state.get("scheduler_pid"))
+    return (PlatformStatus.OFF.value if stale else recorded), stale
 
 
 def _write_provenance(paths: Paths, rec: dict) -> None:
@@ -370,10 +401,13 @@ def status():
     store = _store(paths)
     cfg = load_platform_config(paths)
     state = store.get_platform_status() or {}
-    node = store.get_node(cfg.node_id) or {}
+    effective_status, stale = _effective_scheduler_status(state)
+    node = service_node_info(paths)
     console.print(
-        f"Platform: {_pretty_status(state.get('status', 'OFF'))}  (node: {cfg.node_id}, version {cfg.platform_version})"
+        f"Platform: {_pretty_status(effective_status)}  (node: {cfg.node_id}, version {cfg.platform_version})"
     )
+    if stale:
+        console.print(f"[yellow]Scheduler process is gone; recorded {state.get('status')} state is stale.[/yellow]")
     console.print(f"Root: {paths.root}")
     console.print(f"Automatic evaluation: {'on' if cfg.auto_evaluate else 'off'}")
     if node:
@@ -388,6 +422,10 @@ def status():
     console.print(
         "Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none")
     )
+    if effective_status in (PlatformStatus.OFF.value, PlatformStatus.ERROR.value) and any(
+        counts.get(s.value, 0) for s in QUEUED_STATUSES
+    ):
+        console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
     for r in runs[-10:]:
         extra = f" progress={r.get('progress')}" if r.get("progress") is not None else ""
         reason = f" [dim]({r.get('wait_reason')})[/dim]" if r.get("wait_reason") else ""
@@ -547,6 +585,25 @@ def node_schedule_set(
         f"Schedule: enabled={s.enabled} latest_run_time={s.latest_run_time} tz={s.timezone} "
         f"pause_before={s.pause_before_minutes}min"
     )
+
+
+@node_app.command("gpu-limit")
+def node_gpu_limit(
+    max_per_run: Optional[int] = typer.Option(None, "--max-per-run", min=1),
+    unlimited: bool = typer.Option(False, "--unlimited"),
+):
+    """Show or set the maximum number of GPUs one run may use on this node."""
+    paths = _paths()
+    _require_initialized(paths)
+    if max_per_run is not None and unlimited:
+        console.print("[red]Choose --max-per-run or --unlimited, not both.[/red]")
+        raise typer.Exit(1)
+    node_cfg = load_nodes_config(paths)
+    if max_per_run is not None or unlimited:
+        node_cfg.max_gpus_per_run = None if unlimited else max_per_run
+        save_nodes_config(paths, node_cfg)
+    current = node_cfg.max_gpus_per_run
+    console.print(f"Maximum GPUs per run: {current if current is not None else 'unlimited'}")
 
 
 @project_app.command("create")
@@ -914,6 +971,9 @@ def queue():
             r.get("wait_reason") or "",
         )
     console.print(table)
+    effective_status, _ = _effective_scheduler_status(store.get_platform_status() or {})
+    if runs and effective_status in (PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
+        console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
     store.close()
 
 
@@ -927,6 +987,7 @@ def runs(
     _require_initialized(paths)
     store = _store(paths)
     rows = store.list_runs(project=project, status=status_filter)
+    display_tz = load_platform_config(paths).timezone
     table = Table(title="Runs")
     for col in ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted"):
         table.add_column(col)
@@ -938,7 +999,7 @@ def runs(
             _pretty_status(r["status"]),
             "" if r.get("progress") is None else str(r["progress"]),
             r.get("environment") or "default",
-            (r.get("submitted_at") or "")[:19],
+            _display_timestamp(r.get("submitted_at"), display_tz),
         )
     console.print(table)
     store.close()
@@ -954,13 +1015,15 @@ def run_show(run_id: str):
     if not r:
         console.print(f"[red]Run {run_id} not found.[/red]")
         raise typer.Exit(1)
+    platform_cfg = load_platform_config(paths)
     for k in (
         "run_id", "project", "version", "experiment_name", "status", "target_node",
         "environment", "allocated_gpu_ids", "seed", "progress", "pid", "python_executable", "submitted_at",
         "started_at", "finished_at", "error_message", "wait_reason", "git_commit", "prev_run_id",
     ):
         if r.get(k) is not None:
-            console.print(f"{k}: {r[k]}")
+            value = _display_timestamp(r[k], platform_cfg.timezone) if k in {"submitted_at", "started_at", "finished_at"} else r[k]
+            console.print(f"{k}: {value}")
     configured = ExperimentConfig.from_yaml_text(r["config_snapshot"])
     if not configured.evaluation:
         evaluation_state = "not configured"
@@ -971,7 +1034,7 @@ def run_show(run_id: str):
     elif r["status"] != ExperimentStatus.COMPLETED.value:
         evaluation_state = "waiting for execution to complete"
     else:
-        evaluation_state = "pending (automatic evaluation off)" if not load_platform_config(paths).auto_evaluate else "pending"
+        evaluation_state = "pending (automatic evaluation off)" if not platform_cfg.auto_evaluate else "pending"
     console.print(f"evaluation: {evaluation_state}; configured: {configured.evaluation}")
     console.print(f"analysis scripts configured: {configured.analysis or 'none'}")
     run_dir = paths.run_dir(r["project"], r["version"], run_id)

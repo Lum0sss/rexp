@@ -77,6 +77,7 @@ def platform_facts(paths: Paths) -> dict:
             "node_id": cfg.node_id,
             "timezone": cfg.timezone,
             "auto_evaluate": cfg.auto_evaluate,
+            "node_policy": {"max_gpus_per_run": node_cfg.max_gpus_per_run},
             "platform_runtime": platform_runtime(),
             "node": node_local.public_hardware(det),
             "default_experiment_environment": {

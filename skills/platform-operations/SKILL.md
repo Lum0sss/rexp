@@ -55,7 +55,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - Handfree 负责选择 SSH 主机；插件的 `platformRoot` 和 `labPath` 必填，多台主机路径
   不同时可用 `pathsByConnection` 覆盖。每条命令显式设置 `PLATFORM_ROOT`，上传前核对
   根目录。多台主机调用时指定 Handfree 的 `connectionName`。
-- `lab status`：平台状态、当前根目录、节点硬件、run 状态汇总。
+- `lab status`：平台状态、当前根目录、实时节点硬件、run 状态汇总；若旧状态称 IDLE 但调度器进程已退出，显示 OFF。
 - `lab version`：版本号。
 
 ### 模型与数据集
@@ -86,6 +86,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - `lab node schedule-set [--enabled|--disabled] [--latest-run-time HH:MM]
   [--timezone TZ] [--pause-before-minutes N]`：节点运行时间窗（如 23:00 断电）。
   节点 ID 在初始化时由 `lab init --node-id` 指定，不能通过调整时间窗来改名。
+- `lab node gpu-limit --max-per-run 1`：限制一个 run 最多使用 1 张 GPU；不同 run 仍可各用一张卡。无参数查看，`--unlimited` 解除限制。
 - `lab node env add <name> --conda-env <env>` 或
   `lab node env add <name> --python <path>`（均可加 `--description TEXT`）：注册环境。
 - `lab node env list`：列出环境并探测（torch/CUDA）；重新登记同名环境会清除旧探测缓存。
@@ -107,11 +108,13 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   注意：先 `project create`。省略 `environment:` 且未注册 `default` 时会提示该 run 将使用平台 Python；
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
   不能包含路径分隔符；项目文件上传不得越出项目目录。
-- `lab queue`：排队中的实验；`lab runs [--project X] [--status S]`：运行记录列表。
+- `lab queue`：排队中的实验；调度器未运行时会提示队列无法自行启动。
+- `lab runs [--project X] [--status S]`：运行记录列表，时间按平台配置时区显示并带偏移。
 
 ### 运行管理
 
 - `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录。
+  人类命令显示的时间按 `configs/platform.yaml` 的时区转换并带偏移；数据库与机器可读记录仍保留 UTC。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
 - `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。

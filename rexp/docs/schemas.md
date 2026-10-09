@@ -15,6 +15,7 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
   "platform_runtime": {"python_version": "3.14.7", "python_executable": "/path/to/base/bin/python"},
   "node": {"hostname": "host", "gpu_name": "GPU", "gpu_count": 1, "gpu_driver": "595.91", "gpu_devices": [{"index": 0, "uuid": "GPU-...", "name": "GPU", "memory_mb": 22528}]},
   "auto_evaluate": false,
+  "node_policy": {"max_gpus_per_run": 1},
   "default_experiment_environment": {"name": "default", "registered": false, "uses_platform_runtime": true},
   "environments": [{"name": "py312", "python": "/path/to/py312/bin/python", "python_version": "3.12.14", "torch": "2.x", "cuda": "13.0", "cuda_available": true}]
 }
@@ -27,7 +28,8 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 `gpu_devices[]` 给出每张卡的编号和显存；平台调度器按单卡独占分配，
 `run show` 的 `allocated_gpu_ids` 显示本次分到的物理编号。声明 `gpu_count: 0`
 的 CPU 实验不可见 GPU。`min_vram_gb` 是每张所需卡的最低显存，
-不是多卡显存相加。
+不是多卡显存相加。`node_policy.max_gpus_per_run` 为单 run 的 GPU 上限；`null`
+表示不设上限。超过上限的 run 等待资源并显示原因，不会占用多张卡。
 如果已注册 `default`，但它的解释器无法解析，实验会等待资源修复，不会回退到平台 Python。
 
 项目名与版本名必须是单个目录名，不能包含路径分隔符；项目上传文件的相对路径必须留在该项目目录内。
@@ -86,6 +88,7 @@ file_count: 6
 
 ```yaml
 node_id: dorm-5060ti
+max_gpus_per_run: 1   # 可选；这台机器一个 run 只能使用一张卡
 schedule:
   enabled: true
   timezone: Asia/Shanghai
@@ -100,6 +103,9 @@ environments:
 ```
 
 `conda_env` 与 `python`（显式解释器路径）二选一或都给；`python` 优先。
+`max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
+运行时间在 SQLite 中是带偏移的 UTC ISO 时间；CLI `lab runs` / `lab run show`
+按 `configs/platform.yaml` 的时区转换，机器可读记录不改写。
 
 ## 实验配置（YAML，顶层 `experiment:` 可选）
 

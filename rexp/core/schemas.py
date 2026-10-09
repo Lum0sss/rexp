@@ -124,6 +124,7 @@ class NodeConfig(BaseModel):
 
     node_id: str
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    max_gpus_per_run: Optional[int] = Field(default=None, ge=1)
     environments: dict[str, NodeEnvironment] = Field(default_factory=dict)
 
 

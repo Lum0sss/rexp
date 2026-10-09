@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+from unittest import mock
+
 from tests.helpers import PlatformTestCase
 
 
@@ -42,6 +46,49 @@ class TestCLI(PlatformTestCase):
         r = self.run_cli("status")
         self.assertIn("PENDING", r.stdout)
         self.assertIn("Automatic evaluation: on", r.stdout)
+
+    def test_run_times_use_configured_timezone_without_rewriting_storage(self):
+        self.create_project()
+        run_id = self.submit()
+        store = self.store()
+        store.update_run(
+            run_id,
+            submitted_at="2026-10-09T08:33:21+00:00",
+            started_at="2026-10-09T08:33:22+00:00",
+            finished_at="2026-10-09T08:33:33+00:00",
+        )
+        self.assertEqual(store.get_run(run_id)["submitted_at"], "2026-10-09T08:33:21+00:00")
+        store.close()
+        detail = self.run_cli("run", "show", run_id).stdout
+        self.assertIn("submitted_at: 2026-10-09T16:33:21+08:00", detail)
+        self.assertIn("started_at: 2026-10-09T16:33:22+08:00", detail)
+        self.assertIn("finished_at: 2026-10-09T16:33:33+08:00", detail)
+        with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
+            listing = self.run_cli("runs", "--project", "p1").stdout
+        self.assertIn("2026-10-09T16:33:21+08:00", listing)
+
+    def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
+        self.create_project()
+        self.submit()
+        store = self.store()
+        node_id = store.list_nodes()[0]["node_id"]
+        store.upsert_node(node_id=node_id, gpu_name="STALE_GPU", gpu_count=99)
+        store.set_platform_status("IDLE", scheduler_pid=99999999)
+        store.close()
+        status = self.run_cli("status").stdout
+        self.assertIn("Platform: OFF", status)
+        self.assertIn("recorded IDLE state is stale", status)
+        self.assertNotIn("STALE_GPU", status)
+        self.assertIn("queued runs need `lab start`", status)
+        queue = self.run_cli("queue").stdout
+        self.assertIn("queued runs need `lab start`", queue)
+
+    def test_node_gpu_limit_is_visible_in_platform_facts(self):
+        self.assertIn("unlimited", self.run_cli("node", "gpu-limit").stdout)
+        self.assertIn("1", self.run_cli("node", "gpu-limit", "--max-per-run", "1").stdout)
+        facts = json.loads(self.run_cli("platform", "info", "--json").stdout)
+        self.assertEqual(facts["node_policy"]["max_gpus_per_run"], 1)
+        self.assertIn("unlimited", self.run_cli("node", "gpu-limit", "--unlimited").stdout)
 
     def test_project_create_only_has_nested_entry(self):
         self.assertEqual(self.run_cli("project", "create", "--help").returncode, 0)

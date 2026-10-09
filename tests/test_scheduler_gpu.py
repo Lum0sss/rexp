@@ -90,12 +90,31 @@ class TestGpuReservations(PlatformTestCase):
 
     def test_two_gpus_run_on_different_cards(self):
         store, scheduler, node, cfg, ids = self._prepare([24 * 1024, 24 * 1024])
+        node.max_gpus_per_run = 1
         try:
             scheduler._dispatch(node, cfg)
             scheduler._dispatch(node, cfg)
             runs = [store.get_run(run_id) for run_id in ids]
             self.assertEqual([run["status"] for run in runs], ["RUNNING", "RUNNING"])
             self.assertEqual([json.loads(run["allocated_gpu_ids"]) for run in runs], [[0], [1]])
+        finally:
+            self._cleanup(store, scheduler)
+
+    def test_node_gpu_limit_rejects_two_card_run_but_allows_one_card_job(self):
+        store, scheduler, node, cfg, ids = self._prepare([24 * 1024, 24 * 1024])
+        node.max_gpus_per_run = 1
+        first = store.get_run(ids[0])
+        snapshot = ExperimentConfig.from_yaml_text(first["config_snapshot"])
+        snapshot.resources.gpu_count = 2
+        store.update_run(ids[0], config_snapshot=snapshot.to_yaml_text(),
+                         resources=json.dumps(snapshot.resources.model_dump(mode="json")))
+        try:
+            scheduler._dispatch(node, cfg)
+            blocked, running = (store.get_run(run_id) for run_id in ids)
+            self.assertEqual(blocked["status"], "WAITING_FOR_RESOURCE")
+            self.assertIn("at most 1 GPU(s) per run", blocked["wait_reason"])
+            self.assertEqual(running["status"], "RUNNING")
+            self.assertEqual(json.loads(running["allocated_gpu_ids"]), [0])
         finally:
             self._cleanup(store, scheduler)
 
