@@ -56,20 +56,25 @@ class TestCLI(PlatformTestCase):
             submitted_at="2026-10-09T08:33:21+00:00",
             started_at="2026-10-09T08:33:22+00:00",
             finished_at="2026-10-09T08:33:33+00:00",
+            progress=64.0,
         )
         self.assertEqual(store.get_run(run_id)["submitted_at"], "2026-10-09T08:33:21+00:00")
         store.close()
         detail = self.run_cli("run", "show", run_id).stdout
-        self.assertIn("submitted_at: 2026-10-09T16:33:21+08:00", detail)
-        self.assertIn("started_at: 2026-10-09T16:33:22+08:00", detail)
-        self.assertIn("finished_at: 2026-10-09T16:33:33+08:00", detail)
+        self.assertIn("submitted_at: 2026-10-09 16:33:21", detail)
+        self.assertIn("started_at: 2026-10-09 16:33:22", detail)
+        self.assertIn("finished_at: 2026-10-09 16:33:33", detail)
+        self.assertIn("progress: 64.0", detail)
         with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
             listing = self.run_cli("runs", "--project", "p1").stdout
-        self.assertIn("2026-10-09T16:33:21+08:00", listing)
+        self.assertIn("2026-10-09 16:33:21", listing)
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn(run_id, narrow)
-        self.assertIn("2026-10-09T16:33:21+08:00", narrow)
+        self.assertIn("2026-10-09 16:33:21", narrow)
+        self.assertIn("progress", narrow)
+        self.assertIn("64.0", narrow)
+        self.assertNotIn("2026-10-0…", narrow)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()

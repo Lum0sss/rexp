@@ -109,12 +109,12 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
   不能包含路径分隔符；项目文件上传不得越出项目目录。
 - `lab queue`：排队中的实验；调度器未运行时会提示队列无法自行启动。
-- `lab runs [--project X] [--status S]`：运行记录列表，时间按平台配置时区显示并带偏移；窄终端用精简列保留完整时间。
+- `lab runs [--project X] [--status S]`：运行记录列表，时间按平台配置时区显示；窄终端仍保留任务号、状态、进度和完整时间。
 
 ### 运行管理
 
 - `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录。
-  人类命令显示的时间按 `configs/platform.yaml` 的时区转换并带偏移；数据库与机器可读记录仍保留 UTC。
+  人类命令显示的时间按 `configs/platform.yaml` 的时区转换，格式为 `YYYY-MM-DD HH:MM:SS`；数据库与机器可读记录仍保留 UTC。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
 - `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。

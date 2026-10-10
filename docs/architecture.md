@@ -92,7 +92,7 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 在 POSIX 系统中，每个 runner 使用独立进程会话与进程组，停止进程树时不会误伤调度器。
 调度器会回收已退出的子进程；Linux 上的僵尸进程不视为仍在运行，以便及时标记异常退出的 run。
 `lab status` 从主机实时检测硬件，并检查调度器 PID 是否存活，避免数据库中旧 IDLE 状态或旧显卡数量误导。
-时间在 SQLite 中统一存 UTC；人类 CLI 按平台配置时区显示并带偏移，不修改历史记录。
+时间在 SQLite 中统一存 UTC；人类 CLI 按平台配置时区显示为 `YYYY-MM-DD HH:MM:SS`，不修改历史记录。
 
 ## 可恢复性
 

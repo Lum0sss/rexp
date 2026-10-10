@@ -121,12 +121,12 @@ def _display_timestamp(value: str | None, timezone_name: str) -> str:
     except ValueError:
         return value
     if timestamp.tzinfo is None:
-        return value  # An old naive value has no reliable timezone to convert.
+        return timestamp.strftime("%Y-%m-%d %H:%M:%S")  # Old naive values cannot be converted.
     try:
         display_tz = ZoneInfo(timezone_name)
     except (ZoneInfoNotFoundError, ValueError):
         display_tz = timezone(timedelta(hours=8)) if timezone_name == "Asia/Shanghai" else timezone.utc
-    return timestamp.astimezone(display_tz).isoformat(timespec="seconds")
+    return timestamp.astimezone(display_tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
@@ -991,7 +991,7 @@ def runs(
     compact = console.width < 150
     table = Table(title="Runs")
     columns = (
-        ("run_id", "project/version", "status", "submitted") if compact else
+        ("run_id", "project/version", "status", "progress", "submitted") if compact else
         ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")
     )
     for col in columns:

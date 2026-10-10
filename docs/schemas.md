@@ -105,7 +105,7 @@ environments:
 `conda_env` 与 `python`（显式解释器路径）二选一或都给；`python` 优先。
 `max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
 运行时间在 SQLite 中是带偏移的 UTC ISO 时间；CLI `lab runs` / `lab run show`
-按 `configs/platform.yaml` 的时区转换，机器可读记录不改写。
+按 `configs/platform.yaml` 的时区转换，显示为 `YYYY-MM-DD HH:MM:SS`；机器可读记录不改写。
 
 ## 实验配置（YAML，顶层 `experiment:` 可选）
 
