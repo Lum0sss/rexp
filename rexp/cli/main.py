@@ -990,16 +990,27 @@ def runs(
     rows = store.list_runs(project=project, status=status_filter)
     display_tz = load_platform_config(paths).timezone
     if console.width < 150:
-        console.print(f"Runs ({len(rows)})")
+        table = Table(title=f"Runs ({len(rows)})", box=None, pad_edge=False, padding=(0, 1))
+        table.add_column("run_id", no_wrap=True)
+        table.add_column("experiment", min_width=29, overflow="fold")
+        table.add_column("status", max_width=12, overflow="fold")
+        table.add_column("progress", no_wrap=True)
+        table.add_column("submitted", width=19, no_wrap=True)
+        previous_group = None
         for r in rows:
+            group = f"{r['project']}/{r['version']}"
+            if group != previous_group:
+                table.add_row("", Text(group, style="bold cyan"), "", "", "")
+                previous_group = group
             progress = "—" if r.get("progress") is None else str(r["progress"])
-            line = Text(f"{r['run_id']}  ")
-            line.append_text(Text.from_markup(_pretty_status(r["status"])))
-            line.append(
-                f"  progress={progress}  submitted={_display_timestamp(r.get('submitted_at'), display_tz)}"
+            table.add_row(
+                r["run_id"],
+                Text(r["experiment_name"] or "(unnamed)"),
+                _pretty_status(r["status"]),
+                progress,
+                _display_timestamp(r.get("submitted_at"), display_tz),
             )
-            console.print(line)
-            console.print(Text(f"  {r['project']}/{r['version']} · {r['experiment_name'] or '(unnamed)'}"))
+        console.print(table)
     else:
         table = Table(title="Runs")
         columns = ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")

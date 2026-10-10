@@ -73,7 +73,8 @@ class TestCLI(PlatformTestCase):
         self.assertIn(run_id, narrow)
         self.assertIn("2026-10-09 16:33:21", narrow)
         self.assertIn("progress", narrow)
-        self.assertIn("p1/v1 · toy", narrow)
+        self.assertIn("p1/v1", narrow)
+        self.assertIn("toy", narrow)
         self.assertIn("64.0", narrow)
         self.assertNotIn("2026-10-0…", narrow)
 
@@ -86,16 +87,19 @@ class TestCLI(PlatformTestCase):
         run_ids = [row["run_id"] for row in store.list_runs(project="p1", version="v1")]
         second = next(run_id for run_id in run_ids if run_id != first)
         store.update_run(first, experiment_name="dkv_corrected_midlate8_smoke", progress=64.0)
-        store.update_run(second, experiment_name="dkv_corrected_last31_smoke")
+        store.update_run(second, experiment_name="dkv_corrected_last31_smoke", submitted_at="2026-10-09T08:33:21+00:00")
         store.close()
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
-        self.assertIn(f"{first}  ", narrow)
-        self.assertIn(f"{second}  ", narrow)
-        self.assertIn("progress=64.0", narrow)
-        self.assertIn("progress=—", narrow)
-        self.assertIn("p1/v1 · dkv_corrected_midlate8_smoke", narrow)
-        self.assertIn("p1/v1 · dkv_corrected_last31_smoke", narrow)
+        self.assertIn(first, narrow)
+        self.assertIn(second, narrow)
+        self.assertIn("64.0", narrow)
+        self.assertIn("—", narrow)
+        self.assertIn("dkv_corrected_midlate8_smoke", narrow)
+        self.assertIn("dkv_corrected_last31_smoke", narrow)
+        self.assertEqual(narrow.count("p1/v1"), 1)
+        self.assertIn("2026-10-09 16:33:21", narrow)
+        self.assertLess(len(narrow.splitlines()), 10)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()
