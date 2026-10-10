@@ -14,6 +14,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
+from rich import box
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
@@ -990,7 +991,7 @@ def runs(
     rows = store.list_runs(project=project, status=status_filter)
     display_tz = load_platform_config(paths).timezone
     if console.width < 150:
-        table = Table(title=f"Runs ({len(rows)})", box=None, pad_edge=False, padding=(0, 1))
+        table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0)
         table.add_column("run_id", no_wrap=True)
         table.add_column("experiment", min_width=29, overflow="fold")
         table.add_column("status", max_width=12, overflow="fold")
@@ -1000,7 +1001,9 @@ def runs(
         for r in rows:
             group = f"{r['project']}/{r['version']}"
             if group != previous_group:
-                table.add_row("", Text(group, style="bold cyan"), "", "", "")
+                if previous_group is not None:
+                    table.add_section()
+                table.add_row("", Text(group, style="bold cyan"), "", "", "", end_section=True)
                 previous_group = group
             progress = "—" if r.get("progress") is None else str(r["progress"])
             table.add_row(

@@ -77,6 +77,10 @@ class TestCLI(PlatformTestCase):
         self.assertIn("toy", narrow)
         self.assertIn("64.0", narrow)
         self.assertNotIn("2026-10-0…", narrow)
+        self.assertIn("┌", narrow)
+        self.assertIn("├", narrow)
+        self.assertIn("└", narrow)
+        self.assertTrue(all(len(line) <= 80 for line in narrow.splitlines()))
 
     def test_narrow_runs_distinguish_experiments_in_same_project_version(self):
         self.create_project()
@@ -100,6 +104,8 @@ class TestCLI(PlatformTestCase):
         self.assertEqual(narrow.count("p1/v1"), 1)
         self.assertIn("2026-10-09 16:33:21", narrow)
         self.assertLess(len(narrow.splitlines()), 10)
+        self.assertIn("│" + first, narrow)
+        self.assertIn("│" + second, narrow)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()
