@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from rexp.server.analysis import run_analysis
 from rexp.server.services import (
@@ -988,26 +989,34 @@ def runs(
     store = _store(paths)
     rows = store.list_runs(project=project, status=status_filter)
     display_tz = load_platform_config(paths).timezone
-    compact = console.width < 150
-    table = Table(title="Runs")
-    columns = (
-        ("run_id", "project/version", "status", "progress", "submitted") if compact else
-        ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")
-    )
-    for col in columns:
-        table.add_column(col, no_wrap=col in {"run_id", "submitted"})
-    for r in rows:
-        display = {
-            "run_id": r["run_id"],
-            "project/version": f"{r['project']}/{r['version']}",
-            "experiment": r["experiment_name"] or "",
-            "status": _pretty_status(r["status"]),
-            "progress": "" if r.get("progress") is None else str(r["progress"]),
-            "env": r.get("environment") or "default",
-            "submitted": _display_timestamp(r.get("submitted_at"), display_tz),
-        }
-        table.add_row(*(display[col] for col in columns))
-    console.print(table)
+    if console.width < 150:
+        console.print(f"Runs ({len(rows)})")
+        for r in rows:
+            progress = "—" if r.get("progress") is None else str(r["progress"])
+            line = Text(f"{r['run_id']}  ")
+            line.append_text(Text.from_markup(_pretty_status(r["status"])))
+            line.append(
+                f"  progress={progress}  submitted={_display_timestamp(r.get('submitted_at'), display_tz)}"
+            )
+            console.print(line)
+            console.print(Text(f"  {r['project']}/{r['version']} · {r['experiment_name'] or '(unnamed)'}"))
+    else:
+        table = Table(title="Runs")
+        columns = ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")
+        for col in columns:
+            table.add_column(col, no_wrap=col in {"run_id", "submitted"})
+        for r in rows:
+            display = {
+                "run_id": r["run_id"],
+                "project/version": f"{r['project']}/{r['version']}",
+                "experiment": r["experiment_name"] or "",
+                "status": _pretty_status(r["status"]),
+                "progress": "" if r.get("progress") is None else str(r["progress"]),
+                "env": r.get("environment") or "default",
+                "submitted": _display_timestamp(r.get("submitted_at"), display_tz),
+            }
+            table.add_row(*(display[col] for col in columns))
+        console.print(table)
     store.close()
 
 

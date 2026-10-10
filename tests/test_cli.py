@@ -73,8 +73,29 @@ class TestCLI(PlatformTestCase):
         self.assertIn(run_id, narrow)
         self.assertIn("2026-10-09 16:33:21", narrow)
         self.assertIn("progress", narrow)
+        self.assertIn("p1/v1 · toy", narrow)
         self.assertIn("64.0", narrow)
         self.assertNotIn("2026-10-0…", narrow)
+
+    def test_narrow_runs_distinguish_experiments_in_same_project_version(self):
+        self.create_project()
+        first = self.submit()
+        config = self.write_config(name="second")
+        self.run_cli("submit", "p1", "v1", "--config", str(config))
+        store = self.store()
+        run_ids = [row["run_id"] for row in store.list_runs(project="p1", version="v1")]
+        second = next(run_id for run_id in run_ids if run_id != first)
+        store.update_run(first, experiment_name="dkv_corrected_midlate8_smoke", progress=64.0)
+        store.update_run(second, experiment_name="dkv_corrected_last31_smoke")
+        store.close()
+        with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
+            narrow = self.run_cli("runs", "--project", "p1").stdout
+        self.assertIn(f"{first}  ", narrow)
+        self.assertIn(f"{second}  ", narrow)
+        self.assertIn("progress=64.0", narrow)
+        self.assertIn("progress=—", narrow)
+        self.assertIn("p1/v1 · dkv_corrected_midlate8_smoke", narrow)
+        self.assertIn("p1/v1 · dkv_corrected_last31_smoke", narrow)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()
