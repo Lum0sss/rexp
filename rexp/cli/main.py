@@ -1033,6 +1033,7 @@ def runs(
     _require_initialized(paths)
     store = _store(paths)
     rows = store.list_runs(project=project, status=status_filter)
+    platform_timezone = load_platform_config(paths).timezone
     if json_output:
         payload = {"schema_version": 1, "runs": [{
             "run_id": r["run_id"],
@@ -1046,6 +1047,7 @@ def runs(
             "allocated_gpu_ids": _allocated_gpu_ids(r),
             "environment": r.get("environment"),
             "submitted_at": r.get("submitted_at"),
+            "submitted_display": _display_timestamp(r.get("submitted_at"), platform_timezone),
         } for r in rows]}
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         store.close()
@@ -1056,6 +1058,7 @@ def runs(
     table.add_column("GPU", no_wrap=True, max_width=9, overflow="ellipsis")
     table.add_column("status", no_wrap=True, max_width=20, overflow="ellipsis")
     table.add_column("samples", no_wrap=True, max_width=20, overflow="ellipsis")
+    table.add_column("submitted", no_wrap=True, width=19)
     for r in rows:
         table.add_row(
             r["run_id"],
@@ -1063,6 +1066,7 @@ def runs(
             Text(_gpu_ids_display(r)),
             _pretty_status(r["status"]),
             _progress_display(r),
+            _display_timestamp(r.get("submitted_at"), platform_timezone) or "—",
         )
     console.print(table)
     store.close()

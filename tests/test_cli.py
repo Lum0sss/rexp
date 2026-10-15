@@ -130,11 +130,14 @@ class TestCLI(PlatformTestCase):
         self.assertIn("progress: 64.0", detail)
         rows = json.loads(self.run_cli("runs", "--project", "p1", "--json").stdout)["runs"]
         self.assertEqual(rows[0]["submitted_at"], "2026-10-09T08:33:21+00:00")
+        self.assertEqual(rows[0]["submitted_display"], "2026-10-09 16:33:21")
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn(run_id, narrow)
         self.assertIn("samples", narrow)
         self.assertIn("64.0/40", narrow)
+        self.assertIn("2026-10-09 16:33:21", narrow)
+        self.assertIn("submitted", narrow)
         self.assertNotIn("project/version", narrow)
         self.assertNotIn("experiment", narrow)
         self.assertIn("┌", narrow)
