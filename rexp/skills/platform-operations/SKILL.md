@@ -55,7 +55,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 - Handfree 负责选择 SSH 主机；插件的 `platformRoot` 和 `labPath` 必填，多台主机路径
   不同时可用 `pathsByConnection` 覆盖。每条命令显式设置 `PLATFORM_ROOT`，上传前核对
   根目录。多台主机调用时指定 Handfree 的 `connectionName`。
-- `lab status`：平台状态、当前根目录、实时节点硬件、run 状态汇总；若旧状态称 IDLE 但调度器进程已退出，显示 OFF。
+- `lab status`：平台状态、当前根目录、实时节点硬件、run 状态数量汇总；若旧状态称 IDLE 但调度器进程已退出，显示 OFF。具体实验及进度用 `lab runs`。
 - `lab version`：版本号。
 
 ### 模型与数据集
@@ -154,7 +154,7 @@ lab platform info --json
 ### 断电/异常恢复
 
 ```bash
-lab status           # 若 run 显示 RECOVERABLE
+lab runs             # 找到 RECOVERABLE 的 run_id
 lab run resume <run_id>
 ```
 

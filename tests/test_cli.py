@@ -6,6 +6,7 @@ import json
 import os
 from unittest import mock
 
+from rexp.cli.main import _gpu_summary
 from tests.helpers import PlatformTestCase
 
 
@@ -46,6 +47,24 @@ class TestCLI(PlatformTestCase):
         r = self.run_cli("status")
         self.assertIn("PENDING", r.stdout)
         self.assertIn("Automatic evaluation: on", r.stdout)
+        self.assertIn("Runs by status: PENDING=1", r.stdout)
+        self.assertNotIn(run_id, r.stdout)
+
+    def test_gpu_summary_counts_devices_without_repeating_model_names(self):
+        same_model = {
+            "gpu_name": "NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 2080 Ti",
+            "gpu_count": 2,
+            "gpu_devices": [
+                {"index": 0, "name": "NVIDIA GeForce RTX 2080 Ti"},
+                {"index": 1, "name": "NVIDIA GeForce RTX 2080 Ti"},
+            ],
+        }
+        self.assertEqual(_gpu_summary(same_model), "2 × NVIDIA GeForce RTX 2080 Ti")
+        mixed = {"gpu_count": 3, "gpu_devices": [
+            {"name": "GPU A"}, {"name": "GPU B"}, {"name": "GPU A"},
+        ]}
+        self.assertEqual(_gpu_summary(mixed), "3 GPUs (GPU A ×2, GPU B ×1)")
+        self.assertEqual(_gpu_summary({"gpu_count": 0}), "none")
 
     def test_run_metadata_is_saved_and_progress_shows_planned_samples(self):
         self.create_project()

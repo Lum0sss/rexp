@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -149,6 +150,29 @@ def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
     return (PlatformStatus.OFF.value if stale else recorded), stale
 
 
+def _gpu_summary(node: dict) -> str:
+    """Summarize physical GPUs once, using the device list when available."""
+    devices = node.get("gpu_devices") or []
+    if isinstance(devices, str):
+        try:
+            devices = json.loads(devices)
+        except (TypeError, ValueError):
+            devices = []
+    if isinstance(devices, list) and devices:
+        names = Counter(str(device.get("name") or "unknown") for device in devices if isinstance(device, dict))
+        if names:
+            if len(names) == 1:
+                name, count = next(iter(names.items()))
+                return f"{count} × {name}"
+            models = ", ".join(f"{name} ×{count}" for name, count in names.items())
+            return f"{sum(names.values())} GPUs ({models})"
+    count = node.get("gpu_count") or 0
+    if not count:
+        return "none"
+    name = node.get("gpu_name") or "unknown model"
+    return f"{count} × {name}"
+
+
 def _write_provenance(paths: Paths, rec: dict) -> None:
     write_run_provenance(paths, rec, None, environment_snapshot())
 
@@ -171,8 +195,7 @@ def platform_info(
     console.print(f"Platform Python: {runtime['python_version']}  {runtime['python_executable']}")
     n = facts["node"]
     console.print(
-        f"Hardware: GPU {n['gpu_name'] or 'none'} x{n['gpu_count'] or 0} "
-        f"({n['gpu_vram_mb'] or 0}MB) | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
+        f"Hardware: GPU {_gpu_summary(n)} | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
     )
     s = facts["schedule"]
     console.print(
@@ -313,7 +336,7 @@ def doctor():
     for item, value in (
         ("CPU cores", hardware["cpu_cores"]),
         ("RAM (GB)", hardware["ram_gb"]),
-        ("GPU", f"{hardware['gpu_name'] or 'none'} x{hardware['gpu_count'] or 0}"),
+        ("GPU", _gpu_summary(hardware)),
         ("GPU VRAM (MB)", hardware["gpu_vram_mb"]),
         ("GPU driver", hardware["gpu_driver"] or "unknown"),
     ):
@@ -404,7 +427,7 @@ def stop():
 
 @app.command()
 def status():
-    """Show platform / node / queue / run summary."""
+    """Show a concise platform, node, and run count summary."""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -421,8 +444,8 @@ def status():
     console.print(f"Automatic evaluation: {'on' if cfg.auto_evaluate else 'off'}")
     if node:
         console.print(
-            f"Node: {node.get('hostname')} | GPU: {node.get('gpu_name') or 'none'} x{node.get('gpu_count') or 0} "
-            f"({node.get('gpu_vram_mb') or 0}MB) | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB"
+            f"Node: {node.get('hostname')} | GPU: {_gpu_summary(node)} "
+            f"| CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB"
         )
     runs = store.list_runs()
     counts: dict[str, int] = {}
@@ -435,10 +458,6 @@ def status():
         counts.get(s.value, 0) for s in QUEUED_STATUSES
     ):
         console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
-    for r in runs[-10:]:
-        extra = f" progress={_progress_display(r)}" if r.get("progress") is not None or r.get("total_samples") is not None else ""
-        reason = f" [dim]({r.get('wait_reason')})[/dim]" if r.get("wait_reason") else ""
-        console.print(f"  {r['run_id']} {r['project']}/{r['version']} {_pretty_status(r['status'])}{extra}{reason}")
     store.close()
 
 
