@@ -77,15 +77,24 @@ class TestCLI(PlatformTestCase):
         stored = store.get_run(run_id)
         self.assertEqual(stored["description"], "测试缓存何时进入睡眠，并比较第 8、16 层的信号。")
         self.assertEqual(stored["total_samples"], 128)
-        store.update_run(run_id, progress=8)
+        store.update_run(run_id, progress=8, allocated_gpu_ids="[0]")
         store.close()
         detail = self.run_cli("run", "show", run_id).stdout
         self.assertIn("description: 测试缓存何时进入睡眠", detail)
         self.assertIn("total_samples: 128", detail)
         self.assertIn("remaining_samples: 120", detail)
+        self.assertIn("allocated_gpu_ids: [0]", detail)
         with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
             listing = self.run_cli("runs").stdout
         self.assertIn("8.0/128", listing)
+        self.assertIn("测试缓存何时进入睡眠", listing)
+        self.assertIn("[0]", listing)
+        self.assertNotIn("project/version", listing)
+        self.assertNotIn("experiment", listing)
+        rows = json.loads(self.run_cli("runs", "--json").stdout)["runs"]
+        self.assertEqual(rows[0]["description"], "测试缓存何时进入睡眠，并比较第 8、16 层的信号。")
+        self.assertEqual(rows[0]["total_samples"], 128)
+        self.assertEqual(rows[0]["allocated_gpu_ids"], [0])
 
     def test_new_submission_requires_description_and_sample_total(self):
         self.create_project()
@@ -119,33 +128,32 @@ class TestCLI(PlatformTestCase):
         self.assertIn("started_at: 2026-10-09 16:33:22", detail)
         self.assertIn("finished_at: 2026-10-09 16:33:33", detail)
         self.assertIn("progress: 64.0", detail)
-        with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
-            listing = self.run_cli("runs", "--project", "p1").stdout
-        self.assertIn("2026-10-09 16:33:21", listing)
+        rows = json.loads(self.run_cli("runs", "--project", "p1", "--json").stdout)["runs"]
+        self.assertEqual(rows[0]["submitted_at"], "2026-10-09T08:33:21+00:00")
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn(run_id, narrow)
-        self.assertIn("2026-10-09 16:33:21", narrow)
-        self.assertIn("progress", narrow)
-        self.assertIn("p1/v1", narrow)
-        self.assertIn("toy", narrow)
-        self.assertIn("64.0", narrow)
-        self.assertNotIn("2026-10-0…", narrow)
+        self.assertIn("samples", narrow)
+        self.assertIn("64.0/40", narrow)
+        self.assertNotIn("project/version", narrow)
+        self.assertNotIn("experiment", narrow)
         self.assertIn("┌", narrow)
         self.assertIn("├", narrow)
         self.assertIn("└", narrow)
         self.assertTrue(all(len(line) <= 80 for line in narrow.splitlines()))
 
-    def test_narrow_runs_distinguish_experiments_in_same_project_version(self):
+    def test_narrow_runs_show_distinct_descriptions_and_gpu_ids(self):
         self.create_project()
         first = self.submit()
-        config = self.write_config(name="second")
+        long_description = "比较后段第 31 层的缓存休眠信号，并测试不同唤醒条件下的全部样本表现。"
+        config = self.write_config(name="second", **{"experiment.description": long_description})
         self.run_cli("submit", "p1", "v1", "--config", str(config))
         store = self.store()
         run_ids = [row["run_id"] for row in store.list_runs(project="p1", version="v1")]
         second = next(run_id for run_id in run_ids if run_id != first)
-        store.update_run(first, experiment_name="dkv_corrected_midlate8_smoke", progress=64.0)
-        store.update_run(second, experiment_name="dkv_corrected_last31_smoke", submitted_at="2026-10-09T08:33:21+00:00")
+        store.update_run(first, description="比较中段第 8 层的缓存休眠信号。", progress=64.0,
+                         allocated_gpu_ids="[0]")
+        store.update_run(second, submitted_at="2026-10-09T08:33:21+00:00")
         store.close()
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
@@ -153,13 +161,29 @@ class TestCLI(PlatformTestCase):
         self.assertIn(second, narrow)
         self.assertIn("64.0", narrow)
         self.assertIn("—", narrow)
-        self.assertIn("dkv_corrected_midlate8_smoke", narrow)
-        self.assertIn("dkv_corrected_last31_smoke", narrow)
-        self.assertEqual(narrow.count("p1/v1"), 1)
-        self.assertIn("2026-10-09 16:33:21", narrow)
-        self.assertLess(len(narrow.splitlines()), 10)
+        self.assertIn("比较中段第 8 层", narrow)
+        self.assertIn("比较后段第 31 层", narrow)
+        self.assertIn("…", narrow)
+        self.assertIn("[0]", narrow)
+        self.assertNotIn("p1/v1", narrow)
+        self.assertLess(len(narrow.splitlines()), 8)
         self.assertIn("│" + first, narrow)
         self.assertIn("│" + second, narrow)
+        self.assertEqual(json.loads(self.run_cli("runs", "--json").stdout)["runs"][0]["description"], long_description)
+
+    def test_historical_run_shows_missing_metadata(self):
+        self.create_project()
+        run_id = self.submit()
+        store = self.store()
+        store.update_run(run_id, description=None, total_samples=None, progress=32)
+        store.close()
+        listing = self.run_cli("runs").stdout
+        self.assertIn("32.0/—", listing)
+        self.assertIn("│—", listing)
+        detail = self.run_cli("run", "show", run_id).stdout
+        self.assertIn("description: —", detail)
+        self.assertIn("total_samples: —", detail)
+        self.assertIn("allocated_gpu_ids: —", detail)
 
     def test_status_uses_live_hardware_and_flags_dead_scheduler(self):
         self.create_project()

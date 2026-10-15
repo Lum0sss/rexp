@@ -136,7 +136,24 @@ def _progress_display(run: dict) -> str:
     progress = run.get("progress")
     total = run.get("total_samples")
     value = "—" if progress is None else str(progress)
-    return f"{value}/{total}" if total is not None else value
+    return f"{value}/{total if total is not None else '—'}"
+
+
+def _allocated_gpu_ids(run: dict) -> list[int] | None:
+    value = run.get("allocated_gpu_ids")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value if isinstance(value, list) and all(isinstance(item, int) for item in value) else None
+
+
+def _gpu_ids_display(run: dict) -> str:
+    ids = _allocated_gpu_ids(run)
+    return json.dumps(ids, separators=(",", ":")) if ids else "—"
 
 
 def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
@@ -1009,54 +1026,45 @@ def queue():
 def runs(
     project: Optional[str] = typer.Option(None, "--project"),
     status_filter: Optional[str] = typer.Option(None, "--status"),
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable run records."),
 ):
     """List runs."""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
     rows = store.list_runs(project=project, status=status_filter)
-    display_tz = load_platform_config(paths).timezone
-    if console.width < 150:
-        table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0)
-        table.add_column("run_id", no_wrap=True)
-        table.add_column("experiment", min_width=29, overflow="fold")
-        table.add_column("status", max_width=12, overflow="fold")
-        table.add_column("progress", no_wrap=True)
-        table.add_column("submitted", width=19, no_wrap=True)
-        previous_group = None
-        for r in rows:
-            group = f"{r['project']}/{r['version']}"
-            if group != previous_group:
-                if previous_group is not None:
-                    table.add_section()
-                table.add_row("", Text(group, style="bold cyan"), "", "", "", end_section=True)
-                previous_group = group
-            progress = _progress_display(r)
-            table.add_row(
-                r["run_id"],
-                Text(r["experiment_name"] or "(unnamed)"),
-                _pretty_status(r["status"]),
-                progress,
-                _display_timestamp(r.get("submitted_at"), display_tz),
-            )
-        console.print(table)
-    else:
-        table = Table(title="Runs")
-        columns = ("run_id", "project/version", "experiment", "status", "progress", "env", "submitted")
-        for col in columns:
-            table.add_column(col, no_wrap=col in {"run_id", "submitted"})
-        for r in rows:
-            display = {
-                "run_id": r["run_id"],
-                "project/version": f"{r['project']}/{r['version']}",
-                "experiment": r["experiment_name"] or "",
-                "status": _pretty_status(r["status"]),
-                "progress": _progress_display(r),
-                "env": r.get("environment") or "default",
-                "submitted": _display_timestamp(r.get("submitted_at"), display_tz),
-            }
-            table.add_row(*(display[col] for col in columns))
-        console.print(table)
+    if json_output:
+        payload = {"schema_version": 1, "runs": [{
+            "run_id": r["run_id"],
+            "project": r["project"],
+            "version": r["version"],
+            "experiment_name": r.get("experiment_name"),
+            "description": r.get("description"),
+            "status": r["status"],
+            "progress": r.get("progress"),
+            "total_samples": r.get("total_samples"),
+            "allocated_gpu_ids": _allocated_gpu_ids(r),
+            "environment": r.get("environment"),
+            "submitted_at": r.get("submitted_at"),
+        } for r in rows]}
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        store.close()
+        return
+    table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0, expand=True)
+    table.add_column("run_id", no_wrap=True)
+    table.add_column("desc", min_width=12, max_width=72, no_wrap=True, overflow="ellipsis", ratio=1)
+    table.add_column("GPU", no_wrap=True, max_width=9, overflow="ellipsis")
+    table.add_column("status", no_wrap=True, max_width=20, overflow="ellipsis")
+    table.add_column("samples", no_wrap=True, max_width=20, overflow="ellipsis")
+    for r in rows:
+        table.add_row(
+            r["run_id"],
+            Text(" ".join((r.get("description") or "—").split())),
+            Text(_gpu_ids_display(r)),
+            _pretty_status(r["status"]),
+            _progress_display(r),
+        )
+    console.print(table)
     store.close()
 
 
@@ -1079,6 +1087,8 @@ def run_show(run_id: str):
         if r.get(k) is not None:
             value = _display_timestamp(r[k], platform_cfg.timezone) if k in {"submitted_at", "started_at", "finished_at"} else r[k]
             console.print(f"{k}: {value}")
+        elif k in {"description", "total_samples", "allocated_gpu_ids"}:
+            console.print(f"{k}: —")
     if r.get("total_samples") is not None and r.get("progress") is not None:
         console.print(f"remaining_samples: {max(0, r['total_samples'] - r['progress']):g}")
     configured = ExperimentConfig.from_yaml_text(r["config_snapshot"])

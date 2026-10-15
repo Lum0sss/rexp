@@ -160,8 +160,8 @@ ctx 提供：
 - `total_samples:` 是必填的预计样本总数，直接写在 `experiment:` 下，须为正整数。
   提交前从数据集或实验设计核对；代码里的循环样本数要与其一致。实验脚本每处理
   完一条样本就调用 `ctx.checkpoint(已完成样本数, payload)`，平台才能在
-  `lab runs` 中显示“已完成/总数”，并在详情中显示预计剩余数。旧实验缺这两项
-  时仍可查看，但新提交会被拒绝；不要用扩散步数或训练 step 冒充样本数。
+  `lab runs` 中显示“已完成/总数”，并在详情中显示预计剩余数。旧实验缺这两项时
+  仍可查看，缺失值显示 `—`；新提交缺失则会被拒绝。不要用扩散步数或训练 step 冒充样本数。
 - `environment:` 选择节点上的实验环境（见 §0 事实），省略则用 `default`。
 - 项目依赖放在 `requirements.txt`；用 `lab project deps check <project> <version>
   --environment <name>` 检查。安装需明确选择已注册环境，并使用检查结果的 SHA-256
