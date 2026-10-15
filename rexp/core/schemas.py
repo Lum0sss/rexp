@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from rexp.core.states import ExperimentStatus
 
@@ -72,6 +72,8 @@ class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str
+    description: Optional[str] = Field(default=None, max_length=500)
+    total_samples: Optional[int] = Field(default=None, ge=1, strict=True)
     version: int = 1
     seed: int = 42
     domain: list[str] = Field(default_factory=list)
@@ -86,6 +88,19 @@ class ExperimentConfig(BaseModel):
     save: SaveConfig = Field(default_factory=SaveConfig)
     evaluation: list[str] = Field(default_factory=list)
     analysis: list[str] = Field(default_factory=list)
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return " ".join(value.split()) or None
+
+    def require_submission_metadata(self) -> None:
+        if not self.description:
+            raise ValueError("experiment.description is required; briefly state what this run tests")
+        if self.total_samples is None:
+            raise ValueError("experiment.total_samples is required; enter the planned number of samples")
 
     @classmethod
     def from_yaml_text(cls, text: str) -> "ExperimentConfig":
@@ -150,6 +165,8 @@ class RunRecord(BaseModel):
     project: str
     version: str
     experiment_name: str = ""
+    description: Optional[str] = None
+    total_samples: Optional[int] = None
     status: ExperimentStatus = ExperimentStatus.PENDING
     target_node: str = "auto"
     environment: Optional[str] = None

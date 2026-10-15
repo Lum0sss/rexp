@@ -42,6 +42,11 @@ Handfree 插件通过 SSH 调用被控端命令。
   experiment / evaluation / analysis / configs / tests / README.md。
 - **Run**：一次具体运行，目录 `runs/<project>/<version>/run_XXX/`，含 metadata / logs / checkpoints /
   artifacts / evaluation / analysis。失败重试创建新 run（run_001 不覆盖）。
+  新提交的实验配置必须带简短 `description` 和正整数 `total_samples`；服务端将二者
+  随配置快照写入 SQLite run 记录。`progress` 由实验脚本按已处理样本数更新，
+  CLI/Web 可显示已处理、预计总数和预计剩余。旧库自动增加这两列，历史 run
+  留空，不根据旧进度或项目名猜测。无替换配置的 retry 继承原元数据；使用新配置
+  的 retry 重新校验并保存新元数据。
 - **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与 schedule（如 latest_run_time 23:00）。
 - **Environment**：Node 上的 Python 执行环境（conda env 或显式 python 路径）。实验通过
   `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。

@@ -24,21 +24,25 @@ class Experiment:
         ctx.logger.info("loaded %s from %s", provider, self.config.model.checkpoint)
 
     def run(self, ctx):
+        self._loop(ctx, start=0)
+
+    def _loop(self, ctx, start):
         steps = int(self.config.generation.get("steps", 20))
+        samples = int(self.config.total_samples or 1)
         layers = self.config.save.kv.layers or [0]
         mode = self.config.save.kv.mode
-        for step in range(steps):
+        for sample in range(start, samples):
             ctx.heartbeat()
-            # TODO: sample batch, capture KV at selected layers/steps/tokens
-            # and save with ctx.artifact(...) according to save.kv (none/summary/selected/full).
-            ctx.checkpoint(step + 1, {"step": step + 1, "steps": steps, "mode": mode})
-            ctx.artifact(f"kv_step_{step:03d}.json", {"step": step + 1, "layers": layers, "mode": mode})
+            # TODO: process one sample and capture KV at selected layers/steps/tokens,
+            # then save according to save.kv (none/summary/selected/full).
+            ctx.checkpoint(sample + 1, {"sample": sample + 1, "steps": steps, "mode": mode})
+            ctx.artifact(f"kv_sample_{sample:03d}.json", {"sample": sample + 1, "steps": steps, "layers": layers, "mode": mode})
         ctx.logger.info("KV staleness demo completed (skeleton)")
 
     def resume(self, ctx, checkpoint):
         start = int(checkpoint.get("progress", 0))
-        ctx.logger.info("resuming KV demo from step %s", start)
-        self.run(ctx)
+        ctx.logger.info("resuming KV demo from sample %s", start)
+        self._loop(ctx, start=start)
 
     def finalize(self, ctx):
         ctx.artifact("final.json", {"project": "{{project}}", "version": "{{version}}"})

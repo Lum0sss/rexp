@@ -1,5 +1,7 @@
 experiment:
   name: kv_staleness
+  description: 用一条样本和少量扩散步检查指定层的 KV 状态采集链路。
+  total_samples: 1
   version: 1
   seed: 42
   domain: [dlm, kv-cache]

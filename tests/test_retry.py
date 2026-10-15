@@ -51,10 +51,15 @@ class TestRetry(PlatformTestCase):
         self.create_project()
         cfg = self.write_config("p1", "v1", "smoke", **{"experiment.environment": "some-env"})
         self.submit(config_path=cfg)
-        ok_cfg = self.write_config("p1", "v1", "ok")
+        ok_cfg = self.write_config("p1", "v1", "ok", **{
+            "experiment.description": "使用新环境验证修复后的缓存休眠信号。",
+            "experiment.total_samples": 72,
+        })
         self.run_cli("run", "retry", "run_001", "--config", str(ok_cfg))
         store = self.store()
         new_run = store.get_run("run_002")
         store.close()
         self.assertIsNone(new_run["environment"])
+        self.assertEqual(new_run["description"], "使用新环境验证修复后的缓存休眠信号。")
+        self.assertEqual(new_run["total_samples"], 72)
 

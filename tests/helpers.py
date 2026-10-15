@@ -93,6 +93,7 @@ class PlatformTestCase(unittest.TestCase):
         cfg = {
             "experiment": {
                 "name": "toy",
+                "description": "验证测试实验的逐样本执行与进度记录。",
                 "version": 1,
                 "seed": 42,
                 "domain": ["demo"],
@@ -118,6 +119,8 @@ class PlatformTestCase(unittest.TestCase):
 
         for dotted, value in overrides.items():
             deep_set(cfg, dotted, value)
+        if "experiment.total_samples" not in overrides:
+            cfg["experiment"]["total_samples"] = cfg["experiment"]["generation"]["total_samples"]
         path = self.root / "research" / project / version / "configs" / f"{name}.yaml"
         path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
         return path

@@ -108,6 +108,7 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
     if not config_file.exists():
         raise FileNotFoundError(f"Config not found: {config_file}")
     cfg = ExperimentConfig.from_yaml_text(config_file.read_text(encoding="utf-8"))
+    cfg.require_submission_metadata()
     store = StateStore(paths)
     try:
         run_id = store.next_run_id(project, version)
@@ -117,6 +118,8 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
             "project": project,
             "version": version,
             "experiment_name": cfg.name,
+            "description": cfg.description,
+            "total_samples": cfg.total_samples,
             "status": ExperimentStatus.PENDING.value,
             "target_node": cfg.target.node,
             "environment": cfg.environment,
@@ -219,7 +222,9 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             config_file = Path(config_path).expanduser().resolve()
             if not config_file.exists():
                 raise FileNotFoundError(f"Config not found: {config_file}")
-            snapshot = ExperimentConfig.from_yaml_text(config_file.read_text(encoding="utf-8")).to_yaml_text()
+            replacement = ExperimentConfig.from_yaml_text(config_file.read_text(encoding="utf-8"))
+            replacement.require_submission_metadata()
+            snapshot = replacement.to_yaml_text()
         new_cfg = ExperimentConfig.from_yaml_text(snapshot)
         new_id = store.next_run_id(old["project"], old["version"])
         rec = {
@@ -243,6 +248,8 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             "resume_requested": 0,
             "config_snapshot": snapshot,
             "experiment_name": new_cfg.name,
+            "description": new_cfg.description,
+            "total_samples": new_cfg.total_samples,
             "environment": new_cfg.environment,
             "target_node": new_cfg.target.node,
             "seed": new_cfg.seed,

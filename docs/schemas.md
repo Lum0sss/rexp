@@ -111,6 +111,8 @@ environments:
 
 ```yaml
 experiment:
+  description: "测试缓存进入休眠的时机，比较第 8/16/24 层的状态信号。"
+  total_samples: 1000            # 预计处理的样本数；与进度计数单位一致
   name: kv_temporal_locality
   version: 1
   seed: 42
@@ -130,7 +132,6 @@ experiment:
     steps: 20
     batch_size: 1
     max_length: 512
-    total_samples: 1000          # 自定义字段，实验代码自己读
   checkpoint:
     enabled: true
     interval_samples: 10
@@ -145,10 +146,14 @@ experiment:
 ```
 
 `experiment:` 顶层键存在时自动解包；字段允许 extra，实验代码通过 `config.generation` 等读自定义项。
+新提交必须提供非空 `description`（最多 500 字符）和正整数 `total_samples`；
+它们分别描述本次运行的目的及预计样本数。脚本的 `ctx.checkpoint(progress, ...)`
+应以已处理样本数为 `progress`，才能显示准确的剩余数。旧配置快照仍可读取，
+缺失字段的历史 run 保持为空，不推测其样本数。
 
 ## Run 记录（SQLite runs 表）
 
-run_id / project / version / experiment_name / status / target_node / environment / seed /
+run_id / project / version / experiment_name / description / total_samples / status / target_node / environment / seed /
 config_snapshot / resources(JSON) / submitted_at / started_at / finished_at / pid / exit_code /
 error_message / wait_reason / git_commit / prev_run_id / progress / checkpoint_meta /
 heartbeat_at / python_executable / evaluation_results / resume_requested。

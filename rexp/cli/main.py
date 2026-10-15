@@ -131,6 +131,13 @@ def _display_timestamp(value: str | None, timezone_name: str) -> str:
     return timestamp.astimezone(display_tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _progress_display(run: dict) -> str:
+    progress = run.get("progress")
+    total = run.get("total_samples")
+    value = "—" if progress is None else str(progress)
+    return f"{value}/{total}" if total is not None else value
+
+
 def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
     """Read the real scheduler state without rewriting its persisted record."""
     recorded = state.get("status") or PlatformStatus.OFF.value
@@ -429,7 +436,7 @@ def status():
     ):
         console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
     for r in runs[-10:]:
-        extra = f" progress={r.get('progress')}" if r.get("progress") is not None else ""
+        extra = f" progress={_progress_display(r)}" if r.get("progress") is not None or r.get("total_samples") is not None else ""
         reason = f" [dim]({r.get('wait_reason')})[/dim]" if r.get("wait_reason") else ""
         console.print(f"  {r['run_id']} {r['project']}/{r['version']} {_pretty_status(r['status'])}{extra}{reason}")
     store.close()
@@ -1005,7 +1012,7 @@ def runs(
                     table.add_section()
                 table.add_row("", Text(group, style="bold cyan"), "", "", "", end_section=True)
                 previous_group = group
-            progress = "—" if r.get("progress") is None else str(r["progress"])
+            progress = _progress_display(r)
             table.add_row(
                 r["run_id"],
                 Text(r["experiment_name"] or "(unnamed)"),
@@ -1025,7 +1032,7 @@ def runs(
                 "project/version": f"{r['project']}/{r['version']}",
                 "experiment": r["experiment_name"] or "",
                 "status": _pretty_status(r["status"]),
-                "progress": "" if r.get("progress") is None else str(r["progress"]),
+                "progress": _progress_display(r),
                 "env": r.get("environment") or "default",
                 "submitted": _display_timestamp(r.get("submitted_at"), display_tz),
             }
@@ -1046,13 +1053,15 @@ def run_show(run_id: str):
         raise typer.Exit(1)
     platform_cfg = load_platform_config(paths)
     for k in (
-        "run_id", "project", "version", "experiment_name", "status", "target_node",
-        "environment", "allocated_gpu_ids", "seed", "progress", "pid", "python_executable", "submitted_at",
+        "run_id", "project", "version", "experiment_name", "description", "status", "target_node",
+        "environment", "allocated_gpu_ids", "seed", "progress", "total_samples", "pid", "python_executable", "submitted_at",
         "started_at", "finished_at", "error_message", "wait_reason", "git_commit", "prev_run_id",
     ):
         if r.get(k) is not None:
             value = _display_timestamp(r[k], platform_cfg.timezone) if k in {"submitted_at", "started_at", "finished_at"} else r[k]
             console.print(f"{k}: {value}")
+    if r.get("total_samples") is not None and r.get("progress") is not None:
+        console.print(f"remaining_samples: {max(0, r['total_samples'] - r['progress']):g}")
     configured = ExperimentConfig.from_yaml_text(r["config_snapshot"])
     if not configured.evaluation:
         evaluation_state = "not configured"
@@ -1160,7 +1169,9 @@ def retry(
             console.print(f"[red]Config not found: {p}[/red]")
             raise typer.Exit(1)
         try:
-            snapshot = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8")).to_yaml_text()
+            replacement = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8"))
+            replacement.require_submission_metadata()
+            snapshot = replacement.to_yaml_text()
         except Exception as exc:
             console.print(f"[red]Invalid config: {p}[/red]")
             console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
@@ -1188,6 +1199,8 @@ def retry(
         "resume_requested": 0,
         "config_snapshot": snapshot,
         "experiment_name": new_cfg.name,
+        "description": new_cfg.description,
+        "total_samples": new_cfg.total_samples,
         "environment": new_cfg.environment,
         "target_node": new_cfg.target.node,
         "seed": new_cfg.seed,

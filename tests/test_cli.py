@@ -47,6 +47,41 @@ class TestCLI(PlatformTestCase):
         self.assertIn("PENDING", r.stdout)
         self.assertIn("Automatic evaluation: on", r.stdout)
 
+    def test_run_metadata_is_saved_and_progress_shows_planned_samples(self):
+        self.create_project()
+        config = self.write_config(
+            **{"experiment.description": "测试缓存何时进入睡眠，并比较第 8、16 层的信号。",
+               "experiment.total_samples": 128},
+        )
+        run_id = self.submit(config_path=config)
+        store = self.store()
+        stored = store.get_run(run_id)
+        self.assertEqual(stored["description"], "测试缓存何时进入睡眠，并比较第 8、16 层的信号。")
+        self.assertEqual(stored["total_samples"], 128)
+        store.update_run(run_id, progress=8)
+        store.close()
+        detail = self.run_cli("run", "show", run_id).stdout
+        self.assertIn("description: 测试缓存何时进入睡眠", detail)
+        self.assertIn("total_samples: 128", detail)
+        self.assertIn("remaining_samples: 120", detail)
+        with mock.patch.dict(os.environ, {"COLUMNS": "180"}):
+            listing = self.run_cli("runs").stdout
+        self.assertIn("8.0/128", listing)
+
+    def test_new_submission_requires_description_and_sample_total(self):
+        self.create_project()
+        missing_description = self.write_config(name="no-description", **{"experiment.description": "  "})
+        response = self.run_cli("submit", "p1", "v1", "--config", str(missing_description), check=False)
+        self.assertNotEqual(response.returncode, 0)
+        self.assertIn("experiment.description is required", response.stdout)
+        missing_total = self.write_config(name="no-total", **{"experiment.total_samples": None})
+        response = self.run_cli("submit", "p1", "v1", "--config", str(missing_total), check=False)
+        self.assertNotEqual(response.returncode, 0)
+        self.assertIn("experiment.total_samples is", response.stdout)
+        store = self.store()
+        self.assertEqual(store.list_runs(), [])
+        store.close()
+
     def test_run_times_use_configured_timezone_without_rewriting_storage(self):
         self.create_project()
         run_id = self.submit()

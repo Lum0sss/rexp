@@ -105,15 +105,17 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   显式安装检查过的依赖；调度器必须已停止，目标不能是平台 Python。结果记在
   `PLATFORM_ROOT/.platform/dependency-installs/`。Handfree 可通过普通 SSH 命令调用。
 - `lab submit <project> <version> --config <yaml>`：校验并提交实验，生成新 run（PENDING）。
+  每份新配置必须含 `experiment.description`（简述目的、信号和设置）及
+  `experiment.total_samples`（正整数，预计样本数）；缺失时提交失败。
   注意：先 `project create`。省略 `environment:` 且未注册 `default` 时会提示该 run 将使用平台 Python；
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
   不能包含路径分隔符；项目文件上传不得越出项目目录。
 - `lab queue`：排队中的实验；调度器未运行时会提示队列无法自行启动。
-- `lab runs [--project X] [--status S]`：运行记录列表，时间按平台配置时区显示；窄终端按项目版本分组，用有边框的紧凑表格显示任务号、实验名称、状态、进度和时间；仅过长的名称换行，无进度显示 —。
+- `lab runs [--project X] [--status S]`：运行记录列表，时间按平台配置时区显示；窄终端按项目版本分组，用有边框的紧凑表格显示任务号、实验名称、状态、进度和时间。新 run 的进度为“已处理/预计总样本数”；尚未开始显示“—/总数”。
 
 ### 运行管理
 
-- `lab run show <run_id>`：run 详情、分配的 GPU 编号、评测登记状态以及日志和产物目录。
+- `lab run show <run_id>`：run 详情、实验说明、预计总样本数与剩余数、分配的 GPU 编号、评测登记状态以及日志和产物目录。
   人类命令显示的时间按 `configs/platform.yaml` 的时区转换，格式为 `YYYY-MM-DD HH:MM:SS`；数据库与机器可读记录仍保留 UTC。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
 - `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。

@@ -18,7 +18,7 @@ class Experiment:
     def __init__(self, config, ctx):
         self.config = config
         self.ctx = ctx
-        self.total = int(config.generation.get("total_samples", 50))
+        self.total = int(config.total_samples or config.generation.get("total_samples", 50))
         self.sleep = float(config.generation.get("sleep_seconds", 0.02))
         self.fail_after = config.generation.get("fail_after")  # optional failure injection
 

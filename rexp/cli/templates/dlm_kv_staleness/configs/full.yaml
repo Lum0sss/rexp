@@ -1,5 +1,7 @@
 experiment:
   name: kv_staleness
+  description: 对 100 条样本记录选定层的 KV 状态，检查随扩散步变化的规律。
+  total_samples: 100
   version: 1
   seed: 42
   domain: [dlm, kv-cache]

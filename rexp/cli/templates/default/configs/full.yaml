@@ -1,5 +1,7 @@
 experiment:
   name: toy
+  description: 用完整样本量验证实验运行、断点恢复和结果保存。
+  total_samples: 1000
   version: 1
   seed: 42
   domain: [demo]
@@ -12,7 +14,6 @@ experiment:
     ram_gb: 2
     estimated_minutes: 10
   generation:
-    total_samples: 1000
     sleep_seconds: 0.005
   checkpoint:
     enabled: true

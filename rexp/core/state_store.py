@@ -18,7 +18,7 @@ def now_iso() -> str:
 
 
 RUNS_COLUMNS = [
-    "run_id", "project", "version", "experiment_name", "status", "target_node",
+    "run_id", "project", "version", "experiment_name", "description", "total_samples", "status", "target_node",
     "environment", "seed", "config_snapshot", "resources", "submitted_at",
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
@@ -58,6 +58,8 @@ class StateStore:
                     project TEXT NOT NULL,
                     version TEXT NOT NULL,
                     experiment_name TEXT,
+                    description TEXT,
+                    total_samples INTEGER,
                     status TEXT NOT NULL,
                     target_node TEXT DEFAULT 'auto',
                     environment TEXT,
@@ -119,6 +121,10 @@ class StateStore:
             if "gpu_devices" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_devices TEXT")
             run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "description" not in run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN description TEXT")
+            if "total_samples" not in run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN total_samples INTEGER")
             if "allocated_gpu_ids" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN allocated_gpu_ids TEXT")
             self._conn.commit()
