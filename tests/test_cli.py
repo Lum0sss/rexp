@@ -173,6 +173,10 @@ class TestCLI(PlatformTestCase):
         self.assertIn("│" + first, narrow)
         self.assertIn("│" + second, narrow)
         self.assertEqual(json.loads(self.run_cli("runs", "--json").stdout)["runs"][0]["description"], long_description)
+        with mock.patch.dict(os.environ, {"COLUMNS": "160"}):
+            wide = self.run_cli("runs", "--project", "p1").stdout
+        self.assertIn("…", wide)
+        self.assertTrue(all(len(line) < 110 for line in wide.splitlines()))
 
     def test_historical_run_shows_missing_metadata(self):
         self.create_project()

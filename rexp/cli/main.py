@@ -1052,9 +1052,9 @@ def runs(
         sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         store.close()
         return
-    table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0, expand=True)
+    table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0)
     table.add_column("run_id", no_wrap=True)
-    table.add_column("desc", min_width=12, max_width=72, no_wrap=True, overflow="ellipsis", ratio=1)
+    table.add_column("desc", min_width=12, max_width=28, no_wrap=True, overflow="ellipsis")
     table.add_column("GPU", no_wrap=True, max_width=9, overflow="ellipsis")
     table.add_column("status", no_wrap=True, max_width=20, overflow="ellipsis")
     table.add_column("samples", no_wrap=True, max_width=20, overflow="ellipsis")
