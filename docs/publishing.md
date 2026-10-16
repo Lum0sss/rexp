@@ -26,3 +26,7 @@ lab init --root /绝对路径/平台根目录 --yes
 ## 自动发布
 
 GitHub Actions 的 `publish.yml` 构建并发布一个服务端包。手动运行 workflow 时选择 TestPyPI 或正式 PyPI；打 `v*` 标签时发布到正式 PyPI。服务端版本在根目录 `pyproject.toml` 与 `rexp/version.py` 同步更新。发布前运行 `python -m unittest discover -s tests`，并在 Linux 上验证安装包命令与实验环境。
+
+## 0.1.56
+
+增加按版本获取 skill 的 CLI 和原生 MCP 入口、结构化状态/队列/详情/日志、环境修改保护、断点恢复说明与英文 CLI 提示；移除未使用的 project create --domain。保持 rexp-server 项目名与既有 runs JSON。
