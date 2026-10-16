@@ -22,7 +22,7 @@ from rich.text import Text
 
 from rexp.server.analysis import run_analysis
 from rexp.server.services import (
-    doctor_info, env_list, node_info as service_node_info, platform_facts, submit_run,
+    doctor_info, env_list, env_show, node_info as service_node_info, platform_facts, submit_run,
 )
 from rexp.core.config import (
     init_platform,
@@ -234,8 +234,8 @@ def _environment_table(environments: list[dict]) -> Table:
             env["name"],
             env.get("conda_env") or "",
             env.get("python_version") or "unknown",
-            env.get("torch") or "not installed",
-            env.get("cuda") or "none",
+            env.get("torch") or ("unknown" if available is None else "unavailable"),
+            env.get("cuda") or ("unknown" if available is None else "none"),
             "unknown" if available is None else ("yes" if available else "no"),
         )
     return table
@@ -245,8 +245,14 @@ def _print_environment_report(environments: list[dict]) -> None:
     console.print(_environment_table(environments))
     for env in environments:
         console.print(f"  {env['name']} interpreter: {env.get('python') or 'unresolved'}")
-        if env.get("description"):
-            console.print(f"  {env['name']} description: {env['description']}")
+        console.print(f"  {env['name']} description: {env.get('description') or '—'}", markup=False)
+        versions = env.get("key_packages")
+        summary = (", ".join(f"{k}={v}" for k, v in (versions or {}).items())
+                   or ("none of the tracked packages installed" if versions is not None else "unknown"))
+        console.print(f"  {env['name']} packages: {summary}", markup=False)
+        console.print(f"  {env['name']} detected: {env.get('detected_at') or '—'}", markup=False)
+        if env.get("package_inventory_error"):
+            console.print(f"  {env['name']} probe error: {env['package_inventory_error']}", markup=False)
 
 
 def _print_default_env_note(default: Optional[dict]) -> None:
@@ -499,7 +505,7 @@ def node_env_add(
     name: str,
     conda_env: Optional[str] = typer.Option(None, "--conda-env", help="conda env name"),
     python: Optional[str] = typer.Option(None, "--python", help="explicit python executable"),
-    description: Optional[str] = typer.Option(None, "--description"),
+    description: Optional[str] = typer.Option(None, "--description", help="Purpose, suitable workloads and known restrictions"),
 ):
     """Register an experiment environment on this node."""
     if not conda_env and not python:
@@ -508,6 +514,16 @@ def node_env_add(
     paths = _paths()
     _require_initialized(paths)
     node_cfg = load_nodes_config(paths)
+    if description is not None:
+        description = description.strip()
+        if not description:
+            console.print("[red]Description must not be blank.[/red]")
+            raise typer.Exit(1)
+    previous = node_cfg.environments.get(name)
+    if description is None and previous and previous.conda_env == conda_env and (
+        python is None or previous.python == python
+    ):
+        description = previous.description
     env = NodeEnvironment(name=name, conda_env=conda_env, python=python, description=description)
     if conda_env and not python:
         from rexp.server.scheduler import resolve_conda_python
@@ -529,14 +545,69 @@ def node_env_add(
     store = _store(paths)
     store.delete_env_cache(name)
     store.close()
+    if not description:
+        console.print("[yellow]No environment description. Add its purpose and restrictions with `lab node env update NAME --description TEXT`.[/yellow]")
 
 
 @env_app.command("list")
-def node_env_list():
+def node_env_list(
+    json_output: bool = typer.Option(False, "--json", help="Machine-readable environment purposes and version summaries"),
+):
     """List registered environments; probe them live when the cache is missing/stale."""
     paths = _paths()
     _require_initialized(paths)
-    _print_environment_report(env_list(paths))
+    environments = env_list(paths)
+    if json_output:
+        sys.stdout.write(json.dumps(environments, ensure_ascii=False, indent=2) + "\n")
+    else:
+        _print_environment_report(environments)
+
+
+@env_app.command("show")
+def node_env_show(
+    name: str,
+    json_output: bool = typer.Option(False, "--json"),
+    refresh: bool = typer.Option(False, "--refresh", help="Wait for a fresh probe of this environment"),
+):
+    """Show environment purpose and all installed package versions."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        info = env_show(paths, name, refresh=refresh)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        sys.stdout.write(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+    else:
+        _print_environment_report([info])
+        table = Table(title="Installed packages")
+        table.add_column("Package")
+        table.add_column("Version")
+        for package, version in sorted((info.get("packages") or {}).items(), key=lambda item: item[0].lower()):
+            table.add_row(Text(package), Text(version))
+        if info.get("packages"):
+            console.print(table)
+
+
+@env_app.command("update")
+def node_env_update(
+    name: str,
+    description: str = typer.Option(..., "--description", help="Purpose, suitable workloads and known restrictions"),
+):
+    """Update the introduction without changing the interpreter or its packages."""
+    paths = _paths()
+    _require_initialized(paths)
+    node_cfg = load_nodes_config(paths)
+    if name not in node_cfg.environments:
+        console.print(f"Environment '{name}' is not registered.", markup=False)
+        raise typer.Exit(1)
+    if not description.strip():
+        console.print("[red]Description must not be blank.[/red]")
+        raise typer.Exit(1)
+    node_cfg.environments[name].description = description.strip()
+    save_nodes_config(paths, node_cfg)
+    console.print(f"Environment '{name}' description updated.", markup=False)
 
 
 @env_app.command("remove")

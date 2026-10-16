@@ -97,12 +97,26 @@ schedule:
 environments:
   default:
     conda_env: llm-platform
-    description: 主要实验环境
+    description: 文本模型推理与评测；标准 attention；按项目依赖检查兼容性
   dream-env:
     conda_env: dream
 ```
 
 `conda_env` 与 `python`（显式解释器路径）二选一或都给；`python` 优先。
+`description` 是可选的人工用途说明；Agent 登记新环境时应填写简短中文用途、适用场景和已知限制。
+旧环境缺失为 `null`，终端显示 `—`；`env update` 仅修改此字段。
+
+环境事实（`platform info`、`env list --json`）在 schema 0.2 上兼容增加：
+- `key_packages`：实测常用依赖 `{规范化包名: 版本}` 摘要，含已安装的 torch、transformers、numpy、
+  accelerate、datasets、huggingface-hub、safetensors、peft、bitsandbytes、flash-attn、vllm。
+  `null` 表示尚无可用清单，`{}` 表示清单中无这些包；不能据摘要推断其他包未安装。
+- `detected_at`：最近一次探测尝试时间（UTC ISO），旧数据可能为 `null`。
+- `package_inventory_error`：解释器或包清单探测错误，无错误时为 `null`。
+- `env show --json` 额外提供 `packages` 完整 Python 发行包版本映射，未知时为 `null`。
+
+SQLite `env_cache` 自动增加 `packages`（JSON TEXT）和 `package_inventory_error`（TEXT）两列，
+保留已有记录。实测版本存缓存，不将整份包清单写入 `nodes.yaml`；`--refresh` 同步更新探测。
+Python 包清单不包含 Conda 非 Python 库、驱动或系统依赖，兼容性仍须按项目要求验证。
 `max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
 运行时间在 SQLite 和 `lab runs --json` 中是带偏移的 UTC ISO 时间；
 CLI `lab runs`、`lab run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为

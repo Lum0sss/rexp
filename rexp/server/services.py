@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from packaging.utils import canonicalize_name
+
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.paths import Paths
 from rexp.core.resources import template_root
@@ -52,24 +54,8 @@ def platform_facts(paths: Paths) -> dict:
         for name in node_cfg.environments:
             envprobe.probe_env(store, node_cfg, name, paths)
         det = node_local.detect_local_node(cfg.platform_version)
-        envs = []
-        for name, env in node_cfg.environments.items():
-            cache = store.get_env_cache(name) or {}
-            envs.append(
-                {
-                    "name": name,
-                    "conda_env": env.conda_env,
-                    "python": cache.get("python") or env.python,
-                    "python_version": cache.get("python_version"),
-                    "torch": cache.get("torch"),
-                    "cuda": cache.get("cuda"),
-                    "cuda_available": (
-                        None if cache.get("cuda_available") is None
-                        else bool(cache["cuda_available"])
-                    ),
-                    "description": env.description,
-                }
-            )
+        envs = [_environment_info(name, env, store.get_env_cache(name))
+                for name, env in node_cfg.environments.items()]
         return {
             "schema_version": "0.2",
             "platform_version": __version__,
@@ -353,6 +339,49 @@ def node_info(paths: Paths) -> dict:
     return {"node_id": cfg.node_id, **node_local.public_hardware(det)}
 
 
+_KEY_PACKAGES = (
+    "torch", "transformers", "numpy", "accelerate", "datasets",
+    "huggingface-hub", "safetensors", "peft", "bitsandbytes", "flash-attn", "vllm",
+)
+
+
+def _environment_info(name, env, cache, *, detail=False) -> dict:
+    cache = cache or {}
+    packages = json.loads(cache["packages"]) if cache.get("packages") is not None else None
+    normalized = {canonicalize_name(k): v for k, v in (packages or {}).items()}
+    info = {
+        "name": name, "conda_env": env.conda_env,
+        "python": cache.get("python") or env.python,
+        "python_version": cache.get("python_version"),
+        "torch": cache.get("torch"), "cuda": cache.get("cuda"),
+        "cuda_available": (None if cache.get("cuda_available") is None else bool(cache["cuda_available"])),
+        "description": env.description,
+        "key_packages": ({key: normalized[key] for key in _KEY_PACKAGES if key in normalized}
+                         if packages is not None else None),
+        "detected_at": cache.get("detected_at"),
+        "package_inventory_error": cache.get("package_inventory_error"),
+    }
+    if detail:
+        info["packages"] = packages
+    return info
+
+
+def env_show(paths: Paths, name: str, *, refresh: bool = False) -> dict:
+    """Environment purpose and versions, optionally refreshed synchronously."""
+    node_cfg = load_nodes_config(paths)
+    if name not in node_cfg.environments:
+        raise ValueError(f"Environment '{name}' is not registered")
+    store = StateStore(paths)
+    try:
+        if refresh:
+            envprobe.probe_env_cache_sync(store, node_cfg, name)
+        else:
+            envprobe.probe_env(store, node_cfg, name, paths)
+        return _environment_info(name, node_cfg.environments[name], store.get_env_cache(name), detail=True)
+    finally:
+        store.close()
+
+
 def env_list(paths: Paths) -> list[dict]:
     node_cfg = load_nodes_config(paths)
     store = StateStore(paths)
@@ -360,20 +389,7 @@ def env_list(paths: Paths) -> list[dict]:
         envs = []
         for name, env in node_cfg.environments.items():
             envprobe.probe_env(store, node_cfg, name, paths)
-            cache = store.get_env_cache(name) or {}
-            envs.append({
-                "name": name,
-                "conda_env": env.conda_env,
-                "python": cache.get("python") or env.python,
-                "python_version": cache.get("python_version"),
-                "torch": cache.get("torch"),
-                "cuda": cache.get("cuda"),
-                "cuda_available": (
-                    None if cache.get("cuda_available") is None
-                    else bool(cache["cuda_available"])
-                ),
-                "description": env.description,
-            })
+            envs.append(_environment_info(name, env, store.get_env_cache(name)))
         return envs
     finally:
         store.close()

@@ -41,25 +41,29 @@ def env_cache_stale(store: StateStore, name: str) -> bool:
 
 
 def probe_env_cache_sync(store: StateStore, node_cfg, name: str) -> None:
-    """Blocking probe; used only when no cache exists yet (first-ever call)."""
-    from rexp.core.provenance import environment_snapshot
+    """Blocking probe for the first query or an explicit detail refresh."""
+    from rexp.core.provenance import environment_snapshot, installed_packages
     from rexp.server.scheduler import resolve_env_python
 
     py = resolve_env_python(node_cfg, name)
     if not py:
+        store.set_env_cache(name, package_inventory_error="Could not resolve environment interpreter")
         return
     try:
         info = environment_snapshot(py)
+        inventory = installed_packages(py)
         store.set_env_cache(
             name,
             python=py,
             python_version=info.get("python"),
             torch=info.get("torch"),
             cuda=info.get("cuda"),
-            cuda_available=int(bool(info.get("cuda_available"))),
+            cuda_available=(None if info.get("cuda_available") is None else int(bool(info["cuda_available"]))),
+            packages=inventory.get("packages") if not inventory.get("package_inventory_error") else None,
+            package_inventory_error=inventory.get("package_inventory_error"),
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        store.set_env_cache(name, python=py, package_inventory_error=f"{type(exc).__name__}: {exc}")
 
 
 def ensure_env_cache_async(paths: Paths, node_cfg, name: str) -> bool:
@@ -70,26 +74,9 @@ def ensure_env_cache_async(paths: Paths, node_cfg, name: str) -> bool:
 
     def task() -> None:
         try:
-            from rexp.core.provenance import environment_snapshot
-            from rexp.server.scheduler import resolve_env_python
-
-            py = resolve_env_python(node_cfg, name)
-            if not py:
-                return
-            try:
-                info = environment_snapshot(py)
-            except Exception:
-                return
             store = StateStore(paths)
             try:
-                store.set_env_cache(
-                    name,
-                    python=py,
-                    python_version=info.get("python"),
-                    torch=info.get("torch"),
-                    cuda=info.get("cuda"),
-                    cuda_available=int(bool(info.get("cuda_available"))),
-                )
+                probe_env_cache_sync(store, node_cfg, name)
             finally:
                 store.close()
         finally:

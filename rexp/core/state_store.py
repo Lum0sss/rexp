@@ -127,6 +127,10 @@ class StateStore:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN total_samples INTEGER")
             if "allocated_gpu_ids" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN allocated_gpu_ids TEXT")
+            env_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(env_cache)").fetchall()}
+            for column in ("packages", "package_inventory_error"):
+                if column not in env_cols:
+                    self._conn.execute(f"ALTER TABLE env_cache ADD COLUMN {column} TEXT")
             self._conn.commit()
 
     # ---- helpers -----------------------------------------------------
@@ -365,6 +369,8 @@ class StateStore:
         cuda: Optional[str] = None,
         cuda_available: Optional[int] = None,
         detected_at: Optional[str] = None,
+        packages: Optional[dict[str, str]] = None,
+        package_inventory_error: Optional[str] = None,
     ) -> None:
         fields = {
             "python": python,
@@ -373,6 +379,8 @@ class StateStore:
             "cuda": cuda,
             "cuda_available": cuda_available,
             "detected_at": detected_at or now_iso(),
+            "packages": json.dumps(packages, ensure_ascii=False) if packages is not None else None,
+            "package_inventory_error": package_inventory_error,
         }
         with self._lock:
             row = self._conn.execute("SELECT name FROM env_cache WHERE name = ?", (name,)).fetchone()

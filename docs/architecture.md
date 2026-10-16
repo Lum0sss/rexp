@@ -56,6 +56,11 @@ Handfree 插件通过 SSH 调用被控端命令。
   项目 `requirements.txt` 可先检查、再经显式确认安装到已注册且空闲的实验环境；
   安装审计写入 `PLATFORM_ROOT/.platform/dependency-installs/`。
   每次运行的 `runs/.../metadata/environment.json` 还保存所选解释器当时的包版本清单。
+  环境用途介绍保存在 `configs/nodes.yaml` 的 `description`；实际包版本通过目标解释器的
+  `importlib.metadata` 读取并缓存到 SQLite `env_cache`，不用导入每个依赖包。
+  平台事实与环境列表共享版本摘要，环境详情提供完整包清单与同步刷新入口。
+  常规查询沿用 5 分钟缓存/过期后台刷新的策略，不在每次请求中重复扫描包。
+  Agent 先按介绍与版本选候选，再按项目依赖和必要 smoke 确认复用，确需隔离才创建 Conda 环境。
 - 平台事实将运行环境与计算环境分开：`platform_runtime` 只说明运行调度器的 Python；
   `node` 只说明主机硬件和 GPU 驱动；`environments[]` 才说明每个实验环境的 Python、
   PyTorch、PyTorch CUDA 版本与 CUDA 可用性。未注册 `default` 时，省略实验的

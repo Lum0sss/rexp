@@ -82,13 +82,27 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 节点与环境
 
-当前实验环境统一由 **Conda** 管理：先检查 `lab node env list` 与
-`conda env list --json`，有兼容环境就复用；需要隔离时才创建命名环境。
+当前实验环境统一由 **Conda** 管理。切换 baseline 不等于必须创建环境，先按以下顺序判断：
+
+1. 读取 `lab node env list --json` 或 `lab platform info --json` 的 `environments[]`，
+   根据 `description`（中文用途/适用场景/已知限制）、Python、PyTorch/CUDA 和
+   `key_packages`（实际安装版本摘要）筛选候选环境。
+2. 需要更多依赖版本时用 `lab node env show <name> --json` 查看完整 `packages`；
+   刚装过依赖、信息未知或怀疑缓存过时时加 `--refresh`，等待重新探测。
+   没写介绍或探测失败不等于环境不可复用，不要因此直接新建环境。
+3. 使用项目 `requirements.txt` 执行
+   `lab project deps check <project> <version> --environment <候选名>` 检查真实版本约束，
+   并核对 Python/CUDA、项目文档要求及必要的最小 smoke。介绍相似或 PyTorch 版本相同不能保证兼容。
+   无 requirements 时按项目实际依赖核对，不能把缺少要求当成兼容通过。
+4. 有兼容环境就复用；只有现有环境不兼容且需要隔离时才创建。
+   同时查 `conda env list --json`，有合适但未登记的环境时补登记即可。
+   不改动其他实验依赖来强行复用，也不修改正在运行实验的环境。
+
 例如（名称与 Python 版本按实际依赖选择）：
 
 ```text
 conda create --name <Conda环境名> python=<版本> -y
-lab node env add <平台环境名> --conda-env <Conda环境名> --description <中文用途>
+lab node env add <平台环境名> --conda-env <Conda环境名> --description <中文用途、适用场景及已知限制>
 lab node env list
 ```
 
@@ -108,7 +122,13 @@ lab node env list
 - `lab node env add <name> --conda-env <env>` 或
   `lab node env add <name> --python <path>`（均可加 `--description TEXT`）：只注册已有环境，不创建环境。
   当前流程使用 `--conda-env`；`--python` 保留兼容已有解释器。
-- `lab node env list`：列出环境并探测（torch/CUDA）；重新登记同名环境会清除旧探测缓存。
+- `lab node env list [--json]`：列出介绍、Python/PyTorch/CUDA 与主要包版本摘要、探测时间/错误。
+- `lab node env show <name> [--json] [--refresh]`：环境介绍和完整包版本；`--refresh` 等待实时探测。
+- `lab node env update <name> --description TEXT`：只补充/修改介绍，保留解释器和探测缓存。
+  登记环境时 Agent 必须写简短中文介绍，例如“文本模型推理与评测；兼容标准 attention；不支持 flash-attn”。
+  只记录已确认用途和限制，不凭环境名猜测 baseline 兼容性。版本由平台自动采集，无需手动维护版本清单。
+  复用环境并验证新场景后可补充介绍；旧环境无介绍显示 `—`。
+  同名重新登记会清除探测缓存，相同绑定未传介绍时保留旧介绍；修改介绍应使用 `update`。
 - `lab node env remove <name>`：删除平台中的环境注册，不删除 Conda 环境本身。
 - `lab node env install-deps <name> [--research]`：给环境装平台核心依赖（+科研依赖）；
   成功后旧探测缓存会清除，用 `lab node env list` 复查。
@@ -157,7 +177,7 @@ lab node env list
 ```bash
 python -m pip install rexp-server
 lab init --root /srv/rexp --yes
-lab node env add default --conda-env llm-platform
+lab node env add default --conda-env llm-platform --description "主要文本实验环境；按项目依赖检查兼容性"
 lab node env install-deps default --research
 lab project create my_idea --version v1 --domain dlm
 lab submit my_idea v1 --config /srv/rexp/research/my_idea/v1/configs/smoke.yaml

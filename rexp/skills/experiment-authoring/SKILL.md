@@ -47,12 +47,23 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 
 ### 实验环境约定：当前使用 Conda 管理
 
-先检查已注册环境和 `conda env list --json`，复用依赖兼容的实验环境。
+切换 baseline 前先读 `lab node env list --json` 的中文介绍 `description` 和
+`key_packages` 主要包版本摘要。`lab node env show <name> --json` 提供完整 `packages`；
+依赖刚变更、信息未知或过期时加 `--refresh` 等待实时探测。
+根据用途和版本筛选后，用项目 `requirements.txt` 执行
+`lab project deps check <project> <version> --environment <候选名>`，再核对 Python/CUDA
+和项目特有要求、执行必要的最小 smoke。无 requirements 时先明确并核对实际依赖；
+不能仅凭介绍相似或同一 PyTorch 版本判断兼容。没有介绍或探测失败应先补充/排查，不能直接据此新建。
+能复用就复用；也检查 `conda env list --json`，合适但未注册的环境可直接登记。
 确需隔离时，用 `conda create --name <名称> python=<所需版本>` 创建有明确用途的命名环境，
 让 Conda 按当前 `envs_dirs` 管理存放位置；不要自行修改 `envs_dirs` 或用 `--prefix`
 把环境放到 `cache/envs`、`tmp`、项目目录等位置，也不要自动改用 venv、virtualenv 或 uv venv。
 如果非交互 SSH 中找不到 `conda`，先用 `lab doctor` 查询 Conda 路径并使用其绝对路径。
-创建后用 `lab node env add <平台环境名> --conda-env <Conda环境名>` 注册，
+创建后用 `lab node env add <平台环境名> --conda-env <Conda环境名>
+--description "中文用途、适用场景和已知限制"` 注册。介绍必须简短且基于已确认事实；
+不要编造兼容性。Python 和主要依赖版本由平台自动采集，无需把完整版本清单写进介绍。
+复用已有环境并确认新用途后，用 `lab node env update <平台环境名> --description "..."`
+补充说明，不重复登记或创建环境。
 再用 `lab node env list` 核对解释器和 GPU 能力；实验 YAML 的 `environment:` 填平台环境名。
 `lab node env add` 只登记已有环境，不负责创建。项目依赖按 §5 的检查和安装流程处理，
 不要装进平台 base 环境，也不要修改仍有实验运行的环境。用户明确另定管理方式或存放位置时遵从用户。
@@ -106,7 +117,7 @@ lab run cancel <run_id>
 lab run retry <run_id>
 lab run eval <run_id>
 lab run analyze <run_id>
-lab node env add <name> --conda-env <env>
+lab node env add <name> --conda-env <env> --description "中文用途和限制"
 lab project deps check <project> v1 --environment <name>
 lab doctor
 
