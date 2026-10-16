@@ -47,7 +47,8 @@ Handfree 插件通过 SSH 调用被控端命令。
   CLI/Web 可显示已处理、预计总数和预计剩余。旧库自动增加这两列，历史 run
   留空，不根据旧进度或项目名猜测。无替换配置的 retry 继承原元数据；使用新配置
   的 retry 重新校验并保存新元数据。
-- **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与 schedule（如 latest_run_time 23:00）。
+- **Node**：一台安装了平台并运行实验的机器。Node 记录硬件与每日运行时间限制（如每日截止时刻 latest_run_time 23:00）。
+  时间限制的 enabled 字段不表示调度器是否运行；调度进程由 lab start / lab stop 管理。
 - **Environment**：Node 上的 Python 执行环境（conda env 或显式 python 路径）。实验通过
   `environment:` 选择；默认用 `default` 环境；provenance 记录实际解释器路径。
   安装包运行时仅把 `rexp` 包通过 `PLATFORM_ROOT/cache/runner_import/` 暴露给实验解释器，
@@ -85,7 +86,12 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 
 ## 调度逻辑（单节点 v0.1）
 
-1. 启动时扫描 RUNNING/PAUSING 且进程已死或心跳过期的 run → RECOVERABLE。
+1. 启动时检查旧 RUNNING/PAUSING 任务的进程状态：已有断点记录则转 RECOVERABLE，
+   无断点则 FAILED。启动时的 PAUSED/RECOVERABLE 任务校验实际断点文件及校验和后自动重新入队；
+   旧进程组仍在运行时等待其退出，无有效断点时保留原状态并说明原因。
+   入队操作以状态条件原子更新，避免复活并发取消的任务；进度回退到已保存位置，清除旧 PID/显卡分配。
+   恢复仍走通常的资源、环境和时间窗口检查，不复用历史卡号作为资源承诺。
+   仅接续启动时的存量，运行中后来暂停/失败的任务不在同一进程中反复自动恢复。
 2. 每 tick：刷新节点硬件与环境缓存（60s 一次），重新加载 nodes.yaml。
 3. 按 submitted_at 顺序取候选 run：target_node → environment 可解析 → 资源（逐卡显存、
    空闲 GPU、扣除在运行进程预留后的 CPU/内存、环境 CUDA 能力）→ 调度窗口。
@@ -116,3 +122,10 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 
 - Model / Dataset / Evaluation：使用各自的适配器和项目内脚本，LLaDA/Dream 只是 Model Adapter。
 - 平台核心不出现 `if model == "LLaDA"` 之类的方向绑定逻辑。
+
+## 进度与恢复断点
+
+`ExperimentContext.report_progress()` 只更新 SQLite 中的显示进度和心跳，
+`checkpoint()` 才保存状态文件、校验和并更新断点记录。进度可以领先于最近断点，
+恢复时以最近有效断点为准，期间未保存的部分需要重算。保存频率由实验设计决定，
+不由平台强制逐样本触发。实验在安全边界发现暂停请求后可提前保存一次断点并响应暂停。

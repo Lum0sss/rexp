@@ -47,7 +47,7 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 
-node_app = typer.Typer(help="Node configuration: info / environment / schedule / gpu-limit.", no_args_is_help=True)
+node_app = typer.Typer(help="节点配置：硬件、实验环境、每日运行时间限制、GPU 上限。", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
 node_app.add_typer(env_app, name="env")
 app.add_typer(node_app, name="node")
@@ -214,14 +214,24 @@ def platform_info(
     console.print(
         f"Hardware: GPU {_gpu_summary(n)} | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
     )
-    s = facts["schedule"]
-    console.print(
-        f"Schedule: enabled={s['enabled']} latest_run_time={s['latest_run_time']} "
-        f"pause_before={s['pause_before_minutes']}min"
-    )
+    _print_daily_run_window(facts["schedule"])
     _print_environment_report(facts["environments"])
     _print_default_env_note(facts.get("default_experiment_environment"))
     console.print("Tip: agents should use `lab platform info --json` before designing experiments.")
+
+
+def _print_daily_run_window(schedule: dict, *, show_scheduler_hint: bool = False) -> None:
+    enabled = schedule["enabled"]
+    cutoff = schedule.get("latest_run_time")
+    state = "开启" if enabled and cutoff else (
+        "未生效（已开启，但尚未设置每日截止时间）" if enabled else "关闭（不限制每日运行时段）"
+    )
+    console.print(f"每日运行时间限制：{state}")
+    console.print(f"每日截止时间：{cutoff or '未设置'}；时区：{schedule['timezone']}", markup=False)
+    inactive = "" if enabled and cutoff else "（启用限制并设置截止时间后生效）"
+    console.print(f"提前请求暂停：{schedule['pause_before_minutes']} 分钟{inactive}")
+    if show_scheduler_hint:
+        console.print("实验调度器：用 `lab start` 启动、`lab stop` 停止；用 `lab status` 查看运行状态。")
 
 
 def _environment_table(environments: list[dict]) -> Table:
@@ -371,7 +381,7 @@ def doctor():
 
 @app.command()
 def start():
-    """Start the scheduler (foreground). Ctrl+C stops gracefully."""
+    """启动实验调度器，自动接续队列及有有效断点的暂停任务；前台运行。"""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -396,6 +406,7 @@ def start():
 
     sched = Scheduler(paths, store)
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
+    console.print("自动续跑：启动时有有效断点的暂停/可恢复任务将重新入队，并按当前空闲资源分配显卡。")
     try:
         sched.run_forever()
     except KeyboardInterrupt:
@@ -405,7 +416,7 @@ def start():
 
 @app.command()
 def stop():
-    """Request a graceful stop (pause running experiments, then OFF)."""
+    """停止实验调度器：先请求暂停运行中的实验，再退出。"""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -671,12 +682,12 @@ def node_env_install_deps(
 
 @node_app.command("schedule-set")
 def node_schedule_set(
-    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled"),
-    latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help='HH:MM, e.g. "23:00"'),
-    timezone: Optional[str] = typer.Option(None, "--timezone"),
-    pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes"),
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="开启/关闭每日运行时间限制"),
+    latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help='每日运行截止时间 HH:MM，例如 23:00'),
+    timezone: Optional[str] = typer.Option(None, "--timezone", help="每日截止时间使用的时区"),
+    pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes", help="截止前多少分钟请求暂停实验"),
 ):
-    """Configure the node schedule window (e.g. dorm 23:00 shutdown)."""
+    """查看/设置每日运行时间限制；实验调度器用 lab start 启动。无参数时只查看。"""
     paths = _paths()
     _require_initialized(paths)
     node_cfg = load_nodes_config(paths)
@@ -695,12 +706,9 @@ def node_schedule_set(
         node_cfg.schedule.timezone = timezone
     if pause_before_minutes is not None:
         node_cfg.schedule.pause_before_minutes = pause_before_minutes
-    save_nodes_config(paths, node_cfg)
-    s = node_cfg.schedule
-    console.print(
-        f"Schedule: enabled={s.enabled} latest_run_time={s.latest_run_time} tz={s.timezone} "
-        f"pause_before={s.pause_before_minutes}min"
-    )
+    if any(value is not None for value in (enabled, latest_run_time, timezone, pause_before_minutes)):
+        save_nodes_config(paths, node_cfg)
+    _print_daily_run_window(node_cfg.schedule.model_dump(), show_scheduler_hint=True)
 
 
 @node_app.command("gpu-limit")
@@ -1098,12 +1106,22 @@ def runs(
     project: Optional[str] = typer.Option(None, "--project"),
     status_filter: Optional[str] = typer.Option(None, "--status"),
     json_output: bool = typer.Option(False, "--json", help="Machine-readable run records."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="最近多少条；终端默认 30 条，JSON 默认全部"),
+    all_runs: bool = typer.Option(False, "--all", help="显示全部匹配记录"),
 ):
-    """List runs."""
+    """查看实验记录；终端默认最近 30 条，按提交时间从早到晚显示。"""
+    if all_runs and limit is not None:
+        console.print("[red]--all 与 --limit 不能同时使用。[/red]")
+        raise typer.Exit(1)
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
-    rows = store.list_runs(project=project, status=status_filter)
+    effective_limit = None if all_runs or (json_output and limit is None) else (limit or 30)
+    rows = store.list_runs(project=project, status=status_filter,
+                           limit=effective_limit + 1 if effective_limit is not None else None)
+    truncated = effective_limit is not None and len(rows) > effective_limit
+    if truncated:
+        rows = rows[-effective_limit:]
     platform_timezone = load_platform_config(paths).timezone
     if json_output:
         payload = {"schema_version": 1, "runs": [{
@@ -1140,6 +1158,8 @@ def runs(
             _display_timestamp(r.get("submitted_at"), platform_timezone) or "—",
         )
     console.print(table)
+    if truncated:
+        console.print(f"仅显示最近 {effective_limit} 条匹配记录；用 `lab runs --all` 查看全部，或 `--limit N` 指定条数。")
     store.close()
 
 
@@ -1213,20 +1233,14 @@ def resume(run_id: str):
     """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    r = store.get_run(run_id)
-    if not r:
-        console.print(f"[red]Run {run_id} not found.[/red]")
+    from rexp.server.services import resume_run
+
+    try:
+        resume_run(paths, run_id)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    if r["status"] not in (ExperimentStatus.PAUSED.value, ExperimentStatus.RECOVERABLE.value):
-        console.print(
-            f"[red]Only PAUSED/RECOVERABLE runs can be resumed (current: {r['status']}).[/red]"
-        )
-        raise typer.Exit(1)
-    store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None,
-                     resume_requested=1, allocated_gpu_ids=None)
     console.print(f"[green]{run_id} queued for resume.[/green]")
-    store.close()
 
 
 @run_app.command("cancel")

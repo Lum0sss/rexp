@@ -24,7 +24,7 @@ experiment:
     max_length: 64
   checkpoint:
     enabled: true
-    interval_samples: 1
+    interval_samples: 10          # 示例间隔；按保存成本与可接受重算量调整
   save:
     kv:
       enabled: true

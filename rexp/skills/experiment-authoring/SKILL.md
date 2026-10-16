@@ -170,12 +170,32 @@ class Experiment:
 ctx 提供：
 
 - `ctx.logger`：日志（同时写入 run logs/experiment.log）
-- `ctx.heartbeat()`：心跳，每步至少一次
-- `ctx.checkpoint(progress, payload)`：原子保存 checkpoint；平台要求暂停时会抛出
+- `ctx.heartbeat()`：手动更新心跳；runner 已有后台心跳线程，无需为每条样本重复调用
+- `ctx.report_progress(progress)`：仅更新已处理样本数和心跳，不创建 checkpoint；可按样本、批次或合适的时间间隔上报
+- `ctx.checkpoint(progress, payload)`：保存恢复所需的完整状态并更新进度；平台要求暂停时会抛出
   `PauseRequested`（此时 checkpoint 已保存）
 - `ctx.artifact(name, data)`：保存运行产物到 `runs/<project>/<version>/<run_id>/artifacts/`
 - `ctx.latest_checkpoint()`：读取最新有效 checkpoint
 - `ctx.should_pause()`：主动查询是否被要求暂停
+
+### Checkpoint 由实验设计决定频率
+
+进度显示与可恢复状态分开管理。Agent 根据单样本/批次耗时、状态大小、写盘开销、
+总运行时长和可接受的故障重算量选择保存间隔，并在配置或说明中简述依据。
+可按若干样本、批次、经过时间或阶段边界保存；不默认每个样本保存，也不机械套用固定间隔。
+短小且重跑便宜的 smoke 可以减少或不设周期性断点；长任务应控制故障重算损失。
+计时实验把 checkpoint/结果落盘等 I/O 放在被测计算区间之外，避免影响耗时对比。
+
+在安全边界检查 `ctx.should_pause()`；收到暂停请求时，尽快保存足够恢复的状态并调用
+`ctx.checkpoint(...)` 响应暂停。不要吞掉 `PauseRequested`。保存周期较长时也应响应暂停，
+不能只在很久以后的周期点才检查。确实不支持断点的脚本应明确说明停止后需要重跑。
+`checkpoint.interval_samples` / `interval_batches` / `interval_seconds` 是设计约定，
+实际触发与状态保存由实验脚本实现；示例模板遵守 `enabled` 和 `interval_samples`。
+
+`resume(ctx, checkpoint)` 必须从保存的状态恢复；仅有进度数字并不代表已保存模型、优化器、
+结果或随机状态。推理评测至少保存已完成位置和已落盘结果索引；训练按算法需要保存完整状态。
+`lab start` 会自动将启动时有有效断点的 PAUSED/RECOVERABLE 任务重新入队；
+按当前可用资源重新分配显卡。环境仍用该 run 登记的环境，不假设恢复后 GPU 编号相同。
 
 ## 5. Config 要点
 
@@ -187,9 +207,9 @@ ctx 提供：
   内容必须与实际配置一致，不能提前写成已证实的结论。
   例如：`description: "比较第 8/16 层信号，验证缓存休眠后的按需唤醒效果。"`。
 - `total_samples:` 是必填的预计样本总数，直接写在 `experiment:` 下，须为正整数。
-  提交前从数据集或实验设计核对；代码里的循环样本数要与其一致。实验脚本每处理
-  完一条样本就调用 `ctx.checkpoint(已完成样本数, payload)`，平台才能在
-  `lab runs` 中显示“已完成/总数”，并在详情中显示预计剩余数。旧实验缺这两项时
+  提交前从数据集或实验设计核对；代码里的循环样本数要与其一致。实验脚本用
+  `ctx.report_progress(已完成样本数)` 按合适粒度上报，平台便可显示“已完成/总数”和剩余数；
+  不要为了刷新进度而保存 checkpoint。旧实验缺这两项时
   仍可查看，缺失值显示 `—`；新提交缺失则会被拒绝。不要用扩散步数或训练 step 冒充样本数。
 - `environment:` 选择节点上的实验环境（见 §0 事实），省略则用 `default`。
 - 项目依赖放在 `requirements.txt`；用 `lab project deps check <project> <version>

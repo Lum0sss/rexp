@@ -24,7 +24,7 @@ from rexp.core.provenance import (
 from rexp.core.schemas import ExperimentConfig
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import ExperimentStatus
-from rexp.core.storage import create_run_dirs
+from rexp.core.storage import create_run_dirs, latest_checkpoint
 from rexp.server import node as node_local
 from rexp.server import assets
 from rexp.server import envprobe
@@ -166,8 +166,15 @@ def resume_run(paths: Paths, run_id: str) -> dict:
             ExperimentStatus.RECOVERABLE.value,
         ):
             raise ValueError(f"Only PAUSED/RECOVERABLE runs can be resumed (current: {run['status']})")
-        store.update_run(run_id, status=ExperimentStatus.PENDING.value, wait_reason=None,
-                         resume_requested=1, allocated_gpu_ids=None)
+        from rexp.core.process import is_process_group_alive
+
+        if is_process_group_alive(run.get("pid")):
+            raise ValueError("Previous runner process group is still alive; wait for cleanup before resuming")
+        checkpoint = latest_checkpoint(paths.run_dir(run["project"], run["version"], run_id))
+        if checkpoint is None:
+            raise ValueError("No valid checkpoint; inspect the experiment before retrying from the beginning")
+        if not store.enqueue_resume(run_id, checkpoint["progress"]):
+            raise ValueError("Run state changed while requesting resume; inspect the current run state")
         return store.get_run(run_id)
     finally:
         store.close()

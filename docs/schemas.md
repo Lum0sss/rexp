@@ -90,9 +90,9 @@ file_count: 6
 node_id: dorm-5060ti
 max_gpus_per_run: 1   # 可选；这台机器一个 run 只能使用一张卡
 schedule:
-  enabled: true
+  enabled: true             # 每日时间限制开关，不是实验调度器启停状态
   timezone: Asia/Shanghai
-  latest_run_time: "23:00"     # 最晚运行时间，属节点配置而非实验配置
+  latest_run_time: "23:00"     # 每日运行截止时刻，不是上次执行时间，属节点配置
   pause_before_minutes: 5      # 23:00 前 5 分钟开始优雅暂停
 environments:
   default:
@@ -120,6 +120,8 @@ Python 包清单不包含 Conda 非 Python 库、驱动或系统依赖，兼容�
 同名包在多个搜索路径中出现时，清单与依赖检查按解释器搜索顺序取优先版本；不会被继承环境的版本覆盖。
 `max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
 运行时间在 SQLite 和 `lab runs --json` 中是带偏移的 UTC ISO 时间；
+`lab runs` 终端默认最近 30 条，可用 `--limit N` / `-n N` 指定数量或 `--all` 查看全部。
+`lab runs --json` 默认完整历史；显式 `--limit N` 时仅返回最近 N 条匹配记录，JSON 结构不变。
 CLI `lab runs`、`lab run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为
 `YYYY-MM-DD HH:MM:SS`。
 
@@ -150,7 +152,7 @@ experiment:
     max_length: 512
   checkpoint:
     enabled: true
-    interval_samples: 10
+    interval_samples: 10        # 示例间隔，按保存开销和重算成本设计；由实验脚本触发
   save:
     kv:
       enabled: true
@@ -185,3 +187,13 @@ runs/<project>/<version>/<run_id>/
 ├── evaluation/  metrics.json
 └── analysis/    summary.json + plots/
 ```
+
+## 进度与启动恢复
+
+`ctx.report_progress(progress)` 只更新 run 的 `progress` 和 `heartbeat_at`，
+不会生成 checkpoint 文件或修改 `checkpoint_meta`。
+`ctx.checkpoint(progress, payload)` 才保存断点；恢复依赖完整 payload 和实验 `resume` 实现。
+频率由 Agent 设计，按样本/批次/时间/阶段取舍，不默认逐样本保存。
+启动恢复将有有效断点的 PAUSED/RECOVERABLE 原子置为 PENDING、`resume_requested=1`，
+显示进度回退到断点位置；清除旧 PID、分配 GPU、开始/结束时间及退出错误。
+实际 GPU 在正常调度时重新分配，失败、取消、完成的任务不自动恢复。

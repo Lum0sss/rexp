@@ -221,6 +221,20 @@ class StateStore:
         sets = ", ".join(f"{k}=?" for k in fields)
         self._execute(f"UPDATE runs SET {sets} WHERE run_id = ?", (*fields.values(), run_id))
 
+    def enqueue_resume(self, run_id: str, progress: float) -> bool:
+        """Queue a paused run atomically, without reviving a concurrent cancellation."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE runs SET status=?,resume_requested=1,progress=?,pid=NULL,"
+                "allocated_gpu_ids=NULL,wait_reason=NULL,started_at=NULL,finished_at=NULL,"
+                "heartbeat_at=NULL,error_message=NULL,exit_code=NULL "
+                "WHERE run_id=? AND status IN (?,?)",
+                (ExperimentStatus.PENDING.value, progress, run_id,
+                 ExperimentStatus.PAUSED.value, ExperimentStatus.RECOVERABLE.value),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
     def reserve_run(self, run_id: str, scheduler_pid: int, gpu_ids: list[int],
                     cpu_cores: int, ram_gb: float, node_cpu: int, node_ram: float) -> bool:
         """Claim one queued run for the current scheduler before spawning it."""
@@ -301,6 +315,7 @@ class StateStore:
         status: Optional[str | Iterable[str]] = None,
         project: Optional[str] = None,
         version: Optional[str] = None,
+        limit: Optional[int] = None,
     ) -> list[dict]:
         where, params = [], []
         if status is not None:
@@ -316,6 +331,14 @@ class StateStore:
         sql = "SELECT * FROM runs"
         if where:
             sql += " WHERE " + " AND ".join(where)
+        if limit is not None:
+            if limit < 1:
+                raise ValueError("run limit must be positive")
+            # Select the newest matching rows, then retain chronological display.
+            # rowid resolves same-second submissions in actual insertion order.
+            sql += " ORDER BY submitted_at DESC, rowid DESC LIMIT ?"
+            params.append(limit)
+            return list(reversed(self._query(sql, tuple(params))))
         sql += " ORDER BY submitted_at ASC, run_id ASC"
         return self._query(sql, tuple(params))
 

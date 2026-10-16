@@ -6,12 +6,13 @@ from tests.helpers import PlatformTestCase
 
 
 class TestPauseResume(PlatformTestCase):
-    def test_stop_pauses_then_resume_completes(self):
+    def test_stop_pauses_then_start_automatically_resumes(self):
         self.create_project()
         cfg = self.write_config(
             "p1", "v1", "smoke",
             **{"experiment.generation.total_samples": 400,
-               "experiment.generation.sleep_seconds": 0.02},
+               "experiment.generation.sleep_seconds": 0.02,
+               "experiment.checkpoint.interval_samples": 25},
         )
         run_id = self.submit(config_path=cfg)
         self.start_scheduler()
@@ -25,8 +26,7 @@ class TestPauseResume(PlatformTestCase):
         ckpt_dir = self.root / "runs" / "p1" / "v1" / run_id / "checkpoints"
         self.assertTrue((ckpt_dir / "manifest.jsonl").exists())
 
-        # resume through CLI
-        self.run_cli("run", "resume", run_id)
+        # Starting the scheduler resumes the paused run without a separate command.
         self.start_scheduler()
         try:
             r = self.wait_status(run_id, {"COMPLETED"})
@@ -37,4 +37,5 @@ class TestPauseResume(PlatformTestCase):
             encoding="utf-8"
         )
         self.assertIn("resuming from", log)
+        self.assertLess(len((ckpt_dir / "manifest.jsonl").read_text().splitlines()), 30)
 

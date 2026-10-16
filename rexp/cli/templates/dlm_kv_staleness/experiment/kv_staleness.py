@@ -31,12 +31,16 @@ class Experiment:
         samples = int(self.config.total_samples or 1)
         layers = self.config.save.kv.layers or [0]
         mode = self.config.save.kv.mode
+        interval = max(1, self.config.checkpoint.interval_samples)
         for sample in range(start, samples):
-            ctx.heartbeat()
             # TODO: process one sample and capture KV at selected layers/steps/tokens,
             # then save according to save.kv (none/summary/selected/full).
-            ctx.checkpoint(sample + 1, {"sample": sample + 1, "steps": steps, "mode": mode})
+            ctx.report_progress(sample + 1)
             ctx.artifact(f"kv_sample_{sample:03d}.json", {"sample": sample + 1, "steps": steps, "layers": layers, "mode": mode})
+            if self.config.checkpoint.enabled and (
+                (sample + 1) % interval == 0 or sample + 1 == samples or ctx.should_pause()
+            ):
+                ctx.checkpoint(sample + 1, {"sample": sample + 1, "steps": steps, "mode": mode})
         ctx.logger.info("KV staleness demo completed (skeleton)")
 
     def resume(self, ctx, checkpoint):

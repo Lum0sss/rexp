@@ -65,6 +65,10 @@ class ExperimentContext:
     def should_pause(self) -> bool:
         return (self.run_dir / "logs" / "pause.request").exists()
 
+    def report_progress(self, progress: float) -> None:
+        """Update visible progress without creating a recovery checkpoint."""
+        self.store.update_run(self.run_id, progress=progress, heartbeat_at=now_iso())
+
     def checkpoint(self, progress: float, payload=None, tag: Optional[str] = None) -> dict:
         meta = save_checkpoint(self.run_dir, progress, payload, tag=tag)
         self.store.update_run(

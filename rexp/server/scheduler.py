@@ -27,7 +27,7 @@ from rexp.core.states import (
     ExperimentStatus,
     PlatformStatus,
 )
-from rexp.core.storage import create_run_dirs
+from rexp.core.storage import create_run_dirs, latest_checkpoint
 from rexp.server.evaluation import run_evaluations
 from rexp.server import node as node_local
 from rexp.version import __version__
@@ -174,6 +174,7 @@ class Scheduler:
     def _loop(self) -> None:
         last_node_refresh = 0.0
         last_env_refresh = 0.0
+        startup_resumes: Optional[set[str]] = None
         try:
             while True:
                 if self._stop_requested():
@@ -191,6 +192,12 @@ class Scheduler:
                     last_env_refresh = now
                 self._reap_exited_runners()
                 self._recover_crashes(cfg)
+                if startup_resumes is None:
+                    startup_resumes = {r["run_id"] for r in self.store.list_runs(status=[
+                        ExperimentStatus.PAUSED.value, ExperimentStatus.RECOVERABLE.value,
+                        ExperimentStatus.PAUSING.value,
+                    ])}
+                self._resume_startup_runs(startup_resumes)
                 self._release_finished_allocations()
                 self._auto_pause(node_cfg)
                 self._dispatch(node_cfg, cfg)
@@ -248,6 +255,31 @@ class Scheduler:
         return resolve_env_python(node_cfg, env_name)
 
     # ---------------- recovery / pause -------------------------------
+    def _resume_startup_runs(self, candidates: set[str]) -> None:
+        """Resume the startup backlog only; later time-window pauses stay paused."""
+        for run_id in list(candidates):
+            run = self.store.get_run(run_id)
+            if not run or run["status"] not in (ExperimentStatus.PAUSED.value,
+                    ExperimentStatus.RECOVERABLE.value, ExperimentStatus.PAUSING.value):
+                candidates.discard(run_id)
+                continue
+            # PAUSED can be written just before cleanup finishes. Wait until the
+            # entire previous process group exits, including surviving children.
+            if is_process_group_alive(run.get("pid")):
+                continue
+            if run["status"] == ExperimentStatus.PAUSING.value:
+                continue
+            run_dir = self.paths.run_dir(run["project"], run["version"], run_id)
+            try:
+                checkpoint = latest_checkpoint(run_dir)
+            except (OSError, ValueError, TypeError, KeyError):
+                checkpoint = None
+            if checkpoint is None:
+                self.store.update_run(run_id, wait_reason="automatic resume skipped: no valid checkpoint; inspect the run before retrying")
+            else:
+                self.store.enqueue_resume(run_id, checkpoint["progress"])
+            candidates.discard(run_id)
+
     def _recover_crashes(self, cfg) -> None:
         for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
             if not is_process_alive(run.get("pid")):

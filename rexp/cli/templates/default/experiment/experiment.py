@@ -6,6 +6,7 @@ Every experiment must implement the Experiment class with these lifecycle hooks:
 ctx (rexp.server.runner.ExperimentContext) provides:
     ctx.logger            -> logger (also written to logs/experiment.log)
     ctx.heartbeat()       -> platform liveness signal
+    ctx.report_progress(progress)    -> update display without saving a checkpoint
     ctx.checkpoint(progress, payload) -> atomic checkpoint + optional graceful pause
     ctx.artifact(name, data)          -> save to run artifacts/
     ctx.latest_checkpoint()           -> latest valid checkpoint
@@ -35,14 +36,18 @@ class Experiment:
         self._loop(ctx, start=int(start))
 
     def _loop(self, ctx, start):
+        interval = max(1, self.config.checkpoint.interval_samples)
         for i in range(start, self.total):
             if self.fail_after and i >= int(self.fail_after):
                 raise RuntimeError("intentional failure (fail_after)")
-            ctx.heartbeat()
             time.sleep(self.sleep)
-            ctx.checkpoint(i + 1, {"sample": i + 1, "experiment": self.config.name})
+            ctx.report_progress(i + 1)
             if (i + 1) % 5 == 0:
                 ctx.artifact(f"sample_{i + 1:04d}.json", {"sample": i + 1, "experiment": self.config.name})
+            if self.config.checkpoint.enabled and (
+                (i + 1) % interval == 0 or i + 1 == self.total or ctx.should_pause()
+            ):
+                ctx.checkpoint(i + 1, {"sample": i + 1, "experiment": self.config.name})
 
     def finalize(self, ctx):
         ctx.logger.info("finalize")

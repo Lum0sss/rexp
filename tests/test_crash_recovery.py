@@ -29,15 +29,7 @@ class TestCrashRecovery(PlatformTestCase):
         self._sched_store = None
         kill_process_tree(pid)
 
-        # restart = "next morning"; crashed RUNNING run must become RECOVERABLE
-        self.start_scheduler()
-        try:
-            rec = self.wait_status(run_id, {"RECOVERABLE"})
-            self.assertTrue(rec["checkpoint_meta"])
-        finally:
-            self.stop_scheduler()
-
-        self.run_cli("run", "resume", run_id)
+        # A restart recovers and resumes the interrupted run automatically.
         self.start_scheduler()
         try:
             done = self.wait_status(run_id, {"COMPLETED"})

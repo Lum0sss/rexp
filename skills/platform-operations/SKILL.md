@@ -23,7 +23,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   其他命令按环境变量 `PLATFORM_ROOT` > 用户配置 `~/.rexp/config.yaml` 解析，
   不支持全局 `lab --root`。
   用 `lab doctor` 或 `lab status` 确认当前根目录。
-- **Node**：一台运行平台的机器，记录硬件与 schedule（如 23:00 断电）。
+- **Node**：一台运行平台的机器，记录硬件与每日运行时间限制（如 23:00 前结束运行）。
 - **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
   `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research]`。
 - **Research Project / Version**：`research/<project>/<version>/`，含 experiment /
@@ -47,8 +47,14 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   实验的 PyTorch/CUDA 能力看 `lab node env list`。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
-- `lab start`：前台启动调度器；上次进程异常退出时自动清理旧状态再启动。
-  `lab stop` 优雅停止（先暂停实验）。
+- `lab start`：前台启动**实验调度器**，持续从队列分配任务；需在持久会话中保持进程存活。
+  上次进程异常退出时自动清理旧状态再启动。`lab stop` 请求暂停运行中的实验再退出。
+  `lab submit` 只入队；提交后用 `lab status` / `lab queue` 确认调度器存活和任务状态。
+  已有调度器运行时直接复用；OFF 时才启动，不为提交新任务重启正在管理实验的调度器。
+  启动时自动恢复有有效断点的 PAUSED/RECOVERABLE 任务，重新入队并按当前资源分配 GPU；
+  先等待旧 runner 进程组退出。无有效断点的暂停任务保留原状态并写明原因；
+  FAILED/CANCELLED/COMPLETED 不自动重跑。自动续跑只针对启动时的存量，避免运行中反复恢复。
+  原 GPU 编号是历史分配记录，恢复仍须通过当前环境、资源和每日时间限制检查。
 - `lab mcp`：服务端原生 MCP Server（stdio，本机直连平台）；控制端用 Handfree SSH MCP
   的 `rexp.*` 插件工具，经 SSH 下发命令和 SFTP 传输文件。接入方式见
   [Agent 接入指南](../../docs/agent-mcp.md)。
@@ -117,7 +123,10 @@ lab node env list
 
 - `lab node info`：本机硬件（GPU/显存/CPU/内存/驱动），不表示实验环境的 PyTorch/CUDA。
 - `lab node schedule-set [--enabled|--disabled] [--latest-run-time HH:MM]
-  [--timezone TZ] [--pause-before-minutes N]`：节点运行时间窗（如 23:00 断电）。
+  [--timezone TZ] [--pause-before-minutes N]`：查看/设置**每日运行时间限制**，无参数只查看。
+  `enabled` 只控制这项时间限制；`latest_run_time` 是每天的截止时刻（如 23:00），
+  不是上次实验执行时间。未启用限制时可全天调度，实验调度器是否运行用 `lab status` 查看；
+  启停用 `lab start` / `lab stop`。
   节点 ID 在初始化时由 `lab init --node-id` 指定，不能通过调整时间窗来改名。
 - `lab node gpu-limit --max-per-run 1`：限制一个 run 最多使用 1 张 GPU；不同 run 仍可各用一张卡。无参数查看，`--unlimited` 解除限制。
 - `lab node env add <name> --conda-env <env>` 或
@@ -154,14 +163,20 @@ lab node env list
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
   不能包含路径分隔符；项目文件上传不得越出项目目录。
 - `lab queue`：排队中的实验；调度器未运行时会提示队列无法自行启动。
-- `lab runs [--project X] [--status S] [--json]`：紧凑列表显示任务号、实验说明预览（最多约 28 列宽，超出省略）、分配的 GPU 编号、状态、“已处理/预计总样本数”和提交时间；缺失值显示 `—`。项目、实验名、环境及完整说明用 `lab run show` 查看；`--json` 同时提供原始时间和按平台时区转换的 `submitted_display`。
+- `lab runs [--project X] [--status S] [--limit N|-n N] [--all] [--json]`：终端默认显示最近 30 条，
+  `--limit N` 指定条数，`--all` 显示全部；先筛选再取最近记录，按提交时间从早到晚展示。
+  `--all` 与 `--limit` 不能同时使用。`--json` 默认保留完整历史，显式 `--limit N` 时限制条数。
+  紧凑列表显示任务号、实验说明预览（最多约 28 列宽，超出省略）、分配的 GPU 编号、状态、“已处理/预计总样本数”和提交时间；缺失值显示 `—`。项目、实验名、环境及完整说明用 `lab run show` 查看；`--json` 同时提供原始时间和按平台时区转换的 `submitted_display`。
 
 ### 运行管理
 
 - `lab run show <run_id>`：run 详情、实验说明、预计总样本数与剩余数、分配的 GPU 编号、评测登记状态以及日志和产物目录。
   人类命令显示的时间按 `configs/platform.yaml` 的时区转换，格式为 `YYYY-MM-DD HH:MM:SS`；数据库与机器可读记录仍保留 UTC。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
-- `lab run resume <run_id>`：续跑 PAUSED / RECOVERABLE 的 run（从 checkpoint 继续）。
+- `lab run resume <run_id>`：手动续跑 PAUSED / RECOVERABLE 的 run，校验有效 checkpoint 后入队；
+  适用于调度器已运行时主动恢复任务。重启用 `lab start` 即可自动接续，无需逐个 resume。
+- 进度使用 `ctx.report_progress(...)`，checkpoint 频率由实验设计按保存开销与重算成本决定；
+  不要求每条样本保存，计时实验须把保存 I/O 排除在被测区间外。暂停时需脚本在安全边界保存状态。
 - `lab run cancel <run_id>`：取消（PENDING/WAITING/RUNNING/PAUSING；已完成的不允许）。
 - `lab run retry <run_id> [--config yaml]`：以新 run 重试（旧 run 保留；换配置时
   environment/target/resources 会从新配置同步）。
@@ -197,8 +212,10 @@ lab platform info --json
 ### 断电/异常恢复
 
 ```bash
-lab runs             # 找到 RECOVERABLE 的 run_id
-lab run resume <run_id>
+lab start            # 自动检查有效断点并接续暂停/可恢复任务
+# 另一个终端检查恢复结果；需要更多历史时加 --all
+lab runs
+lab queue
 ```
 
 ### 实验失败后重试
@@ -210,11 +227,10 @@ lab run retry <run_id>         # 建 run_XXX 新 run
 
 ### 23:00 自动暂停
 
-节点 schedule 开启且到暂停时间后，运行中实验自动 PAUSED。次日：
+每日运行时间限制开启且到暂停时间后，支持断点的运行中实验响应请求后 PAUSED。次日：
 
 ```bash
-lab start
-lab run resume <run_id>
+lab start            # 自动续跑；当前窗口不允许运行时仍会等待
 ```
 
 ## 5. 排障
