@@ -105,8 +105,11 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   显式安装检查过的依赖；调度器必须已停止，目标不能是平台 Python。结果记在
   `PLATFORM_ROOT/.platform/dependency-installs/`。Handfree 可通过普通 SSH 命令调用。
 - `lab submit <project> <version> --config <yaml>`：校验并提交实验，生成新 run（PENDING）。
-  每份新配置必须含 `experiment.description`（简述目的、信号和设置）及
+  每份新配置必须含 `experiment.description`（默认用简体中文简述目的、信号和设置）及
   `experiment.total_samples`（正整数，预计样本数）；缺失时提交失败。
+  Agent 提交前检查说明语言：用户未指定其他语言时，将已有英文说明依据实际配置改成
+  简短中文，关键差异写在开头，必要的模型名和技术缩写可保留英文；不要用实验名或参数串
+  代替说明。终端、Web 和完成/故障通知会直接使用这段文字。
   注意：先 `project create`。省略 `environment:` 且未注册 `default` 时会提示该 run 将使用平台 Python；
   GPU 实验应显式选择已注册的环境。项目、版本名必须是单个目录名，
   不能包含路径分隔符；项目文件上传不得越出项目目录。

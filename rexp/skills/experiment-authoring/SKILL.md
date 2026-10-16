@@ -52,7 +52,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 3. 在 `PLATFORM_ROOT/research/<project>/<version>/` 下创建或修改项目。
 4. 编写 experiment / evaluation / analysis / configs / tests。
    每份 smoke / small / full 配置都要单独写 `experiment.description` 和
-   `experiment.total_samples`。描述用一两句话说明测试目的、关键信号/层位及
+   `experiment.total_samples`。描述默认用简体中文，以一两句话说明测试目的、关键信号/层位及
    规模差异；总数按实际将处理的样本数填写，不能从实验名称猜测。
 5. 先跑 Smoke Test（1 sample、1 layer、2 diffusion steps、小序列），通过后再 Small，
    最后 Full。禁止一上来就跑数小时实验。
@@ -157,6 +157,11 @@ ctx 提供：
 
 - `description:` 是必填的实验说明，直接写在 `experiment:` 下，说明“测什么、
   用什么信号或设置”；每次运行的说明会随配置快照保存，`lab run show` 和 Web 详情可查看。
+  **默认使用简体中文**，只有用户明确要求其他语言时才切换。模型名、KV、指标名等
+  必要的技术名词可以保留英文，但不要直接复制英文实验名或参数串作为说明。
+  开头先写测试目的或本次与其他实验的关键差异，便于列表截断和完成通知中快速辨认；
+  内容必须与实际配置一致，不能提前写成已证实的结论。
+  例如：`description: "比较第 8/16 层信号，验证缓存休眠后的按需唤醒效果。"`。
 - `total_samples:` 是必填的预计样本总数，直接写在 `experiment:` 下，须为正整数。
   提交前从数据集或实验设计核对；代码里的循环样本数要与其一致。实验脚本每处理
   完一条样本就调用 `ctx.checkpoint(已完成样本数, payload)`，平台才能在
