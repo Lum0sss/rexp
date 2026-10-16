@@ -60,12 +60,17 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   先等待旧 runner 进程组退出。无有效断点的暂停任务保留原状态并写明原因；
   FAILED/CANCELLED/COMPLETED 不自动重跑。自动续跑只针对启动时的存量，避免运行中反复恢复。
   原 GPU 编号是历史分配记录，恢复仍须通过当前环境、资源和每日时间限制检查。
-- `lab mcp`：服务端原生 MCP Server（stdio，本机直连平台）；控制端用 Handfree SSH MCP
-  的 `rexp.*` 插件工具，经 SSH 下发命令和 SFTP 传输文件。接入方式见
-  [Agent 接入指南](../../docs/agent-mcp.md)。
-- Handfree 负责选择 SSH 主机；插件的 `platformRoot` 和 `labPath` 必填，多台主机路径
-  不同时可用 `pathsByConnection` 覆盖。每条命令显式设置 `PLATFORM_ROOT`，上传前核对
-  根目录。多台主机调用时指定 Handfree 的 `connectionName`。
+- `lab mcp`：本机原生 MCP stdio 入口；SSH MCP 插件经 SSH 执行 CLI，不要求启动它。
+- 通用插件入口：先 `plugin-list`，再 `plugin-activate`（默认只检查版本/skill 目录），
+  `plugin-skill` 读取 `platform-operations`；设计实验还要读取 `experiment-authoring`。
+  调用时传 `plugin: "rexp"` 与当前 SSH `connectionName`。`plugin-run` 的 `args` 是
+  不含 `lab` 的参数数组，如 `["platform", "info", "--json"]`、`["runs", "--json"]`、
+  `["run", "show", "run_001", "--json"]`。更新插件后重新获取对应版本的 skill。
+- 私人插件 registry 位于 MCP 宿主机用户配置目录，按 `connections.<SSH别名>` 设置
+  `platformRoot`、`labPath`、`platformPython`。这只是每台主机的路径配置，目标由 SSH MCP 选择。
+  每条 lab 命令显式带 `PLATFORM_ROOT`；上传/下载用 SSH MCP 原有 SFTP 工具。
+  传输前先查询 `lab platform info --json`，核对 platform_root 与预期固定根目录一致；
+  通用插件不会自动替所有文件传输做这个业务检查。所有路径属于对应执行主机。
 - `lab status`：平台状态、当前根目录、实时节点硬件、run 状态数量汇总；若旧状态称 IDLE 但调度器进程已退出，显示 OFF。具体实验及进度用 `lab runs`。
 - `lab version`：版本号。
 
@@ -254,7 +259,7 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
 - `WAITING_FOR_SCHEDULE`：超过 `latest_run_time`，改 schedule 或等窗口开放。
 - 实验 FAILED：`run show` 看 error_message；`node env install-deps` 补依赖后 retry。
 - 环境缺 torch/CUDA：`node env list` 看探测结果；换 cu12x+ 的环境。
-- `rexp.inspect` 报根目录不一致：确认插件 `platformRoot` 与被控端初始化目录一致，
+- 根目录不一致：确认插件 `platformRoot` 与被控端初始化目录一致，
   再用 `lab platform info --json` 核对；不要向未知目录上传实验。
 
 ## 6. 边界与禁止

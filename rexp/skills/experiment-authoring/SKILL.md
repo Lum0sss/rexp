@@ -45,7 +45,8 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
    `path`（`local_files_only=True` 加载），禁止写死 AutoModel/数据集 URL 下载到系统缓存。
    需要的资产不存在时，先添加（见 §3 资产命令），再设计实验。
 
-控制端可通过 Handfree SSH MCP 的 `rexp.inspect` 从当前 SSH 主机读取同一平台事实。
+控制端可通过 Handfree SSH MCP 的 `plugin-run` 调用：`plugin="rexp"`、
+`connectionName=当前SSH别名`、`args=["platform","info","--json"]`，读取相同平台事实。
 
 项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
 `<version>/facts/`），或测试内调用 `lab platform info --json`。

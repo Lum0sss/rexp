@@ -4,7 +4,7 @@ REXP 是单节点、离线优先的实验 worker，负责项目、队列、调�
 
 ## 本分支：Handfree SSH MCP 控制端
 
-Handfree SSH MCP 选择目标主机，REXP 插件通过同一条 SSH 连接调用该主机的 `lab`，通过 SFTP 上传项目和取回结果。插件中的 `platformRoot` 是固定的数据根目录，`labPath` 是该主机的 `lab` 程序位置；没有独立的 REXP 客户端包或 `lab client` 命令。多台 SSH 主机沿用 Handfree 的 `connectionName`，路径不同的主机可配置 `pathsByConnection` 覆盖值。
+Handfree SSH MCP 选择目标主机，REXP 插件通过同一条 SSH 连接调用该主机的 `lab`，通过 SFTP 上传项目和取回结果。插件中的 `platformRoot` 是固定的数据根目录，`labPath` 是该主机的 `lab` 程序位置；没有独立的 REXP 客户端包或 `lab client` 命令。多台 SSH 主机沿用 Handfree 的 `connectionName`，各主机的路径保存在私人插件 registry 的 `connections.<SSH别名>` 中。
 
 详见 [SSH MCP 接入说明](docs/ssh-mcp-integration.md) 和 [Agent 接入指南](docs/agent-mcp.md)。
 
@@ -35,7 +35,9 @@ lab run eval run_001
 lab run analyze run_001
 ```
 
-控制端通常由 `rexp.upload` 上传项目、`rexp.submit` 提交，再通过 `rexp.queue`、`rexp.runs`、`rexp.logs`、`rexp.collect` 管理与取回结果。项目和所有运行产物位于指定的根目录下；插件上传前会验证远端报告的根目录与配置一致。
+控制端通过通用 `plugin-list` / `plugin-activate` / `plugin-skill` 发现插件并获取当前版本说明，
+然后用 `plugin-run` 执行 lab 命令（args 不含 lab）。上传项目和取回结果使用 SSH MCP 原有
+SFTP 工具；传输前先查询平台事实，确认固定根目录。
 
 ## 服务端接口
 

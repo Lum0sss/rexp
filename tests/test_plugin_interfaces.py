@@ -27,6 +27,10 @@ class TestPluginInterfaces(PlatformTestCase):
         catalog = json.loads(result.stdout)
         self.assertEqual(catalog, services.skill_catalog())
         self.assertEqual({s["name"] for s in catalog["skills"]}, {"experiment-authoring", "platform-operations"})
+        for content in services.list_skills().values():
+            self.assertNotIn("rexp.inspect", content)
+            self.assertNotIn("rexp.*", content)
+            self.assertNotIn("pathsByConnection", content)
         name = "platform-operations"
         document = json.loads(self.run_cli("skills", "show", name, "--json").stdout)
         self.assertEqual(document["content"], services.list_skills()[name])

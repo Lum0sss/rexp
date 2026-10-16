@@ -30,3 +30,7 @@ GitHub Actions 的 `publish.yml` 构建并发布一个服务端包。手动运�
 ## 0.1.56
 
 增加按版本获取 skill 的 CLI 和原生 MCP 入口、结构化状态/队列/详情/日志、环境修改保护、断点恢复说明与英文 CLI 提示；移除未使用的 project create --domain。保持 rexp-server 项目名与既有 runs JSON。
+
+## 0.1.57
+
+修正两份随包 skill、Agent 接入指南及说明书中遗留的专用插件说明，统一为通用 plugin-* 工具和 connections 路径配置；明确 SFTP 前由调用者核对平台根目录。CLI 行为与 0.1.56 相同。
