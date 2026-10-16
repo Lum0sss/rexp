@@ -82,15 +82,34 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 节点与环境
 
+当前实验环境统一由 **Conda** 管理：先检查 `lab node env list` 与
+`conda env list --json`，有兼容环境就复用；需要隔离时才创建命名环境。
+例如（名称与 Python 版本按实际依赖选择）：
+
+```text
+conda create --name <Conda环境名> python=<版本> -y
+lab node env add <平台环境名> --conda-env <Conda环境名> --description <中文用途>
+lab node env list
+```
+
+新环境使用 Conda 当前 `envs_dirs`，不要自行修改该配置，也不要用 `--prefix`
+在 `cache/envs`、`tmp`、项目目录等位置创建；不要自动使用 venv、virtualenv 或 uv venv。
+非交互 SSH 中找不到 Conda 时，先通过 `lab doctor` 查询可执行文件路径，
+使用其绝对路径；仍无法定位时说明问题，不自行换用其他环境管理器。
+实验配置的 `environment:` 填平台注册名；依赖安装按下文 `project deps` 流程进行，
+不要向平台 base 安装实验依赖或修改仍在运行实验的环境。
+用户明确指定其他管理方式或存放位置时遵从用户。
+
 - `lab node info`：本机硬件（GPU/显存/CPU/内存/驱动），不表示实验环境的 PyTorch/CUDA。
 - `lab node schedule-set [--enabled|--disabled] [--latest-run-time HH:MM]
   [--timezone TZ] [--pause-before-minutes N]`：节点运行时间窗（如 23:00 断电）。
   节点 ID 在初始化时由 `lab init --node-id` 指定，不能通过调整时间窗来改名。
 - `lab node gpu-limit --max-per-run 1`：限制一个 run 最多使用 1 张 GPU；不同 run 仍可各用一张卡。无参数查看，`--unlimited` 解除限制。
 - `lab node env add <name> --conda-env <env>` 或
-  `lab node env add <name> --python <path>`（均可加 `--description TEXT`）：注册环境。
+  `lab node env add <name> --python <path>`（均可加 `--description TEXT`）：只注册已有环境，不创建环境。
+  当前流程使用 `--conda-env`；`--python` 保留兼容已有解释器。
 - `lab node env list`：列出环境并探测（torch/CUDA）；重新登记同名环境会清除旧探测缓存。
-- `lab node env remove <name>`：删除环境注册。
+- `lab node env remove <name>`：删除平台中的环境注册，不删除 Conda 环境本身。
 - `lab node env install-deps <name> [--research]`：给环境装平台核心依赖（+科研依赖）；
   成功后旧探测缓存会清除，用 `lab node env list` 复查。
 

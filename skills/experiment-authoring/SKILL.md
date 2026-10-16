@@ -45,6 +45,18 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
 `<version>/facts/`），或测试内调用 `lab platform info --json`。
 
+### 实验环境约定：当前使用 Conda 管理
+
+先检查已注册环境和 `conda env list --json`，复用依赖兼容的实验环境。
+确需隔离时，用 `conda create --name <名称> python=<所需版本>` 创建有明确用途的命名环境，
+让 Conda 按当前 `envs_dirs` 管理存放位置；不要自行修改 `envs_dirs` 或用 `--prefix`
+把环境放到 `cache/envs`、`tmp`、项目目录等位置，也不要自动改用 venv、virtualenv 或 uv venv。
+如果非交互 SSH 中找不到 `conda`，先用 `lab doctor` 查询 Conda 路径并使用其绝对路径。
+创建后用 `lab node env add <平台环境名> --conda-env <Conda环境名>` 注册，
+再用 `lab node env list` 核对解释器和 GPU 能力；实验 YAML 的 `environment:` 填平台环境名。
+`lab node env add` 只登记已有环境，不负责创建。项目依赖按 §5 的检查和安装流程处理，
+不要装进平台 base 环境，也不要修改仍有实验运行的环境。用户明确另定管理方式或存放位置时遵从用户。
+
 ## 1. 工作流
 
 1. 理解 Research Question，明确 Hypothesis。
