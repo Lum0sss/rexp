@@ -17,14 +17,14 @@ from packaging.utils import canonicalize_name
 
 from rexp.core.config import load_nodes_config
 from rexp.core.paths import Paths
+from rexp.core.provenance import PACKAGE_INVENTORY_PROBE
 from rexp.core.state_store import StateStore
 from rexp.core.storage import write_json
 from rexp.server.scheduler import resolve_env_python
 
 
-_PROBE = """
+_PROBE = PACKAGE_INVENTORY_PROBE + """
 import importlib.metadata as md, json, os, platform, sys
-installed = {d.metadata['Name']: d.version for d in md.distributions() if d.metadata.get('Name')}
 markers = {
     'python_version': '.'.join(map(str, sys.version_info[:2])),
     'python_full_version': platform.python_version(),

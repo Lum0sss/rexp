@@ -1,6 +1,7 @@
 """Environment introductions, measured versions and compatible cache upgrades."""
 
 import json
+import os
 import sqlite3
 import sys
 from unittest import mock
@@ -124,3 +125,25 @@ class TestEnvironmentCatalog(PlatformTestCase):
         human = self.run_cli("node", "env", "list").stdout
         self.assertIn("unknown", human)
         self.assertIn("probe error", human)
+
+    def test_local_package_takes_priority_over_inherited_version(self):
+        from rexp.core.provenance import installed_packages
+        from rexp.server.dependencies import check_project_dependencies
+
+        # Model a local environment inheriting another site-packages directory.
+        # Case and punctuation variants are the same distribution identity.
+        sites = [self.root / "local-site", self.root / "inherited-site"]
+        for site, name, version in zip(sites, ("Demo_Lib", "demo-lib"), ("2.0", "1.0")):
+            metadata = site / f"demo_lib-{version}.dist-info" / "METADATA"
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
+        self.register()
+        self.create_project()
+        (self.root / "research/p1/v1/requirements.txt").write_text("demo-lib>=2\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep.join(map(str, sites))}):
+            inventory = installed_packages(sys.executable)["packages"]
+            report = check_project_dependencies(Paths(self.root), "p1", "v1", "text")
+        self.assertEqual(inventory["Demo_Lib"], "2.0")
+        self.assertNotIn("demo-lib", inventory)
+        self.assertTrue(report["ready"])
+        self.assertEqual(report["requirements"][0]["installed"], "2.0")

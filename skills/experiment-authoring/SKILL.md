@@ -50,6 +50,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 切换 baseline 前先读 `lab node env list --json` 的中文介绍 `description` 和
 `key_packages` 主要包版本摘要。`lab node env show <name> --json` 提供完整 `packages`；
 依赖刚变更、信息未知或过期时加 `--refresh` 等待实时探测。
+版本以实际探测为准，不照抄旧介绍；继承环境中同名包按解释器搜索顺序取优先版本。
 根据用途和版本筛选后，用项目 `requirements.txt` 执行
 `lab project deps check <project> <version> --environment <候选名>`，再核对 Python/CUDA
 和项目特有要求、执行必要的最小 smoke。无 requirements 时先明确并核对实际依赖；

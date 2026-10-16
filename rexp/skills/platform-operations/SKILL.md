@@ -90,6 +90,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 2. 需要更多依赖版本时用 `lab node env show <name> --json` 查看完整 `packages`；
    刚装过依赖、信息未知或怀疑缓存过时时加 `--refresh`，等待重新探测。
    没写介绍或探测失败不等于环境不可复用，不要因此直接新建环境。
+   继承环境的同名包按解释器搜索顺序取优先版本；以实时探测为准，不照抄旧介绍里的版本。
 3. 使用项目 `requirements.txt` 执行
    `lab project deps check <project> <version> --environment <候选名>` 检查真实版本约束，
    并核对 Python/CUDA、项目文档要求及必要的最小 smoke。介绍相似或 PyTorch 版本相同不能保证兼容。

@@ -32,13 +32,26 @@ print(json.dumps(out))
 """
 
 
+PACKAGE_INVENTORY_PROBE = r"""
+import importlib.metadata as md, re
+installed = {}
+seen = set()
+# Metadata is traversed in interpreter search order. A package in an inherited
+# site-packages directory must not overwrite the environment's own distribution.
+for distribution in md.distributions():
+    name = distribution.metadata.get('Name')
+    if not name:
+        continue
+    key = re.sub(r'[-_.]+', '-', name).lower()
+    if key not in seen:
+        installed[name] = distribution.version
+        seen.add(key)
+"""
+
+
 def installed_packages(python_executable: str) -> dict:
     """Freeze package versions from the run's interpreter for provenance."""
-    script = (
-        "import importlib.metadata as m, json; "
-        "print(json.dumps({d.metadata['Name']: d.version for d in m.distributions() "
-        "if d.metadata.get('Name')}, sort_keys=True))"
-    )
+    script = PACKAGE_INVENTORY_PROBE + "\nimport json; print(json.dumps(installed, sort_keys=True))"
     try:
         result = subprocess.run(
             [python_executable, "-c", script], capture_output=True, text=True, timeout=30,

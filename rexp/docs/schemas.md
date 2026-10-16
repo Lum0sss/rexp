@@ -117,6 +117,7 @@ environments:
 SQLite `env_cache` 自动增加 `packages`（JSON TEXT）和 `package_inventory_error`（TEXT）两列，
 保留已有记录。实测版本存缓存，不将整份包清单写入 `nodes.yaml`；`--refresh` 同步更新探测。
 Python 包清单不包含 Conda 非 Python 库、驱动或系统依赖，兼容性仍须按项目要求验证。
+同名包在多个搜索路径中出现时，清单与依赖检查按解释器搜索顺序取优先版本；不会被继承环境的版本覆盖。
 `max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
 运行时间在 SQLite 和 `lab runs --json` 中是带偏移的 UTC ISO 时间；
 CLI `lab runs`、`lab run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为
