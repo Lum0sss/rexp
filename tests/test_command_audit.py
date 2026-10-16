@@ -92,9 +92,14 @@ class TestCommandAudit(PlatformTestCase):
         store.set_env_cache("sample", python=sys.executable, torch="old")
         store.close()
         with mock.patch.dict(os.environ, {"PLATFORM_ROOT": str(self.root)}), mock.patch(
-            "rexp.cli.main.subprocess.run", return_value=SimpleNamespace(returncode=0)
+            "rexp.server.dependencies.subprocess.run", return_value=SimpleNamespace(returncode=0)
+        ), mock.patch(
+            "rexp.server.dependencies.environment_mutation_info", return_value={
+                "python": sys.executable, "environment": "sample", "active_runs": [],
+                "scheduler_status": "OFF", "is_platform_python": False,
+            }
         ):
-            node_env_install_deps("sample", research=False)
+            node_env_install_deps("sample", research=False, yes=True)
         store = self.store()
         self.assertIsNone(store.get_env_cache("sample"))
         store.close()

@@ -1,3 +1,8 @@
+---
+name: platform-operations
+description: 使用 REXP 管理实验队列、环境、日志、断点恢复与评测。通过 SSH CLI 或原生 MCP 操作平台时读取。
+---
+
 # Platform Operations Skill（REXP 平台操作）
 
 本 Skill 供 AI Agent 使用：在用户的科研平台上完成环境检查、项目创建、实验提交、
@@ -25,7 +30,7 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
   用 `lab doctor` 或 `lab status` 确认当前根目录。
 - **Node**：一台运行平台的机器，记录硬件与每日运行时间限制（如 23:00 前结束运行）。
 - **Environment**：节点上注册的实验环境（conda env 或显式 python），实验用
-  `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research]`。
+  `environment:` 字段选择；省略 = `default`。缺依赖时 `lab node env install-deps <name> [--research] --yes`。
 - **Research Project / Version**：`research/<project>/<version>/`，含 experiment /
   evaluation / analysis / configs / tests / README.md。
 - **Run**：一次具体运行，`runs/<project>/<version>/run_XXX/`；失败 retry 建新 run，不覆盖历史。
@@ -140,12 +145,12 @@ lab node env list
   复用环境并验证新场景后可补充介绍；旧环境无介绍显示 `—`。
   同名重新登记会清除探测缓存，相同绑定未传介绍时保留旧介绍；修改介绍应使用 `update`。
 - `lab node env remove <name>`：删除平台中的环境注册，不删除 Conda 环境本身。
-- `lab node env install-deps <name> [--research]`：给环境装平台核心依赖（+科研依赖）；
+- `lab node env install-deps <name> [--research] --yes`：给环境装平台核心依赖（+科研依赖）；
   成功后旧探测缓存会清除，用 `lab node env list` 复查。
 
 ### 项目与提交
 
-- `lab project create <project> --version <v> [--domain ...] [--template default|dlm_kv_staleness]`：
+- `lab project create <project> --version <v> [--template default|dlm_kv_staleness]`：
   创建项目骨架。
 - `lab project list`：列出平台中的项目和版本。
 - `lab project deps check <project> <version> --environment <name>`：检查项目
@@ -194,8 +199,8 @@ lab node env list
 python -m pip install rexp-server
 lab init --root /srv/rexp --yes
 lab node env add default --conda-env llm-platform --description "主要文本实验环境；按项目依赖检查兼容性"
-lab node env install-deps default --research
-lab project create my_idea --version v1 --domain dlm
+lab node env install-deps default --research --yes
+lab project create my_idea --version v1
 lab submit my_idea v1 --config /srv/rexp/research/my_idea/v1/configs/smoke.yaml
 lab start            # 前台运行；另开终端用 status/queue 查看
 ```
@@ -257,3 +262,38 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
 - 不自动管理实验室 SSH/GPU；不自动开机运行；不迁移 target_node 指定的实验。
 - 不手动改 `runs/` 下的文件；不把运行产物写进 research/ 或仓库根目录。
 - 平台没有的能力优先用 Plugin / 项目内扩展，改 Core 必须遵守 `AGENTS.md` 的同步规则。
+
+
+## 通用插件接入与结构化查询（2026-10-16）
+
+- CLI 帮助与程序提示统一英文；实验说明、环境介绍和本 skill 保持中文。
+- `lab skills list --json` 获取当前安装版本的 skill 目录（name / description / sha256）；
+  `lab skills show platform-operations --json` 获取正文、版本和哈希；省略 `--json` 为原文。
+  无需 `lab init`，不读取数据根目录里的旧副本。
+- 原生 MCP 保留 `skills()` 全文接口，新增 `skill_catalog()` / `read_skill(name)`，
+  与 CLI 使用同一份随包发布的 skill。SSH MCP 可直接执行 CLI，并用 SFTP 上传文件；
+  不要求启用远端 `lab mcp`，也不会自动安装全局客户端 skill。
+- 每次连接选 SSH MCP 当前目标别名；为每台主机保留独立 `platformRoot` / `labPath`。
+  这些路径属于执行命令的主机，不是 Agent 电脑上的路径。
+- `lab status --json`、`lab queue --json`、`lab run show ID --json`、
+  `lab run logs ID --lines 50 --json` 提供结构化查询。原有 `lab runs --json`
+  schema_version=1 和默认完整历史保持兼容，终端列表仍默认最近 30 条。
+- submit 只入队并报告调度器进程状态，不主动启动它。调度器不接收任务时，
+  在持久会话中运行 `lab start`。插件退出或读取 skill 不应关闭调度器。
+- cancel 返回 `cancellation.process_alive`；CANCELLED 是任务记录状态，不保证旧进程已退出。
+  `lab stop` 请求脚本在安全边界保存/暂停；超时可能终止 runner，最近断点之后的工作可能丢失。
+- run show 新增最近有效断点的保存时间/进度、与当前进度的差值、可否恢复及原因。
+  无断点明确显示 none；`ctx.report_progress()` 不会隐式保存 checkpoint。
+- queue 优先显示描述、状态、申请资源和等待原因，描述过长截断。
+- 环境 remove/rebind 被未完成任务引用时拒绝执行，避免排队/暂停任务换错环境。
+  更新 description 不受此限制。remove 仅删除登记，不删除 Conda 环境文件。
+- `lab node env install-deps NAME [--research] --yes` 必须确认，且和 project deps install
+  共用环境修改保护：停止调度器、无活动任务、目标不是平台 Python。
+  `--research` 是通用预设；项目具体依赖版本优先走 `project deps check/install`。
+  已取消但进程仍活着的任务也会阻止改包；同一解释器的已登记别名一并检查。
+- 原生 MCP 补充 `status`、`logs`、`env_show(refresh)`、`env_update`、`env_remove`、
+  `env_install_dependencies(confirm)`、`node_schedule`、`node_gpu_limit`、`list_runs(limit)`。
+  调度器仍由 CLI 持久进程管理，不把前台循环包装成普通阻塞 MCP 工具。
+- 删除无效的 `project create --domain`；实验 YAML 的 domain 字段仍可保留。
+- `model/dataset update` 只更新元信息，不重新下载资产。`upload_project.local_dir` 与
+  `submit.config_path` 均属于原生 MCP 服务所在主机；跨机器先用通信层传文件。

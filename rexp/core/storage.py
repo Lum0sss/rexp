@@ -70,19 +70,19 @@ def save_checkpoint(run_dir: Path, progress: float, payload: Any, tag: Optional[
 
 
 def _load_checkpoint(ckpt_dir: Path, meta: dict) -> Optional[dict]:
-    path = ckpt_dir / meta["file"]
-    if not path.exists():
+    try:
+        path = (ckpt_dir / meta["file"]).resolve()
+        if not path.is_relative_to(ckpt_dir.resolve()) or not path.is_file():
+            return None
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != meta.get("checksum"):
+            return None
+        payload = data if path.suffix == ".pt" else json.loads(data.decode("utf-8"))
+        return {"progress": meta.get("progress"), "file": meta["file"],
+                "payload": payload, "saved_at": meta.get("saved_at")}
+    except (ValueError, KeyError, TypeError, OSError):
         return None
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != meta.get("checksum"):
-        return None
-    payload = data if meta["file"].endswith(".pt") else json.loads(data.decode("utf-8"))
-    return {
-        "progress": meta.get("progress"),
-        "file": meta["file"],
-        "payload": payload,
-        "saved_at": meta.get("saved_at"),
-    }
+
 
 
 def latest_checkpoint(run_dir: Path) -> Optional[dict]:
@@ -132,3 +132,30 @@ def save_artifact(run_dir: Path, name: str, data: Any) -> None:
     else:
         raise TypeError(f"Unsupported artifact type for {name}: {type(data).__name__}")
 
+
+
+def inspect_latest_checkpoint(run_dir: Path) -> Optional[dict]:
+    """Validate checksum by streaming bytes; never load tensor data for a status query."""
+    ckpt_dir = (run_dir / "checkpoints").resolve()
+    manifest = ckpt_dir / "manifest.jsonl"
+    if not manifest.is_file():
+        return None
+    for line in reversed(manifest.read_text(encoding="utf-8").splitlines()):
+        try:
+            meta = json.loads(line)
+            file = (ckpt_dir / meta["file"]).resolve()
+            if not file.is_relative_to(ckpt_dir) or not file.is_file():
+                continue
+            checksum = hashlib.sha256()
+            with file.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    checksum.update(chunk)
+            if checksum.hexdigest() != meta.get("checksum"):
+                continue
+            # JSON must also be decodable, just as the recovery path requires.
+            if file.suffix != ".pt":
+                json.loads(file.read_text(encoding="utf-8"))
+            return {key: meta.get(key) for key in ("file", "progress", "saved_at", "size", "tag")}
+        except (ValueError, KeyError, TypeError, OSError):
+            continue
+    return None

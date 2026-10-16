@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import subprocess
 import sys
 import time
 from collections import Counter
@@ -20,7 +18,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from rexp.server.analysis import run_analysis
+from rexp.server import services
 from rexp.server.services import (
     doctor_info, env_list, env_show, node_info as service_node_info, platform_facts, submit_run,
 )
@@ -29,17 +27,13 @@ from rexp.core.config import (
     load_nodes_config,
     load_platform_config,
     save_nodes_config,
-    save_platform_config,
 )
-from rexp.core.paths import Paths, resolve_platform_root, write_user_config_root
+from rexp.core.paths import Paths, resolve_platform_root
 from rexp.core.process import is_process_alive
-from rexp.core.resources import template_root
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
 from rexp.core.schemas import ExperimentConfig, NodeEnvironment
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import QUEUED_STATUSES, ExperimentStatus, PlatformStatus
-from rexp.core.storage import create_run_dirs
-from rexp.server.evaluation import run_evaluations
 from rexp.server import assets as asset_registry
 from rexp.server import node as node_local
 from rexp.version import __version__
@@ -47,7 +41,7 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 
-node_app = typer.Typer(help="节点配置：硬件、实验环境、每日运行时间限制、GPU 上限。", no_args_is_help=True)
+node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and GPU limits.", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
 node_app.add_typer(env_app, name="env")
 app.add_typer(node_app, name="node")
@@ -68,6 +62,42 @@ app.add_typer(run_app, name="run")
 
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
+skills_app = typer.Typer(help="Discover and read skills shipped with this release.", no_args_is_help=True)
+app.add_typer(skills_app, name="skills")
+
+
+def _json(value):
+    sys.stdout.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+@skills_app.command("list")
+def skills_list(json_output: bool = typer.Option(False, "--json")):
+    """List available skills; no platform initialization is required."""
+    catalog = services.skill_catalog()
+    if json_output:
+        _json(catalog)
+    else:
+        table = Table(title=f"REXP {__version__} skills")
+        table.add_column("Name")
+        table.add_column("Description", overflow="fold")
+        for skill in catalog["skills"]:
+            table.add_row(Text(skill["name"]), Text(skill["description"]))
+        console.print(table)
+
+
+@skills_app.command("show")
+def skills_show(name: str, json_output: bool = typer.Option(False, "--json")):
+    """Read a skill by name from this installed release."""
+    try:
+        skill = services.read_skill(name)
+    except ValueError as exc:
+        sys.stderr.write(str(exc) + "\n")
+        raise typer.Exit(1)
+    if json_output:
+        _json(skill)
+    else:
+        sys.stdout.write(skill["content"])
+
 
 
 def _paths(root: Optional[str] = None) -> Paths:
@@ -156,16 +186,6 @@ def _gpu_ids_display(run: dict) -> str:
     return json.dumps(ids, separators=(",", ":")) if ids else "—"
 
 
-def _effective_scheduler_status(state: dict) -> tuple[str, bool]:
-    """Read the real scheduler state without rewriting its persisted record."""
-    recorded = state.get("status") or PlatformStatus.OFF.value
-    active = {
-        PlatformStatus.RUNNING.value, PlatformStatus.IDLE.value,
-        PlatformStatus.SCHEDULE_BLOCKED.value, PlatformStatus.STOPPING.value,
-    }
-    stale = recorded in active and not is_process_alive(state.get("scheduler_pid"))
-    return (PlatformStatus.OFF.value if stale else recorded), stale
-
 
 def _gpu_summary(node: dict) -> str:
     """Summarize physical GPUs once, using the device list when available."""
@@ -223,15 +243,15 @@ def platform_info(
 def _print_daily_run_window(schedule: dict, *, show_scheduler_hint: bool = False) -> None:
     enabled = schedule["enabled"]
     cutoff = schedule.get("latest_run_time")
-    state = "开启" if enabled and cutoff else (
-        "未生效（已开启，但尚未设置每日截止时间）" if enabled else "关闭（不限制每日运行时段）"
+    state = "enabled" if enabled and cutoff else (
+        "inactive (enabled, but no daily cutoff set)" if enabled else "disabled (no daily time restriction)"
     )
-    console.print(f"每日运行时间限制：{state}")
-    console.print(f"每日截止时间：{cutoff or '未设置'}；时区：{schedule['timezone']}", markup=False)
-    inactive = "" if enabled and cutoff else "（启用限制并设置截止时间后生效）"
-    console.print(f"提前请求暂停：{schedule['pause_before_minutes']} 分钟{inactive}")
+    console.print(f"Daily run window: {state}")
+    console.print(f"Daily cutoff: {cutoff or 'not set'}; timezone: {schedule['timezone']}", markup=False)
+    console.print(f"Pause request: {schedule['pause_before_minutes']} minutes before cutoff")
     if show_scheduler_hint:
-        console.print("实验调度器：用 `lab start` 启动、`lab stop` 停止；用 `lab status` 查看运行状态。")
+        console.print("Scheduler: use `lab start`, `lab stop` and `lab status` to manage execution.")
+
 
 
 def _environment_table(environments: list[dict]) -> Table:
@@ -341,7 +361,7 @@ def init(
 
 
 @app.command()
-def doctor():
+def doctor(json_output: bool = typer.Option(False, "--json")):
     """Show platform runtime, host hardware and experiment envs separately."""
     paths = None
     try:
@@ -349,6 +369,9 @@ def doctor():
     except RuntimeError:
         pass
     info = doctor_info(paths)
+    if json_output:
+        _json(info)
+        return
     runtime = info["platform_runtime"]
     table = Table(title="Platform runtime (does not need PyTorch)")
     table.add_column("Item")
@@ -381,7 +404,7 @@ def doctor():
 
 @app.command()
 def start():
-    """启动实验调度器，自动接续队列及有有效断点的暂停任务；前台运行。"""
+    """Run the scheduler in the foreground; resume queued work and valid paused runs."""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -406,7 +429,7 @@ def start():
 
     sched = Scheduler(paths, store)
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
-    console.print("自动续跑：启动时有有效断点的暂停/可恢复任务将重新入队，并按当前空闲资源分配显卡。")
+    console.print("Startup recovery: PAUSED/RECOVERABLE runs with valid checkpoints are requeued and assigned available GPUs.")
     try:
         sched.run_forever()
     except KeyboardInterrupt:
@@ -416,7 +439,7 @@ def start():
 
 @app.command()
 def stop():
-    """停止实验调度器：先请求暂停运行中的实验，再退出。"""
+    """Stop the scheduler; request checkpoints, then terminate remaining runners at timeout."""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -438,7 +461,7 @@ def stop():
         paths.stop_request().unlink(missing_ok=True)
         console.print("Platform was already down (stale state cleaned).")
         return
-    console.print("Requesting graceful stop (pausing running experiments)...")
+    console.print("Requesting graceful stop. Experiments must save a checkpoint and honor the pause request.\nRemaining runners may be terminated at timeout; work since the last checkpoint may be lost.")
     paths.stop_request().write_text(now_iso(), encoding="utf-8")
     recorded_pid = (store.get_platform_status() or {}).get("scheduler_pid")
     deadline = time.time() + cfg.stop_timeout_seconds
@@ -460,47 +483,37 @@ def stop():
 
 
 @app.command()
-def status():
+def status(json_output: bool = typer.Option(False, "--json")):
     """Show a concise platform, node, and run count summary."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    cfg = load_platform_config(paths)
-    state = store.get_platform_status() or {}
-    effective_status, stale = _effective_scheduler_status(state)
-    node = service_node_info(paths)
-    console.print(
-        f"Platform: {_pretty_status(effective_status)}  (node: {cfg.node_id}, version {cfg.platform_version})"
-    )
-    if stale:
-        console.print(f"[yellow]Scheduler process is gone; recorded {state.get('status')} state is stale.[/yellow]")
-    console.print(f"Root: {paths.root}")
-    console.print(f"Automatic evaluation: {'on' if cfg.auto_evaluate else 'off'}")
-    if node:
-        console.print(
-            f"Node: {node.get('hostname')} | GPU: {_gpu_summary(node)} "
-            f"| CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB"
-        )
-    runs = store.list_runs()
-    counts: dict[str, int] = {}
-    for r in runs:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
-    console.print(
-        "Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none")
-    )
-    if effective_status in (PlatformStatus.OFF.value, PlatformStatus.ERROR.value) and any(
-        counts.get(s.value, 0) for s in QUEUED_STATUSES
-    ):
+    if json_output:
+        _json(services.status_summary(paths))
+        return
+    info = services.status_summary(paths)
+    scheduler = info["scheduler"]
+    console.print(f"Platform: {_pretty_status(scheduler['status'])}  (node: {info['node_id']}, version {info['platform_version']})")
+    if scheduler["stale"]:
+        console.print(f"[yellow]Scheduler process is gone; recorded {scheduler['recorded_status']} state is stale.[/yellow]")
+    console.print(f"Root: {info['platform_root']}")
+    console.print(f"Automatic evaluation: {'on' if info['auto_evaluate'] else 'off'}")
+    node = info["node"]
+    console.print(f"Node: {node.get('hostname')} | GPU: {_gpu_summary(node)} | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB")
+    counts = info["runs_by_status"]
+    console.print("Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"))
+    if not scheduler["accepting_work"] and any(counts.get(s.value, 0) for s in QUEUED_STATUSES):
         console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
-    store.close()
 
 
 @node_app.command("info")
-def node_info():
+def node_info(json_output: bool = typer.Option(False, "--json")):
     """Show local node hardware."""
     paths = _paths()
     _require_initialized(paths)
     det = service_node_info(paths)
+    if json_output:
+        _json(det)
+        return
     table = Table(title=f"Host hardware — {det['node_id']}")
     table.add_column("Property")
     table.add_column("Value")
@@ -538,19 +551,15 @@ def node_env_add(
     env = NodeEnvironment(name=name, conda_env=conda_env, python=python, description=description)
     if conda_env and not python:
         from rexp.server.scheduler import resolve_conda_python
-
-        resolved = resolve_conda_python(conda_env)
-        if resolved:
-            env.python = resolved
-            console.print(f"[green]Environment '{name}' registered (python: {resolved}).[/green]")
-        else:
-            console.print(
-                f"[yellow]Environment '{name}' registered, but conda env '{conda_env}' could not be "
-                f"resolved in this shell. Run from a conda-activated terminal, or re-add with "
-                f"--python <path>.[/yellow]"
-            )
-    else:
-        console.print(f"[green]Environment '{name}' registered.[/green]")
+        env.python = resolve_conda_python(conda_env)
+    changed = previous is None or previous.conda_env != env.conda_env or previous.python != env.python
+    if changed:
+        try:
+            services.ensure_environment_unused(paths, name)
+        except ValueError as exc:
+            console.print(str(exc), markup=False)
+            raise typer.Exit(1)
+    console.print(f"Environment '{name}' registered (python: {env.python or 'unresolved'}).", markup=False)
     node_cfg.environments[name] = env
     save_nodes_config(paths, node_cfg)
     store = _store(paths)
@@ -609,15 +618,11 @@ def node_env_update(
     """Update the introduction without changing the interpreter or its packages."""
     paths = _paths()
     _require_initialized(paths)
-    node_cfg = load_nodes_config(paths)
-    if name not in node_cfg.environments:
-        console.print(f"Environment '{name}' is not registered.", markup=False)
+    try:
+        services.env_update(paths, name, description)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    if not description.strip():
-        console.print("[red]Description must not be blank.[/red]")
-        raise typer.Exit(1)
-    node_cfg.environments[name].description = description.strip()
-    save_nodes_config(paths, node_cfg)
     console.print(f"Environment '{name}' description updated.", markup=False)
 
 
@@ -626,89 +631,53 @@ def node_env_remove(name: str):
     """Remove an environment registration."""
     paths = _paths()
     _require_initialized(paths)
-    node_cfg = load_nodes_config(paths)
-    if name not in node_cfg.environments:
-        console.print(f"[yellow]Environment '{name}' is not registered.[/yellow]")
+    try:
+        services.env_remove(paths, name)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    del node_cfg.environments[name]
-    save_nodes_config(paths, node_cfg)
-    store = _store(paths)
-    store.delete_env_cache(name)
-    store.close()
-    console.print(f"Environment '{name}' removed.")
+    console.print(f"Environment '{name}' registration removed; its files were kept.", markup=False)
 
 
 @env_app.command("install-deps")
 def node_env_install_deps(
     name: str,
-    research: bool = typer.Option(False, "--research", help="also install research deps (transformers etc.)"),
+    research: bool = typer.Option(False, "--research", help="Also install the optional research package preset; use project deps for project-specific versions."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm package changes to this experiment environment"),
 ):
     """Install the platform runtime dependencies into an experiment environment."""
-    from rexp.server.scheduler import resolve_conda_python
+    from rexp.server.dependencies import install_environment_dependencies
 
     paths = _paths()
     _require_initialized(paths)
-    node_cfg = load_nodes_config(paths)
-    env = node_cfg.environments.get(name) if name != "default" else node_cfg.environments.get("default")
-    if env is None:
-        console.print(
-            f"[red]Environment '{name}' is not registered. Run `lab node env add <name> --conda-env ...` first.[/red]"
-        )
+    if not yes:
+        console.print("Review the target environment, stop the scheduler, then pass --yes to modify packages.")
         raise typer.Exit(1)
-    py = None
-    if env.python and Path(env.python).expanduser().exists():
-        py = env.python
-    elif env.conda_env:
-        py = resolve_conda_python(env.conda_env)
-    if not py:
-        console.print(f"[red]Could not resolve python for environment '{name}'.[/red]")
+    try:
+        result = install_environment_dependencies(paths, name, research=research)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    pkgs = ["pyyaml", "pydantic", "typer", "rich"]
-    if research:
-        pkgs += [
-            "numpy", "transformers", "accelerate", "datasets",
-            "huggingface_hub", "safetensors", "einops", "tqdm",
-        ]
-    console.print(f"Installing into {py}: {' '.join(pkgs)}")
-    r = subprocess.run([py, "-m", "pip", "install", *pkgs])
-    if r.returncode != 0:
-        console.print("[red]pip install failed.[/red]")
-        raise typer.Exit(r.returncode)
-    store = _store(paths)
-    store.delete_env_cache(name)
-    store.close()
-    console.print("[green]Dependencies installed. Run `lab node env list` to verify the refreshed environment.[/green]")
+    console.print(f"Dependencies installed into {result['python']}. Use `lab node env show {name} --refresh` to verify.", markup=False)
 
 
 @node_app.command("schedule-set")
 def node_schedule_set(
-    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="开启/关闭每日运行时间限制"),
-    latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help='每日运行截止时间 HH:MM，例如 23:00'),
-    timezone: Optional[str] = typer.Option(None, "--timezone", help="每日截止时间使用的时区"),
-    pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes", help="截止前多少分钟请求暂停实验"),
+    enabled: Optional[bool] = typer.Option(None, "--enabled/--disabled", help="Enable/disable the daily cutoff; does not start/stop the scheduler"),
+    latest_run_time: Optional[str] = typer.Option(None, "--latest-run-time", help="Daily cutoff HH:MM, e.g. 23:00"),
+    timezone: Optional[str] = typer.Option(None, "--timezone", help="IANA timezone for the daily cutoff"),
+    pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes", min=0, help="Minutes before the cutoff to request a pause"),
 ):
-    """查看/设置每日运行时间限制；实验调度器用 lab start 启动。无参数时只查看。"""
+    """Show/set the daily cutoff. Use lab start for the scheduler. No arguments: read only."""
     paths = _paths()
     _require_initialized(paths)
-    node_cfg = load_nodes_config(paths)
-    if enabled is not None:
-        node_cfg.schedule.enabled = enabled
-    if latest_run_time is not None:
-        if not re.fullmatch(r"\d{1,2}:\d{2}", latest_run_time):
-            console.print(f"[red]Invalid --latest-run-time '{latest_run_time}'; expected HH:MM (e.g. 23:00).[/red]")
-            raise typer.Exit(1)
-        hh, mm = latest_run_time.split(":")
-        if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
-            console.print(f"[red]Invalid --latest-run-time '{latest_run_time}'; hours 00-23, minutes 00-59.[/red]")
-            raise typer.Exit(1)
-        node_cfg.schedule.latest_run_time = latest_run_time
-    if timezone:
-        node_cfg.schedule.timezone = timezone
-    if pause_before_minutes is not None:
-        node_cfg.schedule.pause_before_minutes = pause_before_minutes
-    if any(value is not None for value in (enabled, latest_run_time, timezone, pause_before_minutes)):
-        save_nodes_config(paths, node_cfg)
-    _print_daily_run_window(node_cfg.schedule.model_dump(), show_scheduler_hint=True)
+    try:
+        schedule = services.node_schedule(paths, enabled=enabled, latest_run_time=latest_run_time,
+                                         timezone=timezone, pause_before_minutes=pause_before_minutes)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    _print_daily_run_window(schedule, show_scheduler_hint=True)
 
 
 @node_app.command("gpu-limit")
@@ -719,14 +688,11 @@ def node_gpu_limit(
     """Show or set the maximum number of GPUs one run may use on this node."""
     paths = _paths()
     _require_initialized(paths)
-    if max_per_run is not None and unlimited:
-        console.print("[red]Choose --max-per-run or --unlimited, not both.[/red]")
+    try:
+        current = services.node_gpu_limit(paths, max_per_run, unlimited=unlimited)["max_gpus_per_run"]
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    node_cfg = load_nodes_config(paths)
-    if max_per_run is not None or unlimited:
-        node_cfg.max_gpus_per_run = None if unlimited else max_per_run
-        save_nodes_config(paths, node_cfg)
-    current = node_cfg.max_gpus_per_run
     console.print(f"Maximum GPUs per run: {current if current is not None else 'unlimited'}")
 
 
@@ -734,34 +700,17 @@ def node_gpu_limit(
 def project_create(
     project: str,
     version: str = typer.Option("v1", "--version"),
-    domain: list[str] = typer.Option([], "--domain"),
     template: str = typer.Option("default", "--template"),
 ):
     """Scaffold research/<project>/<version>/ from a template."""
     paths = _paths()
     _require_initialized(paths)
-    dest = paths.project_dir(project, version)
-    if dest.exists() and any(dest.iterdir()):
-        console.print(f"[red]Project dir already exists and is not empty: {dest}[/red]")
+    try:
+        created = services.create_project(paths, project, version, template)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    templates = template_root(paths)
-    tpl_dir = templates / template
-    if not tpl_dir.exists():
-        available = [p.name for p in templates.iterdir() if p.is_dir()]
-        console.print(f"[red]Template '{template}' not found. Available: {available}[/red]")
-        raise typer.Exit(1)
-    dest.mkdir(parents=True, exist_ok=True)
-    for src in tpl_dir.rglob("*"):
-        if src.is_dir():
-            continue
-        if "__pycache__" in src.parts or src.suffix in (".pyc", ".pyo"):
-            continue
-        target = dest / src.relative_to(tpl_dir)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        text = src.read_text(encoding="utf-8")
-        text = text.replace("{{project}}", project).replace("{{version}}", version)
-        target.write_text(text, encoding="utf-8")
-    console.print(f"[green]Project created: {dest}[/green]")
+    console.print(f"Project created: {created['path']}", markup=False)
     console.print("Edit configs/*.yaml, then `lab submit ...`")
 
 
@@ -1066,6 +1015,10 @@ def submit(
     console.print(
         f"[green]Submitted {project}/{version}/{rec['run_id']}[/green] (status PENDING)"
     )
+    scheduler = rec["scheduler"]
+    console.print(f"Scheduler: {scheduler['status']} (process alive: {scheduler['alive']}).")
+    if not scheduler["accepting_work"]:
+        console.print("[yellow]Submission queued only. Run `lab start` in a persistent session to execute it.[/yellow]")
     if not rec.get("environment"):
         node_cfg = load_nodes_config(paths)
         if "default" not in node_cfg.environments:
@@ -1077,28 +1030,29 @@ def submit(
 
 
 @app.command()
-def queue():
-    """List queued experiments."""
+def queue(json_output: bool = typer.Option(False, "--json")):
+    """List queued descriptions, resource requests and wait reasons."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    runs = store.list_runs(status=[s.value for s in QUEUED_STATUSES])
-    table = Table(title="Queue")
-    for col in ("run_id", "project/version", "experiment", "status", "wait_reason"):
-        table.add_column(col)
-    for r in runs:
-        table.add_row(
-            r["run_id"],
-            f"{r['project']}/{r['version']}",
-            r["experiment_name"] or "",
-            _pretty_status(r["status"]),
-            r.get("wait_reason") or "",
-        )
+    snapshot = services.queue_snapshot(paths)
+    rows, scheduler = snapshot["runs"], snapshot["scheduler"]
+    if json_output:
+        _json(snapshot)
+        return
+    table = Table(title="Queue", box=box.SQUARE, padding=0)
+    table.add_column("run_id", no_wrap=True)
+    table.add_column("desc", max_width=28, no_wrap=True, overflow="ellipsis")
+    table.add_column("status", no_wrap=True)
+    table.add_column("request", max_width=24, overflow="fold")
+    table.add_column("wait_reason", overflow="fold")
+    for run in rows:
+        resources = json.loads(run.get("resources") or "{}")
+        request = ", ".join(f"{k}={v}" for k, v in resources.items() if v is not None)
+        table.add_row(run["run_id"], Text(" ".join((run.get("description") or "—").split())),
+                      _pretty_status(run["status"]), Text(request or "—"), Text(run.get("wait_reason") or "—"))
     console.print(table)
-    effective_status, _ = _effective_scheduler_status(store.get_platform_status() or {})
-    if runs and effective_status in (PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
-        console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
-    store.close()
+    if rows and not scheduler["accepting_work"]:
+        console.print("[yellow]Scheduler is not accepting work; queued runs need `lab start` in a persistent session.[/yellow]")
 
 
 @app.command()
@@ -1106,12 +1060,12 @@ def runs(
     project: Optional[str] = typer.Option(None, "--project"),
     status_filter: Optional[str] = typer.Option(None, "--status"),
     json_output: bool = typer.Option(False, "--json", help="Machine-readable run records."),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="最近多少条；终端默认 30 条，JSON 默认全部"),
-    all_runs: bool = typer.Option(False, "--all", help="显示全部匹配记录"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Latest N records; terminal defaults to 30, JSON defaults to all"),
+    all_runs: bool = typer.Option(False, "--all", help="Show all matching records"),
 ):
-    """查看实验记录；终端默认最近 30 条，按提交时间从早到晚显示。"""
+    """List runs in submission order; terminal defaults to the latest 30."""
     if all_runs and limit is not None:
-        console.print("[red]--all 与 --limit 不能同时使用。[/red]")
+        console.print("[red]--all and --limit cannot be used together.[/red]")
         raise typer.Exit(1)
     paths = _paths()
     _require_initialized(paths)
@@ -1159,20 +1113,24 @@ def runs(
         )
     console.print(table)
     if truncated:
-        console.print(f"仅显示最近 {effective_limit} 条匹配记录；用 `lab runs --all` 查看全部，或 `--limit N` 指定条数。")
+        console.print(f"Showing the latest {effective_limit} matching records; use `lab runs --all` or `--limit N`.")
     store.close()
 
 
 @run_app.command("show")
-def run_show(run_id: str):
+def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     """Show one run record."""
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
-    r = store.get_run(run_id)
+    r = services.get_run(paths, run_id)
     if not r:
         console.print(f"[red]Run {run_id} not found.[/red]")
         raise typer.Exit(1)
+    if json_output:
+        _json(r)
+        store.close()
+        return
     platform_cfg = load_platform_config(paths)
     for k in (
         "run_id", "project", "version", "experiment_name", "description", "status", "target_node",
@@ -1197,6 +1155,10 @@ def run_show(run_id: str):
         evaluation_state = "waiting for execution to complete"
     else:
         evaluation_state = "pending (automatic evaluation off)" if not platform_cfg.auto_evaluate else "pending"
+    checkpoint = r["checkpoint"]
+    console.print(f"checkpoint: {json.dumps(checkpoint['latest'], ensure_ascii=False) if checkpoint['latest'] else 'none'}", markup=False)
+    console.print(f"can_resume: {checkpoint['can_resume']}; reason: {checkpoint['resume_blocked_reason'] or 'ready'}")
+    console.print(f"progress_since_checkpoint: {checkpoint['progress_since_checkpoint']}")
     console.print(f"evaluation: {evaluation_state}; configured: {configured.evaluation}")
     console.print(f"analysis scripts configured: {configured.analysis or 'none'}")
     run_dir = paths.run_dir(r["project"], r["version"], run_id)
@@ -1207,25 +1169,22 @@ def run_show(run_id: str):
 
 
 @run_app.command("logs")
-def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, max=1000)):
+def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, max=1000),
+             json_output: bool = typer.Option(False, "--json")):
     """Show the last lines of an experiment log."""
-    from collections import deque
-
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    run = store.get_run(run_id)
-    store.close()
-    if not run:
-        console.print(f"[red]Run {run_id} not found.[/red]")
+    try:
+        result = services.run_logs(paths, run_id, lines)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    log = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "experiment.log"
-    if not log.is_file():
-        console.print(f"[yellow]No experiment log yet for {run_id} (status: {run['status']}).[/yellow]")
-        return
-    with log.open(encoding="utf-8", errors="replace") as handle:
-        tail = deque(handle, maxlen=lines)
-    console.print("".join(tail), end="", markup=False, highlight=False)
+    if json_output:
+        _json(result)
+    elif result["exists"]:
+        sys.stdout.write(result["text"])
+    else:
+        console.print(f"No experiment log yet for {run_id} (status: {result['status']}).")
 
 
 @run_app.command("resume")
@@ -1244,27 +1203,21 @@ def resume(run_id: str):
 
 
 @run_app.command("cancel")
-def cancel(run_id: str):
-    """Cancel a run (running ones are paused and marked CANCELLED)."""
+def cancel(run_id: str, json_output: bool = typer.Option(False, "--json")):
+    """Cancel scheduling and request a running experiment to exit cooperatively."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    r = store.get_run(run_id)
-    if not r:
-        console.print(f"[red]Run {run_id} not found.[/red]")
+    try:
+        result = services.cancel_run(paths, run_id)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    if r["status"] in (
-        ExperimentStatus.COMPLETED.value,
-        ExperimentStatus.FAILED.value,
-        ExperimentStatus.CANCELLED.value,
-    ):
-        console.print(f"[yellow]Run {run_id} is already {r['status']}; nothing to cancel.[/yellow]")
-        raise typer.Exit(1)
-    store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
-    pause_file = paths.run_dir(r["project"], r["version"], run_id) / "logs" / "pause.request"
-    pause_file.write_text(now_iso(), encoding="utf-8")
-    console.print(f"{run_id} cancelled.")
-    store.close()
+    if json_output:
+        _json(result)
+    elif result["cancellation"]["process_alive"]:
+        console.print(f"{run_id}: cancellation requested; runner is still exiting. CANCELLED does not confirm process exit.")
+    else:
+        console.print(f"{run_id} cancelled; no live runner process group detected.")
 
 
 @run_app.command("retry")
@@ -1275,60 +1228,14 @@ def retry(
     """Retry a run as a NEW run (run_XXX); the old run is preserved."""
     paths = _paths()
     _require_initialized(paths)
-    store = _store(paths)
-    old = store.get_run(run_id)
-    if not old:
-        console.print(f"[red]Run {run_id} not found.[/red]")
+    try:
+        result = services.retry_run(paths, run_id, config)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    snapshot = old["config_snapshot"]
-    if config:
-        p = Path(config).expanduser().resolve()
-        if not p.exists():
-            console.print(f"[red]Config not found: {p}[/red]")
-            raise typer.Exit(1)
-        try:
-            replacement = ExperimentConfig.from_yaml_text(p.read_text(encoding="utf-8"))
-            replacement.require_submission_metadata()
-            snapshot = replacement.to_yaml_text()
-        except Exception as exc:
-            console.print(f"[red]Invalid config: {p}[/red]")
-            console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
-            raise typer.Exit(1)
-    new_cfg = ExperimentConfig.from_yaml_text(snapshot)
-    new_id = store.next_run_id(old["project"], old["version"])
-    rec = {
-        **old,
-        "run_id": new_id,
-        "status": ExperimentStatus.PENDING.value,
-        "prev_run_id": old["run_id"],
-        "submitted_at": now_iso(),
-        "started_at": None,
-        "finished_at": None,
-        "pid": None,
-        "exit_code": None,
-        "error_message": None,
-        "wait_reason": None,
-        "progress": None,
-        "checkpoint_meta": None,
-        "heartbeat_at": None,
-        "python_executable": None,
-        "evaluation_results": None,
-        "allocated_gpu_ids": None,
-        "resume_requested": 0,
-        "config_snapshot": snapshot,
-        "experiment_name": new_cfg.name,
-        "description": new_cfg.description,
-        "total_samples": new_cfg.total_samples,
-        "environment": new_cfg.environment,
-        "target_node": new_cfg.target.node,
-        "seed": new_cfg.seed,
-        "resources": json.dumps(new_cfg.resources.model_dump(mode="json")),
-    }
-    store.add_run(rec)
-    create_run_dirs(paths, old["project"], old["version"], new_id)
-    _write_provenance(paths, rec)
-    console.print(f"[green]Retry created {new_id} (previous {run_id} kept as {old['status']}).[/green]")
-    store.close()
+    console.print(f"Retry created {result['run_id']} (previous {run_id} kept).")
+    if not services.scheduler_info(paths)["accepting_work"]:
+        console.print("Scheduler is not running; use `lab start` in a persistent session.")
 
 
 @run_app.command("eval")
@@ -1344,17 +1251,11 @@ def eval(
     if not r:
         console.print(f"[red]Run {run_id} not found.[/red]")
         raise typer.Exit(1)
-    cfg = ExperimentConfig.from_yaml_text(r["config_snapshot"])
-    names = [evaluator] if evaluator else (cfg.evaluation or [])
-    if not names:
-        console.print("[yellow]No evaluators configured; pass --evaluator <name>.[/yellow]")
-        raise typer.Exit(1)
     try:
-        results = run_evaluations(paths, r, names)
+        results = services.eval_run(paths, run_id, evaluator)
     except Exception as exc:
         sys.stderr.write(f"Evaluation failed: {type(exc).__name__}: {exc}\n")
         raise typer.Exit(1)
-    store.update_run(run_id, evaluation_results=json.dumps(results, ensure_ascii=False))
     console.print(
         f"[green]Evaluation written: {paths.run_dir(r['project'], r['version'], run_id) / 'evaluation' / 'metrics.json'}[/green]"
     )
@@ -1375,21 +1276,10 @@ def analyze(
     if not r:
         console.print(f"[red]Run {run_id} not found.[/red]")
         raise typer.Exit(1)
-    cfg = ExperimentConfig.from_yaml_text(r["config_snapshot"])
-    names = [script] if script else (cfg.analysis or [])
-    if not names:
-        available = sorted(p.stem for p in paths.analysis_dir(r["project"], r["version"]).glob("*.py")
-                           if p.stem != "__init__")
-        console.print(
-            f"[yellow]Run {run_id} has no default analysis in its saved config. "
-            f"Available scripts: {', '.join(available) or 'none'}. "
-            f"Use `lab run analyze {run_id} --script <name>` if appropriate.[/yellow]"
-        )
-        raise typer.Exit(1)
     try:
-        summary = run_analysis(paths, r, names)
+        summary = services.analyze_run(paths, run_id, script)
     except Exception as exc:
-        sys.stderr.write(f"Analysis failed: {type(exc).__name__}: {exc}\n")
+        console.print(f"Analysis failed: {type(exc).__name__}: {exc}", markup=False)
         raise typer.Exit(1)
     console.print(
         f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"

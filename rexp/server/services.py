@@ -118,7 +118,7 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
         store.add_run(rec)
         create_run_dirs(paths, project, version, run_id)
         write_run_provenance(paths, rec, None, environment_snapshot())
-        return rec
+        return {**rec, "scheduler": scheduler_info(paths)}
     finally:
         store.close()
 
@@ -127,10 +127,13 @@ def list_runs(
     paths: Paths,
     project: Optional[str] = None,
     status: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> list[dict]:
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1")
     store = StateStore(paths)
     try:
-        return store.list_runs(project=project, status=status)
+        return store.list_runs(project=project, status=status, limit=limit)
     finally:
         store.close()
 
@@ -138,7 +141,8 @@ def list_runs(
 def get_run(paths: Paths, run_id: str) -> Optional[dict]:
     store = StateStore(paths)
     try:
-        return store.get_run(run_id)
+        run = store.get_run(run_id)
+        return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run)} if run else None
     finally:
         store.close()
 
@@ -197,7 +201,10 @@ def cancel_run(paths: Paths, run_id: str) -> dict:
         store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
         pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
         pause_file.write_text(now_iso(), encoding="utf-8")
-        return store.get_run(run_id)
+        result = store.get_run(run_id)
+        from rexp.core.process import is_process_group_alive
+        result["cancellation"] = {"requested": True, "process_alive": is_process_group_alive(run.get("pid"))}
+        return result
     finally:
         store.close()
 
@@ -284,7 +291,8 @@ def analyze_run(paths: Paths, run_id: str, script: Optional[str] = None) -> dict
     cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
     names = [script] if script else (cfg.analysis or [])
     if not names:
-        raise ValueError("No analysis scripts configured; pass a script name")
+        available = sorted(p.stem for p in paths.analysis_dir(run["project"], run["version"]).glob("*.py") if p.stem != "__init__")
+        raise ValueError(f"Run has no default analysis in the saved config. Available scripts: {', '.join(available) or 'none'}. Pass --script <name> if appropriate.")
     return run_analysis(paths, run, names)
 
 
@@ -299,8 +307,6 @@ def list_projects(paths: Paths) -> list[dict]:
 
 
 def create_project(paths: Paths, project: str, version: str, template: str = "default") -> dict:
-    import shutil
-
     dest = paths.project_dir(project, version)
     if dest.exists() and any(dest.iterdir()):
         raise ValueError(f"Project dir already exists and is not empty: {dest}")
@@ -309,7 +315,7 @@ def create_project(paths: Paths, project: str, version: str, template: str = "de
         raise FileNotFoundError(f"Template '{template}' not found")
     dest.mkdir(parents=True, exist_ok=True)
     for src in tpl_dir.rglob("*"):
-        if src.is_dir():
+        if src.is_dir() or "__pycache__" in src.parts or src.suffix in (".pyc", ".pyo"):
             continue
         target = dest / src.relative_to(tpl_dir)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -414,13 +420,13 @@ def platform_config(paths: Paths) -> dict:
     return facts
 
 
-def list_skills(paths: Paths) -> dict[str, str]:
+def list_skills(paths: Optional[Paths] = None) -> dict[str, str]:
     """Return SKILL.md contents from the source checkout or installed package."""
     out: dict[str, str] = {}
     here = Path(__file__).resolve()
     candidates = []
     source_skills = here.parents[2] / "skills"
-    if source_skills.is_dir() and source_skills not in candidates:
+    if (here.parents[2] / "pyproject.toml").is_file() and source_skills.is_dir() and source_skills not in candidates:
         candidates.append(source_skills)
     bundled = here.parents[1] / "skills"
     if bundled.is_dir() and bundled not in candidates:
@@ -488,3 +494,175 @@ def run_analysis_result(paths: Paths, run_id: str) -> dict:
         raise FileNotFoundError(f"summary.json not found for {run_id}; run analysis first")
     import json as _json
     return _json.loads(summary_file.read_text(encoding="utf-8"))
+
+
+def skill_catalog() -> dict:
+    """Discover skills from the same release used by CLI and native MCP."""
+    import hashlib
+    import yaml
+
+    items = []
+    for name, content in list_skills().items():
+        description = ""
+        if content.startswith("---\n"):
+            metadata = yaml.safe_load(content.split("---", 2)[1]) or {}
+            description = metadata.get("description", "")
+        items.append({"name": name, "description": description,
+                      "sha256": hashlib.sha256(content.encode()).hexdigest()})
+    return {"schema_version": 1, "platform_version": __version__, "skills": items}
+
+
+def read_skill(name: str) -> dict:
+    content = list_skills().get(name)
+    if content is None:
+        raise ValueError(f"Unknown skill '{name}'; use lab skills list")
+    item = next(item for item in skill_catalog()["skills"] if item["name"] == name)
+    return {"schema_version": 1, "platform_version": __version__, **item, "content": content}
+
+
+def scheduler_info(paths: Paths) -> dict:
+    """Read effective process state without changing the scheduler record."""
+    from rexp.core.process import is_process_alive
+
+    store = StateStore(paths)
+    try:
+        state = store.get_platform_status() or {}
+    finally:
+        store.close()
+    recorded = state.get("status") or "OFF"
+    alive = bool(state.get("scheduler_pid") and is_process_alive(state["scheduler_pid"]))
+    stale = recorded in {"RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"} and not alive
+    return {"status": "OFF" if stale else recorded, "recorded_status": recorded,
+            "pid": state.get("scheduler_pid"), "alive": alive, "stale": stale,
+            "accepting_work": alive and recorded in {"RUNNING", "IDLE", "SCHEDULE_BLOCKED"}}
+
+
+def status_summary(paths: Paths) -> dict:
+    from collections import Counter
+
+    cfg = load_platform_config(paths)
+    return {"schema_version": 1, "platform_version": __version__, "platform_root": str(paths.root),
+            "node_id": cfg.node_id, "auto_evaluate": cfg.auto_evaluate,
+            "scheduler": scheduler_info(paths), "node": node_info(paths),
+            "runs_by_status": dict(Counter(run["status"] for run in list_runs(paths)))}
+
+
+def checkpoint_info(paths: Paths, run: dict) -> dict:
+    from rexp.core.storage import inspect_latest_checkpoint
+    from rexp.core.process import is_process_group_alive
+
+    checkpoint = inspect_latest_checkpoint(paths.run_dir(run["project"], run["version"], run["run_id"]))
+    reason = None
+    if run["status"] not in {"PAUSED", "RECOVERABLE"}:
+        reason = "Only PAUSED/RECOVERABLE runs can be resumed"
+    elif is_process_group_alive(run.get("pid")):
+        reason = "Previous runner process group is still alive"
+    elif checkpoint is None:
+        reason = "No valid checkpoint"
+    delta = None
+    if checkpoint and run.get("progress") is not None and checkpoint.get("progress") is not None:
+        delta = max(0, run["progress"] - checkpoint["progress"])
+    return {"latest": checkpoint, "can_resume": reason is None, "resume_blocked_reason": reason,
+            "progress_since_checkpoint": delta}
+
+
+def run_logs(paths: Paths, run_id: str, lines: int = 50) -> dict:
+    from collections import deque
+
+    if not 1 <= lines <= 1000:
+        raise ValueError("lines must be between 1 and 1000")
+    store = StateStore(paths)
+    try:
+        run = store.get_run(run_id)
+    finally:
+        store.close()
+    if run is None:
+        raise FileNotFoundError(f"Run {run_id} not found")
+    log = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "experiment.log"
+    text = ""
+    if log.is_file():
+        with log.open(encoding="utf-8", errors="replace") as handle:
+            text = "".join(deque(handle, maxlen=lines))
+    return {"schema_version": 1, "run_id": run_id, "status": run["status"], "path": str(log),
+            "exists": log.is_file(), "text": text}
+
+
+def ensure_environment_unused(paths: Paths, name: str) -> None:
+    """Do not rebind/remove names referenced by unfinished runs."""
+    from rexp.core.process import is_process_group_alive
+
+    terminal = {"COMPLETED", "FAILED", "CANCELLED"}
+    users = [r["run_id"] for r in list_runs(paths)
+             if (r.get("environment") or "default") == name and (r["status"] not in terminal or is_process_group_alive(r.get("pid")))]
+    if users:
+        raise ValueError(f"Environment '{name}' is referenced by unfinished runs: {', '.join(users)}")
+
+
+def env_update(paths: Paths, name: str, description: str) -> dict:
+    from rexp.core.config import save_nodes_config
+
+    node = load_nodes_config(paths)
+    if name not in node.environments:
+        raise ValueError(f"Environment '{name}' is not registered")
+    if not description.strip():
+        raise ValueError("Description must not be blank")
+    node.environments[name].description = description.strip()
+    save_nodes_config(paths, node)
+    return {"name": name, "description": description.strip()}
+
+
+def env_remove(paths: Paths, name: str) -> dict:
+    from rexp.core.config import save_nodes_config
+
+    node = load_nodes_config(paths)
+    if name not in node.environments:
+        raise ValueError(f"Environment '{name}' is not registered")
+    ensure_environment_unused(paths, name)
+    del node.environments[name]
+    save_nodes_config(paths, node)
+    store = StateStore(paths)
+    try:
+        store.delete_env_cache(name)
+    finally:
+        store.close()
+    return {"name": name, "removed": True, "environment_deleted": False}
+
+
+def node_schedule(paths: Paths, *, enabled=None, latest_run_time=None, timezone=None, pause_before_minutes=None) -> dict:
+    import re
+    from zoneinfo import ZoneInfo
+    from rexp.core.config import save_nodes_config
+
+    node = load_nodes_config(paths)
+    if latest_run_time is not None:
+        if not re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", latest_run_time):
+            raise ValueError("Invalid daily cutoff; expected HH:MM (00:00 to 23:59)")
+    if timezone is not None:
+        try:
+            ZoneInfo(timezone)
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Invalid IANA timezone") from exc
+    if pause_before_minutes is not None and pause_before_minutes < 0:
+        raise ValueError("pause_before_minutes must be nonnegative")
+    updates = {k: v for k, v in dict(enabled=enabled, latest_run_time=latest_run_time,
+               timezone=timezone, pause_before_minutes=pause_before_minutes).items() if v is not None}
+    if updates:
+        node.schedule = type(node.schedule).model_validate({**node.schedule.model_dump(), **updates})
+        save_nodes_config(paths, node)
+    return node.schedule.model_dump()
+
+
+def node_gpu_limit(paths: Paths, max_per_run=None, *, unlimited=False) -> dict:
+    from rexp.core.config import save_nodes_config
+
+    if max_per_run is not None and (max_per_run < 1 or unlimited):
+        raise ValueError("Use a positive max_per_run or unlimited=true, not both")
+    node = load_nodes_config(paths)
+    if max_per_run is not None or unlimited:
+        node.max_gpus_per_run = None if unlimited else max_per_run
+        save_nodes_config(paths, node)
+    return {"max_gpus_per_run": node.max_gpus_per_run}
+
+
+def queue_snapshot(paths: Paths) -> dict:
+    return {"schema_version": 1, "scheduler": scheduler_info(paths), "runs": queue_runs(paths)}

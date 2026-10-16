@@ -197,3 +197,22 @@ runs/<project>/<version>/<run_id>/
 启动恢复将有有效断点的 PAUSED/RECOVERABLE 原子置为 PENDING、`resume_requested=1`，
 显示进度回退到断点位置；清除旧 PID、分配 GPU、开始/结束时间及退出错误。
 实际 GPU 在正常调度时重新分配，失败、取消、完成的任务不自动恢复。
+
+
+## 插件查询接口（2026-10-16）
+
+- skill catalog: `{schema_version:1,platform_version,skills:[{name,description,sha256}]}`；
+  skill detail 增加 `content`，哈希为正文 UTF-8 的 SHA256。缺少名称报错，不返回空成功。
+- status: `{schema_version:1,platform_version,platform_root,node_id,auto_evaluate,node,
+  scheduler,runs_by_status}`。scheduler 含 `status`（有效状态）、`recorded_status`、`pid`、
+  `alive`、`stale`、`accepting_work`；SCHEDULE_BLOCKED 表示进程可接收队列但受每日窗口限制。
+- queue JSON: `{schema_version:1,scheduler,runs}`。run show JSON 返回数据库记录，加 `schema_version:1` 与 `checkpoint`。
+  原始 `resources` / `allocated_gpu_ids` / `config_snapshot` 保留数据库字符串类型以兼容旧使用者；
+  `lab runs --json` 的 schema_version=1、字段及 GPU 数组保持原样，默认不截断历史。
+- checkpoint: `{latest,can_resume,resume_blocked_reason,progress_since_checkpoint}`；latest 缺失为 null，
+  存在时含 file/progress/saved_at/size/tag，不包含 payload；差值未知为 null，不代表恢复后必定成功。
+  恢复还受后续调度时的环境/资源等条件约束。损坏记录/路径越界/校验失败的断点被跳过。
+- logs: `{schema_version:1,run_id,status,path,exists,text}`；1–1000 行，尚无文件时 exists=false、text=""。
+- submit 增加 scheduler；cancel 增加 `{cancellation:{requested:true,process_alive:boolean}}`，
+  不改变 CANCELLED 状态语义。缺失任务/非法操作仍报错。机器时间保留原始 UTC，终端显示平台时区。
+- 新结构采用整数 schema_version=1，不修改既有 platform info 的字符串版本 "0.2"。

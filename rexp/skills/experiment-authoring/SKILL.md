@@ -1,3 +1,8 @@
+---
+name: experiment-authoring
+description: 为 REXP 设计实验、样本进度、适度频率的断点与评测脚本。编写或提交实验前读取。
+---
+
 # Experiment Authoring Skill
 
 本 Skill 供科研 AI Agent 使用：把用户的科研 Idea 变成规范的 Research Project、

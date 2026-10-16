@@ -129,3 +129,17 @@ WAITING_FOR_SCHEDULE；暂停 PAUSING → PAUSED；异常退出或断电 → REC
 `checkpoint()` 才保存状态文件、校验和并更新断点记录。进度可以领先于最近断点，
 恢复时以最近有效断点为准，期间未保存的部分需要重算。保存频率由实验设计决定，
 不由平台强制逐样本触发。实验在安全边界发现暂停请求后可提前保存一次断点并响应暂停。
+
+
+## 独立插件接入与共享服务（2026-10-16）
+
+platform 不依赖 SSH MCP。CLI 与 stdio 原生 MCP 都调用 services；项目创建、取消、重试、
+评测、分析与节点策略共用业务入口。SSH MCP 的声明式插件仅通过 SSH 调用 lab，文件走 SFTP；
+本机 Web 生命周期与 MCP 会话、调度器相互独立。用户 registry 留在宿主机个人配置目录。
+技能通过 services.list_skills / skill_catalog / read_skill 读取同一份当前发布包内容；CLI 获取
+不依赖初始化。运行状态显式分离数据库记录与调度器进程存活状态。断点详情流式验证校验和，
+不为查看状态把 tensor checkpoint 加载进内存。
+
+环境改包共用 dependencies.environment_mutation_info / ensure_environment_modifiable，禁止修改平台
+Python、活动任务使用的解释器，要求先停止调度器；检查不是跨进程事务锁，调用者仍须避免在安装期间
+从其他终端启动调度器。环境重绑定/移除保护队列和暂停任务，描述修改不改变解释器。

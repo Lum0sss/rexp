@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -94,22 +93,72 @@ def check_project_dependencies(paths: Paths, project: str, version: str, environ
         else:
             status = "satisfied"
         items.append({"requirement": str(requirement), "installed": current, "status": status})
+    return {
+        "project": project, "version": version, "requirements_file": str(file), "sha256": digest,
+        "requirements": items, "ready": all(i["status"] in ("satisfied", "skipped") for i in items),
+        **environment_mutation_info(paths, environment, python=python, facts=facts),
+    }
+
+
+def environment_mutation_info(paths: Paths, environment: str, *, python=None, facts=None) -> dict:
+    from rexp.server.services import scheduler_info
+
+    node = load_nodes_config(paths)
+    if environment not in node.environments:
+        raise ValueError(f"experiment environment '{environment}' is not registered")
+    python = python or resolve_env_python(node, environment)
+    if not python:
+        raise FileNotFoundError(f"Python for experiment environment '{environment}' cannot be resolved")
+    if facts is None:
+        probe = subprocess.run([python, "-c", _PROBE], capture_output=True, text=True, timeout=60)
+        if probe.returncode:
+            raise RuntimeError(f"cannot inspect {python}: {probe.stderr[-1000:]}")
+        facts = json.loads(probe.stdout)
+    from rexp.core.process import is_process_group_alive
+
+    aliases = {environment}
+    for name in node.environments:
+        resolved = resolve_env_python(node, name)
+        if resolved and Path(resolved).expanduser().absolute() == Path(python).expanduser().absolute():
+            aliases.add(name)
     store = StateStore(paths)
     try:
-        users = [r for r in store.list_runs() if (r.get("environment") or "default") == environment]
-        scheduler_status = (store.get_platform_status() or {}).get("status", "OFF")
+        users = [r for r in store.list_runs() if (r.get("environment") or "default") in aliases]
     finally:
         store.close()
     return {
-        "project": project, "version": version, "environment": environment,
-        "python": python, "requirements_file": str(file), "sha256": digest,
-        "environment_prefix": facts["prefix"],
-        "requirements": items, "ready": all(i["status"] in ("satisfied", "skipped") for i in items),
-        "active_runs": [r["run_id"] for r in users if r["status"] in _ACTIVE],
-        "scheduler_status": scheduler_status,
-        "existing_run_count": len(users),
+        "environment": environment, "python": python, "environment_prefix": facts["prefix"],
+        "active_runs": [r["run_id"] for r in users if r["status"] in _ACTIVE or is_process_group_alive(r.get("pid"))],
+        "scheduler_status": scheduler_info(paths)["status"], "existing_run_count": len(users),
         "is_platform_python": Path(facts["prefix"]).resolve() == Path(sys.prefix).resolve(),
     }
+
+
+def ensure_environment_modifiable(info: dict) -> None:
+    if info["active_runs"]:
+        raise RuntimeError(f"environment '{info['environment']}' has active runs: {info['active_runs']}")
+    if info["scheduler_status"] not in ("OFF", "ERROR"):
+        raise RuntimeError("stop the scheduler before changing an experiment environment")
+    if info["is_platform_python"]:
+        raise RuntimeError("experiment dependencies cannot be installed into the platform Python")
+
+
+def install_environment_dependencies(paths: Paths, environment: str, *, research=False) -> dict:
+    info = environment_mutation_info(paths, environment)
+    ensure_environment_modifiable(info)
+    packages = ["pyyaml", "pydantic", "typer", "rich"]
+    if research:
+        packages += ["numpy", "transformers", "accelerate", "datasets", "huggingface_hub", "safetensors", "einops", "tqdm"]
+    completed = subprocess.run([info["python"], "-m", "pip", "install", *packages], capture_output=True, text=True)
+    # Failed installations can change some packages too: invalidate either way.
+    store = StateStore(paths)
+    try:
+        store.delete_env_cache(environment)
+    finally:
+        store.close()
+    if completed.returncode:
+        raise RuntimeError(f"pip failed (exit {completed.returncode}): {(completed.stdout + completed.stderr)[-2000:]}")
+    return {"environment": environment, "python": info["python"], "packages": packages, "installed": True}
 
 
 def install_project_dependencies(
@@ -118,12 +167,7 @@ def install_project_dependencies(
     before = check_project_dependencies(paths, project, version, environment)
     if before["sha256"] != expected_sha256:
         raise ValueError("requirements.txt changed since the check; run deps check again")
-    if before["active_runs"]:
-        raise RuntimeError(f"environment '{environment}' has active runs: {before['active_runs']}")
-    if before["scheduler_status"] not in ("OFF", "ERROR"):
-        raise RuntimeError("stop the scheduler before changing an experiment environment")
-    if before["is_platform_python"]:
-        raise RuntimeError("project dependencies cannot be installed into the platform Python")
+    ensure_environment_modifiable(before)
     python = before["python"]
     completed = subprocess.run(
         [python, "-m", "pip", "install", "-r", before["requirements_file"]],
