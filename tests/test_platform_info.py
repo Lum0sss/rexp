@@ -23,7 +23,7 @@ class TestPlatformInfo(PlatformTestCase):
         self.assertEqual(before["status"], "needs_environment")
         self.assertEqual(before["registered_count"], 0)
         self.assertTrue(before["environment_required"])
-        text = self.run_cli("init", "--root", str(self.root.parent / "another-root"), "--yes").stdout
+        text = self.run_cli("init", "--root", str(self.root.parent / "another-root"), "--yes", "--skip-default-env").stdout
         self.assertIn("Experiment setup incomplete", text)
         self.assertEqual(experiment_setup([{"name": "research"}])["status"], "registered")
         self.assertFalse(experiment_setup([{"name": "research"}])["default_registered"])

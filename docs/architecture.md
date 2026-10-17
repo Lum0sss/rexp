@@ -149,3 +149,7 @@ Platform runtime installation, data-root initialization and experiment-environme
 registration are separate steps. The shared service reports `experiment_setup` in
 doctor/platform facts; CLI and release skills explain any missing registration.
 The SSH plugin manifest exposes installation guidance before the worker is installed.
+
+## Initialization and default analysis environment
+
+Initialization reuses an existing initialized root without resetting runs. The first root is saved even under PLATFORM_ROOT; --save-default explicitly selects it when another default exists. By default, setup creates/reuses the dedicated Conda environment rexp-default and registers it as default, with Python, NumPy, PyYAML, pydantic and packaging. Existing default registrations are preserved. --skip-default-env skips environment setup; --default-conda-env selects its name. Failures keep initialized storage and can be retried. Conda discovery searches the base prefix from named environments, and base resolves via root_prefix.

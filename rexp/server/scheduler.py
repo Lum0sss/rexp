@@ -58,21 +58,8 @@ def runner_import_root(paths: Paths, repo: str) -> Path:
 
 
 def _find_conda_exe():
-    """Locate a conda executable: CONDA_EXE > PATH > sys.prefix."""
-    exe = os.environ.get("CONDA_EXE")
-    if exe:
-        return exe
-    exe = shutil.which("conda")
-    if exe:
-        return exe
-    for candidate in (
-        Path(sys.prefix) / "Scripts" / "conda.exe",
-        Path(sys.prefix) / "Scripts" / "conda",
-        Path(sys.prefix) / "bin" / "conda",
-    ):
-        if candidate.exists():
-            return str(candidate)
-    return None
+    from rexp.core.conda import find_conda_exe
+    return find_conda_exe()
 
 
 def resolve_conda_python(env_name: str) -> Optional[str]:
@@ -87,9 +74,10 @@ def resolve_conda_python(env_name: str) -> Optional[str]:
         if out.returncode != 0:
             return None
         info = json.loads(out.stdout)
-        for env_dir in info.get("envs", []):
+        directories = ([info["root_prefix"]] if info.get("root_prefix") else []) if env_name == "base" else info.get("envs", [])
+        for env_dir in directories:
             p = Path(env_dir)
-            if p.name == env_name or str(p) == str(Path(env_name)):
+            if env_name == "base" or p.name == env_name or str(p) == str(Path(env_name)):
                 py = p / ("python.exe" if os.name == "nt" else "bin/python")
                 if py.exists():
                     _conda_cache[env_name] = str(py)

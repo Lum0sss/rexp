@@ -126,7 +126,7 @@ class TestCommandAudit(PlatformTestCase):
             temporary_root = Path(tmp) / "temporary"
             env = {**os.environ, "REXP_HOME": str(home), "PLATFORM_ROOT": str(temporary_root)}
             completed = subprocess.run(
-                [sys.executable, str(REPO / "lab.py"), "init", "--root", str(temporary_root), "--yes"],
+                [sys.executable, str(REPO / "lab.py"), "init", "--root", str(temporary_root), "--yes", "--skip-default-env"],
                 env=env, cwd=REPO, text=True, capture_output=True, check=True,
             )
             self.assertIn("saved platform root remains", completed.stdout)

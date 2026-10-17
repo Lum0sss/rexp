@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -303,6 +304,9 @@ def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
+    skip_default_env: bool = typer.Option(False, "--skip-default-env", help="Initialize storage only; do not create/register the default Conda analysis environment"),
+    default_conda_env: str = typer.Option("rexp-default", "--default-conda-env", help="Dedicated Conda environment for default CPU analysis scripts"),
+    save_default: bool = typer.Option(False, "--save-default", help="Save this root for ordinary terminal commands even when PLATFORM_ROOT is set"),
 ):
     """Initialize a new platform root."""
     if not root and not yes and sys.stdin.isatty():
@@ -320,7 +324,7 @@ def init(
 
     current_root = read_user_config_root()
     if current_root and current_root != resolved:
-        if os.environ.get("PLATFORM_ROOT"):
+        if os.environ.get("PLATFORM_ROOT") and not save_default:
             console.print(
                 f"[yellow]Note: PLATFORM_ROOT is set for this command; "
                 f"the saved platform root remains {current_root}.[/yellow]"
@@ -333,11 +337,14 @@ def init(
     source_checkout = _source_repo_dir()
     commit = get_git_commit(source_checkout) if source_checkout else None
     try:
-        paths = init_platform(
-            resolved,
-            node_id=node_id,
-            git_commit=commit,
-        )
+        paths = Paths(resolved)
+        if paths.platform_config().exists():
+            existing = load_platform_config(paths)
+            if node_id and existing.node_id != node_id:
+                raise RuntimeError("Existing root has a different node id; its configuration was not changed.")
+            console.print(f"Using existing platform at {paths.root}")
+        else:
+            paths = init_platform(resolved, node_id=node_id, git_commit=commit)
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
@@ -348,7 +355,7 @@ def init(
     det["status"] = "ONLINE"
     store.upsert_node(**det)
     store.close()
-    if not os.environ.get("PLATFORM_ROOT"):
+    if save_default or not os.environ.get("PLATFORM_ROOT") or not current_root:
         from rexp.core.machine import load_machine_config, save_machine_config
 
         machine_cfg = load_machine_config()
@@ -361,6 +368,16 @@ def init(
         save_machine_config(machine_cfg)
     console.print(f"[green]Platform initialized at {paths.root}[/green]")
     console.print(f"Node id: {cfg.node_id}")
+    if not skip_default_env:
+        from rexp.server.setup import setup_default_environment
+        console.print(f"Preparing default experiment environment (Conda: {default_conda_env})...")
+        try:
+            result = setup_default_environment(paths, default_conda_env)
+        except (RuntimeError, ValueError, OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            console.print(f"[red]Experiment environment setup incomplete: {exc}[/red]", markup=False)
+            console.print("Storage is initialized. Fix the cause and rerun the same init command; existing data is preserved.")
+            raise typer.Exit(1)
+        console.print(f"Default experiment environment registered: {result.get('python') or 'existing default'}")
     if not load_nodes_config(paths).environments:
         console.print("[yellow]Experiment setup incomplete: no experiment environment registered.[/yellow]")
         console.print("Next: inspect `conda env list --json`, then register a compatible environment with "

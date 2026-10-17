@@ -52,17 +52,29 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 Windows 平台命令通常位于 `<环境>\Scripts\lab.exe`，Python 位于 `<环境>\python.exe`；
 通过 SSH 执行时使用目标系统支持的 shell，不直接套用 POSIX env/sh 命令。
 
-安装成功与实验就绪是两步：读取 `conda env list --json` 和 `lab node env list --json`，
-至少登记一个兼容的实验环境，尽可能与平台自身环境分开。优先复用合适环境；确需新建时
+安装成功与实验就绪是两步：执行 `lab init --root <已确认绝对目录> --save-default --yes`。
+初始化默认创建独立 Conda 命名环境 `rexp-default`，登记为 `default`：只装 NumPy、Python
+及 runner 基础依赖，供轻量 CPU 分析脚本使用，不预装 PyTorch/CUDA。已有 default 不覆盖。
+`--default-conda-env NAME` 可指定其他名称；仅需存储初始化时显式加 `--skip-default-env`，
+并说明环境设置尚未完成。初始化下载可能较慢，SSH/plugin-run 和客户端请求都留足时间（如 900000ms）。
+失败后修复原因并重跑相同 init 命令，复用现有根目录，不删除数据或另起目录。
+
+真正跑实验前读取 `conda env list --json` 和 `lab node env list --json`，
+先检查 default 或其他已登记环境是否满足项目依赖，不满足才选择或新建专用环境。优先复用合适环境；确需新建时
 以实验的 Python/依赖要求为准，要求不清楚则询问用户，不能猜测 baseline 依赖。
 登记后用 `lab node env show <name> --refresh --json` 核对解释器与依赖，补中文介绍。
 若不登记为 `default`，每个实验必须显式填写 `environment:`；不要依赖旧版默认回落到平台 Python。
-最后执行 `lab doctor --json`，`experiment_setup.status=needs_environment` 表示尚未登记环境，
+最后执行插件内的 `lab doctor --json`，并通过普通 SSH 调用同一 lab 路径
+（不额外设置 PLATFORM_ROOT）执行 `doctor --json`，确认二者根目录与环境一致。
+首次初始化会保存默认根目录；已有默认根目录时，用 `--save-default` 明确切换。
+仅环境变量临时切换根目录不改变已有默认根目录，不能把插件内成功当成普通终端也已配置成功。
+`experiment_setup.status=needs_environment` 表示尚未登记环境，
 应报告初始化未完成；`registered` 仅代表登记完成，不代表项目依赖已通过检查。
 仅安装平台不自动启动调度器，也不自动创建测试实验。
 
-- `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
-  设置 `PLATFORM_ROOT` 时只影响当前命令，不会改已保存的默认根目录。
+- `lab init [--root PATH] [--node-id ID] [--yes] [--save-default] [--default-conda-env NAME] [--skip-default-env]`：
+  初始化或补全现有根目录，并默认准备独立的 default 环境。首次保存默认根目录；
+  已有默认根目录且设置 PLATFORM_ROOT 时保留原默认，除非显式加 `--save-default`。
   平台运行无需 Git，Skill 与项目模板随安装包提供。
 - `lab doctor`：分别查看平台 Python、主机硬件和实验环境。平台 Python 无需 PyTorch；
   实验的 PyTorch/CUDA 能力看 `lab node env list`。

@@ -467,12 +467,8 @@ def experiment_setup(environments: list[dict]) -> dict:
 def doctor_info(paths: Optional[Paths] = None) -> dict:
     import shutil as _shutil
 
-    conda = os.environ.get("CONDA_EXE") or _shutil.which("conda")
-    if not conda:
-        exe = "conda.exe" if os.name == "nt" else "conda"
-        candidate = Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin") / exe
-        if candidate.is_file():
-            conda = str(candidate)
+    from rexp.core.conda import find_conda_exe
+    conda = find_conda_exe()
     info = {
         "platform_runtime": platform_runtime(),
         "conda_executable": conda,

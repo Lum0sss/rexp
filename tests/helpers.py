@@ -39,7 +39,7 @@ class PlatformTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name) / "root"
-        r = self.run_cli("init", "--root", str(self.root), "--yes")
+        r = self.run_cli("init", "--root", str(self.root), "--yes", "--skip-default-env")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def tearDown(self):
@@ -53,6 +53,7 @@ class PlatformTestCase(unittest.TestCase):
     def run_cli(self, *args, root=None, timeout=180, check=True):
         cmd = [sys.executable, str(REPO / "lab.py"), *args]
         env = {**os.environ, "PLATFORM_ROOT": str(root or self.root)}
+        env.setdefault("REXP_HOME", str(Path(self._tmp.name) / "user-config"))
         r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=timeout)
         if check:
             self.assertEqual(
