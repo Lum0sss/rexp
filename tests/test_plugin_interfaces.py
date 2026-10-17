@@ -55,6 +55,8 @@ class TestPluginInterfaces(PlatformTestCase):
         shown = json.loads(self.run_cli("run", "show", run_id, "--json").stdout)
         self.assertIsNone(shown["checkpoint"]["latest"])
         self.assertFalse(shown["checkpoint"]["can_resume"])
+        self.assertTrue(shown["log"].endswith("experiment.log"))
+        self.assertEqual(len(shown["results"]), 3)
         logs = json.loads(self.run_cli("run", "logs", run_id, "--json").stdout)
         self.assertFalse(logs["exists"])
         submit = self.run_cli("submit", "p1", "v1", "-c", str(self.write_config(name="another"))).stdout

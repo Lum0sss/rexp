@@ -45,6 +45,22 @@ REXP = Research Experiment Platform：单节点、离线优先的个人科研实
 
 ### 初始化与状态
 
+首次安装与初始化：先确认目标机器、平台安装环境和数据根目录。用户未指定的目录、
+需要选择的初始化参数应先询问；用户明确授权“看着办”时才根据磁盘空间、现有目录与
+用途自行选择，并告知实际位置。已有平台根目录优先保留，不在源码、cache 或临时目录下另起安装。
+发现 Conda 后先检查现有环境；可用独立 Conda 命名环境运行平台（平台无需 PyTorch）。
+Windows 平台命令通常位于 `<环境>\Scripts\lab.exe`，Python 位于 `<环境>\python.exe`；
+通过 SSH 执行时使用目标系统支持的 shell，不直接套用 POSIX env/sh 命令。
+
+安装成功与实验就绪是两步：读取 `conda env list --json` 和 `lab node env list --json`，
+至少登记一个兼容的实验环境，尽可能与平台自身环境分开。优先复用合适环境；确需新建时
+以实验的 Python/依赖要求为准，要求不清楚则询问用户，不能猜测 baseline 依赖。
+登记后用 `lab node env show <name> --refresh --json` 核对解释器与依赖，补中文介绍。
+若不登记为 `default`，每个实验必须显式填写 `environment:`；不要依赖旧版默认回落到平台 Python。
+最后执行 `lab doctor --json`，`experiment_setup.status=needs_environment` 表示尚未登记环境，
+应报告初始化未完成；`registered` 仅代表登记完成，不代表项目依赖已通过检查。
+仅安装平台不自动启动调度器，也不自动创建测试实验。
+
 - `lab init [--root PATH] [--node-id ID] [--yes]`：初始化根目录（交互式或指定）。
   设置 `PLATFORM_ROOT` 时只影响当前命令，不会改已保存的默认根目录。
   平台运行无需 Git，Skill 与项目模板随安装包提供。

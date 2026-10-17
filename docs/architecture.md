@@ -143,3 +143,9 @@ platform 不依赖 SSH MCP。CLI 与 stdio 原生 MCP 都调用 services；项�
 环境改包共用 dependencies.environment_mutation_info / ensure_environment_modifiable，禁止修改平台
 Python、活动任务使用的解释器，要求先停止调度器；检查不是跨进程事务锁，调用者仍须避免在安装期间
 从其他终端启动调度器。环境重绑定/移除保护队列和暂停任务，描述修改不改变解释器。
+# Installation readiness
+
+Platform runtime installation, data-root initialization and experiment-environment
+registration are separate steps. The shared service reports `experiment_setup` in
+doctor/platform facts; CLI and release skills explain any missing registration.
+The SSH plugin manifest exposes installation guidance before the worker is installed.

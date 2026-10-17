@@ -16,6 +16,19 @@ from tests.helpers import PlatformTestCase, REPO, find_conda_exe
 
 
 class TestPlatformInfo(PlatformTestCase):
+    def test_experiment_registration_readiness_and_init_guidance(self):
+        from rexp.server.services import doctor_info, experiment_setup
+
+        before = doctor_info(Paths(self.root))["experiment_setup"]
+        self.assertEqual(before["status"], "needs_environment")
+        self.assertEqual(before["registered_count"], 0)
+        self.assertTrue(before["environment_required"])
+        text = self.run_cli("init", "--root", str(self.root.parent / "another-root"), "--yes").stdout
+        self.assertIn("Experiment setup incomplete", text)
+        self.assertEqual(experiment_setup([{"name": "research"}])["status"], "registered")
+        self.assertFalse(experiment_setup([{"name": "research"}])["default_registered"])
+        self.assertTrue(experiment_setup([{"name": "default"}])["default_registered"])
+
     def test_json_stays_parseable_with_narrow_terminal_and_multiline_error(self):
         asset = self.root / "models_store" / "broken"
         asset.mkdir(parents=True)

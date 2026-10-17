@@ -216,3 +216,11 @@ runs/<project>/<version>/<run_id>/
 - submit 增加 scheduler；cancel 增加 `{cancellation:{requested:true,process_alive:boolean}}`，
   不改变 CANCELLED 状态语义。缺失任务/非法操作仍报错。机器时间保留原始 UTC，终端显示平台时区。
 - 新结构采用整数 schema_version=1，不修改既有 platform info 的字符串版本 "0.2"。
+# Experiment setup readiness
+
+`lab doctor --json` and `lab platform info --json` include `experiment_setup`:
+`status` (`needs_environment` or `registered`), `registered_count`,
+`environment_required`, `default_registered`, and `next_step`.
+This reports registration only; it does not certify project dependencies or GPU compatibility.
+`lab run show --json` also includes absolute `run_dir`, `log` and `results` (directory array),
+so consumers do not reconstruct remote Windows/POSIX paths locally.

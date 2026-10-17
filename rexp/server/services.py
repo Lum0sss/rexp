@@ -78,6 +78,7 @@ def platform_facts(paths: Paths) -> dict:
                 "pause_before_minutes": node_cfg.schedule.pause_before_minutes,
             },
             "environments": envs,
+            "experiment_setup": experiment_setup(envs),
             "models": assets.list_models(paths),
             "datasets": assets.list_datasets(paths),
         }
@@ -142,7 +143,12 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
     store = StateStore(paths)
     try:
         run = store.get_run(run_id)
-        return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run)} if run else None
+        if not run:
+            return None
+        directory = paths.run_dir(run["project"], run["version"], run_id)
+        return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run),
+                "run_dir": str(directory), "log": str(directory / "logs" / "experiment.log"),
+                "results": [str(directory / kind) for kind in ("artifacts", "evaluation", "analysis")]}
     finally:
         store.close()
 
@@ -445,6 +451,19 @@ def platform_runtime() -> dict:
     return {"python_version": sys.version.split()[0], "python_executable": sys.executable}
 
 
+def experiment_setup(environments: list[dict]) -> dict:
+    """Registration readiness, separate from project-specific dependency checks."""
+    names = [env["name"] for env in environments]
+    return {
+        "status": "registered" if names else "needs_environment",
+        "registered_count": len(names),
+        "environment_required": not bool(names),
+        "default_registered": "default" in names,
+        "next_step": ("Check project dependencies in the selected experiment environment."
+                      if names else "Register an experiment environment with lab node env add <name> --conda-env <env>."),
+    }
+
+
 def doctor_info(paths: Optional[Paths] = None) -> dict:
     import shutil as _shutil
 
@@ -460,6 +479,7 @@ def doctor_info(paths: Optional[Paths] = None) -> dict:
         "node": node_local.public_hardware(node_local.detect_local_node("")),
         "platform_root": str(paths.root) if paths else None,
         "environments": [],
+        "experiment_setup": experiment_setup([]),
     }
     if paths and paths.platform_config().exists():
         cfg = load_platform_config(paths)
@@ -471,6 +491,7 @@ def doctor_info(paths: Optional[Paths] = None) -> dict:
             "uses_platform_runtime": "default" not in node_cfg.environments,
         }
         info["environments"] = env_list(paths)
+        info["experiment_setup"] = experiment_setup(info["environments"])
     return info
 
 

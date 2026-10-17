@@ -273,6 +273,10 @@ def _environment_table(environments: list[dict]) -> Table:
 
 def _print_environment_report(environments: list[dict]) -> None:
     console.print(_environment_table(environments))
+    if not environments:
+        console.print("[yellow]Experiment setup incomplete: no experiment environment registered. "
+                      "Use `lab node env add <name> --conda-env <env>`. "
+                      "Prefer a Conda environment separate from the platform runtime.[/yellow]")
     for env in environments:
         console.print(f"  {env['name']} interpreter: {env.get('python') or 'unresolved'}")
         console.print(f"  {env['name']} description: {env.get('description') or '—'}", markup=False)
@@ -357,7 +361,11 @@ def init(
         save_machine_config(machine_cfg)
     console.print(f"[green]Platform initialized at {paths.root}[/green]")
     console.print(f"Node id: {cfg.node_id}")
-    console.print("Next: register an experiment environment with `lab node env add <name> --conda-env <env>`, then create a project.")
+    if not load_nodes_config(paths).environments:
+        console.print("[yellow]Experiment setup incomplete: no experiment environment registered.[/yellow]")
+        console.print("Next: inspect `conda env list --json`, then register a compatible environment with "
+                      "`lab node env add <name> --conda-env <env> --description <purpose>`. "
+                      "Prefer a different environment from the platform runtime. No scheduler has been started.")
 
 
 @app.command()
