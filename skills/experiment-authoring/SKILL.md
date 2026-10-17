@@ -12,7 +12,7 @@ Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录�
 
 初始化后的 `default` 通常是独立 Conda 环境 `rexp-default`，用于轻量 CPU 分析，
 不保证具备 PyTorch/CUDA 或当前 baseline 的依赖。分析脚本选择 `environment: default` 时
-按实际需求设置 `resources.gpus: 0`；训练、推理先检查已登记环境是否兼容，再决定复用或新建。
+按实际需求设置 `resources.gpu_count: 0`；训练、推理先检查已登记环境是否兼容，再决定复用或新建。
 
 设计 config 之前，先获取平台当前的事实（硬件/环境/CUDA/调度窗口），
 不要凭空假设 GPU、显存或环境名：
