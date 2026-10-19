@@ -5,10 +5,16 @@ from __future__ import annotations
 from rexp.core.paths import Paths
 from rexp.core.storage import write_json
 from rexp.server.script_execution import run_project_script
+from rexp.core.run_lock import run_operation_lock
 
 
 def run_evaluations(paths: Paths, run: dict, names: list[str]) -> dict:
     """Run evaluation/<name>.py scripts from the research project; write metrics.json."""
+    with run_operation_lock(paths, run["run_id"]):
+        return _run_evaluations(paths, run, names)
+
+
+def _run_evaluations(paths: Paths, run: dict, names: list[str]) -> dict:
     run_dir = paths.run_dir(run["project"], run["version"], run["run_id"])
     merged: dict = {}
     for name in names:

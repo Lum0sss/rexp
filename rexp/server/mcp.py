@@ -101,6 +101,11 @@ def build_mcp(paths: Paths):
         return run
 
     @mcp.tool()
+    def clean_run(run_id: str, confirm: bool = False) -> dict:
+        """Preview checkpoint/artifact sizes; confirm to clear both while preserving run history."""
+        return services.clean_run(paths, run_id, confirm=confirm)
+
+    @mcp.tool()
     def queue() -> dict:
         return services.queue_snapshot(paths)
 

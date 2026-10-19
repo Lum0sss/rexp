@@ -221,6 +221,17 @@ lab node env list
 - `lab run eval <run_id> [--evaluator NAME]`：在该 run 记录的实验 Python 中跑评测，
   写 `evaluation/metrics.json`，日志在同一 run 的 `logs/`。
 - `lab run analyze <run_id> [--script NAME]`：在同一实验 Python 中跑分析，写 `analysis/`。
+- `lab run clean <run_id> [--yes] [--json]`：固定清空 `checkpoints/` 与 `artifacts/` 的内容，
+  包括子目录和隐藏文件，保留这两个目录本身。默认仅预览占用；用户要求清理时加 `--yes` 一次执行，
+  无需挑选目录，不依赖实验配置声明。`--json` 输出占用、是否允许清理、拦截原因和执行结果。
+  仅允许 COMPLETED/FAILED/CANCELLED 且 runner 进程组已退出的 run；不隐式取消排队或暂停任务。
+  同一 run 的清理、评测和分析不能并发执行，其他 run 可以继续运行。
+  保留数据库 run 记录、项目脚本/配置、`metadata/`、`logs/`、`evaluation/`、`analysis/`；
+  包括清理前的状态和样本进度。清理记录写入 `metadata/storage-cleanup.jsonl`，`run show` 可查看。
+  清空也包括 `artifacts/final.json`、摘要等小文件；需要保留的结论和图表应预先写到
+  `evaluation/`、`analysis/`。清理后无旧断点可续跑，依赖已删数据的评测/分析不能重算。
+  不按 FAILED 状态、文件大小或磁盘紧张自动删除，不自行扩展到 logs、共享资产或其他目录。
+  实验设计必须遵守 experiment-authoring 的 Run 存储约定，原始数据/中间产物不可散放到保留目录。
 
 已登记的 `default` 环境如果解释器失效，run 会等待资源修复，不会退回平台 Python。
 

@@ -188,6 +188,26 @@ runs/<project>/<version>/<run_id>/
 └── analysis/    summary.json + plots/
 ```
 
+## Run 存储清理
+
+`lab run clean ID [--yes] [--json]` 与原生 MCP `clean_run(run_id, confirm=false)` 共用服务。
+`checkpoints/`、`artifacts/` 的全部内容是固定清理范围，保留目录外壳；不新增实验 YAML 字段，
+旧 run 也可清理。数据库记录、研究项目脚本/配置及 metadata/logs/evaluation/analysis 保留。
+实验设计约定原始采集/临时中间数据在 artifacts、断点在 checkpoints，需保留的指标与报告在
+evaluation/analysis，不得把大体积原始数据放入保留目录。
+
+返回 `{schema_version:1,run_id,run_dir,dry_run,eligible,blocked_reason,entries,bytes,
+disk_bytes_estimate,preserved,warning}`。entries 固定为 checkpoints 与 artifacts 两项，各有
+`path,exists,bytes,disk_bytes_estimate,files`。统计不读取文件内容；磁盘估计不承诺实际释放量。
+执行成功额外返回 `cleared_directories,audit_log`；缺失任务、非法状态或删除失败报错。
+`run show --json` 增加 `storage_cleanup`，返回最近 20 条清理事件，无记录为空数组。
+事件存于 `metadata/storage-cleanup.jsonl`，含 `operation_id,at,state,run_id,entries`；
+state 为 started/completed/failed，后两者有 `cleared_directories`，失败还含 error。
+失败可能已经部分删除，cleared_directories 仅列完全清空的目录；失败目录不保证完整保留。
+
+仅允许 COMPLETED/FAILED/CANCELLED 且 runner 进程组已退出的任务；清理、评测、分析对同一
+run 互斥。清理后实际 checkpoint 文件不存在，查询不得再声称有有效断点；历史进度仍保留。
+
 ## 进度与启动恢复
 
 `ctx.report_progress(progress)` 只更新 run 的 `progress` 和 `heartbeat_at`，

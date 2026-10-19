@@ -23,6 +23,16 @@ rexp/server ── Application Service（rexp.server.services）
 CLI 与原生 MCP 只做参数/传输，业务逻辑集中在 Application Service。
 `rexp.core`、`rexp.models`、`rexp.datasets` 被服务端与实验代码复用。
 
+Run 存储清理由 `rexp.server.run_cleanup` 实现，CLI `lab run clean` 与原生 MCP `clean_run`
+共用同一服务。清理范围固定为 run 内 `checkpoints/`、`artifacts/` 的全部内容，保留目录外壳，
+不依赖实验配置、不接受任意删除路径。默认预览，显式确认才删除；仅允许已结束且无存活 runner
+进程组的任务。`rexp.core.run_lock` 使用操作系统文件锁，防止同一 run 的清理、评测和分析并发；
+锁存于 `.platform/run-locks/`，进程退出自动释放锁。其他 run 与调度器无需停止。
+删除前检查符号链接、Windows reparse point 和嵌套挂载点，避免跨目录误删。
+清理事件追加到 run 的 `metadata/storage-cleanup.jsonl`，不改变数据库的原始运行记录。
+实验设计 Skill 约定原始数据进入 artifacts、恢复状态进入 checkpoints、需保留的结果进入
+evaluation/analysis；目录纪律由实验脚本遵守，不宣称对任意脚本提供文件系统沙箱。
+
 本机配置目录 `~/.rexp/`（一机一份，类似 `~/.codex`，`REXP_HOME` 可覆盖）：
 `config.yaml` 保存本机平台根目录和节点 ID。旧安装留下的 `server.host/port`
 首次读取时自动移除；`configs/platform.yaml` 中的旧 `server` 字段也在加载时移除。

@@ -110,6 +110,33 @@ research/<project>/<version>/
 
 禁止创建 `test_final.py`、`test2.py`、`result_new.pt`、`final_final.csv` 这类文件。
 
+### Run 存储与清理约定（强制）
+
+`lab run clean <run_id> --yes` 会固定清空该 run 的 `checkpoints/` 和 `artifacts/` 的全部内容，
+包括嵌套目录和隐藏文件；目录本身保留。设计时必须遵守这一边界，不要求用户在清理时逐项挑选路径。
+
+| 内容 | 唯一对应的标准位置 |
+|---|---|
+| 实验、评测和分析脚本，项目说明与源配置 | `research/<project>/<version>/experiment/`、`evaluation/`、`analysis/`、`configs/` 与 README |
+| 运行配置快照、来源及环境记录 | `runs/.../<run_id>/metadata/`，由平台维护 |
+| 执行日志与报错 | `runs/.../<run_id>/logs/`，通过平台 logger 记录 |
+| 中断恢复所需状态 | `runs/.../<run_id>/checkpoints/`，通过 `ctx.checkpoint(...)` 保存 |
+| 原始采集数据、逐样本/逐步张量、KV/隐藏状态、临时中间产物 | `runs/.../<run_id>/artifacts/`；可以按用途设子目录，如 `steps/` |
+| 需保留的评测指标 | `runs/.../<run_id>/evaluation/` |
+| 需保留的分析汇总、结论、报告和图表 | `runs/.../<run_id>/analysis/`（图表可放 `analysis/plots/`） |
+
+禁止把原始采集数据、大体积中间产物散放到 run 根目录、`metadata/`、`logs/`、
+`evaluation/`、`analysis/`、项目源码、cache、用户主目录或自建平台外目录来绕开清理。
+不要复制整份原始张量或 checkpoint 到保留目录；报告所需的少量汇总数据可以保留。
+模型/共享数据集仍使用平台登记的资产目录，不因本约定复制进每个 run。
+
+`artifacts/` 下即使叫 `final.json`、`summary.json`，清理时也会删除。需要长期保留的指标与
+结论，必须在清理前由评测/分析脚本写入 `evaluation/`、`analysis/`；README 中说明数据量及
+哪些分析依赖原始采集数据。先完成所需评测和分析，再按用户要求清理，不能由 Agent 自动清理。
+清理后已有报告保留，但无法使用旧断点续跑，依赖已删原始数据的评测/分析也不能重算。
+平台只允许清理已结束且 runner 已退出的 COMPLETED/FAILED/CANCELLED run；
+PAUSED/RECOVERABLE 等可续跑任务若确需放弃，应先明确取消，不隐式取消或破坏恢复状态。
+
 ## 3. 平台命令
 
 以下每行是独立命令示例，尖括号中的值由实际项目替换：
@@ -128,6 +155,8 @@ lab run cancel <run_id>
 lab run retry <run_id>
 lab run eval <run_id>
 lab run analyze <run_id>
+lab run clean <run_id>              # 预览 checkpoints + artifacts 占用，不删除
+lab run clean <run_id> --yes        # 用户要求清理时，一次清空上述两目录的内容
 lab node env add <name> --conda-env <env> --description "中文用途和限制"
 lab project deps check <project> v1 --environment <name>
 lab doctor

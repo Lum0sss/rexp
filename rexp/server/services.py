@@ -43,6 +43,7 @@ from rexp.server.assets import (
     update_model,
 )
 from rexp.version import __version__
+from rexp.server.run_cleanup import clean_run, cleanup_history
 
 
 def platform_facts(paths: Paths) -> dict:
@@ -147,6 +148,7 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
             return None
         directory = paths.run_dir(run["project"], run["version"], run_id)
         return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run),
+                "storage_cleanup": cleanup_history(directory),
                 "run_dir": str(directory), "log": str(directory / "logs" / "experiment.log"),
                 "results": [str(directory / kind) for kind in ("artifacts", "evaluation", "analysis")]}
     finally:

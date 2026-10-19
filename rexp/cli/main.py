@@ -58,7 +58,7 @@ app.add_typer(model_app, name="model")
 dataset_app = typer.Typer(help="Dataset assets in datasets_store.", no_args_is_help=True)
 app.add_typer(dataset_app, name="dataset")
 
-run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze.", no_args_is_help=True)
+run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
 
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
@@ -1190,7 +1190,46 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     console.print(f"run_dir: {run_dir}")
     console.print(f"log: {run_dir / 'logs' / 'experiment.log'}")
     console.print(f"results: {run_dir / 'artifacts'} | {run_dir / 'evaluation'} | {run_dir / 'analysis'}")
+    if r["storage_cleanup"]:
+        last = r["storage_cleanup"][-1]
+        when = _display_timestamp(last.get("at"), platform_cfg.timezone)
+        console.print(f"storage cleanup: {last['state']} at {when}; details: {run_dir / 'metadata' / 'storage-cleanup.jsonl'}", markup=False)
     store.close()
+
+
+@run_app.command("clean")
+def run_clean(
+    run_id: str,
+    yes: bool = typer.Option(False, "--yes", help="Permanently clear checkpoints/ and artifacts/; default is preview only"),
+    json_output: bool = typer.Option(False, "--json", help="Return storage estimates and cleanup results as JSON"),
+):
+    """Clear checkpoints/ and artifacts/ contents, keeping run records and analysis."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        result = services.clean_run(paths, run_id, confirm=yes)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"Cleanup failed: {exc}\n")
+        raise typer.Exit(1)
+    if json_output:
+        _json(result)
+        return
+    console.print(f"{run_id}: {'Cleanup completed' if yes else 'Storage preview (nothing deleted)'}", markup=False)
+    table = Table(box=box.SQUARE, padding=(0, 1))
+    for label in ("directory", "size", "disk estimate", "files"):
+        table.add_column(label)
+    for entry in result["entries"]:
+        table.add_row(Text(entry["path"]), _human_size(entry["bytes"]), _human_size(entry["disk_bytes_estimate"]), str(entry["files"]))
+    console.print(table)
+    console.print(f"Total: {_human_size(result['bytes'])}; estimated disk usage: {_human_size(result['disk_bytes_estimate'])}")
+    console.print("Kept: run record, project scripts/configs, metadata, logs, evaluation, analysis and the two directory shells.")
+    if result["blocked_reason"]:
+        console.print(result["blocked_reason"], markup=False)
+    if yes:
+        console.print(f"Cleanup history: {result['audit_log']}", markup=False)
+    elif result["eligible"]:
+        console.print(f"Run `lab run clean {run_id} --yes` to clear both directories.", markup=False)
+    console.print(result["warning"], markup=False)
 
 
 @run_app.command("logs")
