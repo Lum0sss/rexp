@@ -316,6 +316,7 @@ class StateStore:
         project: Optional[str] = None,
         version: Optional[str] = None,
         limit: Optional[int] = None,
+        newest_first: bool = False,
     ) -> list[dict]:
         where, params = [], []
         if status is not None:
@@ -334,12 +335,13 @@ class StateStore:
         if limit is not None:
             if limit < 1:
                 raise ValueError("run limit must be positive")
-            # Select the newest matching rows, then retain chronological display.
+            # Select the newest matching rows; callers may request newest-first display.
             # rowid resolves same-second submissions in actual insertion order.
             sql += " ORDER BY submitted_at DESC, rowid DESC LIMIT ?"
             params.append(limit)
-            return list(reversed(self._query(sql, tuple(params))))
-        sql += " ORDER BY submitted_at ASC, run_id ASC"
+            rows = self._query(sql, tuple(params))
+            return rows if newest_first else list(reversed(rows))
+        sql += " ORDER BY submitted_at DESC, rowid DESC" if newest_first else " ORDER BY submitted_at ASC, run_id ASC"
         return self._query(sql, tuple(params))
 
     def next_run_id(self, project: str, version: str) -> str:

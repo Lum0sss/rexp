@@ -27,15 +27,15 @@ class TestRunsLimit(PlatformTestCase):
     def test_terminal_defaults_to_latest_thirty_and_all_restores_history(self):
         self.seed_runs()
         recent = re.findall(r"run_\d+", self.run_cli("runs").stdout)
-        self.assertEqual(recent, [f"run_{n:03d}" for n in range(11, 41)])
+        self.assertEqual(recent, [f"run_{n:03d}" for n in range(40, 10, -1)])
         all_rows = re.findall(r"run_\d+", self.run_cli("runs", "--all").stdout)
-        self.assertEqual(all_rows, [f"run_{n:03d}" for n in range(1, 41)])
+        self.assertEqual(all_rows, [f"run_{n:03d}" for n in range(40, 0, -1)])
         self.assertEqual(self.ids(), all_rows)
 
     def test_limit_applies_after_filters_to_terminal_and_json(self):
         self.seed_runs()
         args = ("--project", "baseline", "--status", "COMPLETED", "--limit", "3")
-        expected = ["run_032", "run_036", "run_040"]
+        expected = ["run_040", "run_036", "run_032"]
         self.assertEqual(self.ids(*args), expected)
         self.assertEqual(re.findall(r"run_\d+", self.run_cli("runs", *args).stdout), expected)
         self.assertEqual(self.ids("-n", "1"), ["run_040"])
@@ -52,7 +52,10 @@ class TestRunsLimit(PlatformTestCase):
             store.add_run({"run_id": name, "project": "baseline", "version": "v1",
                            "status": "PENDING", "submitted_at": "2026-10-16T08:00:00+00:00"})
         store.close()
-        self.assertEqual(self.ids("--limit", "2"), ["run_999", "run_1000"])
+        self.assertEqual(self.ids("--limit", "2"), ["run_1000", "run_999"])
+        self.assertEqual(self.ids(), ["run_1000", "run_999", "run_998"])
+        self.assertEqual(re.findall(r"run_\d+", self.run_cli("runs", "--all").stdout),
+                         ["run_1000", "run_999", "run_998"])
 
     def test_daily_window_query_does_not_rewrite_configuration(self):
         path = Paths(self.root).nodes_config()

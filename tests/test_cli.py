@@ -172,7 +172,8 @@ class TestCLI(PlatformTestCase):
         self.assertLess(len(narrow.splitlines()), 8)
         self.assertIn("│" + first, narrow)
         self.assertIn("│" + second, narrow)
-        self.assertEqual(json.loads(self.run_cli("runs", "--json").stdout)["runs"][0]["description"], long_description)
+        records = json.loads(self.run_cli("runs", "--json").stdout)["runs"]
+        self.assertEqual(next(row for row in records if row["run_id"] == second)["description"], long_description)
         with mock.patch.dict(os.environ, {"COLUMNS": "160"}):
             wide = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn("…", wide)

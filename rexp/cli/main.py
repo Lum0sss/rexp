@@ -1088,7 +1088,7 @@ def runs(
     limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Latest N records; terminal defaults to 30, JSON defaults to all"),
     all_runs: bool = typer.Option(False, "--all", help="Show all matching records"),
 ):
-    """List runs in submission order; terminal defaults to the latest 30."""
+    """List runs newest first; terminal defaults to the latest 30."""
     if all_runs and limit is not None:
         console.print("[red]--all and --limit cannot be used together.[/red]")
         raise typer.Exit(1)
@@ -1097,10 +1097,11 @@ def runs(
     store = _store(paths)
     effective_limit = None if all_runs or (json_output and limit is None) else (limit or 30)
     rows = store.list_runs(project=project, status=status_filter,
-                           limit=effective_limit + 1 if effective_limit is not None else None)
+                           limit=effective_limit + 1 if effective_limit is not None else None,
+                           newest_first=True)
     truncated = effective_limit is not None and len(rows) > effective_limit
     if truncated:
-        rows = rows[-effective_limit:]
+        rows = rows[:effective_limit]
     platform_timezone = load_platform_config(paths).timezone
     if json_output:
         payload = {"schema_version": 1, "runs": [{

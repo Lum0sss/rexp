@@ -121,6 +121,7 @@ Python 包清单不包含 Conda 非 Python 库、驱动或系统依赖，兼容�
 `max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
 运行时间在 SQLite 和 `lab runs --json` 中是带偏移的 UTC ISO 时间；
 `lab runs` 终端默认最近 30 条，可用 `--limit N` / `-n N` 指定数量或 `--all` 查看全部。
+`lab runs` 的终端与 JSON 列表均按提交时间从新到旧排序，同一秒按实际提交顺序倒排。
 `lab runs --json` 默认完整历史；显式 `--limit N` 时仅返回最近 N 条匹配记录，JSON 结构不变。
 CLI `lab runs`、`lab run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为
 `YYYY-MM-DD HH:MM:SS`。
