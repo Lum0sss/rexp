@@ -16,6 +16,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
+from rexp.core.accelerators import environment_error, node_backend, runner_device_environment
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
@@ -385,13 +386,21 @@ class Scheduler:
             )
         gpu_ids = []
         if res.gpu_count > 0:
+            backend = node_backend(node_info)
+            label = "NPU" if backend == "npu" else "GPU"
+            if res.accelerator_backend not in ("auto", backend):
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            f"run requires {res.accelerator_backend}; node backend is {backend}")
             gpu_count = node_info.get("gpu_count") or 0
             if gpu_count < res.gpu_count:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"not enough GPUs: need {res.gpu_count}, node has {gpu_count}",
+                    f"not enough {label}s: need {res.gpu_count}, node has {gpu_count}",
                 )
             devices = json.loads(node_info.get("gpu_devices") or "[]")
+            if not devices and backend == "npu":
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            "NPU runtime logical IDs are unknown; refresh node hardware")
             if not devices:
                 devices = [{"index": i, "memory_mb": node_info.get("gpu_vram_mb") or 0}
                            for i in range(gpu_count)]
@@ -401,15 +410,19 @@ class Scheduler:
             if len(capable) < res.gpu_count:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"VRAM too small: need {res.gpu_count} GPU(s) with at least "
+                    f"VRAM too small: need {res.gpu_count} {label}(s) with at least "
                     f"{res.min_vram_gb}GB each; found {len(capable)}",
                 )
             cache = self.store.get_env_cache(env_name)
-            if cache and cache.get("cuda_available") == 0:
+            error = environment_error(cache, backend)
+            if error:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"environment '{env_name}' has no CUDA-capable PyTorch",
+                    f"environment '{env_name}': {error}",
                 )
+            if backend == "npu" and (cache.get("npu_device_count") or 0) < res.gpu_count:
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            f"environment '{env_name}' sees fewer NPUs than requested ({res.gpu_count})")
             occupied = {}
             for holder in holders:
                 ids = holder.get("allocated_gpu_ids")
@@ -420,9 +433,9 @@ class Scheduler:
             gpu_ids = [device["index"] for device in capable
                        if device["index"] not in occupied][:res.gpu_count]
             if len(gpu_ids) < res.gpu_count:
-                owners = ", ".join(f"GPU {gpu}: {owner}" for gpu, owner in sorted(occupied.items()))
+                owners = ", ".join(f"{label} {gpu}: {owner}" for gpu, owner in sorted(occupied.items()))
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            f"need {res.gpu_count} free GPU(s); reserved by {owners}")
+                            f"need {res.gpu_count} free {label}(s); reserved by {owners}")
         reserved_cpu = sum(json.loads(h.get("resources") or "{}").get("cpu_cores", 0)
                            for h in holders)
         reserved_ram = sum(json.loads(h.get("resources") or "{}").get("ram_gb", 0)
@@ -490,12 +503,7 @@ class Scheduler:
             env = dict(os.environ)
             env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
             env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
-            devices = json.loads(node_info.get("gpu_devices") or "[]")
-            visibility = {device["index"]: device.get("uuid") or str(device["index"])
-                          for device in devices}
-            env["CUDA_VISIBLE_DEVICES"] = ",".join(
-                visibility.get(index, str(index)) for index in gpu_ids
-            )
+            env = runner_device_environment(node_info, gpu_ids, env)
             with (run_dir / "logs" / "runner.out").open("ab") as out_f, \
                     (run_dir / "logs" / "runner.err").open("ab") as err_f:
                 proc = subprocess.Popen(

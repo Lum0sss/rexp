@@ -361,7 +361,7 @@ def node_info(paths: Paths) -> dict:
 
 
 _KEY_PACKAGES = (
-    "torch", "transformers", "numpy", "accelerate", "datasets",
+    "torch", "torch-npu", "transformers", "numpy", "accelerate", "datasets",
     "huggingface-hub", "safetensors", "peft", "bitsandbytes", "flash-attn", "vllm",
 )
 
@@ -376,6 +376,10 @@ def _environment_info(name, env, cache, *, detail=False) -> dict:
         "python_version": cache.get("python_version"),
         "torch": cache.get("torch"), "cuda": cache.get("cuda"),
         "cuda_available": (None if cache.get("cuda_available") is None else bool(cache["cuda_available"])),
+        "torch_npu": cache.get("torch_npu"),
+        "npu_available": (None if cache.get("npu_available") is None else bool(cache["npu_available"])),
+        "npu_device_count": cache.get("npu_device_count"),
+        "npu_error": cache.get("npu_error"),
         "description": env.description,
         "key_packages": ({key: normalized[key] for key in _KEY_PACKAGES if key in normalized}
                          if packages is not None else None),

@@ -77,7 +77,7 @@ Windows 平台命令通常位于 `<环境>\Scripts\lab.exe`，Python 位于 `<�
   已有默认根目录且设置 PLATFORM_ROOT 时保留原默认，除非显式加 `--save-default`。
   平台运行无需 Git，Skill 与项目模板随安装包提供。
 - `lab doctor`：分别查看平台 Python、主机硬件和实验环境。平台 Python 无需 PyTorch；
-  实验的 PyTorch/CUDA 能力看 `lab node env list`。
+  实验的 PyTorch/CUDA/NPU 能力看 `lab node env list`。
 - `lab platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
 - `lab start`：前台启动**实验调度器**，持续从队列分配任务；需在持久会话中保持进程存活。
@@ -341,3 +341,22 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
 - 删除无效的 `project create --domain`；实验 YAML 的 domain 字段仍可保留。
 - `model/dataset update` 只更新元信息，不重新下载资产。`upload_project.local_dir` 与
   `submit.config_path` 均属于原生 MCP 服务所在主机；跨机器先用通信层传文件。
+
+
+## 昇腾 NPU 节点（初步适配，待真卡验证）
+
+- `lab doctor` / `lab platform info --json`：`node.accelerator_backend=npu` 时按 NPU 判断，
+  `gpu_devices[].index` 是运行时逻辑编号；`card_id` / `chip_id` 是 npu-smi 板卡/芯片编号。
+  不用物理板卡号替代逻辑编号。拓扑无法识别时不猜编号；先检查 `npu-smi info -m`。
+- 实验环境看 `npu_available`、`npu_device_count`、`torch_npu` 和 `npu_error`。
+  昇腾环境 CUDA 不可用正常；平台 Python 无需装 torch/torch_npu。
+  登记后用 `lab node env show <name> --refresh` 检查目标实验解释器。
+- 优先复用云主机已提供的兼容 Conda 环境，按官方 PyTorch/torch_npu/CANN/驱动版本表检查。
+  不在平台环境安装科研框架，不对昇腾环境盲用 `install-deps --research` 安装通用 torch。
+- 配置写 `resources.accelerator_backend: npu`，原 `gpu_count` / `min_vram_gb` 在这里代表
+  NPU 数量 / 每卡显存。默认 auto 沿用节点后端，不代表实验脚本自动兼容另一后端。
+- 用 `--template ascend_smoke` 创建小型真卡数值检查；通过后再迁移模型实验。
+  分卡通过 runner 的 `ASCEND_RT_VISIBLE_DEVICES`，不重写容器启动时的 `ASCEND_VISIBLE_DEVICES`。
+  这是进程级设备可见性约定，不提供恶意脚本的硬件隔离。
+- 初期面向同构、未切分的 Linux 昇腾整卡节点；混合 NVIDIA/昇腾主机优先识别 NVIDIA。
+  vNPU、Windows NPU 和多卡分布式训练未验证；不宣称自动适配 CUDA 内核、FlashAttention 等实现。

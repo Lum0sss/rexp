@@ -120,6 +120,8 @@ class StateStore:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_driver TEXT")
             if "gpu_devices" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_devices TEXT")
+            if "accelerator_backend" not in cols:
+                self._conn.execute("ALTER TABLE nodes ADD COLUMN accelerator_backend TEXT")
             run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "description" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN description TEXT")
@@ -131,6 +133,10 @@ class StateStore:
             for column in ("packages", "package_inventory_error"):
                 if column not in env_cols:
                     self._conn.execute(f"ALTER TABLE env_cache ADD COLUMN {column} TEXT")
+            for column, kind in (("torch_npu", "TEXT"), ("npu_available", "INTEGER"),
+                                 ("npu_device_count", "INTEGER"), ("npu_error", "TEXT")):
+                if column not in env_cols:
+                    self._conn.execute(f"ALTER TABLE env_cache ADD COLUMN {column} {kind}")
             self._conn.commit()
 
     # ---- helpers -----------------------------------------------------
@@ -396,6 +402,10 @@ class StateStore:
         detected_at: Optional[str] = None,
         packages: Optional[dict[str, str]] = None,
         package_inventory_error: Optional[str] = None,
+        torch_npu: Optional[str] = None,
+        npu_available: Optional[int] = None,
+        npu_device_count: Optional[int] = None,
+        npu_error: Optional[str] = None,
     ) -> None:
         fields = {
             "python": python,
@@ -406,6 +416,10 @@ class StateStore:
             "detected_at": detected_at or now_iso(),
             "packages": json.dumps(packages, ensure_ascii=False) if packages is not None else None,
             "package_inventory_error": package_inventory_error,
+            "torch_npu": torch_npu,
+            "npu_available": npu_available,
+            "npu_device_count": npu_device_count,
+            "npu_error": npu_error,
         }
         with self._lock:
             row = self._conn.execute("SELECT name FROM env_cache WHERE name = ?", (name,)).fetchone()

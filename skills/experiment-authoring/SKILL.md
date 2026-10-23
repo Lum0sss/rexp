@@ -40,8 +40,9 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 1. `environment:` 只能填 `environments[].name` 中的名字；省略 = `default`。
 2. `resources.gpu_count` 不得超过可用卡数，也不得超过非空的
   `node_policy.max_gpus_per_run`；至少有该数量的卡分别满足 `min_vram_gb`。
-  `cuda_available=false` 的环境不能声明 `gpu_count>0`，
-  `null` 表示尚未探测，需先检查环境。
+  先看节点 `accelerator_backend`：CUDA 节点检查 `cuda_available`，昇腾节点检查
+  `npu_available` / `npu_device_count`；NPU 环境的 `cuda_available=false` 是正常的。
+  对应后端不可用或尚未探测时，先修复或刷新环境，不盲目提交。
 3. `estimated_minutes` 必须满足：now + estimated_minutes <= latest_run_time
    （并预留 pause_before_minutes），否则调度器会 `WAITING_FOR_SCHEDULE`。
 4. 显存预算：模型权重 + batch×seq×dtype + KV/attention buffer < 单卡显存。
@@ -289,3 +290,28 @@ ctx 提供：
 - 当前平台 offline-first：模型/数据集先登记到 `models_store/` / `datasets_store/`
   （分别使用 `lab model add` 或 `lab dataset add`），实验引用资产 `path`，
   不依赖网络、不写死下载到系统缓存。
+
+
+## 昇腾 PyTorch 实验
+
+先读节点 `accelerator_backend` 与实验环境的 `torch_npu` / `npu_available` /
+`npu_device_count`。昇腾环境不要求 CUDA；不要因为 `cuda_available=false` 改装 CUDA torch。
+用兼容 CANN 的 PyTorch + torch_npu 环境，配置示例：
+
+```yaml
+experiment:
+  name: ascend_test
+  description: 验证昇腾单卡上的实验计算与结果。
+  total_samples: 1
+  environment: ascend
+  resources:
+    accelerator_backend: npu
+    gpu_count: 1
+    min_vram_gb: 1
+```
+
+原 gpu_* 字段兼容保留；在 NPU 节点表示 NPU 资源。自动后端只用于资源调度，不转换计算代码。
+实验内先 `import torch_npu`，使用分配后重新编号的 `npu:0` 等设备；禁止写死主机物理卡号，
+禁止覆盖 `ASCEND_RT_VISIBLE_DEVICES`。单卡 smoke 可验证 `torch.npu.device_count()==1`。
+CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能仅把 cuda 字符串替换成 npu 就声称兼容。
+`ascend_smoke` 模板提供不下载模型的矩阵乘法与反向传播数值检查；所有结果仍写 run 的 artifacts。

@@ -11,6 +11,23 @@ from typing import Optional
 from rexp.core.storage import write_json, write_text_atomic
 
 
+NPU_PROBE = r"""
+out.update(torch_npu=None, npu_available=False, npu_device_count=0, npu_error=None)
+try:
+    import torch_npu
+    import torch
+    out["torch_npu"] = getattr(torch_npu, "__version__", "unknown")
+    out["npu_available"] = bool(torch.npu.is_available())
+    if out["npu_available"]:
+        out["npu_device_count"] = torch.npu.device_count()
+except ModuleNotFoundError as exc:
+    if exc.name != "torch_npu":
+        out["npu_error"] = str(exc)
+except Exception as exc:
+    out["npu_error"] = type(exc).__name__ + ": " + str(exc)
+"""
+
+
 ENV_PROBE = r"""
 import json, platform, sys
 out = {"python": sys.version.split()[0], "python_path": sys.executable, "os": platform.platform()}
@@ -23,6 +40,7 @@ except Exception:
     out["torch"] = None
     out["cuda"] = None
     out["cuda_available"] = False
+""" + NPU_PROBE + r"""
 try:
     import transformers
     out["transformers"] = transformers.__version__
@@ -107,6 +125,7 @@ def environment_snapshot(python_executable: Optional[str] = None) -> dict:
         info["torch"] = None
         info["cuda"] = None
         info["cuda_available"] = False
+    exec(NPU_PROBE, {"out": info})
     try:
         import transformers
 

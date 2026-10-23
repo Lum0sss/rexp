@@ -188,6 +188,10 @@ def _gpu_ids_display(run: dict) -> str:
 
 
 
+def _accelerator_label(node: dict) -> str:
+    return "NPU" if node.get("accelerator_backend") == "npu" else "GPU"
+
+
 def _gpu_summary(node: dict) -> str:
     """Summarize physical GPUs once, using the device list when available."""
     devices = node.get("gpu_devices") or []
@@ -203,7 +207,7 @@ def _gpu_summary(node: dict) -> str:
                 name, count = next(iter(names.items()))
                 return f"{count} × {name}"
             models = ", ".join(f"{name} ×{count}" for name, count in names.items())
-            return f"{sum(names.values())} GPUs ({models})"
+            return f"{sum(names.values())} {_accelerator_label(node)}s ({models})"
     count = node.get("gpu_count") or 0
     if not count:
         return "none"
@@ -233,7 +237,7 @@ def platform_info(
     console.print(f"Platform Python: {runtime['python_version']}  {runtime['python_executable']}")
     n = facts["node"]
     console.print(
-        f"Hardware: GPU {_gpu_summary(n)} | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
+        f"Hardware: {_accelerator_label(n)} {_gpu_summary(n)} | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
     )
     _print_daily_run_window(facts["schedule"])
     _print_environment_report(facts["environments"])
@@ -257,7 +261,7 @@ def _print_daily_run_window(schedule: dict, *, show_scheduler_hint: bool = False
 
 def _environment_table(environments: list[dict]) -> Table:
     table = Table(title="Experiment environments (selected per run)")
-    for col in ("Name", "Conda env", "Python", "PyTorch", "PyTorch CUDA", "CUDA usable"):
+    for col in ("Name", "Conda env", "Python", "PyTorch", "Accelerators"):
         table.add_column(col)
     for env in environments:
         available = env.get("cuda_available")
@@ -266,8 +270,9 @@ def _environment_table(environments: list[dict]) -> Table:
             env.get("conda_env") or "",
             env.get("python_version") or "unknown",
             env.get("torch") or ("unknown" if available is None else "unavailable"),
-            env.get("cuda") or ("unknown" if available is None else "none"),
-            "unknown" if available is None else ("yes" if available else "no"),
+            (f"CUDA {env.get('cuda') or '—'}: " + ("unknown" if available is None else "yes" if available else "no")
+             + "\nNPU: " + ("unknown" if env.get("npu_available") is None else "yes" if env["npu_available"] else "no")
+             + (f" (torch_npu {env['torch_npu']})" if env.get("torch_npu") else "")),
         )
     return table
 
@@ -288,6 +293,8 @@ def _print_environment_report(environments: list[dict]) -> None:
         console.print(f"  {env['name']} detected: {env.get('detected_at') or '—'}", markup=False)
         if env.get("package_inventory_error"):
             console.print(f"  {env['name']} probe error: {env['package_inventory_error']}", markup=False)
+        if env.get("npu_error"):
+            console.print(f"  {env['name']} NPU probe error: {env['npu_error']}", markup=False)
 
 
 def _print_default_env_note(default: Optional[dict]) -> None:
@@ -417,9 +424,10 @@ def doctor(json_output: bool = typer.Option(False, "--json")):
     for item, value in (
         ("CPU cores", hardware["cpu_cores"]),
         ("RAM (GB)", hardware["ram_gb"]),
-        ("GPU", _gpu_summary(hardware)),
-        ("GPU VRAM (MB)", hardware["gpu_vram_mb"]),
-        ("GPU driver", hardware["gpu_driver"] or "unknown"),
+        ("Accelerator backend", hardware.get("accelerator_backend") or "none detected"),
+        (_accelerator_label(hardware), _gpu_summary(hardware)),
+        (f"{_accelerator_label(hardware)} memory (MB)", hardware["gpu_vram_mb"]),
+        (f"{_accelerator_label(hardware)} driver", hardware["gpu_driver"] or "unknown"),
     ):
         table.add_row(item, str(value))
     console.print(table)
@@ -523,7 +531,7 @@ def status(json_output: bool = typer.Option(False, "--json")):
     console.print(f"Root: {info['platform_root']}")
     console.print(f"Automatic evaluation: {'on' if info['auto_evaluate'] else 'off'}")
     node = info["node"]
-    console.print(f"Node: {node.get('hostname')} | GPU: {_gpu_summary(node)} | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB")
+    console.print(f"Node: {node.get('hostname')} | {_accelerator_label(node)}: {_gpu_summary(node)} | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB")
     counts = info["runs_by_status"]
     console.print("Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"))
     if not scheduler["accepting_work"] and any(counts.get(s.value, 0) for s in QUEUED_STATUSES):

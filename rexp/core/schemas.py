@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -14,6 +14,7 @@ class Resources(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     gpu_count: int = Field(default=1, ge=0)
+    accelerator_backend: Literal["auto", "cuda", "npu"] = "auto"
     min_vram_gb: float = Field(default=0.0, ge=0)
     cpu_cores: int = Field(default=1, ge=0)
     ram_gb: float = Field(default=1.0, ge=0)

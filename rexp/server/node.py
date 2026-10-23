@@ -6,13 +6,16 @@ import ctypes
 import json
 import os
 import platform as _platform
+import re
 import socket
 import subprocess
+
+from rexp.core.accelerators import ascend_visible_ids
 
 
 HARDWARE_FIELDS = (
     "hostname", "os", "cpu_cores", "ram_gb", "gpu_name", "gpu_count",
-    "gpu_vram_mb", "gpu_driver", "gpu_devices",
+    "gpu_vram_mb", "gpu_driver", "gpu_devices", "accelerator_backend",
 )
 
 
@@ -39,6 +42,7 @@ def detect_local_node(platform_version: str = "") -> dict:
         "gpu_vram_mb": gpu_vram_mb,
         "gpu_driver": driver,
         "gpu_devices": json.dumps(devices),
+        "accelerator_backend": devices[0].get("backend", "cuda") if devices else None,
         # Keep legacy DB columns cleared; CUDA/PyTorch belong to experiment envs.
         "cuda": None,
         "torch": None,
@@ -93,6 +97,11 @@ def _total_ram_gb() -> float:
 
 
 def _detect_gpus() -> tuple[str, int, int, str, list[dict]]:
+    detected = _detect_nvidia_gpus()
+    return detected if detected[1] else _detect_npus()
+
+
+def _detect_nvidia_gpus() -> tuple[str, int, int, str, list[dict]]:
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version",
@@ -101,6 +110,8 @@ def _detect_gpus() -> tuple[str, int, int, str, list[dict]]:
             text=True,
             timeout=15,
         )
+        if out.returncode != 0:
+            return "", 0, 0, "", []
         lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
         names, vrams, driver, devices = [], [], "", []
         for ln in lines:
@@ -117,4 +128,50 @@ def _detect_gpus() -> tuple[str, int, int, str, list[dict]]:
                 driver = parts[4]
         return ", ".join(names), len(devices), (max(vrams) if vrams else 0), driver, devices
     except Exception:
+        return "", 0, 0, "", []
+
+
+def _detect_npus() -> tuple[str, int, int, str, list[dict]]:
+    """Read Ascend board/chip/runtime logical mappings without importing torch.
+
+    First delivery targets homogeneous, unpartitioned Ascend Linux nodes.
+    Unknown topology is not guessed: no fabricated contiguous device IDs.
+    """
+    try:
+        result = subprocess.run(["npu-smi", "info", "-m"], capture_output=True,
+                                text=True, timeout=15)
+        if result.returncode != 0:
+            return "", 0, 0, "", []
+        devices = []
+        seen = set()
+        allowed = ascend_visible_ids(os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
+        for line in result.stdout.splitlines():
+            fields = line.replace("|", " ").split()
+            if len(fields) < 4 or not all(value.isdigit() for value in fields[:3]):
+                continue
+            card, chip, logical = map(int, fields[:3])
+            if allowed is not None and logical not in allowed:
+                continue
+            if logical in seen:
+                continue
+            seen.add(logical)
+            memory_mb = 0
+            try:
+                memory = subprocess.run(
+                    ["npu-smi", "info", "-t", "memory", "-i", str(card), "-c", str(chip)],
+                    capture_output=True, text=True, timeout=10)
+                if memory.returncode == 0:
+                    capacity = re.search(r"(?:HBM|Memory)\s+Capacity\s*\(\s*MB\s*\)\s*:\s*(\d+)",
+                                         memory.stdout, re.IGNORECASE)
+                    if capacity:
+                        memory_mb = int(capacity.group(1))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            devices.append({"index": logical, "uuid": None, "name": " ".join(fields[3:]),
+                            "memory_mb": memory_mb, "backend": "npu",
+                            "card_id": card, "chip_id": chip})
+        devices.sort(key=lambda device: device["index"])
+        return (", ".join(d["name"] for d in devices), len(devices),
+                max((d["memory_mb"] for d in devices), default=0), "", devices)
+    except (OSError, subprocess.TimeoutExpired):
         return "", 0, 0, "", []

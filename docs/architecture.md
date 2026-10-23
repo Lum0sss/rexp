@@ -163,3 +163,20 @@ The SSH plugin manifest exposes installation guidance before the worker is insta
 ## Initialization and default analysis environment
 
 Initialization reuses an existing initialized root without resetting runs. The first root is saved even under PLATFORM_ROOT; --save-default explicitly selects it when another default exists. By default, setup creates/reuses the dedicated Conda environment rexp-default and registers it as default, with Python, NumPy, PyYAML, pydantic and packaging. Existing default registrations are preserved. --skip-default-env skips environment setup; --default-conda-env selects its name. Failures keep initialized storage and can be retried. Conda discovery searches the base prefix from named environments, and base resolves via root_prefix.
+
+
+## 昇腾 NPU 后端（初步适配）
+
+硬件探测保持与平台 Python 的科研依赖分离：先检测 NVIDIA，无 NVIDIA 时调用 npu-smi。
+通过 info -m 建立板卡/芯片/运行时逻辑 ID 映射，再按芯片读取 HBM 容量；不能识别的拓扑不猜卡号。
+混合后端和虚拟 NPU 暂不纳入自动调度支持范围。
+
+实验环境探针独立收集 torch_npu 版本、torch.npu.is_available()、device_count 和错误；
+同一份探测代码用于本地和目标解释器。缓存表采用增量迁移，旧 CUDA 字段不改变语义。
+调度器按节点后端校验资源与环境，资源预留、排队、暂停和恢复仍使用同一套生命周期。
+旧 gpu_* 字段沿用；NPU 分配记录保存逻辑编号。runner 子进程通过 ASCEND_RT_VISIBLE_DEVICES
+只暴露分到的卡；CPU 任务隐藏 NPU。父级 mask 不扩张，容器启动变量不重写。
+
+平台只提供管理与运行时可见性，不安装驱动/CANN，不将 CUDA 实验自动转成 NPU 实验，
+也不实现跨卡通信或安全沙箱。ascend_smoke 模板用于后续真卡数值验证；本地模拟测试
+只能证明解析、环境判定和进程分配逻辑，不能证明驱动兼容性或模型性能。

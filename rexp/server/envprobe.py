@@ -59,6 +59,10 @@ def probe_env_cache_sync(store: StateStore, node_cfg, name: str) -> None:
             torch=info.get("torch"),
             cuda=info.get("cuda"),
             cuda_available=(None if info.get("cuda_available") is None else int(bool(info["cuda_available"]))),
+            torch_npu=info.get("torch_npu"),
+            npu_available=(None if info.get("npu_available") is None else int(bool(info["npu_available"]))),
+            npu_device_count=info.get("npu_device_count"),
+            npu_error=info.get("npu_error"),
             packages=inventory.get("packages") if not inventory.get("package_inventory_error") else None,
             package_inventory_error=inventory.get("package_inventory_error"),
         )

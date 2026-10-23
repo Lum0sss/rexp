@@ -249,3 +249,23 @@ so consumers do not reconstruct remote Windows/POSIX paths locally.
 ## Initialization and default analysis environment
 
 Initialization reuses an existing initialized root without resetting runs. The first root is saved even under PLATFORM_ROOT; --save-default explicitly selects it when another default exists. By default, setup creates/reuses the dedicated Conda environment rexp-default and registers it as default, with Python, NumPy, PyYAML, pydantic and packaging. Existing default registrations are preserved. --skip-default-env skips environment setup; --default-conda-env selects its name. Failures keep initialized storage and can be retried. Conda discovery searches the base prefix from named environments, and base resolves via root_prefix.
+
+
+## 昇腾 NPU 兼容扩展
+
+schema 0.2 兼容增加以下可选事实字段：
+
+- `node.accelerator_backend`：cuda / npu / null；旧节点数据库缺失时沿用 CUDA 语义。
+- `node.gpu_devices[]`：NPU 增加 `backend: npu`、`card_id`、`chip_id`；`index` 为
+  `npu-smi info -m` 的 Chip Logic ID（运行时逻辑编号），不是板卡号；`uuid` 为 null。
+- `environments[]`：`torch_npu`、`npu_available`、`npu_device_count`、`npu_error`。
+  新字段 null 表示未探测或旧缓存；探测完成但不可用时 `npu_available=false`。
+  `cuda_available=false` 不阻止可用 NPU 环境调度。
+- `experiment.resources.accelerator_backend`：auto（默认）/ cuda / npu；显式后端与节点不符则等待资源。
+  原 `gpu_count` / `min_vram_gb` / `allocated_gpu_ids` / `max_gpus_per_run` 在 NPU 节点
+  分别表示 NPU 数量、每卡显存、已分配逻辑编号、单任务最多 NPU 数，保留原字段名兼容旧接口。
+
+NPU 任务只在环境探测可用且可见数量足够时启动。未知拓扑不推测连续卡号；内存未知记 0，
+不能满足正数 min_vram_gb 请求。runner 在导入计算框架前设置 ASCEND_RT_VISIBLE_DEVICES，
+分配卡号不能超出父进程的可见范围；CPU 任务设置 -1 隐藏 NPU。容器用的
+ASCEND_VISIBLE_DEVICES 不重写。当前仅面向同构、未切分的 Linux 昇腾整卡节点。

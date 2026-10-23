@@ -45,3 +45,13 @@ SFTP 工具；传输前先查询平台事实，确认固定根目录。
 - `lab mcp`：服务端本机的原生 MCP stdio 接口。
 
 完整命令见 [使用说明书](docs/使用说明书.md)，配置与数据结构见 [架构](docs/architecture.md) 和 [Schema](docs/schemas.md)。
+
+## 昇腾 NPU（初步适配，待真卡验证）
+
+支持读取 Linux `npu-smi` 整卡拓扑、检查实验环境的 `torch_npu` 能力，并按运行时逻辑卡号分卡。
+实验配置增加 `resources.accelerator_backend: npu`；原 `gpu_count` / `min_vram_gb`
+字段在 NPU 节点代表 NPU 数量 / 每卡显存，保留名称以兼容已有配置。
+平台不自动安装驱动、CANN 或转换 CUDA 实验代码。实验自身需兼容昇腾 PyTorch。
+
+用 `lab project create ascend_check --version v1 --template ascend_smoke` 创建不下载模型的
+真卡数值测试；详见生成项目的 README。当前本地测试验证探测解析与调度，不能代替真卡计算验证。
