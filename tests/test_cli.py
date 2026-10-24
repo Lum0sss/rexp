@@ -134,7 +134,7 @@ class TestCLI(PlatformTestCase):
         with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
             narrow = self.run_cli("runs", "--project", "p1").stdout
         self.assertIn(run_id, narrow)
-        self.assertIn("samples", narrow)
+        self.assertIn("progress", narrow)
         self.assertIn("64.0/40", narrow)
         self.assertIn("2026-10-09 16:33:21", narrow)
         self.assertIn("submitted", narrow)

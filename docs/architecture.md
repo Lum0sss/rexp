@@ -180,3 +180,26 @@ Initialization reuses an existing initialized root without resetting runs. The f
 平台只提供管理与运行时可见性，不安装驱动/CANN，不将 CUDA 实验自动转成 NPU 实验，
 也不实现跨卡通信或安全沙箱。ascend_smoke 模板用于后续真卡数值验证；本地模拟测试
 只能证明解析、环境判定和进程分配逻辑，不能证明驱动兼容性或模型性能。
+
+## Ray Tune 适配器
+
+`core/tuning.py` 仅验证声明式搜索配置，不导入 Ray；`server/tuning.py` 将搜索接入既有 Runner。
+Scheduler 为整个搜索父 run 预留 GPU/CPU/RAM，再让它独占启动本地 Ray runtime。
+Ray Tune 只调度池内 trial，避免两个调度器重复分配同一张卡；不连接已有 Ray 集群。
+GPU 继承平台掩码，Ray 再为 trial 缩小可见范围。当前为 CPU/CUDA，NPU 暂不支持。
+每 trial GPU 限制沿用节点配置 max_gpus_per_run；普通 run 保持原有语义。
+
+Ray/Optuna 是实验环境中的可选依赖，CLI/MCP/Web 查询读 metadata/tune.json，无须导入引擎。
+Callback 更新有限数值、每 trial 最近 128 条目标指标与 Pareto 前沿；结果汇报期间摘要写入最多约每秒一次，
+trial 状态切换即时写入。Web 不扫描大型 Ray 日志。
+搜索状态/trial checkpoints 留在 checkpoints/ray/search，产物留在 artifacts/tune/<id>，
+临时 runtime 在 checkpoints/runtime，正常退出清理；Unix 短 socket 路径用 /tmp 临时符号链接指向运行目录。
+轻量元数据在 metadata，即便清理收集数据仍可查看搜索结果。
+
+合作暂停通过现有 pause.request 通知 Ray，让原生 Tune SIGINT 流程保存搜索状态后退出，
+再用既有 REXP checkpoint manifest 接入启动恢复。Tuner.restore 保留已完成 trial；
+未完成 trial 计算恢复依赖 trainable 通过 Ray Checkpoint 显式保存，不由平台推断模型状态。
+retry 创建新的搜索摘要与新 trial；原生 MCP 和 SSH CLI 共用同一服务与数据。
+
+列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
+每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。

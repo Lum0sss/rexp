@@ -28,7 +28,7 @@ Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返�
 `gpu_devices[]` 给出每张卡的编号和显存；平台调度器按单卡独占分配，
 `run show` 的 `allocated_gpu_ids` 显示本次分到的物理编号。声明 `gpu_count: 0`
 的 CPU 实验不可见 GPU。`min_vram_gb` 是每张所需卡的最低显存，
-不是多卡显存相加。`node_policy.max_gpus_per_run` 为单 run 的 GPU 上限；`null`
+不是多卡显存相加。`node_policy.max_gpus_per_run` 为普通单 run 的 GPU 上限（Ray 搜索按每 trial 检查）；`null`
 表示不设上限。超过上限的 run 等待资源并显示原因，不会占用多张卡。
 如果已注册 `default`，但它的解释器无法解析，实验会等待资源修复，不会回退到平台 Python。
 
@@ -269,3 +269,29 @@ NPU 任务只在环境探测可用且可见数量足够时启动。未知拓扑�
 不能满足正数 min_vram_gb 请求。runner 在导入计算框架前设置 ASCEND_RT_VISIBLE_DEVICES，
 分配卡号不能超出父进程的可见范围；CPU 任务设置 -1 隐藏 NPU。容器用的
 ASCEND_VISIBLE_DEVICES 不重写。当前仅面向同构、未切分的 Linux 昇腾整卡节点。
+
+## Ray Tune 搜索扩展
+
+`ExperimentConfig.tune` 为可选对象（未知字段拒绝），不填时普通实验行为不变。
+`space`、`metrics` 必须非空；参数名 `_rexp` 保留。choice/grid values 必须是有限 JSON 值，
+数值范围 low < high（loguniform low > 0，randint 为整数且 high 不含）。
+字段与完整例子见使用说明书的 Ray Tune 章节。
+
+SQLite runs 新增 `run_kind TEXT NOT NULL DEFAULT 'experiment'`，既有行自动保留为普通实验。
+搜索行为由 config_snapshot.tune 驱动。搜索行 total_samples 存计划 trial 上限；
+config_snapshot 内的 total_samples 仍是每个 trial 的样本计划。
+`lab runs --json` / run show 增加 run_kind、progress_unit（trials/samples），schema_version 保持 1，属新增兼容字段。
+
+- `lab tune list --json` / MCP parameter_searches：`{schema_version:1, searches:[...]}`。
+- `lab tune show run_XXX --json` / parameter_search：搜索配置 search、total_trials、counts、
+  pareto_trial_ids、trials，以及 parent status、GPU 分配、environment、时间、错误/等待原因。
+- trial：trial_id、parameters、status（Ray 原生 PENDING/RUNNING/PAUSED/TERMINATED/ERROR）、
+  metrics（有限数值）、history（最多最近 128 条目标指标）、visible_devices、pid、error。
+- `metadata/tune.json` 原子替换；不含大型采集数据，清理 checkpoints/artifacts 不删除此摘要。
+  多目标 Pareto 仅包含已结束且具备全部目标指标的 trial；不把缺失/非有限值算作优选。
+
+资源池由 resources 声明，单 trial 不得超过该池；节点 max_gpus_per_run 对搜索按单 trial 限制。
+并发同时受 max_concurrent_trials 和 Ray 池内资源约束。时间预算使计划总量成为上限而非必须完成数。
+
+列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
+每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。

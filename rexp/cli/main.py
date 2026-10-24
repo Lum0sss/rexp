@@ -60,6 +60,55 @@ app.add_typer(dataset_app, name="dataset")
 
 run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
+tune_app = typer.Typer(help="Ray Tune parameter searches: list / show. Submit with lab submit.", no_args_is_help=True)
+app.add_typer(tune_app, name="tune")
+
+
+@tune_app.command("list")
+def tune_list(json_output: bool = typer.Option(False, "--json")):
+    """List parameter searches without importing Ray."""
+    from rexp.server.tuning import search_list
+    paths = _paths()
+    _require_initialized(paths)
+    data = search_list(paths)
+    if json_output:
+        _json(data)
+        return
+    table = Table(title="Parameter searches", box=box.SQUARE)
+    for name in ("run_id", "description", "status", "ended / planned", "running", "errors"):
+        table.add_column(name, max_width=30, overflow="ellipsis", no_wrap=True)
+    for row in data["searches"]:
+        counts = row["counts"]
+        table.add_row(row["run_id"], Text(row.get("description") or "—"), row["status"],
+                      f"{counts.get('TERMINATED', 0) + counts.get('ERROR', 0)} / {row['total_trials']}",
+                      str(counts.get("RUNNING", 0)), str(counts.get("ERROR", 0)))
+    console.print(table)
+
+
+@tune_app.command("show")
+def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
+    """Show trial parameters, objective metrics and the Pareto frontier."""
+    from rexp.server.tuning import search_details
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        data = search_details(paths, run_id)
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        _json(data)
+        return
+    console.print(f"{run_id}: {data['description']} ({data['status']})", markup=False)
+    table = Table(title="Trials", box=box.SQUARE)
+    for name in ("trial_id", "status", "devices", *data["search"]["metrics"], "parameters"):
+        table.add_column(name, max_width=35, overflow="ellipsis", no_wrap=True)
+    for row in data["trials"]:
+        table.add_row(row["trial_id"], row["status"], row.get("visible_devices") or "—",
+                      *(str(row["metrics"].get(k, "—")) for k in data["search"]["metrics"]),
+                      Text(json.dumps(row["parameters"], ensure_ascii=False)))
+    console.print(table)
+    console.print("Pareto trials: " + (", ".join(data["pareto_trial_ids"]) or "none yet"), markup=False)
 
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
@@ -718,7 +767,7 @@ def node_gpu_limit(
     max_per_run: Optional[int] = typer.Option(None, "--max-per-run", min=1),
     unlimited: bool = typer.Option(False, "--unlimited"),
 ):
-    """Show or set the maximum number of GPUs one run may use on this node."""
+    """Limit GPUs per ordinary run or per Ray Tune trial."""
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -726,7 +775,7 @@ def node_gpu_limit(
     except ValueError as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    console.print(f"Maximum GPUs per run: {current if current is not None else 'unlimited'}")
+    console.print(f"Maximum GPUs per ordinary run / Ray Tune trial: {current if current is not None else 'unlimited'}")
 
 
 @project_app.command("create")
@@ -1117,6 +1166,8 @@ def runs(
             "project": r["project"],
             "version": r["version"],
             "experiment_name": r.get("experiment_name"),
+            "run_kind": r.get("run_kind", "experiment"),
+            "progress_unit": "trials" if r.get("run_kind") == "tune" else "samples",
             "description": r.get("description"),
             "status": r["status"],
             "progress": r.get("progress"),
@@ -1134,7 +1185,7 @@ def runs(
     table.add_column("desc", min_width=12, max_width=28, no_wrap=True, overflow="ellipsis")
     table.add_column("GPU", no_wrap=True, max_width=9, overflow="ellipsis")
     table.add_column("status", no_wrap=True, max_width=20, overflow="ellipsis")
-    table.add_column("samples", no_wrap=True, max_width=20, overflow="ellipsis")
+    table.add_column("progress", no_wrap=True, max_width=20, overflow="ellipsis")
     table.add_column("submitted", no_wrap=True, width=19)
     for r in rows:
         table.add_row(
@@ -1167,8 +1218,8 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
         return
     platform_cfg = load_platform_config(paths)
     for k in (
-        "run_id", "project", "version", "experiment_name", "description", "status", "target_node",
-        "environment", "allocated_gpu_ids", "seed", "progress", "total_samples", "pid", "python_executable", "submitted_at",
+        "run_id", "project", "version", "experiment_name", "description", "run_kind", "status", "target_node",
+        "environment", "allocated_gpu_ids", "seed", "progress", "total_samples", "progress_unit", "pid", "python_executable", "submitted_at",
         "started_at", "finished_at", "error_message", "wait_reason", "git_commit", "prev_run_id",
     ):
         if r.get(k) is not None:
@@ -1177,7 +1228,8 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
         elif k in {"description", "total_samples", "allocated_gpu_ids"}:
             console.print(f"{k}: —")
     if r.get("total_samples") is not None and r.get("progress") is not None:
-        console.print(f"remaining_samples: {max(0, r['total_samples'] - r['progress']):g}")
+        remaining_key = "remaining_trials" if r.get("run_kind") == "tune" else "remaining_samples"
+        console.print(f"{remaining_key}: {max(0, r['total_samples'] - r['progress']):g}")
     configured = ExperimentConfig.from_yaml_text(r["config_snapshot"])
     if not configured.evaluation:
         evaluation_state = "not configured"

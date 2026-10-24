@@ -119,8 +119,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ctx = ExperimentContext(paths, store, run)
     experiment = None
     try:
-        module = _load_experiment(paths, run)
-        experiment = module.Experiment(ctx.config, ctx)
+        if ctx.config.tune:
+            from rexp.server.tuning import TuneExperiment
+            experiment = TuneExperiment(ctx.config, ctx)
+        else:
+            module = _load_experiment(paths, run)
+            experiment = module.Experiment(ctx.config, ctx)
         ckpt = ctx.latest_checkpoint()
         if args.resume:
             if not ckpt:
@@ -160,6 +164,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc(file=sys.stderr)
+        if (store.get_run(args.run_id) or {}).get("status") == ExperimentStatus.CANCELLED.value:
+            ctx.logger.info("Run cancelled during shutdown: %s", exc)
+            return 0
         store.update_run(
             args.run_id,
             status=ExperimentStatus.FAILED.value,

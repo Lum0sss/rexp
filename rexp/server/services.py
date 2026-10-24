@@ -97,6 +97,8 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
         raise FileNotFoundError(f"Config not found: {config_file}")
     cfg = ExperimentConfig.from_yaml_text(config_file.read_text(encoding="utf-8"))
     cfg.require_submission_metadata()
+    if cfg.tune and not (paths.experiment_dir(project, version) / "trainable.py").is_file():
+        raise FileNotFoundError("Ray Tune searches require experiment/trainable.py with trainable(config)")
     store = StateStore(paths)
     try:
         run_id = store.next_run_id(project, version)
@@ -107,7 +109,8 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
             "version": version,
             "experiment_name": cfg.name,
             "description": cfg.description,
-            "total_samples": cfg.total_samples,
+            "total_samples": cfg.tune.trial_count if cfg.tune else cfg.total_samples,
+            "run_kind": "tune" if cfg.tune else "experiment",
             "status": ExperimentStatus.PENDING.value,
             "target_node": cfg.target.node,
             "environment": cfg.environment,
@@ -119,6 +122,9 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
         }
         store.add_run(rec)
         create_run_dirs(paths, project, version, run_id)
+        if cfg.tune:
+            from rexp.server.tuning import initialize_search
+            initialize_search(paths, rec, cfg)
         write_run_provenance(paths, rec, None, environment_snapshot())
         return {**rec, "scheduler": scheduler_info(paths)}
     finally:
@@ -148,6 +154,7 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
             return None
         directory = paths.run_dir(run["project"], run["version"], run_id)
         return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run),
+                "progress_unit": "trials" if run.get("run_kind") == "tune" else "samples",
                 "storage_cleanup": cleanup_history(directory),
                 "run_dir": str(directory), "log": str(directory / "logs" / "experiment.log"),
                 "results": [str(directory / kind) for kind in ("artifacts", "evaluation", "analysis")]}
@@ -234,6 +241,8 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             replacement.require_submission_metadata()
             snapshot = replacement.to_yaml_text()
         new_cfg = ExperimentConfig.from_yaml_text(snapshot)
+        if new_cfg.tune and not (paths.experiment_dir(old["project"], old["version"]) / "trainable.py").is_file():
+            raise FileNotFoundError("Ray Tune searches require experiment/trainable.py with trainable(config)")
         new_id = store.next_run_id(old["project"], old["version"])
         rec = {
             **old,
@@ -257,7 +266,8 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             "config_snapshot": snapshot,
             "experiment_name": new_cfg.name,
             "description": new_cfg.description,
-            "total_samples": new_cfg.total_samples,
+            "total_samples": new_cfg.tune.trial_count if new_cfg.tune else new_cfg.total_samples,
+            "run_kind": "tune" if new_cfg.tune else "experiment",
             "environment": new_cfg.environment,
             "target_node": new_cfg.target.node,
             "seed": new_cfg.seed,
@@ -265,6 +275,9 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
         }
         store.add_run(rec)
         create_run_dirs(paths, old["project"], old["version"], new_id)
+        if new_cfg.tune:
+            from rexp.server.tuning import initialize_search
+            initialize_search(paths, rec, new_cfg)
         write_run_provenance(paths, rec, None, environment_snapshot())
         return store.get_run(new_id)
     finally:

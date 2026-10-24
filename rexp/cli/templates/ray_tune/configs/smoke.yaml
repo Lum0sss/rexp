@@ -1,0 +1,19 @@
+experiment:
+  name: ray_tune_smoke
+  description: 搜索二次函数的最优参数，验证并发 trial 与结果记录。
+  total_samples: 4
+  seed: 42
+  resources:
+    gpu_count: 0
+    cpu_cores: 2
+    ram_gb: 2
+  tune:
+    num_samples: 1
+    max_concurrent_trials: 2
+    gpus_per_trial: 0
+    cpus_per_trial: 1
+    metrics: {score: max}
+    search_algorithm: random
+    scheduler: fifo
+    space:
+      x: {type: grid, values: [0, 1, 2, 3]}

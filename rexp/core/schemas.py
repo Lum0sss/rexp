@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from rexp.core.tuning import TuneConfig
 
 from rexp.core.states import ExperimentStatus
 
@@ -89,6 +91,16 @@ class ExperimentConfig(BaseModel):
     save: SaveConfig = Field(default_factory=SaveConfig)
     evaluation: list[str] = Field(default_factory=list)
     analysis: list[str] = Field(default_factory=list)
+    tune: Optional[TuneConfig] = None
+
+    @model_validator(mode="after")
+    def validate_tune_resources(self):
+        if self.tune:
+            if self.tune.gpus_per_trial > self.resources.gpu_count:
+                raise ValueError("gpus_per_trial exceeds the search run's reserved GPU count")
+            if self.tune.cpus_per_trial > self.resources.cpu_cores:
+                raise ValueError("cpus_per_trial exceeds the search run's reserved CPU count")
+        return self
 
     @field_validator("description")
     @classmethod

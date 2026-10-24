@@ -55,3 +55,11 @@ SFTP 工具；传输前先查询平台事实，确认固定根目录。
 
 用 `lab project create ascend_check --version v1 --template ascend_smoke` 创建不下载模型的
 真卡数值测试；详见生成项目的 README。当前本地测试验证探测解析与调度，不能代替真卡计算验证。
+
+## 可选 Ray Tune 搜索
+
+支持用一个平台 run 管理一轮参数搜索，父任务预留资源，内部 trial 分别运行。
+`lab project create search_demo --template ray_tune` 获取 CPU 示例，实验环境需安装 `rexp-server[tune]`。
+通过普通 `lab submit` 提交，`lab tune list` / `lab tune show run_XXX` 查看结果。
+支持 Random/Grid、Optuna TPE、FIFO/ASHA 与多目标 Pareto；GPU 搜索当前仅 CUDA。
+完整预算、显卡分配、暂停恢复与存储约定见 [使用说明书](docs/使用说明书.md) 的 Ray Tune 章节。

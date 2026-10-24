@@ -23,7 +23,7 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested",
-    "allocated_gpu_ids",
+    "allocated_gpu_ids", "run_kind",
 ]
 
 
@@ -123,6 +123,8 @@ class StateStore:
             if "accelerator_backend" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN accelerator_backend TEXT")
             run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "run_kind" not in run_cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN run_kind TEXT NOT NULL DEFAULT 'experiment'")
             if "description" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN description TEXT")
             if "total_samples" not in run_cols:

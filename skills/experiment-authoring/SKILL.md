@@ -39,7 +39,7 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 
 1. `environment:` 只能填 `environments[].name` 中的名字；省略 = `default`。
 2. `resources.gpu_count` 不得超过可用卡数，也不得超过非空的
-  `node_policy.max_gpus_per_run`；至少有该数量的卡分别满足 `min_vram_gb`。
+  `node_policy.max_gpus_per_run`（Ray 搜索的父池可超过，此限制按每个 trial 检查）；至少有该数量的卡分别满足 `min_vram_gb`。
   先看节点 `accelerator_backend`：CUDA 节点检查 `cuda_available`，昇腾节点检查
   `npu_available` / `npu_device_count`；NPU 环境的 `cuda_available=false` 是正常的。
   对应后端不可用或尚未探测时，先修复或刷新环境，不盲目提交。
@@ -315,3 +315,45 @@ experiment:
 禁止覆盖 `ASCEND_RT_VISIBLE_DEVICES`。单卡 smoke 可验证 `torch.npu.device_count()==1`。
 CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能仅把 cuda 字符串替换成 npu 就声称兼容。
 `ascend_smoke` 模板提供不下载模型的矩阵乘法与反向传播数值检查；所有结果仍写 run 的 artifacts。
+
+## Ray Tune 参数搜索（可选）
+
+只有用户需要自动调参时使用 `experiment.tune`；普通实验仍用 `Experiment` API。
+搜索空间、指标、预算由 Agent 在设计时确定；Ray 不负责生成研究想法。
+
+1. 先读平台事实与环境介绍，确认 GPU 型号、每卡显存、CPU/RAM 与可复用 Conda 环境。
+   在**选定的实验环境**安装 `rexp-server[tune]`，不要求平台运行环境安装 Ray。
+   缺少依赖的搜索会明确失败，不会自动下载或改变环境。
+2. 用 `lab project create <project> --template ray_tune` 获取 CPU 示例；入口是
+   `experiment/trainable.py` 的顶层函数 `trainable(config)`，不再要求该搜索实现 `Experiment` 类。
+   函数可以调用 `ray.tune.report({metric: value})` 多次，或最后返回一个指标 dict。
+3. `experiment.description` 用简洁中文描述搜索什么，`experiment.total_samples` 填**每个 trial**
+   的样本计划。父 run 的列表进度则为已结束 trial 数 / 计划 trial 上限（`progress_unit=trials`），
+   不要把它解释为已完成数据集样本数；每个 trial 的样本进度可自行用指标上报。
+4. `resources` 是整个搜索的资源池，`tune.gpus_per_trial`、`cpus_per_trial` 是每个 trial 的请求。
+   双卡不能互联时，父任务 GPU=2、每 trial GPU=1、并发=2；单个 trial 不跨卡。
+   节点的 `max_gpus_per_run` 对搜索约束每个 trial，对普通实验约束整个 run。
+   CPU 和 RAM 要按并发 trial 的总需求申请；RAM 是父任务的调度预留，不是操作系统硬限额。
+   trial 只使用 Ray 提供的 `CUDA_VISIBLE_DEVICES`，禁止覆盖掩码或写死物理 GPU 编号。
+   当前仅支持 CPU / CUDA 搜索，NPU 搜索未接入。
+5. 搜索空间支持 `choice/grid(values)`、`uniform/loguniform/randint(low,high)`。
+   randint 上界不包含；数值范围须有限。`num_samples` 默认 20；含 grid 时 trial 总预算
+   = num_samples × 网格组合数，最多 10000。设置合理的 `max_concurrent_trials` 与
+   可选 `time_budget_seconds`，避免无预算长跑。并发还受资源池容量限制。
+6. `search_algorithm: random|optuna`（Optuna TPE），`scheduler: fifo|asha`。
+   Optuna 不与 grid 混用；多目标用 `metrics: {accuracy: max, seconds: min}` 配 FIFO。
+   ASHA 仅支持单目标，以 `training_iteration`（report 次数）计预算，配合
+   `asha_max_t/grace_period/reduction_factor`。只有中途指标可比较时才用提前停止；
+   必须完整跑完才能评价的实验使用 FIFO。BOHB/PBT 尚未实现，禁止声称已支持。
+7. 收集产物仅写 `config['_rexp']['artifact_dir']`（run/artifacts/tune/<trial_id>）。
+   `config['_rexp']['experiment']` 是完整实验配置。不要把大型文件放 metadata。
+   多进程子任务要继承 Ray 的显卡掩码；不要自行启动额外 Ray 集群或连接其他任务的集群。
+8. 搜索状态由平台保存；计算恢复由实验通过 `tune.get_checkpoint()` 与
+   `tune.report(..., checkpoint=tune.Checkpoint.from_directory(...))` 实现。
+   checkpoint 应覆盖必要模型/优化器/RNG/样本位置；频率按成本决定，不逐样本机械保存。
+   已结束 trial 在恢复时跳过；未结束且没有计算 checkpoint 的 trial 会重头运行。
+9. `lab tune list/show` 与 Web 读取小型 metadata/tune.json，无须导入 Ray 或扫描完整日志。
+   `lab run clean` 仍清空 checkpoints 与 artifacts，搜索摘要保留，清理后不能恢复。
+
+列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
+每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。

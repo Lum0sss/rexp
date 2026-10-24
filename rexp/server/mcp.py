@@ -114,6 +114,16 @@ def build_mcp(paths: Paths):
         return services.run_metrics(paths, run_id)
 
     @mcp.tool()
+    def parameter_searches() -> dict:
+        from rexp.server.tuning import search_list
+        return search_list(paths)
+
+    @mcp.tool()
+    def parameter_search(run_id: str) -> dict:
+        from rexp.server.tuning import search_details
+        return search_details(paths, run_id)
+
+    @mcp.tool()
     def analysis(run_id: str) -> dict:
         return services.run_analysis_result(paths, run_id)
 

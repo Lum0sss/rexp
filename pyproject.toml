@@ -25,6 +25,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+tune = ["ray[tune]>=2.40,<3", "optuna>=4,<5"]
 research = [
   "numpy",
   "torch",

@@ -1,0 +1,315 @@
+"""Optional Ray Tune execution and small, atomic snapshots for CLI/MCP/Web.
+
+The platform runtime reads snapshots without importing Ray. Only the selected
+experiment interpreter starts a private, local Ray runtime inside its allocation.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import numbers
+import os
+from pathlib import Path
+import shutil
+import signal
+import sys
+import tempfile
+import time
+
+from rexp.core.schemas import ExperimentConfig
+from rexp.core.state_store import StateStore, now_iso
+from rexp.core.storage import read_json, write_json, save_checkpoint
+
+
+def initialize_search(paths, run, config):
+    directory = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
+    data = {
+        "schema_version": 1, "run_id": run["run_id"], "description": config.description,
+        "search": config.tune.model_dump(mode="json"), "trials": [], "pareto_trial_ids": [],
+        "counts": {}, "total_trials": config.tune.trial_count, "updated_at": now_iso(),
+    }
+    write_json(directory / "tune.json", data)
+    write_json(directory / "tune-summary.json", {key: value for key, value in data.items() if key != "trials"})
+
+
+def search_details(paths, run_id, *, include_trials=True):
+    store = StateStore(paths)
+    try:
+        run = store.get_run(run_id)
+    finally:
+        store.close()
+    if not run:
+        raise FileNotFoundError(f"Run {run_id} not found")
+    if run.get("run_kind") != "tune":
+        raise ValueError(f"Run {run_id} is not a parameter search")
+    file = paths.run_dir(run["project"], run["version"], run_id) / "metadata/tune.json"
+    if not include_trials and file.with_name("tune-summary.json").is_file():
+        file = file.with_name("tune-summary.json")
+    data = read_json(file)
+    return {**data, "status": run["status"], "project": run["project"], "version": run["version"],
+            "allocated_gpu_ids": json.loads(run.get("allocated_gpu_ids") or "[]"),
+            "environment": run.get("environment"), "submitted_at": run.get("submitted_at"),
+            "error_message": run.get("error_message"), "wait_reason": run.get("wait_reason")}
+
+
+def search_list(paths):
+    store = StateStore(paths)
+    try:
+        runs = [r for r in store.list_runs(newest_first=True) if r.get("run_kind") == "tune"]
+    finally:
+        store.close()
+    results = []
+    for run in runs:
+        try:
+            detail = search_details(paths, run["run_id"], include_trials=False)
+            detail.pop("trials", None)
+            results.append(detail)
+        except (OSError, ValueError) as exc:
+            results.append({"run_id": run["run_id"], "description": run.get("description"),
+                            "status": run["status"], "error_message": f"Search snapshot unavailable: {exc}",
+                            "counts": {}, "total_trials": run.get("total_samples"), "search": None})
+    return {"schema_version": 1, "searches": results}
+
+
+def pareto_ids(trials, objectives):
+    eligible = [r for r in trials if r["status"] == "TERMINATED" and
+                all(isinstance(r["metrics"].get(k), numbers.Real) and math.isfinite(r["metrics"][k]) for k in objectives)]
+    def dominates(a, b):
+        aa = [a["metrics"][key] * (1 if mode == "min" else -1) for key, mode in objectives.items()]
+        bb = [b["metrics"][key] * (1 if mode == "min" else -1) for key, mode in objectives.items()]
+        return all(x <= y for x, y in zip(aa, bb)) and any(x < y for x, y in zip(aa, bb))
+    front = []
+    for row in eligible:
+        if not any(dominates(other, row) for other in front):
+            front = [other for other in front if not dominates(row, other)] + [row]
+    return [row["trial_id"] for row in front]
+
+
+class SearchSnapshot:
+    """Keeps at most 128 objective samples per trial, no large log scanning."""
+    def __init__(self, root, run_dir, run_id):
+        self.root, self.run_dir, self.run_id = str(root), str(run_dir), run_id
+        self.data = read_json(Path(run_dir) / "metadata/tune.json")
+
+    def record(self, trial, result=None, status=None):
+        row = next((r for r in self.data["trials"] if r["trial_id"] == trial.trial_id), None)
+        if row is None:
+            row = {"trial_id": trial.trial_id, "parameters": trial.config,
+                   "history": [], "started_at": now_iso(), "metrics": {}}
+            self.data["trials"].append(row)
+        runtime = Path(self.run_dir) / "artifacts/tune" / trial.trial_id / "runtime.json"
+        if runtime.is_file():
+            row.update(read_json(runtime))
+        raw = result if result is not None else (trial.last_result or {})
+        numeric = {key: float(value) for key, value in raw.items()
+                   if isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value)}
+        state = status or trial.status
+        row.update(status=state, metrics=numeric, updated_at=now_iso(),
+                   error=(getattr(trial, "error_msg", None) or "Trial failed; see Ray trial logs") if state == "ERROR" else None)
+        if result is not None:
+            sample = {"at": now_iso(), "iteration": numeric.get("training_iteration", len(row["history"]) + 1),
+                      "metrics": {key: numeric[key] for key in self.data["search"]["metrics"] if key in numeric}}
+            # Bound total history too, even for very large trial budgets.
+            limit = min(128, max(2, 20000 // self.data["total_trials"]))
+            row["history"] = (row["history"] + [sample])[-limit:]
+
+    def flush(self):
+        rows = self.data["trials"]
+        self.data["counts"] = {status: sum(r["status"] == status for r in rows)
+                               for status in ("PENDING", "RUNNING", "PAUSED", "TERMINATED", "ERROR")}
+        self.data["pareto_trial_ids"] = pareto_ids(rows, self.data["search"]["metrics"])
+        self.data["updated_at"] = now_iso()
+        write_json(Path(self.run_dir) / "metadata/tune.json", self.data)
+        write_json(Path(self.run_dir) / "metadata/tune-summary.json",
+                   {key: value for key, value in self.data.items() if key != "trials"})
+        from rexp.core.paths import Paths
+        store = StateStore(Paths(self.root))
+        try:
+            store.update_run(self.run_id, progress=sum(self.data["counts"][s] for s in ("TERMINATED", "ERROR")), heartbeat_at=now_iso())
+        finally:
+            store.close()
+
+    def checkpoint(self):
+        # An engine checkpoint must exist before advertising resumability.
+        if not list((Path(self.run_dir) / "checkpoints/ray/search").glob("experiment_state-*.json")):
+            return
+        progress = sum(self.data["counts"].get(s, 0) for s in ("TERMINATED", "ERROR"))
+        meta = save_checkpoint(Path(self.run_dir), progress, {"engine": "ray", "experiment": "ray/search"}, tag="search")
+        from rexp.core.paths import Paths
+        store = StateStore(Paths(self.root))
+        try:
+            store.update_run(self.run_id, checkpoint_meta=json.dumps(meta))
+        finally:
+            store.close()
+
+
+def _trial_entry(parameters, *, entry_file, run_dir, experiment):
+    from ray import tune
+    trial_id = tune.get_context().get_trial_id()
+    artifacts = Path(run_dir) / "artifacts/tune" / trial_id
+    artifacts.mkdir(parents=True, exist_ok=True)
+    write_json(artifacts / "runtime.json", {"visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""), "pid": os.getpid()})
+    spec = importlib.util.spec_from_file_location("rexp_tune_trainable", entry_file)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(Path(entry_file).parent))
+    sys.path.insert(0, str(Path(entry_file).parent.parent))
+    spec.loader.exec_module(module)
+    config = {**parameters, "_rexp": {"artifact_dir": str(artifacts), "trial_id": trial_id, "experiment": experiment}}
+    result = module.trainable(config)
+    if result is not None:
+        tune.report(result)
+
+
+class TuneExperiment:
+    def __init__(self, config, ctx):
+        self.config, self.ctx = config, ctx
+
+    def setup(self, ctx):
+        if not (ctx.paths.experiment_dir(ctx.project, ctx.version) / "trainable.py").is_file():
+            raise FileNotFoundError("Ray Tune searches require experiment/trainable.py with trainable(config)")
+
+    def run(self, ctx):
+        self._fit(ctx, restore=False)
+
+    def resume(self, ctx, checkpoint):
+        self.setup(ctx)
+        self._fit(ctx, restore=True)
+
+    def _fit(self, ctx, restore):
+        try:
+            import ray
+            from ray import tune
+            from ray.tune import Callback
+        except ImportError as exc:
+            raise RuntimeError("Install rexp-server[tune] in the selected experiment environment; platform Python does not need Ray") from exc
+        cfg = self.config.tune
+        if ray.is_initialized():
+            raise RuntimeError("A search must own a private Ray runtime, not attach to an existing cluster")
+        checkpoint_root = ctx.run_dir / "checkpoints"
+        storage = checkpoint_root / "ray"
+        snapshot = SearchSnapshot(ctx.paths.root, ctx.run_dir, ctx.run_id)
+        snapshot_args = (str(ctx.paths.root), str(ctx.run_dir), ctx.run_id)
+        pause_file = str(ctx.run_dir / "logs/pause.request")
+
+        class Monitor(Callback):
+            def __init__(self):
+                self.interrupted = False
+                self.last_flush = 0.
+                self.last_checkpoint = 0.
+                self.snapshot = None
+            def current(self):
+                if self.snapshot is None:
+                    self.snapshot = SearchSnapshot(*snapshot_args)
+                return self.snapshot
+            def on_trial_start(self, iteration, trials, trial, **info):
+                self.current().record(trial); self.current().flush()
+            def on_trial_result(self, iteration, trials, trial, result, **info):
+                self.current().record(trial, result)
+                if time.monotonic() - self.last_flush > 1:
+                    self.current().flush(); self.last_flush = time.monotonic()
+            def on_trial_complete(self, iteration, trials, trial, **info):
+                self.current().record(trial, status="TERMINATED"); self.current().flush(); self.current().checkpoint()
+            def on_trial_error(self, iteration, trials, trial, **info):
+                self.current().record(trial, status="ERROR"); self.current().flush(); self.current().checkpoint()
+            def get_state(self):
+                return {}  # Reload the atomic snapshot; a restored search can be paused again.
+            def set_state(self, state):
+                self.__init__()
+            def on_step_end(self, iteration, trials, **info):
+                # Ray may create trials before resources become available.
+                known = {row["trial_id"] for row in self.current().data["trials"]}
+                added = False
+                for trial in trials:
+                    if trial.trial_id not in known:
+                        self.current().record(trial)
+                        added = True
+                if added:
+                    self.current().flush()
+                if time.monotonic() - self.last_checkpoint > 30:
+                    self.current().checkpoint(); self.last_checkpoint = time.monotonic()
+                if Path(pause_file).exists() and not self.interrupted:
+                    self.interrupted = True
+                    signal.raise_signal(signal.SIGINT)
+
+        # Ray persists RunConfig/callbacks. Keep the callback closure free of
+        # SQLite connections and threads by serializing only snapshot paths.
+        monitor = Monitor()
+        runtime = checkpoint_root / "runtime"
+        runtime.mkdir(parents=True, exist_ok=True)
+        short_dir = None
+        if os.name != "nt":
+            short_dir = Path(tempfile.mkdtemp(prefix="rx-", dir="/tmp"))
+            (short_dir / "r").symlink_to(runtime, target_is_directory=True)
+            runtime_path = str(short_dir / "r")
+        else:
+            runtime_path = str(runtime)
+        os.environ["RAY_USAGE_STATS_ENABLED"] = "0"
+        os.environ["TUNE_DISABLE_SIGINT_HANDLER"] = "0"
+        try:
+            ray.init(address="local", num_cpus=self.config.resources.cpu_cores, num_gpus=self.config.resources.gpu_count,
+                     include_dashboard=False, _node_ip_address="127.0.0.1", _temp_dir=runtime_path,
+                     object_store_memory=80 * 1024 * 1024, log_to_driver=False)
+            trainable = tune.with_resources(tune.with_parameters(
+                _trial_entry, entry_file=str(ctx.paths.experiment_dir(ctx.project, ctx.version) / "trainable.py"),
+                run_dir=str(ctx.run_dir), experiment=self.config.model_dump(mode="json")),
+                {"cpu": cfg.cpus_per_trial, "gpu": cfg.gpus_per_trial})
+            if restore:
+                if not tune.Tuner.can_restore(str(storage / "search")):
+                    raise RuntimeError("Ray search checkpoint is missing or cleaned; cannot resume this search")
+                tuner = tune.Tuner.restore(str(storage / "search"), trainable=trainable,
+                                           resume_unfinished=True, resume_errored=True)
+            else:
+                space = {}
+                for key, param in cfg.space.items():
+                    space[key] = ({"choice": lambda: tune.choice(param.values), "grid": lambda: tune.grid_search(param.values),
+                                   "uniform": lambda: tune.uniform(param.low, param.high),
+                                   "loguniform": lambda: tune.loguniform(param.low, param.high),
+                                   "randint": lambda: tune.randint(int(param.low), int(param.high))}[param.type])()
+                keys, modes = list(cfg.metrics), list(cfg.metrics.values())
+                searcher = None
+                if cfg.search_algorithm == "optuna":
+                    from ray.tune.search.optuna import OptunaSearch
+                    import optuna
+                    searcher = OptunaSearch(metric=keys[0] if len(keys) == 1 else keys,
+                                           mode=modes[0] if len(keys) == 1 else modes,
+                                           sampler=optuna.samplers.TPESampler(seed=self.config.seed))
+                else:
+                    from ray.tune.search.basic_variant import BasicVariantGenerator
+                    searcher = BasicVariantGenerator(random_state=self.config.seed)
+                scheduler = None
+                if cfg.scheduler == "asha":
+                    from ray.tune.schedulers import ASHAScheduler
+                    scheduler = ASHAScheduler(max_t=cfg.asha_max_t,
+                                              grace_period=cfg.asha_grace_period, reduction_factor=cfg.asha_reduction_factor)
+                tuner = tune.Tuner(trainable, param_space=space,
+                    tune_config=tune.TuneConfig(metric=keys[0] if len(keys) == 1 else None,
+                        mode=modes[0] if len(keys) == 1 else None, search_alg=searcher, scheduler=scheduler,
+                        num_samples=cfg.num_samples, max_concurrent_trials=cfg.max_concurrent_trials,
+                        time_budget_s=cfg.time_budget_seconds),
+                    run_config=tune.RunConfig(name="search", storage_path=str(storage), callbacks=[monitor], verbose=0,
+                        failure_config=tune.FailureConfig(max_failures=cfg.max_failures),
+                        checkpoint_config=tune.CheckpointConfig(num_to_keep=2)))
+            tuner.fit()
+            snapshot = SearchSnapshot(ctx.paths.root, ctx.run_dir, ctx.run_id)
+            if ctx.should_pause():
+                for row in snapshot.data["trials"]:
+                    if row["status"] not in {"TERMINATED", "ERROR"}:
+                        row["status"] = "PAUSED"
+            snapshot.flush()
+            progress = sum(snapshot.data["counts"].get(s, 0) for s in ("TERMINATED", "ERROR"))
+            # The payload references the Ray experiment state, never pretends to
+            # serialize model tensors. Trial restoration follows Ray checkpoints.
+            ctx.checkpoint(progress, {"engine": "ray", "experiment": "ray/search"}, tag="search")
+            if snapshot.data["counts"].get("ERROR"):
+                raise RuntimeError(f"Search ended with {snapshot.data['counts']['ERROR']} failed trial(s); see lab tune show")
+        finally:
+            ray.shutdown()
+            if short_dir:
+                shutil.rmtree(short_dir)
+            # Runtime sockets/session symlinks are disposable, not search state.
+            # Keep persistent Ray experiment/trial checkpoints in storage above.
+            shutil.rmtree(runtime, ignore_errors=True)
+
+    def cleanup(self, ctx):
+        pass

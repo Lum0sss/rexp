@@ -360,3 +360,34 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
   这是进程级设备可见性约定，不提供恶意脚本的硬件隔离。
 - 初期面向同构、未切分的 Linux 昇腾整卡节点；混合 NVIDIA/昇腾主机优先识别 NVIDIA。
   vNPU、Windows NPU 和多卡分布式训练未验证；不宣称自动适配 CUDA 内核、FlashAttention 等实现。
+
+## Ray Tune 参数搜索
+
+- 普通 `lab submit` 提交带 `experiment.tune` 的配置，排队/取消/暂停/恢复仍用既有 run 命令。
+- `lab project create search_demo --template ray_tune`：生成 CPU 示例及 trainable/config。
+- `lab tune list [--json]`：参数搜索列表。
+- `lab tune show run_XXX [--json]`：trial 参数、指标、失败信息与 Pareto 候选。
+- 原生 MCP 对应 `parameter_searches()` / `parameter_search(run_id)`；SSH-MCP 继续通过
+  `plugin-run` 调 `args=["tune","list","--json"]` 或 `["tune","show",run_id,"--json"]`。
+  不需要在 SSH-MCP 添加专用 Ray 工具。
+
+Ray 仅需装入所选 Conda 实验环境（`rexp-server[tune]`），查询端与平台 Python 无须安装。
+一个搜索是一个父 run，平台一次预留整池资源，Ray 在池内安排 trial，不把每个 trial 再提交到平台队列。
+普通实验会等待搜索释放占用的卡，取消后也须等 runner 清理完成才释放。
+双卡各跑一个单卡 trial：resources.gpu_count=2，tune.gpus_per_trial=1，max_concurrent_trials=2。
+`lab node gpu-limit --max-per-run 1` 对参数搜索约束每个 trial，而非整个父资源池。
+GPU 搜索当前只支持 CUDA；不要将 NPU 节点用于 Ray GPU 搜索。
+
+父 run 的 `total_samples` 兼容字段存储计划 trial 上限，`progress_unit=trials`；原始配置
+`experiment.total_samples` 仍指每个 trial 的样本计划。普通 run 的进度仍是 samples。
+结束计数包含成功与失败 trial，ASHA 提前停止也属于已结束；不能把父 run 的 100% 理解为每个候选均完成全量训练。
+时间预算可能导致少于计划 trial 就结束。
+
+`lab stop` 请求 Ray 合作中断并保存搜索状态，仍受平台的退出超时限制；停止不是瞬时完成。
+`lab start` 按已有启动恢复规则续跑，`lab run resume` 只恢复 PAUSED/RECOVERABLE。
+模型计算能否续跑取决于 trainable 的 Ray checkpoint。`retry` 新建一轮搜索，不续用旧 trial。
+`lab run clean` 清空 Ray 状态与收集数据，保留 metadata/tune.json 中的轻量摘要；清理后无法恢复。
+不在用户实验进行时更新远端包或重启调度器。
+
+列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
+每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。

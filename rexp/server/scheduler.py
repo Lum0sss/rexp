@@ -378,16 +378,20 @@ class Scheduler:
             )
         exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
-        if node_cfg.max_gpus_per_run is not None and res.gpu_count > node_cfg.max_gpus_per_run:
+        limited_count = exp_cfg.tune.gpus_per_trial if exp_cfg.tune else res.gpu_count
+        if node_cfg.max_gpus_per_run is not None and limited_count > node_cfg.max_gpus_per_run:
             return wait(
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                f"run requests {res.gpu_count} GPUs; node allows at most "
-                f"{node_cfg.max_gpus_per_run} GPU(s) per run",
+                f"{'trial' if exp_cfg.tune else 'run'} requests {limited_count} GPUs; node allows at most "
+                f"{node_cfg.max_gpus_per_run} GPU(s) per {'trial' if exp_cfg.tune else 'run'}",
             )
         gpu_ids = []
         if res.gpu_count > 0:
             backend = node_backend(node_info)
             label = "NPU" if backend == "npu" else "GPU"
+            if exp_cfg.tune and backend != "cuda":
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            "Ray Tune GPU execution currently requires a CUDA node; NPU searches are not supported")
             if res.accelerator_backend not in ("auto", backend):
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"run requires {res.accelerator_backend}; node backend is {backend}")
