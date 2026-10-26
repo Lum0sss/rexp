@@ -333,13 +333,14 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
 4. `resources` 是整个搜索的资源池，`tune.gpus_per_trial`、`cpus_per_trial` 是每个 trial 的请求。
    双卡不能互联时，父任务 GPU=2、每 trial GPU=1、并发=2；单个 trial 不跨卡。
    节点的 `max_gpus_per_run` 对搜索约束每个 trial，对普通实验约束整个 run。
-   CPU 和 RAM 要按并发 trial 的总需求申请；RAM 是父任务的调度预留，不是操作系统硬限额。
-   trial 只使用 Ray 提供的 `CUDA_VISIBLE_DEVICES`，禁止覆盖掩码或写死物理 GPU 编号。
+   CPU 和 RAM 填并发总上限；每个 trial 用 `cpus_per_trial` 与 `ram_gb_per_trial`（默认 1GB）申请，均非 OS 硬限额。
+   trial 只使用平台在用户函数执行前设置的 `CUDA_VISIBLE_DEVICES`，禁止覆盖掩码或写死物理 GPU 编号。
+   使用 torch 的可见 cuda 设备；不要用 `ray.get_gpu_ids()` 判断物理分配，Ray GPU 逻辑额度为 0。
    当前仅支持 CPU / CUDA 搜索，NPU 搜索未接入。
 5. 搜索空间支持 `choice/grid(values)`、`uniform/loguniform/randint(low,high)`。
    randint 上界不包含；数值范围须有限。`num_samples` 默认 20；含 grid 时 trial 总预算
-   = num_samples × 网格组合数，最多 10000。设置合理的 `max_concurrent_trials` 与
-   可选 `time_budget_seconds`，避免无预算长跑。并发还受资源池容量限制。
+   = num_samples × 网格组合数，有限搜索最多 10000。仅当用户明确要后台持续搜索时用 `num_samples: -1`；
+   此时不设定 trial 总上限，可选 `time_budget_seconds` 仍能结束搜索。并发受资源池容量限制。
 6. `search_algorithm: random|optuna`（Optuna TPE），`scheduler: fifo|asha`。
    Optuna 不与 grid 混用；多目标用 `metrics: {accuracy: max, seconds: min}` 配 FIFO。
    ASHA 仅支持单目标，以 `training_iteration`（report 次数）计预算，配合
@@ -347,7 +348,7 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
    必须完整跑完才能评价的实验使用 FIFO。BOHB/PBT 尚未实现，禁止声称已支持。
 7. 收集产物仅写 `config['_rexp']['artifact_dir']`（run/artifacts/tune/<trial_id>）。
    `config['_rexp']['experiment']` 是完整实验配置。不要把大型文件放 metadata。
-   多进程子任务要继承 Ray 的显卡掩码；不要自行启动额外 Ray 集群或连接其他任务的集群。
+   多进程子任务要继承平台设置的显卡掩码；不要自行启动额外 Ray 集群或连接其他任务的集群。
 8. 搜索状态由平台保存；计算恢复由实验通过 `tune.get_checkpoint()` 与
    `tune.report(..., checkpoint=tune.Checkpoint.from_directory(...))` 实现。
    checkpoint 应覆盖必要模型/优化器/RNG/样本位置；频率按成本决定，不逐样本机械保存。
@@ -356,4 +357,22 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
    `lab run clean` 仍清空 checkpoints 与 artifacts，搜索摘要保留，清理后不能恢复。
 
 列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
-每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。
+每个 trial 历史最多 128 点；有限搜索按计划预算收紧至约 20000 点。持续搜索按已生成数量收紧后续历史，最终指标和 trial 记录随搜索增长。
+
+普通实验优先级为 0；`tune.yield_to_normal` 默认 false。开启后等待中的 trial 优先级为 1，
+关闭后为 0（数字越小越优先），同级按实际入队顺序。只影响下一次派发，不杀掉运行中的 trial。
+平台跳过暂时缺少资源/指定 GPU 不空闲的任务，不让队首阻塞后续可运行任务。
+普通实验占用一张卡时，搜索仍可填充另一张空闲卡；不必等所有卡一起释放。
+`resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
+
+```sh
+lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+lab tune policy run_XXX --yield-to-normal --json
+```
+
+设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
+SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
+`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
+`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。

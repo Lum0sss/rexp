@@ -16,6 +16,15 @@ class Resources(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     gpu_count: int = Field(default=1, ge=0)
+    gpu_ids: Optional[list[int]] = None
+
+    @model_validator(mode="after")
+    def validate_affinity(self):
+        if self.gpu_ids is not None and (len(set(self.gpu_ids)) != len(self.gpu_ids) or
+                any(i < 0 for i in self.gpu_ids) or len(self.gpu_ids) < self.gpu_count):
+            raise ValueError("gpu_ids must contain distinct nonnegative IDs sufficient for gpu_count")
+        return self
+
     accelerator_backend: Literal["auto", "cuda", "npu"] = "auto"
     min_vram_gb: float = Field(default=0.0, ge=0)
     cpu_cores: int = Field(default=1, ge=0)
@@ -97,9 +106,11 @@ class ExperimentConfig(BaseModel):
     def validate_tune_resources(self):
         if self.tune:
             if self.tune.gpus_per_trial > self.resources.gpu_count:
-                raise ValueError("gpus_per_trial exceeds the search run's reserved GPU count")
+                raise ValueError("gpus_per_trial exceeds the search resource pool's GPU limit")
+            if self.tune.ram_gb_per_trial > self.resources.ram_gb:
+                raise ValueError("ram_gb_per_trial exceeds the search resource pool RAM limit")
             if self.tune.cpus_per_trial > self.resources.cpu_cores:
-                raise ValueError("cpus_per_trial exceeds the search run's reserved CPU count")
+                raise ValueError("cpus_per_trial exceeds the search resource pool's CPU limit")
         return self
 
     @field_validator("description")
@@ -112,7 +123,7 @@ class ExperimentConfig(BaseModel):
     def require_submission_metadata(self) -> None:
         if not self.description:
             raise ValueError("experiment.description is required; briefly state what this run tests")
-        if self.total_samples is None:
+        if self.total_samples is None and not self.tune:
             raise ValueError("experiment.total_samples is required; enter the planned number of samples")
 
     @classmethod

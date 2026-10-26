@@ -124,6 +124,12 @@ def build_mcp(paths: Paths):
         return search_details(paths, run_id)
 
     @mcp.tool()
+    def parameter_search_policy(run_id: str, yield_to_normal: bool) -> dict:
+        """Set next-dispatch trial priority (yield=true: 1, false: 0). Running trials continue."""
+        from rexp.server.tuning import set_search_policy
+        return set_search_policy(paths, run_id, yield_to_normal)
+
+    @mcp.tool()
     def analysis(run_id: str) -> dict:
         return services.run_analysis_result(paths, run_id)
 

@@ -44,6 +44,8 @@ class TestRunMetadata(unittest.TestCase):
             try:
                 old = store.get_run("run_001")
                 self.assertEqual(old["progress"], 12.0)
+                self.assertGreater(old['queue_order'], 0)
+                self.assertIsNone(old['tune_yield'])
                 self.assertIsNone(old["description"])
                 self.assertIsNone(old["total_samples"])
                 store.update_run("run_001", description="检测缓存休眠信号", total_samples=128)

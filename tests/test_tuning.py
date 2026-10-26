@@ -74,7 +74,7 @@ def trainable(config):
                     metrics={'score': 'max'},
                     space={'x': {'type': 'grid', 'values': list(range(count))} if algorithm == 'random'
                            else {'type': 'uniform', 'low': 0, 'high': 4}})
-        path = self.write_config(**{'experiment.tune': tune, 'experiment.resources.cpu_cores': 2})
+        path = self.write_config(**{'experiment.tune': tune, 'experiment.resources.cpu_cores': 2, 'experiment.resources.ram_gb': 2})
         return self.submit(config_path=path)
 
     def test_submission_query_and_missing_entry(self):
@@ -110,6 +110,11 @@ def trainable(config):
                                                   'REXP_HOME': str(self.root / 'test-user')},
                                    stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
         output.close()
+        store = self.store()
+        store.finish_run_launch(run_id, process.pid, sys.executable)
+        store.close()
+        if not self.sched:
+            self.start_scheduler()
         self.addCleanup(self.stop_runner, process)
         return process
 
@@ -192,7 +197,72 @@ def trainable(config):
         results = [json.loads(file.read_text()) for file in artifacts.glob('*/result.json')]
         self.assertTrue(any(r['resumed_step'] > 0 for r in results), {'results': results, 'before': before})
 
-    def test_search_reserves_pool_but_node_limit_applies_per_trial(self):
+    @unittest.skipUnless(importlib.util.find_spec('ray'), 'optional Ray not installed')
+    def test_real_cpu_search_yields_to_normal_then_continues(self):
+        from rexp.server import node as node_local
+        from unittest import mock
+        from rexp.server.services import submit_run
+        run_id = self.prepare(count=6)
+        store = self.store()
+        config = ExperimentConfig.from_yaml_text(store.get_run(run_id)['config_snapshot'])
+        config.tune.yield_to_normal = True
+        config.tune.space['steps'] = SearchParameter(type='choice', values=[25])
+        config.tune.space['delay'] = SearchParameter(type='choice', values=[.1])
+        store.update_run(run_id, config_snapshot=config.to_yaml_text(), tune_yield=1)
+        store.close()
+        hardware = node_local.detect_local_node('test')
+        hardware.update(cpu_cores=2, ram_gb=8)
+        with mock.patch.object(node_local, 'detect_local_node', return_value=hardware):
+            process = self.runner(run_id)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                detail = search_details(Paths(self.root), run_id)
+                if any(t['history'] for t in detail['trials']):
+                    break
+                if process.poll() is not None:
+                    self.fail((self.root / f'runner-{run_id}-False.log').read_text()[-10000:])
+                time.sleep(.1)
+            else:
+                self.fail('No real trial started')
+            normal_config = self.write_config(name='ordinary', **{'experiment.generation.total_samples': 2})
+            normal_id = submit_run(Paths(self.root), 'p1', 'v1', str(normal_config))['run_id']
+            self.wait_status(normal_id, {'COMPLETED'}, timeout=45)
+            self.assertEqual(search_details(Paths(self.root), run_id)['status'], 'RUNNING')
+            self.assert_completed(process, run_id)
+            db = self.store()
+            self.assertEqual(len(db.list_runs()), 2)
+            db.close()
+
+    @unittest.skipUnless(importlib.util.find_spec('ray'), 'optional Ray not installed')
+    def test_unlimited_search_uses_time_budget_without_fake_total(self):
+        from rexp.server.tuning import initialize_search
+        run_id = self.prepare(count=2)
+        store = self.store()
+        config = ExperimentConfig.from_yaml_text(store.get_run(run_id)['config_snapshot'])
+        config.tune.num_samples = -1
+        config.tune.time_budget_seconds = 8
+        config.tune.yield_to_normal = True
+        config.tune.space['steps'] = SearchParameter(type='choice', values=[5])
+        config.tune.space['delay'] = SearchParameter(type='choice', values=[.1])
+        store.update_run(run_id, config_snapshot=config.to_yaml_text(), total_samples=None, tune_yield=1)
+        initialize_search(Paths(self.root), store.get_run(run_id), config)
+        store.close()
+        process = self.runner(run_id)
+        if os.environ.get('REXP_TUNE_UI_FIXTURE'):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and process.poll() is None:
+                detail = search_details(Paths(self.root), run_id)
+                if any(t['history'] for t in detail['trials']):
+                    Path(os.environ['REXP_TUNE_UI_FIXTURE']).write_text(json.dumps(detail, ensure_ascii=False))
+                    break
+                time.sleep(.1)
+        self.assertEqual(process.wait(90), 0, (self.root / f'runner-{run_id}-False.log').read_text()[-10000:])
+        detail = search_details(Paths(self.root), run_id)
+        self.assertIsNone(detail['total_trials'])
+        self.assertGreater(detail['counts']['TERMINATED'], 0)
+        self.assertEqual(detail['status'], 'COMPLETED')
+
+    def test_search_controller_reserves_nothing_and_limit_applies_per_trial(self):
         from rexp.core.config import load_nodes_config, load_platform_config
         from rexp.server.scheduler import Scheduler
         run_id = self.prepare()
@@ -212,7 +282,7 @@ def trainable(config):
             scheduler = Scheduler(paths, store)
             decision, devices = scheduler._check_can_start(search, node, hw, cfg, [])
             self.assertIsNone(decision)
-            self.assertEqual(devices, [0, 1])
+            self.assertEqual(devices, [])
             # Ordinary jobs cannot use a GPU already reserved by a search parent.
             ordinary = dict(search)
             exp.tune = None

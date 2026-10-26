@@ -278,7 +278,7 @@ ASCEND_VISIBLE_DEVICES 不重写。当前仅面向同构、未切分的 Linux �
 字段与完整例子见使用说明书的 Ray Tune 章节。
 
 SQLite runs 新增 `run_kind TEXT NOT NULL DEFAULT 'experiment'`，既有行自动保留为普通实验。
-搜索行为由 config_snapshot.tune 驱动。搜索行 total_samples 存计划 trial 上限；
+搜索行为由 config_snapshot.tune 驱动。搜索行 total_samples 存计划 trial 上限（无限搜索为 null）；
 config_snapshot 内的 total_samples 仍是每个 trial 的样本计划。
 `lab runs --json` / run show 增加 run_kind、progress_unit（trials/samples），schema_version 保持 1，属新增兼容字段。
 
@@ -286,12 +286,41 @@ config_snapshot 内的 total_samples 仍是每个 trial 的样本计划。
 - `lab tune show run_XXX --json` / parameter_search：搜索配置 search、total_trials、counts、
   pareto_trial_ids、trials，以及 parent status、GPU 分配、environment、时间、错误/等待原因。
 - trial：trial_id、parameters、status（Ray 原生 PENDING/RUNNING/PAUSED/TERMINATED/ERROR）、
-  metrics（有限数值）、history（最多最近 128 条目标指标）、visible_devices、pid、error。
+  metrics（有限数值）、history（最多最近 128 条目标指标）、visible_devices、allocated_gpu_ids、pid、error、priority、wait_reason。
+  未获平台租约的 actor 状态显示 PENDING，而非直接沿用 Ray 的 RUNNING。
 - `metadata/tune.json` 原子替换；不含大型采集数据，清理 checkpoints/artifacts 不删除此摘要。
   多目标 Pareto 仅包含已结束且具备全部目标指标的 trial；不把缺失/非有限值算作优选。
 
 资源池由 resources 声明，单 trial 不得超过该池；节点 max_gpus_per_run 对搜索按单 trial 限制。
-并发同时受 max_concurrent_trials 和 Ray 池内资源约束。时间预算使计划总量成为上限而非必须完成数。
+并发同时受 max_concurrent_trials、平台空闲资源与搜索资源池上限约束；父 run 不占整池。
+每 trial 的 ram_gb_per_trial 默认 1GB；GPU/CPU/RAM 请求均不能超过父池。时间预算包含队列等待。
 
 列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
-每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。
+每个 trial 历史最多 128 点；有限搜索按计划预算收紧至约 20000 点。持续搜索按已生成数量收紧后续历史，最终指标和 trial 记录随搜索增长。
+
+普通实验优先级为 0；`tune.yield_to_normal` 默认 false。开启后等待中的 trial 优先级为 1，
+关闭后为 0（数字越小越优先），同级按实际入队顺序。只影响下一次派发，不杀掉运行中的 trial。
+平台跳过暂时缺少资源/指定 GPU 不空闲的任务，不让队首阻塞后续可运行任务。
+普通实验占用一张卡时，搜索仍可填充另一张空闲卡；不必等所有卡一起释放。
+`resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
+
+```sh
+lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+lab tune policy run_XXX --yield-to-normal --json
+```
+
+设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
+SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
+`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
+`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+
+新增字段：TuneConfig.yield_to_normal(bool=false)、ram_gb_per_trial(float>=0=1)、num_samples(-1 或 1..10000)。
+num_samples=-1 时 trial_count/total_trials 为 null；有界搜索仍限制网格乘积 <=10000。
+Resources.gpu_ids 是可选的非负、唯一物理设备 ID 列表，至少容纳 gpu_count 张卡；不填自动分配。
+SQLite runs.queue_order INTEGER / tune_yield INTEGER（旧库自动迁移），dispatch_clock.sequence 全局递增。
+tune_leases 字段 lease_id、run_id、trial_id、pid、controller_pid、status、queue_order、resources、allocated_gpu_ids、wait_reason、created_at。
+状态 REQUESTED -> GRANTED -> RELEASING -> RELEASED；进程异常退出也可转 RELEASED。
+搜索查询返回 trial_priority 与 search.yield_to_normal 当前值；allocated_gpu_ids 是活跃租约设备的并集。
+策略更新 JSON 为 {run_id,yield_to_normal,trial_priority,effective:"next_dispatch"}。

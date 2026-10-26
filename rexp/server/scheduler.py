@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -329,26 +330,60 @@ class Scheduler:
         node_info = self.store.get_node(node_cfg.node_id) or node_local.detect_local_node(
             cfg.platform_version
         )
+        for lease in self.store.trial_leases():
+            if lease['status'] != 'REQUESTED':
+                continue
+            parent = self.store.get_run(lease['run_id'])
+            if not parent or parent['status'] != ExperimentStatus.RUNNING.value:
+                continue
+            config = ExperimentConfig.from_yaml_text(parent['config_snapshot'])
+            config.resources.gpu_count = config.tune.gpus_per_trial
+            config.resources.cpu_cores = config.tune.cpus_per_trial
+            config.resources.ram_gb = config.tune.ram_gb_per_trial
+            config.tune = None
+            candidates.append({**parent, 'run_kind': 'trial', 'lease_id': lease['lease_id'],
+                               'trial_id': lease['trial_id'], 'queue_order': lease['queue_order'],
+                               'config_snapshot': config.to_yaml_text(), 'status': 'PENDING',
+                               'priority': int(bool(parent.get('tune_yield')))})
+        candidates.sort(key=lambda r: (r.get('priority', 0), r.get('queue_order') or 0))
         holders = self._resource_holders()
         for run in candidates:
             decision, gpu_ids = self._check_can_start(run, node_cfg, node_info, cfg, holders)
             if decision is None:
-                self._start_run(run, node_cfg, node_info, cfg, gpu_ids)
+                if run.get('lease_id'):
+                    granted = self.store.reserve_trial(run['lease_id'], os.getpid(), gpu_ids,
+                                                       node_info.get('cpu_cores') or 0, node_info.get('ram_gb') or 0)
+                    if not granted:
+                        self.store.update_trial_lease(run['lease_id'], wait_reason='search concurrency/resource pool limit')
+                        continue
+                else:
+                    self._start_run(run, node_cfg, node_info, cfg, gpu_ids)
                 return
             new_status, reason = decision
-            if run["status"] != new_status or run.get("wait_reason") != reason:
+            if run.get('lease_id'):
+                self.store.update_trial_lease(run['lease_id'], wait_reason=reason)
+            elif run["status"] != new_status or run.get("wait_reason") != reason:
                 self.store.update_run(run["run_id"], status=new_status, wait_reason=reason)
 
     def _resource_holders(self) -> list[dict]:
-        holders = []
-        for run in self.store.list_runs():
-            pid = run.get("pid")
-            if ((pid and is_process_group_alive(pid)) or
-                    (run["status"] in {s.value for s in ACTIVE_RUN_STATUSES} and not pid)):
-                holders.append(run)
-        return holders
+        return self.store.resource_holders()
 
     def _release_finished_allocations(self) -> None:
+        for lease in self.store.trial_leases():
+            alive = is_process_alive(lease['pid']) or is_process_group_alive(lease['pid'])
+            if not is_process_alive(lease['controller_pid']) and alive:
+                if os.name != 'nt' and is_process_group_alive(lease['pid']):
+                    # The actor may have exited while user children still own
+                    # its group. kill_process_tree cannot resolve a dead PID.
+                    try:
+                        os.killpg(lease['pid'], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    kill_process_tree(lease['pid'])
+                alive = is_process_alive(lease['pid']) or is_process_group_alive(lease['pid'])
+            if not alive:
+                self.store.update_trial_lease(lease['lease_id'], status='RELEASED')
         for run in self.store.list_runs():
             if run.get("allocated_gpu_ids") is not None and run.get("pid"):
                 if not is_process_group_alive(run["pid"]):
@@ -378,6 +413,9 @@ class Scheduler:
             )
         exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
+        # A search controller validates its pool but reserves no device itself.
+        if exp_cfg.tune:
+            holders = []
         limited_count = exp_cfg.tune.gpus_per_trial if exp_cfg.tune else res.gpu_count
         if node_cfg.max_gpus_per_run is not None and limited_count > node_cfg.max_gpus_per_run:
             return wait(
@@ -411,6 +449,8 @@ class Scheduler:
             capable = [device for device in devices
                        if not res.min_vram_gb or
                        device["memory_mb"] >= res.min_vram_gb * 1024]
+            if res.gpu_ids is not None:
+                capable = [device for device in capable if device['index'] in res.gpu_ids]
             if len(capable) < res.gpu_count:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
@@ -459,7 +499,7 @@ class Scheduler:
             decision = self._schedule_check(sched, exp_cfg, cfg)
             if decision:
                 return decision, []
-        return None, gpu_ids
+        return None, [] if exp_cfg.tune else gpu_ids
 
     def _schedule_check(self, sched, exp_cfg, cfg):
         tz = _get_tz(sched.timezone)
@@ -484,10 +524,11 @@ class Scheduler:
         return None
 
     def _start_run(self, run, node_cfg, node_info, cfg, gpu_ids: list[int]) -> None:
-        resources = ExperimentConfig.from_yaml_text(run["config_snapshot"]).resources
+        exp_config = ExperimentConfig.from_yaml_text(run["config_snapshot"])
+        resources = exp_config.resources
         if not self.store.reserve_run(
             run["run_id"], os.getpid(), gpu_ids,
-            resources.cpu_cores, resources.ram_gb,
+            0 if exp_config.tune else resources.cpu_cores, 0 if exp_config.tune else resources.ram_gb,
             node_info.get("cpu_cores") or 0, node_info.get("ram_gb") or 0,
         ):
             return

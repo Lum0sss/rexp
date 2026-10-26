@@ -9,6 +9,8 @@ experiment:
     ram_gb: 2
   tune:
     num_samples: 1
+    yield_to_normal: false
+    ram_gb_per_trial: 1
     max_concurrent_trials: 2
     gpus_per_trial: 0
     cpus_per_trial: 1

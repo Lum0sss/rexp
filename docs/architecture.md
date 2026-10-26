@@ -184,9 +184,10 @@ Initialization reuses an existing initialized root without resetting runs. The f
 ## Ray Tune 适配器
 
 `core/tuning.py` 仅验证声明式搜索配置，不导入 Ray；`server/tuning.py` 将搜索接入既有 Runner。
-Scheduler 为整个搜索父 run 预留 GPU/CPU/RAM，再让它独占启动本地 Ray runtime。
-Ray Tune 只调度池内 trial，避免两个调度器重复分配同一张卡；不连接已有 Ray 集群。
-GPU 继承平台掩码，Ray 再为 trial 缩小可见范围。当前为 CPU/CUDA，NPU 暂不支持。
+父 run 仅作为搜索控制器，不占整池资源。私有本地 Ray runtime 的逻辑槽位限制并发，GPU 额度为 0；
+`server/trial_queue.py` 在 trial 导入用户代码前申请 SQLite 资源租约，由平台统一分配物理 GPU/CPU/RAM。
+调参算法与原生 checkpoint 仍由 Ray Tune 执行，不连接已有 Ray 集群。平台在用户代码导入前设置 CUDA 掩码，
+用户代码应使用 torch 的可见 cuda 设备，不用 ray.get_gpu_ids()（返回空，因为 Ray 不拥有 GPU）。当前为 CPU/CUDA。
 每 trial GPU 限制沿用节点配置 max_gpus_per_run；普通 run 保持原有语义。
 
 Ray/Optuna 是实验环境中的可选依赖，CLI/MCP/Web 查询读 metadata/tune.json，无须导入引擎。
@@ -202,4 +203,28 @@ trial 状态切换即时写入。Web 不扫描大型 Ray 日志。
 retry 创建新的搜索摘要与新 trial；原生 MCP 和 SSH CLI 共用同一服务与数据。
 
 列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
-每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。
+每个 trial 历史最多 128 点；有限搜索按计划预算收紧至约 20000 点。持续搜索按已生成数量收紧后续历史，最终指标和 trial 记录随搜索增长。
+
+普通实验优先级为 0；`tune.yield_to_normal` 默认 false。开启后等待中的 trial 优先级为 1，
+关闭后为 0（数字越小越优先），同级按实际入队顺序。只影响下一次派发，不杀掉运行中的 trial。
+平台跳过暂时缺少资源/指定 GPU 不空闲的任务，不让队首阻塞后续可运行任务。
+普通实验占用一张卡时，搜索仍可填充另一张空闲卡；不必等所有卡一起释放。
+`resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
+
+```sh
+lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+lab tune policy run_XXX --yield-to-normal --json
+```
+
+设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
+SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
+`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
+`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+
+SQLite dispatch_clock 为普通 run 与 trial 提供共同的递增入队序号；runs 保存 queue_order / tune_yield。
+tune_leases 仅为运行时调度请求，不创建新 run。租约在 BEGIN IMMEDIATE 事务中检查普通运行记录、
+其他租约与父池限制后授予，防止普通实验与 trial 重复占卡。等待 actor 仅持有 Ray 逻辑槽位，不执行用户函数。
+返回结果后先标记 RELEASING，非复用的 Ray actor 进程退出后才释放资源；控制器异常退出时调度器终止其孤儿 worker。
+开关只更改队列中 trial 的动态优先级，既不暂停整组，也不抢占正在执行的 trial；恢复仍使用原生 Ray checkpoint。

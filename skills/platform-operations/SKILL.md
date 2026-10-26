@@ -372,8 +372,8 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
   不需要在 SSH-MCP 添加专用 Ray 工具。
 
 Ray 仅需装入所选 Conda 实验环境（`rexp-server[tune]`），查询端与平台 Python 无须安装。
-一个搜索是一个父 run，平台一次预留整池资源，Ray 在池内安排 trial，不把每个 trial 再提交到平台队列。
-普通实验会等待搜索释放占用的卡，取消后也须等 runner 清理完成才释放。
+一个搜索在 `lab runs` 中只占一个父 run；trial 用 SQLite 资源租约进入统一调度，不产生独立 run。
+父 run 不占整池资源；每个 trial 由平台分配空闲卡，进程退出前不释放租约。
 双卡各跑一个单卡 trial：resources.gpu_count=2，tune.gpus_per_trial=1，max_concurrent_trials=2。
 `lab node gpu-limit --max-per-run 1` 对参数搜索约束每个 trial，而非整个父资源池。
 GPU 搜索当前只支持 CUDA；不要将 NPU 节点用于 Ray GPU 搜索。
@@ -390,4 +390,22 @@ GPU 搜索当前只支持 CUDA；不要将 NPU 节点用于 Ray GPU 搜索。
 不在用户实验进行时更新远端包或重启调度器。
 
 列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
-每个 trial 历史最多 128 点，并按总预算收紧至每搜索约 20000 点，避免大型搜索历史无限膨胀。
+每个 trial 历史最多 128 点；有限搜索按计划预算收紧至约 20000 点。持续搜索按已生成数量收紧后续历史，最终指标和 trial 记录随搜索增长。
+
+普通实验优先级为 0；`tune.yield_to_normal` 默认 false。开启后等待中的 trial 优先级为 1，
+关闭后为 0（数字越小越优先），同级按实际入队顺序。只影响下一次派发，不杀掉运行中的 trial。
+平台跳过暂时缺少资源/指定 GPU 不空闲的任务，不让队首阻塞后续可运行任务。
+普通实验占用一张卡时，搜索仍可填充另一张空闲卡；不必等所有卡一起释放。
+`resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
+
+```sh
+lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+lab tune policy run_XXX --yield-to-normal --json
+```
+
+设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
+SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
+`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
+`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。

@@ -37,7 +37,9 @@ class SearchParameter(BaseModel):
 
 class TuneConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    num_samples: int = Field(default=20, ge=1, le=10000)
+    num_samples: int = Field(default=20, ge=-1, le=10000)
+    yield_to_normal: bool = False
+    ram_gb_per_trial: float = Field(default=1, ge=0, allow_inf_nan=False)
     max_concurrent_trials: int = Field(default=2, ge=1)
     gpus_per_trial: int = Field(default=1, ge=0)
     cpus_per_trial: int = Field(default=1, ge=1)
@@ -52,7 +54,9 @@ class TuneConfig(BaseModel):
     asha_reduction_factor: float = Field(default=3, gt=1, allow_inf_nan=False)
 
     @property
-    def trial_count(self) -> int:
+    def trial_count(self) -> int | None:
+        if self.num_samples == -1:
+            return None
         return self.num_samples * math.prod(len(p.values) for p in self.space.values() if p.type == "grid")
 
     @model_validator(mode="after")
@@ -65,6 +69,8 @@ class TuneConfig(BaseModel):
             raise ValueError("Optuna searches cannot contain grid dimensions")
         if self.scheduler == "asha" and (len(self.metrics) != 1 or self.asha_grace_period > self.asha_max_t):
             raise ValueError("ASHA requires one objective and grace_period <= max_t")
-        if self.trial_count > 10000:
+        if self.num_samples == 0:
+            raise ValueError("num_samples must be -1 (unlimited) or positive")
+        if self.trial_count is not None and self.trial_count > 10000:
             raise ValueError("search budget exceeds 10000 trials (including grid combinations)")
         return self

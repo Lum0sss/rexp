@@ -60,7 +60,7 @@ app.add_typer(dataset_app, name="dataset")
 
 run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
-tune_app = typer.Typer(help="Ray Tune parameter searches: list / show. Submit with lab submit.", no_args_is_help=True)
+tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / policy. Submit with lab submit.", no_args_is_help=True)
 app.add_typer(tune_app, name="tune")
 
 
@@ -80,7 +80,7 @@ def tune_list(json_output: bool = typer.Option(False, "--json")):
     for row in data["searches"]:
         counts = row["counts"]
         table.add_row(row["run_id"], Text(row.get("description") or "—"), row["status"],
-                      f"{counts.get('TERMINATED', 0) + counts.get('ERROR', 0)} / {row['total_trials']}",
+                      f"{counts.get('TERMINATED', 0) + counts.get('ERROR', 0)} / {row['total_trials'] if row['total_trials'] is not None else 'unlimited'}",
                       str(counts.get("RUNNING", 0)), str(counts.get("ERROR", 0)))
     console.print(table)
 
@@ -100,15 +100,35 @@ def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
         _json(data)
         return
     console.print(f"{run_id}: {data['description']} ({data['status']})", markup=False)
-    table = Table(title="Trials", box=box.SQUARE)
-    for name in ("trial_id", "status", "devices", *data["search"]["metrics"], "parameters"):
+    console.print(f"Trial priority: {data['trial_priority']} | yield_to_normal={data['search']['yield_to_normal']} (next dispatch)")
+    table = Table(title="Trials (objective order)", box=box.SQUARE)
+    for name in ("trial_id", "status", "priority", "devices", *data["search"]["metrics"], "parameters"):
         table.add_column(name, max_width=35, overflow="ellipsis", no_wrap=True)
     for row in data["trials"]:
-        table.add_row(row["trial_id"], row["status"], row.get("visible_devices") or "—",
+        table.add_row(row["trial_id"], row["status"], str(row.get('priority', 0)), row.get("visible_devices") or "—",
                       *(str(row["metrics"].get(k, "—")) for k in data["search"]["metrics"]),
                       Text(json.dumps(row["parameters"], ensure_ascii=False)))
     console.print(table)
     console.print("Pareto trials: " + (", ".join(data["pareto_trial_ids"]) or "none yet"), markup=False)
+
+@tune_app.command('policy')
+def tune_policy(run_id: str,
+                yield_to_normal: bool = typer.Option(..., '--yield-to-normal/--no-yield-to-normal', help='Set trial priority to 1/0 at the next dispatch; running trials are unaffected.'),
+                json_output: bool = typer.Option(False, '--json')):
+    """Dynamically let a search yield to ordinary experiments, or restore normal priority."""
+    from rexp.server.tuning import set_search_policy
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        data = set_search_policy(paths, run_id, yield_to_normal)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        _json(data)
+    else:
+        console.print(f"{run_id}: yield_to_normal={yield_to_normal}, trial priority={data['trial_priority']} (next dispatch; running trials continue)", markup=False)
+
 
 platform_app = typer.Typer(help="Platform facts (machine-readable, for agents).", no_args_is_help=True)
 app.add_typer(platform_app, name="platform")
@@ -1133,7 +1153,14 @@ def queue(json_output: bool = typer.Option(False, "--json")):
         table.add_row(run["run_id"], Text(" ".join((run.get("description") or "—").split())),
                       _pretty_status(run["status"]), Text(request or "—"), Text(run.get("wait_reason") or "—"))
     console.print(table)
-    if rows and not scheduler["accepting_work"]:
+    if snapshot.get('trials'):
+        trials = Table(title='Queued Tune trials', box=box.SQUARE)
+        for label in ('search/trial', 'priority', 'wait_reason'):
+            trials.add_column(label)
+        for trial in snapshot['trials']:
+            trials.add_row(f"{trial['run_id']}/{trial['trial_id']}", str(trial['priority']), Text(trial.get('wait_reason') or 'awaiting dispatch'))
+        console.print(trials)
+    if (rows or snapshot.get('trials')) and not scheduler["accepting_work"]:
         console.print("[yellow]Scheduler is not accepting work; queued runs need `lab start` in a persistent session.[/yellow]")
 
 

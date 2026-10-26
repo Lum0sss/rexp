@@ -701,4 +701,14 @@ def node_gpu_limit(paths: Paths, max_per_run=None, *, unlimited=False) -> dict:
 
 
 def queue_snapshot(paths: Paths) -> dict:
-    return {"schema_version": 1, "scheduler": scheduler_info(paths), "runs": queue_runs(paths)}
+    store = StateStore(paths)
+    try:
+        trials = []
+        for lease in store.trial_leases():
+            parent = store.get_run(lease['run_id'])
+            if lease['status'] == 'REQUESTED' and parent and parent['status'] == 'RUNNING':
+                trials.append({**lease, 'priority': int(bool(parent.get('tune_yield')))})
+        trials.sort(key=lambda t: (t['priority'], t['queue_order']))
+        return {"schema_version": 1, "scheduler": scheduler_info(paths), "runs": queue_runs(paths), "trials": trials}
+    finally:
+        store.close()
