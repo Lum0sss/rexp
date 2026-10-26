@@ -34,3 +34,10 @@ GitHub Actions 的 `publish.yml` 构建并发布一个服务端包。手动运�
 ## 0.1.57
 
 修正两份随包 skill、Agent 接入指南及说明书中遗留的专用插件说明，统一为通用 plugin-* 工具和 connections 路径配置；明确 SFTP 前由调用者核对平台根目录。CLI 行为与 0.1.56 相同。
+
+## 0.1.63
+
+新增可选 Ray Tune 原生参数搜索、逐 trial 统一资源分配和动态让位策略；一次搜索仅一条 run，
+详情提供指标排序与 Pareto 候选。支持不限 trial 数量、可选 GPU 亲和性及轻量 Web 查询。
+旧的项目自定义控制器继续沿用普通 Experiment 接口，不自动转换为原生搜索。
+升级时停止调度器，保留原根目录与 checkpoint；升级本身不启动或恢复实验。
