@@ -109,6 +109,7 @@ def submit_run(paths: Paths, project: str, version: str, config_path: str) -> di
             "version": version,
             "experiment_name": cfg.name,
             "description": cfg.description,
+            "research_topic": cfg.research_topic, "study": cfg.study, "stage": cfg.stage,
             "total_samples": cfg.tune.trial_count if cfg.tune else cfg.total_samples,
             "run_kind": "tune" if cfg.tune else "experiment",
             "status": ExperimentStatus.PENDING.value,
@@ -153,7 +154,9 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
         if not run:
             return None
         directory = paths.run_dir(run["project"], run["version"], run_id)
-        return {"schema_version": 1, **run, "checkpoint": checkpoint_info(paths, run),
+        checkpoint = checkpoint_info(paths, run)
+        return {"schema_version": 1, **run, "checkpoint": checkpoint,
+                "management": run_management(run, checkpoint), "scheduler": scheduler_info(paths),
                 "progress_unit": "trials" if run.get("run_kind") == "tune" else "samples",
                 "storage_cleanup": cleanup_history(directory),
                 "run_dir": str(directory), "log": str(directory / "logs" / "experiment.log"),
@@ -170,6 +173,45 @@ def queue_runs(paths: Paths) -> list[dict]:
     from rexp.core.states import QUEUED_STATUSES
 
     return list_runs(paths, status=[s.value for s in QUEUED_STATUSES])
+
+
+def run_management(run: dict, checkpoint: dict) -> dict:
+    """Machine-readable capabilities; actions still revalidate immediately before use."""
+    from rexp.core.process import is_process_group_alive
+
+    terminal = run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}
+    alive = is_process_group_alive(run.get("pid"))
+    return {"schema_version": 1, "actions": {
+        "pause": {"enabled": run["status"] == "RUNNING", "reason": "Only RUNNING runs can be paused"},
+        "resume": {"enabled": checkpoint["can_resume"], "reason": checkpoint["resume_blocked_reason"]},
+        "cancel": {"enabled": not terminal, "reason": "Run already ended" if terminal else None},
+        "clean": {"enabled": terminal and not alive,
+                  "reason": "Wait for the runner to exit" if alive else None if terminal else "Only terminal runs can be cleaned"},
+    }, "process_alive": alive}
+
+
+def pause_run(paths: Paths, run_id: str) -> dict:
+    """Request a cooperative, single-run pause. Never kill the runner or stop the scheduler."""
+    store = StateStore(paths)
+    try:
+        run = store.get_run(run_id)
+        if run is None:
+            raise FileNotFoundError(f"Run {run_id} not found")
+        if run["status"] not in {"RUNNING", "PAUSING"}:
+            raise ValueError(f"Only RUNNING runs can be paused (current: {run['status']})")
+        changed = store.update_run_if_status(run_id, ("RUNNING",), status="PAUSING")
+        if not changed and store.get_run(run_id)["status"] != "PAUSING":
+            raise ValueError("Run state changed while requesting pause; inspect the current run state")
+        try:
+            pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
+            pause_file.write_text(now_iso(), encoding="utf-8")
+        except OSError:
+            if changed:
+                store.update_run_if_status(run_id, ("PAUSING",), status="RUNNING")
+            raise
+        return {**store.get_run(run_id), "pause": {"requested": True, "cooperative": True}}
+    finally:
+        store.close()
 
 
 def resume_run(paths: Paths, run_id: str) -> dict:
@@ -266,6 +308,7 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             "config_snapshot": snapshot,
             "experiment_name": new_cfg.name,
             "description": new_cfg.description,
+            "research_topic": new_cfg.research_topic, "study": new_cfg.study, "stage": new_cfg.stage,
             "total_samples": new_cfg.tune.trial_count if new_cfg.tune else new_cfg.total_samples,
             "run_kind": "tune" if new_cfg.tune else "experiment",
             "environment": new_cfg.environment,

@@ -85,6 +85,9 @@ class ExperimentConfig(BaseModel):
 
     name: str
     description: Optional[str] = Field(default=None, max_length=500)
+    research_topic: Optional[str] = Field(default=None, max_length=120)
+    study: Optional[str] = Field(default=None, max_length=200)
+    stage: Optional[Literal["smoke", "small", "full", "analysis", "search"]] = None
     total_samples: Optional[int] = Field(default=None, ge=1, strict=True)
     version: int = 1
     seed: int = 42
@@ -113,7 +116,7 @@ class ExperimentConfig(BaseModel):
                 raise ValueError("cpus_per_trial exceeds the search resource pool's CPU limit")
         return self
 
-    @field_validator("description")
+    @field_validator("description", "research_topic", "study")
     @classmethod
     def normalize_description(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -190,6 +193,9 @@ class RunRecord(BaseModel):
     version: str
     experiment_name: str = ""
     description: Optional[str] = None
+    research_topic: Optional[str] = None
+    study: Optional[str] = None
+    stage: Optional[str] = None
     total_samples: Optional[int] = None
     status: ExperimentStatus = ExperimentStatus.PENDING
     target_node: str = "auto"

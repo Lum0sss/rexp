@@ -58,7 +58,7 @@ app.add_typer(model_app, name="model")
 dataset_app = typer.Typer(help="Dataset assets in datasets_store.", no_args_is_help=True)
 app.add_typer(dataset_app, name="dataset")
 
-run_app = typer.Typer(help="Run management: show / logs / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
+run_app = typer.Typer(help="Run management: show / logs / pause / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
 tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / policy. Submit with lab submit.", no_args_is_help=True)
 app.add_typer(tune_app, name="tune")
@@ -102,12 +102,12 @@ def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     console.print(f"{run_id}: {data['description']} ({data['status']})", markup=False)
     console.print(f"Trial priority: {data['trial_priority']} | yield_to_normal={data['search']['yield_to_normal']} (next dispatch)")
     table = Table(title="Trials (objective order)", box=box.SQUARE)
-    for name in ("trial_id", "status", "priority", "devices", *data["search"]["metrics"], "parameters"):
+    for name in ("trial", "trial_id", "status", "priority", "devices", *data["search"]["metrics"], "description"):
         table.add_column(name, max_width=35, overflow="ellipsis", no_wrap=True)
     for row in data["trials"]:
-        table.add_row(row["trial_id"], row["status"], str(row.get('priority', 0)), row.get("visible_devices") or "—",
+        table.add_row(row["display_name"], row["trial_id"], row["status"], str(row.get('priority', 0)), row.get("visible_devices") or "—",
                       *(str(row["metrics"].get(k, "—")) for k in data["search"]["metrics"]),
-                      Text(json.dumps(row["parameters"], ensure_ascii=False)))
+                      Text(row["description"]))
     console.print(table)
     console.print("Pareto trials: " + (", ".join(data["pareto_trial_ids"]) or "none yet"), markup=False)
 
@@ -1167,6 +1167,9 @@ def queue(json_output: bool = typer.Option(False, "--json")):
 @app.command()
 def runs(
     project: Optional[str] = typer.Option(None, "--project"),
+    search: Optional[str] = typer.Option(None, "--search", help="Search run IDs, descriptions, projects, topics and studies."),
+    topic: Optional[str] = typer.Option(None, "--topic", help="Filter by research topic."),
+    stage: Optional[str] = typer.Option(None, "--stage", help="Filter by smoke/small/full/analysis/search."),
     status_filter: Optional[str] = typer.Option(None, "--status"),
     json_output: bool = typer.Option(False, "--json", help="Machine-readable run records."),
     limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Latest N records; terminal defaults to 30, JSON defaults to all"),
@@ -1182,7 +1185,7 @@ def runs(
     effective_limit = None if all_runs or (json_output and limit is None) else (limit or 30)
     rows = store.list_runs(project=project, status=status_filter,
                            limit=effective_limit + 1 if effective_limit is not None else None,
-                           newest_first=True)
+                           newest_first=True, search=search, research_topic=topic, stage=stage)
     truncated = effective_limit is not None and len(rows) > effective_limit
     if truncated:
         rows = rows[:effective_limit]
@@ -1196,6 +1199,7 @@ def runs(
             "run_kind": r.get("run_kind", "experiment"),
             "progress_unit": "trials" if r.get("run_kind") == "tune" else "samples",
             "description": r.get("description"),
+            "research_topic": r.get("research_topic"), "study": r.get("study"), "stage": r.get("stage"),
             "status": r["status"],
             "progress": r.get("progress"),
             "total_samples": r.get("total_samples"),
@@ -1339,19 +1343,40 @@ def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, 
         console.print(f"No experiment log yet for {run_id} (status: {result['status']}).")
 
 
+@run_app.command("pause")
+def pause(run_id: str, json_output: bool = typer.Option(False, "--json")):
+    """Request a cooperative pause at an experiment checkpoint; do not kill the process."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        result = services.pause_run(paths, run_id)
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        _json(result)
+    else:
+        console.print(f"{run_id}: pause requested; wait for PAUSED. The experiment must honor pause requests.")
+
+
 @run_app.command("resume")
-def resume(run_id: str):
+def resume(run_id: str, json_output: bool = typer.Option(False, "--json")):
     """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
     paths = _paths()
     _require_initialized(paths)
     from rexp.server.services import resume_run
 
     try:
-        resume_run(paths, run_id)
+        result = resume_run(paths, run_id)
     except (FileNotFoundError, ValueError) as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    console.print(f"[green]{run_id} queued for resume.[/green]")
+    if json_output:
+        _json({**result, "scheduler": services.scheduler_info(paths)})
+    else:
+        console.print(f"[green]{run_id} queued for resume.[/green]")
+        if not services.scheduler_info(paths)["accepting_work"]:
+            console.print("Scheduler is not accepting work; use `lab start` to start scheduling.")
 
 
 @run_app.command("cancel")

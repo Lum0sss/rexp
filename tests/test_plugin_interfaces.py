@@ -100,6 +100,60 @@ class TestPluginInterfaces(PlatformTestCase):
         self.assertEqual(result["cancellation"], {"requested": True, "process_alive": True})
         self.assertTrue((Paths(self.root).run_dir("p1", "v1", run_id) / "logs" / "pause.request").exists())
 
+    def test_single_run_pause_resume_lifecycle_leaves_scheduler_running(self):
+        self.create_project()
+        run_id = self.submit(config_path=self.write_config(**{
+            "experiment.generation.total_samples": 100, "experiment.generation.sleep_seconds": .04,
+        }))
+        paths = Paths(self.root)
+        self.start_scheduler()
+        self.wait_running_progress(run_id, 2)
+        result = json.loads(self.run_cli("run", "pause", run_id, "--json").stdout)
+        self.assertTrue(result["pause"]["cooperative"])
+        self.wait_status(run_id, {"PAUSED"})
+        self.assertTrue(services.scheduler_info(paths)["accepting_work"])
+        # The runner may take a moment to exit after committing PAUSED.
+        import time
+        for _ in range(60):
+            if services.get_run(paths, run_id)["checkpoint"]["can_resume"]:
+                break
+            time.sleep(.1)
+        result = json.loads(self.run_cli("run", "resume", run_id, "--json").stdout)
+        self.assertIn(result["status"], {"PENDING", "RUNNING"})
+        self.assertTrue(result["scheduler"]["accepting_work"])
+        self.wait_status(run_id, {"COMPLETED"})
+
+    def test_pause_validates_state_is_idempotent_and_does_not_revive_cancelled_run(self):
+        self.create_project()
+        run_id = self.submit()
+        paths = Paths(self.root)
+        with self.assertRaises(ValueError):
+            services.pause_run(paths, run_id)
+        store = self.store()
+        store.update_run(run_id, status="RUNNING")
+        self.assertEqual(services.pause_run(paths, run_id)["status"], "PAUSING")
+        self.assertEqual(services.pause_run(paths, run_id)["status"], "PAUSING")
+        store.update_run(run_id, status="CANCELLED")
+        self.assertFalse(store.update_run_if_status(run_id, ("RUNNING",), status="PAUSING"))
+        with self.assertRaises(ValueError):
+            services.pause_run(paths, run_id)
+        self.assertEqual(store.get_run(run_id)["status"], "CANCELLED")
+        actions = services.get_run(paths, run_id)["management"]["actions"]
+        self.assertFalse(actions["pause"]["enabled"])
+        self.assertTrue(actions["clean"]["enabled"])
+        store.close()
+
+    def test_pause_signal_failure_rolls_back_request(self):
+        self.create_project()
+        run_id = self.submit()
+        store = self.store()
+        store.update_run(run_id, status="RUNNING")
+        with mock.patch("pathlib.Path.write_text", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                services.pause_run(Paths(self.root), run_id)
+        self.assertEqual(store.get_run(run_id)["status"], "RUNNING")
+        store.close()
+
     def test_environment_rebind_and_removal_protect_unfinished_runs(self):
         self.run_cli("node", "env", "add", "work", "--python", sys.executable)
         self.create_project()

@@ -174,6 +174,11 @@ def build_mcp(paths: Paths):
         return services.submit_run(paths, project, version, config_path)
 
     @mcp.tool()
+    def pause(run_id: str) -> dict:
+        """Request a cooperative single-run pause, without stopping the scheduler."""
+        return services.pause_run(paths, run_id)
+
+    @mcp.tool()
     def resume(run_id: str) -> dict:
         return services.resume_run(paths, run_id)
 

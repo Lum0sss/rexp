@@ -1,6 +1,9 @@
 experiment:
   name: ray_tune_smoke
   description: 搜索二次函数的最优参数，验证并发 trial 与结果记录。
+  research_topic: 参数搜索示例
+  study: 二次函数最优点
+  stage: smoke
   total_samples: 4
   seed: 42
   resources:
@@ -8,6 +11,8 @@ experiment:
     cpu_cores: 2
     ram_gb: 2
   tune:
+    parameter_labels: {x: 自变量}
+    trial_description: "验证自变量 x={x} 时的目标值"
     num_samples: 1
     yield_to_normal: false
     ram_gb_per_trial: 1
@@ -15,6 +20,7 @@ experiment:
     gpus_per_trial: 0
     cpus_per_trial: 1
     metrics: {score: max}
+    metric_labels: {score: 评分}
     search_algorithm: random
     scheduler: fifo
     space:

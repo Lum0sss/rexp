@@ -22,6 +22,48 @@ from rexp.core.state_store import StateStore, now_iso
 from rexp.core.storage import read_json, write_json, save_checkpoint
 
 
+def trial_presentation(row, search, index):
+    """Presentation only: keep Ray IDs/config and algorithm state unchanged."""
+    parameters = {key: value for key, value in row.get("parameters", {}).items() if key != "_rexp"}
+    labels = search.get("parameter_labels", {})
+    def display(value):
+        if isinstance(value, float):
+            return format(value, ".6g")
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if not isinstance(value, str) else value
+    keys = [key for key in search.get("space", {}) if key in parameters]
+    keys.extend(sorted(set(parameters) - set(keys)))
+    summary = " · ".join(f"{labels.get(key, key)}={display(parameters[key])}" for key in keys)
+    template = search.get("trial_description")
+    description = None
+    if template:
+        from string import Formatter
+        try:
+            # Validate old snapshots too; never allow attribute/index traversal.
+            parts = list(Formatter().parse(template))
+            if all(field is None or (field in parameters and not spec and not conversion)
+                   for _, field, spec, conversion in parts):
+                description = template.format_map({key: display(value) for key, value in parameters.items()})
+        except (ValueError, KeyError):
+            pass
+    return {"number": index, "display_name": f"尝试 {index:04d}",
+            "description": description or summary or "未记录参数", "parameter_summary": summary}
+
+
+def trial_tracking(row, planned_samples):
+    """Expose sample counts only; Ray iterations are not sample progress."""
+    def valid(value, positive=False):
+        return (isinstance(value, numbers.Real) and not isinstance(value, bool)
+                and math.isfinite(value) and (value > 0 if positive else value >= 0))
+    metrics = row.get("metrics") or {}
+    completed = next((metrics[key] for key in ("samples_completed", "samples")
+                      if valid(metrics.get(key))), None)
+    reported_total = metrics.get("total_samples")
+    total = reported_total if valid(reported_total, positive=True) else planned_samples
+    return {"submitted_at": row.get("submitted_at") or row.get("started_at"),
+            "progress": completed, "total_samples": total if valid(total, positive=True) else None,
+            "progress_unit": "samples"}
+
+
 def initialize_search(paths, run, config):
     directory = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
     data = {
@@ -53,7 +95,10 @@ def search_details(paths, run_id, *, include_trials=True):
     data['trial_priority'] = int(enabled)
     active_devices = set()
     if include_trials:
-        for row in data['trials']:
+        planned_samples = ExperimentConfig.from_yaml_text(run['config_snapshot']).total_samples
+        for index, row in enumerate(data['trials'], 1):
+            row.update(trial_presentation(row, data['search'], index))
+            row.update(trial_tracking(row, planned_samples))
             lease = next((l for l in reversed(leases) if l['trial_id'] == row['trial_id']), None)
             row['priority'] = int(enabled)
             if lease and row['status'] not in {'TERMINATED', 'ERROR', 'PAUSED'}:
@@ -140,8 +185,9 @@ class SearchSnapshot:
     def record(self, trial, result=None, status=None):
         row = next((r for r in self.data["trials"] if r["trial_id"] == trial.trial_id), None)
         if row is None:
+            submitted = now_iso()
             row = {"trial_id": trial.trial_id, "parameters": trial.config,
-                   "history": [], "started_at": now_iso(), "metrics": {}}
+                   "history": [], "submitted_at": submitted, "started_at": submitted, "metrics": {}}
             self.data["trials"].append(row)
         runtime = Path(self.run_dir) / "artifacts/tune" / trial.trial_id / "runtime.json"
         if runtime.is_file():
@@ -152,6 +198,10 @@ class SearchSnapshot:
         state = status or trial.status
         row.update(status=state, metrics=numeric, updated_at=now_iso(),
                    error=(getattr(trial, "error_msg", None) or "Trial failed; see Ray trial logs") if state == "ERROR" else None)
+        if state in {"TERMINATED", "ERROR"} and not row.get("finished_at"):
+            row["finished_at"] = now_iso()
+        if isinstance(raw.get("time_total_s"), numbers.Real) and math.isfinite(raw["time_total_s"]):
+            row["duration_seconds"] = raw["time_total_s"]
         if result is not None:
             sample = {"at": now_iso(), "iteration": numeric.get("training_iteration", len(row["history"]) + 1),
                       "metrics": {key: numeric[key] for key in self.data["search"]["metrics"] if key in numeric}}
@@ -196,7 +246,7 @@ def _trial_entry(parameters, *, entry_file, run_dir, experiment, root, run_id, c
     with trial_allocation(root, run_id, trial_id, controller_pid, experiment) as devices:
         artifacts = Path(run_dir) / 'artifacts/tune' / trial_id
         artifacts.mkdir(parents=True, exist_ok=True)
-        write_json(artifacts / 'runtime.json', {'visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES', ''), 'allocated_gpu_ids': devices, 'pid': os.getpid()})
+        write_json(artifacts / 'runtime.json', {'visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES', ''), 'allocated_gpu_ids': devices, 'pid': os.getpid(), 'execution_started_at': now_iso()})
         spec = importlib.util.spec_from_file_location('rexp_tune_trainable', entry_file)
         module = importlib.util.module_from_spec(spec)
         sys.path.insert(0, str(Path(entry_file).parent))

@@ -211,7 +211,8 @@ lab node env list
 - `lab run show <run_id>`：run 详情、实验说明、预计总样本数与剩余数、分配的 GPU 编号、评测登记状态以及日志和产物目录。
   人类命令显示的时间按 `configs/platform.yaml` 的时区转换，格式为 `YYYY-MM-DD HH:MM:SS`；数据库与机器可读记录仍保留 UTC。
 - `lab run logs <run_id> [--lines N]`：查看实验日志末尾（默认 50 行，最多 1000 行）。
-- `lab run resume <run_id>`：手动续跑 PAUSED / RECOVERABLE 的 run，校验有效 checkpoint 后入队；
+- `lab run pause <run_id> [--json]`：仅请求单个 RUNNING 实验协作暂停，不停止调度器、不强杀进程。返回 PAUSING 仅表示已请求；须等脚本响应安全边界、保存有效 checkpoint 后变为 PAUSED。脚本不响应时会继续运行，正常完成也可能先发生。重复请求 PAUSING 是幂等的。
+- `lab run resume <run_id> [--json]`：手动续跑 PAUSED / RECOVERABLE 的 run，校验有效 checkpoint 后入队；
   适用于调度器已运行时主动恢复任务。重启用 `lab start` 即可自动接续，无需逐个 resume。
 - 进度使用 `ctx.report_progress(...)`，checkpoint 频率由实验设计按保存开销与重算成本决定；
   不要求每条样本保存，计时实验须把保存 I/O 排除在被测区间外。暂停时需脚本在安全边界保存状态。
@@ -296,7 +297,15 @@ lab start            # 自动续跑；当前窗口不允许运行时仍会等待
   若 run 没有默认 analysis，先读命令列出的可用脚本，并核对与该 run 配置快照是否匹配，
   再显式使用 `lab run analyze <run_id> --script <name>`。
 - `WAITING_FOR_SCHEDULE`：超过 `latest_run_time`，改 schedule 或等窗口开放。
-- 实验 FAILED：`run show` 看 error_message；`node env install-deps` 补依赖后 retry。
+- 实验 FAILED：先 `lab run show <run_id>` 看 error_message 和路径，再 `lab run logs <run_id>`
+  查看 experiment.log 的日志尾部，必要时增大 --lines 并按 run 路径读完整 experiment.log / runner.err；若报错来自科学子进程，继续读其 science.log 等完整日志。
+  先区分同目录导入/模块定位、配置与资产、环境依赖、资源不足、实验算法或业务断言错误。
+  同目录模块找不到先核对文件上传与导入约定；配置、校准与算法问题应修实验代码，不能一律补依赖。
+  只有确认依赖缺失/版本不兼容才检查所选实验环境并按项目 requirements 处理；
+  `node env install-deps` 仅是通用预设，不能修复任意实验错误。修正并验证后才 retry，旧 run 保留。
+  子进程失败应由实验入口上报具体异常摘要与日志绝对路径，同时保留完整日志（见默认模板辅助模块）。
+- `lab project deps check` 只核对声明依赖与环境版本，不执行 experiment.py、setup 或短测；
+  检查通过不代表入口能导入或实验能运行。提交也不会自动加载大模型。
 - 环境缺 torch/CUDA：`node env list` 看探测结果；换 cu12x+ 的环境。
 - 根目录不一致：确认插件 `platformRoot` 与被控端初始化目录一致，
   再用 `lab platform info --json` 核对；不要向未知目录上传实验。
@@ -409,3 +418,39 @@ SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web
 `lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
 多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
 `lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+
+## 历史记录与研究方向
+
+`lab runs --search "关键词" [--topic "研究方向"] [--stage smoke|small|full|analysis|search]`
+支持检索描述、运行编号、项目、研究方向和研究问题，多词同时匹配；筛选在最近 N 条截取前执行。
+`--json` 保留全部匹配历史，终端仍默认最近 30 条；`--limit` 可限制数量。
+分类来自提交时的可选 `research_topic/study/stage`，不会按项目名推测历史结论或自动迁移旧目录。
+设计实验前检索旧记录，优先复用适合的项目；一个想法不应自动对应一个新项目。
+
+`lab tune show <run_id> --json` 的 trials 增加 number/display_name/description/parameter_summary；
+说明由真实参数与可选中文标签/模板生成。原始 trial_id/parameters 是执行与恢复依据，展示编号只用于阅读。
+旧快照也在查询时生成展示字段，不写回原快照。Web 在旧版节点上可直接显示真实参数摘要。
+
+### Tune 指标中文标签
+
+新搜索配置应提供 `experiment.tune.metric_labels`，将 `metrics` 中的原始目标名映射到简短中文，
+例如 `metric_labels: {strict_accuracy: 严格准确率, mean_generation_seconds: 平均生成耗时（秒）}`。
+标签不能为空、最长 30 字符，键必须是已声明的目标指标；标签仅用于展示，不改变上报键、排序、
+算法或断点。Web 对旧记录的常用指标提供中文名，未知自定义指标显示“指标 N”，悬停查看原名；
+列表、图表、选择器与详情统一展示，完整数值和原始键保留在可展开的原始指标中。
+
+### 尝试时间与样本进度
+
+`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
+旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
+Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
+
+trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（累计处理样本数）；
+旧模板的 `samples` 兼容同一含义。可同时报告 `total_samples` 覆盖本次尝试总数，
+否则查询从实验配置快照的 `experiment.total_samples` 读取每次尝试计划。
+这些计数作为 `progress` / `total_samples` / `progress_unit=samples` 返回；
+未上报计数时为 null，Web 显示 —；不能用 `training_iteration` 或上报次数替代样本进度。
+结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。
+
+网页与其他客户端可用 `run show --json` 的 `management.actions` 获取当前操作能力，`scheduler` 表示节点调度器是否接受工作；操作执行时仍重新校验。继续只入队，调度器 OFF 时仍需显式 `lab start`。取消与清理应明确目标并确认；清理先预览磁盘占用，不得通过全局 `lab stop` 暂停单个实验。

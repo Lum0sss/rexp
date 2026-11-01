@@ -14,6 +14,8 @@ ctx (rexp.server.runner.ExperimentContext) provides:
 
 import time
 
+from experiment_helpers import sample_record
+
 
 class Experiment:
     def __init__(self, config, ctx):
@@ -43,7 +45,7 @@ class Experiment:
             time.sleep(self.sleep)
             ctx.report_progress(i + 1)
             if (i + 1) % 5 == 0:
-                ctx.artifact(f"sample_{i + 1:04d}.json", {"sample": i + 1, "experiment": self.config.name})
+                ctx.artifact(f"sample_{i + 1:04d}.json", sample_record(i + 1, self.config.name))
             if self.config.checkpoint.enabled and (
                 (i + 1) % interval == 0 or i + 1 == self.total or ctx.should_pause()
             ):

@@ -23,7 +23,7 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested",
-    "allocated_gpu_ids", "run_kind", "queue_order", "tune_yield",
+    "allocated_gpu_ids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
 ]
 
 
@@ -137,6 +137,9 @@ class StateStore:
             for row in self._conn.execute("SELECT run_id FROM runs WHERE queue_order IS NULL ORDER BY rowid").fetchall():
                 order = self._conn.execute("INSERT INTO dispatch_clock DEFAULT VALUES").lastrowid
                 self._conn.execute("UPDATE runs SET queue_order=? WHERE run_id=?", (order, row[0]))
+            for column in ("research_topic", "study", "stage"):
+                if column not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT")
             if "run_kind" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN run_kind TEXT NOT NULL DEFAULT 'experiment'")
             if "description" not in run_cols:
@@ -252,6 +255,20 @@ class StateStore:
             return
         sets = ", ".join(f"{k}=?" for k in fields)
         self._execute(f"UPDATE runs SET {sets} WHERE run_id = ?", (*fields.values(), run_id))
+
+    def update_run_if_status(self, run_id: str, statuses: tuple[str, ...], **fields) -> bool:
+        """Apply a state transition without overwriting a concurrent terminal state."""
+        fields = {k: v for k, v in fields.items() if k in RUNS_COLUMNS}
+        if not fields or not statuses:
+            return False
+        sets = ", ".join(f"{k}=?" for k in fields)
+        with self._lock:
+            cursor = self._conn.execute(
+                f"UPDATE runs SET {sets} WHERE run_id=? AND status IN ({','.join('?' for _ in statuses)})",
+                (*fields.values(), run_id, *statuses),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
 
     def enqueue_resume(self, run_id: str, progress: float) -> bool:
         """Queue a paused run atomically, without reviving a concurrent cancellation."""
@@ -424,6 +441,9 @@ class StateStore:
         version: Optional[str] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
+        search: Optional[str] = None,
+        research_topic: Optional[str] = None,
+        stage: Optional[str] = None,
     ) -> list[dict]:
         where, params = [], []
         if status is not None:
@@ -436,6 +456,17 @@ class StateStore:
         if version:
             where.append("version = ?")
             params.append(version)
+        if research_topic:
+            where.append("research_topic = ?")
+            params.append(research_topic)
+        if stage:
+            where.append("stage = ?")
+            params.append(stage)
+        # instr treats %, _ and quotes literally; filters apply before LIMIT.
+        for term in (search or "").lower().split():
+            fields = ("run_id", "project", "version", "experiment_name", "description", "research_topic", "study")
+            where.append("(" + " OR ".join(f"instr(lower(coalesce({field}, '')), ?) > 0" for field in fields) + ")")
+            params.extend([term] * len(fields))
         sql = "SELECT * FROM runs"
         if where:
             sql += " WHERE " + " AND ".join(where)

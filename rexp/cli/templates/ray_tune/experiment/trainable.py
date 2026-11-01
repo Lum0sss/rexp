@@ -20,6 +20,6 @@ def trainable(config):
         state = artifacts / 'checkpoint-staging'
         state.mkdir(exist_ok=True)
         (state / 'state.json').write_text(json.dumps({'step': step + 1}))
-        tune.report({'score': score, 'samples': step + 1},
+        tune.report({'score': score, 'samples_completed': step + 1},
                     checkpoint=tune.Checkpoint.from_directory(str(state)))
     (artifacts / 'result.json').write_text(json.dumps({'x': config['x'], 'score': score}))

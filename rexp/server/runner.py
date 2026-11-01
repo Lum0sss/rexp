@@ -92,11 +92,19 @@ class ExperimentContext:
 
 
 def _load_experiment(paths: Paths, run: dict):
-    exp_file = paths.experiment_dir(run["project"], run["version"]) / "experiment.py"
+    exp_file = (paths.experiment_dir(run["project"], run["version"]) / "experiment.py").resolve()
     if not exp_file.exists():
         raise FileNotFoundError(f"experiment.py not found at {exp_file}")
+    # One runner process executes one experiment. Keep sibling modules available
+    # for imports inside setup/run/resume as well as at entry load time. Do not
+    # chdir: project inputs use __file__, outputs use ctx.run_dir.
+    experiment_dir = str(exp_file.parent)
+    if experiment_dir in sys.path:
+        sys.path.remove(experiment_dir)
+    sys.path.insert(0, experiment_dir)
     spec = importlib.util.spec_from_file_location(f"rexp_experiment_{run['run_id']}", exp_file)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     if not hasattr(module, "Experiment"):
         raise RuntimeError("experiment.py must define an Experiment class")
@@ -174,7 +182,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             error_message=f"{type(exc).__name__}: {exc}",
             exit_code=1,
         )
-        ctx.logger.error("Run failed: %s: %s", type(exc).__name__, exc)
+        ctx.logger.exception("Run failed: %s: %s", type(exc).__name__, exc)
         return 1
     finally:
         if experiment is not None and hasattr(experiment, "cleanup"):

@@ -228,3 +228,49 @@ tune_leases 仅为运行时调度请求，不创建新 run。租约在 BEGIN IMM
 其他租约与父池限制后授予，防止普通实验与 trial 重复占卡。等待 actor 仅持有 Ray 逻辑槽位，不执行用户函数。
 返回结果后先标记 RELEASING，非复用的 Ray actor 进程退出后才释放资源；控制器异常退出时调度器终止其孤儿 worker。
 开关只更改队列中 trial 的动态优先级，既不暂停整组，也不抢占正在执行的 trial；恢复仍使用原生 Ray checkpoint。
+
+## 普通实验的入口导入
+
+`runner._load_experiment` 使用绝对路径加载 experiment.py，并在 exec_module 前将模块登记到
+sys.modules（兼容 dataclass 等反查模块的代码）。入口所在 experiment/ 被加入当前独立 runner
+进程的 sys.path 首位并保留至退出，支持同目录辅助模块的顶层与延迟导入。
+不修改工作目录：scheduler 仍从 runner_import_root 启动进程。
+项目输入通过 __file__ 定位，输出通过 ctx.run_dir 定位。此行为不改变原生 Tune 的 trainable 接口。
+依赖检查仅核对元数据，不导入入口；普通提交不自动进行代码加载或模型预热。
+
+## 研究分类与搜索展示
+
+runs 增加可空 TEXT research_topic/study/stage；SQLite 迁移保留旧行并留空分类。
+提交与 retry 从配置快照保存分类，CLI 在 StateStore 使用参数化过滤后再 LIMIT。
+研究方向是展示分类，不改变物理项目路径、run 身份或资源调度。
+
+search_details 对原始快照行按创建顺序增加只读展示编号及参数说明，再按目标排序；
+说明模板/中文参数标签在 TuneConfig 校验，旧快照缺字段时按真实参数降级。
+模板禁止访问属性/下标及格式表达式。trial_id/原始参数/算法状态保持不变。
+SearchSnapshot 可记录 finished_at 和 Ray time_total_s，对外命名 duration_seconds；
+该计时可能包含等待。分配后 runtime.json 保存 execution_started_at。
+Web 图表从既有快照本机计算，不开启 Ray/Optuna Dashboard、不增加远端指标轮询。
+
+### Tune 指标中文标签
+
+新搜索配置应提供 `experiment.tune.metric_labels`，将 `metrics` 中的原始目标名映射到简短中文，
+例如 `metric_labels: {strict_accuracy: 严格准确率, mean_generation_seconds: 平均生成耗时（秒）}`。
+标签不能为空、最长 30 字符，键必须是已声明的目标指标；标签仅用于展示，不改变上报键、排序、
+算法或断点。Web 对旧记录的常用指标提供中文名，未知自定义指标显示“指标 N”，悬停查看原名；
+列表、图表、选择器与详情统一展示，完整数值和原始键保留在可展开的原始指标中。
+
+### 尝试时间与样本进度
+
+`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
+旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
+Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
+
+trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（累计处理样本数）；
+旧模板的 `samples` 兼容同一含义。可同时报告 `total_samples` 覆盖本次尝试总数，
+否则查询从实验配置快照的 `experiment.total_samples` 读取每次尝试计划。
+这些计数作为 `progress` / `total_samples` / `progress_unit=samples` 返回；
+未上报计数时为 null，Web 显示 —；不能用 `training_iteration` 或上报次数替代样本进度。
+结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。
+
+单实验暂停由 services.pause_run 统一供 CLI / 原生 MCP 调用，以条件状态更新 RUNNING → PAUSING 防止覆盖并发终态，再写协作暂停标记；标记写入失败回退请求。不会调用调度器级 stop。runner 在安全边界保存 checkpoint 后进入 PAUSED，resume 校验断点后重新入队。

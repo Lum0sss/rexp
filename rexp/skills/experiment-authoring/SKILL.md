@@ -84,12 +84,18 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 
 1. 理解 Research Question，明确 Hypothesis。
 2. 定义 Variables、Baseline、Metrics、Expected Result。
-3. 在 `PLATFORM_ROOT/research/<project>/<version>/` 下创建或修改项目。
+3. 先 `lab project list` 和 `lab runs --search "关键词" --json` 检索已有项目与相关实验；
+   相近模型、数据和评测流程优先复用项目。一个新想法、阈值、层位或 smoke 配置不等于一个新项目。
+   只有代码/依赖/资产组织明显不同才创建项目，且不要为浏览整理而搬迁已有目录。
+   用可选 `experiment.research_topic`（稳定的中文研究方向，可跨项目）、`study`（本次研究问题）、
+   `stage: smoke|small|full|analysis|search` 标记用途。参数变化通过 configs 和 run 区分，
+   问题通过 study 区分，不把每个想法都变成 project。老记录缺分类时不猜测、不批量重写。
+   在 `PLATFORM_ROOT/research/<project>/<version>/` 下创建或修改项目。
 4. 编写 experiment / evaluation / analysis / configs / tests。
    每份 smoke / small / full 配置都要单独写 `experiment.description` 和
    `experiment.total_samples`。描述默认用简体中文，以一两句话说明测试目的、关键信号/层位及
    规模差异；总数按实际将处理的样本数填写，不能从实验名称猜测。
-5. 先跑 Smoke Test（1 sample、1 layer、2 diffusion steps、小序列），通过后再 Small，
+5. 先跑能覆盖关键机制的 Smoke Test（按触发条件选择样本、层位和步数），通过后再 Small，
    最后 Full。禁止一上来就跑数小时实验。
 6. 每次运行通过平台 CLI 提交，禁止手动散落脚本。
 
@@ -218,6 +224,36 @@ ctx 提供：
 - `ctx.latest_checkpoint()`：读取最新有效 checkpoint
 - `ctx.should_pause()`：主动查询是否被要求暂停
 
+### 多文件实验、路径与检查边界
+
+普通实验由 runner 按绝对路径加载 `experiment/experiment.py`，并将其所在的
+`experiment/` 目录放到当前 runner 进程的 `sys.path` 首位，直到进程退出。
+因此可直接写 `from controller import Experiment`、`from experiment_helpers import ...`，
+`setup/run/resume` 中的延迟导入也适用。辅助模块名不要与 Python 标准库或第三方包重名。
+入口不是 Python 包；不要使用 `from .controller import ...` 这样的相对包导入。
+原生 Tune 的 `trainable` 仍遵守该章节的独立接口，不使用普通 Experiment 入口。
+
+runner 的工作目录是平台的代码导入目录：源码模式为代码根，安装模式通常为
+`PLATFORM_ROOT/cache/runner_import/<版本>/`，**不是实验目录，也不是 run 目录**。
+不要依赖 `Path.cwd()` 定位项目文件，也不要用全局 `os.chdir()` 修正导入。
+用 `Path(__file__).resolve().parent` 找同目录脚本，用 `.parent.parent` 找项目版本目录；
+输出始终放 `ctx.run_dir` 的对应目录。启动子进程用 `sys.executable` 保持所选实验解释器，
+脚本路径传绝对路径，并显式设置 `cwd=ctx.run_dir` 或其他 run 内工作目录。
+父进程的 `sys.path` 不会自动传播给独立子进程。
+
+`lab project deps check` 检查 requirements 与已登记环境的安装版本，不执行实验入口，
+不能保证同目录导入、配置、数据或算法正确。提交不会自动导入实验、加载模型或运行短测。
+导入检查应使用所选实验解释器和真实 `_load_experiment(Paths(root), run)` 加载方式；
+只加载模块、核对 Experiment 类，不创建实例、不调用 setup/run，且不进入 GPU 队列。
+这是显式检查步骤，**没有新增自动入口检查命令**。模块顶层只定义类/函数，
+把模型/数据加载放到 setup 或执行函数中；任意 Python 导入仍可能执行模块顶层代码。
+`setup()` 应尽早核对配置、必需信号、校准文件和模型/数据路径；平台不理解具体研究逻辑。
+
+子进程不要只报“退出，详见日志”。默认模板 `experiment_helpers.py` 的
+`run_logged_subprocess` 示例保留完整 stdout/stderr，并在失败时把末尾异常摘要、退出码和
+日志绝对路径一同抛出，让 runner 的 error_message 能帮助定位。若子进程会在异常后继续
+输出清理信息，应由实验代码显式提取真正的异常摘要，不能把日志末行当作必然根因。
+
 ### Checkpoint 由实验设计决定频率
 
 进度显示与可恢复状态分开管理。Agent 根据单样本/批次耗时、状态大小、写盘开销、
@@ -278,6 +314,8 @@ ctx 提供：
 - 磁盘：artifact 大小 = steps × layers × tokens × bytes；按 save.kv 裁剪。
 - runtime：与 `estimated_minutes` 一致，避免 23:00 断电前跑不完。
 - 先 smoke，确认 model/dataset/checkpoint/evaluation 全部正常再放大规模。
+  短测必须启用正式实验使用的关键机制；多步判稳、唤醒等需要多步才能触发时，应相应延长短测。
+  通用的“1 层、2 步”不能代替覆盖本次改动实际分支的检查。
 
 ## 7. 纪律
 
@@ -376,3 +414,40 @@ SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web
 `lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
 多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
 `lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+
+### Ray Tune 尝试说明与图表
+
+搜索配置可写 `tune.parameter_labels` 映射真实参数名到简短中文名，
+`tune.trial_description` 用 `{参数名}` 插入本次实际采样值。只支持完整参数名占位，
+不支持属性访问、下标、格式指令或表达式；不要写结果性结论或推测值。
+例如 `parameter_labels: {layer: "层位", threshold: "唤醒阈值"}`，
+`trial_description: "第 {layer} 层，唤醒阈值 {threshold}"`。
+不需要为每个 trial 调用模型生成文字。未配置时平台按真实参数自动生成说明。
+展示值可能缩短小数，原始参数 JSON 保留完整精度；原始 trial_id 与 Ray 恢复状态不改。
+新查询还提供创建顺序的 number/display_name，指标排序不改变该编号。
+
+Web 搜索进展、分布、参数效果、平行坐标和目标权衡图仅读取现有快照，在本机计算。
+参数效果只是关联，不能当作因果或参数重要性；只用成功且有有限指标的尝试做最终效果图。
+Ray 耗时可能包含等待，不能当作纯 GPU 用时；上报轮次也不一定等于样本数或 epoch。
+
+### Tune 指标中文标签
+
+新搜索配置应提供 `experiment.tune.metric_labels`，将 `metrics` 中的原始目标名映射到简短中文，
+例如 `metric_labels: {strict_accuracy: 严格准确率, mean_generation_seconds: 平均生成耗时（秒）}`。
+标签不能为空、最长 30 字符，键必须是已声明的目标指标；标签仅用于展示，不改变上报键、排序、
+算法或断点。Web 对旧记录的常用指标提供中文名，未知自定义指标显示“指标 N”，悬停查看原名；
+列表、图表、选择器与详情统一展示，完整数值和原始键保留在可展开的原始指标中。
+
+### 尝试时间与样本进度
+
+`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
+旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
+Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
+
+trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（累计处理样本数）；
+旧模板的 `samples` 兼容同一含义。可同时报告 `total_samples` 覆盖本次尝试总数，
+否则查询从实验配置快照的 `experiment.total_samples` 读取每次尝试计划。
+这些计数作为 `progress` / `total_samples` / `progress_unit=samples` 返回；
+未上报计数时为 null，Web 显示 —；不能用 `training_iteration` 或上报次数替代样本进度。
+结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。

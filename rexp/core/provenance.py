@@ -144,6 +144,7 @@ def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info
         "project": run["project"],
         "version": run["version"],
         "experiment_name": run.get("experiment_name"),
+        "research_topic": run.get("research_topic"), "study": run.get("study"), "stage": run.get("stage"),
         "seed": run.get("seed"),
         "target_node": run.get("target_node"),
         "environment": run.get("environment"),

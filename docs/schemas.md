@@ -324,3 +324,65 @@ tune_leases 字段 lease_id、run_id、trial_id、pid、controller_pid、status�
 状态 REQUESTED -> GRANTED -> RELEASING -> RELEASED；进程异常退出也可转 RELEASED。
 搜索查询返回 trial_priority 与 search.yield_to_normal 当前值；allocated_gpu_ids 是活跃租约设备的并集。
 策略更新 JSON 为 {run_id,yield_to_normal,trial_priority,effective:"next_dispatch"}。
+
+## 研究分类、检索与 Tune 可读说明
+
+研究方向是跨代码项目的可选分类，不移动目录、不改变调度。相近模型、数据和评测流程优先
+复用项目，通过配置/run 区分尝试，通过 study 区分问题，不为每个新想法新建 project。
+
+```yaml
+experiment:
+  research_topic: 缓存唤醒
+  study: 连续三步判稳是否减少误唤醒
+  stage: smoke
+  # name/description/total_samples/resources 等仍按原要求填写
+```
+
+`lab runs --search "判稳" --topic "缓存唤醒" --stage smoke --json` 按全部历史筛选，
+多关键词同时匹配；终端默认 30 条，JSON 默认全部。旧记录分类为空，不猜测补齐。
+Web 工作台只展示当前任务和最近 12 条结束记录，搜索覆盖全部历史；方向视图跨项目汇总，
+缺分类的旧记录统一显示未分类，仍可按说明、项目、实验名、环境和编号检索。
+
+Tune 可以配置中文参数标签和按参数生成的说明：
+
+```yaml
+experiment:
+  tune:
+    parameter_labels: {layer: 层位, threshold: 唤醒阈值}
+    trial_description: "第 {layer} 层，唤醒阈值 {threshold}"
+    # space 中必须存在 layer/threshold；其余搜索配置按原要求填写
+```
+
+仅支持参数名占位，不接受格式/转换或属性/下标访问。未配置时自动展示真实参数；
+完整参数保留在 JSON，显示小数可缩短。number/display_name 按快照创建顺序产生，
+不会更改原始 trial_id、排序目标、恢复或排队行为。旧快照查询时同样生成说明。
+Web 在节点升级前仍可从 parameters 生成摘要，缺中文标签时显示原名。
+
+Web 图表提供每次尝试结果和累计最优、指标分布、参数效果、平行坐标及多目标权衡。
+每张图的问号支持悬停/键盘聚焦/点击查看说明。图表在浏览器计算，读取现有小型快照，
+不启动远端 Dashboard 或重复扫描日志；大样本绘图抽样并标明范围，表格保留全部记录。
+关联图不是参数重要性/因果证据；Ray duration_seconds 可能含等待，不是纯 GPU 耗时。
+
+### Tune 指标中文标签
+
+新搜索配置应提供 `experiment.tune.metric_labels`，将 `metrics` 中的原始目标名映射到简短中文，
+例如 `metric_labels: {strict_accuracy: 严格准确率, mean_generation_seconds: 平均生成耗时（秒）}`。
+标签不能为空、最长 30 字符，键必须是已声明的目标指标；标签仅用于展示，不改变上报键、排序、
+算法或断点。Web 对旧记录的常用指标提供中文名，未知自定义指标显示“指标 N”，悬停查看原名；
+列表、图表、选择器与详情统一展示，完整数值和原始键保留在可展开的原始指标中。
+
+### 尝试时间与样本进度
+
+`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
+旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
+Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
+
+trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（累计处理样本数）；
+旧模板的 `samples` 兼容同一含义。可同时报告 `total_samples` 覆盖本次尝试总数，
+否则查询从实验配置快照的 `experiment.total_samples` 读取每次尝试计划。
+这些计数作为 `progress` / `total_samples` / `progress_unit=samples` 返回；
+未上报计数时为 null，Web 显示 —；不能用 `training_iteration` 或上报次数替代样本进度。
+结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。
+
+`run show --json` 增加 `management: {schema_version: 1, actions: {pause,resume,cancel,clean}, process_alive}`，每个 action 含 enabled/reason；另含 scheduler 有效进程状态。能力为采样时刻的建议，实际操作重新校验。`run pause --json` 返回 run 和 `pause: {requested:true, cooperative:true}`，`run resume --json` 返回重新入队的 run 和 scheduler。
