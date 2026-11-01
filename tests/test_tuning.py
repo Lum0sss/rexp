@@ -292,7 +292,12 @@ def trainable(config):
             decision, _ = scheduler._check_can_start(ordinary, node, hw, cfg, [holder])
             self.assertIn('reserved by', decision[1])
             decision, _ = scheduler._check_can_start(search, node, {**hw, 'accelerator_backend': 'npu'}, cfg, [])
-            self.assertIn('CUDA', decision[1])
+            self.assertIn('logical IDs', decision[1])
+            hw = {**hw, 'accelerator_backend': 'npu', 'gpu_devices': json.dumps([{'index': i, 'memory_mb': 65536} for i in (2, 5)])}
+            store.set_env_cache('default', python=sys.executable, npu_available=1, npu_device_count=2)
+            decision, devices = scheduler._check_can_start(search, node, hw, cfg, [])
+            self.assertIsNone(decision)
+            self.assertEqual(devices, [])
         finally:
             store.close()
 

@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
+from pathlib import Path
 import os
 import platform as _platform
 import re
 import socket
 import subprocess
 
-from rexp.core.accelerators import ascend_visible_ids
+from rexp.core.accelerators import ascend_visible_ids, ascend_runtime_environment
 
 
 HARDWARE_FIELDS = (
     "hostname", "os", "cpu_cores", "ram_gb", "gpu_name", "gpu_count",
-    "gpu_vram_mb", "gpu_driver", "gpu_devices", "accelerator_backend",
+    "gpu_vram_mb", "gpu_driver", "gpu_devices", "accelerator_backend", "accelerator_probe_error",
 )
 
 
@@ -29,9 +31,10 @@ def public_hardware(detected: dict) -> dict:
 
 def detect_local_node(platform_version: str = "") -> dict:
     hostname = socket.gethostname()
-    cpu_cores = os.cpu_count() or 1
-    ram_gb = _total_ram_gb()
-    gpu_name, gpu_count, gpu_vram_mb, driver, devices = _detect_gpus()
+    cpu_cores = _available_cpu_cores()
+    ram_gb = _available_ram_gb()
+    diagnostics = {}
+    gpu_name, gpu_count, gpu_vram_mb, driver, devices = _detect_gpus(diagnostics)
     return {
         "hostname": hostname,
         "os": _platform.platform(),
@@ -43,12 +46,71 @@ def detect_local_node(platform_version: str = "") -> dict:
         "gpu_driver": driver,
         "gpu_devices": json.dumps(devices),
         "accelerator_backend": devices[0].get("backend", "cuda") if devices else None,
+        "accelerator_probe_error": diagnostics.get("error"),
         # Keep legacy DB columns cleared; CUDA/PyTorch belong to experiment envs.
         "cuda": None,
         "torch": None,
         "python": _platform.python_version(),
         "platform_version": platform_version,
     }
+
+
+def _read_resource_file(filename: str) -> str:
+    try:
+        return Path(filename).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _cgroup_paths(controller: str, filename: str) -> list[str]:
+    """Check process groups and parents as well as container-mounted roots."""
+    if _platform.system() != "Linux":
+        return []
+    root = Path("/sys/fs/cgroup") / controller if controller else Path("/sys/fs/cgroup")
+    groups = [root]
+    for line in _read_resource_file("/proc/self/cgroup").splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3 or (controller not in fields[1].split(",") if controller else fields[1] != ""):
+            continue
+        relative = Path(fields[2].lstrip("/"))
+        if ".." in relative.parts:
+            continue
+        current = root / relative
+        while current != root:
+            groups.append(current)
+            current = current.parent
+    return [str(group / filename) for group in dict.fromkeys(groups)]
+
+
+def _available_cpu_cores() -> int:
+    limits = [os.cpu_count() or 1]
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            limits.append(len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    for filename in _cgroup_paths("", "cpu.max"):
+        fields = _read_resource_file(filename).split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit() and int(fields[1]) > 0:
+            limits.append(max(1, math.ceil(int(fields[0]) / int(fields[1]))))
+    for filename in _cgroup_paths("cpu", "cpu.cfs_quota_us"):
+        quota = _read_resource_file(filename)
+        period = _read_resource_file(str(Path(filename).with_name("cpu.cfs_period_us")))
+        if quota.isdigit() and period.isdigit() and int(quota) > 0 and int(period) > 0:
+            limits.append(max(1, math.ceil(int(quota) / int(period))))
+    return max(1, min(limits))
+
+
+def _available_ram_gb() -> float:
+    host = _total_ram_gb()
+    limits = [host] if host > 0 else []
+    for controller, name in (("", "memory.max"), ("memory", "memory.limit_in_bytes")):
+        for filename in _cgroup_paths(controller, name):
+            value = _read_resource_file(filename)
+            # v1 uses a near-int64 maximum to represent unlimited memory.
+            if value.isdigit() and 0 < int(value) < (1 << 60):
+                limits.append(int(value) / (1024**3))
+    return min(limits) if limits else 0.0
 
 
 def _total_ram_gb() -> float:
@@ -96,9 +158,9 @@ def _total_ram_gb() -> float:
     return 0.0
 
 
-def _detect_gpus() -> tuple[str, int, int, str, list[dict]]:
+def _detect_gpus(diagnostics=None) -> tuple[str, int, int, str, list[dict]]:
     detected = _detect_nvidia_gpus()
-    return detected if detected[1] else _detect_npus()
+    return detected if detected[1] else _detect_npus(diagnostics)
 
 
 def _detect_nvidia_gpus() -> tuple[str, int, int, str, list[dict]]:
@@ -131,19 +193,24 @@ def _detect_nvidia_gpus() -> tuple[str, int, int, str, list[dict]]:
         return "", 0, 0, "", []
 
 
-def _detect_npus() -> tuple[str, int, int, str, list[dict]]:
+def _detect_npus(diagnostics=None) -> tuple[str, int, int, str, list[dict]]:
     """Read Ascend board/chip/runtime logical mappings without importing torch.
 
     First delivery targets homogeneous, unpartitioned Ascend Linux nodes.
     Unknown topology is not guessed: no fabricated contiguous device IDs.
     """
+    diagnostics = diagnostics if diagnostics is not None else {}
+    runtime_env = ascend_runtime_environment()
     try:
         result = subprocess.run(["npu-smi", "info", "-m"], capture_output=True,
-                                text=True, timeout=15)
+                                text=True, timeout=15, env=runtime_env)
         if result.returncode != 0:
+            diagnostics["error"] = "npu-smi failed: " + (getattr(result, "stderr", "") or result.stdout)[-1000:]
             return "", 0, 0, "", []
         devices = []
         seen = set()
+        # Newer npu-smi includes a physical ID between the runtime ID and name.
+        name_start = 4 if re.search(r"Chip\s+Phy-ID", result.stdout, re.IGNORECASE) else 3
         allowed = ascend_visible_ids(os.environ.get("ASCEND_RT_VISIBLE_DEVICES"))
         for line in result.stdout.splitlines():
             fields = line.replace("|", " ").split()
@@ -159,7 +226,7 @@ def _detect_npus() -> tuple[str, int, int, str, list[dict]]:
             try:
                 memory = subprocess.run(
                     ["npu-smi", "info", "-t", "memory", "-i", str(card), "-c", str(chip)],
-                    capture_output=True, text=True, timeout=10)
+                    capture_output=True, text=True, timeout=10, env=runtime_env)
                 if memory.returncode == 0:
                     capacity = re.search(r"(?:HBM|Memory)\s+Capacity\s*\(\s*MB\s*\)\s*:\s*(\d+)",
                                          memory.stdout, re.IGNORECASE)
@@ -167,11 +234,16 @@ def _detect_npus() -> tuple[str, int, int, str, list[dict]]:
                         memory_mb = int(capacity.group(1))
             except (OSError, subprocess.TimeoutExpired):
                 pass
-            devices.append({"index": logical, "uuid": None, "name": " ".join(fields[3:]),
+            devices.append({"index": logical, "uuid": None, "name": " ".join(fields[name_start:]),
                             "memory_mb": memory_mb, "backend": "npu",
                             "card_id": card, "chip_id": chip})
+        if not devices and allowed is None:
+            diagnostics["error"] = "npu-smi returned no recognized logical devices; inspect npu-smi info -m"
         devices.sort(key=lambda device: device["index"])
         return (", ".join(d["name"] for d in devices), len(devices),
                 max((d["memory_mb"] for d in devices), default=0), "", devices)
-    except (OSError, subprocess.TimeoutExpired):
+    except FileNotFoundError:
+        return "", 0, 0, "", []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        diagnostics["error"] = f"npu-smi probe failed: {exc}"
         return "", 0, 0, "", []

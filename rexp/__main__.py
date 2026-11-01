@@ -2,9 +2,9 @@
 """Research Experiment Platform CLI entry point.
 
 Usage:
-    python lab.py <command> [options]
+    python -m rexp <command> [options]
 
-The interpreter used to run lab.py itself needs the platform core dependencies
+The interpreter used to run rexp itself needs the platform core dependencies
 (pyyaml, pydantic, typer, rich). Experiments run in whatever environment is
 configured on the node (e.g. llm-platform).
 """

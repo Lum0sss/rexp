@@ -25,7 +25,7 @@ jobs:
           python-version: "3.12"
       - name: Install build
         run: pip install build
-      - name: Build server package (rexp-server)
+      - name: Build server package (rexprun)
         run: python -m build --outdir dist
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'

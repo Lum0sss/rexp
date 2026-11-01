@@ -1,4 +1,4 @@
-"""Graceful pause (lab stop) then resume from checkpoint."""
+"""Graceful pause (rexp stop) then resume from checkpoint."""
 
 from __future__ import annotations
 

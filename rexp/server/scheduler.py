@@ -17,7 +17,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
-from rexp.core.accelerators import environment_error, node_backend, runner_device_environment
+from rexp.core.accelerators import environment_error, node_backend, runner_device_environment, search_controller_environment
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
@@ -122,7 +122,7 @@ class Scheduler:
             state = self.store.get_platform_status() or {}
         if state.get("status") not in (None, PlatformStatus.OFF.value, PlatformStatus.ERROR.value):
             raise RuntimeError(
-                f"Platform already running ({state.get('status')}). Run `lab stop` first."
+                f"Platform already running ({state.get('status')}). Run `rexp stop` first."
             )
         self._stop_flag.clear()
         self._no_grace = False
@@ -132,7 +132,7 @@ class Scheduler:
         self._thread.start()
 
     def run_forever(self) -> None:
-        """Foreground loop used by `lab start`."""
+        """Foreground loop used by `rexp start`."""
         self._stop_flag.clear()
         self._no_grace = False
         if not self.store.claim_scheduler(os.getpid()):
@@ -213,6 +213,8 @@ class Scheduler:
                 except Exception:
                     pass
             self._procs.clear()
+            self._release_finished_allocations()
+            self._maybe_evaluate_all(load_platform_config(self.paths))
             if (self.store.get_platform_status() or {}).get("scheduler_pid") == os.getpid():
                 self.store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
 
@@ -385,6 +387,8 @@ class Scheduler:
             if not alive:
                 self.store.update_trial_lease(lease['lease_id'], status='RELEASED')
         for run in self.store.list_runs():
+            if run["status"] == "CANCELLED" and not is_process_group_alive(run.get("pid")) and not run.get("finished_at"):
+                self.store.update_run(run["run_id"], finished_at=now_iso())
             if run.get("allocated_gpu_ids") is not None and run.get("pid"):
                 if not is_process_group_alive(run["pid"]):
                     self.store.update_run(run["run_id"], pid=None)
@@ -427,9 +431,6 @@ class Scheduler:
         if res.gpu_count > 0:
             backend = node_backend(node_info)
             label = "NPU" if backend == "npu" else "GPU"
-            if exp_cfg.tune and backend != "cuda":
-                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            "Ray Tune GPU execution currently requires a CUDA node; NPU searches are not supported")
             if res.accelerator_backend not in ("auto", backend):
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"run requires {res.accelerator_backend}; node backend is {backend}")
@@ -545,10 +546,12 @@ class Scheduler:
                    "--run-id", run["run_id"]]
             if run.get("resume_requested"):
                 cmd.append("--resume")
-            env = dict(os.environ)
+            from rexp.core.accelerators import ascend_runtime_environment
+            env = ascend_runtime_environment()
             env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
             env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
-            env = runner_device_environment(node_info, gpu_ids, env)
+            env = (search_controller_environment(node_info, env) if exp_config.tune
+                   else runner_device_environment(node_info, gpu_ids, env))
             with (run_dir / "logs" / "runner.out").open("ab") as out_f, \
                     (run_dir / "logs" / "runner.err").open("ab") as err_f:
                 proc = subprocess.Popen(

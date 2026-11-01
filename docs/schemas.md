@@ -1,13 +1,15 @@
 # Schema 说明
 
-Handfree REXP 插件通过 SSH 调用被控端 `lab platform info --json`。返回值中的
+0.2.1：节点新增可空 `accelerator_probe_error`，SQLite 使用增量迁移。Tune counts/trials 新增 CANCELLED 展示状态；父任务终止且实际进程退出后，从旧快照投影终态，不改写 Ray checkpoint。CPU-only runtime 的 `accelerator_backend` 为 cpu。
+
+Handfree REXP 插件通过 SSH 调用被控端 `rexp platform info --json`。返回值中的
 `platform_root` 必须与该连接配置的绝对 `platformRoot` 一致；否则插件拒绝上传。
 `connectionName` 只由 Handfree 的 SSH 主机配置解析，不是平台事实 schema 的字段。
 本分支不使用 HTTP 监听配置。旧 `~/.rexp/config.yaml` 中的 `server`
 会在首次读取时移除；旧 `configs/platform.yaml` 中的 `server` 也会在加载时移除。
 新初始化不再生成这些字段；旧 `platform_repo` 字段也会在加载时清除。
 
-## 平台事实（`lab platform info --json`，schema_version 0.2）
+## 平台事实（`rexp platform info --json`，schema_version 0.2）
 
 ```json
 {
@@ -78,7 +80,7 @@ file_count: 6
 ## 项目依赖清单
 
 `research/<project>/<version>/requirements.txt` 可声明普通 PEP 508 包及版本约束。
-`lab project deps check ... --environment <name>` 返回目标 `python`、清单 `sha256`、
+`rexp project deps check ... --environment <name>` 返回目标 `python`、清单 `sha256`、
 逐项 `satisfied/missing/version_conflict/skipped`、
 `active_runs` 和 `scheduler_status`。`install` 必须携带相同 SHA-256 与 `--yes`；
 调度器运行时或目标是平台 Python 时拒绝安装。安装记录保存在
@@ -118,12 +120,12 @@ SQLite `env_cache` 自动增加 `packages`（JSON TEXT）和 `package_inventory_
 保留已有记录。实测版本存缓存，不将整份包清单写入 `nodes.yaml`；`--refresh` 同步更新探测。
 Python 包清单不包含 Conda 非 Python 库、驱动或系统依赖，兼容性仍须按项目要求验证。
 同名包在多个搜索路径中出现时，清单与依赖检查按解释器搜索顺序取优先版本；不会被继承环境的版本覆盖。
-`max_gpus_per_run` 可用 `lab node gpu-limit --max-per-run 1` 设置；默认 `null`。
-运行时间在 SQLite 和 `lab runs --json` 中是带偏移的 UTC ISO 时间；
-`lab runs` 终端默认最近 30 条，可用 `--limit N` / `-n N` 指定数量或 `--all` 查看全部。
-`lab runs` 的终端与 JSON 列表均按提交时间从新到旧排序，同一秒按实际提交顺序倒排。
-`lab runs --json` 默认完整历史；显式 `--limit N` 时仅返回最近 N 条匹配记录，JSON 结构不变。
-CLI `lab runs`、`lab run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为
+`max_gpus_per_run` 可用 `rexp node gpu-limit --max-per-run 1` 设置；默认 `null`。
+运行时间在 SQLite 和 `rexp runs --json` 中是带偏移的 UTC ISO 时间；
+`rexp runs` 终端默认最近 30 条，可用 `--limit N` / `-n N` 指定数量或 `--all` 查看全部。
+`rexp runs` 的终端与 JSON 列表均按提交时间从新到旧排序，同一秒按实际提交顺序倒排。
+`rexp runs --json` 默认完整历史；显式 `--limit N` 时仅返回最近 N 条匹配记录，JSON 结构不变。
+CLI `rexp runs`、`rexp run show` 及 JSON 的 `submitted_display` 按 `configs/platform.yaml` 的时区转换，显示为
 `YYYY-MM-DD HH:MM:SS`。
 
 ## 实验配置（YAML，顶层 `experiment:` 可选）
@@ -191,7 +193,7 @@ runs/<project>/<version>/<run_id>/
 
 ## Run 存储清理
 
-`lab run clean ID [--yes] [--json]` 与原生 MCP `clean_run(run_id, confirm=false)` 共用服务。
+`rexp run clean ID [--yes] [--json]` 与原生 MCP `clean_run(run_id, confirm=false)` 共用服务。
 `checkpoints/`、`artifacts/` 的全部内容是固定清理范围，保留目录外壳；不新增实验 YAML 字段，
 旧 run 也可清理。数据库记录、研究项目脚本/配置及 metadata/logs/evaluation/analysis 保留。
 实验设计约定原始采集/临时中间数据在 artifacts、断点在 checkpoints，需保留的指标与报告在
@@ -229,7 +231,7 @@ run 互斥。清理后实际 checkpoint 文件不存在，查询不得再声称�
   `alive`、`stale`、`accepting_work`；SCHEDULE_BLOCKED 表示进程可接收队列但受每日窗口限制。
 - queue JSON: `{schema_version:1,scheduler,runs}`。run show JSON 返回数据库记录，加 `schema_version:1` 与 `checkpoint`。
   原始 `resources` / `allocated_gpu_ids` / `config_snapshot` 保留数据库字符串类型以兼容旧使用者；
-  `lab runs --json` 的 schema_version=1、字段及 GPU 数组保持原样，默认不截断历史。
+  `rexp runs --json` 的 schema_version=1、字段及 GPU 数组保持原样，默认不截断历史。
 - checkpoint: `{latest,can_resume,resume_blocked_reason,progress_since_checkpoint}`；latest 缺失为 null，
   存在时含 file/progress/saved_at/size/tag，不包含 payload；差值未知为 null，不代表恢复后必定成功。
   恢复还受后续调度时的环境/资源等条件约束。损坏记录/路径越界/校验失败的断点被跳过。
@@ -239,16 +241,18 @@ run 互斥。清理后实际 checkpoint 文件不存在，查询不得再声称�
 - 新结构采用整数 schema_version=1，不修改既有 platform info 的字符串版本 "0.2"。
 # Experiment setup readiness
 
-`lab doctor --json` and `lab platform info --json` include `experiment_setup`:
+`rexp doctor --json` and `rexp platform info --json` include `experiment_setup`:
 `status` (`needs_environment` or `registered`), `registered_count`,
 `environment_required`, `default_registered`, and `next_step`.
 This reports registration only; it does not certify project dependencies or GPU compatibility.
-`lab run show --json` also includes absolute `run_dir`, `log` and `results` (directory array),
+`rexp run show --json` also includes absolute `run_dir`, `log` and `results` (directory array),
 so consumers do not reconstruct remote Windows/POSIX paths locally.
 
 ## Initialization and default analysis environment
 
-Initialization reuses an existing initialized root without resetting runs. The first root is saved even under PLATFORM_ROOT; --save-default explicitly selects it when another default exists. By default, setup creates/reuses the dedicated Conda environment rexp-default and registers it as default, with Python, NumPy, PyYAML, pydantic and packaging. Existing default registrations are preserved. --skip-default-env skips environment setup; --default-conda-env selects its name. Failures keep initialized storage and can be retried. Conda discovery searches the base prefix from named environments, and base resolves via root_prefix.
+Initialization reuses an existing root and preserves runs and registered environments. `NodeConfig.environment_manager` stores kind (uv/conda/venv), manager executable and runtime_python. First-time automatic selection prefers uv, then Conda; no installed manager triggers an interactive installation choice. Non-interactive --yes falls back to venv without installing a manager; --install-manager grants explicit installation permission. An existing binding is retained unless explicitly changed.
+
+Managed interpreters live in PLATFORM_ROOT/env/NAME, including platform and default. An existing isolated platform runtime is reused; system/base installations bootstrap a private runtime and the global CLI forwards to its interpreter. `node env create` creates an isolated environment, installs lightweight runner/analysis dependencies, then registers its absolute Python path and manager. Registered environments are never overwritten. uv venv uses --seed to retain compatibility with pip-based dependency APIs. Existing Conda named environments and explicit interpreter registrations remain supported. --skip-default-env skips all environment provisioning. Failures preserve storage and do not register an unusable environment.
 
 
 ## 昇腾 NPU 兼容扩展
@@ -257,7 +261,7 @@ schema 0.2 兼容增加以下可选事实字段：
 
 - `node.accelerator_backend`：cuda / npu / null；旧节点数据库缺失时沿用 CUDA 语义。
 - `node.gpu_devices[]`：NPU 增加 `backend: npu`、`card_id`、`chip_id`；`index` 为
-  `npu-smi info -m` 的 Chip Logic ID（运行时逻辑编号），不是板卡号；`uuid` 为 null。
+  `npu-smi info -m` 的 Chip Logic ID（运行时逻辑编号），不是板卡号；`uuid` 为 null。设备名称不包含可选的 Chip Phy-ID 列。
 - `environments[]`：`torch_npu`、`npu_available`、`npu_device_count`、`npu_error`。
   新字段 null 表示未探测或旧缓存；探测完成但不可用时 `npu_available=false`。
   `cuda_available=false` 不阻止可用 NPU 环境调度。
@@ -280,10 +284,10 @@ ASCEND_VISIBLE_DEVICES 不重写。当前仅面向同构、未切分的 Linux �
 SQLite runs 新增 `run_kind TEXT NOT NULL DEFAULT 'experiment'`，既有行自动保留为普通实验。
 搜索行为由 config_snapshot.tune 驱动。搜索行 total_samples 存计划 trial 上限（无限搜索为 null）；
 config_snapshot 内的 total_samples 仍是每个 trial 的样本计划。
-`lab runs --json` / run show 增加 run_kind、progress_unit（trials/samples），schema_version 保持 1，属新增兼容字段。
+`rexp runs --json` / run show 增加 run_kind、progress_unit（trials/samples），schema_version 保持 1，属新增兼容字段。
 
-- `lab tune list --json` / MCP parameter_searches：`{schema_version:1, searches:[...]}`。
-- `lab tune show run_XXX --json` / parameter_search：搜索配置 search、total_trials、counts、
+- `rexp tune list --json` / MCP parameter_searches：`{schema_version:1, searches:[...]}`。
+- `rexp tune show run_XXX --json` / parameter_search：搜索配置 search、total_trials、counts、
   pareto_trial_ids、trials，以及 parent status、GPU 分配、environment、时间、错误/等待原因。
 - trial：trial_id、parameters、status（Ray 原生 PENDING/RUNNING/PAUSED/TERMINATED/ERROR）、
   metrics（有限数值）、history（最多最近 128 条目标指标）、visible_devices、allocated_gpu_ids、pid、error、priority、wait_reason。
@@ -305,16 +309,16 @@ config_snapshot 内的 total_samples 仍是每个 trial 的样本计划。
 `resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
 
 ```sh
-lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
-lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
-lab tune policy run_XXX --yield-to-normal --json
+rexp tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+rexp tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+rexp tune policy run_XXX --yield-to-normal --json
 ```
 
 设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
 SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
-`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+`rexp tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
 多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
-`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+`rexp queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
 
 新增字段：TuneConfig.yield_to_normal(bool=false)、ram_gb_per_trial(float>=0=1)、num_samples(-1 或 1..10000)。
 num_samples=-1 时 trial_count/total_trials 为 null；有界搜索仍限制网格乘积 <=10000。
@@ -338,7 +342,7 @@ experiment:
   # name/description/total_samples/resources 等仍按原要求填写
 ```
 
-`lab runs --search "判稳" --topic "缓存唤醒" --stage smoke --json` 按全部历史筛选，
+`rexp runs --search "判稳" --topic "缓存唤醒" --stage smoke --json` 按全部历史筛选，
 多关键词同时匹配；终端默认 30 条，JSON 默认全部。旧记录分类为空，不猜测补齐。
 Web 工作台只展示当前任务和最近 12 条结束记录，搜索覆盖全部历史；方向视图跨项目汇总，
 缺分类的旧记录统一显示未分类，仍可按说明、项目、实验名、环境和编号检索。
@@ -373,7 +377,7 @@ Web 图表提供每次尝试结果和累计最优、指标分布、参数效果�
 
 ### 尝试时间与样本进度
 
-`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`rexp tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
 `execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
 旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
 Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
@@ -386,3 +390,24 @@ trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（
 结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。
 
 `run show --json` 增加 `management: {schema_version: 1, actions: {pause,resume,cancel,clean}, process_alive}`，每个 action 含 enabled/reason；另含 scheduler 有效进程状态。能力为采样时刻的建议，实际操作重新校验。`run pause --json` 返回 run 和 `pause: {requested:true, cooperative:true}`，`run resume --json` 返回重新入队的 run 和 scheduler。
+
+CLI 0.1.66 使用 rexp；SSH 插件 registry 的路径设置为 rexpPath，值为所选节点的
+rexp/rexp.exe 绝对路径。platformRoot 与 platformPython 的意义不变。Web/API 的
+run/tune JSON 与 URL 不改名，也不将 rexp 前缀加入 plugin-run 的 args。
+
+
+硬件展示按 `accelerator_backend` 区分 GPU 与 NPU。JSON 中 `gpu_*` / `allocated_gpu_ids` 保留兼容语义，代表当前后端的加速设备。Linux 容器 CPU/RAM 取宿主资源与 cgroup v1/v2 配额的较小值，CPU 同时受进程 affinity 约束。
+
+昇腾卡数区分物理板卡（`card_id`）与运行时逻辑设备（`index`）：A3 实例的 1 张物理卡可能对应 2 个逻辑设备，每个 64 GiB HBM。配置 `gpu_count` 按逻辑设备申请；显示物理卡数不得直接使用此值。系统 RAM 与 HBM 分别统计。
+
+
+### Ray Tune 的昇腾设备约定（0.1.68）
+
+`resources.accelerator_backend: npu` 指定昇腾，`resources.gpu_count` 是搜索池逻辑设备数，
+`tune.gpus_per_trial` 是每个尝试的逻辑 NPU 数；名称保留兼容。A3 的 1 张物理卡可能提供两个逻辑设备。
+`rexp project create npu_search --template ray_tune_npu` 提供真实 NPU 运算与梯度校验示例，实验环境需有兼容的 TorchNPU/CANN 和 `rexprun[tune]`。
+控制器不预占卡；trial 在用户模块导入前领取租约，按 `ASCEND_RT_VISIBLE_DEVICES` 隔离，使用本进程可见的 `npu:0`，不写物理卡号。
+不得覆盖容器 `ASCEND_VISIBLE_DEVICES`。控制器保留宿主允许的范围，禁用 Ray 对 NPU mask 的自动覆盖；私有 Ray runtime 的 GPU/NPU 资源均为 0，实际卡归平台队列管理，不使用 `ray.get_gpu_ids()` 判断分配。
+`config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
+CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
+`tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。

@@ -7,16 +7,16 @@
 PyTorch 与 `torch_npu` 按官方兼容表安装。平台自身无需安装它们。
 
 ```bash
-lab node env add ascend --conda-env <已有的昇腾实验环境名> --description "昇腾 PyTorch 单卡计算；具体版本见环境探测"
-lab node env show ascend --refresh
-lab project create ascend_check --version v1 --template ascend_smoke
-lab submit ascend_check v1 --config <PLATFORM_ROOT>/research/ascend_check/v1/configs/smoke.yaml
-lab start
+rexp node env add ascend --conda-env <已有的昇腾实验环境名> --description "昇腾 PyTorch 单卡计算；具体版本见环境探测"
+rexp node env show ascend --refresh
+rexp project create ascend_check --version v1 --template ascend_smoke
+rexp submit ascend_check v1 --config <PLATFORM_ROOT>/research/ascend_check/v1/configs/smoke.yaml
+rexp start
 ```
 
-已运行调度器时无需再次 `lab start`。用另一终端查询 `lab runs` 和 `lab run show <run_id>`。
+已运行调度器时无需再次 `rexp start`。用另一终端查询 `rexp runs` 和 `rexp run show <run_id>`。
 `artifacts/runtime.json` 记录版本与可见设备，`artifacts/result.json` 记录数值检查结果。
-测试结束后可以 `lab stop` 停止调度器，检查 `lab status` 确认退出。
+测试结束后可以 `rexp stop` 停止调度器，检查 `rexp status` 确认退出。
 
 双卡分卡验证：在两张空闲整卡上连续提交三次同一配置，确认前两个分到不同
 `allocated_gpu_ids`，第三个等待资源后继续。此 smoke 很短，需用调度日志核对分配；

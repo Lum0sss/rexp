@@ -21,10 +21,10 @@ class TestInitialSetup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
             env = {**os.environ, "REXP_HOME": str(Path(tmp) / "home"), "PLATFORM_ROOT": str(root)}
-            command = [sys.executable, str(REPO / "lab.py"), "init", "--root", str(root), "--skip-default-env", "--yes"]
+            command = [sys.executable, "-m", "rexp", "init", "--root", str(root), "--skip-default-env", "--yes"]
             subprocess.run(command, env=env, capture_output=True, text=True, check=True)
             env.pop("PLATFORM_ROOT")
-            result = subprocess.run([sys.executable, str(REPO / "lab.py"), "doctor", "--json"],
+            result = subprocess.run([sys.executable, "-m", "rexp", "doctor", "--json"],
                                     env=env, capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(result.stdout)["platform_root"], str(root.resolve()))
             # Repeating setup preserves existing data and can explicitly save its root.

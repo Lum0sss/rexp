@@ -65,6 +65,8 @@ def platform_facts(paths: Paths) -> dict:
             "timezone": cfg.timezone,
             "auto_evaluate": cfg.auto_evaluate,
             "node_policy": {"max_gpus_per_run": node_cfg.max_gpus_per_run},
+            "environment_manager": node_cfg.environment_manager.model_dump(mode="json") if node_cfg.environment_manager else None,
+            "managed_env_directory": str(paths.root / "env"),
             "platform_runtime": platform_runtime(),
             "node": node_local.public_hardware(det),
             "default_experiment_environment": {
@@ -260,7 +262,11 @@ def cancel_run(paths: Paths, run_id: str) -> dict:
         pause_file.write_text(now_iso(), encoding="utf-8")
         result = store.get_run(run_id)
         from rexp.core.process import is_process_group_alive
-        result["cancellation"] = {"requested": True, "process_alive": is_process_group_alive(run.get("pid"))}
+        alive = is_process_group_alive(run.get("pid"))
+        if not alive:
+            store.update_run(run_id, finished_at=now_iso())
+            result = store.get_run(run_id)
+        result["cancellation"] = {"requested": True, "process_alive": alive}
         return result
     finally:
         store.close()
@@ -427,7 +433,7 @@ def _environment_info(name, env, cache, *, detail=False) -> dict:
     packages = json.loads(cache["packages"]) if cache.get("packages") is not None else None
     normalized = {canonicalize_name(k): v for k, v in (packages or {}).items()}
     info = {
-        "name": name, "conda_env": env.conda_env,
+        "name": name, "conda_env": env.conda_env, "manager": env.manager,
         "python": cache.get("python") or env.python,
         "python_version": cache.get("python_version"),
         "torch": cache.get("torch"), "cuda": cache.get("cuda"),
@@ -522,7 +528,7 @@ def experiment_setup(environments: list[dict]) -> dict:
         "environment_required": not bool(names),
         "default_registered": "default" in names,
         "next_step": ("Check project dependencies in the selected experiment environment."
-                      if names else "Register an experiment environment with lab node env add <name> --conda-env <env>."),
+                      if names else "Register an experiment environment with rexp node env add <name> --conda-env <env>."),
     }
 
 
@@ -530,10 +536,12 @@ def doctor_info(paths: Optional[Paths] = None) -> dict:
     import shutil as _shutil
 
     from rexp.core.conda import find_conda_exe
+    from rexp.server.environments import find_uv_exe
     conda = find_conda_exe()
     info = {
         "platform_runtime": platform_runtime(),
         "conda_executable": conda,
+        "uv_executable": find_uv_exe(),
         "node": node_local.public_hardware(node_local.detect_local_node("")),
         "platform_root": str(paths.root) if paths else None,
         "environments": [],
@@ -543,6 +551,8 @@ def doctor_info(paths: Optional[Paths] = None) -> dict:
         cfg = load_platform_config(paths)
         node_cfg = load_nodes_config(paths)
         info["node_id"] = cfg.node_id
+        info["environment_manager"] = node_cfg.environment_manager.model_dump(mode="json") if node_cfg.environment_manager else None
+        info["managed_env_directory"] = str(paths.root / "env")
         info["default_experiment_environment"] = {
             "name": "default",
             "registered": "default" in node_cfg.environments,
@@ -594,7 +604,7 @@ def skill_catalog() -> dict:
 def read_skill(name: str) -> dict:
     content = list_skills().get(name)
     if content is None:
-        raise ValueError(f"Unknown skill '{name}'; use lab skills list")
+        raise ValueError(f"Unknown skill '{name}'; use rexp skills list")
     item = next(item for item in skill_catalog()["skills"] if item["name"] == name)
     return {"schema_version": 1, "platform_version": __version__, **item, "content": content}
 

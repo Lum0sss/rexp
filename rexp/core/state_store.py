@@ -130,6 +130,8 @@ class StateStore:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN gpu_devices TEXT")
             if "accelerator_backend" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN accelerator_backend TEXT")
+            if "accelerator_probe_error" not in cols:
+                self._conn.execute("ALTER TABLE nodes ADD COLUMN accelerator_probe_error TEXT")
             run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
             for column, definition in (("queue_order", "INTEGER"), ("tune_yield", "INTEGER")):
                 if column not in run_cols:

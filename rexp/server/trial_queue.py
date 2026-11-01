@@ -1,4 +1,4 @@
-"""Platform resource leases for Ray function trials; Ray never owns physical GPUs."""
+"""Platform resource leases for Ray function trials; Ray never owns physical GPU/NPU devices."""
 from __future__ import annotations
 
 import json
@@ -32,16 +32,18 @@ def trial_allocation(root, run_id, trial_id, controller_pid, experiment):
                 raise RuntimeError('Trial allocation was released before execution')
             time.sleep(.2)
         devices = json.loads(lease['allocated_gpu_ids'] or '[]')
-        # This happens before importing user code, torch or another GPU runtime.
+        # This happens before importing user code, torch or another accelerator runtime.
         from rexp.core.config import load_nodes_config
         from rexp.core.accelerators import runner_device_environment
         node = store.get_node(load_nodes_config(Paths(root)).node_id) or {}
         masked = runner_device_environment(node, devices, dict(os.environ))
-        os.environ['CUDA_VISIBLE_DEVICES'] = masked['CUDA_VISIBLE_DEVICES']
+        for key in ("CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "REXP_ACCELERATOR_BACKEND"):
+            if key in masked:
+                os.environ[key] = masked[key]
         os.environ['OMP_NUM_THREADS'] = str(tune['cpus_per_trial'])
         yield devices
     finally:
-        # A returned function can still own a live CUDA context. Keep its lease
+        # A returned function can still own a live device context. Keep its lease
         # until Ray destroys this non-reused actor and its process has exited.
         store.update_trial_lease(lease_id, status='RELEASING')
         store.close()

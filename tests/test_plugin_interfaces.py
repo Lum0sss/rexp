@@ -22,7 +22,7 @@ class TestPluginInterfaces(PlatformTestCase):
     def test_skills_need_no_initialized_root_and_match_native_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "REXP_HOME": tmp, "PLATFORM_ROOT": str(Path(tmp) / "not-initialized")}
-            result = subprocess.run([sys.executable, str(REPO / "lab.py"), "skills", "list", "--json"],
+            result = subprocess.run([sys.executable, "-m", "rexp", "skills", "list", "--json"],
                                     cwd=REPO, env=env, capture_output=True, text=True, check=True)
         catalog = json.loads(result.stdout)
         self.assertEqual(catalog, services.skill_catalog())

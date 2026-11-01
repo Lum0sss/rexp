@@ -51,7 +51,7 @@ class PlatformTestCase(unittest.TestCase):
 
     # ---- CLI ---------------------------------------------------------
     def run_cli(self, *args, root=None, timeout=180, check=True):
-        cmd = [sys.executable, str(REPO / "lab.py"), *args]
+        cmd = [sys.executable, "-m", "rexp", *args]
         env = {**os.environ, "PLATFORM_ROOT": str(root or self.root)}
         env.setdefault("REXP_HOME", str(Path(self._tmp.name) / "user-config"))
         r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=timeout)

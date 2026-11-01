@@ -1,4 +1,4 @@
-"""Locate Conda even when lab runs in an unactivated named environment."""
+"""Locate Conda even when rexp runs in an unactivated named environment."""
 from __future__ import annotations
 
 import json

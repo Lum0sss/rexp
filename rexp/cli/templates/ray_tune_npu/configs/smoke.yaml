@@ -1,0 +1,29 @@
+experiment:
+  name: ascend_ray_tune_smoke
+  description: 在昇腾逻辑设备上搜索二次函数最优点，验证并发、梯度与结果记录。
+  research_topic: 昇腾参数搜索示例
+  study: NPU 隔离与调参
+  stage: smoke
+  environment: ascend
+  total_samples: 6
+  seed: 42
+  resources:
+    accelerator_backend: npu
+    gpu_count: 2
+    cpu_cores: 2
+    ram_gb: 4
+  tune:
+    parameter_labels: {x: 自变量}
+    trial_description: "在昇腾上验证自变量 x={x} 的目标值与梯度"
+    num_samples: 1
+    yield_to_normal: true
+    ram_gb_per_trial: 2
+    max_concurrent_trials: 2
+    gpus_per_trial: 1
+    cpus_per_trial: 1
+    metrics: {score: max}
+    metric_labels: {score: 评分}
+    search_algorithm: random
+    scheduler: fifo
+    space:
+      x: {type: grid, values: [0, 1, 2, 3]}

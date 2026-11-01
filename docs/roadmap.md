@@ -10,12 +10,12 @@
 
 - platform 保持通用性，保留 CLI 与原生 MCP 两种入口。通过 SSH MCP 操作时沿用
   SSH 执行 CLI；其他接入方可使用原生 MCP，不因当前 SSH 接入而删除它。
-- 新增 `lab skills list/show` CLI 入口。与原生 MCP 的 `skills`
+- 新增 `rexp skills list/show` CLI 入口。与原生 MCP 的 `skills`
   工具共用读取逻辑和同一份随包发布的 skill，不分别维护内容；获取实际安装版本
   对应的说明。CLI 和 MCP 已共用服务层读取。
 - CLI 帮助、参数解释和程序生成的提示统一使用英文；实验描述等用户内容不因此翻译，
   Agent 的 skill 和默认中文实验描述沿用现有约定。
-- 不预设 SSH MCP 必须改用远端 `lab mcp`。当前插件使用 SSH CLI，文件走 SFTP。
+- 不预设 SSH MCP 必须改用远端 `rexp mcp`。当前插件使用 SSH CLI，文件走 SFTP。
 
 ### 改进清单
 
@@ -41,11 +41,11 @@
 - [x] Model / Dataset / Evaluation 适配器与项目内脚本
 - [x] Git provenance（platform_git_commit / config snapshot / environment）
 - [x] Experiment Authoring Skill（skills/experiment-authoring/SKILL.md）
-- [x] 平台事实接口 `lab platform info --json`（稳定 schema；Handfree 插件据此核对根目录）
+- [x] 平台事实接口 `rexp platform info --json`（稳定 schema；Handfree 插件据此核对根目录）
 - [x] 服务端代码分层：`rexp/server`、`rexp/core`（共享）
 - [x] 服务层 `rexp.server.services`（CLI 与本机 MCP 共用）
 - [x] SSH MCP 分支移除旧 HTTP 监听命令及其 host/port 配置
-- [x] 服务端原生 MCP（`lab mcp`）；Handfree SSH MCP 插件承担跨主机控制和文件传输
+- [x] 服务端原生 MCP（`rexp mcp`）；Handfree SSH MCP 插件承担跨主机控制和文件传输
 - [x] Toy Experiment 模板 + DLM KV Staleness Demo 模板
 - [x] 测试：submit / queue / start / run / checkpoint / kill / recover / resume / stop /
       restart / schedule block / auto pause / retry / target_node / resource mismatch /

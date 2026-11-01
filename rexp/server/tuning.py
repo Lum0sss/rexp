@@ -93,6 +93,11 @@ def search_details(paths, run_id, *, include_trials=True):
     enabled = bool(run['tune_yield']) if run.get('tune_yield') is not None else data['search'].get('yield_to_normal', False)
     data['search']['yield_to_normal'] = enabled
     data['trial_priority'] = int(enabled)
+    from rexp.core.process import is_process_group_alive, is_process_alive
+    parent_exited = not is_process_group_alive(run.get("pid")) and not any(is_process_alive(l["pid"]) or is_process_group_alive(l["pid"]) for l in leases)
+    parent_terminal = run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}
+    inactive_status = "CANCELLED" if run["status"] == "CANCELLED" else "ERROR" if run["status"] in {"COMPLETED", "FAILED"} else "PAUSED"
+    stopped = parent_exited and (parent_terminal or run["status"] in {"PAUSED", "RECOVERABLE"})
     active_devices = set()
     if include_trials:
         planned_samples = ExperimentConfig.from_yaml_text(run['config_snapshot']).total_samples
@@ -104,17 +109,25 @@ def search_details(paths, run_id, *, include_trials=True):
             if lease and row['status'] not in {'TERMINATED', 'ERROR', 'PAUSED'}:
                 row['status'] = 'PENDING' if lease['status'] == 'REQUESTED' else 'RUNNING'
                 row['wait_reason'] = lease['wait_reason']
-            if lease and lease['status'] == 'GRANTED':
+            if stopped and row["status"] not in {"TERMINATED", "ERROR", "CANCELLED"} and not (lease and is_process_alive(lease["pid"])):
+                row["status"] = inactive_status
+                row["finished_at"] = run.get("finished_at") or row.get("finished_at")
+                row["wait_reason"] = run.get("wait_reason")
+            if lease and lease['status'] == 'GRANTED' and not stopped:
                 row['allocated_gpu_ids'] = json.loads(lease['allocated_gpu_ids'] or '[]')
         data['trials'] = sorted_trials(data['trials'], data['search']['metrics'], data['pareto_trial_ids'])
         data['counts'] = {status: sum(r['status'] == status for r in data['trials'])
-                          for status in ('PENDING', 'RUNNING', 'PAUSED', 'TERMINATED', 'ERROR')}
+                          for status in ('PENDING', 'RUNNING', 'PAUSED', 'TERMINATED', 'ERROR', 'CANCELLED')}
     else:
-        waiting = sum(l['status'] == 'REQUESTED' for l in leases)
+        if stopped:
+            remaining = sum(data["counts"].pop(k, 0) for k in ("RUNNING", "PENDING"))
+            data["counts"]["RUNNING"] = data["counts"]["PENDING"] = 0
+            data["counts"][inactive_status] = data["counts"].get(inactive_status, 0) + remaining
+        waiting = 0 if stopped else sum(l['status'] == 'REQUESTED' for l in leases)
         data['counts']['RUNNING'] = max(0, data['counts'].get('RUNNING', 0) - waiting)
         data['counts']['PENDING'] = data['counts'].get('PENDING', 0) + waiting
     for lease in leases:
-        if lease['status'] in {'GRANTED', 'RELEASING'}:
+        if lease['status'] in {'GRANTED', 'RELEASING'} and not stopped:
             active_devices.update(json.loads(lease['allocated_gpu_ids'] or '[]'))
     return {**data, "status": run["status"], "project": run["project"], "version": run["version"],
             "allocated_gpu_ids": sorted(active_devices),
@@ -138,7 +151,7 @@ def search_list(paths):
             results.append({"run_id": run["run_id"], "description": run.get("description"),
                             "status": run["status"], "error_message": f"Search snapshot unavailable: {exc}",
                             "counts": {}, "total_trials": run.get("total_samples"), "search": None})
-    return {"schema_version": 1, "searches": results}
+    return {"schema_version": 1, "accelerator_backends": ["cpu", "cuda", "npu"], "searches": results}
 
 
 def set_search_policy(paths, run_id, enabled):
@@ -246,13 +259,15 @@ def _trial_entry(parameters, *, entry_file, run_dir, experiment, root, run_id, c
     with trial_allocation(root, run_id, trial_id, controller_pid, experiment) as devices:
         artifacts = Path(run_dir) / 'artifacts/tune' / trial_id
         artifacts.mkdir(parents=True, exist_ok=True)
-        write_json(artifacts / 'runtime.json', {'visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES', ''), 'allocated_gpu_ids': devices, 'pid': os.getpid(), 'execution_started_at': now_iso()})
+        backend = os.environ.get('REXP_ACCELERATOR_BACKEND', 'cuda')
+        visible = os.environ.get('ASCEND_RT_VISIBLE_DEVICES' if backend == 'npu' else 'CUDA_VISIBLE_DEVICES', '')
+        write_json(artifacts / 'runtime.json', {'accelerator_backend': backend if devices else 'cpu', 'visible_devices': visible, 'allocated_gpu_ids': devices, 'pid': os.getpid(), 'execution_started_at': now_iso()})
         spec = importlib.util.spec_from_file_location('rexp_tune_trainable', entry_file)
         module = importlib.util.module_from_spec(spec)
         sys.path.insert(0, str(Path(entry_file).parent))
         sys.path.insert(0, str(Path(entry_file).parent.parent))
         spec.loader.exec_module(module)
-        config = {**parameters, '_rexp': {'artifact_dir': str(artifacts), 'trial_id': trial_id, 'experiment': experiment}}
+        config = {**parameters, '_rexp': {'artifact_dir': str(artifacts), 'trial_id': trial_id, 'experiment': experiment, 'accelerator_backend': backend if devices else 'cpu', 'allocated_device_ids': devices}}
         result = module.trainable(config)
         if result is not None:
             tune.report(result)
@@ -279,7 +294,7 @@ class TuneExperiment:
             from ray import tune
             from ray.tune import Callback
         except ImportError as exc:
-            raise RuntimeError("Install rexp-server[tune] in the selected experiment environment; platform Python does not need Ray") from exc
+            raise RuntimeError("Install rexprun[tune] in the selected experiment environment; platform Python does not need Ray") from exc
         cfg = self.config.tune
         if ray.is_initialized():
             raise RuntimeError("A search must own a private Ray runtime, not attach to an existing cluster")
@@ -346,7 +361,7 @@ class TuneExperiment:
         try:
             # Logical Ray slots only. Real CPU/RAM/GPU admission is through the
             # platform queue before user code runs; actor reuse stays disabled.
-            ray.init(address="local", num_cpus=cfg.max_concurrent_trials * cfg.cpus_per_trial, num_gpus=0,
+            ray.init(address="local", num_cpus=cfg.max_concurrent_trials * cfg.cpus_per_trial, num_gpus=0, resources={"NPU": 0},
                      include_dashboard=False, _node_ip_address="127.0.0.1", _temp_dir=runtime_path,
                      object_store_memory=80 * 1024 * 1024, log_to_driver=False)
             trainable = tune.with_resources(tune.with_parameters(
@@ -376,7 +391,7 @@ class TuneExperiment:
                                            sampler=optuna.samplers.TPESampler(seed=self.config.seed))
                 else:
                     from ray.tune.search.basic_variant import BasicVariantGenerator
-                    searcher = BasicVariantGenerator(random_state=self.config.seed)
+                    searcher = BasicVariantGenerator(random_state=self.config.seed, max_concurrent=cfg.max_concurrent_trials)
                 scheduler = None
                 if cfg.scheduler == "asha":
                     from ray.tune.schedulers import ASHAScheduler
@@ -385,7 +400,7 @@ class TuneExperiment:
                 tuner = tune.Tuner(trainable, param_space=space,
                     tune_config=tune.TuneConfig(metric=keys[0] if len(keys) == 1 else None,
                         mode=modes[0] if len(keys) == 1 else None, search_alg=searcher, scheduler=scheduler,
-                        num_samples=cfg.num_samples, max_concurrent_trials=cfg.max_concurrent_trials, reuse_actors=False,
+                        num_samples=cfg.num_samples, max_concurrent_trials=cfg.max_concurrent_trials if cfg.search_algorithm == "optuna" else None, reuse_actors=False,
                         time_budget_s=cfg.time_budget_seconds),
                     run_config=tune.RunConfig(name="search", storage_path=str(storage), callbacks=[monitor], verbose=0,
                         failure_config=tune.FailureConfig(max_failures=cfg.max_failures),
@@ -402,7 +417,7 @@ class TuneExperiment:
             # serialize model tensors. Trial restoration follows Ray checkpoints.
             ctx.checkpoint(progress, {"engine": "ray", "experiment": "ray/search"}, tag="search")
             if snapshot.data["counts"].get("ERROR"):
-                raise RuntimeError(f"Search ended with {snapshot.data['counts']['ERROR']} failed trial(s); see lab tune show")
+                raise RuntimeError(f"Search ended with {snapshot.data['counts']['ERROR']} failed trial(s); see rexp tune show")
         finally:
             ray.shutdown()
             if short_dir:

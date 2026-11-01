@@ -175,3 +175,43 @@ class TestTrialQueue(PlatformTestCase):
         self.assertEqual([r['trial_id'] for r in sorted_trials(rows, {'score':'max'})], ['2','0','1'])
         self.assertEqual([r['trial_id'] for r in sorted_trials(rows, {'score':'min'})], ['0','2','1'])
         self.assertEqual([r['trial_id'] for r in sorted_trials(rows, {'score':'max','cost':'min'}, ['0'])], ['0','2','1'])
+
+
+class TestNpuTrialQueue(TestTrialQueue):
+    """Run priority/FIFO/affinity/lease tests against the NPU backend too."""
+    def setUp(self):
+        super().setUp()
+        self.db.upsert_node(node_id=self.node.node_id, accelerator_backend='npu',
+                            gpu_devices=json.dumps([{'index': i, 'memory_mb': 65536,
+                              'backend': 'npu', 'card_id': 1, 'chip_id': i} for i in (0, 1)]))
+        self.db.set_env_cache('default', python=sys.executable, cuda_available=0,
+                              npu_available=1, npu_device_count=2)
+
+    def test_worker_receives_npu_lease_before_user_import_and_releases_after_exit(self):
+        from rexp.core.accelerators import search_controller_environment
+        script = '''import json, os, sys
+from rexp.server.trial_queue import trial_allocation
+experiment = json.loads(sys.argv[2])
+with trial_allocation(sys.argv[1], sys.argv[3], 'worker', int(sys.argv[4]), experiment) as devices:
+ print(json.dumps({'allocated': devices, 'mask': os.environ['ASCEND_RT_VISIBLE_DEVICES'],
+                   'cuda': os.environ['CUDA_VISIBLE_DEVICES'], 'container': os.environ['ASCEND_VISIBLE_DEVICES'],
+                   'backend': os.environ['REXP_ACCELERATOR_BACKEND']}), flush=True)
+'''
+        env = search_controller_environment({'accelerator_backend': 'npu'},
+                {**os.environ, 'ASCEND_RT_VISIBLE_DEVICES': '0,1', 'ASCEND_VISIBLE_DEVICES': '2,3'})
+        config = ExperimentConfig.from_yaml_text(self.db.get_run(self.search)['config_snapshot']).model_dump(mode='json')
+        process = subprocess.Popen([sys.executable, '-c', script, str(self.root), json.dumps(config), self.search, str(os.getpid())], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            import time
+            deadline = time.monotonic() + 10
+            while not self.db.trial_leases(self.search) and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.dispatch()
+            out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, err)
+            self.assertEqual(json.loads(out), {'allocated': [0], 'mask': '0', 'cuda': '', 'container': '2,3', 'backend': 'npu'})
+            self.scheduler._release_finished_allocations()
+            self.assertEqual(self.db.trial_leases(self.search), [])
+        finally:
+            if process.poll() is None:
+                process.kill(); process.wait(10)

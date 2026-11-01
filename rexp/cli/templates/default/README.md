@@ -51,11 +51,11 @@
 ## 使用
 
 ```bash
-lab submit {{project}} {{version}} --config configs/smoke.yaml
-lab start
-lab status
-lab run eval <run_id>
-lab run analyze <run_id>
+rexp submit {{project}} {{version}} --config <PLATFORM_ROOT>/research/{{project}}/{{version}}/configs/smoke.yaml
+rexp start
+rexp status
+rexp run eval <run_id>
+rexp run analyze <run_id>
 ```
 
 Smoke Test 通过后再跑 `configs/full.yaml`。

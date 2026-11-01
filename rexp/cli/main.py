@@ -1,4 +1,4 @@
-"""REXP CLI: `lab <command>`. Thin layer over Application Service logic."""
+"""REXP CLI: `rexp <command>`. Thin layer over Application Service logic."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 
-node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and GPU limits.", no_args_is_help=True)
+node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and accelerator limits.", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
 node_app.add_typer(env_app, name="env")
 app.add_typer(node_app, name="node")
@@ -60,7 +60,7 @@ app.add_typer(dataset_app, name="dataset")
 
 run_app = typer.Typer(help="Run management: show / logs / pause / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
-tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / policy. Submit with lab submit.", no_args_is_help=True)
+tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / policy. Submit with rexp submit.", no_args_is_help=True)
 app.add_typer(tune_app, name="tune")
 
 
@@ -176,7 +176,7 @@ def _paths(root: Optional[str] = None) -> Paths:
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")
         console.print(
-            "First initialize a platform root: `lab init --root <directory>`"
+            "First initialize a platform root: `rexp init --root <directory>`"
         )
         raise typer.Exit(1)
 
@@ -187,7 +187,7 @@ def _store(paths: Paths) -> StateStore:
 
 def _require_initialized(paths: Paths) -> None:
     if not paths.platform_config().exists():
-        console.print("[red]Platform not initialized. Run `lab init --root <directory>` first.[/red]")
+        console.print("[red]Platform not initialized. Run `rexp init --root <directory>` first.[/red]")
         raise typer.Exit(1)
 
 
@@ -272,6 +272,11 @@ def _gpu_summary(node: dict) -> str:
     if isinstance(devices, list) and devices:
         names = Counter(str(device.get("name") or "unknown") for device in devices if isinstance(device, dict))
         if names:
+            if node.get("accelerator_backend") == "npu":
+                cards = {d["card_id"] for d in devices if isinstance(d, dict) and d.get("card_id") is not None}
+                models = ", ".join(names)
+                if cards and all(isinstance(d, dict) and d.get("card_id") is not None for d in devices):
+                    return f"{len(cards)} physical card(s), {len(devices)} logical devices ({models})"
             if len(names) == 1:
                 name, count = next(iter(names.items()))
                 return f"{count} × {name}"
@@ -279,7 +284,7 @@ def _gpu_summary(node: dict) -> str:
             return f"{sum(names.values())} {_accelerator_label(node)}s ({models})"
     count = node.get("gpu_count") or 0
     if not count:
-        return "none"
+        return "probe failed; run rexp doctor" if node.get("accelerator_probe_error") else "none"
     name = node.get("gpu_name") or "unknown model"
     return f"{count} × {name}"
 
@@ -311,7 +316,7 @@ def platform_info(
     _print_daily_run_window(facts["schedule"])
     _print_environment_report(facts["environments"])
     _print_default_env_note(facts.get("default_experiment_environment"))
-    console.print("Tip: agents should use `lab platform info --json` before designing experiments.")
+    console.print("Tip: agents should use `rexp platform info --json` before designing experiments.")
 
 
 def _print_daily_run_window(schedule: dict, *, show_scheduler_hint: bool = False) -> None:
@@ -324,19 +329,19 @@ def _print_daily_run_window(schedule: dict, *, show_scheduler_hint: bool = False
     console.print(f"Daily cutoff: {cutoff or 'not set'}; timezone: {schedule['timezone']}", markup=False)
     console.print(f"Pause request: {schedule['pause_before_minutes']} minutes before cutoff")
     if show_scheduler_hint:
-        console.print("Scheduler: use `lab start`, `lab stop` and `lab status` to manage execution.")
+        console.print("Scheduler: use `rexp start`, `rexp stop` and `rexp status` to manage execution.")
 
 
 
 def _environment_table(environments: list[dict]) -> Table:
     table = Table(title="Experiment environments (selected per run)")
-    for col in ("Name", "Conda env", "Python", "PyTorch", "Accelerators"):
+    for col in ("Name", "Manager / source", "Python", "PyTorch", "Accelerators"):
         table.add_column(col)
     for env in environments:
         available = env.get("cuda_available")
         table.add_row(
             env["name"],
-            env.get("conda_env") or "",
+            (f"conda: {env['conda_env']}" if env.get("conda_env") else env.get("manager") or "external"),
             env.get("python_version") or "unknown",
             env.get("torch") or ("unknown" if available is None else "unavailable"),
             (f"CUDA {env.get('cuda') or '—'}: " + ("unknown" if available is None else "yes" if available else "no")
@@ -350,7 +355,7 @@ def _print_environment_report(environments: list[dict]) -> None:
     console.print(_environment_table(environments))
     if not environments:
         console.print("[yellow]Experiment setup incomplete: no experiment environment registered. "
-                      "Use `lab node env add <name> --conda-env <env>`. "
+                      "Use `rexp node env add <name> --conda-env <env>`. "
                       "Prefer a Conda environment separate from the platform runtime.[/yellow]")
     for env in environments:
         console.print(f"  {env['name']} interpreter: {env.get('python') or 'unresolved'}")
@@ -380,8 +385,9 @@ def init(
     root: Optional[str] = typer.Option(None, "--root", "-r", help="Platform root directory"),
     node_id: Optional[str] = typer.Option(None, "--node-id", help="Node id (default: hostname)"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Use defaults, never prompt"),
-    skip_default_env: bool = typer.Option(False, "--skip-default-env", help="Initialize storage only; do not create/register the default Conda analysis environment"),
-    default_conda_env: str = typer.Option("rexp-default", "--default-conda-env", help="Dedicated Conda environment for default CPU analysis scripts"),
+    skip_default_env: bool = typer.Option(False, "--skip-default-env", help="Initialize storage only; skip runtime and experiment environment setup"),
+    env_manager: str = typer.Option("auto", "--env-manager", help="Environment manager: auto (uv, then conda, then venv), uv, conda or venv"),
+    install_manager: Optional[str] = typer.Option(None, "--install-manager", help="Explicitly allow installing uv or conda if missing"),
     save_default: bool = typer.Option(False, "--save-default", help="Save this root for ordinary terminal commands even when PLATFORM_ROOT is set"),
 ):
     """Initialize a new platform root."""
@@ -446,18 +452,49 @@ def init(
     console.print(f"Node id: {cfg.node_id}")
     if not skip_default_env:
         from rexp.server.setup import setup_default_environment
-        console.print(f"Preparing default experiment environment (Conda: {default_conda_env})...")
+        from rexp.server import environments as env_setup
         try:
-            result = setup_default_environment(paths, default_conda_env)
+            node = load_nodes_config(paths)
+            available = env_setup.available_managers()
+            if install_manager and install_manager not in {"uv", "conda"}:
+                raise ValueError("--install-manager must be uv or conda.")
+            if install_manager and env_manager not in {"auto", install_manager}:
+                raise ValueError("--env-manager and --install-manager must select the same manager.")
+            choice = install_manager
+            if (env_manager == "auto" and not node.environment_manager and not any(available.values())
+                    and not install_manager and not yes and sys.stdin.isatty()):
+                choice = typer.prompt("No Conda or uv found. Install a manager? [uv/conda/venv (decline installation)]", default="uv").strip().lower()
+                if choice in {"n", "no", "不", "否", "不安装"}:
+                    choice = "venv"
+                if choice not in {"uv", "conda", "venv"}:
+                    raise ValueError("Choose uv, conda or venv.")
+            if not yes and not sys.stdin.isatty() and env_manager == "auto" and not node.environment_manager and not any(available.values()) and not choice:
+                raise ValueError("No Conda or uv found. Ask the user, then use --install-manager uv|conda or --env-manager venv; --yes uses venv without installing a manager.")
+            if choice in {"uv", "conda"} and not available.get(choice):
+                console.print(f"Installing {choice} inside {paths.internal_dir()}...")
+                available[choice] = env_setup.install_manager(paths, choice)
+            manager = env_setup.select_manager(available, choice or env_manager, node.environment_manager)
+            console.print(f"Environment manager: {manager.kind} ({manager.executable or sys.executable})")
+            env_setup.prepare_runtime(paths, manager)
+            node.environment_manager = manager
+            save_nodes_config(paths, node)
+            command = env_setup.register_command(manager.runtime_python)
+            console.print(f"Global command: {command['path']}")
+            if command.get("new_terminal_required"):
+                console.print("Open a new terminal to load the updated PATH; the absolute command above works now.")
+            console.print(f"Platform runtime: {manager.runtime_python}")
+            console.print(f"Managed experiment directory: {paths.root / 'env'}")
+            console.print("Preparing default experiment environment...")
+            result = setup_default_environment(paths)
         except (RuntimeError, ValueError, OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
-            console.print(f"[red]Experiment environment setup incomplete: {exc}[/red]", markup=False)
+            console.print(f"Experiment environment setup incomplete: {exc}", markup=False)
             console.print("Storage is initialized. Fix the cause and rerun the same init command; existing data is preserved.")
             raise typer.Exit(1)
         console.print(f"Default experiment environment registered: {result.get('python') or 'existing default'}")
     if not load_nodes_config(paths).environments:
         console.print("[yellow]Experiment setup incomplete: no experiment environment registered.[/yellow]")
-        console.print("Next: inspect `conda env list --json`, then register a compatible environment with "
-                      "`lab node env add <name> --conda-env <env> --description <purpose>`. "
+        console.print("Next: run `rexp init` to configure environments, or register an existing interpreter with "
+                      "`rexp node env add <name> --python <path> --description <purpose>`. "
                       "Prefer a different environment from the platform runtime. No scheduler has been started.")
 
 
@@ -480,9 +517,12 @@ def doctor(json_output: bool = typer.Option(False, "--json")):
     for item, value in (
         ("Python", runtime["python_version"]),
         ("Executable", runtime["python_executable"]),
-        ("Platform root", info["platform_root"] or "not set; run `lab init --root <dir>`"),
+        ("Platform root", info["platform_root"] or "not set; run `rexp init --root <dir>`"),
         ("Node id", info.get("node_id") or "not initialized"),
         ("Conda CLI", info["conda_executable"] or "not found"),
+        ("uv CLI", info.get("uv_executable") or "not found"),
+        ("Environment manager", (info.get("environment_manager") or {}).get("kind", "not configured; run rexp init")),
+        ("Managed environment directory", info.get("managed_env_directory") or "not configured"),
     ):
         table.add_row(item, value)
     console.print(table)
@@ -500,6 +540,8 @@ def doctor(json_output: bool = typer.Option(False, "--json")):
     ):
         table.add_row(item, str(value))
     console.print(table)
+    if hardware.get("accelerator_probe_error"):
+        console.print(f"Accelerator probe failed: {hardware['accelerator_probe_error']}", markup=False)
     _print_environment_report(info["environments"])
     _print_default_env_note(info.get("default_experiment_environment"))
 
@@ -525,13 +567,13 @@ def start():
         console.print("Previous scheduler is no longer running; recovering its state.")
         state = store.get_platform_status() or {}
     if state.get("status") in ("RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"):
-        console.print(f"[red]Platform already running ({state.get('status')}). Use `lab stop` first.[/red]")
+        console.print(f"[red]Platform already running ({state.get('status')}). Use `rexp stop` first.[/red]")
         raise typer.Exit(1)
     from rexp.server.scheduler import Scheduler
 
     sched = Scheduler(paths, store)
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
-    console.print("Startup recovery: PAUSED/RECOVERABLE runs with valid checkpoints are requeued and assigned available GPUs.")
+    console.print("Startup recovery: PAUSED/RECOVERABLE runs with valid checkpoints are requeued and assigned available accelerators.")
     try:
         sched.run_forever()
     except KeyboardInterrupt:
@@ -580,7 +622,7 @@ def stop():
             console.print("[green]Platform stopped.[/green]")
             return
         time.sleep(1.0)
-    console.print("[yellow]Timed out waiting for platform to stop; check `lab status`.[/yellow]")
+    console.print("[yellow]Timed out waiting for platform to stop; check `rexp status`.[/yellow]")
     raise typer.Exit(1)
 
 
@@ -604,7 +646,7 @@ def status(json_output: bool = typer.Option(False, "--json")):
     counts = info["runs_by_status"]
     console.print("Runs by status: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"))
     if not scheduler["accepting_work"] and any(counts.get(s.value, 0) for s in QUEUED_STATUSES):
-        console.print("[yellow]Scheduler is not running; queued runs need `lab start` in a persistent session.[/yellow]")
+        console.print("[yellow]Scheduler is not running; queued runs need `rexp start` in a persistent session.[/yellow]")
 
 
 @node_app.command("info")
@@ -622,8 +664,27 @@ def node_info(json_output: bool = typer.Option(False, "--json")):
     for k, v in det.items():
         if k == "node_id":
             continue
-        table.add_row(k, str(v))
+        display_key = {"gpu_count": "npu_logical_device_count", "gpu_vram_mb": "npu_hbm_mb_per_device"}.get(k, k.replace("gpu_", "npu_", 1)) if det.get("accelerator_backend") == "npu" and k.startswith("gpu_") else k
+        table.add_row(display_key, str(v))
     console.print(table)
+
+
+@env_app.command("create")
+def node_env_create(
+    name: str,
+    description: str = typer.Option(..., "--description", help="Purpose, suitable workloads and known restrictions"),
+    python: Optional[str] = typer.Option(None, "--python", help="Python version (uv/conda) or installed executable (uv/venv)"),
+):
+    """Create and register an isolated experiment environment using the bound manager."""
+    paths = _paths()
+    _require_initialized(paths)
+    from rexp.server.environments import create_environment
+    try:
+        result = create_environment(paths, name, description, python)
+    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        console.print(f"Environment setup failed: {exc}", markup=False)
+        raise typer.Exit(1)
+    console.print(f"Environment '{name}' created and registered: {result['python']}", markup=False)
 
 
 @env_app.command("add")
@@ -668,7 +729,7 @@ def node_env_add(
     store.delete_env_cache(name)
     store.close()
     if not description:
-        console.print("[yellow]No environment description. Add its purpose and restrictions with `lab node env update NAME --description TEXT`.[/yellow]")
+        console.print("[yellow]No environment description. Add its purpose and restrictions with `rexp node env update NAME --description TEXT`.[/yellow]")
 
 
 @env_app.command("list")
@@ -760,7 +821,7 @@ def node_env_install_deps(
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    console.print(f"Dependencies installed into {result['python']}. Use `lab node env show {name} --refresh` to verify.", markup=False)
+    console.print(f"Dependencies installed into {result['python']}. Use `rexp node env show {name} --refresh` to verify.", markup=False)
 
 
 @node_app.command("schedule-set")
@@ -770,7 +831,7 @@ def node_schedule_set(
     timezone: Optional[str] = typer.Option(None, "--timezone", help="IANA timezone for the daily cutoff"),
     pause_before_minutes: Optional[int] = typer.Option(None, "--pause-before-minutes", min=0, help="Minutes before the cutoff to request a pause"),
 ):
-    """Show/set the daily cutoff. Use lab start for the scheduler. No arguments: read only."""
+    """Show/set the daily cutoff. Use rexp start for the scheduler. No arguments: read only."""
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -787,7 +848,7 @@ def node_gpu_limit(
     max_per_run: Optional[int] = typer.Option(None, "--max-per-run", min=1),
     unlimited: bool = typer.Option(False, "--unlimited"),
 ):
-    """Limit GPUs per ordinary run or per Ray Tune trial."""
+    """Limit accelerators per ordinary run or per Ray Tune trial (legacy command name)."""
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -795,7 +856,8 @@ def node_gpu_limit(
     except ValueError as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
-    console.print(f"Maximum GPUs per ordinary run / Ray Tune trial: {current if current is not None else 'unlimited'}")
+    label = _accelerator_label(service_node_info(paths))
+    console.print(f"Maximum {label}s per ordinary run / Ray Tune trial: {current if current is not None else 'unlimited'}")
 
 
 @project_app.command("create")
@@ -813,7 +875,7 @@ def project_create(
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
     console.print(f"Project created: {created['path']}", markup=False)
-    console.print("Edit configs/*.yaml, then `lab submit ...`")
+    console.print("Edit configs/*.yaml, then `rexp submit ...`")
 
 
 @project_app.command("list")
@@ -831,7 +893,7 @@ def project_list():
         table.add_row(project["project"], ", ".join(project["versions"]) or "(none)")
     console.print(table)
     if not projects:
-        console.print("No projects. Create one with `lab project create <name> --version v1`.")
+        console.print("No projects. Create one with `rexp project create <name> --version v1`.")
 
 
 @deps_app.command("check")
@@ -863,7 +925,7 @@ def project_deps_install(
     from rexp.server.dependencies import install_project_dependencies
 
     if not yes:
-        console.print("[red]Review `lab project deps check` first, then pass its --sha256 and --yes.[/red]")
+        console.print("[red]Review `rexp project deps check` first, then pass its --sha256 and --yes.[/red]")
         raise typer.Exit(1)
     paths = _paths()
     _require_initialized(paths)
@@ -1106,7 +1168,7 @@ def submit(
                 console.print(f"  {name}")
         else:
             console.print(
-                f"Run `lab project create {project} --version {version}` first."
+                f"Run `rexp project create {project} --version {version}` first."
             )
         raise typer.Exit(1)
     except Exception as exc:
@@ -1120,14 +1182,14 @@ def submit(
     scheduler = rec["scheduler"]
     console.print(f"Scheduler: {scheduler['status']} (process alive: {scheduler['alive']}).")
     if not scheduler["accepting_work"]:
-        console.print("[yellow]Submission queued only. Run `lab start` in a persistent session to execute it.[/yellow]")
+        console.print("[yellow]Submission queued only. Run `rexp start` in a persistent session to execute it.[/yellow]")
     if not rec.get("environment"):
         node_cfg = load_nodes_config(paths)
         if "default" not in node_cfg.environments:
             console.print(
                 "[yellow]This run will use the platform Python because `environment:` is omitted "
                 "and no 'default' experiment environment is registered. "
-                "For GPU experiments, set `environment:` to a registered environment.[/yellow]"
+                "For accelerator experiments, set `environment:` to a registered environment.[/yellow]"
             )
 
 
@@ -1161,7 +1223,7 @@ def queue(json_output: bool = typer.Option(False, "--json")):
             trials.add_row(f"{trial['run_id']}/{trial['trial_id']}", str(trial['priority']), Text(trial.get('wait_reason') or 'awaiting dispatch'))
         console.print(trials)
     if (rows or snapshot.get('trials')) and not scheduler["accepting_work"]:
-        console.print("[yellow]Scheduler is not accepting work; queued runs need `lab start` in a persistent session.[/yellow]")
+        console.print("[yellow]Scheduler is not accepting work; queued runs need `rexp start` in a persistent session.[/yellow]")
 
 
 @app.command()
@@ -1214,7 +1276,7 @@ def runs(
     table = Table(title=f"Runs ({len(rows)})", box=box.SQUARE, padding=0)
     table.add_column("run_id", no_wrap=True)
     table.add_column("desc", min_width=12, max_width=28, no_wrap=True, overflow="ellipsis")
-    table.add_column("GPU", no_wrap=True, max_width=9, overflow="ellipsis")
+    table.add_column(_accelerator_label(store.get_node(load_nodes_config(paths).node_id) or service_node_info(paths)), no_wrap=True, max_width=9, overflow="ellipsis")
     table.add_column("status", no_wrap=True, max_width=20, overflow="ellipsis")
     table.add_column("progress", no_wrap=True, max_width=20, overflow="ellipsis")
     table.add_column("submitted", no_wrap=True, width=19)
@@ -1229,7 +1291,7 @@ def runs(
         )
     console.print(table)
     if truncated:
-        console.print(f"Showing the latest {effective_limit} matching records; use `lab runs --all` or `--limit N`.")
+        console.print(f"Showing the latest {effective_limit} matching records; use `rexp runs --all` or `--limit N`.")
     store.close()
 
 
@@ -1248,6 +1310,7 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
         store.close()
         return
     platform_cfg = load_platform_config(paths)
+    device_key = "allocated_npu_ids" if _accelerator_label(store.get_node(load_nodes_config(paths).node_id) or service_node_info(paths)) == "NPU" else "allocated_gpu_ids"
     for k in (
         "run_id", "project", "version", "experiment_name", "description", "run_kind", "status", "target_node",
         "environment", "allocated_gpu_ids", "seed", "progress", "total_samples", "progress_unit", "pid", "python_executable", "submitted_at",
@@ -1255,9 +1318,9 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     ):
         if r.get(k) is not None:
             value = _display_timestamp(r[k], platform_cfg.timezone) if k in {"submitted_at", "started_at", "finished_at"} else r[k]
-            console.print(f"{k}: {value}")
+            console.print(f"{device_key if k == 'allocated_gpu_ids' else k}: {value}")
         elif k in {"description", "total_samples", "allocated_gpu_ids"}:
-            console.print(f"{k}: —")
+            console.print(f"{device_key if k == 'allocated_gpu_ids' else k}: —")
     if r.get("total_samples") is not None and r.get("progress") is not None:
         remaining_key = "remaining_trials" if r.get("run_kind") == "tune" else "remaining_samples"
         console.print(f"{remaining_key}: {max(0, r['total_samples'] - r['progress']):g}")
@@ -1320,7 +1383,7 @@ def run_clean(
     if yes:
         console.print(f"Cleanup history: {result['audit_log']}", markup=False)
     elif result["eligible"]:
-        console.print(f"Run `lab run clean {run_id} --yes` to clear both directories.", markup=False)
+        console.print(f"Run `rexp run clean {run_id} --yes` to clear both directories.", markup=False)
     console.print(result["warning"], markup=False)
 
 
@@ -1376,7 +1439,7 @@ def resume(run_id: str, json_output: bool = typer.Option(False, "--json")):
     else:
         console.print(f"[green]{run_id} queued for resume.[/green]")
         if not services.scheduler_info(paths)["accepting_work"]:
-            console.print("Scheduler is not accepting work; use `lab start` to start scheduling.")
+            console.print("Scheduler is not accepting work; use `rexp start` to start scheduling.")
 
 
 @run_app.command("cancel")
@@ -1412,7 +1475,7 @@ def retry(
         raise typer.Exit(1)
     console.print(f"Retry created {result['run_id']} (previous {run_id} kept).")
     if not services.scheduler_info(paths)["accepting_work"]:
-        console.print("Scheduler is not running; use `lab start` in a persistent session.")
+        console.print("Scheduler is not running; use `rexp start` in a persistent session.")
 
 
 @run_app.command("eval")
@@ -1480,7 +1543,14 @@ def version():
 
 
 def main() -> None:
-    app()
+    # Keep the originally installed global command usable after init bootstraps
+    # a private platform runtime. The target process sees its own interpreter
+    # and does not forward again. Explicit root selection is respected.
+    from rexp.server.environments import configured_runtime
+    target = configured_runtime(sys.argv[1:])
+    if target:
+        raise SystemExit(subprocess.call([target, "-m", "rexp", *sys.argv[1:]]))
+    app(prog_name="rexp")
 
 
 if __name__ == "__main__":

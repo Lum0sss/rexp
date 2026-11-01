@@ -8,7 +8,7 @@ import sys
 import types
 from unittest import TestCase, mock
 
-from rexp.core.accelerators import ascend_visible_ids, runner_device_environment
+from rexp.core.accelerators import ascend_visible_ids, runner_device_environment, search_controller_environment
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.paths import Paths
 from rexp.core.provenance import ENV_PROBE, environment_snapshot
@@ -17,7 +17,61 @@ from rexp.server.scheduler import Scheduler
 from tests.helpers import PlatformTestCase
 
 
+class TestContainerResources(TestCase):
+    def detect(self, files, host_cpu=640, affinity=640, host_ram=2013.4):
+        with mock.patch.object(node._platform, "system", return_value="Linux"), \
+             mock.patch.object(node, "_read_resource_file", side_effect=lambda p: files.get(p, "")), \
+             mock.patch.object(node.os, "cpu_count", return_value=host_cpu), \
+             mock.patch.object(node.os, "sched_getaffinity", return_value=set(range(affinity)), create=True), \
+             mock.patch.object(node, "_total_ram_gb", return_value=host_ram):
+            return node._available_cpu_cores(), node._available_ram_gb()
+
+    def test_real_a3_container_v1_quotas(self):
+        self.assertEqual(self.detect({
+            "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "3200000",
+            "/sys/fs/cgroup/cpu/cpu.cfs_period_us": "100000",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes": "137438953472",
+        }), (32, 128))
+
+    def test_v2_parent_limit_and_affinity(self):
+        files = {"/proc/self/cgroup": "0::/tenant/job",
+                 "/sys/fs/cgroup/tenant/cpu.max": "800000 100000",
+                 "/sys/fs/cgroup/tenant/job/cpu.max": "max 100000",
+                 "/sys/fs/cgroup/tenant/memory.max": str(8 * 1024**3)}
+        self.assertEqual(self.detect(files, affinity=4), (4, 8))
+
+    def test_unlimited_and_missing_limits_keep_host_resources(self):
+        self.assertEqual(self.detect({"/sys/fs/cgroup/cpu.max": "max 100000",
+            "/sys/fs/cgroup/memory.max": "max",
+            "/sys/fs/cgroup/cpu/cpu.cfs_quota_us": "-1",
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712"}), (640, 2013.4))
+        self.assertEqual(self.detect({}, host_cpu=8, affinity=8, host_ram=16), (8, 16))
+
+    def test_invalid_limits_do_not_override_host(self):
+        self.assertEqual(self.detect({"/sys/fs/cgroup/cpu.max": "2 0",
+            "/sys/fs/cgroup/memory.max": "0"}, host_cpu=8, affinity=8, host_ram=16), (8, 16))
+
+
 class TestAscendDetection(TestCase):
+    def test_a3_mapping_keeps_physical_id_out_of_device_name(self):
+        mapping = (
+            "NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name\n"
+            "1  0  0  2  Ascend910\n"
+            "1  1  1  3  Ascend910\n"
+            "1  2  -  -  Mcu\n"
+        )
+        def query(argv, **kwargs):
+            return types.SimpleNamespace(returncode=0, stdout=(
+                mapping if "-m" in argv else "HBM Capacity(MB) : 65536\n"))
+        with mock.patch.object(node.subprocess, "run", side_effect=query), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            name, count, memory, _, devices = node._detect_npus()
+        self.assertEqual(name, "Ascend910, Ascend910")
+        self.assertEqual((count, memory), (2, 65536))
+        self.assertEqual([d["index"] for d in devices], [0, 1])
+        self.assertEqual([d["chip_id"] for d in devices], [0, 1])
+        self.assertTrue(all(d["card_id"] == 1 for d in devices))
+
     def test_mapping_uses_runtime_logical_ids_and_hbm_per_chip(self):
         mapping = "NPU ID Chip ID Chip Logic ID Chip Name\n0 0 2 Ascend910B\n0 1 5 Ascend910B\n"
 
@@ -80,6 +134,22 @@ class TestAscendDetection(TestCase):
         self.assertFalse(snapshot["npu_available"])
         self.assertIn("driver unavailable", snapshot["npu_error"])
 
+    def test_search_preserves_parent_scope_and_ray_does_not_clear_npu_mask(self):
+        parent = {'ASCEND_RT_VISIBLE_DEVICES': '2,5', 'ASCEND_VISIBLE_DEVICES': '4,7'}
+        env = search_controller_environment({'accelerator_backend': 'npu'}, parent)
+        self.assertEqual(env['ASCEND_RT_VISIBLE_DEVICES'], '2,5')
+        self.assertEqual(env['ASCEND_VISIBLE_DEVICES'], '4,7')
+        self.assertEqual(env['RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES'], '1')
+        self.assertEqual(runner_device_environment({'accelerator_backend': 'npu'}, [5], env)['ASCEND_RT_VISIBLE_DEVICES'], '5')
+        self.assertNotIn('CUDA_VISIBLE_DEVICES', parent)
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
+        except ImportError:
+            return
+        with mock.patch.dict(os.environ, env, clear=True):
+            NPUAcceleratorManager.set_current_process_visible_accelerator_ids([])
+            self.assertEqual(os.environ['ASCEND_RT_VISIBLE_DEVICES'], '2,5')
+
     def test_visibility_preserves_container_setting_and_hides_cpu_devices(self):
         hardware = {"accelerator_backend": "npu"}
         parent = {"ASCEND_VISIBLE_DEVICES": "2,5", "ASCEND_RT_VISIBLE_DEVICES": "2,5"}
@@ -114,6 +184,15 @@ class TestAscendScheduling(PlatformTestCase):
             self.assertIn("npu", run["config_snapshot"])
         finally:
             store.close()
+
+    def test_npu_tune_template_can_be_scaffolded(self):
+        self.run_cli("project", "create", "ascend_search", "--template", "ray_tune_npu")
+        entry = self.root / "research/ascend_search/v1/experiment/trainable.py"
+        self.assertIn("torch_npu", entry.read_text())
+        path = self.root / "research/ascend_search/v1/configs/smoke.yaml"
+        self.run_cli("submit", "ascend_search", "v1", "--config", str(path))
+        payload = json.loads(self.run_cli("tune", "list", "--json").stdout)
+        self.assertIn("npu", payload["accelerator_backends"])
 
     def prepare(self, npu_available=1):
         self.create_project()

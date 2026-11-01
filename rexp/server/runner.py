@@ -10,6 +10,8 @@ import argparse
 import importlib.util
 import json
 import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import sys
 import threading
 import traceback
@@ -46,7 +48,12 @@ class ExperimentContext:
         logger = logging.getLogger(f"rexp.run.{self.run_id}")
         logger.setLevel(logging.INFO)
         if not logger.handlers:
-            fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            from rexp.core.config import load_nodes_config
+            tz = ZoneInfo(load_nodes_config(self.paths).schedule.timezone)
+            class LocalFormatter(logging.Formatter):
+                def formatTime(self, record, datefmt=None):
+                    return datetime.fromtimestamp(record.created, tz).strftime("%Y-%m-%d %H:%M:%S %Z")
+            fmt = LocalFormatter("%(asctime)s %(levelname)s %(message)s")
             fh = logging.FileHandler(self.run_dir / "logs" / "experiment.log", encoding="utf-8")
             fh.setFormatter(fmt)
             logger.addHandler(fh)
@@ -146,6 +153,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             experiment.setup(ctx)
             experiment.run(ctx)
         if (store.get_run(args.run_id) or {}).get("status") == ExperimentStatus.CANCELLED.value:
+            store.update_run(args.run_id, finished_at=now_iso(), exit_code=0)
             ctx.logger.info("Run cancelled before finalization")
             return 0
         if hasattr(experiment, "finalize"):
@@ -173,6 +181,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc(file=sys.stderr)
         if (store.get_run(args.run_id) or {}).get("status") == ExperimentStatus.CANCELLED.value:
+            store.update_run(args.run_id, finished_at=now_iso(), exit_code=0)
             ctx.logger.info("Run cancelled during shutdown: %s", exc)
             return 0
         store.update_run(

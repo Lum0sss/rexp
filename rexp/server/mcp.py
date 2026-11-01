@@ -1,6 +1,6 @@
 """Server-native MCP server for local access to the platform (stdio).
 
-Remote control in the SSH integration uses Handfree SSH MCP to invoke ``lab``.
+Remote control in the SSH integration uses Handfree SSH MCP to invoke ``rexp``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from rexp.server import services
 def build_mcp(paths: Paths):
     from mcp.server.fastmcp import FastMCP
 
-    mcp = FastMCP("rexp-server")
+    mcp = FastMCP("rexp")
 
     @mcp.tool()
     def platform_info() -> dict:

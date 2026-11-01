@@ -1,6 +1,6 @@
 # REXP 仓库开发约定
 
-本仓库是 **Research Experiment Platform (REXP)** 的代码仓库（Python 包 `rexp`，CLI 为 `lab.py` / `lab`）。
+本仓库是 **Research Experiment Platform (REXP)** 的代码仓库（Python 包 `rexp`，CLI 为 `python -m rexp` / `rexp`）。
 
 ## 迭代时必须同步更新
 

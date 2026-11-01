@@ -20,8 +20,8 @@ class LLaDAAdapter(ModelAdapter):
 
         if not torch.cuda.is_available():
             raise RuntimeError(
-                "LLaDA requires a CUDA-capable PyTorch. Run `lab doctor` and select a CUDA "
-                "environment (cu128 wheels) with `lab node env add`."
+                "LLaDA requires a CUDA-capable PyTorch. Run `rexp doctor` and select a CUDA "
+                "environment (cu128 wheels) with `rexp node env add`."
             )
         try:
             from transformers import AutoModel, AutoTokenizer

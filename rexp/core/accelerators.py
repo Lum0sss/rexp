@@ -6,7 +6,48 @@ Importing this module does not import PyTorch or initialize a device runtime.
 from __future__ import annotations
 
 import json
+import os
+import platform
+from pathlib import Path
 import re
+
+
+def ascend_runtime_environment(inherited=None):
+    """Use installed vendor libraries for non-login SSH, without running shell profiles.
+
+    Preserve user-supplied paths and container masks. Only existing standard
+    installation directories are appended; no driver/framework installation.
+    """
+    env = dict(os.environ if inherited is None else inherited)
+    root = Path('/usr/local/Ascend')
+    # CANN 9 images use cann/; older installations use ascend-toolkit/latest.
+    # Select one installation, preserving an explicitly configured version.
+    toolkit = next((path for path in [
+        Path(env[key]) for key in ('ASCEND_HOME_PATH', 'ASCEND_TOOLKIT_HOME') if env.get(key)
+    ] + [root / 'cann', root / 'ascend-toolkit/latest'] if path.is_dir()), None)
+    paths = {
+        'PATH': [root / 'driver/tools', root / 'driver/bin'],
+        'LD_LIBRARY_PATH': [root / 'driver/lib64', root / 'driver/lib64/common',
+                            root / 'driver/lib64/driver'],
+    }
+    if toolkit:
+        paths['PATH'] += [toolkit / 'bin', toolkit / 'tools/ccec_compiler/bin']
+        paths['LD_LIBRARY_PATH'] += [toolkit / 'lib64', toolkit / 'lib64/plugin/opskernel',
+            toolkit / 'lib64/plugin/nnengine',
+            toolkit / f'opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/{platform.machine()}']
+        paths['PYTHONPATH'] = [toolkit / 'python/site-packages', toolkit / 'opp/built-in/op_impl/ai_core/tbe']
+        for key, path in {'ASCEND_HOME_PATH': toolkit, 'ASCEND_TOOLKIT_HOME': toolkit,
+                          'ASCEND_OPP_PATH': toolkit / 'opp', 'ASCEND_AICPU_PATH': toolkit}.items():
+            if path.is_dir():
+                env.setdefault(key, str(path))
+    for key, candidates in paths.items():
+        values = [v for v in env.get(key, '').split(os.pathsep) if v]
+        for path in candidates:
+            if path.is_dir() and str(path) not in values:
+                values.append(str(path))
+        if values:
+            env[key] = os.pathsep.join(values)
+    return env
 
 
 def ascend_visible_ids(mask: str | None) -> set[int] | None:
@@ -47,6 +88,7 @@ def runner_device_environment(node: dict, device_ids: list[int], inherited: dict
     """
     env = dict(inherited)
     backend = node_backend(node)
+    env["REXP_ACCELERATOR_BACKEND"] = backend
     devices = node.get("gpu_devices") or []
     if isinstance(devices, str):
         devices = json.loads(devices)
@@ -61,4 +103,18 @@ def runner_device_environment(node: dict, device_ids: list[int], inherited: dict
                 raise ValueError("assigned NPU is outside inherited ASCEND_RT_VISIBLE_DEVICES")
         # An invalid first ID is treated as an empty visible list by torch_npu.
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, sorted(device_ids))) if device_ids else "-1"
+    return env
+
+
+def search_controller_environment(node: dict, inherited: dict) -> dict:
+    """No compute lease on the controller; preserve the host scope for workers.
+
+    Ray owns CPU slots only. Prevent its NPU manager from clearing the mask
+    before each non-reused worker can obtain a platform lease.
+    """
+    env = dict(inherited)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["REXP_ACCELERATOR_BACKEND"] = node_backend(node)
+    if node_backend(node) == "npu":
+        env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
     return env

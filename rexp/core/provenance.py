@@ -14,6 +14,8 @@ from rexp.core.storage import write_json, write_text_atomic
 NPU_PROBE = r"""
 out.update(torch_npu=None, npu_available=False, npu_device_count=0, npu_error=None)
 try:
+    if out.get("torch_error"):
+        raise RuntimeError(out["torch_error"])
     import torch_npu
     import torch
     out["torch_npu"] = getattr(torch_npu, "__version__", "unknown")
@@ -36,8 +38,9 @@ try:
     out["torch"] = torch.__version__
     out["cuda"] = torch.version.cuda
     out["cuda_available"] = bool(torch.cuda.is_available())
-except Exception:
+except Exception as exc:
     out["torch"] = None
+    out["torch_error"] = type(exc).__name__ + ": " + str(exc)
     out["cuda"] = None
     out["cuda_available"] = False
 """ + NPU_PROBE + r"""
@@ -99,12 +102,14 @@ def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
 def environment_snapshot(python_executable: Optional[str] = None) -> dict:
     """Probe a python interpreter (subprocess) or the current one."""
     if python_executable:
+        from rexp.core.accelerators import ascend_runtime_environment
         try:
             out = subprocess.run(
                 [str(python_executable), "-c", ENV_PROBE],
                 capture_output=True,
                 text=True,
                 timeout=180,
+                env=ascend_runtime_environment(),
             )
             if out.returncode == 0:
                 lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
@@ -121,8 +126,9 @@ def environment_snapshot(python_executable: Optional[str] = None) -> dict:
         info["torch"] = torch.__version__
         info["cuda"] = torch.version.cuda
         info["cuda_available"] = bool(torch.cuda.is_available())
-    except Exception:
+    except Exception as exc:
         info["torch"] = None
+        info["torch_error"] = type(exc).__name__ + ": " + str(exc)
         info["cuda"] = None
         info["cuda_available"] = False
     exec(NPU_PROBE, {"out": info})

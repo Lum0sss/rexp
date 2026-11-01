@@ -152,11 +152,18 @@ class ScheduleConfig(BaseModel):
     pause_before_minutes: int = 5
 
 
+class EnvironmentManager(BaseModel):
+    kind: Literal["conda", "uv", "venv"]
+    executable: Optional[str] = None
+    runtime_python: Optional[str] = None
+
+
 class NodeEnvironment(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str
     conda_env: Optional[str] = None
+    manager: Optional[Literal["conda", "uv", "venv"]] = None
     python: Optional[str] = None
     description: Optional[str] = None
 
@@ -167,6 +174,7 @@ class NodeConfig(BaseModel):
     node_id: str
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     max_gpus_per_run: Optional[int] = Field(default=None, ge=1)
+    environment_manager: Optional[EnvironmentManager] = None
     environments: dict[str, NodeEnvironment] = Field(default_factory=dict)
 
 

@@ -6,5 +6,6 @@ exclude .agents
 
 # Exclude caches and build leftovers from sdists
 global-exclude __pycache__ *.py[cod]
+global-exclude .DS_Store
 recursive-exclude * __pycache__
 exclude HANDOFF.md

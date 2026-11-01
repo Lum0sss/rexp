@@ -36,7 +36,7 @@ class TestMachineConfig(PlatformTestCase):
         env = {**os.environ}
         env.pop("PLATFORM_ROOT", None)
         result = subprocess.run(
-            [sys.executable, str(REPO / "lab.py"), "init", "--root", str(new_root), "--yes", "--skip-default-env"],
+            [sys.executable, "-m", "rexp", "init", "--root", str(new_root), "--yes", "--skip-default-env"],
             cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -58,7 +58,7 @@ class TestMachineConfig(PlatformTestCase):
         env = {**os.environ}
         env.pop("PLATFORM_ROOT", None)
         result = subprocess.run(
-            [sys.executable, str(REPO / "lab.py"), "status"],
+            [sys.executable, "-m", "rexp", "status"],
             cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

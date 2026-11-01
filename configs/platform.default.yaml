@@ -1,4 +1,4 @@
-# Default platform configuration; `lab init` seeds a copy into PLATFORM_ROOT/configs/
+# Default platform configuration; `rexp init` seeds a copy into PLATFORM_ROOT/configs/
 platform_root: null
 node_id: local
 timezone: Asia/Shanghai

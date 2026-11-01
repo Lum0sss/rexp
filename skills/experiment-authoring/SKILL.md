@@ -5,12 +5,14 @@ description: 为 REXP 设计实验、样本进度、适度频率的断点与评�
 
 # Experiment Authoring Skill
 
+0.2.1 补充：在实验解释器内验证 TorchNPU，不给平台解释器安装科研框架。`doctor` 的 `accelerator_probe_error` 表示探测失败，不能当成没有设备。自定义 CANN 安装仍须准备兼容环境。Ray CPU 模板只在结束时保存计算 checkpoint；真实实验按代价选择保存间隔。真卡数值短测与持续负载展示用途不同，瞬时 0% 不能证明未使用 NPU。模板中的 `<PLATFORM_ROOT>` 必须替换成查询得到的绝对根目录，不依赖 SSH 当前目录。
+
 本 Skill 供科研 AI Agent 使用：把用户的科研 Idea 变成规范的 Research Project、
 Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录与资源纪律。
 
 ## 0. 设计前必读：获取平台事实（必须）
 
-初始化后的 `default` 通常是独立 Conda 环境 `rexp-default`，用于轻量 CPU 分析，
+初始化后的 `default` 通常是独立环境 `<根目录>/env/default`，用于轻量 CPU 分析，
 不保证具备 PyTorch/CUDA 或当前 baseline 的依赖。分析脚本选择 `environment: default` 时
 按实际需求设置 `resources.gpu_count: 0`；训练、推理先检查已登记环境是否兼容，再决定复用或新建。
 
@@ -18,7 +20,7 @@ Experiment、Evaluation、Analysis 与 Config，并确保平台规定的目录�
 不要凭空假设 GPU、显存或环境名：
 
 ```bash
-lab platform info --json   # 结构化的平台事实（源码运行时用 python lab.py）
+rexp platform info --json   # 结构化的平台事实（源码运行时用 python -m rexp）
 ```
 
 返回的关键字段（schema_version 0.2）：
@@ -54,37 +56,38 @@ lab platform info --json   # 结构化的平台事实（源码运行时用 pytho
 `connectionName=当前SSH别名`、`args=["platform","info","--json"]`，读取相同平台事实。
 
 项目内的测试若需要校验平台事实：把 `platform_facts.json` 放进项目内（如
-`<version>/facts/`），或测试内调用 `lab platform info --json`。
+`<version>/facts/`），或测试内调用 `rexp platform info --json`。
 
-### 实验环境约定：当前使用 Conda 管理
+### 实验环境约定：遵循初始化绑定的管理器
 
-切换 baseline 前先读 `lab node env list --json` 的中文介绍 `description` 和
-`key_packages` 主要包版本摘要。`lab node env show <name> --json` 提供完整 `packages`；
+切换 baseline 前先读 `rexp node env list --json` 的中文介绍 `description` 和
+`key_packages` 主要包版本摘要。`rexp node env show <name> --json` 提供完整 `packages`；
 依赖刚变更、信息未知或过期时加 `--refresh` 等待实时探测。
 版本以实际探测为准，不照抄旧介绍；继承环境中同名包按解释器搜索顺序取优先版本。
 根据用途和版本筛选后，用项目 `requirements.txt` 执行
-`lab project deps check <project> <version> --environment <候选名>`，再核对 Python/CUDA
+`rexp project deps check <project> <version> --environment <候选名>`，再核对 Python/CUDA
 和项目特有要求、执行必要的最小 smoke。无 requirements 时先明确并核对实际依赖；
 不能仅凭介绍相似或同一 PyTorch 版本判断兼容。没有介绍或探测失败应先补充/排查，不能直接据此新建。
-能复用就复用；也检查 `conda env list --json`，合适但未注册的环境可直接登记。
-确需隔离时，用 `conda create --name <名称> python=<所需版本>` 创建有明确用途的命名环境，
-让 Conda 按当前 `envs_dirs` 管理存放位置；不要自行修改 `envs_dirs` 或用 `--prefix`
-把环境放到 `cache/envs`、`tmp`、项目目录等位置，也不要自动改用 venv、virtualenv 或 uv venv。
-如果非交互 SSH 中找不到 `conda`，先用 `lab doctor` 查询 Conda 路径并使用其绝对路径。
-创建后用 `lab node env add <平台环境名> --conda-env <Conda环境名>
---description "中文用途、适用场景和已知限制"` 注册。介绍必须简短且基于已确认事实；
-不要编造兼容性。Python 和主要依赖版本由平台自动采集，无需把完整版本清单写进介绍。
-复用已有环境并确认新用途后，用 `lab node env update <平台环境名> --description "..."`
+能复用就复用；Conda 节点也检查 `conda env list --json`，镜像预装的 TorchNPU/CANN 等兼容环境可直接登记。
+确需隔离时先读 `rexp doctor --json` 的 `environment_manager`，使用统一接口：
+`rexp node env create <名称> --python <所需版本或解释器路径> --description "中文用途、适用场景和限制"`。
+环境集中在 `<根目录>/env/<名称>`；uv/Conda 可指定 Python 版本，venv 需已有解释器。
+不要在 cache/envs、tmp、项目源码内手动创建环境，不向平台运行环境安装科研依赖。
+新主机未绑定管理器时请先完成 init：优先已安装的 uv，其次 Conda；都没有应询问用户是否安装，
+未经授权不安装，拒绝则用 venv。非交互 init 显式传 `--env-manager` 或 `--install-manager`。
+已有环境用 `rexp node env add <注册名> --python <解释器> --description "..."` 登记，
+Conda 命名环境也可用 `--conda-env`。介绍必须基于已确认事实，不编造兼容性；版本由平台自动采集。
+复用已有环境并确认新用途后，用 `rexp node env update <平台环境名> --description "..."`
 补充说明，不重复登记或创建环境。
-再用 `lab node env list` 核对解释器和 GPU 能力；实验 YAML 的 `environment:` 填平台环境名。
-`lab node env add` 只登记已有环境，不负责创建。项目依赖按 §5 的检查和安装流程处理，
+再用 `rexp node env list` 核对解释器和 GPU 能力；实验 YAML 的 `environment:` 填平台环境名。
+`rexp node env add` 只登记已有环境，不负责创建。项目依赖按 §5 的检查和安装流程处理，
 不要装进平台 base 环境，也不要修改仍有实验运行的环境。用户明确另定管理方式或存放位置时遵从用户。
 
 ## 1. 工作流
 
 1. 理解 Research Question，明确 Hypothesis。
 2. 定义 Variables、Baseline、Metrics、Expected Result。
-3. 先 `lab project list` 和 `lab runs --search "关键词" --json` 检索已有项目与相关实验；
+3. 先 `rexp project list` 和 `rexp runs --search "关键词" --json` 检索已有项目与相关实验；
    相近模型、数据和评测流程优先复用项目。一个新想法、阈值、层位或 smoke 配置不等于一个新项目。
    只有代码/依赖/资产组织明显不同才创建项目，且不要为浏览整理而搬迁已有目录。
    用可选 `experiment.research_topic`（稳定的中文研究方向，可跨项目）、`study`（本次研究问题）、
@@ -119,7 +122,7 @@ research/<project>/<version>/
 
 ### Run 存储与清理约定（强制）
 
-`lab run clean <run_id> --yes` 会固定清空该 run 的 `checkpoints/` 和 `artifacts/` 的全部内容，
+`rexp run clean <run_id> --yes` 会固定清空该 run 的 `checkpoints/` 和 `artifacts/` 的全部内容，
 包括嵌套目录和隐藏文件；目录本身保留。设计时必须遵守这一边界，不要求用户在清理时逐项挑选路径。
 
 | 内容 | 唯一对应的标准位置 |
@@ -149,39 +152,39 @@ PAUSED/RECOVERABLE 等可续跑任务若确需放弃，应先明确取消，不�
 以下每行是独立命令示例，尖括号中的值由实际项目替换：
 
 ```text
-lab project create <project> --version v1 --domain dlm
-lab submit <project> v1 --config <PLATFORM_ROOT>/research/<project>/v1/configs/smoke.yaml
-lab start
-lab status
-lab queue
-lab runs
-lab run show <run_id>
-lab run logs <run_id>
-lab run resume <run_id>
-lab run cancel <run_id>
-lab run retry <run_id>
-lab run eval <run_id>
-lab run analyze <run_id>
-lab run clean <run_id>              # 预览 checkpoints + artifacts 占用，不删除
-lab run clean <run_id> --yes        # 用户要求清理时，一次清空上述两目录的内容
-lab node env add <name> --conda-env <env> --description "中文用途和限制"
-lab project deps check <project> v1 --environment <name>
-lab doctor
+rexp project create <project> --version v1
+rexp submit <project> v1 --config <PLATFORM_ROOT>/research/<project>/v1/configs/smoke.yaml
+rexp start
+rexp status
+rexp queue
+rexp runs
+rexp run show <run_id>
+rexp run logs <run_id>
+rexp run resume <run_id>
+rexp run cancel <run_id>
+rexp run retry <run_id>
+rexp run eval <run_id>
+rexp run analyze <run_id>
+rexp run clean <run_id>              # 预览 checkpoints + artifacts 占用，不删除
+rexp run clean <run_id> --yes        # 用户要求清理时，一次清空上述两目录的内容
+rexp node env add <name> --conda-env <env> --description "中文用途和限制"
+rexp project deps check <project> v1 --environment <name>
+rexp doctor
 
-lab model list
-lab model show <name>
-lab model add <name> --path <服务器本地目录>
-lab model add <name> --source modelscope --repo-id <repo>
-lab model retry <name>
-lab model update <name> --description <文字>
-lab model remove <name> --yes
-lab dataset list
-lab dataset show <name>
+rexp model list
+rexp model show <name>
+rexp model add <name> --path <服务器本地目录>
+rexp model add <name> --source modelscope --repo-id <repo>
+rexp model retry <name>
+rexp model update <name> --description <文字>
+rexp model remove <name> --yes
+rexp dataset list
+rexp dataset show <name>
 ```
 
 模型和数据集的 `add/update/retry/remove` 形式相同；网络源也可选
 `--source huggingface`，相应 SDK 必须安装在平台运行环境。控制端可经 Handfree SSH
-执行这些服务端命令。运行管理统一使用 `lab run show/logs/resume/cancel/retry/eval/analyze`。
+执行这些服务端命令。运行管理统一使用 `rexp run show/logs/resume/cancel/retry/eval/analyze`。
 
 ## 3.5 模型/数据集资产用法
 
@@ -189,12 +192,12 @@ lab dataset show <name>
 `remove_model` / `retry_model` 与 `datasets` / `get_dataset` / `add_dataset` /
 `update_dataset` / `remove_dataset` / `retry_dataset`。
 
-- 查：先 `lab model list` / `lab dataset list`（或服务端 MCP 对应工具）看资产及 `status`；
+- 查：先 `rexp model list` / `rexp dataset list`（或服务端 MCP 对应工具）看资产及 `status`；
   也可从 `platform_facts` 的 `models[]`/`datasets[]` 直接拿 `path`。
-- 缺：用 `add_model(name, source, repo_id)`（或 `lab model add <name> --repo-id <repo>`）
+- 缺：用 `add_model(name, source, repo_id)`（或 `rexp model add <name> --repo-id <repo>`）
   下载到平台目录。命令会等待下载完成；确认返回 `status=ready` 后使用。
   缺 SDK 时平台会在登记前提示应安装到哪个平台 Python；网络失败的登记用原名
-  `lab model retry <name>`，旧错误留在 `attempts[]`。
+  `rexp model retry <name>`，旧错误留在 `attempts[]`。
 - 用：experiment 代码把 `path` 当本地目录用（transformers `from_pretrained(path,
   local_files_only=True)`；数据集读 `path` 下文件），不要触发网络下载。
 
@@ -241,7 +244,7 @@ runner 的工作目录是平台的代码导入目录：源码模式为代码根�
 脚本路径传绝对路径，并显式设置 `cwd=ctx.run_dir` 或其他 run 内工作目录。
 父进程的 `sys.path` 不会自动传播给独立子进程。
 
-`lab project deps check` 检查 requirements 与已登记环境的安装版本，不执行实验入口，
+`rexp project deps check` 检查 requirements 与已登记环境的安装版本，不执行实验入口，
 不能保证同目录导入、配置、数据或算法正确。提交不会自动导入实验、加载模型或运行短测。
 导入检查应使用所选实验解释器和真实 `_load_experiment(Paths(root), run)` 加载方式；
 只加载模块、核对 Experiment 类，不创建实例、不调用 setup/run，且不进入 GPU 队列。
@@ -270,13 +273,13 @@ runner 的工作目录是平台的代码导入目录：源码模式为代码根�
 
 `resume(ctx, checkpoint)` 必须从保存的状态恢复；仅有进度数字并不代表已保存模型、优化器、
 结果或随机状态。推理评测至少保存已完成位置和已落盘结果索引；训练按算法需要保存完整状态。
-`lab start` 会自动将启动时有有效断点的 PAUSED/RECOVERABLE 任务重新入队；
+`rexp start` 会自动将启动时有有效断点的 PAUSED/RECOVERABLE 任务重新入队；
 按当前可用资源重新分配显卡。环境仍用该 run 登记的环境，不假设恢复后 GPU 编号相同。
 
 ## 5. Config 要点
 
 - `description:` 是必填的实验说明，直接写在 `experiment:` 下，说明“测什么、
-  用什么信号或设置”；每次运行的说明会随配置快照保存，`lab run show` 和 Web 详情可查看。
+  用什么信号或设置”；每次运行的说明会随配置快照保存，`rexp run show` 和 Web 详情可查看。
   **默认使用简体中文**，只有用户明确要求其他语言时才切换。模型名、KV、指标名等
   必要的技术名词可以保留英文，但不要直接复制英文实验名或参数串作为说明。
   开头先写测试目的或本次与其他实验的关键差异，便于列表截断和完成通知中快速辨认；
@@ -288,9 +291,9 @@ runner 的工作目录是平台的代码导入目录：源码模式为代码根�
   不要为了刷新进度而保存 checkpoint。旧实验缺这两项时
   仍可查看，缺失值显示 `—`；新提交缺失则会被拒绝。不要用扩散步数或训练 step 冒充样本数。
 - `environment:` 选择节点上的实验环境（见 §0 事实），省略则用 `default`。
-- 项目依赖放在 `requirements.txt`；用 `lab project deps check <project> <version>
+- 项目依赖放在 `requirements.txt`；用 `rexp project deps check <project> <version>
   --environment <name>` 检查。安装需明确选择已注册环境，并使用检查结果的 SHA-256
-  调用 `lab project deps install ... --sha256 <值> --yes`；安装时调度器须停止，
+  调用 `rexp project deps install ... --sha256 <值> --yes`；安装时调度器须停止，
   平台 Python 不作为项目依赖目标。
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
@@ -320,13 +323,13 @@ runner 的工作目录是平台的代码导入目录：源码模式为代码根�
 ## 7. 纪律
 
 - 所有运行产物进 `runs/<project>/<version>/<run_id>/`，禁止污染 research/ 与仓库根目录。
-- 失败 retry 由平台创建新 run（`lab run retry`），禁止覆盖旧结果。
+- 失败 retry 由平台创建新 run（`rexp run retry`），禁止覆盖旧结果。
 - 实验、评测、分析严格分离：experiment 只产生 raw artifacts，evaluation 只算 metrics，
   analysis 只读数据出 summary/plots。
 - 平台没有的功能，优先做成 Plugin / 项目内扩展；确需改 Core 时必须 git commit +
   测试 + 记录原因。
 - 当前平台 offline-first：模型/数据集先登记到 `models_store/` / `datasets_store/`
-  （分别使用 `lab model add` 或 `lab dataset add`），实验引用资产 `path`，
+  （分别使用 `rexp model add` 或 `rexp dataset add`），实验引用资产 `path`，
   不依赖网络、不写死下载到系统缓存。
 
 
@@ -359,10 +362,10 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
 只有用户需要自动调参时使用 `experiment.tune`；普通实验仍用 `Experiment` API。
 搜索空间、指标、预算由 Agent 在设计时确定；Ray 不负责生成研究想法。
 
-1. 先读平台事实与环境介绍，确认 GPU 型号、每卡显存、CPU/RAM 与可复用 Conda 环境。
-   在**选定的实验环境**安装 `rexp-server[tune]`，不要求平台运行环境安装 Ray。
+1. 先读平台事实与环境介绍，确认 GPU 型号、每卡显存、CPU/RAM 与可复用实验环境。
+   在**选定的实验环境**安装 `rexprun[tune]`，不要求平台运行环境安装 Ray。
    缺少依赖的搜索会明确失败，不会自动下载或改变环境。
-2. 用 `lab project create <project> --template ray_tune` 获取 CPU 示例；入口是
+2. 用 `rexp project create <project> --template ray_tune` 获取 CPU 示例；入口是
    `experiment/trainable.py` 的顶层函数 `trainable(config)`，不再要求该搜索实现 `Experiment` 类。
    函数可以调用 `ray.tune.report({metric: value})` 多次，或最后返回一个指标 dict。
 3. `experiment.description` 用简洁中文描述搜索什么，`experiment.total_samples` 填**每个 trial**
@@ -374,7 +377,7 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
    CPU 和 RAM 填并发总上限；每个 trial 用 `cpus_per_trial` 与 `ram_gb_per_trial`（默认 1GB）申请，均非 OS 硬限额。
    trial 只使用平台在用户函数执行前设置的 `CUDA_VISIBLE_DEVICES`，禁止覆盖掩码或写死物理 GPU 编号。
    使用 torch 的可见 cuda 设备；不要用 `ray.get_gpu_ids()` 判断物理分配，Ray GPU 逻辑额度为 0。
-   当前仅支持 CPU / CUDA 搜索，NPU 搜索未接入。
+   支持 CPU / CUDA / 昇腾 NPU 搜索；NPU 参考 ray_tune_npu 模板，使用进程可见的 npu:0。
 5. 搜索空间支持 `choice/grid(values)`、`uniform/loguniform/randint(low,high)`。
    randint 上界不包含；数值范围须有限。`num_samples` 默认 20；含 grid 时 trial 总预算
    = num_samples × 网格组合数，有限搜索最多 10000。仅当用户明确要后台持续搜索时用 `num_samples: -1`；
@@ -391,8 +394,8 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
    `tune.report(..., checkpoint=tune.Checkpoint.from_directory(...))` 实现。
    checkpoint 应覆盖必要模型/优化器/RNG/样本位置；频率按成本决定，不逐样本机械保存。
    已结束 trial 在恢复时跳过；未结束且没有计算 checkpoint 的 trial 会重头运行。
-9. `lab tune list/show` 与 Web 读取小型 metadata/tune.json，无须导入 Ray 或扫描完整日志。
-   `lab run clean` 仍清空 checkpoints 与 artifacts，搜索摘要保留，清理后不能恢复。
+9. `rexp tune list/show` 与 Web 读取小型 metadata/tune.json，无须导入 Ray 或扫描完整日志。
+   `rexp run clean` 仍清空 checkpoints 与 artifacts，搜索摘要保留，清理后不能恢复。
 
 列表读取独立的 `metadata/tune-summary.json`，不加载 trial 历史；详情读取 tune.json。
 每个 trial 历史最多 128 点；有限搜索按计划预算收紧至约 20000 点。持续搜索按已生成数量收紧后续历史，最终指标和 trial 记录随搜索增长。
@@ -404,16 +407,16 @@ CUDA 专用 API/内核、第三方加速库需要单独迁移和核对，不能�
 `resources.gpu_ids: [0]` 可将普通实验限定在指定物理卡；搜索可用 `[0, 1]` 限制可选卡池，不写则自动分配。
 
 ```sh
-lab tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
-lab tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
-lab tune policy run_XXX --yield-to-normal --json
+rexp tune policy run_XXX --yield-to-normal       # 优先级 1，让位普通实验
+rexp tune policy run_XXX --no-yield-to-normal    # 优先级 0，同级 FIFO
+rexp tune policy run_XXX --yield-to-normal --json
 ```
 
 设置持久化到平台 SQLite，恢复后保留；原生 MCP 用 `parameter_search_policy(run_id, yield_to_normal)`。
 SSH-MCP 用 `plugin-run` 的同名 CLI 参数，不需要专用 SSH 工具。Web 搜索详情提供同一开关。
-`lab tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
+`rexp tune show` / Web trial 列表默认按配置目标效果排序（max 降序、min 升序，缺失值靠后）；
 多目标先展示已完成的 Pareto 候选，再按配置的指标顺序排序。Web 还可选择单指标排序。
-`lab queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
+`rexp queue --json` 增加独立 trials 数组（含 priority/queue_order/wait_reason），不把 trial 混进 runs。
 
 ### Ray Tune 尝试说明与图表
 
@@ -440,7 +443,7 @@ Ray 耗时可能包含等待，不能当作纯 GPU 用时；上报轮次也不�
 
 ### 尝试时间与样本进度
 
-`lab tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
+`rexp tune show --json` 的 trial 返回 `submitted_at`（平台首次记录该尝试的 UTC 时间）、
 `execution_started_at`（拿到平台资源后实际开跑）、`finished_at`（结束），三者含义不同。
 旧快照的 `started_at` 原本记录首次观察时间，查询时用作 `submitted_at` 的兼容回退，不当作实际开跑。
 Web 按提交时间升序/降序排列；正在运行/暂停中的尝试独立展示，其他尝试分页，不重复列出。
@@ -451,3 +454,15 @@ trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（
 这些计数作为 `progress` / `total_samples` / `progress_unit=samples` 返回；
 未上报计数时为 null，Web 显示 —；不能用 `training_iteration` 或上报次数替代样本进度。
 结束或 ASHA 提前停止不强制补到 100%。普通更新仍复用现有快照，不额外扫描大日志。
+
+
+### Ray Tune 的昇腾设备约定（0.1.68）
+
+`resources.accelerator_backend: npu` 指定昇腾，`resources.gpu_count` 是搜索池逻辑设备数，
+`tune.gpus_per_trial` 是每个尝试的逻辑 NPU 数；名称保留兼容。A3 的 1 张物理卡可能提供两个逻辑设备。
+`rexp project create npu_search --template ray_tune_npu` 提供真实 NPU 运算与梯度校验示例，实验环境需有兼容的 TorchNPU/CANN 和 `rexprun[tune]`。
+控制器不预占卡；trial 在用户模块导入前领取租约，按 `ASCEND_RT_VISIBLE_DEVICES` 隔离，使用本进程可见的 `npu:0`，不写物理卡号。
+不得覆盖容器 `ASCEND_VISIBLE_DEVICES`。控制器保留宿主允许的范围，禁用 Ray 对 NPU mask 的自动覆盖；私有 Ray runtime 的 GPU/NPU 资源均为 0，实际卡归平台队列管理，不使用 `ray.get_gpu_ids()` 判断分配。
+`config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
+CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
+`tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。

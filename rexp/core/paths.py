@@ -119,7 +119,7 @@ def resolve_platform_root(cli_root: str | None = None, interactive: bool = False
         if answer:
             return Path(answer).expanduser().resolve()
     raise RuntimeError(
-        "No platform root configured. Run `lab init --root <directory>`, set the "
+        "No platform root configured. Run `rexp init --root <directory>`, set the "
         "PLATFORM_ROOT environment variable, or create %s" % USER_CONFIG
     )
 

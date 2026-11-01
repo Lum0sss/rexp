@@ -1,4 +1,4 @@
-"""Platform facts interface (`lab platform info --json`)."""
+"""Platform facts interface (`rexp platform info --json`)."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ class TestPlatformInfo(PlatformTestCase):
         )
         env = {**os.environ, "PLATFORM_ROOT": str(self.root), "COLUMNS": "20", "FORCE_COLOR": "1"}
         result = subprocess.run(
-            [sys.executable, str(REPO / "lab.py"), "platform", "info", "--json"],
+            [sys.executable, "-m", "rexp", "platform", "info", "--json"],
             env=env, cwd=REPO, capture_output=True, text=True, check=True,
         )
         facts = json.loads(result.stdout)

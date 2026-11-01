@@ -24,14 +24,14 @@ def _atomic_write(path: Path, text: str) -> None:
 def load_platform_config(paths: Paths) -> PlatformConfig:
     p = paths.platform_config()
     if not p.exists():
-        raise FileNotFoundError(f"Platform not initialized: {p}. Run `lab init` first.")
+        raise FileNotFoundError(f"Platform not initialized: {p}. Run `rexp init` first.")
     raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     obsolete_keys = {"server", "platform_repo"} & raw.keys()
     for key in obsolete_keys:
         raw.pop(key)
     cfg = PlatformConfig.model_validate(raw)
-    # The stored version was baked at `lab init`; keep it in sync with the
-    # installed package so `lab status` / node records show the real platform
+    # The stored version was baked at `rexp init`; keep it in sync with the
+    # installed package so `rexp status` / node records show the real platform
     # version after an upgrade (one-time write, then stable).
     if cfg.platform_version != __version__ or obsolete_keys:
         cfg.platform_version = __version__

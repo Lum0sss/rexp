@@ -11,6 +11,42 @@ from tests.helpers import PlatformTestCase
 
 
 class TestCLI(PlatformTestCase):
+    def test_a3_summary_distinguishes_one_physical_card_from_two_logical_devices(self):
+        text = _gpu_summary({"accelerator_backend": "npu", "gpu_count": 2,
+                             "gpu_devices": [{"index": i, "name": "Ascend910", "card_id": 1, "chip_id": i} for i in (0, 1)]})
+        self.assertIn("1 physical card(s)", text)
+        self.assertIn("2 logical devices", text)
+
+    def test_run_tables_and_details_follow_node_backend_without_changing_json(self):
+        self.create_project()
+        run_id = self.submit()
+        from rexp.core.config import load_nodes_config
+        from rexp.core.paths import Paths
+        store = self.store()
+        try:
+            node_id = load_nodes_config(Paths(self.root)).node_id
+            for backend, label in (("npu", "NPU"), ("cuda", "GPU")):
+                store.upsert_node(node_id=node_id, accelerator_backend=backend)
+                store.update_run(run_id, allocated_gpu_ids="[0]")
+                output = self.run_cli("runs").stdout
+                self.assertIn(label, output)
+                self.assertNotIn("GPU" if label == "NPU" else "NPU", output)
+                detail = self.run_cli("run", "show", run_id).stdout
+                self.assertIn(f"allocated_{label.lower()}_ids:", detail)
+                payload = json.loads(self.run_cli("run", "show", run_id, "--json").stdout)
+                self.assertIn("allocated_gpu_ids", payload)
+        finally:
+            store.close()
+
+    def test_module_entrypoint_uses_rexp_in_help_and_hints(self):
+        help_text = self.run_cli("--help").stdout
+        self.assertIn("rexp", help_text)
+        self.assertNotIn("lab.py", help_text)
+        self.create_project()
+        self.submit()
+        self.assertIn("queued runs need `rexp start`", self.run_cli("queue").stdout)
+        self.assertNotIn("`lab ", self.run_cli("run", "--help").stdout)
+
     def test_version_and_doctor(self):
         r = self.run_cli("version")
         self.assertIn("REXP", r.stdout)
@@ -205,9 +241,9 @@ class TestCLI(PlatformTestCase):
         self.assertIn("Platform: OFF", status)
         self.assertIn("recorded IDLE state is stale", status)
         self.assertNotIn("STALE_GPU", status)
-        self.assertIn("queued runs need `lab start`", status)
+        self.assertIn("queued runs need `rexp start`", status)
         queue = self.run_cli("queue").stdout
-        self.assertIn("queued runs need `lab start`", queue)
+        self.assertIn("queued runs need `rexp start`", queue)
 
     def test_node_gpu_limit_is_visible_in_platform_facts(self):
         self.assertIn("unlimited", self.run_cli("node", "gpu-limit").stdout)

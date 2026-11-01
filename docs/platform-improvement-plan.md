@@ -51,7 +51,7 @@
 | 评测、分析 | `run eval/analyze` | 有对应工具；另有结果读取 | 保留独立语义，统一结果与错误信息 |
 | 项目上传 | SSH 集成通过 SFTP | `upload_project(local_dir)` 读取 MCP 进程所在主机的目录 | 明确路径属于哪台主机，不当作已支持控制端目录传输 |
 
-现有 Web：实验列表优先解析 `lab runs --json`，实验详情仍解析 `lab run show` 的文本；
+现有 Web：实验列表优先解析 `rexp runs --json`，实验详情仍解析 `rexp run show` 的文本；
 GPU 数据经 SSH 调用系统工具获取。原生 MCP 的存在不代表 Web 已在使用它。
 
 ## 3. 已确认的问题与优先改进
@@ -147,7 +147,7 @@ GPU 数据经 SSH 调用系统工具获取。原生 MCP 的存在不代表 Web �
 | `run logs --lines` | 控制日志末尾行数，已有范围限制 | 保留，增量/follow 另行讨论 |
 | `schedule-set` 的 enabled/timezone/cutoff/pause-before | 对应每日运行限制，有实际作用 | 改善说明与输入校验；不和 start/stop 合并 |
 | `gpu-limit --max-per-run/--unlimited` | 设置/解除单任务卡数上限，已有冲突检查 | 保留，适合独立多卡任务 |
-| `init --root/--node-id/--yes` | 对应位置、节点标识和非交互初始化 | 保留；不恢复已不存在的全局 `lab --root` |
+| `init --root/--node-id/--yes` | 对应位置、节点标识和非交互初始化 | 保留；不恢复已不存在的全局 `rexp --root` |
 | 资产 add 的 source/repo-id/path，update 的元信息参数 | 有实际作用 | 明确路径所属主机与元信息修改语义，不能笼统删掉 |
 | `resume` 与 `start` 自动恢复 | 前者用于已有调度器中的主动恢复，后者仅处理启动时存量 | 保留两者 |
 | `eval/analyze`、`doctor/platform info/node info` | 各有用途，不是已确认的重复命令 | 先统一说明和共享逻辑 |

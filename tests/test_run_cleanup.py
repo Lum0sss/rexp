@@ -144,18 +144,18 @@ class TestRunCleanup(unittest.TestCase):
 
     def test_cli_and_native_mcp_preview_match_and_one_command_can_clean(self):
         env = {**os.environ, "PLATFORM_ROOT": str(self.paths.root), "REXP_HOME": str(Path(self.tmp.name) / "home")}
-        base = [sys.executable, str(REPO / "lab.py"), "run", "clean", self.run_id]
-        result = subprocess.run(base + ["--json"], env=env, text=True, capture_output=True, check=True)
+        base = [sys.executable, "-m", "rexp", "run", "clean", self.run_id]
+        result = subprocess.run(base + ["--json"], cwd=REPO, env=env, text=True, capture_output=True, check=True)
         preview = json.loads(result.stdout)
         mcp = build_mcp(self.paths)
         native = asyncio.run(mcp._tool_manager.call_tool("clean_run", {"run_id": self.run_id}))
         self.assertEqual(native, preview)
         self.assertTrue((self.directory / "artifacts/steps/a.bin").exists())
-        text = subprocess.run(base, env=env, text=True, capture_output=True, check=True)
+        text = subprocess.run(base, cwd=REPO, env=env, text=True, capture_output=True, check=True)
         self.assertIn("nothing deleted", text.stdout)
         self.assertIn("checkpoints", text.stdout)
         self.assertIn("artifacts", text.stdout)
-        deleted = subprocess.run(base + ["--yes", "--json"], env=env, text=True, capture_output=True, check=True)
+        deleted = subprocess.run(base + ["--yes", "--json"], cwd=REPO, env=env, text=True, capture_output=True, check=True)
         self.assertFalse(json.loads(deleted.stdout)["dry_run"])
         self.assertEqual(list((self.directory / "artifacts").iterdir()), [])
 

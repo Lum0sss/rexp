@@ -14,10 +14,10 @@ Diffusion steps 之间的 KV state 是否存在 temporal locality / sparsity？
 
 ## 运行步骤
 
-1. 确认 CUDA 环境（`lab doctor`，环境需 cu128 wheel 的 PyTorch）。
+1. 确认 CUDA 环境（`rexp doctor`，环境需 cu128 wheel 的 PyTorch）。
 2. 把 LLaDA checkpoint 放到 `PLATFORM_ROOT/models_store/llada`。
-3. `lab submit {{project}} {{version}} --config configs/smoke.yaml`
-4. `lab start` / `lab status`
+3. `rexp submit {{project}} {{version}} --config <PLATFORM_ROOT>/research/{{project}}/{{version}}/configs/smoke.yaml`
+4. `rexp start` / `rexp status`
 5. Smoke 通过后跑 `configs/full.yaml`。
 
 ## 注意

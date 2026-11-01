@@ -13,6 +13,16 @@ from rexp.core.schemas import NodeEnvironment
 
 def setup_default_environment(paths, name="rexp-default") -> dict:
     node = load_nodes_config(paths)
+    if node.environment_manager is not None:
+        if "default" in node.environments:
+            from rexp.server.scheduler import resolve_env_python
+            python = resolve_env_python(node, "default")
+            if not python:
+                raise RuntimeError("Registered default interpreter is missing; repair it with rexp node env add default --python PATH.")
+            return {"created": False, "registered": False, "name": "default",
+                    "python": node.environments["default"].python}
+        from rexp.server.environments import create_environment
+        return create_environment(paths, "default", "轻量 CPU 分析与实验脚本环境；包含 NumPy 和 runner 基础依赖，不含 PyTorch/CUDA；训练、推理前检查并选择兼容环境。")
     if "default" in node.environments:
         return {"created": False, "registered": False, "name": "default"}
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name == "base":

@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rexp-server"
-version = "0.1.65"
-description = "Research Experiment Platform: a recoverable, reproducible experiment worker with SSH MCP integration."
+name = "rexprun"
+version = "0.2.2"
+description = "Research experiment orchestration with resource-aware scheduling, isolated environments, checkpoint recovery, and Ray Tune searches on GPUs and Ascend NPUs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -40,7 +40,7 @@ research = [
 dev = ["pytest"]
 
 [project.scripts]
-lab = "rexp.cli.main:main"
+rexp = "rexp.cli.main:main"
 
 [tool.setuptools.packages.find]
 include = ["rexp*"]
