@@ -493,3 +493,15 @@ CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不�
 初始化若创建了专用平台运行环境，全局 rexp 会转交给该环境。升级时读取 `doctor --json`
 的 `environment_manager.runtime_python`，使用这个 Python 执行 `-m pip install --upgrade rexprun`，
 避免只更新最初用于引导安装的系统/base Python。无需重新 init，也不重建实验环境。
+### 按需读取参数搜索
+
+Web/Agent 查看大搜索时，先 `rexp tune show RUN --summary --json` 读取元数据，
+再 `rexp tune trials RUN --page 1 --page-size 50 --sort default --json`。页码从 1 开始，
+每页 1–100 条；排序、关键词、状态筛选均在服务器对全量快照处理后分页。
+`--sort time:newest|time:oldest|metric:KEY`、`--status TERMINATED|ERROR|PAUSED|pareto`、
+`--query TEXT` 可组合。默认列表排除运行中的尝试；用 `--active` 单独读取并刷新。
+列表不含完整参数或历史；点击后 `rexp tune trial RUN TRIAL_ID --json` 才读取单次详情。
+图表用 `rexp tune charts RUN --metric KEY --json`：直方图、累计最优来自全部成功结果；
+曲线至多 350 点、参数图至多 320 组抽样，不传全部尝试的完整历史。
+普通 `tune show --json` 保留全量导出兼容性，不用于网页轮询。浏览器按节点、run、
+页码和筛选缓存；运行状态单独刷新，管理操作后失效缓存。查询不修改快照或调度器。

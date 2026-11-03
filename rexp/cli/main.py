@@ -60,7 +60,7 @@ app.add_typer(dataset_app, name="dataset")
 
 run_app = typer.Typer(help="Run management: show / logs / pause / resume / cancel / retry / eval / analyze / clean.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
-tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / policy. Submit with rexp submit.", no_args_is_help=True)
+tune_app = typer.Typer(help="Ray Tune parameter searches: list / show / trials / trial / charts / policy. Submit with rexp submit.", no_args_is_help=True)
 app.add_typer(tune_app, name="tune")
 
 
@@ -86,13 +86,20 @@ def tune_list(json_output: bool = typer.Option(False, "--json")):
 
 
 @tune_app.command("show")
-def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
+def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json"),
+              summary_only: bool = typer.Option(False, "--summary", help="Read search metadata without trial payloads (JSON only).")):
     """Show trial parameters, objective metrics and the Pareto frontier."""
     from rexp.server.tuning import search_details
     paths = _paths()
     _require_initialized(paths)
     try:
-        data = search_details(paths, run_id)
+        if summary_only:
+            if not json_output:
+                raise ValueError("--summary requires --json")
+            from rexp.server.tune_queries import summary
+            data = summary(paths, run_id)
+        else:
+            data = search_details(paths, run_id)
     except (OSError, ValueError) as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
@@ -110,6 +117,43 @@ def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
                       Text(row["description"]))
     console.print(table)
     console.print("Pareto trials: " + (", ".join(data["pareto_trial_ids"]) or "none yet"), markup=False)
+
+def _tune_query(view, run_id, **kwargs):
+    from rexp.server import tune_queries
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        _json(getattr(tune_queries, view)(paths, run_id, **kwargs))
+    except (OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+
+
+@tune_app.command('trials')
+def tune_trials(run_id: str,
+                page: int = typer.Option(1, min=1),
+                page_size: int = typer.Option(50, min=1, max=100),
+                sort: str = typer.Option('default', help='default, time:newest, time:oldest or metric:KEY'),
+                status: str = typer.Option('all', help='all, pareto or an exact trial status'),
+                query: str = typer.Option('', '--query', help='Match all words in descriptions, IDs or parameters.'),
+                active: bool = typer.Option(False, '--active', help='Page running attempts; normally these are excluded.'),
+                json_output: bool = typer.Option(False, '--json')):
+    """Read one page of trial list fields, without parameters or metric histories (JSON)."""
+    _tune_query('trial_page', run_id, page=page, page_size=page_size, sort=sort, status=status, query=query, active=active)
+
+
+@tune_app.command('trial')
+def tune_trial(run_id: str, trial_id: str, json_output: bool = typer.Option(False, '--json')):
+    """Read a single trial's full parameters and bounded metric history (JSON)."""
+    _tune_query('trial_detail', run_id, trial_id=trial_id)
+
+
+@tune_app.command('charts')
+def tune_charts(run_id: str, metric: str = typer.Option(..., '--metric'),
+                json_output: bool = typer.Option(False, '--json')):
+    """Read exact aggregate charts and at most 320 sampled parameter combinations (JSON)."""
+    _tune_query('analytics', run_id, metric=metric)
+
 
 @tune_app.command('policy')
 def tune_policy(run_id: str,

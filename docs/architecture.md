@@ -303,3 +303,10 @@ SSH 清单使用 rexpPath 而不在宿主新增实验专属工具，Web 的 argv
 `config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
 CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
 `tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。
+### Tune 只读分页
+
+`server/tune_queries.py` 在计算节点读取既有原子快照，提供概览、服务器排序/筛选后的
+分页、单次尝试详情和图表统计/抽样。CLI 为协议入口，SSH-MCP 只传 argv 与结果。
+Web 不通过提高输出上限拉取全部 trials 后再 slice；浏览器按完整 URL 缓存并合并
+并发请求，运行状态和历史页分别刷新。现阶段仍为节点本地快照扫描，不是数据库索引分页；
+网络传输量由页大小和图表抽样上限约束。

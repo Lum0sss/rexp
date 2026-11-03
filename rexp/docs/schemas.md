@@ -411,3 +411,14 @@ run/tune JSON 与 URL 不改名，也不将 rexp 前缀加入 plugin-run 的 arg
 `config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
 CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
 `tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。
+### Tune 按需查询视图（query_version 1）
+
+`show --summary --json` 返回搜索元数据和 query_version:1，省略 trials。
+`trials --page N --page-size K` 返回 `{schema_version:1,run_id,page,page_size,total,active,updated_at,trials}`。
+page 从 1 开始，超过末页回落末页，空结果 page=1；total 为筛选后的总数。
+trials 只含列表字段和目标指标，parameters={}、history=[]；完整参数和历史由
+`trial RUN TRIAL_ID` 的 `{schema_version:1,run_id,trial,updated_at}` 提供。
+`charts RUN --metric KEY` 返回搜索元数据、最多 320 条精简成功样本 trials 和 analytics：
+metric、successful、sampled、histogram（全体计数）、optimization（先用全体成功结果
+计算累计最优，再等距抽样至 350 点）、best（当前指标最优尝试的列表字段）。
+参数图明确标记抽样范围。不新增数据库表，不改变实验或调度存储格式，不导入 Ray。
