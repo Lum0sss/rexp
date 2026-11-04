@@ -11,13 +11,13 @@ import importlib.util
 import json
 import logging
 from datetime import datetime
-from zoneinfo import ZoneInfo
 import sys
 import threading
 import traceback
 from typing import Optional
 
 from rexp.core.paths import Paths
+from rexp.core.time_display import display_timezone
 from rexp.core.schemas import ExperimentConfig
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import ExperimentStatus
@@ -48,11 +48,11 @@ class ExperimentContext:
         logger = logging.getLogger(f"rexp.run.{self.run_id}")
         logger.setLevel(logging.INFO)
         if not logger.handlers:
-            from rexp.core.config import load_nodes_config
-            tz = ZoneInfo(load_nodes_config(self.paths).schedule.timezone)
+            from rexp.core.config import load_platform_config
+            tz = display_timezone(load_platform_config(self.paths).timezone)
             class LocalFormatter(logging.Formatter):
                 def formatTime(self, record, datefmt=None):
-                    return datetime.fromtimestamp(record.created, tz).strftime("%Y-%m-%d %H:%M:%S %Z")
+                    return datetime.fromtimestamp(record.created, tz).strftime("%Y-%m-%d %H:%M:%S")
             fmt = LocalFormatter("%(asctime)s %(levelname)s %(message)s")
             fh = logging.FileHandler(self.run_dir / "logs" / "experiment.log", encoding="utf-8")
             fh.setFormatter(fmt)

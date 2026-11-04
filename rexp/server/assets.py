@@ -124,8 +124,7 @@ def _scan(store_dir: Path, kind: str) -> list[dict]:
             continue
         meta.setdefault("kind", kind)
         meta.setdefault("name", d.name)
-        meta["path"] = str(d)
-        out.append(meta)
+        out.append(_asset_view(meta, d))
     return out
 
 
@@ -134,8 +133,16 @@ def _get_asset(store_dir: Path, name: str) -> dict:
     if not dest.exists():
         raise FileNotFoundError(f"asset not found: {name}")
     meta = _read_manifest(dest)
-    meta["path"] = str(dest)
-    return meta
+    return _asset_view(meta, dest)
+
+
+def _asset_view(meta: dict, dest: Path) -> dict:
+    """Expose current occupancy from progress snapshots, including older manifests."""
+    result = {**meta, "path": str(dest)}
+    if meta.get("status") in {"downloading", "failed"}:
+        result["size_bytes"] = max(meta.get("size_bytes") or 0,
+                                   (meta.get("download") or {}).get("downloaded_bytes") or 0)
+    return result
 
 
 def _download(repo_id: str, source: str, dest: Path, kind: str = "model") -> None:
@@ -191,6 +198,7 @@ def _monitor_progress(dest: Path, stop: threading.Event) -> None:
             return
         try:
             meta.setdefault("download", {})["downloaded_bytes"] = size
+            meta["size_bytes"] = size
             meta["download"]["message"] = f"downloaded {size} bytes"
             meta["updated_at"] = _now()
             _write_manifest(dest, meta)
@@ -209,6 +217,9 @@ def _finalize_download(dest: Path, error: Optional[str]) -> None:
         return  # already finalized (e.g., stall detection marked it failed)
     dl = meta.setdefault("download", {})
     dl["finished_at"] = _now()
+    meta["size_bytes"] = _dir_size(dest)
+    meta["file_count"] = _file_count(dest)
+    dl["downloaded_bytes"] = meta["size_bytes"]
     if error:
         meta["status"] = "failed"
         dl["error"] = error
@@ -216,8 +227,6 @@ def _finalize_download(dest: Path, error: Optional[str]) -> None:
     else:
         meta["status"] = "ready"
         dl["message"] = "download complete"
-        meta["size_bytes"] = _dir_size(dest)
-        meta["file_count"] = _file_count(dest)
     meta["updated_at"] = _now()
     try:
         _write_manifest(dest, meta)
@@ -294,8 +303,7 @@ def _add_asset(
         meta["size_bytes"] = _dir_size(dest)
         meta["file_count"] = _file_count(dest)
         _write_manifest(dest, meta)
-        meta["path"] = str(dest)
-        return meta
+        return _asset_view(meta, dest)
     if repo_id:
         dest.mkdir(parents=True, exist_ok=True)
         meta["status"] = "downloading"
@@ -313,8 +321,7 @@ def _add_asset(
         else:
             _run_download(dest, meta)
             meta = _read_manifest(dest)
-        meta["path"] = str(dest)
-        return meta
+        return _asset_view(meta, dest)
     raise ValueError("provide --path (local directory) or --repo-id (download)")
 
 
@@ -347,8 +354,7 @@ def _retry_asset(store_dir: Path, name: str, background: bool = True) -> dict:
     else:
         _run_download(dest, meta)
         meta = _read_manifest(dest)
-    meta["path"] = str(dest)
-    return meta
+    return _asset_view(meta, dest)
 
 
 def _update_asset(
@@ -375,8 +381,7 @@ def _update_asset(
         meta["size_bytes"] = _dir_size(dest)
         meta["file_count"] = _file_count(dest)
     _write_manifest(dest, meta)
-    meta["path"] = str(dest)
-    return meta
+    return _asset_view(meta, dest)
 
 
 def mark_stale_downloads(paths: Paths) -> int:

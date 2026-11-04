@@ -188,6 +188,13 @@ rexp dataset show <name>
 
 ## 3.5 模型/数据集资产用法
 
+模型和数据集是共享资产，不因新增实验重新下载。先查 repo_id/版本/path，复用已登记且 ready 的资产。
+资产 description 用中文概括模型名称、版本、规模、训练/指令类型及通用限制，数据集写组成与版本；
+不要将“32 题”“run_493 的冻结参数”等实验专属说明当作资产介绍。
+具体测什么、样本数、对比方案写入本次 experiment.description 和配置。
+旧资产说明不合适时仅用 model/dataset update --description 改元信息，不重下权重、不改路径。
+
+
 服务端原生 MCP 等价工具：`models` / `get_model` / `add_model` / `update_model` /
 `remove_model` / `retry_model` 与 `datasets` / `get_dataset` / `add_dataset` /
 `update_dataset` / `remove_dataset` / `retry_dataset`。

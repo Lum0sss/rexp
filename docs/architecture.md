@@ -305,6 +305,11 @@ CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不�
 `tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。
 ### Tune 只读分页
 
+展示时间统一由 core/time_display.py 处理。CLI 人类输出与 runner 日志使用平台时区；
+存储与机器协议保留原始带偏移时间，Web 在浏览器端转换。
+资产服务从已有下载快照投影当前占用，避免为状态列表反复遍历大目录；说明编辑不影响资产文件。
+
+
 `server/tune_queries.py` 在计算节点读取既有原子快照，提供概览、服务器排序/筛选后的
 分页、单次尝试详情和图表统计/抽样。CLI 为协议入口，SSH-MCP 只传 argv 与结果。
 Web 不通过提高输出上限拉取全部 trials 后再 slice；浏览器按完整 URL 缓存并合并

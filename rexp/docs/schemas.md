@@ -1,5 +1,16 @@
 # Schema 说明
 
+### 终端展示时间与资产占用
+
+原始数据库、manifest、MCP 和 --json 仍用带时区偏移的 ISO 时间。
+终端递归转换记录中的 *_at、at、timestamp 字符串，按 platform.yaml 的 timezone 输出
+YYYY-MM-DD HH:MM:SS；原对象与文件不修改，无时区旧数据不猜测偏移。
+资产读取的 size_bytes 表示当前已记录的占用：downloading/failed 从 size_bytes 和
+ download.downloaded_bytes 取较大值，兼容旧 manifest 的 size_bytes=0；不扫描目录。
+进度监测及最终成功/失败均更新 size_bytes 与 download.downloaded_bytes。
+资产 description 是跨项目属性，不绑定 run；CLI 改说明不触发下载。
+
+
 0.2.1：节点新增可空 `accelerator_probe_error`，SQLite 使用增量迁移。Tune counts/trials 新增 CANCELLED 展示状态；父任务终止且实际进程退出后，从旧快照投影终态，不改写 Ray checkpoint。CPU-only runtime 的 `accelerator_backend` 为 cpu。
 
 Handfree REXP 插件通过 SSH 调用被控端 `rexp platform info --json`。返回值中的

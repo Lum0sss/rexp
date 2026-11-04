@@ -118,6 +118,17 @@ Agent 提问时必须完整列出：**安装 uv（推荐）／安装 Conda／使
 
 ### 模型与数据集
 
+- 资产跨项目复用。登记前按 repo_id、版本、路径查重；description 写模型身份、规模、
+  通用用途与限制，不只写某次实验的题数、run 编号或方案；具体用途写 experiment.description。
+  旧说明不合适时用 model/dataset update NAME --description TEXT，只改元信息，不重下权重。
+- 下载中的 Size 是已下载量（downloaded），来自现有进度快照；failed 保留部分占用，
+  ready 才表示完整大小。总量未知时不编造百分比。
+- 所有人类终端时间按 platform.yaml 的 timezone（默认 Asia/Shanghai）显示为
+  YYYY-MM-DD HH:MM:SS，无 T、时区后缀；包括环境探测、checkpoint、嵌套下载历史及新实验日志。
+  Web 按浏览器时区转换，旧日志不重写。Agent 用显式 --json 保留原始带偏移时间；
+  model/dataset list/show/add/update/retry、project deps check/install 和 Tune 查询均支持。
+
+
 - `rexp model list` / `rexp model show <name>`：列出 / 查看 `models_store/<name>`（manifest + 绝对路径）；
   列表显示 `status`，大小自动用 B/KiB/MiB/GiB，详情有原始 `size_bytes`。
 - `rexp model add <name> --path <服务器本地目录>`：把本地模型目录复制进平台存储；

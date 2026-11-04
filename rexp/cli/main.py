@@ -8,10 +8,8 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 from rich import box
@@ -29,6 +27,7 @@ from rexp.core.config import (
     load_platform_config,
     save_nodes_config,
 )
+from rexp.core.time_display import display_timestamp as _display_timestamp, display_record as _display_record
 from rexp.core.paths import Paths, resolve_platform_root
 from rexp.core.process import is_process_alive
 from rexp.core.provenance import environment_snapshot, get_git_commit, write_run_provenance
@@ -118,12 +117,12 @@ def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json"),
     console.print(table)
     console.print("Pareto trials: " + (", ".join(data["pareto_trial_ids"]) or "none yet"), markup=False)
 
-def _tune_query(view, run_id, **kwargs):
+def _tune_query(view, run_id, json_output=False, **kwargs):
     from rexp.server import tune_queries
     paths = _paths()
     _require_initialized(paths)
     try:
-        _json(getattr(tune_queries, view)(paths, run_id, **kwargs))
+        _print_record(getattr(tune_queries, view)(paths, run_id, **kwargs), paths, json_output)
     except (OSError, ValueError) as exc:
         console.print(str(exc), markup=False)
         raise typer.Exit(1)
@@ -139,20 +138,20 @@ def tune_trials(run_id: str,
                 active: bool = typer.Option(False, '--active', help='Page running attempts; normally these are excluded.'),
                 json_output: bool = typer.Option(False, '--json')):
     """Read one page of trial list fields, without parameters or metric histories (JSON)."""
-    _tune_query('trial_page', run_id, page=page, page_size=page_size, sort=sort, status=status, query=query, active=active)
+    _tune_query('trial_page', run_id, json_output, page=page, page_size=page_size, sort=sort, status=status, query=query, active=active)
 
 
 @tune_app.command('trial')
 def tune_trial(run_id: str, trial_id: str, json_output: bool = typer.Option(False, '--json')):
     """Read a single trial's full parameters and bounded metric history (JSON)."""
-    _tune_query('trial_detail', run_id, trial_id=trial_id)
+    _tune_query('trial_detail', run_id, json_output, trial_id=trial_id)
 
 
 @tune_app.command('charts')
 def tune_charts(run_id: str, metric: str = typer.Option(..., '--metric'),
                 json_output: bool = typer.Option(False, '--json')):
     """Read exact aggregate charts and at most 320 sampled parameter combinations (JSON)."""
-    _tune_query('analytics', run_id, metric=metric)
+    _tune_query('analytics', run_id, json_output, metric=metric)
 
 
 @tune_app.command('policy')
@@ -259,21 +258,8 @@ def _pretty_status(status: str) -> str:
     return f"[{color}]{status}[/{color}]"
 
 
-def _display_timestamp(value: str | None, timezone_name: str) -> str:
-    """Render stored offset-aware timestamps in the platform's display timezone."""
-    if not value:
-        return ""
-    try:
-        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return value
-    if timestamp.tzinfo is None:
-        return timestamp.strftime("%Y-%m-%d %H:%M:%S")  # Old naive values cannot be converted.
-    try:
-        display_tz = ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, ValueError):
-        display_tz = timezone(timedelta(hours=8)) if timezone_name == "Asia/Shanghai" else timezone.utc
-    return timestamp.astimezone(display_tz).strftime("%Y-%m-%d %H:%M:%S")
+def _print_record(value, paths: Paths, json_output: bool = False) -> None:
+    _json(value if json_output else _display_record(value, load_platform_config(paths).timezone))
 
 
 def _progress_display(run: dict) -> str:
@@ -358,7 +344,7 @@ def platform_info(
         f"Hardware: {_accelerator_label(n)} {_gpu_summary(n)} | CPU {n['cpu_cores']} | RAM {n['ram_gb']}GB"
     )
     _print_daily_run_window(facts["schedule"])
-    _print_environment_report(facts["environments"])
+    _print_environment_report(facts["environments"], facts["timezone"])
     _print_default_env_note(facts.get("default_experiment_environment"))
     console.print("Tip: agents should use `rexp platform info --json` before designing experiments.")
 
@@ -395,7 +381,7 @@ def _environment_table(environments: list[dict]) -> Table:
     return table
 
 
-def _print_environment_report(environments: list[dict]) -> None:
+def _print_environment_report(environments: list[dict], timezone_name: str) -> None:
     console.print(_environment_table(environments))
     if not environments:
         console.print("[yellow]Experiment setup incomplete: no experiment environment registered. "
@@ -408,7 +394,7 @@ def _print_environment_report(environments: list[dict]) -> None:
         summary = (", ".join(f"{k}={v}" for k, v in (versions or {}).items())
                    or ("none of the tracked packages installed" if versions is not None else "unknown"))
         console.print(f"  {env['name']} packages: {summary}", markup=False)
-        console.print(f"  {env['name']} detected: {env.get('detected_at') or '—'}", markup=False)
+        console.print(f"  {env['name']} detected: {_display_timestamp(env.get('detected_at'), timezone_name) or '—'}", markup=False)
         if env.get("package_inventory_error"):
             console.print(f"  {env['name']} probe error: {env['package_inventory_error']}", markup=False)
         if env.get("npu_error"):
@@ -586,7 +572,7 @@ def doctor(json_output: bool = typer.Option(False, "--json")):
     console.print(table)
     if hardware.get("accelerator_probe_error"):
         console.print(f"Accelerator probe failed: {hardware['accelerator_probe_error']}", markup=False)
-    _print_environment_report(info["environments"])
+    _print_environment_report(info["environments"], load_platform_config(paths).timezone)
     _print_default_env_note(info.get("default_experiment_environment"))
 
 
@@ -787,7 +773,7 @@ def node_env_list(
     if json_output:
         sys.stdout.write(json.dumps(environments, ensure_ascii=False, indent=2) + "\n")
     else:
-        _print_environment_report(environments)
+        _print_environment_report(environments, load_platform_config(paths).timezone)
 
 
 @env_app.command("show")
@@ -807,7 +793,7 @@ def node_env_show(
     if json_output:
         sys.stdout.write(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
     else:
-        _print_environment_report([info])
+        _print_environment_report([info], load_platform_config(paths).timezone)
         table = Table(title="Installed packages")
         table.add_column("Package")
         table.add_column("Version")
@@ -944,6 +930,7 @@ def project_list():
 def project_deps_check(
     project: str, version: str,
     environment: str = typer.Option(..., "--environment", help="registered experiment environment"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Read requirements.txt and report missing or conflicting packages."""
     from rexp.server.dependencies import check_project_dependencies
@@ -955,7 +942,7 @@ def project_deps_check(
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    _print_record(report, paths, json_output)
 
 
 @deps_app.command("install")
@@ -964,6 +951,7 @@ def project_deps_install(
     environment: str = typer.Option(..., "--environment", help="registered experiment environment"),
     sha256: str = typer.Option(..., "--sha256", help="requirements hash returned by deps check"),
     yes: bool = typer.Option(False, "--yes", "-y", help="confirm changes to this environment"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Install checked requirements into an idle, registered experiment environment."""
     from rexp.server.dependencies import install_project_dependencies
@@ -978,7 +966,7 @@ def project_deps_install(
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    _print_record(report, paths, json_output)
 
 def _show_assets(items: list[dict]) -> None:
     if not items:
@@ -997,9 +985,12 @@ def _show_assets(items: list[dict]) -> None:
         )
     console.print(table)
 
+    if any(item.get("status") == "downloading" for item in items):
+        console.print("Downloading: Size shows downloaded bytes, not the final asset size.")
 
-def _asset_show_one(info: dict) -> None:
-    sys.stdout.write(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+
+def _asset_show_one(info: dict, paths: Paths, json_output: bool = False) -> None:
+    _print_record(info, paths, json_output)
 
 
 def _human_size(size: int | None) -> str:
@@ -1016,20 +1007,21 @@ def _human_size(size: int | None) -> str:
 
 
 @model_app.command("list")
-def model_list():
+def model_list(json_output: bool = typer.Option(False, "--json", help="Return machine-readable asset records with offset-aware timestamps.")):
     """List models in models_store."""
     paths = _paths()
     _require_initialized(paths)
-    _show_assets(asset_registry.list_models(paths))
+    items = asset_registry.list_models(paths)
+    _json(items) if json_output else _show_assets(items)
 
 
 @model_app.command("show")
-def model_show(name: str):
+def model_show(name: str, json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use.")):
     """Show one model asset (manifest + path)."""
     paths = _paths()
     _require_initialized(paths)
     try:
-        _asset_show_one(asset_registry.get_model(paths, name))
+        _asset_show_one(asset_registry.get_model(paths, name), paths, json_output)
     except FileNotFoundError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
@@ -1042,6 +1034,7 @@ def model_add(
     repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Add a model: copy a local dir or download a repo into models_store/<name>."""
     paths = _paths()
@@ -1051,7 +1044,7 @@ def model_add(
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    _asset_show_one(info)
+    _asset_show_one(info, paths, json_output)
     if info["status"] == "failed":
         raise typer.Exit(1)
 
@@ -1062,19 +1055,20 @@ def model_update(
     description: Optional[str] = typer.Option(None, "--description", "-d"),
     source: Optional[str] = typer.Option(None, "--source"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Update model metadata (description / source / repo id)."""
     paths = _paths()
     _require_initialized(paths)
     try:
-        _asset_show_one(asset_registry.update_model(paths, name, description=description, source=source, repo_id=repo_id))
+        _asset_show_one(asset_registry.update_model(paths, name, description=description, source=source, repo_id=repo_id), paths, json_output)
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
 
 
 @model_app.command("retry")
-def model_retry(name: str):
+def model_retry(name: str, json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use.")):
     """Retry a failed model download under the same asset name."""
     paths = _paths()
     _require_initialized(paths)
@@ -1083,7 +1077,7 @@ def model_retry(name: str):
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    _asset_show_one(info)
+    _asset_show_one(info, paths, json_output)
     if info["status"] == "failed":
         raise typer.Exit(1)
 
@@ -1104,20 +1098,21 @@ def model_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", help=
 
 
 @dataset_app.command("list")
-def dataset_list():
+def dataset_list(json_output: bool = typer.Option(False, "--json", help="Return machine-readable asset records with offset-aware timestamps.")):
     """List datasets in datasets_store."""
     paths = _paths()
     _require_initialized(paths)
-    _show_assets(asset_registry.list_datasets(paths))
+    items = asset_registry.list_datasets(paths)
+    _json(items) if json_output else _show_assets(items)
 
 
 @dataset_app.command("show")
-def dataset_show(name: str):
+def dataset_show(name: str, json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use.")):
     """Show one dataset asset."""
     paths = _paths()
     _require_initialized(paths)
     try:
-        _asset_show_one(asset_registry.get_dataset(paths, name))
+        _asset_show_one(asset_registry.get_dataset(paths, name), paths, json_output)
     except FileNotFoundError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
@@ -1130,6 +1125,7 @@ def dataset_add(
     repo_id: Optional[str] = typer.Option(None, "--repo-id", help="repo id to download"),
     path: Optional[str] = typer.Option(None, "--path", help="server-local directory to copy in"),
     description: Optional[str] = typer.Option(None, "--description", "-d"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Add a dataset: copy a local dir or download a repo into datasets_store/<name>."""
     paths = _paths()
@@ -1139,7 +1135,7 @@ def dataset_add(
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    _asset_show_one(info)
+    _asset_show_one(info, paths, json_output)
     if info["status"] == "failed":
         raise typer.Exit(1)
 
@@ -1150,19 +1146,20 @@ def dataset_update(
     description: Optional[str] = typer.Option(None, "--description", "-d"),
     source: Optional[str] = typer.Option(None, "--source"),
     repo_id: Optional[str] = typer.Option(None, "--repo-id"),
+    json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use."),
 ):
     """Update dataset metadata."""
     paths = _paths()
     _require_initialized(paths)
     try:
-        _asset_show_one(asset_registry.update_dataset(paths, name, description=description, source=source, repo_id=repo_id))
+        _asset_show_one(asset_registry.update_dataset(paths, name, description=description, source=source, repo_id=repo_id), paths, json_output)
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
 
 
 @dataset_app.command("retry")
-def dataset_retry(name: str):
+def dataset_retry(name: str, json_output: bool = typer.Option(False, "--json", help="Keep offset-aware timestamps for machine use.")):
     """Retry a failed dataset download under the same asset name."""
     paths = _paths()
     _require_initialized(paths)
@@ -1171,7 +1168,7 @@ def dataset_retry(name: str):
     except Exception as exc:
         console.print(f"[red]{type(exc).__name__}: {exc}[/red]")
         raise typer.Exit(1)
-    _asset_show_one(info)
+    _asset_show_one(info, paths, json_output)
     if info["status"] == "failed":
         raise typer.Exit(1)
 
@@ -1380,7 +1377,8 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     else:
         evaluation_state = "pending (automatic evaluation off)" if not platform_cfg.auto_evaluate else "pending"
     checkpoint = r["checkpoint"]
-    console.print(f"checkpoint: {json.dumps(checkpoint['latest'], ensure_ascii=False) if checkpoint['latest'] else 'none'}", markup=False)
+    checkpoint_display = _display_record(checkpoint['latest'], platform_cfg.timezone)
+    console.print(f"checkpoint: {json.dumps(checkpoint_display, ensure_ascii=False) if checkpoint_display else 'none'}", markup=False)
     console.print(f"can_resume: {checkpoint['can_resume']}; reason: {checkpoint['resume_blocked_reason'] or 'ready'}")
     console.print(f"progress_since_checkpoint: {checkpoint['progress_since_checkpoint']}")
     console.print(f"evaluation: {evaluation_state}; configured: {configured.evaluation}")
@@ -1543,7 +1541,7 @@ def eval(
     console.print(
         f"[green]Evaluation written: {paths.run_dir(r['project'], r['version'], run_id) / 'evaluation' / 'metrics.json'}[/green]"
     )
-    console.print(json.dumps(results, ensure_ascii=False, indent=2))
+    _print_record(results, paths)
     store.close()
 
 
@@ -1568,7 +1566,7 @@ def analyze(
     console.print(
         f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"
     )
-    console.print(json.dumps(summary, ensure_ascii=False, indent=2))
+    _print_record(summary, paths)
     store.close()
 
 
