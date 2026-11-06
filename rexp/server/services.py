@@ -419,7 +419,39 @@ def upload_project_files(paths: Paths, project: str, version: str, files: dict[s
 def node_info(paths: Paths) -> dict:
     cfg = load_platform_config(paths)
     det = node_local.detect_local_node(cfg.platform_version)
-    return {"node_id": cfg.node_id, **node_local.public_hardware(det)}
+    from rexp.core.device_policy import policy_snapshot
+    return {"node_id": cfg.node_id, **node_local.public_hardware(det),
+            "device_policy": policy_snapshot(load_nodes_config(paths), det)}
+
+
+def node_devices(paths: Paths, allowed: list[str] | None = None, *, all_devices: bool = False,
+                 no_devices: bool = False) -> dict:
+    """Read or set the node-wide pool. Resolve CLI indices once, persist UUIDs."""
+    from rexp.core.config import save_nodes_config
+    from rexp.core.device_policy import device_uuid, devices_from_node, policy_snapshot
+    if sum((allowed is not None, all_devices, no_devices)) > 1:
+        raise ValueError("Choose only one of --allow, --all or --none")
+    config = load_nodes_config(paths)
+    node = node_info(paths)
+    if all_devices:
+        config.allowed_device_uuids = None
+    elif no_devices:
+        config.allowed_device_uuids = []
+    elif allowed is not None:
+        devices = devices_from_node(node)
+        selected = []
+        for value in allowed:
+            if value in (config.allowed_device_uuids or []):
+                selected.append(value)
+                continue
+            found = [d for d in devices if str(d['index']) == value or device_uuid(d) == value]
+            if len(found) != 1 or not device_uuid(found[0]):
+                raise ValueError(f"Device {value!r} is missing or has no verified stable UUID; access was not changed")
+            selected.append(device_uuid(found[0]))
+        config.allowed_device_uuids = list(dict.fromkeys(selected))
+    if allowed is not None or all_devices or no_devices:
+        save_nodes_config(paths, config)
+    return policy_snapshot(config, node)
 
 
 _KEY_PACKAGES = (

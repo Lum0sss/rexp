@@ -21,7 +21,8 @@ class TestSchedulerChecks(PlatformTestCase):
         hardware = node_local.detect_local_node()
         hardware.update(gpu_count=1, gpu_vram_mb=8192,
                         gpu_devices='[{"index":0,"name":"test","memory_mb":8192}]')
-        with mock.patch.object(node_local, "detect_local_node", return_value=hardware):
+        with mock.patch.object(node_local, "detect_local_node", return_value=hardware), \
+             mock.patch.object(node_local, "_detect_nvidia_gpus", return_value=("test", 1, 8192, "", [{"index": 0, "name": "test", "memory_mb": 8192}])):
             self.start_scheduler()
             try:
                 r = self.wait_status(run_id, {"WAITING_FOR_RESOURCE"})

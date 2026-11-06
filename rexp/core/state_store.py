@@ -23,7 +23,7 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested",
-    "allocated_gpu_ids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
+    "allocated_gpu_ids", "allocated_device_uuids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
 ]
 
 
@@ -150,6 +150,10 @@ class StateStore:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN total_samples INTEGER")
             if "allocated_gpu_ids" not in run_cols:
                 self._conn.execute("ALTER TABLE runs ADD COLUMN allocated_gpu_ids TEXT")
+            for table_name in ("runs", "tune_leases"):
+                columns = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table_name})")}
+                if 'allocated_device_uuids' not in columns:
+                    self._conn.execute(f"ALTER TABLE {table_name} ADD COLUMN allocated_device_uuids TEXT")
             env_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(env_cache)").fetchall()}
             for column in ("packages", "package_inventory_error"):
                 if column not in env_cols:
@@ -290,7 +294,7 @@ class StateStore:
             return cursor.rowcount == 1
 
     def reserve_run(self, run_id: str, scheduler_pid: int, gpu_ids: list[int],
-                    cpu_cores: int, ram_gb: float, node_cpu: int, node_ram: float) -> bool:
+                    cpu_cores: int, ram_gb: float, node_cpu: int, node_ram: float, device_uuids: list[str] | None = None) -> bool:
         """Claim one queued run for the current scheduler before spawning it."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -305,13 +309,13 @@ class StateStore:
                         row[0] not in {s.value for s in QUEUED_STATUSES}):
                     self._conn.rollback()
                     return False
-                if not self._capacity_available(gpu_ids, cpu_cores, ram_gb, node_cpu, node_ram, exclude_run=run_id):
+                if not self._capacity_available(gpu_ids, cpu_cores, ram_gb, node_cpu, node_ram, exclude_run=run_id, device_uuids=device_uuids):
                     self._conn.rollback()
                     return False
                 self._conn.execute(
-                    "UPDATE runs SET status = ?, allocated_gpu_ids = ?, wait_reason = NULL "
+                    "UPDATE runs SET status = ?, allocated_gpu_ids = ?, allocated_device_uuids = ?, wait_reason = NULL "
                     "WHERE run_id = ?",
-                    (ExperimentStatus.RUNNING.value, json.dumps(gpu_ids), run_id),
+                    (ExperimentStatus.RUNNING.value, json.dumps(gpu_ids), json.dumps(device_uuids) if device_uuids is not None else None, run_id),
                 )
                 self._conn.commit()
                 return True
@@ -332,13 +336,18 @@ class StateStore:
                 holders.append({**lease, 'run_id': f"{lease['run_id']}/{lease['trial_id']}"})
         return holders
 
-    def _capacity_available(self, gpu_ids, cpu, ram, node_cpu, node_ram, exclude_run=None):
+    def _capacity_available(self, gpu_ids, cpu, ram, node_cpu, node_ram, exclude_run=None, device_uuids=None):
         holders = self.resource_holders(exclude_run)
         for holder in holders:
             res = json.loads(holder.get('resources') or '{}')
             ids = holder.get('allocated_gpu_ids')
-            if gpu_ids and res.get('gpu_count', 0) and (ids is None or set(gpu_ids).intersection(json.loads(ids))):
-                return False
+            if gpu_ids and res.get('gpu_count', 0):
+                pinned = holder.get('allocated_device_uuids')
+                if device_uuids is not None and pinned is not None:
+                    if set(device_uuids).intersection(json.loads(pinned)):
+                        return False
+                elif ids is None or set(gpu_ids).intersection(json.loads(ids)):
+                    return False
         return (sum(json.loads(h.get('resources') or '{}').get('cpu_cores', 0) for h in holders) + cpu <= node_cpu and
                 sum(json.loads(h.get('resources') or '{}').get('ram_gb', 0) for h in holders) + ram <= node_ram)
 
@@ -368,7 +377,7 @@ class StateStore:
         else:
             self._execute('UPDATE tune_leases SET wait_reason=? WHERE lease_id=?', (wait_reason, lease_id))
 
-    def reserve_trial(self, lease_id, scheduler_pid, gpu_ids, node_cpu, node_ram):
+    def reserve_trial(self, lease_id, scheduler_pid, gpu_ids, node_cpu, node_ram, device_uuids=None):
         from rexp.core.schemas import ExperimentConfig
         with self._lock:
             try:
@@ -390,10 +399,10 @@ class StateStore:
                         used('gpu_count') + len(gpu_ids) > config.resources.gpu_count or
                         used('cpu_cores') + res['cpu_cores'] > config.resources.cpu_cores or
                         used('ram_gb') + res['ram_gb'] > config.resources.ram_gb or
-                        not self._capacity_available(gpu_ids, res['cpu_cores'], res['ram_gb'], node_cpu, node_ram)):
+                        not self._capacity_available(gpu_ids, res['cpu_cores'], res['ram_gb'], node_cpu, node_ram, device_uuids=device_uuids)):
                     self._conn.rollback()
                     return False
-                self._conn.execute("UPDATE tune_leases SET status='GRANTED',allocated_gpu_ids=?,wait_reason=NULL WHERE lease_id=?", (json.dumps(gpu_ids), lease_id))
+                self._conn.execute("UPDATE tune_leases SET status='GRANTED',allocated_gpu_ids=?,allocated_device_uuids=?,wait_reason=NULL WHERE lease_id=?", (json.dumps(gpu_ids), json.dumps(device_uuids) if device_uuids is not None else None, lease_id))
                 self._conn.commit()
                 return True
             except Exception:

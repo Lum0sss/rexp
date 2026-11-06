@@ -78,6 +78,12 @@ def build_mcp(paths: Paths):
         return services.node_gpu_limit(paths, max_per_run, unlimited=unlimited)
 
     @mcp.tool()
+    def node_devices(allowed: Optional[list[str]] = None, all_devices: bool = False,
+                     no_devices: bool = False) -> dict:
+        """Show/set permitted devices, pinned to stable UUIDs. None reads current policy."""
+        return services.node_devices(paths, allowed, all_devices=all_devices, no_devices=no_devices)
+
+    @mcp.tool()
     def node_info() -> dict:
         return services.node_info(paths)
 

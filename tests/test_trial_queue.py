@@ -65,6 +65,24 @@ class TestTrialQueue(PlatformTestCase):
     def finish_trial(self, name):
         self.db.update_trial_lease(name, status='RELEASED')
 
+    def test_trial_uses_only_authorized_uuid_after_indices_shift(self):
+        if self.db.get_node(self.node.node_id).get('accelerator_backend') == 'npu':
+            self.skipTest('Current NPU detector does not expose stable UUIDs')
+        self.db.upsert_node(node_id=self.node.node_id,gpu_devices=json.dumps([
+            {'index':0,'uuid':'GPU-foreign','memory_mb':11264},
+            {'index':1,'uuid':'GPU-mine','memory_mb':11264}]))
+        self.node.allowed_device_uuids=['GPU-mine']
+        lease=self.trial('restricted')
+        self.dispatch()
+        allocation=self.db.get_trial_lease(lease)
+        self.assertEqual(json.loads(allocation['allocated_gpu_ids']),[1])
+        self.assertEqual(json.loads(allocation['allocated_device_uuids']),['GPU-mine'])
+        self.node.allowed_device_uuids=[]
+        waiting=self.trial('blocked')
+        self.dispatch()
+        self.assertEqual(self.db.get_trial_lease(waiting)['status'],'REQUESTED')
+        self.assertIn('device access policy',self.db.get_trial_lease(waiting)['wait_reason'])
+
     def test_one_free_card_runs_normal_while_other_trial_continues_then_search_refills(self):
         a, b = self.trial('a'), self.trial('b')
         self.dispatch(); self.dispatch()

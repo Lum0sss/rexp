@@ -315,3 +315,8 @@ CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不�
 Web 不通过提高输出上限拉取全部 trials 后再 slice；浏览器按完整 URL 缓存并合并
 并发请求，运行状态和历史页分别刷新。现阶段仍为节点本地快照扫描，不是数据库索引分页；
 网络传输量由页大小和图表抽样上限约束。
+
+
+### Device ownership on shared nodes
+
+A per-root UUID allowlist gates ordinary tasks and Ray Tune trial leases before allocation. Driver inventory is refreshed when dispatching queued NVIDIA work; failures do not fall back to stale card numbering. Access policy applies before experiment affinity/VRAM filters. SQLite reservations record UUIDs, compare physical identity for occupancy, and pass UUID CUDA masks to runners/trials. No driver settings or other users' processes are changed. Pool updates affect subsequent dispatch; running allocations finish normally. Ascend stable identity selection remains unavailable until a verified identifier is exposed by the detector.

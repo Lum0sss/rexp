@@ -873,6 +873,35 @@ def node_schedule_set(
     _print_daily_run_window(schedule, show_scheduler_hint=True)
 
 
+@node_app.command("devices")
+def node_devices(
+    allow: Optional[list[str]] = typer.Option(None, "--allow", help="Allow a current device index or stable UUID; repeat for multiple devices"),
+    all_devices: bool = typer.Option(False, "--all", help="Allow every visible device, including newly added cards"),
+    no_devices: bool = typer.Option(False, "--none", help="Disable new accelerator allocations; CPU runs remain available"),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Show or configure this platform's device pool, pinned to stable UUIDs."""
+    paths = _paths()
+    _require_initialized(paths)
+    try:
+        data = services.node_devices(paths, allow, all_devices=all_devices, no_devices=no_devices)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        _json(data)
+        return
+    console.print(f"Device access: {data['mode']}")
+    table = Table("Index", "Device", "Stable UUID", "Access")
+    for device in data['devices']:
+        table.add_row(str(device['index']), device['name'], device['stable_id'] or "unavailable",
+                      "allowed" if device['allowed'] else "excluded")
+    console.print(table)
+    for value in data['missing_device_uuids']:
+        console.print(f"Missing allowed device: {value}; no replacement will be used", markup=False)
+    console.print(data['message'])
+
+
 @node_app.command("gpu-limit")
 def node_gpu_limit(
     max_per_run: Optional[int] = typer.Option(None, "--max-per-run", min=1),

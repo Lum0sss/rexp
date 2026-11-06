@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.accelerators import environment_error, node_backend, runner_device_environment, search_controller_environment
+from rexp.core.device_policy import allocation_uuids, device_uuid
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
@@ -190,7 +191,7 @@ class Scheduler:
                 self._resume_startup_runs(startup_resumes)
                 self._release_finished_allocations()
                 self._auto_pause(node_cfg)
-                self._dispatch(node_cfg, cfg)
+                self._dispatch(node_cfg, cfg, refresh_hardware=True)
                 self._monitor_running(cfg)
                 self._maybe_evaluate_all(cfg)
                 self._update_platform_status(node_cfg)
@@ -325,7 +326,7 @@ class Scheduler:
             time.sleep(1.0)
 
     # ---------------- dispatch ----------------------------------------
-    def _dispatch(self, node_cfg, cfg) -> None:
+    def _dispatch(self, node_cfg, cfg, *, refresh_hardware=False) -> None:
         if (self.store.get_platform_status() or {}).get("scheduler_pid") != os.getpid():
             return
         candidates = self.store.list_runs(status=[s.value for s in QUEUED_STATUSES])
@@ -347,6 +348,13 @@ class Scheduler:
                                'trial_id': lease['trial_id'], 'queue_order': lease['queue_order'],
                                'config_snapshot': config.to_yaml_text(), 'status': 'PENDING',
                                'priority': int(bool(parent.get('tune_yield')))})
+        if refresh_hardware and node_backend(node_info) == 'cuda' and any(
+                json.loads(r.get('resources') or '{}').get('gpu_count', 0) for r in candidates):
+            name, count, memory, driver, devices = node_local._detect_nvidia_gpus()
+            node_info = {**node_info, 'gpu_name': name, 'gpu_count': count,
+                         'gpu_vram_mb': memory, 'gpu_driver': driver, 'gpu_devices': json.dumps(devices)}
+            self.store.upsert_node(node_id=node_cfg.node_id, gpu_name=name, gpu_count=count,
+                                   gpu_vram_mb=memory, gpu_driver=driver, gpu_devices=json.dumps(devices))
         candidates.sort(key=lambda r: (r.get('priority', 0), r.get('queue_order') or 0))
         holders = self._resource_holders()
         for run in candidates:
@@ -354,7 +362,8 @@ class Scheduler:
             if decision is None:
                 if run.get('lease_id'):
                     granted = self.store.reserve_trial(run['lease_id'], os.getpid(), gpu_ids,
-                                                       node_info.get('cpu_cores') or 0, node_info.get('ram_gb') or 0)
+                                                       node_info.get('cpu_cores') or 0, node_info.get('ram_gb') or 0,
+                                                       device_uuids=allocation_uuids(node_info, gpu_ids))
                     if not granted:
                         self.store.update_trial_lease(run['lease_id'], wait_reason='search concurrency/resource pool limit')
                         continue
@@ -428,17 +437,18 @@ class Scheduler:
                 f"{node_cfg.max_gpus_per_run} GPU(s) per {'trial' if exp_cfg.tune else 'run'}",
             )
         gpu_ids = []
-        if res.gpu_count > 0:
+        requested_gpus = exp_cfg.tune.gpus_per_trial if exp_cfg.tune else res.gpu_count
+        if requested_gpus > 0:
             backend = node_backend(node_info)
             label = "NPU" if backend == "npu" else "GPU"
             if res.accelerator_backend not in ("auto", backend):
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"run requires {res.accelerator_backend}; node backend is {backend}")
             gpu_count = node_info.get("gpu_count") or 0
-            if gpu_count < res.gpu_count:
+            if gpu_count < requested_gpus:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"not enough {label}s: need {res.gpu_count}, node has {gpu_count}",
+                    f"not enough {label}s: need {requested_gpus}, node has {gpu_count}",
                 )
             devices = json.loads(node_info.get("gpu_devices") or "[]")
             if not devices and backend == "npu":
@@ -447,15 +457,20 @@ class Scheduler:
             if not devices:
                 devices = [{"index": i, "memory_mb": node_info.get("gpu_vram_mb") or 0}
                            for i in range(gpu_count)]
+            if node_cfg.allowed_device_uuids is not None:
+                devices = [d for d in devices if device_uuid(d) in node_cfg.allowed_device_uuids]
+                if len(devices) < requested_gpus:
+                    return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                                f"device access policy: need {requested_gpus} {label}(s), {len(devices)} allowed and present; missing devices are not replaced")
             capable = [device for device in devices
                        if not res.min_vram_gb or
                        device["memory_mb"] >= res.min_vram_gb * 1024]
             if res.gpu_ids is not None:
                 capable = [device for device in capable if device['index'] in res.gpu_ids]
-            if len(capable) < res.gpu_count:
+            if len(capable) < requested_gpus:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                    f"VRAM too small: need {res.gpu_count} {label}(s) with at least "
+                    f"VRAM too small: need {requested_gpus} {label}(s) with at least "
                     f"{res.min_vram_gb}GB each; found {len(capable)}",
                 )
             cache = self.store.get_env_cache(env_name)
@@ -465,22 +480,31 @@ class Scheduler:
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
                     f"environment '{env_name}': {error}",
                 )
-            if backend == "npu" and (cache.get("npu_device_count") or 0) < res.gpu_count:
+            if backend == "npu" and (cache.get("npu_device_count") or 0) < requested_gpus:
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            f"environment '{env_name}' sees fewer NPUs than requested ({res.gpu_count})")
+                            f"environment '{env_name}' sees fewer NPUs than requested ({requested_gpus})")
             occupied = {}
             for holder in holders:
                 ids = holder.get("allocated_gpu_ids")
                 if ids is None and json.loads(holder.get("resources") or "{}").get("gpu_count", 0) > 0:
                     ids = json.dumps([device["index"] for device in devices])
+                pinned = holder.get("allocated_device_uuids")
+                if pinned is not None:
+                    ids = json.dumps([d['index'] for d in json.loads(node_info.get('gpu_devices') or '[]')
+                                      if device_uuid(d) in json.loads(pinned)])
+                elif backend == "cuda" and node_cfg.allowed_device_uuids is not None and json.loads(holder.get('resources') or '{}').get('gpu_count', 0):
+                    # Legacy allocations have only an index, so their identity after
+                    # a topology change cannot be recovered safely.
+                    return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                                "waiting for legacy device allocations to finish (stable UUID unavailable)")
                 for gpu_id in json.loads(ids or "[]"):
                     occupied[gpu_id] = holder["run_id"]
             gpu_ids = [device["index"] for device in capable
-                       if device["index"] not in occupied][:res.gpu_count]
-            if len(gpu_ids) < res.gpu_count:
+                       if device["index"] not in occupied][:requested_gpus]
+            if len(gpu_ids) < requested_gpus:
                 owners = ", ".join(f"{label} {gpu}: {owner}" for gpu, owner in sorted(occupied.items()))
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            f"need {res.gpu_count} free {label}(s); reserved by {owners}")
+                            f"need {requested_gpus} free {label}(s); reserved by {owners}")
         reserved_cpu = sum(json.loads(h.get("resources") or "{}").get("cpu_cores", 0)
                            for h in holders)
         reserved_ram = sum(json.loads(h.get("resources") or "{}").get("ram_gb", 0)
@@ -531,6 +555,7 @@ class Scheduler:
             run["run_id"], os.getpid(), gpu_ids,
             0 if exp_config.tune else resources.cpu_cores, 0 if exp_config.tune else resources.ram_gb,
             node_info.get("cpu_cores") or 0, node_info.get("ram_gb") or 0,
+            device_uuids=allocation_uuids(node_info, gpu_ids),
         ):
             return
         env_name = run.get("environment") or "default"

@@ -473,3 +473,8 @@ trainable 每隔合适批次调用 `tune.report`，携带 `samples_completed`（
 `config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
 CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
 `tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。
+
+
+### 共享服务器的设备范围
+
+先询问用户允许使用哪些卡，通过 `rexp node devices --allow <当前卡号或UUID>` 配置，可重复传多张卡。禁止把暂时空闲理解为归自己使用。平台按驱动 UUID 持久绑定范围，普通 run 与 Ray Tune 尝试都不能突破该范围。自动分配时不设置 `resources.gpu_ids`；该实验级参数使用当前卡号，不是持久的物理身份。掉卡后不补用其他卡。实验脚本不可覆盖平台设置的 CUDA/NPU 可见设备掩码，不可绕过平台使用全部设备。当前 NPU 探针没有经验证的稳定 UUID，不能承诺 NPU 按逻辑编号持久绑定。

@@ -37,6 +37,8 @@ def trial_allocation(root, run_id, trial_id, controller_pid, experiment):
         from rexp.core.accelerators import runner_device_environment
         node = store.get_node(load_nodes_config(Paths(root)).node_id) or {}
         masked = runner_device_environment(node, devices, dict(os.environ))
+        if lease.get('allocated_device_uuids') is not None and masked.get('REXP_ACCELERATOR_BACKEND') == 'cuda':
+            masked['CUDA_VISIBLE_DEVICES'] = ','.join(json.loads(lease['allocated_device_uuids']))
         for key in ("CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "REXP_ACCELERATOR_BACKEND"):
             if key in masked:
                 os.environ[key] = masked[key]

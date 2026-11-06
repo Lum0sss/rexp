@@ -433,3 +433,10 @@ trials 只含列表字段和目标指标，parameters={}、history=[]；完整�
 metric、successful、sampled、histogram（全体计数）、optimization（先用全体成功结果
 计算累计最优，再等距抽样至 350 点）、best（当前指标最优尝试的列表字段）。
 参数图明确标记抽样范围。不新增数据库表，不改变实验或调度存储格式，不导入 Ray。
+
+
+### Device access and allocation identities
+
+`NodeConfig.allowed_device_uuids: list[str] | null` in `configs/nodes.yaml`: null permits all visible accelerators (legacy default); [] prevents new accelerator allocations; a nonempty list permits only matching driver UUIDs. Missing UUIDs remain configured but unavailable. `node devices --json` schema_version=1 returns mode, allowed_device_uuids, missing_device_uuids and devices (current index, stable_id, allowed). Current NPU probes have no verified stable IDs and cannot be selected by index for persistent access.
+
+SQLite `runs.allocated_device_uuids` and `tune_leases.allocated_device_uuids` are nullable JSON arrays, migrated additively. New NVIDIA allocations persist UUIDs atomically with legacy allocated_gpu_ids. Busy-device comparisons and trial masks use these identities even after indices change. Null retains legacy allocations; [] is a known empty allocation. Existing run IDs and numeric allocation fields are preserved.

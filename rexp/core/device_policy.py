@@ -1,0 +1,36 @@
+"""Node-wide device access policy, pinned to driver-provided stable identities."""
+from __future__ import annotations
+
+import json
+
+
+def devices_from_node(node: dict) -> list[dict]:
+    devices = node.get('gpu_devices') or []
+    return json.loads(devices) if isinstance(devices, str) else devices
+
+
+def device_uuid(device: dict) -> str | None:
+    value = device.get('uuid')
+    # Do not persist synthetic indices, board/chip indices or PCI addresses as UUIDs.
+    return value if isinstance(value, str) and value.startswith(('GPU-', 'MIG-')) else None
+
+
+def allocation_uuids(node: dict, indices: list[int]) -> list[str] | None:
+    by_index = {d['index']: device_uuid(d) for d in devices_from_node(node)}
+    values = [by_index.get(i) for i in indices]
+    return values if all(values) else None
+
+
+def policy_snapshot(config, node: dict) -> dict:
+    allowed = config.allowed_device_uuids
+    devices = devices_from_node(node)
+    present = {device_uuid(d) for d in devices if device_uuid(d)}
+    return {
+        'schema_version': 1,
+        'mode': 'all' if allowed is None else 'selected',
+        'allowed_device_uuids': allowed,
+        'missing_device_uuids': sorted(set(allowed or []) - present),
+        'devices': [{**d, 'stable_id': device_uuid(d),
+                     'allowed': allowed is None or device_uuid(d) in allowed} for d in devices],
+        'message': 'Changes apply to new allocations; running tasks keep their devices.',
+    }
