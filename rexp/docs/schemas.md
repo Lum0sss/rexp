@@ -440,3 +440,15 @@ metric、successful、sampled、histogram（全体计数）、optimization（先
 `NodeConfig.allowed_device_uuids: list[str] | null` in `configs/nodes.yaml`: null permits all visible accelerators (legacy default); [] prevents new accelerator allocations; a nonempty list permits only matching driver UUIDs. Missing UUIDs remain configured but unavailable. `node devices --json` schema_version=1 returns mode, allowed_device_uuids, missing_device_uuids and devices (current index, stable_id, allowed). Current NPU probes have no verified stable IDs and cannot be selected by index for persistent access.
 
 SQLite `runs.allocated_device_uuids` and `tune_leases.allocated_device_uuids` are nullable JSON arrays, migrated additively. New NVIDIA allocations persist UUIDs atomically with legacy allocated_gpu_ids. Busy-device comparisons and trial masks use these identities even after indices change. Null retains legacy allocations; [] is a known empty allocation. Existing run IDs and numeric allocation fields are preserved.
+
+
+## 调度器开机服务与恢复意图
+
+runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停止时对其暂停的
+任务置 1，用户主动暂停置 0，恢复入队后清零；旧暂停记录默认为 0。RUNNING 崩溃且有断点
+时可标记为 1。该字段与 `resume_requested`（runner 本次从断点启动）不同。
+
+`rexp autostart --json` / MCP `scheduler_autostart` 返回 `supported`、`installed`、`enabled`、
+`active`、`boot_ready`、`manager`、`platform_root`、`log_path`，支持的系统附加 `unit_name`、
+`unit_path`、`scope`，不可用原因在 `message`。`status --json` 增加 `autostart` 对象。
+自启动开关存储于 systemd enable 状态，不增加重复的 YAML 开关。关闭不发送 stop。

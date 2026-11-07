@@ -91,8 +91,9 @@ def resolve_conda_python(env_name: str) -> Optional[str]:
 
 
 class Scheduler:
-    def __init__(self, paths: Paths, store: StateStore):
+    def __init__(self, paths: Paths, store: StateStore, *, resume_interrupted: bool = False):
         self.paths = paths
+        self.resume_interrupted = resume_interrupted
         self.store = store
         self._stop_flag = threading.Event()
         self._no_grace = False
@@ -256,6 +257,9 @@ class Scheduler:
                     ExperimentStatus.RECOVERABLE.value, ExperimentStatus.PAUSING.value):
                 candidates.discard(run_id)
                 continue
+            if self.resume_interrupted and not run.get('resume_on_start'):
+                candidates.discard(run_id)
+                continue
             # PAUSED can be written just before cleanup finishes. Wait until the
             # entire previous process group exits, including surviving children.
             if is_process_group_alive(run.get("pid")):
@@ -280,6 +284,7 @@ class Scheduler:
                     self.store.update_run(
                         run["run_id"],
                         status=ExperimentStatus.RECOVERABLE.value,
+                        resume_on_start=1 if run["status"] == "RUNNING" else int(bool(run.get("resume_on_start"))),
                         wait_reason="node restarted or process died unexpectedly; checkpoint available",
                         finished_at=now_iso(),
                     )
@@ -302,10 +307,12 @@ class Scheduler:
             for run in self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES]):
                 self._request_pause(run)
 
-    def _request_pause(self, run) -> None:
+    def _request_pause(self, run, *, resume_after_start=False) -> None:
         if run["status"] not in (ExperimentStatus.RUNNING.value, ExperimentStatus.PAUSING.value):
             return
-        self.store.update_run(run["run_id"], status=ExperimentStatus.PAUSING.value)
+        self.store.update_run_if_status(run["run_id"], ("RUNNING",),
+                                        status=ExperimentStatus.PAUSING.value,
+                                        resume_on_start=int(resume_after_start))
         pause_file = (
             self.paths.run_dir(run["project"], run["version"], run["run_id"])
             / "logs"
@@ -316,7 +323,7 @@ class Scheduler:
     def _graceful_pause_all(self) -> None:
         active = self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES])
         for run in active:
-            self._request_pause(run)
+            self._request_pause(run, resume_after_start=True)
         cfg = load_platform_config(self.paths)
         deadline = time.time() + cfg.stop_timeout_seconds
         while time.time() < deadline:
@@ -629,6 +636,7 @@ class Scheduler:
                     self.store.update_run(
                         run["run_id"],
                         status=ExperimentStatus.RECOVERABLE.value,
+                        resume_on_start=1 if run["status"] == "RUNNING" else int(bool(run.get("resume_on_start"))),
                         wait_reason="runner died unexpectedly; checkpoint available",
                         finished_at=now_iso(),
                     )

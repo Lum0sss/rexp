@@ -320,3 +320,17 @@ Web 不通过提高输出上限拉取全部 trials 后再 slice；浏览器按�
 ### Device ownership on shared nodes
 
 A per-root UUID allowlist gates ordinary tasks and Ray Tune trial leases before allocation. Driver inventory is refreshed when dispatching queued NVIDIA work; failures do not fall back to stale card numbering. Access policy applies before experiment affinity/VRAM filters. SQLite reservations record UUIDs, compare physical identity for occupancy, and pass UUID CUDA masks to runners/trials. No driver settings or other users' processes are changed. Pool updates affect subsequent dispatch; running allocations finish normally. Ascend stable identity selection remains unavailable until a verified identifier is exposed by the detector.
+
+
+### 可选的节点开机服务
+
+`server/autostart.py` 为每个绝对 PLATFORM_ROOT 生成独立 systemd unit，以安装平台的
+Python 启动 `rexp start --foreground --resume-interrupted`。注册显式 opt-in；非 root
+需要 user manager + linger，root 使用 system manager。CLI 与原生 MCP `scheduler_autostart`
+共用此服务层；Web 通过通用插件命令调用，SSH-MCP 不承担节点调度器生命周期。
+
+SIGTERM/SIGINT 只设置停止标记，由调度循环请求 checkpoint 并等待 runner 退出。
+unit 使用 KillMode=mixed，使停止信号先发给调度器；超出宽限期才清理进程组。
+shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUSING 请求不被 shutdown 覆盖。
+崩溃恢复把有断点的 RUNNING 标为可恢复；自动服务仅重新入队被标记的任务。
+不改变用户主动暂停的任务，也不在缺少有效断点时自动重跑。

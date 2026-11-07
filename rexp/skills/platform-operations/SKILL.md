@@ -94,7 +94,7 @@ Agent 提问时必须完整列出：**安装 uv（推荐）／安装 Conda／使
   实验的 PyTorch/CUDA/NPU 能力看 `rexp node env list`。
 - `rexp platform info [--json]`：平台事实（硬件/环境/CUDA/调度窗口）；
   `--json` 输出稳定 schema 的机器可读 JSON，供 Agent 设计实验前获取。
-- `rexp start`：前台启动**实验调度器**，持续从队列分配任务；需在持久会话中保持进程存活。
+- `rexp start`：启动**实验调度器**，持续从队列分配任务；已注册服务时后台运行，否则需在持久会话中保持进程存活。
   上次进程异常退出时自动清理旧状态再启动。`rexp stop` 请求暂停运行中的实验再退出。
   `rexp submit` 只入队；提交后用 `rexp status` / `rexp queue` 确认调度器存活和任务状态。
   已有调度器运行时直接复用；OFF 时才启动，不为提交新任务重启正在管理实验的调度器。
@@ -273,7 +273,7 @@ rexp node env add default --conda-env llm-platform --description "主要文本�
 rexp node env install-deps default --research --yes
 rexp project create my_idea --version v1
 rexp submit my_idea v1 --config /srv/rexp/research/my_idea/v1/configs/smoke.yaml
-rexp start            # 前台运行；另开终端用 status/queue 查看
+rexp start            # 已注册服务时后台运行，否则前台；用 status/queue 查看
 ```
 
 ### Agent 设计实验前
@@ -338,7 +338,7 @@ rexp start            # 自动续跑；当前窗口不允许运行时仍会等�
 
 ## 6. 边界与禁止
 
-- 不自动管理实验室 SSH/GPU；不自动开机运行；不迁移 target_node 指定的实验。
+- 不自动管理实验室 SSH/GPU；仅在用户开启 autostart 后注册开机运行；不迁移 target_node 指定的实验。
 - 不手动改 `runs/` 下的文件；不把运行产物写进 research/ 或仓库根目录。
 - 平台没有的能力优先用 Plugin / 项目内扩展，改 Core 必须遵守 `AGENTS.md` 的同步规则。
 
@@ -358,7 +358,7 @@ rexp start            # 自动续跑；当前窗口不允许运行时仍会等�
   `rexp run logs ID --lines 50 --json` 提供结构化查询。原有 `rexp runs --json`
   schema_version=1 和默认完整历史保持兼容，终端列表仍默认最近 30 条。
 - submit 只入队并报告调度器进程状态，不主动启动它。调度器不接收任务时，
-  在持久会话中运行 `rexp start`。插件退出或读取 skill 不应关闭调度器。
+  运行 `rexp start`（未注册服务时需持久会话）。插件退出或读取 skill 不应关闭调度器。
 - cancel 返回 `cancellation.process_alive`；CANCELLED 是任务记录状态，不保证旧进程已退出。
   `rexp stop` 请求脚本在安全边界保存/暂停；超时可能终止 runner，最近断点之后的工作可能丢失。
 - run show 新增最近有效断点的保存时间/进度、与当前进度的差值、可否恢复及原因。
@@ -534,3 +534,22 @@ rexp node devices --all   # 明确允许全部可见卡，包括后来新增的�
 修改只影响后续分配，不会强停已有任务。旧运行任务若没有记录 UUID，新限制下的 GPU 分配会等待其结束。搜索的总卡数是上限，只要单次尝试放得下，就能在较小的授权卡池继续运行。`resources.gpu_ids` 是基于当前卡号的额外约束，不能突破节点卡池；自动分配时不要指定它，也不要用它代替持久的 UUID 授权。
 
 此设置只约束当前平台根目录，不修改驱动、系统权限、其他用户进程，也不能阻止别人使用同一张卡。当前昇腾探针没有返回经验证的稳定 UUID，所以不能用 NPU 逻辑编号设置持久授权；继续支持全部可见设备或 `--none`，不能承诺 NPU 掉卡重编号后的单卡绑定。网页资源详情页通过同一 SSH `plugin-run` 调用此接口，旧版节点会提示升级。
+
+
+## 调度器开机自启动（Linux systemd）
+
+`rexp autostart --json` 查询当前根目录的注册状态；`--enable` 开启，`--disable` 关闭。
+安装和 init 不默认注册；用户要求开机自动调度时，初始化完成后执行 `rexp autostart --enable`。
+开启时立即启动尚未运行的调度器；已有调度器则复用，不创建第二个。
+非 root 使用 systemd 用户服务并启用 linger，确保未登录 SSH 也能开机运行。权限不足时报告实际错误，
+按提示请用户执行 `sudo loginctl enable-linger <用户名>` 后再试，不能将仅登录后启动误报为开机就绪。
+`boot_ready=true` 表示开机条件已配置，`active` 只代表托管服务是否运行；已有前台调度器仍可单独运行。
+macOS、Windows 或无 systemd 的主机返回 supported=false，仍可手动 `rexp start`。
+
+已注册服务时 `rexp start` 后台启动服务；`rexp stop` 优雅暂停当前实验并停止服务，不改变开机开关。
+`rexp autostart --disable` 仅关闭下次开机启动，不停止当前实验。服务日志为 `<根目录>/.platform/scheduler.log`。
+服务启动仅恢复因调度器停止/节点中断的有有效断点的任务，用户主动暂停的保持暂停。
+没有有效断点不得声称可以自动恢复，不会静默从零重跑。
+未注册服务时 `rexp start` 保留原来的前台行为（恢复有有效断点的暂停/可恢复任务）；
+`--foreground --resume-interrupted` 可前台运行但仅恢复被中断的任务。
+不要为了验证自启动擅自重启用户的服务器。

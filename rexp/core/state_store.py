@@ -22,7 +22,7 @@ RUNS_COLUMNS = [
     "environment", "seed", "config_snapshot", "resources", "submitted_at",
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
-    "heartbeat_at", "python_executable", "evaluation_results", "resume_requested",
+    "heartbeat_at", "python_executable", "evaluation_results", "resume_requested", "resume_on_start",
     "allocated_gpu_ids", "allocated_device_uuids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
 ]
 
@@ -133,7 +133,7 @@ class StateStore:
             if "accelerator_probe_error" not in cols:
                 self._conn.execute("ALTER TABLE nodes ADD COLUMN accelerator_probe_error TEXT")
             run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
-            for column, definition in (("queue_order", "INTEGER"), ("tune_yield", "INTEGER")):
+            for column, definition in (("queue_order", "INTEGER"), ("tune_yield", "INTEGER"), ("resume_on_start", "INTEGER NOT NULL DEFAULT 0")):
                 if column not in run_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
             for row in self._conn.execute("SELECT run_id FROM runs WHERE queue_order IS NULL ORDER BY rowid").fetchall():
@@ -280,7 +280,7 @@ class StateStore:
         """Queue a paused run atomically, without reviving a concurrent cancellation."""
         with self._lock:
             cursor = self._conn.execute(
-                "UPDATE runs SET status=?,resume_requested=1,progress=?,pid=NULL,"
+                "UPDATE runs SET status=?,resume_requested=1,resume_on_start=0,progress=?,pid=NULL,"
                 "allocated_gpu_ids=NULL,wait_reason=NULL,started_at=NULL,finished_at=NULL,"
                 "heartbeat_at=NULL,error_message=NULL,exit_code=NULL "
                 "WHERE run_id=? AND status IN (?,?)",

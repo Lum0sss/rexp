@@ -112,3 +112,36 @@ class TestStartupResume(PlatformTestCase):
         finally:
             ctx.close()
             store.close()
+
+    def test_service_recovery_only_resumes_interrupted_work(self):
+        store,scheduler=self.record(run_id='run_manual')
+        store.close()
+        store,scheduler=self.record(run_id='run_shutdown')
+        try:
+            store.update_run('run_shutdown',resume_on_start=1)
+            scheduler.resume_interrupted=True
+            scheduler._resume_startup_runs({'run_manual','run_shutdown'})
+            self.assertEqual(store.get_run('run_manual')['status'],'PAUSED')
+            self.assertEqual(store.get_run('run_shutdown')['status'],'PENDING')
+            self.assertEqual(store.get_run('run_shutdown')['resume_on_start'],0)
+        finally: store.close()
+
+    def test_manual_pause_is_not_reclassified_by_scheduler_shutdown(self):
+        store,scheduler=self.record(status='RUNNING')
+        try:
+            from rexp.server.services import pause_run
+            pause_run(Paths(self.root),'run_001')
+            scheduler._request_pause(store.get_run('run_001'),resume_after_start=True)
+            self.assertEqual(store.get_run('run_001')['resume_on_start'],0)
+        finally: store.close()
+
+    def test_crash_recovery_marks_active_work_for_service_restart(self):
+        from rexp.core.config import load_platform_config
+        store,scheduler=self.record(status='RUNNING')
+        try:
+            scheduler._recover_crashes(load_platform_config(Paths(self.root)))
+            self.assertEqual(store.get_run('run_001')['resume_on_start'],1)
+            scheduler.resume_interrupted=True
+            scheduler._resume_startup_runs({'run_001'})
+            self.assertEqual(store.get_run('run_001')['status'],'PENDING')
+        finally: store.close()

@@ -1,109 +1,112 @@
-# Research Experiment Platform (REXP)
+# REXP · Research Experiment Platform
 
-REXP（发行包 rexprun）是面向科研实验的调度与管理平台，提供资源排队、独立环境、断点恢复、评测分析和 Ray Tune 参数搜索，支持 NVIDIA GPU 与昇腾 NPU。实验脚本、日志和结果集中保存在用户指定的数据根目录，可通过终端、Agent 或 Web 使用。
+**rexprun 是运行在计算节点上的科研实验调度与管理平台。** 它负责实验排队、资源分配、环境登记、运行记录和断点恢复，让实验脚本专注于科研逻辑。
 
-## SSH 与 Agent 接入
+Python 发行包名为 `rexprun`，终端命令和 Python 模块名为 `rexp`。支持 NVIDIA GPU 与昇腾 NPU；CPU 实验也可使用。每个实例管理一台计算节点，可通过终端、Agent 或独立 Web 控制台操作。
 
-[Handfree SSH MCP](https://github.com/Ironboxplus/handfree-ssh-mcp) 选择目标主机，REXP 插件通过同一条 SSH 连接调用该主机的 `rexp`，通过 SFTP 上传项目和取回结果。插件中的 `platformRoot` 是固定的数据根目录，`rexpPath` 是该主机的 `rexp` 程序位置；没有独立的 REXP 客户端包或 `rexp client` 命令。多台 SSH 主机沿用 Handfree 的 `connectionName`，各主机的路径保存在私人插件 registry 的 `connections.<SSH别名>` 中。
+## 主要功能
 
-详见 SSH MCP 接入说明 和 Agent 接入指南。
+- **实验队列与资源调度**：按资源需求和优先级派发任务，支持不同卡分别运行不同实验，以及指定卡的任务排队。
+- **共享服务器用卡范围**：配置允许平台使用的 NVIDIA GPU，按驱动 UUID 保存授权；卡号变化仍匹配原卡，掉卡后不补用别人的卡。
+- **实验环境管理**：登记并复用 uv、Conda 或 venv 环境，记录用途与依赖版本；平台环境和实验环境分开。
+- **运行记录与存储管理**：集中保存脚本、配置、中文说明、进度、日志、评测与分析结果；按约定清理大型采集数据和 checkpoint。
+- **断点恢复**：实验脚本配合保存 checkpoint、响应暂停请求后，可从有效断点续跑。
+- **Ray Tune 参数搜索**：一轮搜索对应一个父 run，支持分页查看尝试、按效果排序，并让低优先级尝试为普通实验让位。
+- **CLI 与 MCP 接入**：提供本机命令行和原生 MCP stdio 接口，也可通过 SSH 工具调用同一套命令。
 
-## 被控端安装
+## 安装与初始化
+
+需要 Python 3.10 或以上。平台自身不依赖 PyTorch；训练、推理或参数搜索的科研依赖安装在所选实验环境中。
 
 ```bash
-pip install rexprun
+python -m pip install rexprun
 rexp init --root /绝对路径/平台根目录
 rexp doctor
 rexp node env list
 ```
 
-`pip install` 注册全局 `rexp` 命令。初始化会绑定环境管理器，准备独立的平台运行环境与轻量 `default` 实验环境。已有 uv/Conda 时优先 uv；都没有则询问是否安装，拒绝安装时使用 Python venv。平台无需 PyTorch；GPU/NPU 实验使用单独登记的兼容环境。
+初始化集中配置平台数据根目录、环境管理器及命令入口，并准备独立的平台环境与轻量 `default` 实验环境。已有 uv 和 Conda 时优先 uv；都没有时，可选择安装 uv、安装 Conda，或继续使用现有 Python 的 venv。不会自动安装 Torch、CUDA、CANN 或启动实验调度器。
+
+所有项目、实验记录、结果和环境集中在用户指定的数据根目录。轻量 `default` 适合基础分析；运行具体模型前，先核对并复用兼容环境，必要时创建独立环境：
 
 ```bash
-# 无交互并明确允许安装 uv（仅在缺失时安装）
-rexp init --root /绝对路径/平台根目录 --install-manager uv --yes
-# 不安装管理器，使用已有 Python 的 venv
-rexp init --root /绝对路径/平台根目录 --env-manager venv --yes
-# 按绑定管理器创建并登记实验环境
-rexp node env create py311 --python 3.11 --description "实验基线环境，依赖按项目要求安装"
+rexp node env create baseline --python 3.11 --description "基线实验环境，按项目要求安装依赖"
+rexp node env show baseline --refresh
 ```
 
-环境统一存放在 `<根目录>/env/`，平台为 `platform`，默认分析环境为 `default`。venv 的 `--python` 需要已安装解释器，uv/Conda 可指定 Python 版本。先检查已有环境是否可复用，再创建新环境。升级已有平台不需要重新初始化；使用 `rexp doctor --json` 返回的平台 Python 执行 `-m pip install --upgrade rexprun`。
+升级已有平台时，使用平台运行环境的 Python 执行 `-m pip install --upgrade rexprun`，无需重新初始化。升级前安全暂停运行中的任务并停止调度器，升级后再续跑。
 
-## 运行实验
+## 提交与查看实验
 
 ```bash
 rexp project create demo --version v1
 rexp submit demo v1 --config /绝对路径/平台根目录/research/demo/v1/configs/smoke.yaml
-rexp start                           # 前台运行调度器
+rexp start
+```
+
+`rexp start` 未注册系统服务时在前台运行，需要保持持久会话；Linux 开启 `rexp autostart --enable` 后改为后台服务。`submit` 只负责入队。另开终端查询：
+
+```bash
 rexp status
 rexp queue
 rexp runs
 rexp run show run_001
 rexp run logs run_001
-rexp run eval run_001
-rexp run analyze run_001
 ```
 
-控制端通过通用 `plugin-list` / `plugin-activate` / `plugin-skill` 发现插件并获取当前版本说明，
-然后用 `plugin-run` 执行 rexp 命令（args 不含 rexp）。上传项目和取回结果使用 SSH MCP 原有
-SFTP 工具；传输前先查询平台事实，确认固定根目录。
+实验应提供简洁的中文描述与预计样本数，并通过平台的 Experiment API 上报进度、保存断点。平台不会自动为任意脚本生成可恢复的模型状态。首次编写实验前可读取安装包内的使用说明：
 
-## 服务端接口
+```bash
+rexp skills list
+rexp skills show experiment-authoring
+rexp skills show platform-operations
+```
 
-- `rexp`：被控端本地命令，Handfree 插件通过 SSH 调用。
-- `rexp mcp`：服务端本机的原生 MCP stdio 接口。
+## 共享服务器的 GPU 范围
 
-完整命令见 使用说明书，配置与数据结构见 架构 和 Schema。
+先与其他使用者约定可用设备，再为当前平台根目录设置卡池。例如允许当前的卡 0、1：
 
-## 昇腾 NPU（普通实验已通过 A3 真卡验证）
+```bash
+rexp node devices --allow 0 --allow 1
+rexp node devices
+```
 
-支持读取 Linux `npu-smi` 整卡拓扑、检查实验环境的 `torch_npu` 能力，并按运行时逻辑卡号分卡。
-实验配置增加 `resources.accelerator_backend: npu`；原 `gpu_count` / `min_vram_gb`
-字段在 NPU 节点代表逻辑设备数量 / 每个逻辑设备的 HBM，保留名称以兼容已有配置。
-一张 A3 物理卡可暴露两个逻辑设备，硬件摘要区分物理卡数与逻辑设备数，不把它们计作两张物理卡。
-平台不自动安装驱动、CANN 或转换 CUDA 实验代码。实验自身需兼容昇腾 PyTorch。
+卡号只在设置时解析一次，实际保存 NVIDIA 驱动 UUID。普通实验和 Ray Tune 尝试都遵守这一范围。修改只影响后续分配，不会强停正在运行的实验。网页的“可用卡设置”使用同一接口。
 
-用 `rexp project create ascend_check --version v1 --template ascend_smoke` 创建不下载模型的
-真卡数值测试；详见生成项目的 README。已在 A3 / TorchNPU 2.10.0 真机通过矩阵乘法、反向传播、双逻辑设备隔离与排队自动续跑测试；尚未验证大模型。
+不设置范围时沿用全部可见设备；`--none` 停止新的算力卡分配，`--all` 显式恢复全部可见设备。此功能约束当前平台的调度，不替代实验室的使用约定，也不阻止其他用户或平台外的程序使用同一张卡。
 
-## 可选 Ray Tune 搜索
+## Ray Tune 参数搜索
 
-支持用一个平台 run 管理一轮参数搜索，父任务预留资源，内部 trial 分别运行。
-`rexp project create search_demo --template ray_tune` 获取 CPU 示例，实验环境需安装 `rexprun[tune]`。
-通过普通 `rexp submit` 提交，`rexp tune list` / `rexp tune show run_XXX` 查看结果。
-支持 Random/Grid、Optuna TPE、FIFO/ASHA 与多目标 Pareto；支持 CPU、CUDA 与昇腾 NPU 参数搜索。
-完整预算、显卡分配、暂停恢复与存储约定见 使用说明书 的 Ray Tune 章节。
+在**实验环境**中安装 `rexprun[tune]`，通过模板创建搜索项目：
 
-## CLI 命名（0.1.66 起）
+```bash
+rexp project create search_demo --template ray_tune
+# 昇腾真卡示例使用 --template ray_tune_npu
+```
 
-全局入口统一为 `rexp`；源码目录或指定解释器也可使用 `python -m rexp`。
-按下方步骤迁移后只提供新入口，不再提供旧命令别名。发行包名为 `rexprun`，Python 导入名仍为 `rexp`。
-SSH 插件使用 `rexpPath` 指向 Linux/macOS 的 `bin/rexp` 或 Windows 的 `Scripts/rexp.exe`。
-修改命令名不改变平台根目录、`~/.rexp` 配置、环境注册或实验记录。
+搜索与普通实验一样通过 `rexp submit` 入队。控制器不预占算力卡，每个尝试从平台领取资源租约。启用“让位普通实验”后，新的尝试以较低优先级排队，正在执行的尝试正常完成。
+
+支持 Random/Grid、Optuna TPE、FIFO/ASHA、多目标结果排序，以及 CPU、CUDA、昇腾 NPU 尝试。可用 `rexp tune list`、`rexp tune show run_XXX` 查看搜索，用 `rexp tune trials --help` 查看尝试分页参数。训练状态的恢复还需要 trainable 保存原生 Ray checkpoint。
+
+## GPU 与昇腾 NPU 支持范围
+
+NVIDIA 设备通过 `nvidia-smi` 探测；昇腾设备通过 Linux `npu-smi` 探测，实验环境需具备兼容的 TorchNPU/CANN。平台不转换 CUDA 实验代码，不安装或升级驱动。
+
+昇腾普通实验和 Ray Tune 尝试已在 A3 / TorchNPU 2.10.0 上完成真卡测试。物理卡数与可见逻辑设备数可能不同，平台按运行时允许的逻辑设备分配；具体模型仍须验证兼容性。当前昇腾探针没有提供经验证的稳定 UUID，因此暂不支持与 NVIDIA 相同的单卡 UUID 持久绑定。
+
+## Agent、SSH 与 Web
+
+[Handfree SSH MCP](https://github.com/Ironboxplus/handfree-ssh-mcp) 可作为通信通道：选择 SSH 主机后，通过通用插件接口获取该主机安装版本的 skill，再调用 `rexp` 命令。服务器不需要为此额外开放 HTTP 服务。
+
+每台主机保留独立的 `platformRoot`、`rexpPath` 和实验环境，个人 SSH 配置与凭据保存在控制端用户目录中。REXP 可以独立使用，不依赖 Handfree，也不需要额外安装 REXP 客户端包。
+
+Web 控制台是独立组件，负责多节点资源展示、实验与参数搜索可视化、通知及管理操作；`pip install rexprun` 安装的是节点端平台。其他 Agent 也可以通过 CLI 或 `rexp mcp` 接入。
 
 ## 从旧测试包迁移
 
-正式发行包名为 `rexprun`；`rexp-server` 是旧 TestPyPI 包。两者提供同一个 `rexp` Python 模块，
-不要在同一环境中同时保留。正式包发布后，在平台所用 Python 环境先下载新版，再卸载旧包并安装：
-
-```bash
-python -m pip download --no-deps --dest /已确认的安装包目录 'rexprun==0.1.66'
-python -m pip uninstall rexp-server
-python -m pip install /已确认的安装包目录/rexprun-0.1.66-py3-none-any.whl
-rexp version
-```
-
-迁移前确认实验与调度器已停止；保留原平台根目录和实验环境，无需重新初始化。
+旧 `rexp-server` 与 `rexprun` 提供相同的 `rexp` 模块，不应同时安装在同一环境中。迁移前安全停止实验和调度器，准备好正式 PyPI 的 `rexprun` 安装包，再卸载旧包并安装新版。保留已有平台根目录、实验环境和记录，不重新初始化。
 
 
-### Ray Tune 的昇腾设备约定（0.1.68）
-
-`resources.accelerator_backend: npu` 指定昇腾，`resources.gpu_count` 是搜索池逻辑设备数，
-`tune.gpus_per_trial` 是每个尝试的逻辑 NPU 数；名称保留兼容。A3 的 1 张物理卡可能提供两个逻辑设备。
-`rexp project create npu_search --template ray_tune_npu` 提供真实 NPU 运算与梯度校验示例，实验环境需有兼容的 TorchNPU/CANN 和 `rexprun[tune]`。
-控制器不预占卡；trial 在用户模块导入前领取租约，按 `ASCEND_RT_VISIBLE_DEVICES` 隔离，使用本进程可见的 `npu:0`，不写物理卡号。
-不得覆盖容器 `ASCEND_VISIBLE_DEVICES`。控制器保留宿主允许的范围，禁用 Ray 对 NPU mask 的自动覆盖；私有 Ray runtime 的 GPU/NPU 资源均为 0，实际卡归平台队列管理，不使用 `ray.get_gpu_ids()` 判断分配。
-`config['_rexp']` 提供 `accelerator_backend` 与 `allocated_device_ids`；轻量 runtime 快照的 `visible_devices` 随后端记录对应 mask。
-CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不抢占正在执行的尝试。模型续算必须保存原生 Ray checkpoint，频率按计算代价决定。
-`tune list --json` 的 `accelerator_backends` 列出当前插件支持的后端，网页用它判断 NPU 搜索能力；旧节点不因网页升级而被误认为已支持。
+Linux systemd 节点可用 `rexp autostart --enable` 开启调度器开机自启动，
+`rexp autostart --disable` 关闭；关闭不影响当前实验。自动服务仅从有效断点恢复被中断的任务，
+保留用户主动暂停状态。注册后 `rexp start` / `rexp stop` 可手动启停后台服务。

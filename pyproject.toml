@@ -4,16 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexprun"
-version = "0.2.5"
-description = "Research experiment orchestration with resource-aware scheduling, isolated environments, checkpoint recovery, and Ray Tune searches on GPUs and Ascend NPUs."
+version = "0.2.6"
+description = "Research experiment scheduling for NVIDIA GPUs and Ascend NPUs, with environment management, checkpoint recovery, and Ray Tune integration."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [{name = "REXP contributors"}]
-keywords = ["research", "experiment", "scheduler", "mcp", "agent", "dlm"]
+authors = [{name = "Undulation"}]
+keywords = ["research", "experiment-management", "job-scheduler", "ray-tune", "gpu", "ascend", "mcp"]
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: MacOS :: MacOS X",
   "Programming Language :: Python :: 3",
-  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering",
 ]
 dependencies = [
   "PyYAML>=6.0",

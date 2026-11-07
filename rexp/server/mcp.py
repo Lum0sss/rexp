@@ -67,6 +67,12 @@ def build_mcp(paths: Paths):
         return install_environment_dependencies(paths, name, research=research)
 
     @mcp.tool()
+    def scheduler_autostart(enabled: Optional[bool] = None) -> dict:
+        """Show/set boot startup. Disabling does not stop current experiments."""
+        from rexp.server import autostart
+        return autostart.status(paths) if enabled is None else autostart.configure(paths, enabled)
+
+    @mcp.tool()
     def node_schedule(enabled: Optional[bool] = None, latest_run_time: Optional[str] = None,
                       timezone: Optional[str] = None, pause_before_minutes: Optional[int] = None) -> dict:
         """Show/set the daily cutoff; does not start/stop the scheduler."""

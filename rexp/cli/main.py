@@ -577,7 +577,10 @@ def doctor(json_output: bool = typer.Option(False, "--json")):
 
 
 @app.command()
-def start():
+def start(
+    foreground: bool = typer.Option(False, "--foreground", help="Run directly instead of delegating to an installed service"),
+    resume_interrupted: bool = typer.Option(False, "--resume-interrupted", help="Resume only work interrupted by scheduler/node shutdown; keep manually paused runs paused"),
+):
     """Run the scheduler in the foreground; resume queued work and valid paused runs."""
     paths = _paths()
     _require_initialized(paths)
@@ -601,14 +604,55 @@ def start():
         raise typer.Exit(1)
     from rexp.server.scheduler import Scheduler
 
-    sched = Scheduler(paths, store)
+    from rexp.server import autostart
+    if not foreground and autostart.start_managed(paths):
+        console.print("Scheduler started as a background systemd service.")
+        store.close()
+        return
+    sched = Scheduler(paths, store, resume_interrupted=resume_interrupted)
     console.print("[green]Platform started. Ctrl+C to stop.[/green]")
-    console.print("Startup recovery: PAUSED/RECOVERABLE runs with valid checkpoints are requeued and assigned available accelerators.")
+    console.print("Startup recovery: only interrupted runs are resumed; manually paused runs stay paused." if resume_interrupted else
+                  "Startup recovery: PAUSED/RECOVERABLE runs with valid checkpoints are requeued and assigned available accelerators.")
+    import signal
+    previous_handlers = {}
+    def request_shutdown(_signum, _frame):
+        sched._stop_flag.set()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        previous_handlers[signum] = signal.signal(signum, request_shutdown)
     try:
         sched.run_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        store.close()
     console.print("Platform stopped.")
+
+
+@app.command()
+def autostart(
+    enabled: Optional[bool] = typer.Option(None, "--enable/--disable", help="Enable/disable scheduler startup at boot; disabling does not stop running work"),
+    json_output: bool = typer.Option(False, "--json"),
+):
+    """Show or configure scheduler boot startup (Linux systemd)."""
+    paths = _paths()
+    _require_initialized(paths)
+    from rexp.server import autostart as startup
+    try:
+        data = startup.status(paths) if enabled is None else startup.configure(paths, enabled)
+    except (RuntimeError, OSError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if json_output:
+        _json(data)
+    else:
+        console.print(f"Scheduler boot autostart: {'enabled' if data['enabled'] else 'disabled'}")
+        console.print(f"Ready before SSH login: {data['boot_ready']}; managed service active: {data['active']}")
+        if data.get('message'):
+            console.print(data['message'], markup=False)
+        console.print(f"Scheduler log: {data['log_path']}", markup=False)
+        console.print("Disabling autostart does not stop current work; use rexp stop to stop the scheduler.")
 
 
 @app.command()
@@ -634,6 +678,11 @@ def stop():
         store.set_platform_status(PlatformStatus.OFF.value, stopped_at=now_iso())
         paths.stop_request().unlink(missing_ok=True)
         console.print("Platform was already down (stale state cleaned).")
+        return
+    from rexp.server import autostart as startup
+    if startup.stop_managed(paths):
+        console.print("Scheduler service stopped; boot autostart preference is unchanged.")
+        store.close()
         return
     console.print("Requesting graceful stop. Experiments must save a checkpoint and honor the pause request.\nRemaining runners may be terminated at timeout; work since the last checkpoint may be lost.")
     paths.stop_request().write_text(now_iso(), encoding="utf-8")
@@ -670,6 +719,7 @@ def status(json_output: bool = typer.Option(False, "--json")):
     if scheduler["stale"]:
         console.print(f"[yellow]Scheduler process is gone; recorded {scheduler['recorded_status']} state is stale.[/yellow]")
     console.print(f"Root: {info['platform_root']}")
+    console.print(f"Scheduler boot autostart: {'on' if info['autostart']['enabled'] else 'off'}")
     console.print(f"Automatic evaluation: {'on' if info['auto_evaluate'] else 'off'}")
     node = info["node"]
     console.print(f"Node: {node.get('hostname')} | {_accelerator_label(node)}: {_gpu_summary(node)} | CPU {node.get('cpu_cores')} | RAM {node.get('ram_gb')}GB")

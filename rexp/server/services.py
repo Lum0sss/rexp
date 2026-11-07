@@ -201,7 +201,7 @@ def pause_run(paths: Paths, run_id: str) -> dict:
             raise FileNotFoundError(f"Run {run_id} not found")
         if run["status"] not in {"RUNNING", "PAUSING"}:
             raise ValueError(f"Only RUNNING runs can be paused (current: {run['status']})")
-        changed = store.update_run_if_status(run_id, ("RUNNING",), status="PAUSING")
+        changed = store.update_run_if_status(run_id, ("RUNNING", "PAUSING"), status="PAUSING", resume_on_start=0)
         if not changed and store.get_run(run_id)["status"] != "PAUSING":
             raise ValueError("Run state changed while requesting pause; inspect the current run state")
         try:
@@ -209,7 +209,7 @@ def pause_run(paths: Paths, run_id: str) -> dict:
             pause_file.write_text(now_iso(), encoding="utf-8")
         except OSError:
             if changed:
-                store.update_run_if_status(run_id, ("PAUSING",), status="RUNNING")
+                store.update_run_if_status(run_id, ("PAUSING",), status=run["status"], resume_on_start=int(bool(run.get("resume_on_start"))))
             raise
         return {**store.get_run(run_id), "pause": {"requested": True, "cooperative": True}}
     finally:
@@ -660,11 +660,12 @@ def scheduler_info(paths: Paths) -> dict:
 
 def status_summary(paths: Paths) -> dict:
     from collections import Counter
+    from rexp.server import autostart
 
     cfg = load_platform_config(paths)
     return {"schema_version": 1, "platform_version": __version__, "platform_root": str(paths.root),
             "node_id": cfg.node_id, "auto_evaluate": cfg.auto_evaluate,
-            "scheduler": scheduler_info(paths), "node": node_info(paths),
+            "scheduler": scheduler_info(paths), "node": node_info(paths), "autostart": autostart.status(paths),
             "runs_by_status": dict(Counter(run["status"] for run in list_runs(paths)))}
 
 
