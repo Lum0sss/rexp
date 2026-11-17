@@ -1,7 +1,7 @@
 """Per-machine local config stored in the user home directory (like ~/.codex).
 
 Folder: ~/.rexp/  (override the base directory with the REXP_HOME env var)
-  config.yaml  — machine config: platform_root, node_id
+  config.yaml  — SSH-user config: platform_root, node_id, runtime_python, command_entry
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def load_machine_config() -> dict:
 def save_machine_config(cfg: dict) -> None:
     import yaml
 
-    HOME_DIR.mkdir(parents=True, exist_ok=True)
+    HOME_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     clean = {k: v for k, v in cfg.items() if k != "server" and v is not None}
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HOME_DIR,
                                      prefix=".config-", suffix=".tmp", delete=False) as tmp:

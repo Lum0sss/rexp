@@ -7,7 +7,7 @@ description: 使用 REXP 管理实验队列、环境、日志、断点恢复与�
 
 ## 首次部署与收尾补充（0.2.1）
 
-- 独立环境安装后用同一根目录执行 `rexp init`，登记全局命令。Linux root 使用 `/usr/local/bin/rexp`，普通用户使用 `~/.local/bin/rexp`；Windows 登记用户目录的 `rexp.cmd` 和用户 PATH。不覆盖无关同名程序。提示需要新终端时重新打开终端，或先使用返回的绝对入口。必须在普通终端直接验收 `rexp version`、`rexp doctor --json`，不能只验证插件绝对路径。
+- 独立环境安装后用同一根目录执行 `rexp init`，登记用户级命令。Linux/macOS 所有账户（包括 root）均使用 `~/.local/bin/rexp`；Windows 登记用户目录的 `rexp.cmd` 和用户 PATH。不覆盖无关同名程序。提示需要新终端时重新打开终端，或先使用返回的绝对入口。必须在新的普通 SSH 登录终端直接验收 `rexp version`、`rexp status`、`rexp doctor --json`，不手工添加 PATH 或 PLATFORM_ROOT，不能只验证插件绝对路径。
 - `.platform/bootstrap` 是安装 uv 的引导环境，不是实验环境；其 uv 仍被使用时不要删除。
 - CANN 工具包优先保留显式 `ASCEND_HOME_PATH` / `ASCEND_TOOLKIT_HOME`；否则识别 `/usr/local/Ascend/cann` 或 `ascend-toolkit/latest`，仅补充一套已存在安装的路径。Torch 首次导入失败应按原始库加载错误排查，不重复导入造成二次注册错误。
 - 非登录 SSH 的硬件探测、实验环境探测与 runner 共用 Ascend 环境准备：仅补充已存在的标准安装路径，保留用户路径与设备 mask，不执行 shell profile、不重装驱动。硬件 JSON 的 `accelerator_probe_error` 表示探测失败；不能把失败当成没有设备或直接重装 torch。
@@ -575,3 +575,22 @@ rexp project create musa_search --template ray_tune_musa
 实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
 
 平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。
+
+## 用户级安装与跨管理端复用
+
+同一远端 SSH 用户的安装登记位于 `~/.rexp/config.yaml`，包含 `platform_root`、`node_id`、
+`runtime_python` 和 `command_entry`。新管理设备先通过 SSH-MCP 的只读发现关联这份登记，
+不依据控制端是否安装过或非交互 SSH 的 PATH 判断是否需要重装。旧登记仅有根目录时，
+继续读取该根目录的 `configs/nodes.yaml` 与用户启动入口。已登记运行环境失效时修复原路径，
+不得静默使用系统或其他人的 Python 替代，不自动重装或初始化。
+
+缺少用户入口时，用已确认的平台解释器执行同根目录 `-m rexp init --root ROOT --save-default --yes`
+修复，不重建已有环境、不启停调度器。安装后新登录终端直接执行 version/status/doctor 验收；
+非交互 SSH 不保证读取用户 PATH，插件始终按登记的绝对路径调用。
+
+POSIX 新建平台根目录与用户配置目录默认 0700，用户配置文件 0600；已有目录权限保留。
+预先创建根目录再创建平台虚拟环境时，同样先以当前用户创建私有目录。
+不写系统 PATH 或 /etc/profile，不改旧 /usr/local/bin 入口，不设置系统级 PLATFORM_ROOT。
+当前用户自己的 Bash 登录配置与交互配置、Zsh 的 .zprofile/.zshrc 会登记命令目录。
+PATH 不是访问控制：多人应使用不同系统账户；共用 SSH 账号、root 管理员及主动授权的共享目录不能隔离。
+Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode 的隔离效果。

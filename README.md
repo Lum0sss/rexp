@@ -27,6 +27,8 @@ rexp node env list
 
 初始化集中配置平台数据根目录、环境管理器及命令入口，并准备独立的平台环境与轻量 `default` 实验环境。已有 uv 和 Conda 时优先 uv；都没有时，可选择安装 uv、安装 Conda，或继续使用现有 Python 的 venv。不会自动安装 Torch、CUDA、CANN 或启动实验调度器。
 
+命令入口仅登记到当前用户：POSIX（包括 root）使用 `~/.local/bin/rexp`，Windows 使用用户 PATH。远端 `~/.rexp/config.yaml` 保存根目录及运行环境，换管理设备连接同一 SSH 用户即可发现并复用；不需要重新安装。新 POSIX 根目录默认私有，已有目录权限保留；多人隔离需独立系统账户。
+
 所有项目、实验记录、结果和环境集中在用户指定的数据根目录。轻量 `default` 适合基础分析；运行具体模型前，先核对并复用兼容环境，必要时创建独立环境：
 
 ```bash
@@ -126,3 +128,7 @@ rexp project create musa_search --template ray_tune_musa
 实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
 
 平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。
+
+## 实验室 HTTP API 规划
+
+新分支 `codex/lab-http-api` 记录 [实验室集中 Web / 节点 API 规划](docs/lab-http-plan.md)。目前尚未实现或启动 HTTP 节点服务，现有 CLI 与 SSH 使用方式保留。
