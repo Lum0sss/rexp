@@ -159,7 +159,9 @@ class StateStore:
                 if column not in env_cols:
                     self._conn.execute(f"ALTER TABLE env_cache ADD COLUMN {column} TEXT")
             for column, kind in (("torch_npu", "TEXT"), ("npu_available", "INTEGER"),
-                                 ("npu_device_count", "INTEGER"), ("npu_error", "TEXT")):
+                                 ("npu_device_count", "INTEGER"), ("npu_error", "TEXT"),
+                                 ('torch_musa', 'TEXT'), ('musa_available', 'INTEGER'),
+                                 ('musa_device_count', 'INTEGER'), ('musa_error', 'TEXT')):
                 if column not in env_cols:
                     self._conn.execute(f"ALTER TABLE env_cache ADD COLUMN {column} {kind}")
             self._conn.commit()
@@ -560,6 +562,10 @@ class StateStore:
         npu_available: Optional[int] = None,
         npu_device_count: Optional[int] = None,
         npu_error: Optional[str] = None,
+        torch_musa: Optional[str] = None,
+        musa_available: Optional[int] = None,
+        musa_device_count: Optional[int] = None,
+        musa_error: Optional[str] = None,
     ) -> None:
         fields = {
             "python": python,
@@ -574,6 +580,10 @@ class StateStore:
             "npu_available": npu_available,
             "npu_device_count": npu_device_count,
             "npu_error": npu_error,
+            'torch_musa': torch_musa,
+            'musa_available': musa_available,
+            'musa_device_count': musa_device_count,
+            'musa_error': musa_error,
         }
         with self._lock:
             row = self._conn.execute("SELECT name FROM env_cache WHERE name = ?", (name,)).fetchone()

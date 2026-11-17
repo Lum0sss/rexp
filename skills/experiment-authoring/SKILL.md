@@ -478,3 +478,19 @@ CPU/CUDA/NPU 共用优先级、动态让位、资源释放与暂停恢复；不�
 ### 共享服务器的设备范围
 
 先询问用户允许使用哪些卡，通过 `rexp node devices --allow <当前卡号或UUID>` 配置，可重复传多张卡。禁止把暂时空闲理解为归自己使用。平台按驱动 UUID 持久绑定范围，普通 run 与 Ray Tune 尝试都不能突破该范围。自动分配时不设置 `resources.gpu_ids`；该实验级参数使用当前卡号，不是持久的物理身份。掉卡后不补用其他卡。实验脚本不可覆盖平台设置的 CUDA/NPU 可见设备掩码，不可绕过平台使用全部设备。当前 NPU 探针没有经验证的稳定 UUID，不能承诺 NPU 按逻辑编号持久绑定。
+
+
+## 摩尔线程 MUSA 节点
+
+整卡 Linux 节点通过 `mthreads-gmi -q --json` 探测，`accelerator_backend: musa`；设备继续显示为 GPU。平台不导入 torch_musa 进行硬件监测，不安装或替换驱动、SDK、PyTorch。实验环境须有兼容的 torch 与 torch_musa，可复用镜像自带解释器：
+
+```sh
+rexp node env add musa --python /path/to/python --description "摩尔线程 MUSA 训练与推理环境；版本见探测信息"
+rexp node env show musa --refresh
+rexp project create musa_check --template musa_smoke
+rexp project create musa_search --template ray_tune_musa
+```
+
+实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
+
+平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。

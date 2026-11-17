@@ -355,9 +355,10 @@ class Scheduler:
                                'trial_id': lease['trial_id'], 'queue_order': lease['queue_order'],
                                'config_snapshot': config.to_yaml_text(), 'status': 'PENDING',
                                'priority': int(bool(parent.get('tune_yield')))})
-        if refresh_hardware and node_backend(node_info) == 'cuda' and any(
+        if refresh_hardware and node_backend(node_info) in ('cuda', 'musa') and any(
                 json.loads(r.get('resources') or '{}').get('gpu_count', 0) for r in candidates):
-            name, count, memory, driver, devices = node_local._detect_nvidia_gpus()
+            probe = node_local._detect_musa_gpus if node_backend(node_info) == 'musa' else node_local._detect_nvidia_gpus
+            name, count, memory, driver, devices = probe()
             node_info = {**node_info, 'gpu_name': name, 'gpu_count': count,
                          'gpu_vram_mb': memory, 'gpu_driver': driver, 'gpu_devices': json.dumps(devices)}
             self.store.upsert_node(node_id=node_cfg.node_id, gpu_name=name, gpu_count=count,
@@ -458,9 +459,9 @@ class Scheduler:
                     f"not enough {label}s: need {requested_gpus}, node has {gpu_count}",
                 )
             devices = json.loads(node_info.get("gpu_devices") or "[]")
-            if not devices and backend == "npu":
+            if not devices and backend in ("npu", "musa"):
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            "NPU runtime logical IDs are unknown; refresh node hardware")
+                            f"{label} runtime logical IDs are unknown; refresh node hardware")
             if not devices:
                 devices = [{"index": i, "memory_mb": node_info.get("gpu_vram_mb") or 0}
                            for i in range(gpu_count)]
@@ -490,6 +491,9 @@ class Scheduler:
             if backend == "npu" and (cache.get("npu_device_count") or 0) < requested_gpus:
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"environment '{env_name}' sees fewer NPUs than requested ({requested_gpus})")
+            if backend == 'musa' and (cache.get('musa_device_count') or 0) < requested_gpus:
+                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            f"environment '{env_name}' sees fewer MUSA GPUs than requested ({requested_gpus})")
             occupied = {}
             for holder in holders:
                 ids = holder.get("allocated_gpu_ids")
@@ -499,7 +503,7 @@ class Scheduler:
                 if pinned is not None:
                     ids = json.dumps([d['index'] for d in json.loads(node_info.get('gpu_devices') or '[]')
                                       if device_uuid(d) in json.loads(pinned)])
-                elif backend == "cuda" and node_cfg.allowed_device_uuids is not None and json.loads(holder.get('resources') or '{}').get('gpu_count', 0):
+                elif backend in ("cuda", "musa") and node_cfg.allowed_device_uuids is not None and json.loads(holder.get('resources') or '{}').get('gpu_count', 0):
                     # Legacy allocations have only an index, so their identity after
                     # a topology change cannot be recovered safely.
                     return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
@@ -578,8 +582,8 @@ class Scheduler:
                    "--run-id", run["run_id"]]
             if run.get("resume_requested"):
                 cmd.append("--resume")
-            from rexp.core.accelerators import ascend_runtime_environment
-            env = ascend_runtime_environment()
+            from rexp.core.accelerators import accelerator_runtime_environment
+            env = accelerator_runtime_environment()
             env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
             env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
             env = (search_controller_environment(node_info, env) if exp_config.tune

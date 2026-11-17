@@ -25,7 +25,7 @@ class Resources(BaseModel):
             raise ValueError("gpu_ids must contain distinct nonnegative IDs sufficient for gpu_count")
         return self
 
-    accelerator_backend: Literal["auto", "cuda", "npu"] = "auto"
+    accelerator_backend: Literal["auto", "cuda", "npu", "musa"] = "auto"
     min_vram_gb: float = Field(default=0.0, ge=0)
     cpu_cores: int = Field(default=1, ge=0)
     ram_gb: float = Field(default=1.0, ge=0)

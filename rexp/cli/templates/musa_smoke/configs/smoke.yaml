@@ -1,0 +1,16 @@
+experiment:
+  name: musa_pytorch_smoke
+  description: 验证摩尔线程 MUSA MUSA GPU 单卡隔离、矩阵乘法和反向传播，并与 CPU 结果核对；不下载模型。
+  total_samples: 1
+  environment: musa
+  resources:
+    accelerator_backend: musa
+    gpu_count: 1
+    min_vram_gb: 1
+    cpu_cores: 1
+    ram_gb: 1
+    estimated_minutes: 2
+  checkpoint:
+    enabled: false
+  evaluation: []
+  analysis: []

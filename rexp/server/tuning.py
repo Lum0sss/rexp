@@ -75,6 +75,15 @@ def initialize_search(paths, run, config):
     write_json(directory / "tune-summary.json", {key: value for key, value in data.items() if key != "trials"})
 
 
+def _trial_status(status, lease, stopped, inactive_status):
+    from rexp.core.process import is_process_alive
+    if lease and status not in {'TERMINATED', 'ERROR', 'PAUSED'}:
+        status = 'PENDING' if lease['status'] == 'REQUESTED' else 'RUNNING'
+    if stopped and status not in {'TERMINATED', 'ERROR', 'CANCELLED'} and not (lease and is_process_alive(lease['pid'])):
+        status = inactive_status
+    return status
+
+
 def search_details(paths, run_id, *, include_trials=True):
     store = StateStore(paths)
     try:
@@ -99,18 +108,19 @@ def search_details(paths, run_id, *, include_trials=True):
     inactive_status = "CANCELLED" if run["status"] == "CANCELLED" else "ERROR" if run["status"] in {"COMPLETED", "FAILED"} else "PAUSED"
     stopped = parent_exited and (parent_terminal or run["status"] in {"PAUSED", "RECOVERABLE"})
     active_devices = set()
+    by_trial = {lease["trial_id"]: lease for lease in leases}
+    states = data.pop("_trial_states", None)
     if include_trials:
         planned_samples = ExperimentConfig.from_yaml_text(run['config_snapshot']).total_samples
         for index, row in enumerate(data['trials'], 1):
             row.update(trial_presentation(row, data['search'], index))
             row.update(trial_tracking(row, planned_samples))
-            lease = next((l for l in reversed(leases) if l['trial_id'] == row['trial_id']), None)
+            lease = by_trial.get(row['trial_id'])
             row['priority'] = int(enabled)
-            if lease and row['status'] not in {'TERMINATED', 'ERROR', 'PAUSED'}:
-                row['status'] = 'PENDING' if lease['status'] == 'REQUESTED' else 'RUNNING'
+            row['status'] = _trial_status(row['status'], lease, stopped, inactive_status)
+            if lease:
                 row['wait_reason'] = lease['wait_reason']
-            if stopped and row["status"] not in {"TERMINATED", "ERROR", "CANCELLED"} and not (lease and is_process_alive(lease["pid"])):
-                row["status"] = inactive_status
+            if stopped and row['status'] == inactive_status:
                 row["finished_at"] = run.get("finished_at") or row.get("finished_at")
                 row["wait_reason"] = run.get("wait_reason")
             if lease and lease['status'] == 'GRANTED' and not stopped:
@@ -119,18 +129,24 @@ def search_details(paths, run_id, *, include_trials=True):
         data['counts'] = {status: sum(r['status'] == status for r in data['trials'])
                           for status in ('PENDING', 'RUNNING', 'PAUSED', 'TERMINATED', 'ERROR', 'CANCELLED')}
     else:
-        if stopped:
-            remaining = sum(data["counts"].pop(k, 0) for k in ("RUNNING", "PENDING"))
-            data["counts"]["RUNNING"] = data["counts"]["PENDING"] = 0
-            data["counts"][inactive_status] = data["counts"].get(inactive_status, 0) + remaining
-        waiting = 0 if stopped else sum(l['status'] == 'REQUESTED' for l in leases)
-        data['counts']['RUNNING'] = max(0, data['counts'].get('RUNNING', 0) - waiting)
-        data['counts']['PENDING'] = data['counts'].get('PENDING', 0) + waiting
+        # Reconcile by trial identity: a REQUESTED lease may already be counted as
+        # PENDING in the snapshot. Subtracting all requests from RUNNING counted
+        # waiting trials twice and could hide unrelated running trials.
+        if states is None and (leases or stopped):
+            legacy = data if 'trials' in data else read_json(file.with_name('tune.json'))
+            states = {row['trial_id']: row['status'] for row in legacy['trials']
+                      if row['status'] not in {'TERMINATED', 'ERROR', 'CANCELLED'}}
+        for trial_id, previous in (states or {}).items():
+            current = _trial_status(previous, by_trial.get(trial_id), stopped, inactive_status)
+            if current != previous:
+                data['counts'][previous] = max(0, data['counts'].get(previous, 0) - 1)
+                data['counts'][current] = data['counts'].get(current, 0) + 1
     for lease in leases:
         if lease['status'] in {'GRANTED', 'RELEASING'} and not stopped:
             active_devices.update(json.loads(lease['allocated_gpu_ids'] or '[]'))
     return {**data, "status": run["status"], "project": run["project"], "version": run["version"],
             "allocated_gpu_ids": sorted(active_devices),
+            "waiting_trials": 0 if stopped else sum(l["status"] == "REQUESTED" for l in by_trial.values()),
             "environment": run.get("environment"), "submitted_at": run.get("submitted_at"),
             "error_message": run.get("error_message"), "wait_reason": run.get("wait_reason")}
 
@@ -151,7 +167,7 @@ def search_list(paths):
             results.append({"run_id": run["run_id"], "description": run.get("description"),
                             "status": run["status"], "error_message": f"Search snapshot unavailable: {exc}",
                             "counts": {}, "total_trials": run.get("total_samples"), "search": None})
-    return {"schema_version": 1, "accelerator_backends": ["cpu", "cuda", "npu"], "searches": results}
+    return {"schema_version": 1, "accelerator_backends": ["cpu", "cuda", "npu", "musa"], "searches": results}
 
 
 def set_search_policy(paths, run_id, enabled):
@@ -230,7 +246,9 @@ class SearchSnapshot:
         self.data["updated_at"] = now_iso()
         write_json(Path(self.run_dir) / "metadata/tune.json", self.data)
         write_json(Path(self.run_dir) / "metadata/tune-summary.json",
-                   {key: value for key, value in self.data.items() if key != "trials"})
+                   {**{key: value for key, value in self.data.items() if key != "trials"},
+                    "_trial_states": {row['trial_id']: row['status'] for row in rows
+                                      if row['status'] not in {'TERMINATED', 'ERROR', 'CANCELLED'}}})
         from rexp.core.paths import Paths
         store = StateStore(Paths(self.root))
         try:
@@ -260,7 +278,7 @@ def _trial_entry(parameters, *, entry_file, run_dir, experiment, root, run_id, c
         artifacts = Path(run_dir) / 'artifacts/tune' / trial_id
         artifacts.mkdir(parents=True, exist_ok=True)
         backend = os.environ.get('REXP_ACCELERATOR_BACKEND', 'cuda')
-        visible = os.environ.get('ASCEND_RT_VISIBLE_DEVICES' if backend == 'npu' else 'CUDA_VISIBLE_DEVICES', '')
+        visible = os.environ.get({'npu':'ASCEND_RT_VISIBLE_DEVICES', 'musa':'MUSA_VISIBLE_DEVICES'}.get(backend, 'CUDA_VISIBLE_DEVICES'), '')
         write_json(artifacts / 'runtime.json', {'accelerator_backend': backend if devices else 'cpu', 'visible_devices': visible, 'allocated_gpu_ids': devices, 'pid': os.getpid(), 'execution_started_at': now_iso()})
         spec = importlib.util.spec_from_file_location('rexp_tune_trainable', entry_file)
         module = importlib.util.module_from_spec(spec)

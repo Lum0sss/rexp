@@ -34,12 +34,19 @@ def trial_allocation(root, run_id, trial_id, controller_pid, experiment):
         devices = json.loads(lease['allocated_gpu_ids'] or '[]')
         # This happens before importing user code, torch or another accelerator runtime.
         from rexp.core.config import load_nodes_config
-        from rexp.core.accelerators import runner_device_environment
+        from rexp.core.accelerators import runner_device_environment, node_backend
         node = store.get_node(load_nodes_config(Paths(root)).node_id) or {}
+        if lease.get('allocated_device_uuids') is not None and node_backend(node) == 'musa':
+            from rexp.core.device_policy import devices_from_node, device_uuid
+            current = {device_uuid(d): d['index'] for d in devices_from_node(node) if device_uuid(d)}
+            pinned = json.loads(lease['allocated_device_uuids'])
+            if any(value not in current for value in pinned):
+                raise RuntimeError('Allocated MUSA GPU is no longer present; refusing index substitution')
+            devices = [current[value] for value in pinned]
         masked = runner_device_environment(node, devices, dict(os.environ))
-        if lease.get('allocated_device_uuids') is not None and masked.get('REXP_ACCELERATOR_BACKEND') == 'cuda':
+        if lease.get('allocated_device_uuids') is not None and node_backend(node) == 'cuda':
             masked['CUDA_VISIBLE_DEVICES'] = ','.join(json.loads(lease['allocated_device_uuids']))
-        for key in ("CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "REXP_ACCELERATOR_BACKEND"):
+        for key in ("CUDA_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "MUSA_VISIBLE_DEVICES", "REXP_ACCELERATOR_BACKEND"):
             if key in masked:
                 os.environ[key] = masked[key]
         os.environ['OMP_NUM_THREADS'] = str(tune['cpus_per_trial'])

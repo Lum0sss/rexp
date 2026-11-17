@@ -30,6 +30,25 @@ except Exception as exc:
 """
 
 
+MUSA_PROBE = r"""
+out.update(torch_musa=None, musa_available=False, musa_device_count=0, musa_error=None)
+try:
+    if out.get('torch_error'):
+        raise RuntimeError(out['torch_error'])
+    import torch_musa
+    import torch
+    out['torch_musa'] = getattr(torch_musa, '__version__', 'unknown')
+    out['musa_available'] = bool(torch.musa.is_available())
+    if out['musa_available']:
+        out['musa_device_count'] = torch.musa.device_count()
+except ModuleNotFoundError as exc:
+    if exc.name != 'torch_musa':
+        out['musa_error'] = str(exc)
+except Exception as exc:
+    out['musa_error'] = type(exc).__name__ + ': ' + str(exc)
+"""
+
+
 ENV_PROBE = r"""
 import json, platform, sys
 out = {"python": sys.version.split()[0], "python_path": sys.executable, "os": platform.platform()}
@@ -43,7 +62,7 @@ except Exception as exc:
     out["torch_error"] = type(exc).__name__ + ": " + str(exc)
     out["cuda"] = None
     out["cuda_available"] = False
-""" + NPU_PROBE + r"""
+""" + NPU_PROBE + MUSA_PROBE + r"""
 try:
     import transformers
     out["transformers"] = transformers.__version__
@@ -102,14 +121,14 @@ def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
 def environment_snapshot(python_executable: Optional[str] = None) -> dict:
     """Probe a python interpreter (subprocess) or the current one."""
     if python_executable:
-        from rexp.core.accelerators import ascend_runtime_environment
+        from rexp.core.accelerators import accelerator_runtime_environment
         try:
             out = subprocess.run(
                 [str(python_executable), "-c", ENV_PROBE],
                 capture_output=True,
                 text=True,
                 timeout=180,
-                env=ascend_runtime_environment(),
+                env=accelerator_runtime_environment(),
             )
             if out.returncode == 0:
                 lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
@@ -132,6 +151,7 @@ def environment_snapshot(python_executable: Optional[str] = None) -> dict:
         info["cuda"] = None
         info["cuda_available"] = False
     exec(NPU_PROBE, {"out": info})
+    exec(MUSA_PROBE, {"out": info})
     try:
         import transformers
 

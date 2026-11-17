@@ -455,7 +455,7 @@ def node_devices(paths: Paths, allowed: list[str] | None = None, *, all_devices:
 
 
 _KEY_PACKAGES = (
-    "torch", "torch-npu", "transformers", "numpy", "accelerate", "datasets",
+    "torch", "torch-npu", "torch-musa", "transformers", "numpy", "accelerate", "datasets",
     "huggingface-hub", "safetensors", "peft", "bitsandbytes", "flash-attn", "vllm",
 )
 
@@ -474,6 +474,10 @@ def _environment_info(name, env, cache, *, detail=False) -> dict:
         "npu_available": (None if cache.get("npu_available") is None else bool(cache["npu_available"])),
         "npu_device_count": cache.get("npu_device_count"),
         "npu_error": cache.get("npu_error"),
+        'torch_musa': cache.get('torch_musa'),
+        'musa_available': None if cache.get('musa_available') is None else bool(cache['musa_available']),
+        'musa_device_count': cache.get('musa_device_count'),
+        'musa_error': cache.get('musa_error'),
         "description": env.description,
         "key_packages": ({key: normalized[key] for key in _KEY_PACKAGES if key in normalized}
                          if packages is not None else None),

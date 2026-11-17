@@ -553,3 +553,25 @@ macOS、Windows 或无 systemd 的主机返回 supported=false，仍可手动 `r
 未注册服务时 `rexp start` 保留原来的前台行为（恢复有有效断点的暂停/可恢复任务）；
 `--foreground --resume-interrupted` 可前台运行但仅恢复被中断的任务。
 不要为了验证自启动擅自重启用户的服务器。
+
+
+搜索父任务 RUNNING 与尝试正在执行分开理解：搜索控制器可能存活，但所有尝试均在等资源。
+使用 `tune show RUN --summary --json` 查看 counts.RUNNING、waiting_trials，
+结合 `tune trials RUN --status PENDING --json` 的 wait_reason 与实际卡进程定位占用者。
+不同搜索共用节点队列；不要因当前搜索运行数为 0 就重复提交、暂停别的搜索或重启调度器。
+
+
+## 摩尔线程 MUSA 节点
+
+整卡 Linux 节点通过 `mthreads-gmi -q --json` 探测，`accelerator_backend: musa`；设备继续显示为 GPU。平台不导入 torch_musa 进行硬件监测，不安装或替换驱动、SDK、PyTorch。实验环境须有兼容的 torch 与 torch_musa，可复用镜像自带解释器：
+
+```sh
+rexp node env add musa --python /path/to/python --description "摩尔线程 MUSA 训练与推理环境；版本见探测信息"
+rexp node env show musa --refresh
+rexp project create musa_check --template musa_smoke
+rexp project create musa_search --template ray_tune_musa
+```
+
+实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
+
+平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。

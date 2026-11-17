@@ -64,12 +64,41 @@ def ascend_visible_ids(mask: str | None) -> set[int] | None:
     return set(ids) if all(a < b for a, b in zip(ids, ids[1:])) else set()
 
 
+def musa_visible_ids(mask: str | None) -> set[int] | None:
+    """MUSA accepts numeric IDs. Invalid strings can silently expose every card."""
+    if mask is None:
+        return None
+    if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", mask):
+        return set()
+    ids = [int(part) for part in mask.split(',')]
+    return set(ids) if len(ids) == len(set(ids)) else set()
+
+
+def accelerator_runtime_environment(inherited=None):
+    env = ascend_runtime_environment(inherited)
+    root = Path(env.get('MUSA_HOME') or '/usr/local/musa')
+    for key, paths in {'PATH': [root / 'bin'], 'LD_LIBRARY_PATH': [root / 'lib', root / 'lib64']}.items():
+        values = [part for part in env.get(key, '').split(os.pathsep) if part]
+        for path in paths:
+            if path.is_dir() and str(path) not in values:
+                values.append(str(path))
+        if values:
+            env[key] = os.pathsep.join(values)
+    return env
+
+
 def node_backend(node: dict) -> str:
     """Old databases with NVIDIA inventory predate the backend field."""
     return node.get("accelerator_backend") or "cuda"
 
 
 def environment_error(cache: dict | None, backend: str) -> str | None:
+    if backend == 'musa':
+        if not cache or cache.get('musa_available') is None:
+            return 'MUSA capability has not been checked; refresh the experiment environment'
+        if not cache.get('musa_available'):
+            return cache.get('musa_error') or 'experiment environment has no usable torch_musa runtime'
+        return None
     if backend == "npu":
         if not cache or cache.get("npu_available") is None:
             return "Ascend NPU capability has not been checked; refresh the experiment environment"
@@ -93,7 +122,7 @@ def runner_device_environment(node: dict, device_ids: list[int], inherited: dict
     if isinstance(devices, str):
         devices = json.loads(devices)
     visibility = {d["index"]: d.get("uuid") or str(d["index"]) for d in devices}
-    env["CUDA_VISIBLE_DEVICES"] = "" if backend == "npu" else ",".join(
+    env["CUDA_VISIBLE_DEVICES"] = "" if backend in ("npu", "musa") else ",".join(
         visibility.get(index, str(index)) for index in device_ids
     )
     if backend == "npu":
@@ -103,6 +132,14 @@ def runner_device_environment(node: dict, device_ids: list[int], inherited: dict
                 raise ValueError("assigned NPU is outside inherited ASCEND_RT_VISIBLE_DEVICES")
         # An invalid first ID is treated as an empty visible list by torch_npu.
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, sorted(device_ids))) if device_ids else "-1"
+    if backend == 'musa':
+        allowed = musa_visible_ids(inherited.get('MUSA_VISIBLE_DEVICES'))
+        if allowed is not None and not set(device_ids).issubset(allowed):
+            raise ValueError('assigned GPU is outside inherited MUSA_VISIBLE_DEVICES')
+        if any(index not in visibility for index in device_ids):
+            raise ValueError('assigned MUSA GPU has no verified runtime index')
+        env['MUSA_VISIBLE_DEVICES'] = ','.join(map(str, device_ids)) if device_ids else '-1'
+        env['ASCEND_RT_VISIBLE_DEVICES'] = '-1'
     return env
 
 
@@ -117,4 +154,8 @@ def search_controller_environment(node: dict, inherited: dict) -> dict:
     env["REXP_ACCELERATOR_BACKEND"] = node_backend(node)
     if node_backend(node) == "npu":
         env["RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES"] = "1"
+    if node_backend(node) == 'musa':
+        # Preserve the inherited MUSA mask for workers. Only the platform lease
+        # selects a device; Ray has zero GPU resources and must not set the mask.
+        env['RAY_EXPERIMENTAL_NOSET_MUSA_VISIBLE_DEVICES'] = '1'
     return env

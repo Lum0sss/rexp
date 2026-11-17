@@ -12,7 +12,7 @@ import re
 import socket
 import subprocess
 
-from rexp.core.accelerators import ascend_visible_ids, ascend_runtime_environment
+from rexp.core.accelerators import ascend_visible_ids, ascend_runtime_environment, musa_visible_ids, accelerator_runtime_environment
 
 
 HARDWARE_FIELDS = (
@@ -45,7 +45,7 @@ def detect_local_node(platform_version: str = "") -> dict:
         "gpu_vram_mb": gpu_vram_mb,
         "gpu_driver": driver,
         "gpu_devices": json.dumps(devices),
-        "accelerator_backend": devices[0].get("backend", "cuda") if devices else None,
+        "accelerator_backend": devices[0].get("backend", "cuda") if devices else diagnostics.get('backend'),
         "accelerator_probe_error": diagnostics.get("error"),
         # Keep legacy DB columns cleared; CUDA/PyTorch belong to experiment envs.
         "cuda": None,
@@ -159,8 +159,62 @@ def _total_ram_gb() -> float:
 
 
 def _detect_gpus(diagnostics=None) -> tuple[str, int, int, str, list[dict]]:
+    diagnostics = diagnostics if diagnostics is not None else {}
     detected = _detect_nvidia_gpus()
-    return detected if detected[1] else _detect_npus(diagnostics)
+    if detected[1]:
+        return detected
+    detected = _detect_musa_gpus(diagnostics)
+    if detected[1] or diagnostics.get('backend') == 'musa':
+        return detected
+    detected = _detect_npus(diagnostics)
+    if detected[1]:
+        diagnostics.pop('error', None)
+    return detected
+
+
+def _detect_musa_gpus(diagnostics=None) -> tuple[str, int, int, str, list[dict]]:
+    """Read vendor JSON only; never import torch or initialize MUSA."""
+    diagnostics = diagnostics if diagnostics is not None else {}
+    try:
+        out = subprocess.run(['mthreads-gmi', '-q', '--json'], capture_output=True,
+                             text=True, timeout=15, env=accelerator_runtime_environment())
+    except FileNotFoundError:
+        return '', 0, 0, '', []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        diagnostics.update(backend='musa', error=f'mthreads-gmi probe failed: {exc}')
+        return '', 0, 0, '', []
+    # Other vendor probes/tests may return their own text for unknown commands.
+    if out.returncode != 0:
+        diagnostics.update(backend='musa', error='mthreads-gmi failed: ' + (getattr(out, 'stderr', '') or out.stdout)[-1000:])
+        return '', 0, 0, '', []
+    try:
+        payload = json.loads(out.stdout)
+        rows = payload['GPU']
+        if not isinstance(rows, list):
+            raise ValueError('GPU must be a list')
+        diagnostics['backend'] = 'musa'
+        allowed = musa_visible_ids(os.environ.get('MUSA_VISIBLE_DEVICES'))
+        devices, seen = [], set()
+        for row in rows:
+            index = int(row['Index'])
+            if index < 0 or index in seen:
+                raise ValueError('invalid or duplicate device index')
+            seen.add(index)
+            if allowed is not None and index not in allowed:
+                continue
+            # MPC partitions require a separately verified instance identity and
+            # runtime mapping. Do not grant the parent physical GPU as a fallback.
+            if row.get('DeviceType', 'Physical').lower() != 'physical':
+                raise ValueError('MUSA partition mapping is not supported')
+            memory = re.fullmatch(r'(\d+)\s*(?:MiB|\[MiB\])', row['FB Memory Usage']['Total'])
+            if not memory:
+                raise ValueError('unknown MUSA memory units')
+            devices.append(dict(index=index, uuid=row.get('GPU UUID'), name=row['Product Name'],
+                                memory_mb=int(memory[1]), backend='musa'))
+        return ', '.join(d['name'] for d in devices), len(devices), max((d['memory_mb'] for d in devices), default=0), payload.get('Driver Version', ''), devices
+    except (ValueError, TypeError, KeyError) as exc:
+        diagnostics['error'] = f'mthreads-gmi returned unrecognized inventory: {exc}'
+        return '', 0, 0, '', []
 
 
 def _detect_nvidia_gpus() -> tuple[str, int, int, str, list[dict]]:

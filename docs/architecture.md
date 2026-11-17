@@ -334,3 +334,14 @@ unit 使用 KillMode=mixed，使停止信号先发给调度器；超出宽限期
 shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUSING 请求不被 shutdown 覆盖。
 崩溃恢复把有断点的 RUNNING 标为可恢复；自动服务仅重新入队被标记的任务。
 不改变用户主动暂停的任务，也不在缺少有效断点时自动重跑。
+
+
+参数搜索摘要使用非终态 trial 状态索引，与当前资源租约按 trial ID 协调，再计算摘要计数；
+不会将已经计入 PENDING 的请求再次累计，也不会扣除其他正在计算的尝试。
+新摘要不扫描历史完整参数或指标；旧格式仅在节点本地兼容读取原快照。
+父 run 的 RUNNING 是控制器生命周期，资源占用与等待分别由租约决定。
+
+
+### MUSA backend
+
+`resources.accelerator_backend` accepts `musa`. Vendor JSON inventory supplies numeric runtime indices, immutable GPU UUIDs, per-card MiB and backend=musa. env_cache adds nullable torch_musa, musa_available, musa_device_count and musa_error columns through additive migration. Environment probes run in the registered experiment interpreter. Missing/false MUSA capability blocks admission even if CUDA is available. GPU access policy and lease identity retain vendor UUIDs; runtime masks use numeric MUSA_VISIBLE_DEVICES resolved from current inventory. Invalid inherited masks grant no devices; container MTHREADS_VISIBLE_DEVICES is preserved. Ray advertises musa capability while platform leases, not Ray GPU slots, govern each trial. MPC partitions and mixed-vendor topology are outside this initial mapping contract.

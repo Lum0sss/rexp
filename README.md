@@ -110,3 +110,19 @@ Web 控制台是独立组件，负责多节点资源展示、实验与参数搜�
 Linux systemd 节点可用 `rexp autostart --enable` 开启调度器开机自启动，
 `rexp autostart --disable` 关闭；关闭不影响当前实验。自动服务仅从有效断点恢复被中断的任务，
 保留用户主动暂停状态。注册后 `rexp start` / `rexp stop` 可手动启停后台服务。
+
+
+## 摩尔线程 MUSA 节点
+
+整卡 Linux 节点通过 `mthreads-gmi -q --json` 探测，`accelerator_backend: musa`；设备继续显示为 GPU。平台不导入 torch_musa 进行硬件监测，不安装或替换驱动、SDK、PyTorch。实验环境须有兼容的 torch 与 torch_musa，可复用镜像自带解释器：
+
+```sh
+rexp node env add musa --python /path/to/python --description "摩尔线程 MUSA 训练与推理环境；版本见探测信息"
+rexp node env show musa --refresh
+rexp project create musa_check --template musa_smoke
+rexp project create musa_search --template ray_tune_musa
+```
+
+实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
+
+平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。

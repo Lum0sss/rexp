@@ -452,3 +452,17 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 `active`、`boot_ready`、`manager`、`platform_root`、`log_path`，支持的系统附加 `unit_name`、
 `unit_path`、`scope`，不可用原因在 `message`。`status --json` 增加 `autostart` 对象。
 自启动开关存储于 systemd enable 状态，不增加重复的 YAML 开关。关闭不发送 stop。
+
+
+### 参数搜索运行与等待计数
+
+搜索父 run 的 RUNNING 表示控制器仍在推进搜索，不表示此搜索当前占有算力卡。
+`counts.RUNNING` 是执行中的尝试数，`waiting_trials` 是等待平台资源分配的尝试数。
+摘要按 trial ID 协调快照与资源租约，已计入 PENDING 的请求不会重复累计。
+`tune-summary.json` 的内部 `_trial_states` 保存非终态尝试状态，用于轻量协调；
+该索引不通过 API 输出。旧摘要在计算节点本地读取完整快照兼容，网页仍只接收摘要或当前页。
+
+
+### MUSA backend
+
+`resources.accelerator_backend` accepts `musa`. Vendor JSON inventory supplies numeric runtime indices, immutable GPU UUIDs, per-card MiB and backend=musa. env_cache adds nullable torch_musa, musa_available, musa_device_count and musa_error columns through additive migration. Environment probes run in the registered experiment interpreter. Missing/false MUSA capability blocks admission even if CUDA is available. GPU access policy and lease identity retain vendor UUIDs; runtime masks use numeric MUSA_VISIBLE_DEVICES resolved from current inventory. Invalid inherited masks grant no devices; container MTHREADS_VISIBLE_DEVICES is preserved. Ray advertises musa capability while platform leases, not Ray GPU slots, govern each trial. MPC partitions and mixed-vendor topology are outside this initial mapping contract.

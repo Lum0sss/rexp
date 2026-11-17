@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 
 def devices_from_node(node: dict) -> list[dict]:
@@ -12,7 +13,11 @@ def devices_from_node(node: dict) -> list[dict]:
 def device_uuid(device: dict) -> str | None:
     value = device.get('uuid')
     # Do not persist synthetic indices, board/chip indices or PCI addresses as UUIDs.
-    return value if isinstance(value, str) and value.startswith(('GPU-', 'MIG-')) else None
+    if isinstance(value, str) and value.startswith(('GPU-', 'MIG-')):
+        return value
+    if device.get('backend') == 'musa' and isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', value):
+        return value
+    return None
 
 
 def allocation_uuids(node: dict, indices: list[int]) -> list[str] | None:

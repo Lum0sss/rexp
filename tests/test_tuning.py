@@ -77,6 +77,45 @@ def trainable(config):
         path = self.write_config(**{'experiment.tune': tune, 'experiment.resources.cpu_cores': 2, 'experiment.resources.ram_gb': 2})
         return self.submit(config_path=path)
 
+    def test_summary_reconciles_requests_by_trial_without_double_counting(self):
+        from unittest import mock
+        from rexp.core.storage import read_json, write_json
+        from rexp.server.tuning import SearchSnapshot
+        paths = Paths(self.root)
+        run_id = self.prepare()
+        store = self.store()
+        store.update_run(run_id, status='RUNNING', pid=os.getpid())
+        for trial, state in [('waiting', 'REQUESTED'), ('running', 'GRANTED')]:
+            store.request_trial(trial, run_id, trial, os.getpid(), os.getpid(), {'gpu_count': 0})
+            store.update_trial_lease(trial, status=state)
+        store.close()
+        directory = paths.run_dir('p1', 'v1', run_id)
+        for waiting_status in ['PENDING', 'RUNNING']:
+            snapshot = SearchSnapshot(paths.root, directory, run_id)
+            snapshot.data['trials'] = [
+                {'trial_id': trial, 'status': status, 'metrics': {}, 'parameters': {}, 'history': []}
+                for trial, status in [('waiting', waiting_status), ('running', 'RUNNING'), ('done', 'TERMINATED')]]
+            snapshot.flush()
+            full = search_details(paths, run_id)
+            # Current summaries use only their compact internal index.
+            def sidecar_only(file):
+                self.assertNotEqual(file.name, 'tune.json')
+                return read_json(file)
+            with mock.patch('rexp.server.tuning.read_json', side_effect=sidecar_only):
+                summary = search_details(paths, run_id, include_trials=False)
+            self.assertEqual(summary['counts']['RUNNING'], 1)
+            self.assertEqual(summary['counts']['PENDING'], 1)
+            self.assertEqual(summary['waiting_trials'], 1)
+            self.assertNotIn('_trial_states', summary)
+            self.assertNotIn('trials', summary)
+            for status, count in full['counts'].items():
+                self.assertEqual(summary['counts'].get(status, 0), count)
+            # Existing installations without the index use a node-local fallback.
+            file = directory / 'metadata/tune-summary.json'
+            old = read_json(file); old.pop('_trial_states'); write_json(file, old)
+            legacy = search_details(paths, run_id, include_trials=False)
+            self.assertEqual(legacy['counts'], summary['counts'])
+
     def test_submission_query_and_missing_entry(self):
         self.assertEqual(search_list(Paths(self.root))['searches'], [])
         run_id = self.prepare()

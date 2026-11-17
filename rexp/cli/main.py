@@ -376,7 +376,9 @@ def _environment_table(environments: list[dict]) -> Table:
             env.get("torch") or ("unknown" if available is None else "unavailable"),
             (f"CUDA {env.get('cuda') or '—'}: " + ("unknown" if available is None else "yes" if available else "no")
              + "\nNPU: " + ("unknown" if env.get("npu_available") is None else "yes" if env["npu_available"] else "no")
-             + (f" (torch_npu {env['torch_npu']})" if env.get("torch_npu") else "")),
+             + (f" (torch_npu {env['torch_npu']})" if env.get("torch_npu") else "")
+             + '\nMUSA: ' + ('unknown' if env.get('musa_available') is None else 'yes' if env['musa_available'] else 'no')
+             + (f" (torch_musa {env['torch_musa']})" if env.get('torch_musa') else '')),
         )
     return table
 
