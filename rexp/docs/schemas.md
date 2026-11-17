@@ -466,3 +466,10 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 ### MUSA backend
 
 `resources.accelerator_backend` accepts `musa`. Vendor JSON inventory supplies numeric runtime indices, immutable GPU UUIDs, per-card MiB and backend=musa. env_cache adds nullable torch_musa, musa_available, musa_device_count and musa_error columns through additive migration. Environment probes run in the registered experiment interpreter. Missing/false MUSA capability blocks admission even if CUDA is available. GPU access policy and lease identity retain vendor UUIDs; runtime masks use numeric MUSA_VISIBLE_DEVICES resolved from current inventory. Invalid inherited masks grant no devices; container MTHREADS_VISIBLE_DEVICES is preserved. Ray advertises musa capability while platform leases, not Ray GPU slots, govern each trial. MPC partitions and mixed-vendor topology are outside this initial mapping contract.
+
+### 当前用户的安装登记（~/.rexp/config.yaml）
+
+新增可选字符串 `runtime_python`（平台解释器绝对路径）、`command_entry`（用户命令绝对路径）。
+现有 `platform_root`、`node_id` 保留；旧文件只记录根目录仍可用，发现可回读 nodes.yaml。
+这些字段属于远端用户，不保存管理电脑身份或 SSH 凭据。切换默认根目录时清除旧入口绑定，
+初始化环境后更新；不改数据库 schema，不通过系统环境变量发布。

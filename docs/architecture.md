@@ -345,3 +345,11 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 ### MUSA backend
 
 `resources.accelerator_backend` accepts `musa`. Vendor JSON inventory supplies numeric runtime indices, immutable GPU UUIDs, per-card MiB and backend=musa. env_cache adds nullable torch_musa, musa_available, musa_device_count and musa_error columns through additive migration. Environment probes run in the registered experiment interpreter. Missing/false MUSA capability blocks admission even if CUDA is available. GPU access policy and lease identity retain vendor UUIDs; runtime masks use numeric MUSA_VISIBLE_DEVICES resolved from current inventory. Invalid inherited masks grant no devices; container MTHREADS_VISIBLE_DEVICES is preserved. Ray advertises musa capability while platform leases, not Ray GPU slots, govern each trial. MPC partitions and mixed-vendor topology are outside this initial mapping contract.
+
+## SSH 用户安装登记
+
+`~/.rexp/config.yaml` 为当前远端 OS 账户保存默认根目录与绝对运行环境/命令入口；
+控制端无需持有安装历史。init 在绑定平台运行环境、注册用户入口后保存登记；
+切换默认根目录会移除旧运行环境登记，防止混用。非交互 SSH 的发现不依赖 PATH，
+插件优先使用明确设置或已登记环境，失效时报告错误，不代用全局包。
+新建 POSIX 数据根目录及配置目录默认私有；已有目录、系统入口和运行中进程不改动。

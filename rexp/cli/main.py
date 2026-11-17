@@ -473,6 +473,9 @@ def init(
         from rexp.core.machine import load_machine_config, save_machine_config
 
         machine_cfg = load_machine_config()
+        if machine_cfg.get("platform_root") != str(paths.root):
+            machine_cfg.pop("runtime_python", None)
+            machine_cfg.pop("command_entry", None)
         machine_cfg.update(
             {
                 "platform_root": str(paths.root),
@@ -511,9 +514,13 @@ def init(
             node.environment_manager = manager
             save_nodes_config(paths, node)
             command = env_setup.register_command(manager.runtime_python)
-            console.print(f"Global command: {command['path']}")
+            if save_default or not os.environ.get("PLATFORM_ROOT") or not current_root:
+                machine_cfg = load_machine_config()
+                machine_cfg.update(runtime_python=manager.runtime_python, command_entry=command['path'])
+                save_machine_config(machine_cfg)
+            console.print(f"User command: {command['path']}")
             if command.get("new_terminal_required"):
-                console.print("Open a new terminal to load the updated PATH; the absolute command above works now.")
+                console.print("Open a new login/interactive terminal to load your user PATH; the absolute command above works now.")
             console.print(f"Platform runtime: {manager.runtime_python}")
             console.print(f"Managed experiment directory: {paths.root / 'env'}")
             console.print("Preparing default experiment environment...")

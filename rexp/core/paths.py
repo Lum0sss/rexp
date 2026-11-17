@@ -90,6 +90,9 @@ class Paths:
         }
 
     def ensure(self) -> None:
+        # New installations are private to the current OS account. Preserve an
+        # existing directory's permissions, including intentionally shared roots.
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for d in (
             self.research_dir(),
             self.runs_dir(),

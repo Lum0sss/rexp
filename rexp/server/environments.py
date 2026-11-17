@@ -197,15 +197,15 @@ def configured_runtime(args):
 def register_command(runtime_python, bin_directory=None, *, update_path=True):
     """Expose the configured runtime outside its virtual environment.
 
-    Never replace an unrelated command. User installs use ~/.local/bin; root
-    installs use /usr/local/bin. A Windows .cmd launcher uses the user PATH.
+    Never replace an unrelated command. All POSIX accounts, including root,
+    use ~/.local/bin. A Windows .cmd launcher uses the user PATH.
     """
     import shlex
     if bin_directory is None:
         if os.name == 'nt':
             bin_directory = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local')) / 'rexprun/bin'
         else:
-            bin_directory = Path('/usr/local/bin') if hasattr(os, 'geteuid') and os.geteuid() == 0 else Path.home() / '.local/bin'
+            bin_directory = Path.home() / '.local/bin'
     directory = Path(bin_directory)
     directory.mkdir(parents=True, exist_ok=True)
     command = directory / ('rexp.cmd' if os.name == 'nt' else 'rexp')
@@ -218,15 +218,17 @@ def register_command(runtime_python, bin_directory=None, *, update_path=True):
         except (OSError, UnicodeError):
             existing = ''
         if marker not in existing:
-            # An already globally installed console entry is valid, too.
-            if 'rexp.cli.main' in existing:
-                return {'path': str(command), 'created': False}
-            raise ValueError(f'Command {command} already exists and is not managed by rexprun; it was not overwritten.')
+            if 'rexp.cli.main' not in existing:
+                raise ValueError(f'Command {command} already exists and is not managed by rexprun; it was not overwritten.')
+        if command.is_symlink():
+            # Repair this user's link, never overwrite its possibly system-wide
+            # target when replacing an old pip entry or managed launcher.
+            command.unlink()
     command.write_text(text, encoding='utf-8')
     if os.name != 'nt':
         command.chmod(0o755)
     in_path = str(directory) in os.environ.get('PATH', '').split(os.pathsep)
-    if update_path and not in_path:
+    if update_path:
         if os.name == 'nt':
             import winreg
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, 'Environment') as key:
@@ -238,7 +240,14 @@ def register_command(runtime_python, bin_directory=None, *, update_path=True):
                     winreg.SetValueEx(key, 'Path', 0, winreg.REG_EXPAND_SZ, value.rstrip(';') + ';' + str(directory))
         else:
             line = f'\n# {marker}\nexport PATH={shlex.quote(str(directory))}:"$PATH"\n'
-            profiles = ['.zprofile', '.zshrc'] if 'zsh' in os.environ.get('SHELL', '') else ['.profile', '.bashrc']
+            if 'zsh' in os.environ.get('SHELL', ''):
+                profiles = ['.zprofile', '.zshrc']
+            else:
+                # Bash reads only the first existing login profile. A .bash_profile
+                # must not hide the PATH change made in .profile.
+                login = next((name for name in ('.bash_profile', '.bash_login', '.profile')
+                              if (Path.home() / name).is_file()), '.profile')
+                profiles = [login, '.bashrc']
             for name in profiles:
                 profile = Path.home() / name
                 current = profile.read_text() if profile.exists() else ''
