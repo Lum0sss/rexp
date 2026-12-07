@@ -43,7 +43,7 @@
 - [ ] **单守护进程（Node Daemon）**：合并 `api serve` 与 `scheduler` 为单一节点守护进程，统一生命周期与锁机制，消除双进程写 `nodes.yaml` / `lab-environments.json` 竞态
 - [ ] **Worker 容错与断网自保**：`WorkerStore` 增加短时连接重试与退避，节点服务重启或中央失联时不中断在跑实验
 - [x] **外部占卡检测**：在 CUDA / Ascend NPU / MUSA 上落地「进程 + 显存阈值」空卡检测，并解析占卡进程用户名写入 `wait_reason` 与 `/api/v1/resources`
-- [ ] **节点内按卡型号 + 卡数调度**：配置与调度器支持 `gpu_model` + `gpu_count`（兼容异构混插机器），巩固多卡原子分配与队首逻辑留位
+- [x] **节点内按卡型号 + 卡数调度**：配置与调度器支持 `gpu_model` + `gpu_count`（兼容异构混插机器），巩固多卡原子分配与队首逻辑留位
 - [ ] **提交、降权文件操作与共享资产重构**：
   - 替换 16 MiB 单行 JSON+Base64 提交限制与硬编码 `v1`，消除双份冗余源码拷贝
   - 重构 `lab_files.py`，减少高频 fork 并透出真实错误输出

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.accelerators import environment_error, node_backend, runner_device_environment, search_controller_environment
-from rexp.core.device_policy import allocation_uuids, device_uuid, devices_from_node
+from rexp.core.device_policy import allocation_uuids, device_matches_model, device_uuid, devices_from_node
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
@@ -507,14 +507,24 @@ class Scheduler:
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"{label} runtime logical IDs are unknown; refresh node hardware")
             if not devices:
-                devices = [{"index": i, "memory_mb": node_info.get("gpu_vram_mb") or 0}
+                devices = [{"index": i, "name": node_info.get("gpu_name") or "",
+                            "memory_mb": node_info.get("gpu_vram_mb") or 0}
                            for i in range(gpu_count)]
             if node_cfg.allowed_device_uuids is not None:
                 devices = [d for d in devices if device_uuid(d) in node_cfg.allowed_device_uuids]
                 if len(devices) < requested_gpus:
                     return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                                 f"device access policy: need {requested_gpus} {label}(s), {len(devices)} allowed and present; missing devices are not replaced")
-            capable = [device for device in devices
+            if res.gpu_model:
+                capable = [device for device in devices if device_matches_model(device, res.gpu_model)]
+                if len(capable) < requested_gpus:
+                    return wait(
+                        ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                        f"device model mismatch: need {requested_gpus} {label}(s) matching '{res.gpu_model}'; found {len(capable)}",
+                    )
+            else:
+                capable = list(devices)
+            capable = [device for device in capable
                        if not res.min_vram_gb or
                        device["memory_mb"] >= res.min_vram_gb * 1024]
             if res.gpu_ids is not None:

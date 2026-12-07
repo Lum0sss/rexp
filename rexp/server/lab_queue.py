@@ -208,6 +208,7 @@ def queue_page(store, *, page=1, page_size=30, owner_uid=None, owner_name=None):
         output.append({**record, "queue_position": position, "priority_run": key == target,
                        "requested_gpu_count": resources.get("gpu_count", 0),
                        "requested_gpu_ids": resources.get("gpu_ids"),
+                       "requested_gpu_model": resources.get("gpu_model"),
                        "reserved_gpu_ids": reservations.get(key, []),
                        "reserved_gpu_count": len(reservations.get(key, []))})
     return {"runs": output, "page": page, "page_size": page_size, "total": total}

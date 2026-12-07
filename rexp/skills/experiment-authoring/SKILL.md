@@ -311,6 +311,7 @@ runner 的工作目录是平台的代码导入目录：源码模式为代码根�
 - `target.node:` 指定运行节点；默认 `auto`，且平台默认不迁移。
 - `resources:` 必须如实声明 gpu_count / min_vram_gb / cpu_cores / ram_gb；
   一张 GPU 默认只运行一个实验，`min_vram_gb` 是每卡容量下限；不要把多卡显存相加。
+  在混插多型号显卡的节点上，可设置可选 `resources.gpu_model`（如 `"RTX 4090"`、`"A100"`）按型号与卡数自动分配，无需写死物理 `gpu_ids`。
   `estimated_minutes` 影响 23:00 调度窗口判断。
 - `save.kv.mode:` 约定取值 none / summary / selected / full，配合 `layers` 与 `steps`
   控制数据量，禁止默认保存全部 tensor（平台不强制校验，由实验代码遵守）。

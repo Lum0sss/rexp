@@ -17,6 +17,15 @@ class Resources(BaseModel):
 
     gpu_count: int = Field(default=1, ge=0)
     gpu_ids: Optional[list[int]] = None
+    gpu_model: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("gpu_model")
+    @classmethod
+    def normalize_gpu_model(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned or None
 
     @model_validator(mode="after")
     def validate_affinity(self):

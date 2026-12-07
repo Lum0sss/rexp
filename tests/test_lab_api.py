@@ -109,14 +109,16 @@ class LabApiTests(unittest.TestCase):
         store.set_platform_status('RUNNING', scheduler_pid=os.getpid())
         return cfg, load_platform_config(self.paths)
 
-    def gpu_run(self, store, index, count, priority, *, ids=None, **fields):
+    def gpu_run(self, store, index, count, priority, *, ids=None, gpu_model=None, **fields):
         snapshot = CONFIG.replace('gpu_count: 0', f'gpu_count: {count}')
         if ids:
             snapshot += f'  gpu_ids: {ids}\n'
+        if gpu_model:
+            snapshot += f'  gpu_model: "{gpu_model}"\n'
         run_id = f'run_{index:03d}'
         store.add_run({**self.run, 'run_id': run_id, 'priority': priority,
                        'config_snapshot': snapshot, 'resources': json.dumps(
-                           {"gpu_count": count, "gpu_ids": ids, "cpu_cores": 1, "ram_gb": 1}), **fields})
+                           {"gpu_count": count, "gpu_ids": ids, "gpu_model": gpu_model, "cpu_cores": 1, "ram_gb": 1}), **fields})
         return run_id
 
     def test_large_run_reserves_compatible_fragment_and_backfills_other_cards(self):
@@ -214,6 +216,54 @@ class LabApiTests(unittest.TestCase):
         with mock.patch('rexp.server.scheduler.Scheduler._external_occupancy', return_value=external):
             with self.assertRaisesRegex(ValueError, 'external processes'):
                 lab_queue.priority_run(self.paths, job3)
+
+    def test_gpu_model_matching_heterogeneous_reservation_and_backfill(self):
+        from rexp.core.device_policy import device_matches_model
+        self.assertTrue(device_matches_model({'name': 'NVIDIA GeForce RTX 4090'}, 'RTX 4090'))
+        self.assertFalse(device_matches_model({'name': 'NVIDIA GeForce RTX 4090D'}, 'RTX 4090'))
+        self.assertTrue(device_matches_model({'name': 'NVIDIA A100-SXM4-80GB'}, 'A100'))
+
+        store = self.store()
+        cfg = load_nodes_config(self.paths)
+        devices = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 4090", "memory_mb": 24576, "uuid": "GPU-4090-0"},
+            {"index": 1, "name": "NVIDIA GeForce RTX 4090", "memory_mb": 24576, "uuid": "GPU-4090-1"},
+            {"index": 2, "name": "NVIDIA GeForce RTX 3090", "memory_mb": 24576, "uuid": "GPU-3090-2"},
+            {"index": 3, "name": "NVIDIA GeForce RTX 3090", "memory_mb": 24576, "uuid": "GPU-3090-3"},
+        ]
+        store.upsert_node(node_id=cfg.node_id, cpu_cores=16, ram_gb=64, gpu_count=4,
+                          gpu_name="NVIDIA GeForce RTX 4090", gpu_devices=json.dumps(devices))
+        store.set_env_cache('default', python=sys.executable, cuda_available=1)
+        store.set_platform_status('RUNNING', scheduler_pid=os.getpid())
+        pcfg = load_platform_config(self.paths)
+        store.update_run(self.run['run_id'], status='COMPLETED')
+
+        # Card 0 (4090) is running; dual-4090 waits and reserves card 1; single-3090 backfills card 2; H100 waits without reserving.
+        holder = self.gpu_run(store, 2, 1, 0, status='RUNNING', pid=os.getpid(), allocated_gpu_ids='[0]')
+        dual_4090 = self.gpu_run(store, 3, 2, -1, gpu_model='RTX 4090')
+        missing_h100 = self.gpu_run(store, 4, 1, -2, gpu_model='H100')
+        single_3090 = self.gpu_run(store, 5, 1, 0, gpu_model='RTX 3090')
+
+        scheduler = Scheduler(self.paths, store)
+        with mock.patch.object(scheduler, '_start_run') as start:
+            scheduler._dispatch(cfg, pcfg)
+            self.assertEqual((start.call_args.args[0]['run_id'], start.call_args.args[-1]), (single_3090, [2]))
+
+        page = lab_queue.queue_page(store, page_size=10)
+        by_id = {row['run_id']: row for row in page['runs']}
+        self.assertEqual(by_id[missing_h100]['requested_gpu_model'], 'H100')
+        self.assertEqual(by_id[missing_h100]['reserved_gpu_ids'], [])
+        self.assertIn("matching 'H100'", by_id[missing_h100]['wait_reason'])
+        self.assertEqual(by_id[dual_4090]['requested_gpu_model'], 'RTX 4090')
+        self.assertEqual(by_id[dual_4090]['reserved_gpu_ids'], [1])
+
+        # Priority preview for dual_4090 targets only 4090 cards [0, 1] and pauses holder on card 0.
+        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder)
+        (directory / 'logs').mkdir(parents=True)
+        save_checkpoint(directory, 1, {"n": 1})
+        preview = lab_queue.priority_run(self.paths, dual_4090)
+        self.assertEqual(sorted(preview['gpu_ids']), [0, 1])
+        self.assertEqual(preview['pause'], [{'run_id': holder, 'pid': os.getpid()}])
 
     def test_member_scope_applies_to_history_queue_counts_and_detail(self):
         store = self.store()

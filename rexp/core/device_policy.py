@@ -26,6 +26,17 @@ def allocation_uuids(node: dict, indices: list[int]) -> list[str] | None:
     return values if all(values) else None
 
 
+def device_matches_model(device: dict, model: str | None) -> bool:
+    """Case-insensitive token-bounded match against a device's reported model name."""
+    if not model:
+        return True
+    query = " ".join(str(model).lower().split())
+    name = " ".join(str(device.get("name") or "").lower().split())
+    if not query or not name:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(query)}(?![a-z0-9])", name))
+
+
 def policy_snapshot(config, node: dict) -> dict:
     allowed = config.allowed_device_uuids
     devices = devices_from_node(node)
