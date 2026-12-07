@@ -59,7 +59,7 @@ def _occupants(scheduler, node_cfg, node, holders):
     return by_card
 
 
-def _preview(scheduler, run, node_cfg, node, cfg, holders):
+def _preview(scheduler, run, node_cfg, node, cfg, holders, *, external_busy=None):
     if run["status"] not in QUEUED_VALUES or run.get("run_kind") == "tune":
         raise ValueError("Select a queued GPU experiment")
     experiment = ExperimentConfig.from_yaml_text(run["config_snapshot"])
@@ -70,6 +70,9 @@ def _preview(scheduler, run, node_cfg, node, cfg, holders):
     if not devices:
         raise ValueError("Refresh the node device inventory before requesting a priority run")
     occupied = _occupants(scheduler, node_cfg, node, holders)
+    if external_busy is None:
+        external_busy = scheduler._external_occupancy(node)
+    external_cards = {idx: info for idx, info in external_busy.items() if idx not in occupied}
     blockers, unavailable = {}, set()
     for owner_id in set(occupied.values()):
         holder = scheduler.store.get_run(owner_id)
@@ -81,10 +84,16 @@ def _preview(scheduler, run, node_cfg, node, cfg, holders):
                 blockers[owner_id] = holder["pid"]
                 continue
         unavailable.add(owner_id)
-    eligible = {d["index"] for d in devices if occupied.get(d["index"]) not in unavailable}
+    eligible = {
+        d["index"] for d in devices
+        if occupied.get(d["index"]) not in unavailable and d["index"] not in external_cards
+    }
     preferred_node = {**node, "gpu_devices": sorted(devices, key=lambda d: d["index"] in occupied)}
     decision, selected = scheduler._check_can_start(run, node_cfg, preferred_node, cfg, [], only_devices=eligible)
     if decision:
+        if external_cards:
+            detail = ", ".join(f"GPU {idx} ({external_cards[idx]['summary']})" for idx in sorted(external_cards))
+            raise ValueError(f"Some devices are occupied by external processes and cannot be preempted: {detail}")
         if unavailable:
             raise ValueError("Some occupied devices cannot be safely released; wait for their experiments to finish")
         raise ValueError(decision[1])
@@ -126,7 +135,7 @@ def priority_run(paths, run_id, confirmation=None):
         store.close()
 
 
-def prepare_priority(scheduler, node_cfg, node, cfg, holders):
+def prepare_priority(scheduler, node_cfg, node, cfg, holders, *, external_busy=None):
     from rexp.server.services import pause_run
 
     store = scheduler.store
@@ -147,6 +156,13 @@ def prepare_priority(scheduler, node_cfg, node, cfg, holders):
         if allocation_uuids(node, plan["gpu_ids"]) != plan["gpu_uuids"]:
             raise ValueError("GPU assignments changed")
         occupied = _occupants(scheduler, node_cfg, node, holders)
+        external = {
+            idx: info for idx, info in (external_busy or {}).items()
+            if idx not in occupied and idx in selected
+        }
+        if external:
+            detail = ", ".join(f"GPU {idx} ({external[idx]['summary']})" for idx in sorted(external))
+            raise ValueError(f"an external process claimed a required device: {detail}")
         blockers = {occupied[index] for index in selected if index in occupied}
         if not blockers <= set(plan["affected"]):
             raise ValueError("another experiment has claimed a required device")

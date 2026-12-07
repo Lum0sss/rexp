@@ -180,6 +180,41 @@ class LabApiTests(unittest.TestCase):
             self.assertEqual(store.get_run(later)['status'], 'PENDING')
             self.assertIsNone(store.lab_dispatch_state()[0])
 
+    def test_external_gpu_occupancy_skips_busy_cards_and_blocks_priority_preemption(self):
+        store = self.store()
+        cfg, pcfg = self.gpu_node(store, 2)
+        store.update_run(self.run['run_id'], status='COMPLETED')
+        job1 = self.gpu_run(store, 2, 1, 0)
+        job2 = self.gpu_run(store, 3, 2, -1)
+        scheduler = Scheduler(self.paths, store)
+        external = {0: {'index': 0, 'users': ['bob'], 'summary': 'bob, 18.0/24.0 GiB'}}
+        with mock.patch.object(scheduler, '_external_occupancy', return_value=external), \
+                mock.patch.object(scheduler, '_start_run') as start:
+            scheduler._dispatch(cfg, pcfg)
+            # job2 needs 2 GPUs, GPU 0 is externally occupied -> job2 waits and reserves GPU 1,
+            # so job1 also cannot steal GPU 1 while job2 is higher priority.
+            start.assert_not_called()
+            w2 = store.get_run(job2)
+            self.assertEqual(w2['status'], 'WAITING_FOR_RESOURCE')
+            self.assertIn('externally occupied: GPU 0 (bob, 18.0/24.0 GiB)', w2['wait_reason'])
+            # Member view preserves external occupancy while hiding other platform run IDs.
+            sanitized = lab.member_run({
+                'wait_reason': 'need 2 free GPU(s); reserved by GPU 1: run_099; externally occupied: GPU 0 (bob, 18.0/24.0 GiB)'
+            })
+            self.assertNotIn('run_099', sanitized['wait_reason'])
+            self.assertIn('externally occupied: GPU 0 (bob, 18.0/24.0 GiB)', sanitized['wait_reason'])
+        # When job2 is cancelled, job1 can run on the genuinely idle GPU 1, skipping GPU 0.
+        store.update_run(job2, status='CANCELLED')
+        with mock.patch.object(scheduler, '_external_occupancy', return_value=external), \
+                mock.patch.object(scheduler, '_start_run') as start:
+            scheduler._dispatch(cfg, pcfg)
+            self.assertEqual((start.call_args.args[0]['run_id'], start.call_args.args[-1]), (job1, [1]))
+        # Priority preview must refuse to preempt externally occupied GPU 0 for a 2-GPU job.
+        job3 = self.gpu_run(store, 4, 2, -2)
+        with mock.patch('rexp.server.scheduler.Scheduler._external_occupancy', return_value=external):
+            with self.assertRaisesRegex(ValueError, 'external processes'):
+                lab_queue.priority_run(self.paths, job3)
+
     def test_member_scope_applies_to_history_queue_counts_and_detail(self):
         store = self.store()
         name = self.run['owner_name']

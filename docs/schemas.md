@@ -490,3 +490,4 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 - `runs.yield_target` 与 `yield_resume` 一起记录协作暂停的目标及自动续跑意图，重新入队时一起清除。
 - `lab_dispatch` 单行表保存当前已确认的优先运行方案与最近一次派发的设备留位。方案包括目标、设备索引及可用的稳定设备标识、需让位的进程和等待截止时间。调度器复核状态后使用该方案。
 - 队列读取根据角色分页，使用 `queue_position`、`requested_gpu_count`、`requested_gpu_ids` 和 `reserved_gpu_ids` 展示顺位、设备需求和已留设备。成员范围同时匹配 `owner_uid` 和 `owner_name`。
+- `GET /api/v1/resources` 返回 `gpus[]` 与 `processes[]`（含 `gpuIndex`、`gpuUuid`、`pid`、`username`、`processName`、`usedMemory`）及 `processError`（成功时为 `null`）；成员 `wait_reason` 保留 `externally occupied: ...` 提示，不暴露其他成员的平台 `run_id`。

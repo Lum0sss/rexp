@@ -360,11 +360,21 @@ class Scheduler:
             self.store.upsert_node(node_id=node_cfg.node_id, gpu_name=name, gpu_count=count,
                                    gpu_vram_mb=memory, gpu_driver=driver, gpu_devices=json.dumps(devices))
         holders = self._resource_holders()
-        plan = lab_queue.prepare_priority(self, node_cfg, node_info, cfg, holders) if lab_mode else None
+        needs_gpu = any(
+            json.loads(r.get('resources') or '{}').get('gpu_count', 0) for r in candidates
+        )
+        external_busy = self._external_occupancy(node_info) if needs_gpu else {}
+        plan = lab_queue.prepare_priority(
+            self, node_cfg, node_info, cfg, holders, external_busy=external_busy
+        ) if lab_mode else None
         target = plan["target"] if plan else None
         if lab_mode:
             if lab.resume_yielded(self.paths, active_target=target):
                 candidates = lab_queue.candidates(self.store)
+                if not needs_gpu and any(
+                    json.loads(r.get('resources') or '{}').get('gpu_count', 0) for r in candidates
+                ):
+                    external_busy = self._external_occupancy(node_info)
         candidates.sort(key=lambda run: lab_queue.rank(run, target))
         claimed, reservations = set(plan["gpu_ids"] if plan else ()), {}
         # Compute waiting reasons and reservations for the complete pass, then claim one job.
@@ -375,7 +385,7 @@ class Scheduler:
             decision, gpu_ids = self._check_can_start(
                 run, node_cfg, node_info, cfg, holders,
                 held_devices=() if is_target else claimed, only_devices=pinned,
-                trial_limits=True,
+                trial_limits=True, external_busy=external_busy,
             )
             key = run.get("lease_id") or run["run_id"]
             if not decision:
@@ -415,6 +425,10 @@ class Scheduler:
     def _resource_holders(self) -> list[dict]:
         return self.store.resource_holders()
 
+    def _external_occupancy(self, node_info: dict) -> dict[int, dict]:
+        from rexp.server.resource_snapshot import external_occupancy
+        return external_occupancy(node_info)
+
     def _release_finished_allocations(self) -> None:
         for lease in self.store.trial_leases():
             alive = is_process_alive(lease['pid']) or is_process_group_alive(lease['pid'])
@@ -439,7 +453,8 @@ class Scheduler:
                     self.store.update_run(run["run_id"], pid=None)
 
     def _check_can_start(self, run, node_cfg, node_info, cfg, holders, *,
-                         held_devices=(), only_devices=None, trial_limits=False):
+                         held_devices=(), only_devices=None, trial_limits=False,
+                         external_busy=None):
         def wait(status, reason):
             return (status, reason), []
 
@@ -532,15 +547,31 @@ class Scheduler:
                     return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                                 "waiting for legacy device allocations to finish (stable UUID unavailable)")
                 occupied.update((index, holder["run_id"]) for index in ids)
+            external = {
+                index: info for index, info in (external_busy or {}).items()
+                if index not in occupied
+            }
             gpu_ids = [device["index"] for device in capable
-                       if device["index"] not in occupied and device["index"] not in held_devices][:requested_gpus]
+                       if device["index"] not in occupied
+                       and device["index"] not in external
+                       and device["index"] not in held_devices][:requested_gpus]
             if len(gpu_ids) < requested_gpus:
                 matching = {device["index"] for device in capable}
                 busy = [f"{label} {index}: {occupied[index]}" for index in sorted(occupied.keys() & matching)]
                 if matching.intersection(held_devices):
                     busy.append("higher-ranked queue reservations")
+                external_reasons = [
+                    f"{label} {index} ({external[index]['summary']})"
+                    for index in sorted(external.keys() & matching)
+                ]
+                parts = []
+                if busy:
+                    parts.append(f"reserved by {', '.join(busy)}")
+                if external_reasons:
+                    parts.append(f"externally occupied: {', '.join(external_reasons)}")
+                detail = "; ".join(parts) if parts else "devices unavailable"
                 gpu_wait = (ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            f"need {requested_gpus} free {label}(s); reserved by {', '.join(busy)}")
+                            f"need {requested_gpus} free {label}(s); {detail}")
         reserved_cpu = sum(json.loads(h.get("resources") or "{}").get("cpu_cores", 0)
                            for h in holders)
         reserved_ram = sum(json.loads(h.get("resources") or "{}").get("ram_gb", 0)

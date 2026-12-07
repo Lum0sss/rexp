@@ -152,9 +152,15 @@ def member_run(run):
     result = {key: value for key, value in run.items() if key != 'yield_target'}
     reason = result.get('wait_reason')
     if reason and reason.startswith('need ') and '; reserved by ' in reason:
-        result['wait_reason'] = reason.split('; reserved by ', 1)[0]
-        if 'higher-ranked queue reservations' in reason:
+        prefix, rest = reason.split('; reserved by ', 1)
+        external_part = None
+        if '; externally occupied: ' in rest:
+            rest, external_part = rest.split('; externally occupied: ', 1)
+        result['wait_reason'] = prefix
+        if 'higher-ranked queue reservations' in rest:
             result['wait_reason'] += '; higher-ranked queue reservations'
+        if external_part:
+            result['wait_reason'] += f'; externally occupied: {external_part}'
     return result
 
 
