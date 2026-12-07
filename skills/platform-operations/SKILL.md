@@ -613,3 +613,7 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 ## 实验室外部占卡保护
 
 派发 GPU/NPU 实验及生成优先运行让位方案前，节点会检查平台认为空闲的卡是否存在非平台计算进程或已用显存达到 512 MiB 阈值；非空卡自动跳过不分配，也不会被强制抢占，同时在 `wait_reason` 与 `GET /api/v1/resources` 的 `processes[]` 中返回占卡进程对应的系统用户名与显存占用，便于成员协商。
+
+## 实验室单守护进程与 Worker 容错
+
+`rexp api serve` 以单一节点守护进程同时运行 HTTP API、Unix socket broker 和内嵌调度器（`--start-scheduler` 可随守护进程立即开启调度，默认关闭等待管理 API 开启）；控制目录写入受跨进程文件锁保护，实验子进程 `WorkerStore` 在守护进程短暂重启时自动指数退避重试（默认最多 30s）。

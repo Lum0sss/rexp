@@ -1,6 +1,7 @@
 """Authenticated node HTTP control plane; this service never schedules for other nodes."""
 from __future__ import annotations
 import json
+import signal
 import ssl
 import threading
 import time
@@ -20,10 +21,11 @@ class ApiError(Exception):
 
 
 class NodeApi:
-    def __init__(self, paths):
+    def __init__(self, paths, *, scheduler_controller=None):
         self.paths = paths
         self.cache = {}
         self.cache_lock = threading.Lock()
+        self.scheduler_controller = scheduler_controller
 
     def cached(self, key, seconds, load):
         with self.cache_lock:
@@ -63,7 +65,9 @@ class NodeApi:
             return {'api_version': 1, 'platform_version': __version__,
                     'node_instance_id': data['node_instance_id'], 'platform_root': str(paths.root),
                     'node_id': load_platform_config(paths).node_id, 'multi_user': data['multi_user'],
-                    'scheduler_authority': 'node', 'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan']}
+                    'scheduler_authority': 'node',
+                    'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
+                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             if not owner:
@@ -92,9 +96,12 @@ class NodeApi:
             return tuning.search_list(paths, **owner)
         if pathname == '/api/v1/scheduler':
             if method == 'GET':
-                return services.scheduler_info(paths)
+                info = services.scheduler_info(paths)
+                if self.scheduler_controller is not None:
+                    info = {**info, 'embedded': self.scheduler_controller.is_running()}
+                return info
             if method == 'POST':
-                return lab.manage_scheduler(paths, body)
+                return lab.manage_scheduler(paths, body, controller=self.scheduler_controller)
         parts = pathname.strip('/').split('/')
         if len(parts) >= 4 and parts[:3] == ['api','v1','runs']:
             run_id = parts[3]
@@ -146,10 +153,10 @@ class NodeApi:
         raise ApiError(404, 'Endpoint not found')
 
 
-def make_server(paths, host='127.0.0.1', port=8787):
+def make_server(paths, host='127.0.0.1', port=8787, *, scheduler_controller=None):
     if not lab.settings(paths):
         raise ValueError('Run rexp api init before starting the node API')
-    app = NodeApi(paths)
+    app = NodeApi(paths, scheduler_controller=scheduler_controller)
     class Handler(BaseHTTPRequestHandler):
         server_version = 'REXP-Node/1'
         def log_message(self, *_):
@@ -202,22 +209,30 @@ def make_server(paths, host='127.0.0.1', port=8787):
     return ThreadingHTTPServer((host,port),Handler)
 
 
-def serve(paths, host, port, *, cert=None, key=None, allow_http=False):
+def serve(paths, host, port, *, cert=None, key=None, allow_http=False, start_scheduler=False):
     if host not in ('localhost','127.0.0.1','::1') and not cert and not allow_http:
         raise ValueError('Non-loopback binding requires TLS or --allow-http for an explicitly trusted private network')
     if bool(cert) != bool(key):
         raise ValueError('Provide both --tls-cert and --tls-key')
-    server = make_server(paths, host, port)
+    controller = lab.EmbeddedSchedulerController(paths)
+    server = make_server(paths, host, port, scheduler_controller=controller)
     if cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert,key)
         server.socket = context.wrap_socket(server.socket, server_side=True)
     broker = lab.start_broker(paths)
+    if start_scheduler:
+        controller.start()
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGTERM'):
+        def _handle_term(*_):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        signal.signal(signal.SIGTERM, _handle_term)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        controller.shutdown()
         server.server_close()
         broker.shutdown(); broker.server_close()
         __import__('pathlib').Path(lab.settings(paths)['socket']).unlink(missing_ok=True)

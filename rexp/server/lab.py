@@ -1,6 +1,7 @@
 """Opt-in Linux multi-user node broker. Scheduling remains entirely on this node."""
 from __future__ import annotations
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -22,6 +23,35 @@ from rexp.core.storage import create_run_dirs
 from rexp.server import services
 
 _LOCK = threading.RLock()
+
+
+@contextmanager
+def control_lock(paths: Paths):
+    """Serialize control-file mutations across threads and processes."""
+    with _LOCK:
+        lock_file = paths.internal_dir() / 'lab-control.lock'
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name != 'nt':
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name != 'nt':
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_json(path: Path, payload: dict, mode: int = 0o600) -> None:
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, mode)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        json.dump(payload, stream)
+    temporary.replace(path)
 
 
 def settings(paths):
@@ -66,18 +96,13 @@ def initialize(paths, socket_path, *, multi_user=False):
 
 
 def rotate_token(paths):
-    with _LOCK:
+    with control_lock(paths):
         data = settings(paths)
         if not data:
             raise ValueError('Run rexp api init first')
         token = secrets.token_urlsafe(40)
         data['token_hash'] = hashlib.sha256(token.encode()).hexdigest()
-        file = paths.internal_dir() / 'lab-control.json'
-        temporary = file.with_suffix('.tmp')
-        fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, 'w') as stream:
-            json.dump(data, stream)
-        temporary.replace(file)
+        _atomic_write_json(paths.internal_dir() / 'lab-control.json', data, mode=0o600)
         return {'token': token}
 
 
@@ -142,7 +167,7 @@ def manage_run(paths, run_id, action, body, uid=None):
         return services.cancel_run(paths, run_id)
     if action == 'retry':
         # A retry retains the submitter, snapshot and centrally assigned priority.
-        with _LOCK:
+        with control_lock(paths):
             return services.retry_run(paths, run_id)
     raise ValueError('Unsupported run action')
 
@@ -328,7 +353,7 @@ def submit_sources(paths, uid, value):
         decoded[name] = blob
     if any(any(other.startswith(name+'/') for other in decoded) for name in decoded):
         raise ValueError('Source file/directory collision')
-    with _LOCK:
+    with control_lock(paths):
         store = StateStore(paths)
         try:
             run_id = store.next_run_id(project, 'v1')
@@ -478,15 +503,15 @@ def register_environment(paths, uid, value):
     if not re.fullmatch('[A-Za-z0-9_-]{1,60}',name) or not Path(python).is_absolute():
         raise ValueError('Use a simple environment name and an absolute Python path')
     scoped_name = f'u{uid}_{name}'
-    with _LOCK:
+    with control_lock(paths):
         cfg = load_nodes_config(paths)
-        cfg.environments[scoped_name] = NodeEnvironment(name=scoped_name, python=python,description=value.get('description',''))
+        cfg.environments[scoped_name] = NodeEnvironment(name=scoped_name, python=python, description=value.get('description', ''))
         file = paths.internal_dir() / 'lab-environments.json'
         owners = json.loads(file.read_text()) if file.exists() else {}
         owners[scoped_name] = uid
-        file.write_text(json.dumps(owners)); file.chmod(0o600)
-        save_nodes_config(paths,cfg)
-    return {'name':scoped_name,'owner_uid':uid,'python':python}
+        _atomic_write_json(file, owners, mode=0o600)
+        save_nodes_config(paths, cfg)
+    return {'name': scoped_name, 'owner_uid': uid, 'python': python}
 
 
 def prepare_retry_snapshot(paths, old, new_id, record):
@@ -508,8 +533,93 @@ def prepare_retry_snapshot(paths, old, new_id, record):
     record.update(source_directory=str(target), yield_resume=0)
 
 
-def manage_scheduler(paths, body):
+class EmbeddedSchedulerController:
+    """Runs the node scheduler inside the node daemon process."""
+
+    def __init__(self, paths: Paths):
+        self.paths = paths
+        self._lock = threading.Lock()
+        self._scheduler = None
+        self._store = None
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._scheduler and self._scheduler._thread and self._scheduler._thread.is_alive())
+
+    def start(self) -> dict:
+        from rexp.server.scheduler import Scheduler
+
+        with self._lock:
+            if self._scheduler and self._scheduler._thread and self._scheduler._thread.is_alive():
+                return {**services.scheduler_info(self.paths), 'mode': 'embedded'}
+            if self._store is not None:
+                try:
+                    self._store.close()
+                except Exception:
+                    pass
+                self._store = None
+                self._scheduler = None
+            state = services.scheduler_info(self.paths)
+            if state['alive']:
+                return state
+            store = StateStore(self.paths)
+            scheduler = Scheduler(self.paths, store, resume_interrupted=True)
+            try:
+                scheduler.start()
+            except Exception:
+                store.close()
+                raise
+            self._store = store
+            self._scheduler = scheduler
+            return {
+                'requested': 'start',
+                'pid': os.getpid(),
+                'mode': 'embedded',
+                'message': '已在节点守护进程内启动本机调度器；手动暂停的实验保持暂停。',
+            }
+
+    def stop(self, confirm_node_id: str | None) -> dict:
+        if confirm_node_id != settings(self.paths)['node_instance_id']:
+            raise ValueError('Confirm the node instance before stopping its scheduler')
+        state = services.scheduler_info(self.paths)
+        with self._lock:
+            running_embedded = bool(self._scheduler and self._scheduler._thread and self._scheduler._thread.is_alive())
+            if running_embedded:
+                self._scheduler._stop_flag.set()
+                self.paths.stop_request().write_text(now_iso())
+            elif state['alive']:
+                self.paths.stop_request().write_text(now_iso())
+        return {
+            **state,
+            'requested': 'stop',
+            'mode': 'embedded' if running_embedded else 'external',
+            'message': '节点将请求实验保存检查点；超时后仍未退出的进程可能被终止。',
+        }
+
+    def shutdown(self, timeout: float = 30.0) -> None:
+        with self._lock:
+            scheduler, store = self._scheduler, self._store
+            self._scheduler, self._store = None, None
+        if scheduler is not None:
+            try:
+                scheduler.stop(timeout=timeout)
+            except Exception:
+                pass
+        if store is not None and not (scheduler and scheduler._thread and scheduler._thread.is_alive()):
+            try:
+                store.close()
+            except Exception:
+                pass
+
+
+def manage_scheduler(paths, body, controller: EmbeddedSchedulerController | None = None):
     action = body.get('action')
+    if controller is not None:
+        if action == 'start':
+            return controller.start()
+        if action == 'stop':
+            return controller.stop(body.get('confirmNodeId'))
+        raise ValueError('action must be start or stop')
     state = services.scheduler_info(paths)
     if action == 'stop':
         if body.get('confirmNodeId') != settings(paths)['node_instance_id']:
@@ -526,9 +636,9 @@ def manage_scheduler(paths, body):
         env = accelerator_runtime_environment()
         env['PLATFORM_ROOT'] = str(paths.root)
         for key in ('REXP_LAB_WORKER_SOCKET', 'REXP_LAB_WORKER_TOKEN'):
-            env.pop(key,None)
+            env.pop(key, None)
         with (paths.internal_dir() / 'scheduler-api.log').open('ab') as log:
-            child = subprocess.Popen([sys.executable,'-m','rexp','start','--foreground','--resume-interrupted'],
-                                     env=env,stdout=log,stderr=log,start_new_session=True)
-        return {'requested':'start','pid':child.pid,'message':'已请求启动本机调度器；手动暂停的实验保持暂停。'}
+            child = subprocess.Popen([sys.executable, '-m', 'rexp', 'start', '--foreground', '--resume-interrupted'],
+                                     env=env, stdout=log, stderr=log, start_new_session=True)
+        return {'requested': 'start', 'pid': child.pid, 'message': '已请求启动本机调度器；手动暂停的实验保持暂停。'}
     raise ValueError('action must be start or stop')

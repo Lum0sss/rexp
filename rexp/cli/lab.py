@@ -30,11 +30,12 @@ def rotate():
 
 
 @api_app.command('serve')
-def serve(host: str = '127.0.0.1',port: int = 8787,
-          tls_cert: str = typer.Option(None,'--tls-cert'),tls_key: str = typer.Option(None,'--tls-key'),
-          allow_http: bool = typer.Option(False,'--allow-http')):
+def serve(host: str = '127.0.0.1', port: int = 8787,
+          tls_cert: str = typer.Option(None, '--tls-cert'), tls_key: str = typer.Option(None, '--tls-key'),
+          allow_http: bool = typer.Option(False, '--allow-http'),
+          start_scheduler: bool = typer.Option(False, '--start-scheduler')):
     from rexp.server.http_api import serve
-    serve(paths(),host,port,cert=tls_cert,key=tls_key,allow_http=allow_http)
+    serve(paths(), host, port, cert=tls_cert, key=tls_key, allow_http=allow_http, start_scheduler=start_scheduler)
 
 
 def socket_path():

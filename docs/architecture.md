@@ -357,7 +357,7 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 
 ## 实验室 HTTP 分支补充
 
-实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。节点服务和调度器分别维护生命周期，Web掉线不影响队列，节点API/broker仍需持续运行。详情见 docs/lab-http-plan.md。
+实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。`rexp api serve` 以单一节点守护进程同时承载 HTTP API、Unix socket broker 与内嵌调度器控制器（`EmbeddedSchedulerController`；默认启动时不自动开启调度，可由管理 API 或 `--start-scheduler` 开启），并对控制目录写操作加跨进程文件锁（`.platform/lab-control.lock`）和原子替换。实验子进程的 `WorkerStore` 在遇到 broker 短暂重启或连接中断时自动指数退避重试（默认最多 30s），避免长任务因守护进程重启而崩溃。详情见 docs/lab-http-plan.md。
 
 `runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`；旧记录不自动分配 owner。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属。控制目录仅服务账号可写。
 

@@ -323,6 +323,68 @@ proxy.update_run(sys.argv[2],progress=3)
         subprocess.run([sys.executable,'-c',script,str(self.paths.root),self.run['run_id'],str(self.uid)],
                        env={**os.environ,**env},check=True,timeout=10)
         self.assertEqual(self.store().get_run(self.run['run_id'])['progress'],3)
+
+    def test_worker_store_retries_transient_disconnect_but_not_permission_error(self):
+        attempts = {'count': 0}
+
+        def flaky_request(sock, op, **kwargs):
+            attempts['count'] += 1
+            if attempts['count'] < 3:
+                raise ConnectionRefusedError('broker restarting')
+            return {'run_id': self.run['run_id']}
+
+        with mock.patch.dict(os.environ, {'REXP_LAB_WORKER_SOCKET': self.socket, 'REXP_LAB_WORKER_TOKEN': 'secret'}), \
+                mock.patch('rexp.server.lab_client.request', side_effect=flaky_request):
+            worker = lab_client.WorkerStore(self.paths, max_wait_seconds=2.0, initial_delay=0.01, max_delay=0.02)
+            self.assertEqual(worker.get_run(self.run['run_id'])['run_id'], self.run['run_id'])
+        self.assertEqual(attempts['count'], 3)
+
+        attempts['count'] = 0
+
+        def denied_request(sock, op, **kwargs):
+            attempts['count'] += 1
+            raise RuntimeError('Worker cannot change allocation, owner or priority')
+
+        with mock.patch.dict(os.environ, {'REXP_LAB_WORKER_SOCKET': self.socket, 'REXP_LAB_WORKER_TOKEN': 'secret'}), \
+                mock.patch('rexp.server.lab_client.request', side_effect=denied_request):
+            worker = lab_client.WorkerStore(self.paths, max_wait_seconds=2.0, initial_delay=0.01)
+            with self.assertRaises(RuntimeError):
+                worker.update_run(self.run['run_id'], priority=-10)
+        self.assertEqual(attempts['count'], 1)
+
+    def test_embedded_scheduler_controller_runs_in_daemon_and_stops_cleanly(self):
+        self.store().update_run(self.run['run_id'], status='COMPLETED')
+        controller = lab.EmbeddedSchedulerController(self.paths)
+        api = NodeApi(self.paths, scheduler_controller=controller)
+        try:
+            info = api.dispatch('GET', '/api/v1/info', {}, {})
+            self.assertEqual(info['daemon_mode'], 'single-daemon')
+            self.assertIn('embedded-scheduler', info['capabilities'])
+
+            started = api.dispatch('POST', '/api/v1/scheduler', {}, {'action': 'start'})
+            self.assertEqual(started['mode'], 'embedded')
+            self.assertEqual(started['pid'], os.getpid())
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                state = api.dispatch('GET', '/api/v1/scheduler', {}, {})
+                if state['alive'] and state.get('embedded'):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(state['alive'])
+            self.assertTrue(state['embedded'])
+
+            stopped = api.dispatch('POST', '/api/v1/scheduler', {}, {
+                'action': 'stop',
+                'confirmNodeId': lab.settings(self.paths)['node_instance_id'],
+            })
+            self.assertEqual(stopped['requested'], 'stop')
+            self.assertEqual(stopped['mode'], 'embedded')
+            controller.shutdown(timeout=10.0)
+            final = api.dispatch('GET', '/api/v1/scheduler', {}, {})
+            self.assertFalse(final['embedded'])
+        finally:
+            controller.shutdown(timeout=10.0)
+
     def test_real_local_scheduler_runner_rpc_and_checkpoint_resume(self):
         source = """class Experiment:
  def __init__(self,c,ctx): pass
