@@ -99,7 +99,7 @@ class ExperimentContext:
 
 
 def _load_experiment(paths: Paths, run: dict):
-    exp_file = (paths.experiment_dir(run["project"], run["version"]) / "experiment.py").resolve()
+    exp_file = (paths.source_dir(run) / "experiment" / "experiment.py").resolve()
     if not exp_file.exists():
         raise FileNotFoundError(f"experiment.py not found at {exp_file}")
     # One runner process executes one experiment. Keep sibling modules available
@@ -131,6 +131,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not run:
         print(f"run {args.run_id} not found", file=sys.stderr)
         return 3
+    import os
+    if os.environ.get('REXP_LAB_WORKER_SOCKET'):
+        directory=paths.run_dir(run['project'],run['version'],run['run_id'])
+        for descriptor,name in ((1,'runner.out'),(2,'runner.err')):
+            fd=os.open(directory/'logs'/name,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+            os.dup2(fd,descriptor);os.close(fd)
     ctx = ExperimentContext(paths, store, run)
     experiment = None
     try:

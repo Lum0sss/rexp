@@ -132,3 +132,7 @@ rexp project create musa_search --template ray_tune_musa
 ## 实验室 HTTP API 规划
 
 新分支 `codex/lab-http-api` 记录 [实验室集中 Web / 节点 API 规划](docs/lab-http-plan.md)。目前尚未实现或启动 HTTP 节点服务，现有 CLI 与 SSH 使用方式保留。
+
+## 实验室集中管理开发分支
+
+`codex/lab-http-api` 增加独立节点 HTTP API 和成员 `rexp lab` 接口，中央 Web 管理账号、归属和优先级，各服务器仍自行调度。多人共享队列需新建 Linux root 管理的节点服务，成员实验降权执行；不直接转换现有私人平台根目录。部署、命令和验证范围见 `docs/lab-http-plan.md`。本分支尚未更新任何实验服务器。

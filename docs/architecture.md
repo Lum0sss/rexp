@@ -353,3 +353,17 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 切换默认根目录会移除旧运行环境登记，防止混用。非交互 SSH 的发现不依赖 PATH，
 插件优先使用明确设置或已登记环境，失效时报告错误，不代用全局包。
 新建 POSIX 数据根目录及配置目录默认私有；已有目录、系统入口和运行中进程不改动。
+
+
+## 实验室 HTTP 分支补充
+
+实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。节点服务和调度器分别维护生命周期，Web掉线不影响队列，节点API/broker仍需持续运行。详情见 docs/lab-http-plan.md。
+
+`runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`；旧记录不自动分配 owner。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属。控制目录仅服务账号可写。
+
+`api` 命令负责节点凭据与前台服务；`lab` 命令负责成员连接、环境登记、分页、提交及自己run管理。GET /runs 分页在SQLite执行，page_size最大100；Web SSE只在有订阅时采样，普通轮询不延长管理员会话。
+
+
+### 实验室节点调度
+
+普通实验和 Tune 尝试共用节点派发顺序。实验室节点向中央 Web 提供同源的分页等待队列，中央只调用管理 API。兼容卡被部分占用时，节点可以为前面的多卡实验留住空闲卡，再派发使用其他卡的实验。管理员确认优先运行方案后，节点在检查点边界暂停必要的实验，待设备实际释放后派发目标。目标结束后，让位实验按原顺位续跑。普通手动暂停由用户继续。

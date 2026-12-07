@@ -80,64 +80,72 @@ def clean_run(paths, run_id: str, *, confirm: bool = False) -> dict:
     # Validate stored project/version before constructing any deletion path.
     paths.project_dir(run["project"], run["version"])
     with run_operation_lock(paths, run_id):
-        directory = paths.run_dir(run["project"], run["version"], run_id)
-        _plain_path(paths.root, directory)
-        if not directory.is_dir():
-            raise FileNotFoundError(f"Run directory not found: {directory}")
-        for name in CLEAN_DIRECTORIES:
-            target = directory / name
-            _plain_path(directory, target)
+        from rexp.server import lab_files
+        if lab_files.required(paths,run):
+            return lab_files.call(paths,run,'clean',confirm=confirm)
+        return _clean_directory(paths,run,confirm=confirm)
+
+
+def _clean_directory(paths,run,*,confirm=False):
+    run_id=run['run_id']
+    directory = paths.run_dir(run["project"], run["version"], run_id)
+    _plain_path(paths.root, directory)
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Run directory not found: {directory}")
+    for name in CLEAN_DIRECTORIES:
+        target = directory / name
+        _plain_path(directory, target)
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"Expected a directory: {target}")
+    entries = [_measure(directory, directory / name) for name in CLEAN_DIRECTORIES]
+    terminal = run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}
+    blocked = None if terminal else f"Run is {run['status']}; only COMPLETED/FAILED/CANCELLED runs can be cleaned"
+    if terminal and is_process_group_alive(run.get("pid")):
+        blocked = "Runner process group is still alive; wait for it to exit before cleaning"
+    result = {"schema_version": 1, "run_id": run_id, "run_dir": str(directory),
+              "dry_run": not confirm, "eligible": blocked is None, "blocked_reason": blocked,
+              "entries": entries, "bytes": sum(e["bytes"] for e in entries),
+              "disk_bytes_estimate": sum(e["disk_bytes_estimate"] for e in entries),
+              "preserved": ["run record", "research scripts/configs", "metadata", "logs", "evaluation", "analysis", "checkpoints/artifacts directory shells"],
+              "warning": "All checkpoint and artifact contents are permanently deleted, including artifact summaries. This run cannot resume from its old checkpoints; analysis/evaluation requiring deleted data cannot be rerun. Actual freed space may differ from the estimate."}
+    if not confirm:
+        return result
+    if blocked:
+        raise ValueError(blocked)
+    metadata = directory / "metadata"
+    _plain_path(directory, metadata)
+    metadata.mkdir(exist_ok=True)
+    audit = metadata / "storage-cleanup.jsonl"
+    _plain_path(directory, audit)
+    operation = str(uuid.uuid4())
+
+    def record(state, **extra):
+        event = {"operation_id": operation, "at": now_iso(), "state": state,
+                 "run_id": run_id, "entries": entries, **extra}
+        with audit.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    record("started")
+    cleared = []
+    try:
+        for entry in entries:
+            target = directory / entry["path"]
+            # Revalidate immediately before deletion; never follow links.
+            _measure(directory, target)
             if target.exists() and not target.is_dir():
                 raise ValueError(f"Expected a directory: {target}")
-        entries = [_measure(directory, directory / name) for name in CLEAN_DIRECTORIES]
-        terminal = run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}
-        blocked = None if terminal else f"Run is {run['status']}; only COMPLETED/FAILED/CANCELLED runs can be cleaned"
-        if terminal and is_process_group_alive(run.get("pid")):
-            blocked = "Runner process group is still alive; wait for it to exit before cleaning"
-        result = {"schema_version": 1, "run_id": run_id, "run_dir": str(directory),
-                  "dry_run": not confirm, "eligible": blocked is None, "blocked_reason": blocked,
-                  "entries": entries, "bytes": sum(e["bytes"] for e in entries),
-                  "disk_bytes_estimate": sum(e["disk_bytes_estimate"] for e in entries),
-                  "preserved": ["run record", "research scripts/configs", "metadata", "logs", "evaluation", "analysis", "checkpoints/artifacts directory shells"],
-                  "warning": "All checkpoint and artifact contents are permanently deleted, including artifact summaries. This run cannot resume from its old checkpoints; analysis/evaluation requiring deleted data cannot be rerun. Actual freed space may differ from the estimate."}
-        if not confirm:
-            return result
-        if blocked:
-            raise ValueError(blocked)
-        metadata = directory / "metadata"
-        _plain_path(directory, metadata)
-        metadata.mkdir(exist_ok=True)
-        audit = metadata / "storage-cleanup.jsonl"
-        _plain_path(directory, audit)
-        operation = str(uuid.uuid4())
-
-        def record(state, **extra):
-            event = {"operation_id": operation, "at": now_iso(), "state": state,
-                     "run_id": run_id, "entries": entries, **extra}
-            with audit.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-
-        record("started")
-        cleared = []
-        try:
-            for entry in entries:
-                target = directory / entry["path"]
-                # Revalidate immediately before deletion; never follow links.
-                _measure(directory, target)
-                if target.exists() and not target.is_dir():
-                    raise ValueError(f"Expected a directory: {target}")
-                if target.exists():
-                    for child in target.iterdir():
-                        _plain_path(directory, child)
-                        if child.is_dir():
-                            shutil.rmtree(child)
-                        else:
-                            child.unlink()
-                cleared.append(entry["path"])
-        except (OSError, ValueError) as exc:
-            record("failed", cleared_directories=cleared, error=str(exc))
-            raise
-        record("completed", cleared_directories=cleared)
-        return {**result, "cleared_directories": cleared, "audit_log": str(audit)}
+            if target.exists():
+                for child in target.iterdir():
+                    _plain_path(directory, child)
+                    if child.is_dir():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+            cleared.append(entry["path"])
+    except (OSError, ValueError) as exc:
+        record("failed", cleared_directories=cleared, error=str(exc))
+        raise
+    record("completed", cleared_directories=cleared)
+    return {**result, "cleared_directories": cleared, "audit_log": str(audit)}

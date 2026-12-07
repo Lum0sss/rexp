@@ -1,0 +1,309 @@
+"""Local-only lab API/broker tests. No SSH or accelerator hardware required."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+from rexp.core.config import init_platform, load_nodes_config, load_platform_config
+from rexp.core.state_store import StateStore
+from rexp.server import lab, lab_client, lab_queue, services
+from rexp.core.storage import save_checkpoint
+from rexp.server.http_api import NodeApi
+from rexp.server.http_api import make_server
+from rexp.server.scheduler import Scheduler
+
+CONFIG = 'name: test\ndescription: 验证实验室权限与本机调度\ntotal_samples: 4\nresources:\n  gpu_count: 0\n  cpu_cores: 1\n  ram_gb: 1\n'
+SOURCE = 'class Experiment:\n def __init__(self,c,ctx): pass\n def setup(self,ctx): pass\n def run(self,ctx): ctx.report_progress(4)\n'
+
+
+@unittest.skipUnless(hasattr(socket,'AF_UNIX') and hasattr(os,'getuid'),'requires POSIX')
+class LabApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.paths = init_platform(Path(self.temp.name)/'root')
+        self.socket = str(Path(self.temp.name)/'node.sock')
+        self.registration = lab.initialize(self.paths,self.socket)
+        self.uid = os.getuid()
+        self.run = lab.submit_sources(self.paths,self.uid,{'project':'example','config':CONFIG,
+            'files':{'experiment/experiment.py':base64.b64encode(SOURCE.encode()).decode()}})
+    def store(self):
+        store=StateStore(self.paths);self.addCleanup(store.close);return store
+    def test_owner_comes_from_peer_identity_not_client_claim(self):
+        self.assertEqual(self.run['owner_uid'],self.uid)
+        with self.assertRaises(PermissionError):
+            lab.owned_run(self.paths,self.run['run_id'],self.uid+1)
+        with self.assertRaises(PermissionError):
+            lab.local_call(self.paths,self.uid+1,{'operation':'run','run_id':self.run['run_id'],'action':'cancel','uid':self.uid,'body':{'confirmRunId':self.run['run_id']}})
+    def test_no_priority_or_foreign_mutation_over_member_broker(self):
+        for op in ('priority','set_priority','sql'):
+            with self.assertRaises(PermissionError):
+                lab.local_call(self.paths,self.uid,{'operation':op})
+        with self.assertRaises(PermissionError):
+            lab.manage_run(self.paths,self.run['run_id'],'priority',{'priority':-10},self.uid)
+        self.assertEqual(self.store().get_run(self.run['run_id'])['priority'],0)
+    def test_priority_admin_api_and_scheduler_order(self):
+        store=self.store();lab.set_priority(self.paths,self.run['run_id'],-5)
+        second={**self.run,'run_id':'run_002','priority':-10};store.add_run(second)
+        store.set_platform_status('RUNNING',scheduler_pid=os.getpid())
+        cfg=load_nodes_config(self.paths);store.upsert_node(node_id=cfg.node_id,cpu_cores=8,ram_gb=32,gpu_count=0)
+        store.set_env_cache('default',python=sys.executable,cuda_available=0)
+        scheduler=Scheduler(self.paths,store);order=[]
+        with mock.patch.object(scheduler,'_start_run',side_effect=lambda run,*_:order.append(run['run_id'])):
+            scheduler._dispatch(cfg,load_platform_config(self.paths))
+        self.assertEqual(order,['run_002'])
+    def test_source_snapshot_and_retry_preserve_owner_and_priority(self):
+        record=self.store().get_run(self.run['run_id'])
+        protected=self.paths.internal_dir()/'sources'/record['run_id']/'experiment/experiment.py'
+        runtime=Path(record['source_directory'])/'experiment/experiment.py'
+        self.assertEqual(protected.read_text(),runtime.read_text())
+        runtime.chmod(0o644);runtime.write_text('changed during execution')
+        self.assertEqual(protected.read_text(),SOURCE)
+        self.store().update_run(record['run_id'],status='FAILED',priority=-3)
+        with mock.patch('rexp.server.services.environment_snapshot',return_value={}):
+            result=lab.manage_run(self.paths,record['run_id'],'retry',{},self.uid)
+        self.assertEqual(result['owner_uid'],self.uid)
+        self.assertEqual(result['priority'],-3)
+        self.assertEqual((Path(result['source_directory'])/'experiment/experiment.py').read_text(),SOURCE)
+    def test_rejects_source_traversal(self):
+        for name in ('../escape.py','/tmp/escape.py','a\\b.py'):
+            with self.assertRaises(ValueError):
+                lab.submit_sources(self.paths,self.uid,{'project':'x','config':CONFIG,'files':{'experiment/experiment.py':'',name:''}})
+    def test_cancellation_requires_confirmation_even_for_owner(self):
+        with self.assertRaises(ValueError):lab.manage_run(self.paths,self.run['run_id'],'cancel',{},self.uid)
+        result=lab.manage_run(self.paths,self.run['run_id'],'cancel',{'confirmRunId':self.run['run_id']},self.uid)
+        self.assertEqual(result['status'],'CANCELLED')
+    def test_yield_intent_rolls_back_if_pause_is_rejected(self):
+        with self.assertRaises(ValueError):lab.manage_run(self.paths,self.run['run_id'],'yield',{},self.uid)
+        self.assertEqual(self.store().get_run(self.run['run_id'])['yield_resume'],0)
+    def test_manual_pause_not_automatically_resumed(self):
+        store=self.store();store.update_run(self.run['run_id'],status='PAUSED',yield_resume=0)
+        with mock.patch('rexp.server.services.resume_run') as resume:
+            lab.resume_yielded(self.paths)
+        resume.assert_not_called()
+        directory = self.paths.run_dir(self.run["project"], self.run["version"], self.run["run_id"])
+        save_checkpoint(directory, 2, {"n": 2})
+        original_order=store.get_run(self.run['run_id'])['queue_order']
+        store.update_run(self.run['run_id'],yield_resume=1)
+        self.assertTrue(lab.resume_yielded(self.paths))
+        run = store.get_run(self.run['run_id'])
+        self.assertEqual((run['status'], run['yield_resume'], run['queue_order']), ('PENDING', 0, original_order))
+
+    def gpu_node(self, store, cards=2):
+        cfg = load_nodes_config(self.paths)
+        devices = [{"index": n, "memory_mb": 11000, "uuid": f"GPU-test-{n}"} for n in range(cards)]
+        store.upsert_node(node_id=cfg.node_id, cpu_cores=8, ram_gb=32, gpu_count=cards,
+                          gpu_name="NVIDIA", gpu_devices=json.dumps(devices))
+        store.set_env_cache('default', python=sys.executable, cuda_available=1)
+        store.set_platform_status('RUNNING', scheduler_pid=os.getpid())
+        return cfg, load_platform_config(self.paths)
+
+    def gpu_run(self, store, index, count, priority, *, ids=None, **fields):
+        snapshot = CONFIG.replace('gpu_count: 0', f'gpu_count: {count}')
+        if ids:
+            snapshot += f'  gpu_ids: {ids}\n'
+        run_id = f'run_{index:03d}'
+        store.add_run({**self.run, 'run_id': run_id, 'priority': priority,
+                       'config_snapshot': snapshot, 'resources': json.dumps(
+                           {"gpu_count": count, "gpu_ids": ids, "cpu_cores": 1, "ram_gb": 1}), **fields})
+        return run_id
+
+    def test_large_run_reserves_compatible_fragment_and_backfills_other_cards(self):
+        store = self.store()
+        cfg, pcfg = self.gpu_node(store, 3)
+        store.update_run(self.run['run_id'], status='COMPLETED')
+        holder = self.gpu_run(store, 2, 1, 0, status='RUNNING', allocated_gpu_ids='[1]')
+        dual = self.gpu_run(store, 3, 2, -1, ids=[0, 1])
+        impossible = self.gpu_run(store, 4, 2, -2, ids=[1, 9])
+        lower = self.gpu_run(store, 5, 1, 0)
+        scheduler = Scheduler(self.paths, store)
+        with mock.patch.object(scheduler,'_start_run') as start:
+            scheduler._dispatch(cfg, pcfg)
+            (run, _, _, _, devices), _ = start.call_args
+            self.assertEqual((run['run_id'], devices), (lower, [2]))
+            page = lab_queue.queue_page(store, page_size=2)
+            self.assertEqual([(row['run_id'], row['reserved_gpu_ids']) for row in page['runs']],
+                             [(impossible, []), (dual, [0])])
+            self.assertEqual(page['total'], 3)
+            store.update_run(holder, status='COMPLETED')
+            scheduler._dispatch(cfg, pcfg)
+            self.assertEqual((start.call_args.args[0]['run_id'],start.call_args.args[-1]), (dual, [0, 1]))
+
+    def test_confirmed_target_waits_then_cancel_requeues_displaced_run_in_original_order(self):
+        store = self.store()
+        cfg, pcfg = self.gpu_node(store)
+        holder = self.gpu_run(store, 2, 1, 0, status='RUNNING', pid=os.getpid(), allocated_gpu_ids='[1]')
+        later = self.gpu_run(store, 3, 1, 0)
+        target = self.gpu_run(store, 4, 2, -2)
+        store.update_run(self.run['run_id'], status='COMPLETED')
+        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder)
+        (directory / 'logs').mkdir(parents=True)
+        save_checkpoint(directory, 2, {"n": 2})
+        original_order = store.get_run(holder)['queue_order']
+        preview = lab_queue.priority_run(self.paths, target)
+        self.assertEqual(preview['gpu_ids'], [0, 1])
+        self.assertEqual(preview['pause'], [{'run_id': holder, 'pid': os.getpid()}])
+        self.assertEqual(store.get_run(holder)['status'], 'RUNNING')
+        with self.assertRaises(ValueError):
+            lab_queue.priority_run(self.paths, target, {**preview,'gpu_ids':[0]})
+        lab_queue.priority_run(self.paths, target, preview)
+        scheduler = Scheduler(self.paths, store)
+        with mock.patch.object(scheduler,'_start_run') as start:
+            scheduler._dispatch(cfg, pcfg)
+            start.assert_not_called()
+            self.assertTrue((directory/'logs'/'pause.request').exists())
+            self.assertEqual(store.get_run(holder)['status'], 'PAUSING')
+            self.assertEqual(store.lab_dispatch_state()[1], {target:[0]})
+            store.update_run(holder, status='PAUSED', pid=None)
+            with self.assertRaisesRegex(ValueError, 'priority experiment'):
+                services.resume_run(self.paths, holder)
+            scheduler._dispatch(cfg, pcfg)
+            self.assertEqual(start.call_args.args[0]['run_id'], target)
+            (self.paths.run_dir(self.run['project'],self.run['version'],target) / 'logs').mkdir(parents=True)
+            store.update_run(target,status='RUNNING')
+            services.cancel_run(self.paths, target)
+            scheduler._dispatch(cfg, pcfg)
+            self.assertEqual(start.call_args.args[0]['run_id'], holder)
+            resumed = store.get_run(holder)
+            self.assertEqual((resumed['status'], resumed['queue_order'], resumed['progress']), ('PENDING', original_order, 2))
+            self.assertEqual(store.get_run(later)['status'], 'PENDING')
+            self.assertIsNone(store.lab_dispatch_state()[0])
+
+    def test_member_scope_applies_to_history_queue_counts_and_detail(self):
+        store = self.store()
+        name = self.run['owner_name']
+        store.update_run(self.run['run_id'], wait_reason='need 1 free GPUs; reserved by GPU 0: run_002')
+        store.add_run({**self.run, 'run_id':'run_002', 'owner_name':'replaced-account', 'priority':-5})
+        api = NodeApi(self.paths)
+        query = {'owner_uid':str(self.uid), 'owner_name':name}
+        broker = lab.local_call(self.paths,self.uid,{'operation':'runs'})
+        self.assertEqual(broker['total'], 1)
+        for endpoint in ('runs', 'queue'):
+            data = api.dispatch('GET', '/api/v1/'+endpoint, query, {})
+            self.assertEqual(data['total'], 1)
+            self.assertEqual(data['runs'][0]['wait_reason'], 'need 1 free GPUs')
+        detail=api.dispatch('GET', '/api/v1/runs/'+self.run['run_id'], query, {})
+        self.assertNotIn('run_002', detail['wait_reason'])
+        summary=api.dispatch('GET', '/api/v1/status', query, {})
+        self.assertEqual(sum(summary['runs_by_status'].values()), 1)
+        for path in ('runs/run_002','runs/run_002/logs','runs/run_002/storage','tune/run_002/charts'):
+            with self.assertRaisesRegex(Exception,'Only your own'):
+                api.dispatch('GET','/api/v1/'+path,query,{})
+
+    def test_worker_cannot_escalate_or_touch_other_runs(self):
+        store=self.store();store._execute('INSERT INTO lab_workers VALUES(?,?,?)',(self.run['run_id'],hashlib.sha256(b'worker').hexdigest(),self.uid))
+        for method,args,kwargs in [('update_run',[self.run['run_id']],{'priority':-50}),('get_run',['run_999'],{}),('set_tune_yield',[self.run['run_id'],False],{})]:
+            with self.assertRaises(PermissionError):lab.worker_call(self.paths,self.uid,{'token':'worker','method':method,'args':args,'kwargs':kwargs})
+        lab.worker_call(self.paths,self.uid,{'token':'worker','method':'update_run','args':[self.run['run_id']],'kwargs':{'progress':2}})
+        self.assertEqual(store.get_run(self.run['run_id'])['progress'],2)
+        with self.assertRaises(PermissionError):lab.worker_call(self.paths,self.uid+1,{'token':'worker','method':'get_run','args':[self.run['run_id']]})
+    def test_trial_lease_rejects_forged_process_and_terminal_worker_cannot_resurrect(self):
+        store=self.store()
+        store._execute('INSERT INTO lab_workers VALUES(?,?,?)',(self.run['run_id'],hashlib.sha256(b'worker').hexdigest(),self.uid))
+        store.update_run(self.run['run_id'],status='RUNNING',pid=os.getpid())
+        value={'token':'worker','method':'request_trial','args':['lease',self.run['run_id'],'trial',123456,os.getpid(),{}]}
+        with self.assertRaisesRegex(PermissionError,'PID'):
+            lab.worker_call(self.paths,self.uid,value,peer_pid=os.getpid())
+        store.update_run(self.run['run_id'],status='COMPLETED')
+        lab.worker_call(self.paths,self.uid,{'token':'worker','method':'update_run','args':[self.run['run_id']],'kwargs':{'status':'RUNNING'}})
+        self.assertEqual(store.get_run(self.run['run_id'])['status'],'COMPLETED')
+
+    @unittest.skipUnless(sys.platform == 'darwin' or hasattr(socket,'SO_PEERCRED'),'peer credentials required')
+    def test_unix_socket_auth_and_worker_store(self):
+        broker=lab.start_broker(self.paths)
+        self.addCleanup(broker.server_close);self.addCleanup(broker.shutdown)
+        self.assertEqual(lab_client.request(self.socket,'identity')['uid'],self.uid)
+        with self.assertRaises(RuntimeError):lab_client.request(self.socket,'priority',uid=0)
+        env={};lab.execution_options(self.paths,self.run,env)
+        script = """from rexp.core.paths import Paths
+from rexp.core.state_store import StateStore
+from rexp.server.lab_client import WorkerStore
+import sys
+proxy=StateStore(Paths(sys.argv[1]))
+assert isinstance(proxy,WorkerStore)
+assert proxy.get_run(sys.argv[2])['owner_uid']==int(sys.argv[3])
+proxy.update_run(sys.argv[2],progress=3)
+"""
+        subprocess.run([sys.executable,'-c',script,str(self.paths.root),self.run['run_id'],str(self.uid)],
+                       env={**os.environ,**env},check=True,timeout=10)
+        self.assertEqual(self.store().get_run(self.run['run_id'])['progress'],3)
+    def test_real_local_scheduler_runner_rpc_and_checkpoint_resume(self):
+        source = """class Experiment:
+ def __init__(self,c,ctx): pass
+ def setup(self,ctx): pass
+ def run(self,ctx):
+  import time
+  for n in range(1,101):
+   ctx.checkpoint(n,{'n':n})
+   time.sleep(.02)
+ def resume(self,ctx,checkpoint):
+  ctx.report_progress(100)
+"""
+        run=lab.submit_sources(self.paths,self.uid,{'project':'integration','config':CONFIG.replace('total_samples: 4','total_samples: 100'),
+            'files':{'experiment/experiment.py':base64.b64encode(source.encode()).decode()}})
+        broker=lab.start_broker(self.paths)
+        self.addCleanup(broker.server_close);self.addCleanup(broker.shutdown)
+        store=self.store();cfg=load_nodes_config(self.paths);pcfg=load_platform_config(self.paths)
+        store.upsert_node(node_id=cfg.node_id,cpu_cores=8,ram_gb=32,gpu_count=0)
+        store.set_platform_status('RUNNING',scheduler_pid=os.getpid())
+        scheduler=Scheduler(self.paths,store)
+        with mock.patch.object(scheduler,'_resolve_python',return_value=sys.executable), \
+             mock.patch('rexp.server.scheduler.installed_packages',return_value={}), \
+             mock.patch('rexp.server.scheduler.environment_snapshot',return_value={}):
+            scheduler._start_run(run,cfg,store.get_node(cfg.node_id),pcfg,[])
+            proc=scheduler._procs.get(run['run_id'])
+            self.assertIsNotNone(proc,store.get_run(run['run_id']))
+            self.addCleanup(lambda:proc.poll() is None and proc.kill())
+            deadline=time.monotonic()+8
+            while not store.get_run(run['run_id']).get('checkpoint_meta') and time.monotonic()<deadline:time.sleep(.02)
+            self.assertTrue(store.get_run(run['run_id']).get('checkpoint_meta'))
+            lab.manage_run(self.paths,run['run_id'],'pause',{},self.uid)
+            self.assertEqual(proc.wait(timeout=8),0)
+            self.assertEqual(store.get_run(run['run_id'])['status'],'PAUSED')
+            self.assertEqual(store.get_run(run['run_id'])['yield_resume'],0)
+            resumed=lab.manage_run(self.paths,run['run_id'],'resume',{},self.uid)
+            scheduler._start_run(resumed,cfg,store.get_node(cfg.node_id),pcfg,[])
+            proc2=scheduler._procs[run['run_id']]
+            self.addCleanup(lambda:proc2.poll() is None and proc2.kill())
+            self.assertEqual(proc2.wait(timeout=8),0)
+        final=store.get_run(run['run_id'])
+        self.assertEqual(final['status'],'COMPLETED',final.get('error_message'))
+        self.assertEqual(final['progress'],100)
+        self.assertEqual(final['owner_uid'],self.uid)
+
+    def test_paging_and_filters_are_applied_in_database(self):
+        store=self.store()
+        for n in range(2,12):store.add_run({**self.run,'run_id':f'run_{n:03d}','owner_uid':self.uid+(n%2)})
+        page=store.run_page(page=2,page_size=3,owner_uid=self.uid)
+        self.assertEqual(page['total'],6);self.assertEqual(len(page['runs']),3)
+        self.assertEqual(len({r['run_id'] for r in page['runs']}),3)
+    def test_http_bearer_auth_priority_and_credential_rotation(self):
+        server=make_server(self.paths,'127.0.0.1',0)
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        base=f'http://127.0.0.1:{server.server_port}'
+        def request(route,token=None,body=None):
+            headers={'Authorization':'Bearer '+token} if token else {}
+            return urlopen(Request(base+route,data=json.dumps(body).encode() if body is not None else None,headers=headers),timeout=5)
+        with self.assertRaises(HTTPError) as error:request('/api/v1/info')
+        self.assertEqual(error.exception.code,401)
+        token=self.registration['token']
+        response=request('/api/v1/info',token)
+        self.assertEqual(response.headers['X-REXP-Node'],self.registration['node_instance_id'])
+        self.assertEqual(json.load(response)['scheduler_authority'],'node')
+        result=json.load(request(f"/api/v1/runs/{self.run['run_id']}/actions/priority",token,{'priority':-2}))
+        self.assertEqual(result['priority'],-2)
+        lab.rotate_token(self.paths)
+        with self.assertRaises(HTTPError) as error:request('/api/v1/info',token)
+        self.assertEqual(error.exception.code,401)

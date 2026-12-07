@@ -45,6 +45,20 @@ def _dream_ready() -> bool:
 
 
 class TestEnvSelection(PlatformTestCase):
+    def test_multiuser_packaged_import_is_readable_under_private_service_umask(self):
+        from rexp.core.paths import Paths
+        paths = Paths(self.root)
+        paths.internal_dir().chmod(0o700)
+        (paths.internal_dir() / 'lab-control.json').write_text(json.dumps({'multi_user': True}))
+        previous = os.umask(0o077)
+        try:
+            import_root = _packaged_import_root(self.root)
+        finally:
+            os.umask(previous)
+        for directory in (import_root.parent, import_root):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(paths.internal_dir().stat().st_mode & 0o077)
+
     def test_packaged_runner_exposes_only_platform_package(self):
         import_root = _packaged_import_root(self.root)
         self.assertEqual((import_root / "rexp").resolve(), Path(__file__).resolve().parents[1] / "rexp")

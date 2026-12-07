@@ -89,12 +89,12 @@ for distribution in md.distributions():
 """
 
 
-def installed_packages(python_executable: str) -> dict:
+def installed_packages(python_executable: str, **process_options) -> dict:
     """Freeze package versions from the run's interpreter for provenance."""
     script = PACKAGE_INVENTORY_PROBE + "\nimport json; print(json.dumps(installed, sort_keys=True))"
     try:
         result = subprocess.run(
-            [python_executable, "-c", script], capture_output=True, text=True, timeout=30,
+            [python_executable, "-c", script], capture_output=True, text=True, timeout=30, **process_options,
         )
         if result.returncode == 0:
             return {"packages": json.loads(result.stdout)}
@@ -118,7 +118,7 @@ def get_git_commit(repo: Optional[str | Path]) -> Optional[str]:
         return None
 
 
-def environment_snapshot(python_executable: Optional[str] = None) -> dict:
+def environment_snapshot(python_executable: Optional[str] = None, **process_options) -> dict:
     """Probe a python interpreter (subprocess) or the current one."""
     if python_executable:
         from rexp.core.accelerators import accelerator_runtime_environment
@@ -128,7 +128,7 @@ def environment_snapshot(python_executable: Optional[str] = None) -> dict:
                 capture_output=True,
                 text=True,
                 timeout=180,
-                env=accelerator_runtime_environment(),
+                **{"env":accelerator_runtime_environment(), **process_options},
             )
             if out.returncode == 0:
                 lines = [ln for ln in out.stdout.strip().splitlines() if ln.strip()]
@@ -161,7 +161,11 @@ def environment_snapshot(python_executable: Optional[str] = None) -> dict:
     return info
 
 
-def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info: Optional[dict] = None) -> None:
+def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info: Optional[dict] = None, *, _delegated=False) -> None:
+    if not _delegated:
+        from rexp.server import lab_files
+        if lab_files.required(paths,run):
+            return lab_files.call(paths,run,'provenance',node=node,env_info=env_info)
     meta_dir = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
     meta_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(meta_dir / "config.yaml", run.get("config_snapshot") or "")

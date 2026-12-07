@@ -64,7 +64,11 @@ def trial_tracking(row, planned_samples):
             "progress_unit": "samples"}
 
 
-def initialize_search(paths, run, config):
+def initialize_search(paths, run, config, *, _delegated=False):
+    if not _delegated:
+        from rexp.server import lab_files
+        if lab_files.required(paths,run):
+            return lab_files.call(paths,run,'initialize_search')
     directory = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
     data = {
         "schema_version": 1, "run_id": run["run_id"], "description": config.description,
@@ -84,13 +88,19 @@ def _trial_status(status, lease, stopped, inactive_status):
     return status
 
 
-def search_details(paths, run_id, *, include_trials=True):
-    store = StateStore(paths)
-    try:
-        run = store.get_run(run_id)
-        leases = store.trial_leases(run_id)
-    finally:
-        store.close()
+def search_details(paths, run_id, *, include_trials=True, _records=None):
+    if _records is not None:
+        run,leases=_records
+    else:
+        store = StateStore(paths)
+        try:
+            run = store.get_run(run_id)
+            leases = store.trial_leases(run_id)
+        finally:
+            store.close()
+        from rexp.server import lab_files
+        if run and lab_files.required(paths,run):
+            return lab_files.call(paths,run,'tune_details',leases=leases,include_trials=include_trials)
     if not run:
         raise FileNotFoundError(f"Run {run_id} not found")
     if run.get("run_kind") != "tune":
@@ -101,7 +111,7 @@ def search_details(paths, run_id, *, include_trials=True):
     data = read_json(file)
     enabled = bool(run['tune_yield']) if run.get('tune_yield') is not None else data['search'].get('yield_to_normal', False)
     data['search']['yield_to_normal'] = enabled
-    data['trial_priority'] = int(enabled)
+    data['trial_priority'] = int(run.get('priority') or 0) + int(enabled)
     from rexp.core.process import is_process_group_alive, is_process_alive
     parent_exited = not is_process_group_alive(run.get("pid")) and not any(is_process_alive(l["pid"]) or is_process_group_alive(l["pid"]) for l in leases)
     parent_terminal = run["status"] in {"COMPLETED", "FAILED", "CANCELLED"}
@@ -116,7 +126,7 @@ def search_details(paths, run_id, *, include_trials=True):
             row.update(trial_presentation(row, data['search'], index))
             row.update(trial_tracking(row, planned_samples))
             lease = by_trial.get(row['trial_id'])
-            row['priority'] = int(enabled)
+            row['priority'] = data['trial_priority']
             row['status'] = _trial_status(row['status'], lease, stopped, inactive_status)
             if lease:
                 row['wait_reason'] = lease['wait_reason']
@@ -151,10 +161,10 @@ def search_details(paths, run_id, *, include_trials=True):
             "error_message": run.get("error_message"), "wait_reason": run.get("wait_reason")}
 
 
-def search_list(paths):
+def search_list(paths, *, owner_uid=None, owner_name=None):
     store = StateStore(paths)
     try:
-        runs = [r for r in store.list_runs(newest_first=True) if r.get("run_kind") == "tune"]
+        runs = store.list_runs(newest_first=True, kind="tune", owner_uid=owner_uid, owner_name=owner_name)
     finally:
         store.close()
     results = []
@@ -162,10 +172,14 @@ def search_list(paths):
         try:
             detail = search_details(paths, run["run_id"], include_trials=False)
             detail.pop("trials", None)
-            results.append(detail)
+            if owner_uid is not None:
+                from rexp.server.lab import member_run
+                detail = member_run(detail)
+            results.append({**detail, "owner_uid": run["owner_uid"], "owner_name": run["owner_name"]})
         except (OSError, ValueError) as exc:
             results.append({"run_id": run["run_id"], "description": run.get("description"),
                             "status": run["status"], "error_message": f"Search snapshot unavailable: {exc}",
+                            "owner_uid": run["owner_uid"], "owner_name": run["owner_name"],
                             "counts": {}, "total_trials": run.get("total_samples"), "search": None})
     return {"schema_version": 1, "accelerator_backends": ["cpu", "cuda", "npu", "musa"], "searches": results}
 
@@ -296,7 +310,7 @@ class TuneExperiment:
         self.config, self.ctx = config, ctx
 
     def setup(self, ctx):
-        if not (ctx.paths.experiment_dir(ctx.project, ctx.version) / "trainable.py").is_file():
+        if not ((ctx.paths.source_dir(ctx.store.get_run(ctx.run_id)) / "experiment") / "trainable.py").is_file():
             raise FileNotFoundError("Ray Tune searches require experiment/trainable.py with trainable(config)")
 
     def run(self, ctx):
@@ -383,7 +397,7 @@ class TuneExperiment:
                      include_dashboard=False, _node_ip_address="127.0.0.1", _temp_dir=runtime_path,
                      object_store_memory=80 * 1024 * 1024, log_to_driver=False)
             trainable = tune.with_resources(tune.with_parameters(
-                _trial_entry, entry_file=str(ctx.paths.experiment_dir(ctx.project, ctx.version) / "trainable.py"),
+                _trial_entry, entry_file=str((ctx.paths.source_dir(ctx.store.get_run(ctx.run_id)) / "experiment") / "trainable.py"),
                 run_dir=str(ctx.run_dir), experiment=self.config.model_dump(mode="json"),
                 root=str(ctx.paths.root), run_id=ctx.run_id, controller_pid=os.getpid()),
                 {"cpu": cfg.cpus_per_trial, "gpu": 0})

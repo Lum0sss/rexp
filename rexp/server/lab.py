@@ -1,0 +1,528 @@
+"""Opt-in Linux multi-user node broker. Scheduling remains entirely on this node."""
+from __future__ import annotations
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import socketserver
+import stat
+import struct
+from subprocess import TimeoutExpired
+import threading
+import uuid
+
+from rexp.core.config import load_platform_config
+from rexp.core.paths import Paths
+from rexp.core.state_store import StateStore, now_iso
+from rexp.core.storage import create_run_dirs
+from rexp.server import services
+
+_LOCK = threading.RLock()
+
+
+def settings(paths):
+    file = paths.internal_dir() / 'lab-control.json'
+    return json.loads(file.read_text()) if file.exists() else None
+
+
+def initialize(paths, socket_path, *, multi_user=False):
+    if multi_user and (not hasattr(os, 'getuid') or os.getuid() != 0 or not hasattr(socket, 'SO_PEERCRED')):
+        raise ValueError('Multi-user node mode requires a Linux root-owned service; experiment processes drop to member accounts')
+    existing = settings(paths)
+    if existing:
+        raise ValueError('Node API already configured. Use token rotate to rotate its credential')
+    if multi_user:
+        for directory in (paths.root,paths.internal_dir(),paths.runs_dir(),paths.config_dir(),paths.cache_dir()):
+            info=directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode & 0o022:
+                raise ValueError('Lab control directories must be root-owned and not writable by members')
+        store = StateStore(paths)
+        try:
+            if store.list_runs():
+                raise ValueError('Create a fresh lab root; existing private runs are not automatically reassigned')
+        finally:
+            store.close()
+        # Traverse only; each run is private and the control/DB directory stays 0700.
+        paths.root.chmod(0o711)
+        paths.runs_dir().chmod(0o711)
+        paths.config_dir().chmod(0o755)
+        paths.cache_dir().chmod(0o755)
+        paths.internal_dir().chmod(0o700)
+        # Runners read the timezone/node metadata, never the private API token.
+        paths.platform_config().chmod(0o644)
+    token = secrets.token_urlsafe(40)
+    data = {'schema_version': 1, 'node_instance_id': str(uuid.uuid4()),
+            'socket': str(Path(socket_path).absolute()), 'multi_user': multi_user,
+            'token_hash': hashlib.sha256(token.encode()).hexdigest()}
+    file = paths.internal_dir() / 'lab-control.json'
+    fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(data, stream)
+    return {**{key: value for key, value in data.items() if key != 'token_hash'}, 'token': token}
+
+
+def rotate_token(paths):
+    with _LOCK:
+        data = settings(paths)
+        if not data:
+            raise ValueError('Run rexp api init first')
+        token = secrets.token_urlsafe(40)
+        data['token_hash'] = hashlib.sha256(token.encode()).hexdigest()
+        file = paths.internal_dir() / 'lab-control.json'
+        temporary = file.with_suffix('.tmp')
+        fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream)
+        temporary.replace(file)
+        return {'token': token}
+
+
+def authenticate(paths, token):
+    data = settings(paths)
+    return bool(data and token and secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), data['token_hash']))
+
+
+def account(username):
+    import pwd
+    try:
+        user = pwd.getpwnam(username)
+    except KeyError as exc:
+        raise ValueError('System account does not exist') from exc
+    if user.pw_uid == 0:
+        raise ValueError('Root cannot be registered as an experiment member')
+    return {'username': user.pw_name, 'uid': user.pw_uid, 'gid': user.pw_gid}
+
+
+def owned_run(paths, run_id, uid=None):
+    store=StateStore(paths)
+    try: run=store.get_run(run_id)
+    finally: store.close()
+    if not run:
+        raise FileNotFoundError('Run not found')
+    if uid is not None:
+        import pwd
+        if run.get('owner_uid') != uid or run.get('owner_name') != pwd.getpwuid(uid).pw_name:
+            raise PermissionError('You can only view or manage your own experiments')
+    return run
+
+
+def set_priority(paths, run_id, priority):
+    if type(priority) is not int or not -100 <= priority <= 100:
+        raise ValueError('priority must be an integer between -100 and 100')
+    owned_run(paths, run_id)
+    store = StateStore(paths)
+    try:
+        store.update_run(run_id, priority=priority)
+    finally:
+        store.close()
+    return {'run_id': run_id, 'priority': priority, 'effective': 'next_dispatch'}
+
+
+def manage_run(paths, run_id, action, body, uid=None):
+    owned_run(paths, run_id, uid)
+    if action in ('cancel', 'clean') and body.get('confirmRunId') != run_id:
+        raise ValueError('Confirm the target run ID before this operation')
+    if action == 'priority':
+        if uid is not None:
+            raise PermissionError('Priority is managed only through the Web administrator API')
+        return set_priority(paths, run_id, body.get('priority'))
+    if action == 'clean':
+        return services.clean_run(paths, run_id, confirm=True)
+    if action == 'pause':
+        return services.pause_run(paths, run_id)
+    if action == 'yield':
+        raise ValueError('Select the waiting experiment in the Web administrator queue to request a priority run')
+    if action == 'resume':
+        return services.resume_run(paths, run_id)
+    if action == 'cancel':
+        return services.cancel_run(paths, run_id)
+    if action == 'retry':
+        # A retry retains the submitter, snapshot and centrally assigned priority.
+        with _LOCK:
+            return services.retry_run(paths, run_id)
+    raise ValueError('Unsupported run action')
+
+
+def member_run(run):
+    # Older queue entries can contain another experiment's ID in the device wait text.
+    result = {key: value for key, value in run.items() if key != 'yield_target'}
+    reason = result.get('wait_reason')
+    if reason and reason.startswith('need ') and '; reserved by ' in reason:
+        result['wait_reason'] = reason.split('; reserved by ', 1)[0]
+        if 'higher-ranked queue reservations' in reason:
+            result['wait_reason'] += '; higher-ranked queue reservations'
+    return result
+
+
+def resume_yielded(paths, *, active_target=None):
+    store = StateStore(paths)
+    resumed = False
+    try:
+        for run in store.yielded_runs():
+            if active_target and run.get('yield_target') == active_target:
+                continue
+            try:
+                services.resume_run(paths, run['run_id'])
+            except (OSError, ValueError, TimeoutExpired):
+                continue  # A live runner/checkpoint can still be settling.
+            resumed = True
+        return resumed
+    finally:
+        store.close()
+
+
+def execution_options(paths, run, env):
+    data = settings(paths)
+    if not data or run.get('owner_uid') is None:
+        return {}
+    import pwd
+    user = pwd.getpwuid(run['owner_uid'])
+    if data['multi_user'] and (os.getuid() != 0 or user.pw_uid == 0):
+        raise PermissionError('Multi-user execution requires the trusted Linux service and a non-root member UID')
+    token = secrets.token_urlsafe(40)
+    store = StateStore(paths)
+    try:
+        store._execute('INSERT OR REPLACE INTO lab_workers(run_id,token_hash,uid) VALUES(?,?,?)',
+                       (run['run_id'], hashlib.sha256(token.encode()).hexdigest(), user.pw_uid))
+    finally:
+        store.close()
+    # Do not inherit controller credentials, Python hooks or a service HOME.
+    backend = env.get("REXP_ACCELERATOR_BACKEND")
+    for key in list(env):
+        if key.startswith(('REXP_', 'HANDFREE_', 'PYTHON')) or key in ('LD_PRELOAD', 'BASH_ENV', 'ENV'):
+            env.pop(key, None)
+    from rexp.server.scheduler import runner_import_root
+    env.update(REXP_LAB_WORKER_SOCKET=data['socket'], REXP_LAB_WORKER_TOKEN=token,
+               REXP_PLATFORM_ROOT=str(paths.root), HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+               PYTHONPATH=str(runner_import_root(paths, str(Path(__file__).resolve().parents[2]))))
+    if backend:
+        env["REXP_ACCELERATOR_BACKEND"] = backend
+    if not data['multi_user']:
+        return {}
+    directory = paths.run_dir(run['project'], run['version'], run['run_id'])
+    for parent in (directory.parent.parent, directory.parent):
+        parent.chmod(0o711)
+    prepare_ownership(directory,user.pw_uid,user.pw_gid)
+    groups = os.getgrouplist(user.pw_name, user.pw_gid)
+    return {'user': user.pw_uid, 'group': user.pw_gid, 'extra_groups': groups, 'umask': 0o077}
+
+
+def prepare_ownership(directory,uid,gid):
+    # Only touch new service-owned objects, through non-following directory FDs.
+    # The run container remains root-owned; members own its output subdirectories.
+    def visit(fd):
+        for name in os.listdir(fd):
+            try:
+                child=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+            except (FileNotFoundError,OSError):
+                continue
+            try:
+                info=os.fstat(child)
+                if info.st_uid!=0: continue
+                if stat.S_ISDIR(info.st_mode):
+                    visit(child)
+                    os.fchmod(child,0o700)
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:
+                    continue
+                os.fchown(child,uid,gid)
+            finally:
+                os.close(child)
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        visit(fd)
+        os.fchmod(fd,0o711)
+    finally:
+        os.close(fd)
+
+
+def worker_call(paths, uid, value, peer_pid=None):
+    store = StateStore(paths)
+    try:
+        digest = hashlib.sha256(str(value.get('token', '')).encode()).hexdigest()
+        rows = store._query('SELECT run_id,uid FROM lab_workers WHERE token_hash=?', (digest,))
+        if not rows or rows[0]['uid'] != uid:
+            raise PermissionError('Invalid run capability')
+        run_id = rows[0]['run_id']
+        args, kwargs, method = value.get('args', []), value.get('kwargs', {}), value.get('method')
+        if method == 'get_run' and args == [run_id] and not kwargs:
+            return store.get_run(run_id)
+        if method == 'update_run' and args == [run_id]:
+            allowed = {'progress','heartbeat_at','checkpoint_meta','status','finished_at','exit_code','error_message'}
+            if set(kwargs) - allowed or kwargs.get('status', 'RUNNING') not in {'RUNNING','PAUSED','COMPLETED','FAILED','CANCELLED'}:
+                raise PermissionError('Worker cannot change allocation, owner or priority')
+            current = store.get_run(run_id)
+            if current['status'] not in ('RUNNING','PAUSING'):
+                kwargs.pop('status', None)
+            return store.update_run(run_id, **kwargs)
+        if method == 'get_node' and len(args) == 1 and not kwargs:
+            return store.get_node(args[0])
+        if method == 'request_trial' and len(args) == 6 and args[1] == run_id and not kwargs:
+            run = store.get_run(run_id)
+            if peer_pid is None or args[3]!=peer_pid:
+                raise PermissionError('Trial PID must match the authenticated socket peer')
+            if run['status'] != 'RUNNING' or args[4] != run['pid']:
+                raise PermissionError('Trial controller is not active')
+            from rexp.core.schemas import ExperimentConfig
+            cfg = ExperimentConfig.from_yaml_text(run['config_snapshot'])
+            expected = {**cfg.resources.model_dump(mode='json'), 'gpu_count': cfg.tune.gpus_per_trial,
+                        'cpu_cores': cfg.tune.cpus_per_trial, 'ram_gb': cfg.tune.ram_gb_per_trial}
+            if args[5] != expected:
+                raise PermissionError('Trial resources must match the submitted configuration')
+            existing = store.get_trial_lease(args[0])
+            if existing and existing['run_id'] != run_id:
+                raise PermissionError('Lease belongs to another run')
+            return store.request_trial(*args)
+        if method in ('get_trial_lease', 'update_trial_lease') and len(args) == 1:
+            lease = store.get_trial_lease(args[0])
+            if not lease or lease['run_id'] != run_id:
+                raise PermissionError('Lease belongs to another run')
+            if method == 'get_trial_lease' and not kwargs:
+                return lease
+            if kwargs == {'status': 'RELEASING'}:
+                return store.update_trial_lease(args[0], **kwargs)
+        raise PermissionError('Worker method is not permitted')
+    finally:
+        store.close()
+
+
+def submit_sources(paths, uid, value):
+    import pwd
+    from rexp.core.schemas import ExperimentConfig
+    from rexp.server.tuning import initialize_search
+    user = pwd.getpwuid(uid)
+    data = settings(paths)
+    if data['multi_user'] and uid == 0:
+        raise PermissionError('Submit through a member SSH account, not root')
+    project = value.get('project', '')
+    paths.project_dir(project, 'v1')  # Validate project label.
+    cfg = ExperimentConfig.from_yaml_text(value['config'])
+    cfg.require_submission_metadata()
+    owner = environment_owner(paths, cfg.environment or 'default')
+    if owner is not None and owner != uid:
+        raise PermissionError('This environment belongs to another member')
+    files = value.get('files', {})
+    if not isinstance(files, dict) or len(files) > 2000:
+        raise ValueError('Invalid source snapshot')
+    if ('experiment/trainable.py' if cfg.tune else 'experiment/experiment.py') not in files:
+        raise ValueError('Missing experiment entry')
+    decoded, total = {}, 0
+    for name, content in files.items():
+        relative = Path(name)
+        if not name or relative.as_posix()!=name or relative.is_absolute() or any(p in ('.', '..') for p in relative.parts) or '\\' in name or '\0' in name:
+            raise ValueError('Invalid source path')
+        blob = base64.b64decode(content, validate=True)
+        if len(blob)>8*1024*1024: raise ValueError('Individual source exceeds 8 MiB')
+        total += len(blob)
+        if total > 16 * 1024 * 1024:
+            raise ValueError('Source snapshot is too large')
+        decoded[name] = blob
+    if any(any(other.startswith(name+'/') for other in decoded) for name in decoded):
+        raise ValueError('Source file/directory collision')
+    with _LOCK:
+        store = StateStore(paths)
+        try:
+            run_id = store.next_run_id(project, 'v1')
+            source = paths.internal_dir() / 'sources' / run_id
+            source.mkdir(parents=True, exist_ok=False, mode=0o755)
+            source.parent.chmod(0o700)
+            try:
+                for name, blob in decoded.items():
+                    target = source / name
+                    target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                    target.write_bytes(blob); target.chmod(0o444)
+                rec = {'run_id': run_id, 'project': project, 'version': 'v1', 'owner_uid': uid,
+                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(paths.run_dir(project, 'v1', run_id) / 'metadata' / 'source'),
+                       'description': cfg.description, 'experiment_name': cfg.name, 'config_snapshot': cfg.to_yaml_text(),
+                       'run_kind': 'tune' if cfg.tune else 'experiment', 'status': 'PENDING',
+                       'target_node':cfg.target.node,'seed':cfg.seed,'environment': cfg.environment, 'resources': json.dumps(cfg.resources.model_dump(mode='json')),
+                       'submitted_at': now_iso(), 'total_samples': cfg.tune.trial_count if cfg.tune else cfg.total_samples,
+                       'research_topic': cfg.research_topic, 'study': cfg.study, 'stage': cfg.stage}
+                create_run_dirs(paths, project, 'v1', run_id)
+                shutil.copytree(source, rec['source_directory'])
+                if cfg.tune:
+                    initialize_search(paths, rec, cfg, _delegated=True)
+                if data['multi_user']:
+                    directory=paths.run_dir(project,'v1',run_id)
+                    for parent in (directory.parent.parent,directory.parent):parent.chmod(0o711)
+                    prepare_ownership(directory,user.pw_uid,user.pw_gid)
+                store.add_run(rec)
+                return rec
+            except Exception:
+                shutil.rmtree(source)
+                raise
+        finally:
+            store.close()
+
+
+def local_call(paths, uid, value, peer_pid=None):
+    if not isinstance(value,dict): raise ValueError('Request must be an object')
+    operation = value.get('operation')
+    if operation == 'worker':
+        return worker_call(paths, uid, value, peer_pid)
+    if operation == 'identity':
+        import pwd
+        return {**account(pwd.getpwuid(uid).pw_name), 'node_instance_id': settings(paths)['node_instance_id']}
+    if operation == 'environment':
+        return register_environment(paths, uid, value)
+    if operation == 'submit':
+        return submit_sources(paths, uid, value)
+    if operation == 'facts':
+        from rexp.core.config import load_nodes_config
+        cfg=load_nodes_config(paths)
+        return {'node_instance_id':settings(paths)['node_instance_id'],'node':services.node_info(paths),
+                'scheduler':services.scheduler_info(paths),
+                'environments':[{**env.model_dump(mode='json'),'name':name} for name,env in cfg.environments.items()
+                                if environment_owner(paths,name) in (None,uid)]}
+    if operation in ('logs','evaluate','analyze'):
+        run_id=value.get('run_id','');owned_run(paths,run_id,uid)
+        if operation=='logs':return services.run_logs(paths,run_id,value.get('lines',100))
+        if operation=='evaluate':return services.eval_run(paths,run_id,value.get('script'))
+        return services.analyze_run(paths,run_id,value.get('script'))
+    if operation == 'runs':
+        store = StateStore(paths)
+        try:
+            import pwd
+            result = store.run_page(page=value.get('page', 1), owner_uid=uid, owner_name=pwd.getpwuid(uid).pw_name)
+            return {**result, 'runs': [member_run(run) for run in result['runs']]}
+        finally:
+            store.close()
+    if operation == 'run':
+        run_id = value.get('run_id', '')
+        owned_run(paths, run_id, uid)
+        if value.get('action'):
+            return member_run(manage_run(paths, run_id, value['action'], value.get('body', {}), uid))
+        return member_run(services.get_run(paths, run_id))
+    raise PermissionError('This operation is not available over the SSH/member interface')
+
+
+def start_broker(paths):
+    data = settings(paths)
+    sock = Path(data['socket'])
+    sock.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    if sock.exists():
+        # Never unlink a live broker (or an arbitrary user file).
+        if not stat.S_ISSOCK(sock.lstat().st_mode):
+            raise ValueError('Broker path is not a socket')
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.connect(str(sock))
+            except ConnectionRefusedError:
+                sock.unlink()
+            else:
+                raise ValueError('Node broker is already running')
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(120)
+            if hasattr(socket, 'SO_PEERCRED'):
+                peer_pid, uid, _ = struct.unpack('3i', self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            else:
+                import ctypes
+                uid_value, gid_value = ctypes.c_uint(), ctypes.c_uint()
+                if ctypes.CDLL(None).getpeereid(self.connection.fileno(), ctypes.byref(uid_value), ctypes.byref(gid_value)) != 0:
+                    raise PermissionError('Cannot determine socket peer identity')
+                uid = uid_value.value
+                try:peer_pid=struct.unpack('i',self.connection.getsockopt(0,2,4))[0]  # macOS LOCAL_PEERPID
+                except OSError:peer_pid=None
+            try:
+                raw = self.rfile.readline(24 * 1024 * 1024 + 1)
+                if not raw.endswith(b'\n') or len(raw) > 24 * 1024 * 1024:
+                    raise ValueError('Invalid or oversized request')
+                result = {'ok': True, 'data': local_call(paths, uid, json.loads(raw), peer_pid)}
+            except Exception as exc:
+                result = {'ok': False, 'error': str(exc)}
+            self.wfile.write(json.dumps(result, ensure_ascii=False).encode() + b'\n')
+    class Broker(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+    broker = Broker(str(sock), Handler)
+    sock.chmod(0o666)  # Peer UID, not socket secrecy, determines permission.
+    threading.Thread(target=broker.serve_forever, daemon=True).start()
+    return broker
+
+
+def environment_owner(paths, name):
+    file = paths.internal_dir() / 'lab-environments.json'
+    return (json.loads(file.read_text()) if file.exists() else {}).get(name)
+
+
+def probe_options(paths, name):
+    data = settings(paths)
+    uid = environment_owner(paths, name) if data else None
+    if not data or not data['multi_user'] or uid is None:
+        return {}
+    import pwd
+    user = pwd.getpwuid(uid)
+    from rexp.core.accelerators import accelerator_runtime_environment
+    env=accelerator_runtime_environment()
+    for key in list(env):
+        if key.startswith(('REXP_','HANDFREE_','PYTHON')) or key in ('LD_PRELOAD','BASH_ENV','ENV'):env.pop(key,None)
+    env.update(HOME=user.pw_dir,USER=user.pw_name,LOGNAME=user.pw_name)
+    return {'user':uid,'group':user.pw_gid,'extra_groups':os.getgrouplist(user.pw_name,user.pw_gid),'env':env,'cwd':'/','umask':0o077}
+
+
+def register_environment(paths, uid, value):
+    from rexp.core.config import load_nodes_config, save_nodes_config
+    from rexp.core.schemas import NodeEnvironment
+    import re
+    name = value.get('name','')
+    python = value.get('python','')
+    if not re.fullmatch('[A-Za-z0-9_-]{1,60}',name) or not Path(python).is_absolute():
+        raise ValueError('Use a simple environment name and an absolute Python path')
+    scoped_name = f'u{uid}_{name}'
+    with _LOCK:
+        cfg = load_nodes_config(paths)
+        cfg.environments[scoped_name] = NodeEnvironment(name=scoped_name, python=python,description=value.get('description',''))
+        file = paths.internal_dir() / 'lab-environments.json'
+        owners = json.loads(file.read_text()) if file.exists() else {}
+        owners[scoped_name] = uid
+        file.write_text(json.dumps(owners)); file.chmod(0o600)
+        save_nodes_config(paths,cfg)
+    return {'name':scoped_name,'owner_uid':uid,'python':python}
+
+
+def prepare_retry_snapshot(paths, old, new_id, record):
+    if not settings(paths) or old.get('owner_uid') is None:
+        return
+    original = paths.internal_dir() / 'sources' / old['run_id']
+    if not original.is_dir():
+        raise ValueError('Protected source snapshot is missing; resubmit from your SSH workspace')
+    source = paths.internal_dir() / 'sources' / new_id
+    shutil.copytree(original, source)
+    directory = create_run_dirs(paths, old['project'], old['version'], new_id)
+    target = directory / 'metadata' / 'source'
+    shutil.copytree(source, target)
+    data=settings(paths)
+    if data['multi_user']:
+        import pwd
+        user=pwd.getpwuid(old['owner_uid'])
+        prepare_ownership(directory,user.pw_uid,user.pw_gid)
+    record.update(source_directory=str(target), yield_resume=0)
+
+
+def manage_scheduler(paths, body):
+    action = body.get('action')
+    state = services.scheduler_info(paths)
+    if action == 'stop':
+        if body.get('confirmNodeId') != settings(paths)['node_instance_id']:
+            raise ValueError('Confirm the node instance before stopping its scheduler')
+        if state['alive']:
+            paths.stop_request().write_text(now_iso())
+        return {**state, 'requested': 'stop', 'message': '节点将请求实验保存检查点；超时后仍未退出的进程可能被终止。'}
+    if action == 'start':
+        if state['alive']:
+            return state
+        import subprocess
+        import sys
+        from rexp.core.accelerators import accelerator_runtime_environment
+        env = accelerator_runtime_environment()
+        env['PLATFORM_ROOT'] = str(paths.root)
+        for key in ('REXP_LAB_WORKER_SOCKET', 'REXP_LAB_WORKER_TOKEN'):
+            env.pop(key,None)
+        with (paths.internal_dir() / 'scheduler-api.log').open('ab') as log:
+            child = subprocess.Popen([sys.executable,'-m','rexp','start','--foreground','--resume-interrupted'],
+                                     env=env,stdout=log,stderr=log,start_new_session=True)
+        return {'requested':'start','pid':child.pid,'message':'已请求启动本机调度器；手动暂停的实验保持暂停。'}
+    raise ValueError('action must be start or stop')

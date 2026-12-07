@@ -6,6 +6,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.DS_Store
 
 # Runtime data (only when PLATFORM_ROOT happens to live inside this repo)
 .platform/

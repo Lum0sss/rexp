@@ -15,7 +15,11 @@ from rexp.core.paths import Paths
 _SCRIPT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
-def run_project_script(paths: Paths, run: dict, category: str, name: str) -> object:
+def run_project_script(paths: Paths, run: dict, category: str, name: str, *, _delegated=False) -> object:
+    if not _delegated:
+        from rexp.server import lab_files
+        if lab_files.required(paths,run):
+            return lab_files.call(paths,run,'script',category=category,name=name)
     if category not in ("evaluation", "analysis") or not _SCRIPT_NAME.fullmatch(name):
         raise ValueError(f"invalid {category} script name: {name!r}")
     python = run.get("python_executable")
@@ -28,7 +32,7 @@ def run_project_script(paths: Paths, run: dict, category: str, name: str) -> obj
     if not executable.is_file():
         raise FileNotFoundError(f"recorded experiment Python is missing: {executable}")
 
-    project_dir = paths.project_dir(run["project"], run["version"])
+    project_dir = paths.source_dir(run)
     script = project_dir / category / f"{name}.py"
     if not script.is_file():
         raise FileNotFoundError(f"{category} script not found: {script}")
@@ -44,6 +48,8 @@ def run_project_script(paths: Paths, run: dict, category: str, name: str) -> obj
     env = dict(os.environ)
     env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
     env["REXP_PLATFORM_ROOT"] = str(paths.root)
+    from rexp.server.lab import execution_options
+    execution = {} if _delegated else execution_options(paths, run, env)
     try:
         with log.open("wb") as stream:
             completed = subprocess.run(
@@ -51,7 +57,7 @@ def run_project_script(paths: Paths, run: dict, category: str, name: str) -> obj
                  "evaluate" if category == "evaluation" else "analyze",
                  str(script), str(run_dir), str(output)],
                 cwd=project_dir, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                check=False,
+                check=False, **execution,
             )
         if completed.returncode:
             details = log.read_text(encoding="utf-8", errors="replace")[-2000:]

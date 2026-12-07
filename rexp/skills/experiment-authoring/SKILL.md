@@ -5,6 +5,12 @@ description: 为 REXP 设计实验、样本进度、适度频率的断点与评�
 
 # Experiment Authoring Skill
 
+## 实验室共享队列中的源码与权限
+
+实验室模式先用 `rexp lab info` 读取本节点资源及当前用户可用环境，使用 `rexp lab submit` 提交个人工作目录；禁止直接修改共享平台目录或其他成员的 run。平台用 OS UID 标记 owner，为每个 run 固化提交源码快照。运行入口和同目录辅助模块从该 run 的源码副本加载，使用 `__file__` 定位输入脚本资源，结果使用 `ctx.run_dir`；不要依赖原工作目录绝对路径。模型/数据不塞入源码快照，由成员权限可访问的外部资产路径读取。
+
+环境使用登记返回的 `u<UID>_<name>` 或管理员维护的共享环境。worker 仅可上报当前 run 的进度、checkpoint、heartbeat、结果与状态，不能修改 owner、priority、分配资源或其他 run。设计 Ray Tune 时仍由平台为 trial 分配真实设备，不通过 Ray 自行占卡。优先级和让位策略由 Web 管理员调整；不要让脚本或 Agent 绕过管理接口。retry 复用原始快照；修改科研逻辑后创建新提交。
+
 0.2.1 补充：在实验解释器内验证 TorchNPU，不给平台解释器安装科研框架。`doctor` 的 `accelerator_probe_error` 表示探测失败，不能当成没有设备。自定义 CANN 安装仍须准备兼容环境。Ray CPU 模板只在结束时保存计算 checkpoint；真实实验按代价选择保存间隔。真卡数值短测与持续负载展示用途不同，瞬时 0% 不能证明未使用 NPU。模板中的 `<PLATFORM_ROOT>` 必须替换成查询得到的绝对根目录，不依赖 SSH 当前目录。
 
 本 Skill 供科研 AI Agent 使用：把用户的科研 Idea 变成规范的 Research Project、

@@ -36,3 +36,5 @@ QUEUED_STATUSES = (
     ExperimentStatus.WAITING_FOR_SCHEDULE,
 )
 
+
+QUEUED_VALUES = tuple(status.value for status in QUEUED_STATUSES)

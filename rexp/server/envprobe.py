@@ -50,8 +50,10 @@ def probe_env_cache_sync(store: StateStore, node_cfg, name: str) -> None:
         store.set_env_cache(name, package_inventory_error="Could not resolve environment interpreter")
         return
     try:
-        info = environment_snapshot(py)
-        inventory = installed_packages(py)
+        from rexp.server.lab import probe_options
+        options = probe_options(store.paths, name)
+        info = environment_snapshot(py, **options)
+        inventory = installed_packages(py, **options)
         store.set_env_cache(
             name,
             python=py,

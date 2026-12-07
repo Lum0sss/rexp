@@ -65,6 +65,9 @@ class Paths:
                 raise ValueError(f"invalid {label}: {value!r} (use a single directory name)")
         return self.research_dir() / project / version
 
+    def source_dir(self, run: dict) -> Path:
+        return Path(run["source_directory"]) if run.get("source_directory") else self.project_dir(run["project"], run["version"])
+
     def experiment_dir(self, project: str, version: str) -> Path:
         return self.project_dir(project, version) / "experiment"
 

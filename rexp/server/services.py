@@ -155,12 +155,19 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
         run = store.get_run(run_id)
         if not run:
             return None
+        from rexp.server import lab_files
         directory = paths.run_dir(run["project"], run["version"], run_id)
+        from rexp.core.states import QUEUED_VALUES
+        plan, _ = store.lab_dispatch_state() if run.get("yield_resume") or run["status"] in QUEUED_VALUES else (None, None)
+        awaiting_priority = bool(plan and run.get("yield_target") == plan["target"])
         checkpoint = checkpoint_info(paths, run)
+        if awaiting_priority and checkpoint["can_resume"]:
+            checkpoint.update(can_resume=False, resume_blocked_reason="Waiting for the priority experiment to finish")
         return {"schema_version": 1, **run, "checkpoint": checkpoint,
+                "priority_run": bool(plan and plan["target"] == run_id),
                 "management": run_management(run, checkpoint), "scheduler": scheduler_info(paths),
                 "progress_unit": "trials" if run.get("run_kind") == "tune" else "samples",
-                "storage_cleanup": cleanup_history(directory),
+                "storage_cleanup": (lab_files.call(paths,run,"history") if lab_files.required(paths,run) else cleanup_history(directory)),
                 "run_dir": str(directory), "log": str(directory / "logs" / "experiment.log"),
                 "results": [str(directory / kind) for kind in ("artifacts", "evaluation", "analysis")]}
     finally:
@@ -192,7 +199,7 @@ def run_management(run: dict, checkpoint: dict) -> dict:
     }, "process_alive": alive}
 
 
-def pause_run(paths: Paths, run_id: str) -> dict:
+def pause_run(paths: Paths, run_id: str, *, yield_target: str | None = None, expected_pid: int | None = None) -> dict:
     """Request a cooperative, single-run pause. Never kill the runner or stop the scheduler."""
     store = StateStore(paths)
     try:
@@ -201,15 +208,26 @@ def pause_run(paths: Paths, run_id: str) -> dict:
             raise FileNotFoundError(f"Run {run_id} not found")
         if run["status"] not in {"RUNNING", "PAUSING"}:
             raise ValueError(f"Only RUNNING runs can be paused (current: {run['status']})")
-        changed = store.update_run_if_status(run_id, ("RUNNING", "PAUSING"), status="PAUSING", resume_on_start=0)
-        if not changed and store.get_run(run_id)["status"] != "PAUSING":
+        statuses = ("RUNNING",) if yield_target else ("RUNNING", "PAUSING")
+        if expected_pid is not None and expected_pid != run.get("pid"):
+            raise ValueError("The confirmed experiment has changed its runner")
+        if yield_target and run["status"] != "RUNNING":
+            raise ValueError("Run is no longer running")
+        changes = {"status": "PAUSING", "resume_on_start": 0}
+        if yield_target:
+            changes.update(yield_resume=1, yield_target=yield_target)
+        changed = store.update_run_if_status(run_id, statuses, **changes)
+        if not changed and (yield_target or store.get_run(run_id)["status"] != "PAUSING"):
             raise ValueError("Run state changed while requesting pause; inspect the current run state")
         try:
             pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
-            pause_file.write_text(now_iso(), encoding="utf-8")
-        except OSError:
+            from rexp.server import lab_files
+            if lab_files.required(paths,run): lab_files.call(paths,run,"pause")
+            else: pause_file.write_text(now_iso(), encoding="utf-8")
+        except (OSError,ValueError):
             if changed:
-                store.update_run_if_status(run_id, ("PAUSING",), status=run["status"], resume_on_start=int(bool(run.get("resume_on_start"))))
+                store.update_run_if_status(run_id, ("PAUSING",), status=run["status"], resume_on_start=run.get("resume_on_start", 0),
+                                           yield_resume=run.get("yield_resume", 0), yield_target=run.get("yield_target"))
             raise
         return {**store.get_run(run_id), "pause": {"requested": True, "cooperative": True}}
     finally:
@@ -233,10 +251,15 @@ def resume_run(paths: Paths, run_id: str) -> dict:
 
         if is_process_group_alive(run.get("pid")):
             raise ValueError("Previous runner process group is still alive; wait for cleanup before resuming")
-        checkpoint = latest_checkpoint(paths.run_dir(run["project"], run["version"], run_id))
+        from rexp.server import lab_files
+        checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else latest_checkpoint(paths.run_dir(run["project"], run["version"], run_id)))
         if checkpoint is None:
             raise ValueError("No valid checkpoint; inspect the experiment before retrying from the beginning")
-        if not store.enqueue_resume(run_id, checkpoint["progress"]):
+        if run.get("yield_target"):
+            plan, _ = store.lab_dispatch_state()
+            if plan and plan["target"] == run["yield_target"]:
+                raise ValueError("Run is waiting for the priority experiment to finish")
+        if not store.enqueue_resume(run_id, checkpoint["progress"], keep_order=bool(run.get("yield_resume"))):
             raise ValueError("Run state changed while requesting resume; inspect the current run state")
         return store.get_run(run_id)
     finally:
@@ -259,7 +282,9 @@ def cancel_run(paths: Paths, run_id: str) -> dict:
             raise ValueError(f"Run {run_id} is already {run['status']}; nothing to cancel")
         store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
         pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
-        pause_file.write_text(now_iso(), encoding="utf-8")
+        from rexp.server import lab_files
+        if lab_files.required(paths,run): lab_files.call(paths,run,"pause")
+        else: pause_file.write_text(now_iso(), encoding="utf-8")
         result = store.get_run(run_id)
         from rexp.core.process import is_process_group_alive
         alive = is_process_group_alive(run.get("pid"))
@@ -289,7 +314,7 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             replacement.require_submission_metadata()
             snapshot = replacement.to_yaml_text()
         new_cfg = ExperimentConfig.from_yaml_text(snapshot)
-        if new_cfg.tune and not (paths.experiment_dir(old["project"], old["version"]) / "trainable.py").is_file():
+        if new_cfg.tune and not (paths.source_dir(old) / "experiment" / "trainable.py").is_file():
             raise FileNotFoundError("Ray Tune searches require experiment/trainable.py with trainable(config)")
         new_id = store.next_run_id(old["project"], old["version"])
         rec = {
@@ -322,12 +347,16 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
             "seed": new_cfg.seed,
             "resources": json.dumps(new_cfg.resources.model_dump(mode="json")),
         }
-        store.add_run(rec)
-        create_run_dirs(paths, old["project"], old["version"], new_id)
+        from rexp.server.lab import prepare_retry_snapshot
+        prepare_retry_snapshot(paths, old, new_id, rec)
+        from rexp.server import lab_files
+        if not lab_files.required(paths,rec):
+            create_run_dirs(paths, old["project"], old["version"], new_id)
         if new_cfg.tune:
             from rexp.server.tuning import initialize_search
             initialize_search(paths, rec, new_cfg)
         write_run_provenance(paths, rec, None, environment_snapshot())
+        store.add_run(rec)
         return store.get_run(new_id)
     finally:
         store.close()
@@ -662,22 +691,27 @@ def scheduler_info(paths: Paths) -> dict:
             "accepting_work": alive and recorded in {"RUNNING", "IDLE", "SCHEDULE_BLOCKED"}}
 
 
-def status_summary(paths: Paths) -> dict:
-    from collections import Counter
+def status_summary(paths: Paths, owner_uid=None, owner_name=None) -> dict:
     from rexp.server import autostart
 
     cfg = load_platform_config(paths)
+    store = StateStore(paths)
+    try:
+        counts = store.run_counts(owner_uid, owner_name)
+    finally:
+        store.close()
     return {"schema_version": 1, "platform_version": __version__, "platform_root": str(paths.root),
             "node_id": cfg.node_id, "auto_evaluate": cfg.auto_evaluate,
             "scheduler": scheduler_info(paths), "node": node_info(paths), "autostart": autostart.status(paths),
-            "runs_by_status": dict(Counter(run["status"] for run in list_runs(paths)))}
+            "runs_by_status": counts}
 
 
 def checkpoint_info(paths: Paths, run: dict) -> dict:
     from rexp.core.storage import inspect_latest_checkpoint
     from rexp.core.process import is_process_group_alive
 
-    checkpoint = inspect_latest_checkpoint(paths.run_dir(run["project"], run["version"], run["run_id"]))
+    from rexp.server import lab_files
+    checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else inspect_latest_checkpoint(paths.run_dir(run["project"], run["version"], run["run_id"])))
     reason = None
     if run["status"] not in {"PAUSED", "RECOVERABLE"}:
         reason = "Only PAUSED/RECOVERABLE runs can be resumed"
@@ -704,6 +738,8 @@ def run_logs(paths: Paths, run_id: str, lines: int = 50) -> dict:
         store.close()
     if run is None:
         raise FileNotFoundError(f"Run {run_id} not found")
+    from rexp.server import lab_files
+    if lab_files.required(paths,run): return lab_files.call(paths,run,"logs",lines=lines)
     log = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "experiment.log"
     text = ""
     if log.is_file():

@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from rexp.core.config import load_nodes_config, load_platform_config
 from rexp.core.accelerators import environment_error, node_backend, runner_device_environment, search_controller_environment
-from rexp.core.device_policy import allocation_uuids, device_uuid
+from rexp.core.device_policy import allocation_uuids, device_uuid, devices_from_node
 from rexp.core.paths import Paths
 from rexp.core.process import is_process_alive, is_process_group_alive, kill_process_tree
 from rexp.core.provenance import environment_snapshot, installed_packages, write_run_provenance
@@ -26,7 +26,7 @@ from rexp.core.schemas import ExperimentConfig
 from rexp.core.state_store import StateStore, now_iso
 from rexp.core.states import (
     ACTIVE_RUN_STATUSES,
-    QUEUED_STATUSES,
+    QUEUED_VALUES,
     ExperimentStatus,
     PlatformStatus,
 )
@@ -48,6 +48,13 @@ def runner_import_root(paths: Paths, repo: str) -> Path:
     package_dir = Path(__file__).resolve().parents[1]
     import_root = paths.cache_dir() / "runner_import" / __version__
     import_root.mkdir(parents=True, exist_ok=True)
+    from rexp.server.lab import settings as lab_settings
+    control = lab_settings(paths)
+    if control and control.get('multi_user'):
+        # A root service uses umask 077. Members must traverse the trusted
+        # package link; control data remains private under .platform instead.
+        import_root.parent.chmod(0o755)
+        import_root.chmod(0o755)
     package_link = import_root / "rexp"
     if package_link.is_symlink():
         if package_link.resolve() != package_dir:
@@ -257,7 +264,7 @@ class Scheduler:
                     ExperimentStatus.RECOVERABLE.value, ExperimentStatus.PAUSING.value):
                 candidates.discard(run_id)
                 continue
-            if self.resume_interrupted and not run.get('resume_on_start'):
+            if run.get("yield_resume") or self.resume_interrupted and not run.get('resume_on_start'):
                 candidates.discard(run_id)
                 continue
             # PAUSED can be written just before cleanup finishes. Wait until the
@@ -268,7 +275,8 @@ class Scheduler:
                 continue
             run_dir = self.paths.run_dir(run["project"], run["version"], run_id)
             try:
-                checkpoint = latest_checkpoint(run_dir)
+                from rexp.server import lab_files
+                checkpoint = lab_files.call(self.paths,run,"checkpoint") if lab_files.required(self.paths,run) else latest_checkpoint(run_dir)
             except (OSError, ValueError, TypeError, KeyError):
                 checkpoint = None
             if checkpoint is None:
@@ -318,7 +326,9 @@ class Scheduler:
             / "logs"
             / "pause.request"
         )
-        pause_file.write_text(now_iso(), encoding="utf-8")
+        from rexp.server import lab_files
+        if lab_files.required(self.paths,run): lab_files.call(self.paths,run,"pause")
+        else: pause_file.write_text(now_iso(), encoding="utf-8")
 
     def _graceful_pause_all(self) -> None:
         active = self.store.list_runs(status=[s.value for s in ACTIVE_RUN_STATUSES])
@@ -336,25 +346,11 @@ class Scheduler:
     def _dispatch(self, node_cfg, cfg, *, refresh_hardware=False) -> None:
         if (self.store.get_platform_status() or {}).get("scheduler_pid") != os.getpid():
             return
-        candidates = self.store.list_runs(status=[s.value for s in QUEUED_STATUSES])
-        node_info = self.store.get_node(node_cfg.node_id) or node_local.detect_local_node(
-            cfg.platform_version
-        )
-        for lease in self.store.trial_leases():
-            if lease['status'] != 'REQUESTED':
-                continue
-            parent = self.store.get_run(lease['run_id'])
-            if not parent or parent['status'] != ExperimentStatus.RUNNING.value:
-                continue
-            config = ExperimentConfig.from_yaml_text(parent['config_snapshot'])
-            config.resources.gpu_count = config.tune.gpus_per_trial
-            config.resources.cpu_cores = config.tune.cpus_per_trial
-            config.resources.ram_gb = config.tune.ram_gb_per_trial
-            config.tune = None
-            candidates.append({**parent, 'run_kind': 'trial', 'lease_id': lease['lease_id'],
-                               'trial_id': lease['trial_id'], 'queue_order': lease['queue_order'],
-                               'config_snapshot': config.to_yaml_text(), 'status': 'PENDING',
-                               'priority': int(bool(parent.get('tune_yield')))})
+        from rexp.server import lab, lab_queue
+
+        lab_mode = bool(lab.settings(self.paths))
+        candidates = lab_queue.candidates(self.store)
+        node_info = self.store.get_node(node_cfg.node_id) or node_local.detect_local_node(cfg.platform_version)
         if refresh_hardware and node_backend(node_info) in ('cuda', 'musa') and any(
                 json.loads(r.get('resources') or '{}').get('gpu_count', 0) for r in candidates):
             probe = node_local._detect_musa_gpus if node_backend(node_info) == 'musa' else node_local._detect_nvidia_gpus
@@ -363,26 +359,58 @@ class Scheduler:
                          'gpu_vram_mb': memory, 'gpu_driver': driver, 'gpu_devices': json.dumps(devices)}
             self.store.upsert_node(node_id=node_cfg.node_id, gpu_name=name, gpu_count=count,
                                    gpu_vram_mb=memory, gpu_driver=driver, gpu_devices=json.dumps(devices))
-        candidates.sort(key=lambda r: (r.get('priority', 0), r.get('queue_order') or 0))
         holders = self._resource_holders()
+        plan = lab_queue.prepare_priority(self, node_cfg, node_info, cfg, holders) if lab_mode else None
+        target = plan["target"] if plan else None
+        if lab_mode:
+            if lab.resume_yielded(self.paths, active_target=target):
+                candidates = lab_queue.candidates(self.store)
+        candidates.sort(key=lambda run: lab_queue.rank(run, target))
+        claimed, reservations = set(plan["gpu_ids"] if plan else ()), {}
+        # Compute waiting reasons and reservations for the complete pass, then claim one job.
+        allocation = None
         for run in candidates:
-            decision, gpu_ids = self._check_can_start(run, node_cfg, node_info, cfg, holders)
-            if decision is None:
-                if run.get('lease_id'):
-                    granted = self.store.reserve_trial(run['lease_id'], os.getpid(), gpu_ids,
-                                                       node_info.get('cpu_cores') or 0, node_info.get('ram_gb') or 0,
-                                                       device_uuids=allocation_uuids(node_info, gpu_ids))
-                    if not granted:
-                        self.store.update_trial_lease(run['lease_id'], wait_reason='search concurrency/resource pool limit')
-                        continue
-                else:
-                    self._start_run(run, node_cfg, node_info, cfg, gpu_ids)
-                return
+            is_target = not run.get("lease_id") and run["run_id"] == target
+            pinned = set(plan["gpu_ids"]) if is_target else None
+            decision, gpu_ids = self._check_can_start(
+                run, node_cfg, node_info, cfg, holders,
+                held_devices=() if is_target else claimed, only_devices=pinned,
+                trial_limits=True,
+            )
+            key = run.get("lease_id") or run["run_id"]
+            if not decision:
+                if run.get("lease_id"):
+                    if run.get("wait_reason"):
+                        self.store.update_trial_lease(run["lease_id"], wait_reason=None)
+                elif run["status"] != ExperimentStatus.PENDING.value or run.get("wait_reason"):
+                    self.store.update_run_if_status(run["run_id"], QUEUED_VALUES,
+                                                    status=ExperimentStatus.PENDING.value, wait_reason=None)
+                if allocation is None:
+                    allocation = run, gpu_ids
+                    if lab_mode:
+                        claimed.update(gpu_ids)
+                continue
+            if lab_mode and gpu_ids:
+                claimed.update(gpu_ids)
+                reservations[key] = gpu_ids
             new_status, reason = decision
-            if run.get('lease_id'):
-                self.store.update_trial_lease(run['lease_id'], wait_reason=reason)
+            if run.get("lease_id"):
+                if run.get("wait_reason") != reason:
+                    self.store.update_trial_lease(run["lease_id"], wait_reason=reason)
             elif run["status"] != new_status or run.get("wait_reason") != reason:
-                self.store.update_run(run["run_id"], status=new_status, wait_reason=reason)
+                self.store.update_run_if_status(run["run_id"], QUEUED_VALUES,
+                                                status=new_status, wait_reason=reason)
+        if lab_mode:
+            self.store.save_reservations(reservations)
+        if allocation:
+            run, gpu_ids = allocation
+            if run.get("lease_id"):
+                if not self.store.reserve_trial(run["lease_id"], os.getpid(), gpu_ids,
+                                               node_info.get("cpu_cores") or 0, node_info.get("ram_gb") or 0,
+                                               device_uuids=allocation_uuids(node_info, gpu_ids)):
+                    self.store.update_trial_lease(run["lease_id"], wait_reason="search concurrency/resource pool limit")
+            else:
+                self._start_run(run, node_cfg, node_info, cfg, gpu_ids)
 
     def _resource_holders(self) -> list[dict]:
         return self.store.resource_holders()
@@ -403,14 +431,15 @@ class Scheduler:
                 alive = is_process_alive(lease['pid']) or is_process_group_alive(lease['pid'])
             if not alive:
                 self.store.update_trial_lease(lease['lease_id'], status='RELEASED')
-        for run in self.store.list_runs():
+        for run in self.store.exited_process_candidates():
             if run["status"] == "CANCELLED" and not is_process_group_alive(run.get("pid")) and not run.get("finished_at"):
                 self.store.update_run(run["run_id"], finished_at=now_iso())
             if run.get("allocated_gpu_ids") is not None and run.get("pid"):
                 if not is_process_group_alive(run["pid"]):
                     self.store.update_run(run["run_id"], pid=None)
 
-    def _check_can_start(self, run, node_cfg, node_info, cfg, holders):
+    def _check_can_start(self, run, node_cfg, node_info, cfg, holders, *,
+                         held_devices=(), only_devices=None, trial_limits=False):
         def wait(status, reason):
             return (status, reason), []
 
@@ -432,7 +461,7 @@ class Scheduler:
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
                 f"environment '{env_name}' could not be resolved (conda env missing on disk?)",
             )
-        exp_cfg = ExperimentConfig.from_yaml_text(run["config_snapshot"])
+        exp_cfg = run.get("_trial_config") or ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
         # A search controller validates its pool but reserves no device itself.
         if exp_cfg.tune:
@@ -444,7 +473,7 @@ class Scheduler:
                 f"{'trial' if exp_cfg.tune else 'run'} requests {limited_count} GPUs; node allows at most "
                 f"{node_cfg.max_gpus_per_run} GPU(s) per {'trial' if exp_cfg.tune else 'run'}",
             )
-        gpu_ids = []
+        gpu_ids, gpu_wait = [], None
         requested_gpus = exp_cfg.tune.gpus_per_trial if exp_cfg.tune else res.gpu_count
         if requested_gpus > 0:
             backend = node_backend(node_info)
@@ -458,7 +487,7 @@ class Scheduler:
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
                     f"not enough {label}s: need {requested_gpus}, node has {gpu_count}",
                 )
-            devices = json.loads(node_info.get("gpu_devices") or "[]")
+            devices = devices_from_node(node_info)
             if not devices and backend in ("npu", "musa"):
                 return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                             f"{label} runtime logical IDs are unknown; refresh node hardware")
@@ -475,6 +504,8 @@ class Scheduler:
                        device["memory_mb"] >= res.min_vram_gb * 1024]
             if res.gpu_ids is not None:
                 capable = [device for device in capable if device['index'] in res.gpu_ids]
+            if only_devices is not None:
+                capable = [device for device in capable if device['index'] in only_devices]
             if len(capable) < requested_gpus:
                 return wait(
                     ExperimentStatus.WAITING_FOR_RESOURCE.value,
@@ -496,26 +527,20 @@ class Scheduler:
                             f"environment '{env_name}' sees fewer MUSA GPUs than requested ({requested_gpus})")
             occupied = {}
             for holder in holders:
-                ids = holder.get("allocated_gpu_ids")
-                if ids is None and json.loads(holder.get("resources") or "{}").get("gpu_count", 0) > 0:
-                    ids = json.dumps([device["index"] for device in devices])
-                pinned = holder.get("allocated_device_uuids")
-                if pinned is not None:
-                    ids = json.dumps([d['index'] for d in json.loads(node_info.get('gpu_devices') or '[]')
-                                      if device_uuid(d) in json.loads(pinned)])
-                elif backend in ("cuda", "musa") and node_cfg.allowed_device_uuids is not None and json.loads(holder.get('resources') or '{}').get('gpu_count', 0):
-                    # Legacy allocations have only an index, so their identity after
-                    # a topology change cannot be recovered safely.
+                ids = self._holder_devices(holder, node_cfg, node_info)
+                if ids is None:
                     return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
                                 "waiting for legacy device allocations to finish (stable UUID unavailable)")
-                for gpu_id in json.loads(ids or "[]"):
-                    occupied[gpu_id] = holder["run_id"]
+                occupied.update((index, holder["run_id"]) for index in ids)
             gpu_ids = [device["index"] for device in capable
-                       if device["index"] not in occupied][:requested_gpus]
+                       if device["index"] not in occupied and device["index"] not in held_devices][:requested_gpus]
             if len(gpu_ids) < requested_gpus:
-                owners = ", ".join(f"{label} {gpu}: {owner}" for gpu, owner in sorted(occupied.items()))
-                return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value,
-                            f"need {requested_gpus} free {label}(s); reserved by {owners}")
+                matching = {device["index"] for device in capable}
+                busy = [f"{label} {index}: {occupied[index]}" for index in sorted(occupied.keys() & matching)]
+                if matching.intersection(held_devices):
+                    busy.append("higher-ranked queue reservations")
+                gpu_wait = (ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                            f"need {requested_gpus} free {label}(s); reserved by {', '.join(busy)}")
         reserved_cpu = sum(json.loads(h.get("resources") or "{}").get("cpu_cores", 0)
                            for h in holders)
         reserved_ram = sum(json.loads(h.get("resources") or "{}").get("ram_gb", 0)
@@ -535,7 +560,27 @@ class Scheduler:
             decision = self._schedule_check(sched, exp_cfg, cfg)
             if decision:
                 return decision, []
+        if trial_limits and run.get("lease_id") and not self.store.trial_fits_pool(run, requested_gpus):
+            return wait(ExperimentStatus.WAITING_FOR_RESOURCE.value, "search concurrency/resource pool limit")
+        if gpu_wait:
+            return gpu_wait, gpu_ids if not exp_cfg.tune and requested_gpus > 1 else []
         return None, [] if exp_cfg.tune else gpu_ids
+
+    @staticmethod
+    def _holder_devices(holder, node_cfg, node_info):
+        if not json.loads(holder.get("resources") or "{}").get("gpu_count", 0):
+            return []
+        devices = devices_from_node(node_info)
+        pinned = holder.get("allocated_device_uuids")
+        if pinned is not None:
+            uuids = set(json.loads(pinned))
+            return [device["index"] for device in devices if device_uuid(device) in uuids]
+        if node_backend(node_info) in ("cuda", "musa") and node_cfg.allowed_device_uuids is not None:
+            return None
+        ids = holder.get("allocated_gpu_ids")
+        if ids is not None:
+            return json.loads(ids)
+        return [device["index"] for device in devices] if devices else list(range(node_info.get("gpu_count") or 0))
 
     def _schedule_check(self, sched, exp_cfg, cfg):
         tz = _get_tz(sched.timezone)
@@ -575,9 +620,14 @@ class Scheduler:
             if not python_exe:
                 raise FileNotFoundError(f"experiment Python for {env_name} disappeared")
             import_root = runner_import_root(self.paths, str(Path(__file__).resolve().parents[2]))
-            run_dir = create_run_dirs(self.paths, run["project"], run["version"], run["run_id"])
-            pause_file = run_dir / "logs" / "pause.request"
-            pause_file.unlink(missing_ok=True)
+            from rexp.server import lab_files
+            delegated=lab_files.required(self.paths,run)
+            run_dir = self.paths.run_dir(run["project"], run["version"], run["run_id"])
+            if delegated:
+                lab_files.call(self.paths,run,'prepare')
+            else:
+                create_run_dirs(self.paths,run['project'],run['version'],run['run_id'])
+                (run_dir/'logs/pause.request').unlink(missing_ok=True)
             cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(self.paths.root),
                    "--run-id", run["run_id"]]
             if run.get("resume_requested"):
@@ -588,12 +638,17 @@ class Scheduler:
             env["REXP_PLATFORM_ROOT"] = str(self.paths.root)
             env = (search_controller_environment(node_info, env) if exp_config.tune
                    else runner_device_environment(node_info, gpu_ids, env))
-            with (run_dir / "logs" / "runner.out").open("ab") as out_f, \
-                    (run_dir / "logs" / "runner.err").open("ab") as err_f:
-                proc = subprocess.Popen(
-                    cmd, cwd=import_root, env=env, stdout=out_f, stderr=err_f,
-                    start_new_session=(os.name != "nt"),
-                )
+            from rexp.server.lab import execution_options
+            execution = execution_options(self.paths, run, env)
+            if delegated:
+                # The unprivileged runner opens its own logs after UID/GID drop.
+                proc = subprocess.Popen(cmd,cwd=import_root,env=env,stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,start_new_session=True,**execution)
+            else:
+                with (run_dir / "logs" / "runner.out").open("ab") as out_f, \
+                        (run_dir / "logs" / "runner.err").open("ab") as err_f:
+                    proc = subprocess.Popen(cmd,cwd=import_root,env=env,stdout=out_f,stderr=err_f,
+                                            start_new_session=(os.name != "nt"),**execution)
         except Exception as exc:
             if (self.store.get_run(run["run_id"]) or {}).get("status") != ExperimentStatus.CANCELLED.value:
                 self.store.update_run(
@@ -613,8 +668,10 @@ class Scheduler:
             env_info = dict(cache)
             env_info.setdefault("python_path", cache.get("python"))
         else:
-            env_info = environment_snapshot(python_exe)
-        env_info.update(installed_packages(python_exe))
+            from rexp.server.lab import probe_options
+            env_info = environment_snapshot(python_exe, **probe_options(self.paths, env_name))
+        from rexp.server.lab import probe_options
+        env_info.update(installed_packages(python_exe, **probe_options(self.paths, env_name)))
         write_run_provenance(self.paths, updated, node_info, env_info)
 
     # ---------------- monitoring --------------------------------------

@@ -473,3 +473,20 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 现有 `platform_root`、`node_id` 保留；旧文件只记录根目录仍可用，发现可回读 nodes.yaml。
 这些字段属于远端用户，不保存管理电脑身份或 SSH 凭据。切换默认根目录时清除旧入口绑定，
 初始化环境后更新；不改数据库 schema，不通过系统环境变量发布。
+
+
+## 实验室 HTTP 分支补充
+
+实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。节点服务和调度器分别维护生命周期，Web掉线不影响队列，节点API/broker仍需持续运行。详情见 docs/lab-http-plan.md。
+
+`runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`；旧记录不自动分配 owner。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属。控制目录仅服务账号可写。
+
+`api` 命令负责节点凭据与前台服务；`lab` 命令负责成员连接、环境登记、分页、提交及自己run管理。GET /runs 分页在SQLite执行，page_size最大100；Web SSE只在有订阅时采样，普通轮询不延长管理员会话。
+
+
+### 实验室调度状态
+
+- `runs.queue_order` 与 `tune_leases.queue_order` 共用本机入队序号。普通恢复产生新序号，管理员让位后的恢复保留原序号。
+- `runs.yield_target` 与 `yield_resume` 一起记录协作暂停的目标及自动续跑意图，重新入队时一起清除。
+- `lab_dispatch` 单行表保存当前已确认的优先运行方案与最近一次派发的设备留位。方案包括目标、设备索引及可用的稳定设备标识、需让位的进程和等待截止时间。调度器复核状态后使用该方案。
+- 队列读取根据角色分页，使用 `queue_position`、`requested_gpu_count`、`requested_gpu_ids` 和 `reserved_gpu_ids` 展示顺位、设备需求和已留设备。成员范围同时匹配 `owner_uid` 和 `owner_name`。

@@ -5,6 +5,21 @@ description: 使用 REXP 管理实验队列、环境、日志、断点恢复与�
 
 # Platform Operations Skill（REXP 平台操作）
 
+## 实验室共享节点（仅 HTTP 实验室分支）
+
+先区分私人平台和实验室共享队列。实验室由 root 维护节点服务，成员通过自己的 SSH 账号使用 `rexp lab`；不要套用下文私人根目录初始化/启动步骤，不重新 init 共享根目录，也不直接写共享 SQLite 或 research。
+
+- 先 `rexp lab connect --socket <管理员提供的 socket>`、`rexp lab info`；信息缺失时向管理员确认，不读取或索取节点管理 token。
+- `rexp lab env-add <name> --python <绝对解释器>` 返回 `u<UID>_<name>`，config.environment 使用返回名。只登记自己的环境，或使用管理员提供的共享环境。
+- 代码上传到当前 OS 用户自己的目录，`rexp lab submit --project-dir ... --config ...`；源码快照禁止 symlink、模型权重和大数据，单文件8MiB、总量16MiB。
+- `rexp lab runs --page N`、`lab run <id>`、`lab logs <id>` 查看自己的记录；`lab run <id> --action pause|resume|retry|cancel|clean` 只操作自己的实验。`lab evaluate/analyze <id> --script <name>` 也验证归属。取消/清理需用户授权并确认目标，clean 仍只清空 checkpoints/artifacts。
+- 普通 pause 保持暂停。若急需运行一个排队中的 GPU/NPU 实验，管理员在 Web 等待队列选中它，预览设备及需让位的实验后确认。让位实验保存检查点，待目标结束后按原优先级和入队顺序自动恢复排队。优先级、优先运行、Tune 让位策略、调度器启停和其他人的实验只能由 Web 管理员管理。管理员会话5分钟无操作/15分钟绝对到期，新登录会顶掉旧会话。
+- Web 成员账号与节点安装 UUID + OS 用户名 + UID 由管理员绑定，owner 由内核身份确定，不能自报。Web停用账号会撤销网站会话和 MCP token，不等于关闭 Linux SSH 账号；系统账号由管理员另行管理。
+- 中央 MCP 仅使用成员个人 token，提供节点登记和分页读取；登记后仍需管理员配置节点凭据、核验 OS 关联，不传 SSH 密码/私钥，不把节点 API token 交给 Agent。
+- retry 使用最初受保护源码快照并保留 owner/priority；改过代码需从自己的工作目录重新提交。Web离线不会停止节点队列，但节点 API/broker 是运行必需组件，不应随意停止。
+
+部署细节见实验室 HTTP 节点文档；这不是把共享目录 chmod 777 或给所有用户同一个 root SSH 账号。
+
 ## 首次部署与收尾补充（0.2.1）
 
 - 独立环境安装后用同一根目录执行 `rexp init`，登记用户级命令。Linux/macOS 所有账户（包括 root）均使用 `~/.local/bin/rexp`；Windows 登记用户目录的 `rexp.cmd` 和用户 PATH。不覆盖无关同名程序。提示需要新终端时重新打开终端，或先使用返回的绝对入口。必须在新的普通 SSH 登录终端直接验收 `rexp version`、`rexp status`、`rexp doctor --json`，不手工添加 PATH 或 PLATFORM_ROOT，不能只验证插件绝对路径。

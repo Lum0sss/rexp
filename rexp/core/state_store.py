@@ -23,11 +23,19 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested", "resume_on_start",
+    "priority", "owner_uid", "owner_name", "yield_resume", "yield_target", "source_directory",
     "allocated_gpu_ids", "allocated_device_uuids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
 ]
 
 
 class StateStore:
+    def __new__(cls, paths):
+        import os
+        if os.environ.get("REXP_LAB_WORKER_SOCKET"):
+            from rexp.server.lab_client import WorkerStore
+            return WorkerStore(paths)
+        return super().__new__(cls)
+
     def __init__(self, paths: Paths):
         self.paths = paths
         self._lock = threading.RLock()
@@ -86,6 +94,10 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
                 CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project, version);
                 CREATE TABLE IF NOT EXISTS dispatch_clock (sequence INTEGER PRIMARY KEY AUTOINCREMENT);
+                CREATE TABLE IF NOT EXISTS lab_dispatch (
+                    id INTEGER PRIMARY KEY CHECK(id=1), plan TEXT, reservations TEXT NOT NULL DEFAULT '{}'
+                );
+                INSERT OR IGNORE INTO lab_dispatch(id) VALUES(1);
                 CREATE TABLE IF NOT EXISTS tune_leases (
                     lease_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, trial_id TEXT NOT NULL,
                     pid INTEGER NOT NULL, controller_pid INTEGER NOT NULL, status TEXT NOT NULL,
@@ -139,7 +151,15 @@ class StateStore:
             for row in self._conn.execute("SELECT run_id FROM runs WHERE queue_order IS NULL ORDER BY rowid").fetchall():
                 order = self._conn.execute("INSERT INTO dispatch_clock DEFAULT VALUES").lastrowid
                 self._conn.execute("UPDATE runs SET queue_order=? WHERE run_id=?", (order, row[0]))
+            for column, definition in (("priority", "INTEGER NOT NULL DEFAULT 0"),
+                                       ("owner_uid", "INTEGER"), ("owner_name", "TEXT"),
+                                       ("yield_resume", "INTEGER NOT NULL DEFAULT 0"), ("yield_target", "TEXT"),
+                                       ("source_directory", "TEXT")):
+                if column not in run_cols:
+                    self._conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS lab_workers (run_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, uid INTEGER NOT NULL)")
             for column in ("research_topic", "study", "stage"):
+
                 if column not in run_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT")
             if "run_kind" not in run_cols:
@@ -278,18 +298,18 @@ class StateStore:
             self._conn.commit()
             return cursor.rowcount == 1
 
-    def enqueue_resume(self, run_id: str, progress: float) -> bool:
+    def enqueue_resume(self, run_id: str, progress: float, *, keep_order=False) -> bool:
         """Queue a paused run atomically, without reviving a concurrent cancellation."""
         with self._lock:
             cursor = self._conn.execute(
                 "UPDATE runs SET status=?,resume_requested=1,resume_on_start=0,progress=?,pid=NULL,"
-                "allocated_gpu_ids=NULL,wait_reason=NULL,started_at=NULL,finished_at=NULL,"
-                "heartbeat_at=NULL,error_message=NULL,exit_code=NULL "
+                "allocated_gpu_ids=NULL,allocated_device_uuids=NULL,wait_reason=NULL,started_at=NULL,finished_at=NULL,"
+                "heartbeat_at=NULL,error_message=NULL,exit_code=NULL,yield_resume=0,yield_target=NULL "
                 "WHERE run_id=? AND status IN (?,?)",
                 (ExperimentStatus.PENDING.value, progress, run_id,
                  ExperimentStatus.PAUSED.value, ExperimentStatus.RECOVERABLE.value),
             )
-            if cursor.rowcount:
+            if cursor.rowcount and not keep_order:
                 order = self._conn.execute("INSERT INTO dispatch_clock DEFAULT VALUES").lastrowid
                 self._conn.execute("UPDATE runs SET queue_order=? WHERE run_id=?", (order, run_id))
             self._conn.commit()
@@ -325,9 +345,16 @@ class StateStore:
                 self._conn.rollback()
                 raise
 
+    def exited_process_candidates(self):
+        return self._query(
+            "SELECT run_id,pid,status,finished_at,allocated_gpu_ids FROM runs "
+            "WHERE (status='CANCELLED' AND finished_at IS NULL) OR (allocated_gpu_ids IS NOT NULL AND pid IS NOT NULL)"
+        )
+
     def resource_holders(self, exclude_run=None):
         holders = []
-        for run in self.list_runs():
+        active = tuple(status.value for status in ACTIVE_RUN_STATUSES)
+        for run in self._query("SELECT * FROM runs WHERE pid IS NOT NULL OR status IN (?,?)", active):
             if run['run_id'] == exclude_run or run.get('run_kind') == 'tune':
                 continue
             if ((run.get('pid') and is_process_group_alive(run['pid'])) or
@@ -379,8 +406,25 @@ class StateStore:
         else:
             self._execute('UPDATE tune_leases SET wait_reason=? WHERE lease_id=?', (wait_reason, lease_id))
 
-    def reserve_trial(self, lease_id, scheduler_pid, gpu_ids, node_cpu, node_ram, device_uuids=None):
+    def trial_fits_pool(self, lease, gpu_count, parent=None):
         from rexp.core.schemas import ExperimentConfig
+
+        parent = parent or self.get_run(lease["run_id"])
+        if not parent or parent["status"] != ExperimentStatus.RUNNING.value:
+            return False
+        if not is_process_alive(lease["pid"]) or not is_process_alive(lease["controller_pid"]):
+            return False
+        config = ExperimentConfig.from_yaml_text(parent["config_snapshot"])
+        siblings = [json.loads(row["resources"]) for row in self.trial_leases(parent["run_id"])
+                    if row["status"] in {"GRANTED", "RELEASING"}]
+        resources = json.loads(lease["resources"])
+        limits = config.resources
+        return (len(siblings) < config.tune.max_concurrent_trials
+                and sum(row["gpu_count"] for row in siblings) + gpu_count <= limits.gpu_count
+                and sum(row["cpu_cores"] for row in siblings) + resources["cpu_cores"] <= limits.cpu_cores
+                and sum(row["ram_gb"] for row in siblings) + resources["ram_gb"] <= limits.ram_gb)
+
+    def reserve_trial(self, lease_id, scheduler_pid, gpu_ids, node_cpu, node_ram, device_uuids=None):
         with self._lock:
             try:
                 self._conn.execute('BEGIN IMMEDIATE')
@@ -392,15 +436,8 @@ class StateStore:
                         not is_process_alive(lease['controller_pid'])):
                     self._conn.rollback()
                     return False
-                config = ExperimentConfig.from_yaml_text(run['config_snapshot'])
                 res = json.loads(lease['resources'])
-                siblings = [l for l in self.trial_leases(run['run_id']) if l['status'] in {'GRANTED', 'RELEASING'}]
-                def used(key):
-                    return sum(json.loads(s['resources']).get(key, 0) for s in siblings)
-                if (len(siblings) >= config.tune.max_concurrent_trials or
-                        used('gpu_count') + len(gpu_ids) > config.resources.gpu_count or
-                        used('cpu_cores') + res['cpu_cores'] > config.resources.cpu_cores or
-                        used('ram_gb') + res['ram_gb'] > config.resources.ram_gb or
+                if (not self.trial_fits_pool(lease, len(gpu_ids), run) or
                         not self._capacity_available(gpu_ids, res['cpu_cores'], res['ram_gb'], node_cpu, node_ram, device_uuids=device_uuids)):
                     self._conn.rollback()
                     return False
@@ -417,7 +454,7 @@ class StateStore:
             if not row or row.get('run_kind') != 'tune':
                 raise ValueError(f'{run_id} is not a parameter search')
             self._execute('UPDATE runs SET tune_yield=? WHERE run_id=?', (int(enabled), run_id))
-            return {'run_id': run_id, 'yield_to_normal': enabled, 'trial_priority': 1 if enabled else 0,
+            return {'run_id': run_id, 'yield_to_normal': enabled, 'trial_priority': int(row.get('priority') or 0) + int(enabled),
                     'effective': 'next_dispatch'}
 
     def finish_run_launch(self, run_id: str, pid: int, python_executable: str) -> bool:
@@ -457,8 +494,15 @@ class StateStore:
         search: Optional[str] = None,
         research_topic: Optional[str] = None,
         stage: Optional[str] = None,
+        *, owner_uid: int | None = None, owner_name: str | None = None, kind: str | None = None,
     ) -> list[dict]:
         where, params = [], []
+        if owner_uid is not None:
+            where.append("owner_uid=? AND owner_name=?")
+            params.extend((owner_uid, owner_name))
+        if kind is not None:
+            where.append("run_kind=?")
+            params.append(kind)
         if status is not None:
             statuses = [status] if isinstance(status, str) else list(status)
             where.append("status IN (" + ", ".join("?" for _ in statuses) + ")")
@@ -494,6 +538,61 @@ class StateStore:
             return rows if newest_first else list(reversed(rows))
         sql += " ORDER BY submitted_at DESC, rowid DESC" if newest_first else " ORDER BY submitted_at ASC, run_id ASC"
         return self._search_allocations(self._query(sql, tuple(params)))
+
+    def run_page(self, *, page=1, page_size=30, search="", status="all", kind="all", owner_uid=None, owner_name=None):
+        if type(page) is not int or page < 1 or type(page_size) is not int or not 1 <= page_size <= 100:
+            raise ValueError("Invalid page or page_size")
+        where, values = [], []
+        if owner_uid is not None:
+            where.append("owner_uid=?"); values.append(owner_uid)
+        if owner_name is not None:
+            where.append("owner_name=?"); values.append(owner_name)
+        if status == "active":
+            where.append("status NOT IN ('COMPLETED','FAILED','CANCELLED')")
+        elif status != "all":
+            where.append("status=?"); values.append(status)
+        if kind != "all":
+            if kind not in ("experiment", "tune"):
+                raise ValueError("Invalid run kind")
+            where.append("run_kind=?"); values.append(kind)
+        for term in search.lower().split():
+            where.append("instr(lower(coalesce(description,'') || ' ' || run_id || ' ' || project || ' ' || coalesce(owner_name,'')),?)>0")
+            values.append(term)
+        clause = " WHERE " + " AND ".join(where) if where else ""
+        total = self._query("SELECT count(*) AS total FROM runs" + clause, tuple(values))[0]["total"]
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        rows = self._query("SELECT * FROM runs" + clause + " ORDER BY submitted_at DESC,rowid DESC LIMIT ? OFFSET ?",
+                           (*values, page_size, (page-1)*page_size))
+        return {"schema_version": 1, "runs": self._search_allocations(rows), "page": page,
+                "page_size": page_size, "total": total}
+
+    def yielded_runs(self):
+        return self._query("SELECT * FROM runs WHERE yield_resume=1 AND status IN ('PAUSED','RECOVERABLE')")
+
+    def lab_dispatch_state(self):
+        row = self._query("SELECT plan,reservations FROM lab_dispatch WHERE id=1")[0]
+        return (json.loads(row["plan"]) if row["plan"] else None, json.loads(row["reservations"]))
+
+    def set_lab_plan(self, plan):
+        # Only one confirmed priority run can hold cards on a node at a time.
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE lab_dispatch SET plan=? WHERE id=1 AND plan IS NULL", (json.dumps(plan),))
+            self._conn.commit()
+            return cursor.rowcount == 1
+
+    def clear_lab_plan(self, plan_id):
+        self._execute("UPDATE lab_dispatch SET plan=NULL WHERE id=1 AND json_extract(plan,'$.id')=?", (plan_id,))
+
+    def save_reservations(self, reservations):
+        value = json.dumps(reservations, sort_keys=True)
+        self._execute("UPDATE lab_dispatch SET reservations=? WHERE id=1 AND reservations<>?", (value, value))
+
+    def run_counts(self, owner_uid=None, owner_name=None):
+        clause = " WHERE owner_uid=? AND owner_name=?" if owner_uid is not None else ""
+        args = (owner_uid, owner_name) if owner_uid is not None else ()
+        return {row["status"]: row["count"] for row in self._query(
+            "SELECT status,count(*) AS count FROM runs" + clause + " GROUP BY status", args)}
 
     def _search_allocations(self, rows):
         searches = {r['run_id']: r for r in rows if r.get('run_kind') == 'tune'}
