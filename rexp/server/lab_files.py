@@ -31,7 +31,14 @@ def call(paths, run, operation, **payload):
         env={'PATH':'/usr/bin:/bin','HOME':user.pw_dir,'USER':user.pw_name,'LOGNAME':user.pw_name},
         user=user.pw_uid, group=user.pw_gid, extra_groups=os.getgrouplist(user.pw_name,user.pw_gid), umask=0o077)
     if result.returncode:
-        raise ValueError('Member file operation failed; check node package access and run directory permissions')
+        detail = (result.stderr or result.stdout or '').strip()
+        if len(detail) > 400:
+            detail = '...' + detail[-400:]
+        suffix = f': {detail}' if detail else ''
+        raise ValueError(
+            f'Member file operation {operation!r} failed (exit {result.returncode}); '
+            f'check node package access and run directory permissions{suffix}'
+        )
     value=json.loads(result.stdout)
     if not value['ok']:
         raise ValueError(value['error'])

@@ -186,6 +186,7 @@ class NodeConfig(BaseModel):
     max_gpus_per_run: Optional[int] = Field(default=None, ge=1)
     environment_manager: Optional[EnvironmentManager] = None
     environments: dict[str, NodeEnvironment] = Field(default_factory=dict)
+    shared_roots: dict[str, str] = Field(default_factory=dict)
 
 
 class PlatformConfig(BaseModel):

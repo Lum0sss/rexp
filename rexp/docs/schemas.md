@@ -492,3 +492,4 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 - 队列读取根据角色分页，使用 `queue_position`、`requested_gpu_count`、`requested_gpu_ids`、`requested_gpu_model` 和 `reserved_gpu_ids` 展示顺位、设备需求（含可选显卡型号）和已留设备。成员范围同时匹配 `owner_uid` 和 `owner_name`。
 - `resources.gpu_model`（可选字符串，最长 120 字符）：按设备型号名称（忽略大小写、按词边界匹配，如 `RTX 4090` 不误匹配 `RTX 4090D`）自动挑选同节点内匹配的卡，无需写死物理 `gpu_ids`。
 - `GET /api/v1/resources` 返回 `gpus[]` 与 `processes[]`（含 `gpuIndex`、`gpuUuid`、`pid`、`username`、`processName`、`usedMemory`）及 `processError`（成功时为 `null`）；成员 `wait_reason` 保留 `externally occupied: ...` 提示，不暴露其他成员的平台 `run_id`。
+- `NodeConfig.shared_roots`（`dict[str, str]`）记录节点挂载的共享存储路径（如 NAS）；`GET /api/v1/info` 与 `GET /api/v1/assets` 返回 `storage`（含 `local_root`、`models_dir`、`datasets_dir` 与 `shared_roots[]`）。

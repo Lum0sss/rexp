@@ -35,7 +35,7 @@ def request(socket_path, operation, **parameters):
     return result.get('data')
 
 
-def submit(socket_path, project_dir, config_file):
+def submit(socket_path, project_dir, config_file, *, version='v1'):
     directory = Path(project_dir).expanduser().resolve()
     files = {}
     total = 0
@@ -53,7 +53,7 @@ def submit(socket_path, project_dir, config_file):
             if total > 16 * 1024 * 1024:
                 raise ValueError('Source snapshot exceeds 16 MiB; keep datasets outside project sources')
             files[relative.as_posix()] = base64.b64encode(blob).decode()
-    return request(socket_path, 'submit', project=directory.name, files=files,
+    return request(socket_path, 'submit', project=directory.name, version=version, files=files,
                    config=Path(config_file).expanduser().read_text(encoding='utf-8'))
 
 

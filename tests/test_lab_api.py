@@ -385,6 +385,56 @@ proxy.update_run(sys.argv[2],progress=3)
         finally:
             controller.shutdown(timeout=10.0)
 
+    def test_storage_roots_member_broker_views_and_versioned_submit(self):
+        nas_dir = Path(self.temp.name) / 'nas_models'
+        nas_dir.mkdir()
+        storage = lab.set_shared_root(self.paths, 'nas_models', str(nas_dir))
+        self.assertEqual(storage['shared_roots'], [{'name': 'nas_models', 'path': str(nas_dir), 'exists': True}])
+
+        api = NodeApi(self.paths)
+        info = api.dispatch('GET', '/api/v1/info', {}, {})
+        self.assertEqual(info['storage']['shared_roots'][0]['name'], 'nas_models')
+        assets_http = api.dispatch('GET', '/api/v1/assets', {}, {})
+        self.assertEqual(assets_http['storage']['shared_roots'][0]['path'], str(nas_dir))
+
+        facts = lab.local_call(self.paths, self.uid, {'operation': 'facts'})
+        self.assertEqual(facts['storage']['shared_roots'][0]['name'], 'nas_models')
+        assets_member = lab.local_call(self.paths, self.uid, {'operation': 'assets'})
+        self.assertIn('models', assets_member)
+        self.assertIn('datasets', assets_member)
+        queue_member = lab.local_call(self.paths, self.uid, {'operation': 'queue'})
+        self.assertEqual(queue_member['total'], 1)
+        tune_member = lab.local_call(self.paths, self.uid, {'operation': 'tune'})
+        self.assertIn('searches', tune_member)
+        with mock.patch('rexp.server.resource_snapshot.resource_snapshot', return_value={'gpus': [], 'processes': []}):
+            res_member = lab.local_call(self.paths, self.uid, {'operation': 'resources'})
+            self.assertEqual(res_member['gpus'], [])
+
+        # Submit with explicit version v2 instead of hardcoded v1.
+        rec = lab.local_call(self.paths, self.uid, {
+            'operation': 'submit',
+            'project': 'demo',
+            'version': 'v2',
+            'config': CONFIG,
+            'files': {'experiment/experiment.py': base64.b64encode(b'pass').decode()},
+        })
+        self.assertEqual(rec['version'], 'v2')
+
+        # Remove shared root cleanly.
+        after = lab.remove_shared_root(self.paths, 'nas_models')
+        self.assertEqual(after['shared_roots'], [])
+
+    def test_lab_files_surfaces_stderr_on_failure(self):
+        from rexp.server import lab_files
+        fake_user = mock.Mock(pw_uid=1001, pw_gid=1001, pw_dir='/tmp', pw_name='alice')
+        fake_proc = mock.Mock(returncode=1, stderr='PermissionError: cannot open log\n', stdout='')
+        with mock.patch('pwd.getpwuid', return_value=fake_user), \
+                mock.patch('os.getuid', return_value=0), \
+                mock.patch('os.getgrouplist', return_value=[1001]), \
+                mock.patch('subprocess.run', return_value=fake_proc):
+            with self.assertRaisesRegex(ValueError, 'PermissionError: cannot open log'):
+                lab_files.call(self.paths, {**self.run, 'owner_uid': 1001}, 'logs', lines=50)
+
     def test_real_local_scheduler_runner_rpc_and_checkpoint_resume(self):
         source = """class Experiment:
  def __init__(self,c,ctx): pass

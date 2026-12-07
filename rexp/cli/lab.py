@@ -38,6 +38,20 @@ def serve(host: str = '127.0.0.1', port: int = 8787,
     serve(paths(), host, port, cert=tls_cert, key=tls_key, allow_http=allow_http, start_scheduler=start_scheduler)
 
 
+@api_app.command('storage-add')
+def storage_add(name: str, path: str = typer.Option(..., '--path')):
+    """Register a shared storage root (e.g. NAS mount) reported by this node."""
+    from rexp.server.lab import set_shared_root
+    output(set_shared_root(paths(), name, path))
+
+
+@api_app.command('storage-remove')
+def storage_remove(name: str):
+    """Remove a registered shared storage root from this node."""
+    from rexp.server.lab import remove_shared_root
+    output(remove_shared_root(paths(), name))
+
+
 def socket_path():
     import os
     from rexp.core.machine import load_machine_config
@@ -57,15 +71,45 @@ def connect(socket: str = typer.Option(...,'--socket')):
 
 
 @lab_app.command('submit')
-def submit(project_dir: str = typer.Option(...,'--project-dir'),config: str = typer.Option(...,'--config')):
+def submit(project_dir: str = typer.Option(..., '--project-dir'),
+           config: str = typer.Option(..., '--config'),
+           version: str = typer.Option('v1', '--version')):
     from rexp.server.lab_client import submit
-    output(submit(socket_path(),project_dir,config))
+    output(submit(socket_path(), project_dir, config, version=version))
 
 
 @lab_app.command('runs')
 def runs(page: int = 1):
     from rexp.server.lab_client import request
-    output(request(socket_path(),'runs',page=page))
+    output(request(socket_path(), 'runs', page=page))
+
+
+@lab_app.command('queue')
+def queue(page: int = 1, page_size: int = typer.Option(30, '--page-size')):
+    """Inspect your queued experiments, GPU model requests, and wait reasons."""
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'queue', page=page, page_size=page_size))
+
+
+@lab_app.command('resources')
+def resources():
+    """Inspect live GPU/NPU utilization, memory, and occupying process owners."""
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'resources'))
+
+
+@lab_app.command('assets')
+def assets():
+    """List platform-managed models, datasets, and shared storage roots (e.g. NAS)."""
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'assets'))
+
+
+@lab_app.command('tune')
+def tune(run_id: str = typer.Argument(None)):
+    """List your Ray Tune searches or inspect one search summary."""
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'tune', run_id=run_id))
 
 
 @lab_app.command('env-add')

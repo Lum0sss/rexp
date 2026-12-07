@@ -329,7 +329,8 @@ def submit_sources(paths, uid, value):
     if data['multi_user'] and uid == 0:
         raise PermissionError('Submit through a member SSH account, not root')
     project = value.get('project', '')
-    paths.project_dir(project, 'v1')  # Validate project label.
+    version = value.get('version') or 'v1'
+    paths.project_dir(project, version)  # Validate project and version labels.
     cfg = ExperimentConfig.from_yaml_text(value['config'])
     cfg.require_submission_metadata()
     owner = environment_owner(paths, cfg.environment or 'default')
@@ -356,7 +357,7 @@ def submit_sources(paths, uid, value):
     with control_lock(paths):
         store = StateStore(paths)
         try:
-            run_id = store.next_run_id(project, 'v1')
+            run_id = store.next_run_id(project, version)
             source = paths.internal_dir() / 'sources' / run_id
             source.mkdir(parents=True, exist_ok=False, mode=0o755)
             source.parent.chmod(0o700)
@@ -365,19 +366,19 @@ def submit_sources(paths, uid, value):
                     target = source / name
                     target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                     target.write_bytes(blob); target.chmod(0o444)
-                rec = {'run_id': run_id, 'project': project, 'version': 'v1', 'owner_uid': uid,
-                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(paths.run_dir(project, 'v1', run_id) / 'metadata' / 'source'),
+                rec = {'run_id': run_id, 'project': project, 'version': version, 'owner_uid': uid,
+                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(paths.run_dir(project, version, run_id) / 'metadata' / 'source'),
                        'description': cfg.description, 'experiment_name': cfg.name, 'config_snapshot': cfg.to_yaml_text(),
                        'run_kind': 'tune' if cfg.tune else 'experiment', 'status': 'PENDING',
                        'target_node':cfg.target.node,'seed':cfg.seed,'environment': cfg.environment, 'resources': json.dumps(cfg.resources.model_dump(mode='json')),
                        'submitted_at': now_iso(), 'total_samples': cfg.tune.trial_count if cfg.tune else cfg.total_samples,
                        'research_topic': cfg.research_topic, 'study': cfg.study, 'stage': cfg.stage}
-                create_run_dirs(paths, project, 'v1', run_id)
+                create_run_dirs(paths, project, version, run_id)
                 shutil.copytree(source, rec['source_directory'])
                 if cfg.tune:
                     initialize_search(paths, rec, cfg, _delegated=True)
                 if data['multi_user']:
-                    directory=paths.run_dir(project,'v1',run_id)
+                    directory=paths.run_dir(project,version,run_id)
                     for parent in (directory.parent.parent,directory.parent):parent.chmod(0o711)
                     prepare_ownership(directory,user.pw_uid,user.pw_gid)
                 store.add_run(rec)
@@ -387,6 +388,49 @@ def submit_sources(paths, uid, value):
                 raise
         finally:
             store.close()
+
+
+def storage_info(paths: Paths) -> dict:
+    from rexp.core.config import load_nodes_config
+
+    cfg = load_nodes_config(paths)
+    return {
+        'local_root': str(paths.root),
+        'models_dir': str(paths.models_dir()),
+        'datasets_dir': str(paths.datasets_dir()),
+        'shared_roots': [
+            {'name': name, 'path': path, 'exists': Path(path).is_dir()}
+            for name, path in sorted(cfg.shared_roots.items())
+        ],
+    }
+
+
+def set_shared_root(paths: Paths, name: str, path: str) -> dict:
+    import re
+    from rexp.core.config import load_nodes_config, save_nodes_config
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', name):
+        raise ValueError('Shared storage name must match [A-Za-z0-9_-]{1,60}')
+    resolved = Path(path)
+    if not resolved.is_absolute():
+        raise ValueError('Shared storage path must be an absolute path')
+    with control_lock(paths):
+        cfg = load_nodes_config(paths)
+        cfg.shared_roots[name] = str(resolved)
+        save_nodes_config(paths, cfg)
+    return storage_info(paths)
+
+
+def remove_shared_root(paths: Paths, name: str) -> dict:
+    from rexp.core.config import load_nodes_config, save_nodes_config
+
+    with control_lock(paths):
+        cfg = load_nodes_config(paths)
+        if name not in cfg.shared_roots:
+            raise FileNotFoundError(f'Shared storage root {name!r} is not configured')
+        del cfg.shared_roots[name]
+        save_nodes_config(paths, cfg)
+    return storage_info(paths)
 
 
 def local_call(paths, uid, value, peer_pid=None):
@@ -406,8 +450,40 @@ def local_call(paths, uid, value, peer_pid=None):
         cfg=load_nodes_config(paths)
         return {'node_instance_id':settings(paths)['node_instance_id'],'node':services.node_info(paths),
                 'scheduler':services.scheduler_info(paths),
+                'storage':storage_info(paths),
                 'environments':[{**env.model_dump(mode='json'),'name':name} for name,env in cfg.environments.items()
                                 if environment_owner(paths,name) in (None,uid)]}
+    if operation == 'resources':
+        from rexp.server.resource_snapshot import resource_snapshot
+        return resource_snapshot()
+    if operation == 'assets':
+        return {
+            'models': services.list_models(paths),
+            'datasets': services.list_datasets(paths),
+            'storage': storage_info(paths),
+        }
+    if operation == 'queue':
+        import pwd
+        from rexp.server import lab_queue
+        store = StateStore(paths)
+        try:
+            return lab_queue.queue_page(
+                store,
+                page=value.get('page', 1),
+                page_size=value.get('page_size', 30),
+                owner_uid=uid,
+                owner_name=pwd.getpwuid(uid).pw_name,
+            )
+        finally:
+            store.close()
+    if operation == 'tune':
+        import pwd
+        from rexp.server import tune_queries, tuning
+        run_id = value.get('run_id')
+        if run_id:
+            owned_run(paths, run_id, uid)
+            return member_run(tune_queries.summary(paths, run_id))
+        return tuning.search_list(paths, owner_uid=uid, owner_name=pwd.getpwuid(uid).pw_name)
     if operation in ('logs','evaluate','analyze'):
         run_id=value.get('run_id','');owned_run(paths,run_id,uid)
         if operation=='logs':return services.run_logs(paths,run_id,value.get('lines',100))

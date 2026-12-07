@@ -67,7 +67,8 @@ class NodeApi:
                     'node_id': load_platform_config(paths).node_id, 'multi_user': data['multi_user'],
                     'scheduler_authority': 'node',
                     'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
-                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler']}
+                    'storage': lab.storage_info(paths),
+                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             if not owner:
@@ -79,6 +80,12 @@ class NodeApi:
                 store.close()
         if pathname == '/api/v1/resources' and method == 'GET':
             return self.cached('resources', 2, resource_snapshot)
+        if pathname == '/api/v1/assets' and method == 'GET':
+            return {
+                'models': services.list_models(paths),
+                'datasets': services.list_datasets(paths),
+                'storage': lab.storage_info(paths),
+            }
         if pathname == '/api/v1/accounts/resolve' and method == 'GET':
             return lab.account(query.get('username', ''))
         if pathname in ('/api/v1/runs', '/api/v1/queue') and method == 'GET':
