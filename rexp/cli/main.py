@@ -41,8 +41,10 @@ from rexp.version import __version__
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
 from rexp.cli.lab import api_app, lab_app
+from rexp.cli.hub import hub_app
 app.add_typer(api_app, name="api")
 app.add_typer(lab_app, name="lab")
+app.add_typer(hub_app, name="hub")
 
 node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and accelerator limits.", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)

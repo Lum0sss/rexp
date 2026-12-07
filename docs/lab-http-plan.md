@@ -47,10 +47,10 @@
 - [x] **提交、降权文件操作与共享资产重构**：支持 `--version` 提交、`lab_files.py` 透出真实错误输出、声明并上报 `local_root` / `shared_roots`（NAS）存储视图，补齐成员 `rexp lab` 命令（`queue`、`resources`、`assets`、`tune`）
 - [x] **新服务器标准化接入脚本**：提供 `tools/lab-node/install-lab-node.sh` 与接入指南，覆盖 Linux `systemd` 单守护进程、NAS 共享目录登记与注册凭据输出
 
-### Phase 2：轻量中央控制面（Central Hub，近期核心，无 UI）
-- [ ] **节点池与新机接入**：节点注册、心跳健康检查、审批上线、维护下线与全局资源聚合视图
-- [ ] **统一身份与管理员会话**：全局用户名映射、成员只读/写归属隔离、管理员定时过期会话与操作审计
-- [ ] **定向路由与标准 HTTP API 契约**：支持指定目标节点提交（机内按卡型选卡），固化版本化 `/api/v1/*` 接口供 CLI、AI Agent 及未来新 Web UI 使用
+### Phase 2：轻量中央控制面（Central Hub，近期核心，无 UI — 已完成）
+- [x] **节点池与新机接入**：`rexp/hub/`（SQLite 本地库 `hub.db` + `node_client.py` 严格校验 `X-REXP-Node`、禁重定向）与 `rexp hub init / node-add / node-list / node-status / overview`
+- [x] **统一身份与管理员会话**：以一致 Linux 用户名自动在目标节点核验并缓存 `(username, uid)` 映射；成员读写归属隔离、管理员定时过期会话（默认 30 分钟且轮询不自动续期）与管理审计日志 `audit_log`
+- [x] **定向路由与标准 HTTP API 契约**：提供 `/api/v1/hub/health`、`auth/*`、`overview`（聚合全集群节点、卡型统计 `by_gpu_model` 与外部占卡人）、`nodes*`、`users*`、`audit` 及 `/api/v1/hub/nodes/<node_id>/*` 定向路由，供 CLI、AI Agent 及未来新 Web UI 消费
 
 ### Phase 3：跨节点虚拟化与生态增强（中远期计划，暂不实施）
 - [ ] **跨节点算力虚拟化调度**：允许提交时省略目标节点，按卡型/卡数/显存/环境要求由中央全局队列跨机自动选点与留位

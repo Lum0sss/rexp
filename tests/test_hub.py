@@ -1,0 +1,236 @@
+"""End-to-end multi-node Central Hub tests (2 real Node Agents + Central Hub)."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import pwd
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from rexp.core.config import init_platform
+from rexp.core.paths import Paths
+from rexp.core.state_store import StateStore
+from rexp.hub.http_api import make_hub_server
+from rexp.hub.service import HubError, HubService
+from rexp.hub.store import HubStore
+from rexp.server import http_api, lab
+
+CONFIG = (
+    "experiment:\n"
+    "  name: hub_demo\n"
+    "  description: 中心控制面联调测试\n"
+    "  total_samples: 4\n"
+    "  resources:\n"
+    "    gpu_count: 0\n"
+    "    cpu_cores: 1\n"
+    "    ram_gb: 1\n"
+)
+
+
+class CentralHubTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.uid = os.getuid()
+        self.username = pwd.getpwuid(self.uid).pw_name
+
+        # Spin up two real Node Agents on ephemeral ports.
+        self.node_a = self._start_node("gpu-node-a")
+        self.node_b = self._start_node("gpu-node-b")
+
+        self.hub_dir = Path(self.temp.name) / "hub"
+        self.hub_server = make_hub_server(str(self.hub_dir), "127.0.0.1", 0, admin_ttl_seconds=60.0)
+        self.hub_thread = threading.Thread(target=self.hub_server.serve_forever, daemon=True)
+        self.hub_thread.start()
+        self.addCleanup(self._stop_hub)
+        self.hub_url = f"http://127.0.0.1:{self.hub_server.server_port}"
+
+        # Seed an admin and a member (whose username matches our local POSIX user for /accounts/resolve).
+        store = self.hub_server._hub_store
+        store.upsert_user("labadmin", "admin-secret", role="admin")
+        store.upsert_user(self.username, "member-secret", role="member")
+
+    def _stop_hub(self):
+        self.hub_server.shutdown()
+        self.hub_server.server_close()
+        self.hub_server._hub_store.close()
+
+    def _start_node(self, node_id: str) -> dict:
+        root = Path(self.temp.name) / node_id
+        init_platform(root, node_id=node_id)
+        paths = Paths(root)
+        control = lab.initialize(paths, str(root / "control.sock"), multi_user=False)
+        server = http_api.make_server(paths, "127.0.0.1", 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return {
+            "node_id": node_id,
+            "paths": paths,
+            "control": control,
+            "url": f"http://127.0.0.1:{server.server_port}",
+            "token": control["token"],
+        }
+
+    def _http(self, method: str, path: str, *, token: str | None = None, body: dict | None = None):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = Request(self.hub_url + path, data=data, headers=headers, method=method)
+        with urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _submit_run(self, node: dict, uid: int, owner_name: str, run_id: str | None = None) -> dict:
+        rec = lab.local_call(node["paths"], self.uid, {
+            "operation": "submit",
+            "project": "demo",
+            "config": CONFIG,
+            "files": {"experiment/experiment.py": base64.b64encode(b"pass").decode()},
+        })
+        if uid != self.uid or owner_name != self.username:
+            store = StateStore(node["paths"])
+            try:
+                store.update_run(rec["run_id"], owner_uid=uid, owner_name=owner_name)
+            finally:
+                store.close()
+        return rec
+
+    def test_multi_node_onboarding_overview_rbac_and_identity_verification(self):
+        # 1. Health endpoint requires no auth.
+        health = self._http("GET", "/api/v1/hub/health")
+        self.assertEqual(health["status"], "ok")
+
+        # 2. Admin and member login.
+        admin_tok = self._http("POST", "/api/v1/hub/auth/login", body={"username": "labadmin", "password": "admin-secret"})["token"]
+        member_tok = self._http("POST", "/api/v1/hub/auth/login", body={"username": self.username, "password": "member-secret"})["token"]
+
+        # Member cannot register a node.
+        with self.assertRaises(HTTPError) as err:
+            self._http("POST", "/api/v1/hub/nodes", token=member_tok, body={"api_url": self.node_a["url"], "token": self.node_a["token"]})
+        self.assertEqual(err.exception.code, 403)
+
+        # Admin registers both nodes; tokens are never leaked back.
+        reg_a = self._http("POST", "/api/v1/hub/nodes", token=admin_tok, body={
+            "api_url": self.node_a["url"], "token": self.node_a["token"], "description": "4090 server",
+        })
+        reg_b = self._http("POST", "/api/v1/hub/nodes", token=admin_tok, body={
+            "api_url": self.node_b["url"], "token": self.node_b["token"], "description": "A100 server",
+        })
+        self.assertNotIn("token", reg_a)
+        self.assertEqual(reg_a["node_id"], "gpu-node-a")
+        self.assertEqual(reg_b["node_id"], "gpu-node-b")
+
+        # 3. Cluster overview aggregates GPU models & occupancy across both nodes.
+        fake_snaps = [
+            {
+                "acceleratorBackend": "cuda",
+                "gpus": [
+                    {"index": 0, "name": "RTX 4090", "usedMemory": 18.0, "totalMemory": 24.0},
+                    {"index": 1, "name": "RTX 4090", "usedMemory": 0.1, "totalMemory": 24.0},
+                ],
+                "processes": [{"gpuIndex": 0, "pid": 111, "username": "bob", "usedMemory": 18.0}],
+            },
+            {
+                "acceleratorBackend": "cuda",
+                "gpus": [{"index": 0, "name": "A100 80GB", "usedMemory": 0.0, "totalMemory": 80.0}],
+                "processes": [],
+            },
+        ]
+        with mock.patch("rexp.server.http_api.resource_snapshot", side_effect=fake_snaps):
+            overview = self._http("GET", "/api/v1/hub/overview", token=admin_tok)
+        self.assertEqual(overview["totals"]["nodes"], 2)
+        self.assertEqual(overview["totals"]["online_nodes"], 2)
+        self.assertEqual(overview["totals"]["gpus"], 3)
+        self.assertEqual(overview["totals"]["busy_gpus"], 1)
+        self.assertEqual(overview["totals"]["free_gpus"], 2)
+        self.assertEqual(overview["totals"]["by_gpu_model"]["RTX 4090"], {"total": 2, "busy": 1, "free": 1})
+        self.assertEqual(overview["totals"]["by_gpu_model"]["A100 80GB"], {"total": 1, "busy": 0, "free": 1})
+
+        # 4. Member scoping & RBAC across runs on node A.
+        own_run = self._submit_run(self.node_a, self.uid, self.username)
+        other_run = self._submit_run(self.node_a, self.uid + 100, "otheruser")
+
+        # Member sees only own run (even if attempting to spoof owner_uid in query).
+        member_runs = self._http(
+            "GET",
+            f"/api/v1/hub/nodes/gpu-node-a/runs?owner_uid={self.uid + 100}&owner_name=otheruser",
+            token=member_tok,
+        )
+        self.assertEqual(member_runs["total"], 1)
+        self.assertEqual(member_runs["runs"][0]["run_id"], own_run["run_id"])
+
+        # Member cannot cancel another user's run or change priority.
+        with self.assertRaises(HTTPError) as err:
+            self._http(
+                "POST",
+                f"/api/v1/hub/nodes/gpu-node-a/runs/{other_run['run_id']}/actions/cancel",
+                token=member_tok,
+                body={"confirmRunId": other_run["run_id"]},
+            )
+        self.assertEqual(err.exception.code, 403)
+        with self.assertRaises(HTTPError) as err:
+            self._http(
+                "POST",
+                f"/api/v1/hub/nodes/gpu-node-a/runs/{own_run['run_id']}/actions/priority",
+                token=member_tok,
+                body={"priority": -10},
+            )
+        self.assertEqual(err.exception.code, 403)
+
+        # Member CAN cancel own run.
+        cancelled = self._http(
+            "POST",
+            f"/api/v1/hub/nodes/gpu-node-a/runs/{own_run['run_id']}/actions/cancel",
+            token=member_tok,
+            body={"confirmRunId": own_run["run_id"]},
+        )
+        self.assertEqual(cancelled["status"], "CANCELLED")
+
+        # Admin sees all runs, sets priority on other_run, and sees audit entries.
+        admin_runs = self._http("GET", "/api/v1/hub/nodes/gpu-node-a/runs", token=admin_tok)
+        self.assertEqual(admin_runs["total"], 2)
+        prio = self._http(
+            "POST",
+            f"/api/v1/hub/nodes/gpu-node-a/runs/{other_run['run_id']}/actions/priority",
+            token=admin_tok,
+            body={"priority": -15},
+        )
+        self.assertEqual(prio["priority"], -15)
+        audit = self._http("GET", "/api/v1/hub/audit", token=admin_tok)
+        actions = [entry["action"] for entry in audit["entries"]]
+        self.assertIn("node.register", actions)
+        self.assertTrue(any("priority" in a for a in actions))
+
+        # 5. Node re-initialization (X-REXP-Node UUID mismatch) is rejected with 409!
+        control_file = self.node_a["paths"].internal_dir() / "lab-control.json"
+        data = json.loads(control_file.read_text())
+        data["node_instance_id"] = "00000000-0000-0000-0000-000000000000"
+        control_file.write_text(json.dumps(data))
+        with self.assertRaises(HTTPError) as err:
+            self._http("GET", "/api/v1/hub/nodes/gpu-node-a/runs", token=admin_tok)
+        self.assertEqual(err.exception.code, 409)
+
+    def test_admin_session_expires_without_auto_extension(self):
+        store = HubStore(Path(self.temp.name) / "hub-ttl")
+        self.addCleanup(store.close)
+        store.upsert_user("labadmin", "secret123", role="admin")
+        service = HubService(store, admin_ttl_seconds=0.15)
+        session = service.login("labadmin", "secret123")
+        # Polling authenticate does not extend the short TTL.
+        self.assertEqual(service.authenticate(session["token"])["role"], "admin")
+        time.sleep(0.2)
+        with self.assertRaises(HubError) as err:
+            service.authenticate(session["token"])
+        self.assertEqual(err.exception.status, 401)

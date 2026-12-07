@@ -1,0 +1,188 @@
+"""Central Hub HTTP API server (headless; designed for CLI, Agents, and future Web UI)."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import signal
+import ssl
+import threading
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from rexp.hub.service import HubError, HubService
+from rexp.hub.store import HubStore
+from rexp.version import __version__
+
+
+class HubApi:
+    def __init__(self, service: HubService):
+        self.service = service
+
+    def dispatch(self, method: str, pathname: str, query: dict, body: dict, *, token: str = "") -> dict:
+        if pathname == "/api/v1/hub/health" and method == "GET":
+            return {"status": "ok", "platform_version": __version__, "api_version": 1}
+
+        if pathname == "/api/v1/hub/auth/login" and method == "POST":
+            return self.service.login(str(body.get("username", "")), str(body.get("password", "")))
+
+        if pathname == "/api/v1/hub/auth/logout" and method == "POST":
+            return self.service.logout(token)
+
+        session = self.service.authenticate(token)
+
+        if pathname == "/api/v1/hub/auth/me" and method == "GET":
+            return session
+
+        if pathname == "/api/v1/hub/overview" and method == "GET":
+            include_res = query.get("resources", "1") != "0"
+            return self.service.cluster_overview(session, include_resources=include_res)
+
+        if pathname == "/api/v1/hub/nodes":
+            if method == "GET":
+                return self.service.list_nodes()
+            if method == "POST":
+                return self.service.register_node(
+                    session,
+                    api_url=str(body.get("api_url", "")),
+                    token=str(body.get("token", "")),
+                    node_id=body.get("node_id"),
+                    description=str(body.get("description", "")),
+                )
+
+        if pathname == "/api/v1/hub/users":
+            if method == "GET":
+                return self.service.list_users(session)
+            if method == "POST":
+                return self.service.create_user(
+                    session,
+                    str(body.get("username", "")),
+                    str(body.get("password", "")),
+                    role=str(body.get("role", "member")),
+                )
+
+        if pathname == "/api/v1/hub/audit" and method == "GET":
+            self.service._require_admin(session)
+            limit = int(query.get("limit", "100"))
+            return {"entries": self.service.store.list_audit(limit=limit)}
+
+        parts = [p for p in pathname.strip("/").split("/") if p]
+        # /api/v1/hub/nodes/<node_id>...
+        if len(parts) >= 5 and parts[:4] == ["api", "v1", "hub", "nodes"]:
+            node_id = parts[4]
+            if len(parts) == 5 and method == "DELETE":
+                return self.service.remove_node(session, node_id)
+            if len(parts) == 6 and parts[5] == "status" and method == "POST":
+                return self.service.set_node_status(session, node_id, str(body.get("status", "")))
+            if len(parts) >= 6:
+                subpath = "/" + "/".join(parts[5:])
+                return self.service.proxy_node_request(session, node_id, method, subpath, query, body)
+
+        raise HubError(404, "Hub endpoint not found")
+
+
+def make_hub_server(
+    hub_dir: str,
+    host: str = "127.0.0.1",
+    port: int = 8800,
+    *,
+    admin_ttl_seconds: float | None = None,
+    verify_tls: bool = True,
+):
+    store = HubStore(hub_dir)
+    kwargs = {"verify_tls": verify_tls}
+    if admin_ttl_seconds is not None:
+        kwargs["admin_ttl_seconds"] = admin_ttl_seconds
+    service = HubService(store, **kwargs)
+    app = HubApi(service)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "REXP-Hub/1"
+
+        def log_message(self, *_):
+            pass  # Never log bearer tokens or credentials.
+
+        def respond(self, code: int, value: dict):
+            data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def handle_request(self):
+            self.connection.settimeout(30)
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:] if auth.startswith("Bearer ") else ""
+            try:
+                parsed = urlsplit(self.path)
+                values = parse_qs(parsed.query, keep_blank_values=True)
+                if any(len(v) != 1 for v in values.values()):
+                    raise ValueError("Duplicate query parameters")
+                body = {}
+                if self.command == "POST":
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get("Transfer-Encoding") or not 0 <= size <= 65536:
+                        raise ValueError("Invalid request size")
+                    body = json.loads(self.rfile.read(size) or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("Request body must be a JSON object")
+                result = app.dispatch(
+                    self.command,
+                    unquote(parsed.path),
+                    {k: v[0] for k, v in values.items()},
+                    body,
+                    token=token,
+                )
+                self.respond(200, result)
+            except HubError as exc:
+                self.respond(exc.status, {"error": exc.message})
+            except PermissionError as exc:
+                self.respond(403, {"error": str(exc) or "Operation not permitted"})
+            except FileNotFoundError as exc:
+                self.respond(404, {"error": str(exc) or "Resource not found"})
+            except (ValueError, KeyError, TypeError) as exc:
+                self.respond(400, {"error": str(exc)})
+            except Exception:
+                self.respond(500, {"error": "Hub internal error; inspect service logs"})
+
+        do_GET = handle_request
+        do_POST = handle_request
+        do_DELETE = handle_request
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server._hub_store = store  # type: ignore[attr-defined]
+    server._hub_service = service  # type: ignore[attr-defined]
+    return server
+
+
+def serve_hub(
+    hub_dir: str,
+    host: str = "127.0.0.1",
+    port: int = 8800,
+    *,
+    cert: str | None = None,
+    key: str | None = None,
+    allow_http: bool = False,
+    verify_tls: bool = True,
+) -> None:
+    if host not in ("localhost", "127.0.0.1", "::1") and not cert and not allow_http:
+        raise ValueError("Non-loopback binding requires TLS or --allow-http for an explicitly trusted private network")
+    if bool(cert) != bool(key):
+        raise ValueError("Provide both --tls-cert and --tls-key")
+    server = make_hub_server(hub_dir, host, port, verify_tls=verify_tls)
+    if cert:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_term(*_):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        signal.signal(signal.SIGTERM, _handle_term)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        server._hub_store.close()

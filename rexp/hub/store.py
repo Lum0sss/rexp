@@ -1,0 +1,358 @@
+"""Local SQLite store for the Central Hub (nodes, users, bindings, sessions, audit).
+
+Always keep this database on the Hub server's local disk, never on NAS/NFS.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+import time
+
+from rexp.core.state_store import now_iso
+
+_PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    if not password or len(password) < 6:
+        raise ValueError("Password must be at least 6 characters")
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("ascii"), _PBKDF2_ITERATIONS).hex()
+    return f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${salt}${digest}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, iterations_s, salt, expected = stored.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt.encode("ascii"),
+            int(iterations_s),
+        ).hex()
+        return hmac.compare_digest(digest, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class HubStore:
+    def __init__(self, hub_dir: str | Path):
+        self.hub_dir = Path(hub_dir).expanduser().resolve()
+        self.hub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.db_path = self.hub_dir / "hub.db"
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            self.db_path.chmod(0o600)
+        except OSError:
+            pass
+        self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS nodes (
+                    node_id TEXT PRIMARY KEY,
+                    api_url TEXT NOT NULL,
+                    node_instance_id TEXT NOT NULL,
+                    token TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    description TEXT NOT NULL DEFAULT '',
+                    added_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    last_error TEXT,
+                    last_info TEXT
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    role TEXT NOT NULL DEFAULT 'member',
+                    password_hash TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS user_node_bindings (
+                    username TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    node_instance_id TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    verified_at TEXT NOT NULL,
+                    PRIMARY KEY (username, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_node TEXT,
+                    target_run TEXT,
+                    detail TEXT
+                );
+                """
+            )
+            self._conn.commit()
+
+    # ---------------- nodes --------------------------------------------
+    def upsert_node(
+        self,
+        *,
+        node_id: str,
+        api_url: str,
+        node_instance_id: str,
+        token: str,
+        description: str = "",
+        info: dict | None = None,
+    ) -> dict:
+        now = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO nodes(node_id, api_url, node_instance_id, token, status, description, added_at, last_seen_at, last_error, last_info)
+                VALUES(?, ?, ?, ?, 'active', ?, ?, ?, NULL, ?)
+                ON CONFLICT(node_id) DO UPDATE SET
+                    api_url=excluded.api_url,
+                    node_instance_id=excluded.node_instance_id,
+                    token=excluded.token,
+                    description=excluded.description,
+                    last_seen_at=excluded.last_seen_at,
+                    last_error=NULL,
+                    last_info=excluded.last_info
+                """,
+                (
+                    node_id,
+                    api_url.rstrip("/"),
+                    node_instance_id,
+                    token,
+                    description,
+                    now,
+                    now,
+                    json.dumps(info, ensure_ascii=False) if info is not None else None,
+                ),
+            )
+            self._conn.commit()
+        return self.get_node(node_id, include_secret=False)
+
+    def get_node(self, node_id: str, *, include_secret: bool = False) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        return self._format_node(row, include_secret=include_secret) if row else None
+
+    def list_nodes(self, *, include_secret: bool = False) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM nodes ORDER BY node_id").fetchall()
+        return [self._format_node(r, include_secret=include_secret) for r in rows]
+
+    def set_node_status(self, node_id: str, status: str) -> dict:
+        if status not in ("active", "maintenance", "disabled"):
+            raise ValueError("Node status must be active, maintenance, or disabled")
+        with self._lock:
+            cur = self._conn.execute("UPDATE nodes SET status=? WHERE node_id=?", (status, node_id))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise FileNotFoundError(f"Node {node_id!r} not found")
+        return self.get_node(node_id, include_secret=False)
+
+    def record_node_health(self, node_id: str, *, info: dict | None = None, error: str | None = None) -> None:
+        with self._lock:
+            if error is None:
+                self._conn.execute(
+                    "UPDATE nodes SET last_seen_at=?, last_error=NULL, last_info=COALESCE(?, last_info) WHERE node_id=?",
+                    (now_iso(), json.dumps(info, ensure_ascii=False) if info is not None else None, node_id),
+                )
+            else:
+                self._conn.execute("UPDATE nodes SET last_error=? WHERE node_id=?", (error[:500], node_id))
+            self._conn.commit()
+
+    def remove_node(self, node_id: str) -> None:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM nodes WHERE node_id=?", (node_id,))
+            self._conn.execute("DELETE FROM user_node_bindings WHERE node_id=?", (node_id,))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise FileNotFoundError(f"Node {node_id!r} not found")
+
+    @staticmethod
+    def _format_node(row: sqlite3.Row, *, include_secret: bool) -> dict:
+        data = dict(row)
+        if not include_secret:
+            data.pop("token", None)
+        if data.get("last_info"):
+            try:
+                data["last_info"] = json.loads(data["last_info"])
+            except ValueError:
+                pass
+        return data
+
+    # ---------------- users & bindings ---------------------------------
+    def upsert_user(self, username: str, password: str, *, role: str = "member", enabled: bool = True) -> dict:
+        import re
+
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username):
+            raise ValueError("Username must be a valid POSIX username")
+        if role not in ("member", "admin"):
+            raise ValueError("Role must be member or admin")
+        pw_hash = hash_password(password)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO users(username, role, password_hash, enabled, created_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                    role=excluded.role,
+                    password_hash=excluded.password_hash,
+                    enabled=excluded.enabled
+                """,
+                (username, role, pw_hash, int(bool(enabled)), now_iso()),
+            )
+            self._conn.commit()
+        return self.get_user(username)
+
+    def get_user(self, username: str, *, include_hash: bool = False) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        if not row:
+            return None
+        data = dict(row)
+        data["enabled"] = bool(data["enabled"])
+        if not include_hash:
+            data.pop("password_hash", None)
+        return data
+
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username, role, enabled, created_at FROM users ORDER BY username"
+            ).fetchall()
+        return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+
+    def get_binding(self, username: str, node_id: str, node_instance_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_node_bindings WHERE username=? AND node_id=? AND node_instance_id=?",
+                (username, node_id, node_instance_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_binding(self, username: str, node_id: str, node_instance_id: str, uid: int) -> dict:
+        now = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_node_bindings(username, node_id, node_instance_id, uid, verified_at)
+                VALUES(?, ?, ?, ?, ?)
+                ON CONFLICT(username, node_id) DO UPDATE SET
+                    node_instance_id=excluded.node_instance_id,
+                    uid=excluded.uid,
+                    verified_at=excluded.verified_at
+                """,
+                (username, node_id, node_instance_id, uid, now),
+            )
+            self._conn.commit()
+        return {
+            "username": username,
+            "node_id": node_id,
+            "node_instance_id": node_instance_id,
+            "uid": uid,
+            "verified_at": now,
+        }
+
+    # ---------------- sessions -----------------------------------------
+    def create_session(self, username: str, role: str, ttl_seconds: float) -> dict:
+        token = secrets.token_urlsafe(40)
+        expires_at = time.time() + ttl_seconds
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO sessions(token_hash, username, role, created_at, expires_at, revoked) VALUES(?, ?, ?, ?, ?, 0)",
+                (_token_digest(token), username, role, now_iso(), expires_at),
+            )
+            self._conn.commit()
+        return {"token": token, "username": username, "role": role, "expires_at": expires_at}
+
+    def get_session(self, token: str) -> dict | None:
+        if not token:
+            return None
+        digest = _token_digest(token)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT username, role, created_at, expires_at, revoked FROM sessions WHERE token_hash=?",
+                (digest,),
+            ).fetchone()
+        if not row or row["revoked"] or time.time() >= row["expires_at"]:
+            return None
+        return dict(row)
+
+    def revoke_session(self, token: str) -> None:
+        if not token:
+            return
+        with self._lock:
+            self._conn.execute("UPDATE sessions SET revoked=1 WHERE token_hash=?", (_token_digest(token),))
+            self._conn.commit()
+
+    def revoke_user_sessions(self, username: str) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=?", (username,))
+            self._conn.commit()
+
+    # ---------------- audit --------------------------------------------
+    def record_audit(
+        self,
+        *,
+        actor: str,
+        role: str,
+        action: str,
+        target_node: str | None = None,
+        target_run: str | None = None,
+        detail: dict | str | None = None,
+    ) -> None:
+        detail_text = json.dumps(detail, ensure_ascii=False) if isinstance(detail, dict) else detail
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO audit_log(at, actor, role, action, target_node, target_run, detail) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (now_iso(), actor, role, action, target_node, target_run, detail_text),
+            )
+            self._conn.commit()
+
+    def list_audit(self, limit: int = 100) -> list[dict]:
+        limit = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, at, actor, role, action, target_node, target_run, detail FROM audit_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            if item.get("detail"):
+                try:
+                    item["detail"] = json.loads(item["detail"])
+                except ValueError:
+                    pass
+            result.append(item)
+        return result

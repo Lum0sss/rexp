@@ -371,3 +371,7 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 派发前通过 `resource_snapshot.external_occupancy` 探测硬件空卡状态（CUDA / MUSA / Ascend NPU）：对平台未分配的卡，只要存在活跃计算进程或已用显存达到 512 MiB 阈值，即视为外部占用，自动跳过不分配也不纳入优先运行让位方案；同时解析占卡进程的 OS 用户名，在 `wait_reason` 与 `/api/v1/resources` 的 `processes[]` 中返回。
 
 支持通过 `resources.gpu_model` 在单节点内按显卡/NPU 型号（词边界忽略大小写匹配）与 `gpu_count` 自动选卡、多卡逻辑留位及优先运行让位，无需在配置中写死物理卡号 `gpu_ids`，兼容同机混插多型号设备的场景。
+
+### 轻量中央控制面（Central Hub）
+
+`rexp/hub/` 与 `rexp hub` CLI 提供无 UI 的中央控制面（`hub.db` 存放在中央服务器本地盘，不放 NAS）：登记并健康检查多个 Node Agent，每次调用强制校验 `X-REXP-Node` 实例 UUID 且禁止 HTTP 重定向；提供全集群节点/卡型/外部占卡聚合视图（`/api/v1/hub/overview`）；基于一致 Linux 用户名自动向节点核验并缓存 `(username, uid)` 绑定，在定向路由 `/api/v1/hub/nodes/<node_id>/*` 上强制实施成员归属隔离、管理员定时过期会话（轮询不自动续期）与集中审计日志。

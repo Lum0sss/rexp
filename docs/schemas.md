@@ -493,3 +493,4 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 - `resources.gpu_model`（可选字符串，最长 120 字符）：按设备型号名称（忽略大小写、按词边界匹配，如 `RTX 4090` 不误匹配 `RTX 4090D`）自动挑选同节点内匹配的卡，无需写死物理 `gpu_ids`。
 - `GET /api/v1/resources` 返回 `gpus[]` 与 `processes[]`（含 `gpuIndex`、`gpuUuid`、`pid`、`username`、`processName`、`usedMemory`）及 `processError`（成功时为 `null`）；成员 `wait_reason` 保留 `externally occupied: ...` 提示，不暴露其他成员的平台 `run_id`。
 - `NodeConfig.shared_roots`（`dict[str, str]`）记录节点挂载的共享存储路径（如 NAS）；`GET /api/v1/info` 与 `GET /api/v1/assets` 返回 `storage`（含 `local_root`、`models_dir`、`datasets_dir` 与 `shared_roots[]`）。
+- 中央控制面 HTTP API（`rexp hub serve`）：`/api/v1/hub/health`、`POST /api/v1/hub/auth/login|logout`、`GET /api/v1/hub/auth/me`、`GET /api/v1/hub/overview`（含 `nodes[]` 与 `totals.by_gpu_model`）、`/api/v1/hub/nodes`、`POST /api/v1/hub/nodes/<node_id>/status`、`DELETE /api/v1/hub/nodes/<node_id>`、`/api/v1/hub/users`、`GET /api/v1/hub/audit`，以及定向代理 `/api/v1/hub/nodes/<node_id>/*`。
