@@ -440,6 +440,59 @@ proxy.update_run(sys.argv[2],progress=3)
         after = lab.remove_shared_root(self.paths, 'nas_models')
         self.assertEqual(after['shared_roots'], [])
 
+    def test_shared_environment_promote_failure_tail_and_run_results_file(self):
+        # 1. Member registers u<UID>_llada, admin promotes it to shared 'llada'.
+        res = lab.local_call(self.paths, self.uid, {
+            'operation': 'environment',
+            'name': 'llada',
+            'python': sys.executable,
+            'description': 'LLaDA env',
+        })
+        self.assertEqual(res['name'], f'u{self.uid}_llada')
+        promoted = lab.promote_environment(self.paths, res['name'])
+        self.assertEqual(promoted['name'], 'llada')
+        self.assertTrue(promoted['shared'])
+        self.assertIsNone(lab.environment_owner(self.paths, 'llada'))
+
+        # Another member (different UID) can now see 'llada' in facts.
+        facts_other = lab.local_call(self.paths, self.uid + 99, {'operation': 'facts'})
+        names = [e['name'] for e in facts_other['environments']]
+        self.assertIn('llada', names)
+        self.assertNotIn(res['name'], names)
+
+        # 2. Failure tail extraction captures runner.err when process dies unexpectedly.
+        run_dir = self.paths.run_dir(self.run['project'], self.run['version'], self.run['run_id'])
+        (run_dir / 'logs').mkdir(parents=True, exist_ok=True)
+        (run_dir / 'logs' / 'runner.err').write_text('RuntimeError: CUDA out of memory\n', encoding='utf-8')
+        store = self.store()
+        store.update_run(self.run['run_id'], status='RUNNING', pid=999999)
+        sched = Scheduler(self.paths, store)
+        with mock.patch('rexp.server.scheduler.is_process_alive', return_value=False):
+            sched._monitor_running(load_platform_config(self.paths))
+        failed = store.get_run(self.run['run_id'])
+        self.assertEqual(failed['status'], 'FAILED')
+        self.assertIn('CUDA out of memory', failed['error_message'])
+
+        # 3. run_results & run_read_file read structured evaluation/analysis outputs safely and block traversal.
+        (run_dir / 'evaluation').mkdir(parents=True, exist_ok=True)
+        (run_dir / 'analysis').mkdir(parents=True, exist_ok=True)
+        (run_dir / 'artifacts').mkdir(parents=True, exist_ok=True)
+        (run_dir / 'evaluation' / 'metrics.json').write_text('{"strict_acc": 0.75}', encoding='utf-8')
+        (run_dir / 'analysis' / 'summary.md').write_text('# Summary\nGood run.\n', encoding='utf-8')
+        (run_dir / 'artifacts' / 'pred.bin').write_bytes(b'\x00\x01\x02')
+
+        results = services.run_results(self.paths, self.run['run_id'])
+        self.assertEqual(results['evaluation_results'], {'strict_acc': 0.75})
+        self.assertIn('analysis/summary.md', results['analysis_summaries'])
+        self.assertIn('artifacts/pred.bin', [f['path'] for f in results['files']])
+
+        read_md = services.run_read_file(self.paths, self.run['run_id'], 'analysis/summary.md')
+        self.assertIn('Good run.', read_md['text'])
+        with self.assertRaises(ValueError):
+            services.run_read_file(self.paths, self.run['run_id'], '../escape.txt')
+        with self.assertRaises(ValueError):
+            services.run_read_file(self.paths, self.run['run_id'], 'artifacts/pred.bin')
+
     def test_lab_files_surfaces_stderr_on_failure(self):
         from rexp.server import lab_files
         fake_user = mock.Mock(pw_uid=1001, pw_gid=1001, pw_dir='/tmp', pw_name='alice')

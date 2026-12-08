@@ -500,11 +500,18 @@ def local_call(paths, uid, value, peer_pid=None):
             owned_run(paths, run_id, uid)
             return member_run(tune_queries.summary(paths, run_id))
         return tuning.search_list(paths, owner_uid=uid, owner_name=pwd.getpwuid(uid).pw_name)
-    if operation in ('logs','evaluate','analyze'):
-        run_id=value.get('run_id','');owned_run(paths,run_id,uid)
-        if operation=='logs':return services.run_logs(paths,run_id,value.get('lines',100))
-        if operation=='evaluate':return services.eval_run(paths,run_id,value.get('script'))
-        return services.analyze_run(paths,run_id,value.get('script'))
+    if operation in ('logs', 'results', 'read_file', 'evaluate', 'analyze'):
+        run_id = value.get('run_id', '')
+        owned_run(paths, run_id, uid)
+        if operation == 'logs':
+            return services.run_logs(paths, run_id, value.get('lines', 100))
+        if operation == 'results':
+            return services.run_results(paths, run_id)
+        if operation == 'read_file':
+            return services.run_read_file(paths, run_id, value.get('path', ''), max_bytes=value.get('max_bytes', 262144))
+        if operation == 'evaluate':
+            return services.eval_run(paths, run_id, value.get('script'))
+        return services.analyze_run(paths, run_id, value.get('script'))
     if operation == 'runs':
         store = StateStore(paths)
         try:
@@ -604,6 +611,53 @@ def register_environment(paths, uid, value):
         _atomic_write_json(file, owners, mode=0o600)
         save_nodes_config(paths, cfg)
     return {'name': scoped_name, 'owner_uid': uid, 'python': python}
+
+
+def register_shared_environment(paths, name: str, python: str, description: str = ''):
+    """Register a node-wide shared environment (owner_uid=None) usable by all members."""
+    from rexp.core.config import load_nodes_config, save_nodes_config
+    from rexp.core.schemas import NodeEnvironment
+    import re
+
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', name) or re.fullmatch(r'u\d+_.*', name):
+        raise ValueError('Shared environment name must match [A-Za-z0-9_-]{1,60} without u<UID>_ prefix')
+    if not Path(python).is_absolute():
+        raise ValueError('Use an absolute Python executable path')
+    with control_lock(paths):
+        cfg = load_nodes_config(paths)
+        cfg.environments[name] = NodeEnvironment(name=name, python=python, description=description)
+        file = paths.internal_dir() / 'lab-environments.json'
+        owners = json.loads(file.read_text()) if file.exists() else {}
+        owners.pop(name, None)
+        _atomic_write_json(file, owners, mode=0o600)
+        save_nodes_config(paths, cfg)
+    return {'name': name, 'owner_uid': None, 'shared': True, 'python': python, 'description': description}
+
+
+def promote_environment(paths, source_name: str, *, shared_name: str | None = None, description: str | None = None):
+    """Promote a member's tested environment (e.g. u1000_llada) to a shared lab environment."""
+    from rexp.core.config import load_nodes_config, save_nodes_config
+    from rexp.core.schemas import NodeEnvironment
+    import re
+
+    with control_lock(paths):
+        cfg = load_nodes_config(paths)
+        src = cfg.environments.get(source_name)
+        if not src:
+            raise FileNotFoundError(f'Source environment {source_name!r} is not registered')
+        if not src.python:
+            raise ValueError('Source environment must have an explicit Python executable path')
+        target = shared_name or re.sub(r'^u\d+_', '', source_name)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', target) or re.fullmatch(r'u\d+_.*', target):
+            raise ValueError('Target shared environment name must match [A-Za-z0-9_-]{1,60} without u<UID>_ prefix')
+        desc = description if description is not None else (src.description or '')
+        cfg.environments[target] = NodeEnvironment(name=target, python=src.python, description=desc)
+        file = paths.internal_dir() / 'lab-environments.json'
+        owners = json.loads(file.read_text()) if file.exists() else {}
+        owners.pop(target, None)
+        _atomic_write_json(file, owners, mode=0o600)
+        save_nodes_config(paths, cfg)
+    return {'name': target, 'source': source_name, 'owner_uid': None, 'shared': True, 'python': src.python, 'description': desc}
 
 
 def prepare_retry_snapshot(paths, old, new_id, record):

@@ -739,14 +739,56 @@ def run_logs(paths: Paths, run_id: str, lines: int = 50) -> dict:
     if run is None:
         raise FileNotFoundError(f"Run {run_id} not found")
     from rexp.server import lab_files
-    if lab_files.required(paths,run): return lab_files.call(paths,run,"logs",lines=lines)
-    log = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "experiment.log"
+    if lab_files.required(paths, run):
+        return lab_files.call(paths, run, "logs", lines=lines)
+    run_dir = paths.run_dir(run["project"], run["version"], run_id)
+    log = run_dir / "logs" / "experiment.log"
+    err_log = run_dir / "logs" / "runner.err"
     text = ""
     if log.is_file():
         with log.open(encoding="utf-8", errors="replace") as handle:
             text = "".join(deque(handle, maxlen=lines))
+    err_text = ""
+    if err_log.is_file():
+        with err_log.open(encoding="utf-8", errors="replace") as handle:
+            err_text = "".join(deque(handle, maxlen=lines))
     return {"schema_version": 1, "run_id": run_id, "status": run["status"], "path": str(log),
-            "exists": log.is_file(), "text": text}
+            "exists": log.is_file(), "text": text, "stderr_text": err_text}
+
+
+def run_results(paths: Paths, run_id: str) -> dict:
+    """Return structured evaluation metrics, lightweight analysis summaries, and output file listing."""
+    store = StateStore(paths)
+    try:
+        run = store.get_run(run_id)
+    finally:
+        store.close()
+    if run is None:
+        raise FileNotFoundError(f"Run {run_id} not found")
+    from rexp.server import lab_files
+    if lab_files.required(paths, run):
+        return lab_files.call(paths, run, "results")
+    return lab_files.collect_run_results(paths.run_dir(run["project"], run["version"], run_id), run)
+
+
+def run_read_file(paths: Paths, run_id: str, rel_path: str, *, max_bytes: int = 262144) -> dict:
+    """Safely read a text/JSON output file inside a run directory."""
+    store = StateStore(paths)
+    try:
+        run = store.get_run(run_id)
+    finally:
+        store.close()
+    if run is None:
+        raise FileNotFoundError(f"Run {run_id} not found")
+    from rexp.server import lab_files
+    if lab_files.required(paths, run):
+        return lab_files.call(paths, run, "read_file", path=rel_path, max_bytes=max_bytes)
+    return lab_files.read_run_text_file(
+        paths.run_dir(run["project"], run["version"], run_id),
+        run,
+        rel_path,
+        max_bytes=max_bytes,
+    )
 
 
 def ensure_environment_unused(paths: Paths, name: str) -> None:

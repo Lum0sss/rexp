@@ -52,6 +52,28 @@ def storage_remove(name: str):
     output(remove_shared_root(paths(), name))
 
 
+@api_app.command('env-add')
+def api_env_add(
+    name: str,
+    python: str = typer.Option(..., '--python'),
+    description: str = typer.Option('', '--description'),
+):
+    """Register a lab-wide shared experiment environment on this node (readable by all members)."""
+    from rexp.server.lab import register_shared_environment
+    output(register_shared_environment(paths(), name, python, description=description))
+
+
+@api_app.command('env-promote')
+def api_env_promote(
+    source_name: str,
+    name: str = typer.Option(None, '--name', help='Target shared name (defaults to stripping u<UID>_).'),
+    description: str = typer.Option(None, '--description'),
+):
+    """Promote a member environment (e.g. u1000_llada) to a shared node environment."""
+    from rexp.server.lab import promote_environment
+    output(promote_environment(paths(), source_name, shared_name=name, description=description))
+
+
 def socket_path():
     import os
     from rexp.core.machine import load_machine_config
@@ -138,6 +160,13 @@ def logs(run_id: str, lines: int = 100):
     """Read logs for one of your runs."""
     from rexp.server.lab_client import request
     output(request(socket_path(),'logs',run_id=run_id,lines=lines))
+
+
+@lab_app.command('results')
+def lab_results(run_id: str):
+    """Read structured evaluation metrics, analysis summaries, and output files for one of your runs."""
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'results', run_id=run_id))
 
 
 @lab_app.command('evaluate')

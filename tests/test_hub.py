@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import sys
 import tempfile
 import threading
 import time
@@ -526,3 +527,68 @@ class CentralHubTests(unittest.TestCase):
             with self.assertRaises(HubClientError) as err:
                 member.submit("auto", str(proj), str(h100_cfg))
             self.assertEqual(err.exception.status, 422)
+
+    def test_hub_results_read_file_and_remote_evaluate_analyze(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+
+        proj = Path(self.temp.name) / "eval_proj"
+        (proj / "experiment").mkdir(parents=True)
+        (proj / "evaluation").mkdir(parents=True)
+        (proj / "analysis").mkdir(parents=True)
+        (proj / "configs").mkdir(parents=True)
+        (proj / "experiment" / "experiment.py").write_text("class Experiment:\n    pass\n", encoding="utf-8")
+        (proj / "evaluation" / "acc.py").write_text(
+            "def evaluate(run_dir):\n    return {'acc': 0.9}\n",
+            encoding="utf-8",
+        )
+        (proj / "analysis" / "report.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "def analyze(run_dir):\n"
+            "    out = {'ok': True}\n"
+            "    (Path(run_dir) / 'analysis' / 'summary.json').write_text(json.dumps(out))\n"
+            "    return out\n",
+            encoding="utf-8",
+        )
+        cfg_file = proj / "configs" / "smoke.yaml"
+        cfg_file.write_text(
+            CONFIG + "  evaluation:\n    - acc\n  analysis:\n    - report\n",
+            encoding="utf-8",
+        )
+
+        rec = member.submit("gpu-node-a", str(proj), str(cfg_file))
+        run_id = rec["run_id"]
+        # Calling evaluate before the run has executed returns a clear 400 error (not 500).
+        with self.assertRaises(HubClientError) as pre_err:
+            member.node_evaluate("gpu-node-a", run_id)
+        self.assertEqual(pre_err.exception.status, 400)
+
+        store = StateStore(self.node_a["paths"])
+        try:
+            store.update_run(run_id, status="COMPLETED", python_executable=sys.executable)
+        finally:
+            store.close()
+
+        eval_res = member.node_evaluate("gpu-node-a", run_id)
+        self.assertEqual(eval_res["acc"]["acc"], 0.9)
+        ana_res = member.node_analyze("gpu-node-a", run_id)
+        self.assertTrue(ana_res["report"]["ok"])
+
+        results = member.node_run_results("gpu-node-a", run_id)
+        self.assertEqual(results["evaluation_results"]["acc"]["acc"], 0.9)
+        self.assertTrue(results["analysis_summaries"]["analysis/summary.json"]["ok"])
+
+        metrics_file = member.node_read_file("gpu-node-a", run_id, "evaluation/metrics.json")
+        self.assertIn("0.9", metrics_file["text"])
+
+        # Foreign user cannot trigger evaluate/analyze on someone else's run.
+        other_run = self._submit_run(self.node_a, self.uid + 100, "otheruser")
+        with self.assertRaises(HubClientError) as err:
+            member.node_evaluate("gpu-node-a", other_run["run_id"])
+        self.assertEqual(err.exception.status, 403)

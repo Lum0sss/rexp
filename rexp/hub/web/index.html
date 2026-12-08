@@ -900,6 +900,7 @@
               <button class="btn btn-sm" onclick="openRunDetail('${esc(nodeId)}','${esc(runId)}')">刷新详情与日志</button>
             </div>
             <div class="code-box">${esc(logData.text || '（暂无日志输出）')}</div>
+            ${logData.stderr_text ? `<div style="margin-top:10px;"><div class="section-title">标准错误输出 (runner.err)</div><div class="code-box" style="border:1px solid #fecaca;">${esc(logData.stderr_text)}</div></div>` : ''}
           </div>
           <details>
             <summary>查看完整配置快照 (config_snapshot)</summary>

@@ -13,7 +13,7 @@ from rexp.hub.store import HubStore, verify_password
 ADMIN_SESSION_TTL_SECONDS = 1800.0   # 30 minutes; never auto-extended by polling
 MEMBER_SESSION_TTL_SECONDS = 86400.0  # 24 hours
 
-_MEMBER_ALLOWED_ACTIONS = {"pause", "resume", "cancel", "clean", "retry"}
+_MEMBER_ALLOWED_ACTIONS = {"pause", "resume", "cancel", "clean", "retry", "evaluate", "analyze"}
 _ADMIN_ONLY_ACTIONS = {"priority", "expedite"}
 
 

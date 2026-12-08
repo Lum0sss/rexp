@@ -743,10 +743,23 @@ class Scheduler:
                         finished_at=now_iso(),
                     )
                 else:
+                    from rexp.server import lab_files
+                    run_dir = self.paths.run_dir(run["project"], run["version"], run["run_id"])
+                    try:
+                        tail = (
+                            lab_files.call(self.paths, cur, "failure_tail")
+                            if lab_files.required(self.paths, cur)
+                            else lab_files.extract_failure_summary(run_dir)
+                        )
+                    except Exception:
+                        tail = ""
+                    msg = f"runner process exited unexpectedly (pid {run.get('pid')})"
+                    if tail:
+                        msg = f"{msg}: {tail}"
                     self.store.update_run(
                         run["run_id"],
                         status=ExperimentStatus.FAILED.value,
-                        error_message=f"runner process exited unexpectedly (pid {run.get('pid')})",
+                        error_message=msg,
                         finished_at=now_iso(),
                     )
 

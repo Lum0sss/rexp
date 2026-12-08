@@ -69,7 +69,7 @@ class NodeApi:
                     'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
                     'storage': lab.storage_info(paths),
                     'environments': lab.environments_summary(paths),
-                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary']}
+                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary','run-results','remote-evaluate-analyze','shared-environments']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             if not owner:
@@ -140,12 +140,20 @@ class NodeApi:
                     return services.clean_run(paths, run_id, confirm=False)
                 if parts[4] == 'logs':
                     return services.run_logs(paths, run_id, number('lines', 100))
+                if parts[4] == 'results':
+                    return services.run_results(paths, run_id)
+                if parts[4] == 'file':
+                    return services.run_read_file(paths, run_id, query.get('path', ''), max_bytes=number('max_bytes', 262144))
             if len(parts) == 6 and parts[4] == 'actions' and method == 'POST':
                 if parts[5] == 'expedite':
                     confirmation = body.get('confirmation')
                     if not isinstance(confirmation, dict):
                         raise ValueError('Confirm a priority plan first')
                     return lab_queue.priority_run(paths, run_id, confirmation)
+                if parts[5] == 'evaluate':
+                    return services.eval_run(paths, run_id, body.get('script'))
+                if parts[5] == 'analyze':
+                    return services.analyze_run(paths, run_id, body.get('script'))
                 return lab.manage_run(paths, run_id, parts[5], body)
         if len(parts) >= 4 and parts[:3] == ['api','v1','tune']:
             run_id = parts[3]
@@ -222,7 +230,7 @@ def make_server(paths, host='127.0.0.1', port=8787, *, scheduler_controller=None
                 self.respond(403, {'error':'Operation not permitted'})
             except FileNotFoundError:
                 self.respond(404, {'error':'Run or resource not found'})
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, RuntimeError) as exc:
                 self.respond(400, {'error':str(exc)})
             except Exception:
                 self.respond(500, {'error':'Node operation failed; inspect the node service log'})

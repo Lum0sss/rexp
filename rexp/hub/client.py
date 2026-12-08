@@ -190,6 +190,24 @@ class HubClient:
     def node_logs(self, node_id: str, run_id: str, *, lines: int = 100) -> dict:
         return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/logs", query={"lines": lines})
 
+    def node_run_results(self, node_id: str, run_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/results")
+
+    def node_read_file(self, node_id: str, run_id: str, rel_path: str, *, max_bytes: int = 262144) -> dict:
+        return self.request(
+            "GET",
+            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/file",
+            query={"path": rel_path, "max_bytes": max_bytes},
+        )
+
+    def node_evaluate(self, node_id: str, run_id: str, *, script: str | None = None) -> dict:
+        body = {"script": script} if script else {}
+        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/evaluate", body=body)
+
+    def node_analyze(self, node_id: str, run_id: str, *, script: str | None = None) -> dict:
+        body = {"script": script} if script else {}
+        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/analyze", body=body)
+
     def node_run_action(self, node_id: str, run_id: str, action: str, *, confirm: bool = False) -> dict:
         body = {"confirmRunId": run_id} if (action in ("cancel", "clean") and confirm) else {}
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/{action}", body=body)

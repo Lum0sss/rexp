@@ -342,6 +342,54 @@ def remote_logs(
     _out(HubClient(base_url=url).node_logs(node_id, run_id, lines=lines))
 
 
+@hub_app.command("results")
+def remote_results(node_id: str, run_id: str, url: str = typer.Option(None, "--url")):
+    """Read evaluation metrics, analysis summaries, and output file listing for a run via Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_run_results(node_id, run_id))
+
+
+@hub_app.command("read-file")
+def remote_read_file(
+    node_id: str,
+    run_id: str,
+    path: str = typer.Argument(..., help="Relative path inside the run directory, e.g. analysis/summary.md"),
+    max_bytes: int = typer.Option(262144, "--max-bytes"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Read a text/JSON output file inside a run directory via Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_read_file(node_id, run_id, path, max_bytes=max_bytes))
+
+
+@hub_app.command("evaluate")
+def remote_evaluate(
+    node_id: str,
+    run_id: str,
+    script: str = typer.Option(None, "--script"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Trigger evaluation script(s) for a run on a node via Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_evaluate(node_id, run_id, script=script))
+
+
+@hub_app.command("analyze")
+def remote_analyze(
+    node_id: str,
+    run_id: str,
+    script: str = typer.Option(None, "--script"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Trigger analysis script(s) for a run on a node via Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_analyze(node_id, run_id, script=script))
+
+
 @hub_app.command("priority")
 def remote_priority(
     node_id: str,

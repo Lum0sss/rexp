@@ -61,8 +61,28 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
 
     @mcp.tool()
     def run_logs(node_id: str, run_id: str, lines: int = 100) -> dict:
-        """Read tail logs of an experiment on a specific node."""
+        """Read tail logs (experiment.log and runner.err) of an experiment on a specific node."""
         return _client().node_logs(node_id, run_id, lines=lines)
+
+    @mcp.tool()
+    def run_results(node_id: str, run_id: str) -> dict:
+        """Read structured evaluation metrics, inline analysis summaries, and output file listing for a run."""
+        return _client().node_run_results(node_id, run_id)
+
+    @mcp.tool()
+    def run_read_file(node_id: str, run_id: str, path: str, max_bytes: int = 262144) -> dict:
+        """Read a specific text/JSON file inside a run directory (e.g. 'evaluation/metrics.json', 'analysis/summary.md')."""
+        return _client().node_read_file(node_id, run_id, path, max_bytes=max_bytes)
+
+    @mcp.tool()
+    def run_evaluate(node_id: str, run_id: str, script: Optional[str] = None) -> dict:
+        """Run evaluation script(s) for one of your runs on the target node."""
+        return _client().node_evaluate(node_id, run_id, script=script)
+
+    @mcp.tool()
+    def run_analyze(node_id: str, run_id: str, script: Optional[str] = None) -> dict:
+        """Run analysis script(s) for one of your runs on the target node."""
+        return _client().node_analyze(node_id, run_id, script=script)
 
     @mcp.tool()
     def preview_placement(
