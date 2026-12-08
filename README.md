@@ -64,12 +64,16 @@ REXP Lab 采用 **「中央控制面（Hub）+ 算力节点自治（Node Agent�
 
 ## 快速上手
 
-### 1. 安装包
+### 1. 安装（源码 / Git）
+
+> 当前实验室版暂未发布到 PyPI，请直接从仓库源码安装（避免误装旧单人版包）。
 
 ```bash
-pip install rexprun
-# 或从源码开发安装
+git clone https://github.com/Lum0sss/rexp.git
+cd rexp
 pip install -e .
+# 或直接一步安装：
+# pip install git+https://github.com/Lum0sss/rexp.git
 ```
 
 ### 2. 部署 Central Hub（任意一台轻量 Linux 机或 WSL）
