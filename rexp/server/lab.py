@@ -636,7 +636,7 @@ class EmbeddedSchedulerController:
                 self._store = None
                 self._scheduler = None
             state = services.scheduler_info(self.paths)
-            if state['alive']:
+            if state['alive'] and state.get('status') != 'OFF':
                 return state
             store = StateStore(self.paths)
             scheduler = Scheduler(self.paths, store, resume_interrupted=True)

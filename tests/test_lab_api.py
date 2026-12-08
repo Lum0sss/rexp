@@ -385,6 +385,19 @@ proxy.update_run(sys.argv[2],progress=3)
             self.assertFalse(final['alive'])
             self.assertIsNone(final['pid'])
             self.assertEqual(final['status'], 'OFF')
+
+            # Restarting the embedded scheduler after a clean stop must actually start a new thread.
+            restarted = api.dispatch('POST', '/api/v1/scheduler', {}, {'action': 'start'})
+            self.assertEqual(restarted['mode'], 'embedded')
+            self.assertEqual(restarted['requested'], 'start')
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                state2 = api.dispatch('GET', '/api/v1/scheduler', {}, {})
+                if state2['alive'] and state2.get('embedded'):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(state2['alive'])
+            self.assertTrue(state2['embedded'])
         finally:
             controller.shutdown(timeout=10.0)
 
