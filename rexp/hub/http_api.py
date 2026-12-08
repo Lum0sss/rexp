@@ -27,6 +27,15 @@ class HubApi:
         if pathname == "/api/v1/hub/auth/logout" and method == "POST":
             return self.service.logout(token)
 
+        if pathname == "/api/v1/hub/nodes/join" and method == "POST":
+            return self.service.join_node(
+                join_token=str(body.get("join_token", "")),
+                api_url=str(body.get("api_url", "")),
+                node_token=str(body.get("token", "")),
+                node_id=body.get("node_id"),
+                description=str(body.get("description", "")),
+            )
+
         session = self.service.authenticate(token)
 
         if pathname == "/api/v1/hub/auth/me" and method == "GET":
@@ -35,6 +44,15 @@ class HubApi:
         if pathname == "/api/v1/hub/overview" and method == "GET":
             include_res = query.get("resources", "1") != "0"
             return self.service.cluster_overview(session, include_resources=include_res)
+
+        if pathname == "/api/v1/hub/join-tokens" and method == "POST":
+            return self.service.create_join_token(
+                session,
+                hub_url=body.get("hub_url"),
+                ttl_seconds=float(body.get("ttl_seconds", 900.0)),
+                node_id_hint=body.get("node_id"),
+                description=str(body.get("description", "")),
+            )
 
         if pathname == "/api/v1/hub/nodes":
             if method == "GET":

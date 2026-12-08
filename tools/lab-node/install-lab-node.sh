@@ -17,6 +17,9 @@ tls_key=""
 allow_http=0
 start_scheduler=0
 enable_boot=0
+join_url=""
+join_token=""
+description=""
 declare -a shared_roots=()
 
 usage() {
@@ -37,6 +40,9 @@ Options:
   --enable-boot               Enable systemd unit on boot (opt-in; default OFF)
   --shared-root NAME=/PATH    Register a NAS/shared storage root (repeatable)
   --package SPEC_OR_WHEEL     PyPI package spec or local wheel path (default: rexprun)
+  --join HUB_URL              Auto-register this node with a Central Hub after startup
+  --join-token TOKEN          One-time join token issued by the Central Hub
+  --description TEXT          Optional human-readable node description for the Hub
   -h, --help                  Show this help message
 EOF
 }
@@ -56,6 +62,9 @@ while [[ $# -gt 0 ]]; do
     --enable-boot) enable_boot=1; shift ;;
     --shared-root) shared_roots+=("$2"); shift 2 ;;
     --package) package_spec="$2"; shift 2 ;;
+    --join) join_url="$2"; shift 2 ;;
+    --join-token) join_token="$2"; shift 2 ;;
+    --description) description="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -94,6 +103,9 @@ fi
 
 if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
   [[ -f "$tls_cert" && -f "$tls_key" ]] || { echo "Both --tls-cert and --tls-key must exist." >&2; exit 1; }
+fi
+if [[ -n "$join_url" || -n "$join_token" ]]; then
+  [[ -n "$join_url" && -n "$join_token" ]] || { echo "Provide both --join and --join-token together." >&2; exit 1; }
 fi
 
 install -d -m 0755 "$runtime"
@@ -198,8 +210,31 @@ else:
 PY
 
 echo ""
+if [[ -n "$join_url" ]]; then
+  api_advertised="${scheme}://${probe_host}:${port}"
+  "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${join_url%/}/api/v1/hub/nodes/join" "$join_token" "$api_advertised" "$node_id" "$description" <<'PY'
+import json, ssl, sys
+from urllib.request import Request, urlopen
+
+reg_path, endpoint, jtok, api_url, node_id, desc = sys.argv[1:7]
+reg = json.load(open(reg_path))
+payload = json.dumps({
+    "join_token": jtok,
+    "api_url": api_url,
+    "token": reg["token"],
+    "node_id": node_id,
+    "description": desc,
+}).encode("utf-8")
+req = Request(endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+ctx = ssl._create_unverified_context() if endpoint.startswith("https://") else None
+with urlopen(req, timeout=15, context=ctx) as resp:
+    joined = json.load(resp)
+print("Registered with Central Hub:", joined.get("node_id"), "->", joined.get("api_url"))
+PY
+fi
+
 echo "Onboarding complete for node '${node_id}'."
 echo "  Service:       systemctl status ${service}"
 echo "  Member socket: ${socket_path}"
 echo "  Member CLI:    ${runtime}/runtime/bin/rexp lab connect --socket ${socket_path}"
-echo "  Registration:  ${data}/.platform/node-registration.json (root-only; register in Central Hub)"
+echo "  Registration:  ${data}/.platform/node-registration.json (root-only)"

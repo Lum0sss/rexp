@@ -253,3 +253,31 @@ def remote_scheduler(
     from rexp.hub.client import HubClient
 
     _out(HubClient(base_url=url).scheduler(node_id, action, confirm_node_id=confirm_node_id))
+
+
+@hub_app.command("join-token")
+def join_token(
+    url: str = typer.Option(None, "--url", help="Remote Hub URL (or use local --dir when run on Hub host)."),
+    hub_dir: str = typer.Option(None, "--dir"),
+    node_id: str = typer.Option(None, "--node-id", help="Optional suggested node ID."),
+    description: str = typer.Option("", "--description"),
+    ttl: int = typer.Option(900, "--ttl", help="Token lifetime in seconds (default 900s = 15 min)."),
+):
+    """Generate a one-time onboarding token and copy-paste command for a new compute node."""
+    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
+        try:
+            from rexp.hub.client import HubClient
+
+            _out(HubClient(base_url=url).create_join_token(node_id=node_id, description=description, ttl_seconds=ttl))
+            return
+        except ValueError:
+            if url:
+                raise
+    from rexp.hub.service import HubService
+    from rexp.hub.store import HubStore
+
+    store = HubStore(_hub_dir(hub_dir))
+    try:
+        _out(HubService(store).create_join_token(None, hub_url=url, ttl_seconds=ttl, node_id_hint=node_id, description=description))
+    finally:
+        store.close()

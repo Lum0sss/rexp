@@ -261,3 +261,42 @@ class CentralHubTests(unittest.TestCase):
             with self.assertRaises(HubClientError) as err:
                 saved.me()
             self.assertEqual(err.exception.status, 401)
+
+    def test_one_time_join_token_onboarding_and_replay_rejection(self):
+        admin_tok = self._http("POST", "/api/v1/hub/auth/login", body={"username": "labadmin", "password": "admin-secret"})["token"]
+        member_tok = self._http("POST", "/api/v1/hub/auth/login", body={"username": self.username, "password": "member-secret"})["token"]
+
+        # Member cannot mint a join token.
+        with self.assertRaises(HTTPError) as err:
+            self._http("POST", "/api/v1/hub/join-tokens", token=member_tok, body={"hub_url": self.hub_url})
+        self.assertEqual(err.exception.code, 403)
+
+        # Admin mints a join token and receives a ready-to-copy command + UI steps.
+        issued = self._http("POST", "/api/v1/hub/join-tokens", token=admin_tok, body={
+            "hub_url": self.hub_url,
+            "node_id": "gpu-node-b",
+            "description": "auto-joined server",
+            "ttl_seconds": 600,
+        })
+        self.assertIn("--join-token", issued["command"])
+        self.assertIn(issued["join_token"], issued["command"])
+        self.assertGreaterEqual(len(issued["steps"]), 3)
+
+        # New node calls back without an admin session using only the one-time join token.
+        joined = self._http("POST", "/api/v1/hub/nodes/join", body={
+            "join_token": issued["join_token"],
+            "api_url": self.node_b["url"],
+            "token": self.node_b["token"],
+        })
+        self.assertEqual(joined["node_id"], "gpu-node-b")
+        self.assertEqual(joined["description"], "auto-joined server")
+        self.assertNotIn("token", joined)
+
+        # Replaying the consumed join token must fail with 401.
+        with self.assertRaises(HTTPError) as err:
+            self._http("POST", "/api/v1/hub/nodes/join", body={
+                "join_token": issued["join_token"],
+                "api_url": self.node_a["url"],
+                "token": self.node_a["token"],
+            })
+        self.assertEqual(err.exception.code, 401)

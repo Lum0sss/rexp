@@ -132,6 +132,18 @@ class HubClient:
             body["node_id"] = node_id
         return self.request("POST", "/api/v1/hub/nodes", body=body)
 
+    def create_join_token(
+        self,
+        *,
+        node_id: str | None = None,
+        description: str = "",
+        ttl_seconds: float = 900.0,
+    ) -> dict:
+        body: dict = {"hub_url": self.base_url, "description": description, "ttl_seconds": ttl_seconds}
+        if node_id:
+            body["node_id"] = node_id
+        return self.request("POST", "/api/v1/hub/join-tokens", body=body)
+
     def node_runs(self, node_id: str, *, page: int = 1, page_size: int = 30, status: str = "all", search: str = "") -> dict:
         return self.request(
             "GET",

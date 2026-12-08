@@ -155,6 +155,101 @@ class HubService:
     def list_nodes(self) -> dict:
         return {"nodes": self.store.list_nodes(include_secret=False)}
 
+    def create_join_token(
+        self,
+        session: dict | None,
+        *,
+        hub_url: str | None = None,
+        ttl_seconds: float = 900.0,
+        node_id_hint: str | None = None,
+        description: str = "",
+    ) -> dict:
+        if session is not None:
+            self._require_admin(session)
+            actor = session["username"]
+            role = session["role"]
+        else:
+            actor = "hub-cli"
+            role = "admin"
+        record = self.store.create_join_token(
+            created_by=actor,
+            ttl_seconds=ttl_seconds,
+            node_id_hint=node_id_hint,
+            description=description,
+        )
+        resolved_hub = (hub_url or "http://<HUB_HOST>:8800").rstrip("/")
+        cmd_parts = [
+            "sudo bash install-lab-node.sh",
+            f"--join {resolved_hub}",
+            f"--join-token {record['join_token']}",
+            "--host <NODE_IP> --port 8787 --allow-http",
+        ]
+        if node_id_hint:
+            cmd_parts.append(f"--node-id {node_id_hint}")
+        if description:
+            cmd_parts.append(f"--description \"{description}\"")
+        command = " ".join(cmd_parts)
+        self.store.record_audit(
+            actor=actor,
+            role=role,
+            action="node.join_token.create",
+            target_node=node_id_hint,
+            detail={"ttl_seconds": record["ttl_seconds"]},
+        )
+        return {
+            **record,
+            "hub_url": resolved_hub,
+            "command": command,
+            "steps": [
+                "1. 在新算力服务器上准备安装脚本 install-lab-node.sh（并确认驱动、python3-venv 与 NAS 挂载就绪）。",
+                "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP（如有 NAS 挂载可追加 --shared-root nas=/mnt/nas）。",
+                "3. 在新服务器上以 root 执行该命令，脚本会自动安装隔离运行环境、启动单守护进程并主动向 Hub 完成注册。",
+                "4. 回到 Hub（或 Web UI）刷新节点列表，确认新节点在线后按需开启该节点调度器。",
+            ],
+        }
+
+    def join_node(
+        self,
+        *,
+        join_token: str,
+        api_url: str,
+        node_token: str,
+        node_id: str | None = None,
+        description: str = "",
+    ) -> dict:
+        pending = self.store.peek_join_token(join_token)
+        if not pending:
+            raise HubError(401, "Join token is invalid, expired, or already used")
+        if not api_url or not node_token:
+            raise HubError(400, "Both api_url and token are required")
+        try:
+            info = probe_node(api_url, node_token, verify_tls=self.verify_tls)
+        except NodeClientError as exc:
+            raise HubError(exc.status, f"Hub could not verify new node at {api_url}: {exc.message}") from exc
+        resolved_id = node_id or pending.get("node_id_hint") or info.get("node_id")
+        if not resolved_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", resolved_id):
+            raise HubError(400, "Invalid node_id")
+        consumed = self.store.consume_join_token(join_token, resolved_id)
+        if not consumed:
+            raise HubError(401, "Join token was already used or expired")
+        final_desc = description or consumed.get("description") or ""
+        record = self.store.upsert_node(
+            node_id=resolved_id,
+            api_url=api_url,
+            node_instance_id=info["node_instance_id"],
+            token=node_token,
+            description=final_desc,
+            info=info,
+        )
+        self.store.record_audit(
+            actor=consumed["created_by"],
+            role="admin",
+            action="node.join",
+            target_node=resolved_id,
+            detail={"api_url": api_url, "node_instance_id": info["node_instance_id"]},
+        )
+        return record
+
     # ---------------- cluster overview ---------------------------------
     def _poll_one_node(self, node: dict, *, actor: str, include_resources: bool) -> dict:
         base = {

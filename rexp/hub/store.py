@@ -115,6 +115,16 @@ class HubStore:
                     target_run TEXT,
                     detail TEXT
                 );
+                CREATE TABLE IF NOT EXISTS join_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    created_by TEXT NOT NULL,
+                    node_id_hint TEXT,
+                    description TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    used_at TEXT,
+                    used_by_node TEXT
+                );
                 """
             )
             self._conn.commit()
@@ -319,6 +329,70 @@ class HubStore:
         with self._lock:
             self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=?", (username,))
             self._conn.commit()
+
+    # ---------------- join tokens (one-time node onboarding) -----------
+    def create_join_token(
+        self,
+        *,
+        created_by: str,
+        ttl_seconds: float = 900.0,
+        node_id_hint: str | None = None,
+        description: str = "",
+    ) -> dict:
+        ttl = max(60.0, min(86400.0, float(ttl_seconds)))
+        token = secrets.token_urlsafe(32)
+        now = now_iso()
+        expires_at = time.time() + ttl
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO join_tokens(token_hash, created_by, node_id_hint, description, created_at, expires_at)
+                VALUES(?, ?, ?, ?, ?, ?)
+                """,
+                (_token_digest(token), created_by, node_id_hint, description, now, expires_at),
+            )
+            self._conn.commit()
+        return {
+            "join_token": token,
+            "created_by": created_by,
+            "node_id_hint": node_id_hint,
+            "description": description,
+            "expires_at": expires_at,
+            "ttl_seconds": ttl,
+        }
+
+    def peek_join_token(self, token: str) -> dict | None:
+        if not token:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT created_by, node_id_hint, description, expires_at, used_at FROM join_tokens WHERE token_hash=?",
+                (_token_digest(token),),
+            ).fetchone()
+        if not row or row["used_at"] is not None or time.time() >= row["expires_at"]:
+            return None
+        return dict(row)
+
+    def consume_join_token(self, token: str, used_by_node: str) -> dict | None:
+        if not token:
+            return None
+        digest = _token_digest(token)
+        now = now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT created_by, node_id_hint, description, expires_at, used_at FROM join_tokens WHERE token_hash=?",
+                (digest,),
+            ).fetchone()
+            if not row or row["used_at"] is not None or time.time() >= row["expires_at"]:
+                return None
+            cur = self._conn.execute(
+                "UPDATE join_tokens SET used_at=?, used_by_node=? WHERE token_hash=? AND used_at IS NULL",
+                (now, used_by_node, digest),
+            )
+            self._conn.commit()
+            if cur.rowcount != 1:
+                return None
+        return dict(row)
 
     # ---------------- audit --------------------------------------------
     def record_audit(
