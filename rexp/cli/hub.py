@@ -229,6 +229,61 @@ def remote_resources(node_id: str, url: str = typer.Option(None, "--url")):
     _out(HubClient(base_url=url).node_resources(node_id))
 
 
+@hub_app.command("assets")
+def remote_assets(node_id: str, url: str = typer.Option(None, "--url")):
+    """List platform-managed models, datasets, and NAS shared roots on a node via the Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_assets(node_id))
+
+
+@hub_app.command("submit")
+def remote_submit(
+    node_id: str,
+    project_dir: str = typer.Option(..., "--project-dir"),
+    config: str = typer.Option(..., "--config"),
+    version: str = typer.Option("v1", "--version"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Submit an experiment directly to a registered node via the Central Hub (no SSH required)."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).submit(node_id, project_dir, config, version=version))
+
+
+@hub_app.command("run")
+def remote_run(
+    node_id: str,
+    run_id: str,
+    action: str = typer.Option(None, "--action", help="Optional: pause | resume | cancel | clean | retry"),
+    yes: bool = typer.Option(False, "--yes", help="Confirm cancel/clean without interactive prompt."),
+    url: str = typer.Option(None, "--url"),
+):
+    """Inspect or manage a run on a node via the Central Hub."""
+    from rexp.hub.client import HubClient
+
+    client = HubClient(base_url=url)
+    if not action:
+        _out(client.node_run(node_id, run_id))
+        return
+    if action in ("cancel", "clean") and not yes:
+        typer.confirm(f"{action} {node_id}/{run_id}?", abort=True)
+    _out(client.node_run_action(node_id, run_id, action, confirm=action in ("cancel", "clean")))
+
+
+@hub_app.command("logs")
+def remote_logs(
+    node_id: str,
+    run_id: str,
+    lines: int = 100,
+    url: str = typer.Option(None, "--url"),
+):
+    """Read tail logs of a run on a node via the Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_logs(node_id, run_id, lines=lines))
+
+
 @hub_app.command("priority")
 def remote_priority(
     node_id: str,

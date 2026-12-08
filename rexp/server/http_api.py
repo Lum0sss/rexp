@@ -68,7 +68,7 @@ class NodeApi:
                     'scheduler_authority': 'node',
                     'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
                     'storage': lab.storage_info(paths),
-                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly']}
+                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             if not owner:
@@ -86,6 +86,19 @@ class NodeApi:
                 'datasets': services.list_datasets(paths),
                 'storage': lab.storage_info(paths),
             }
+        if pathname == '/api/v1/submit' and method == 'POST':
+            import pwd
+            uid = body.get('owner_uid')
+            name = body.get('owner_name')
+            if type(uid) is not int or uid < 0 or not isinstance(name, str) or not name:
+                raise ValueError('Both owner_uid and owner_name are required for remote submit')
+            try:
+                user = pwd.getpwuid(uid)
+            except KeyError as exc:
+                raise ValueError('System account UID does not exist on this node') from exc
+            if user.pw_name != name:
+                raise ApiError(403, 'Submitted owner_uid and owner_name do not match this node')
+            return lab.submit_sources(paths, uid, body)
         if pathname == '/api/v1/accounts/resolve' and method == 'GET':
             return lab.account(query.get('username', ''))
         if pathname in ('/api/v1/runs', '/api/v1/queue') and method == 'GET':
@@ -191,7 +204,8 @@ def make_server(paths, host='127.0.0.1', port=8787, *, scheduler_controller=None
                 body = {}
                 if self.command == 'POST':
                     size = int(self.headers.get('Content-Length','0'))
-                    if self.headers.get('Transfer-Encoding') or not 0 <= size <= 32768:
+                    max_size = 24 * 1024 * 1024 if unquote(parsed.path) == '/api/v1/submit' else 32768
+                    if self.headers.get('Transfer-Encoding') or not 0 <= size <= max_size:
                         raise ValueError('Invalid request size')
                     body = json.loads(self.rfile.read(size) or b'{}')
                     if not isinstance(body, dict):

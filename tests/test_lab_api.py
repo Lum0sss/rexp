@@ -382,6 +382,9 @@ proxy.update_run(sys.argv[2],progress=3)
             controller.shutdown(timeout=10.0)
             final = api.dispatch('GET', '/api/v1/scheduler', {}, {})
             self.assertFalse(final['embedded'])
+            self.assertFalse(final['alive'])
+            self.assertIsNone(final['pid'])
+            self.assertEqual(final['status'], 'OFF')
         finally:
             controller.shutdown(timeout=10.0)
 

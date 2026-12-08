@@ -140,7 +140,9 @@ def make_hub_server(
                 body = {}
                 if self.command == "POST":
                     size = int(self.headers.get("Content-Length", "0"))
-                    if self.headers.get("Transfer-Encoding") or not 0 <= size <= 65536:
+                    clean_path = unquote(parsed.path)
+                    max_size = 24 * 1024 * 1024 if clean_path.endswith("/submit") else 65536
+                    if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
                         raise ValueError("Invalid request size")
                     body = json.loads(self.rfile.read(size) or b"{}")
                     if not isinstance(body, dict):

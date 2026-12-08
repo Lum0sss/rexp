@@ -35,7 +35,7 @@ def request(socket_path, operation, **parameters):
     return result.get('data')
 
 
-def submit(socket_path, project_dir, config_file, *, version='v1'):
+def pack_project_sources(project_dir, config_file, *, version='v1') -> dict:
     directory = Path(project_dir).expanduser().resolve()
     files = {}
     total = 0
@@ -53,8 +53,17 @@ def submit(socket_path, project_dir, config_file, *, version='v1'):
             if total > 16 * 1024 * 1024:
                 raise ValueError('Source snapshot exceeds 16 MiB; keep datasets outside project sources')
             files[relative.as_posix()] = base64.b64encode(blob).decode()
-    return request(socket_path, 'submit', project=directory.name, version=version, files=files,
-                   config=Path(config_file).expanduser().read_text(encoding='utf-8'))
+    return {
+        'project': directory.name,
+        'version': version,
+        'files': files,
+        'config': Path(config_file).expanduser().read_text(encoding='utf-8'),
+    }
+
+
+def submit(socket_path, project_dir, config_file, *, version='v1'):
+    payload = pack_project_sources(project_dir, config_file, version=version)
+    return request(socket_path, 'submit', **payload)
 
 
 class WorkerStore:

@@ -300,3 +300,43 @@ class CentralHubTests(unittest.TestCase):
                 "token": self.node_a["token"],
             })
         self.assertEqual(err.exception.code, 401)
+
+    def test_remote_submit_run_logs_assets_and_maintenance_gate(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"], description="submit-target")
+
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+
+        proj = Path(self.temp.name) / "remote_proj"
+        (proj / "experiment").mkdir(parents=True)
+        (proj / "configs").mkdir(parents=True)
+        (proj / "experiment" / "experiment.py").write_text("class Experiment:\n    pass\n", encoding="utf-8")
+        cfg_file = proj / "configs" / "smoke.yaml"
+        cfg_file.write_text(CONFIG, encoding="utf-8")
+
+        # Submit directly via Hub without SSH!
+        rec = member.submit("gpu-node-a", str(proj), str(cfg_file), version="v2")
+        self.assertEqual(rec["project"], "remote_proj")
+        self.assertEqual(rec["version"], "v2")
+        self.assertEqual(rec["owner_uid"], self.uid)
+        self.assertEqual(rec["owner_name"], self.username)
+
+        # Inspect run, logs, assets, and cancel via HubClient.
+        detail = member.node_run("gpu-node-a", rec["run_id"])
+        self.assertEqual(detail["run_id"], rec["run_id"])
+        logs = member.node_logs("gpu-node-a", rec["run_id"], lines=20)
+        self.assertEqual(logs["run_id"], rec["run_id"])
+        assets = member.node_assets("gpu-node-a")
+        self.assertIn("storage", assets)
+        cancelled = member.node_run_action("gpu-node-a", rec["run_id"], "cancel", confirm=True)
+        self.assertEqual(cancelled["status"], "CANCELLED")
+
+        # Maintenance mode blocks new remote submissions with 503.
+        admin.request("POST", "/api/v1/hub/nodes/gpu-node-a/status", body={"status": "maintenance"})
+        with self.assertRaises(HubClientError) as err:
+            member.submit("gpu-node-a", str(proj), str(cfg_file))
+        self.assertEqual(err.exception.status, 503)

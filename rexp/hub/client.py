@@ -161,6 +161,25 @@ class HubClient:
     def node_resources(self, node_id: str) -> dict:
         return self.request("GET", f"/api/v1/hub/nodes/{node_id}/resources")
 
+    def node_assets(self, node_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/assets")
+
+    def node_run(self, node_id: str, run_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}")
+
+    def node_logs(self, node_id: str, run_id: str, *, lines: int = 100) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/logs", query={"lines": lines})
+
+    def node_run_action(self, node_id: str, run_id: str, action: str, *, confirm: bool = False) -> dict:
+        body = {"confirmRunId": run_id} if (action in ("cancel", "clean") and confirm) else {}
+        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/{action}", body=body)
+
+    def submit(self, node_id: str, project_dir: str, config_file: str, *, version: str = "v1") -> dict:
+        from rexp.server.lab_client import pack_project_sources
+
+        payload = pack_project_sources(project_dir, config_file, version=version)
+        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/submit", body=payload)
+
     def set_priority(self, node_id: str, run_id: str, priority: int) -> dict:
         return self.request(
             "POST",

@@ -684,10 +684,10 @@ def scheduler_info(paths: Paths) -> dict:
     finally:
         store.close()
     recorded = state.get("status") or "OFF"
-    alive = bool(state.get("scheduler_pid") and is_process_alive(state["scheduler_pid"]))
+    alive = bool(recorded != "OFF" and state.get("scheduler_pid") and is_process_alive(state["scheduler_pid"]))
     stale = recorded in {"RUNNING", "IDLE", "SCHEDULE_BLOCKED", "STOPPING"} and not alive
     return {"status": "OFF" if stale else recorded, "recorded_status": recorded,
-            "pid": state.get("scheduler_pid"), "alive": alive, "stale": stale,
+            "pid": state.get("scheduler_pid") if alive else None, "alive": alive, "stale": stale,
             "accepting_work": alive and recorded in {"RUNNING", "IDLE", "SCHEDULE_BLOCKED"}}
 
 

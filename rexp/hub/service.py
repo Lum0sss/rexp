@@ -432,6 +432,38 @@ class HubService:
                 raise HubError(exc.status, exc.message) from exc
 
         if method == "POST":
+            if parts == ["submit"]:
+                if node["status"] == "maintenance":
+                    raise HubError(503, f"Node {node_id!r} is in maintenance mode and not accepting new submissions")
+                # Always derive submitter UID/username from Hub session + node /accounts/resolve.
+                scope = self._resolve_member_scope(node, session["username"])
+                payload = {
+                    **{k: v for k, v in (body or {}).items() if k not in ("owner_uid", "owner_name")},
+                    **scope,
+                }
+                try:
+                    data, _ = request_node(
+                        api_url=node["api_url"],
+                        token=node["token"],
+                        method="POST",
+                        path=node_path,
+                        expected_instance_id=node["node_instance_id"],
+                        body=payload,
+                        actor=actor,
+                        timeout=60.0,
+                        verify_tls=self.verify_tls,
+                    )
+                except NodeClientError as exc:
+                    raise HubError(exc.status, exc.message) from exc
+                self.store.record_audit(
+                    actor=session["username"],
+                    role=session["role"],
+                    action="node.submit",
+                    target_node=node_id,
+                    target_run=data.get("run_id"),
+                    detail={"project": payload.get("project"), "version": payload.get("version", "v1")},
+                )
+                return data
             if parts == ["scheduler"]:
                 self._require_admin(session)
             elif len(parts) == 3 and parts[0] == "tune" and parts[2] == "policy":
