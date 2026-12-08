@@ -166,7 +166,7 @@ def write_run_provenance(paths, run: dict, node: Optional[dict] = None, env_info
         from rexp.server import lab_files
         if lab_files.required(paths,run):
             return lab_files.call(paths,run,'provenance',node=node,env_info=env_info)
-    meta_dir = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
+    meta_dir = paths.run_dir_for(run) / "metadata"
     meta_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(meta_dir / "config.yaml", run.get("config_snapshot") or "")
     prov = {

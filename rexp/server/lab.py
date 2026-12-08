@@ -76,9 +76,9 @@ def initialize(paths, socket_path, *, multi_user=False):
                 raise ValueError('Create a fresh lab root; existing private runs are not automatically reassigned')
         finally:
             store.close()
-        # Traverse only; each run is private and the control/DB directory stays 0700.
-        paths.root.chmod(0o711)
-        paths.runs_dir().chmod(0o711)
+        # Lab members can browse runs/<owner>/<project>/<version>/; control/DB stays 0700.
+        paths.root.chmod(0o755)
+        paths.runs_dir().chmod(0o755)
         paths.config_dir().chmod(0o755)
         paths.cache_dir().chmod(0o755)
         paths.internal_dir().chmod(0o700)
@@ -234,12 +234,22 @@ def execution_options(paths, run, env):
         env["REXP_ACCELERATOR_BACKEND"] = backend
     if not data['multi_user']:
         return {}
-    directory = paths.run_dir(run['project'], run['version'], run['run_id'])
-    for parent in (directory.parent.parent, directory.parent):
-        parent.chmod(0o711)
-    prepare_ownership(directory,user.pw_uid,user.pw_gid)
+    directory = paths.run_dir_for(run)
+    _ensure_run_ancestors_readable(paths, directory)
+    prepare_ownership(directory, user.pw_uid, user.pw_gid)
     groups = os.getgrouplist(user.pw_name, user.pw_gid)
     return {'user': user.pw_uid, 'group': user.pw_gid, 'extra_groups': groups, 'umask': 0o077}
+
+
+def _ensure_run_ancestors_readable(paths: Paths, directory: Path) -> None:
+    runs_root = paths.runs_dir().resolve()
+    cur = directory.parent
+    while cur != runs_root and cur.is_relative_to(runs_root):
+        try:
+            cur.chmod(0o755)
+        except OSError:
+            pass
+        cur = cur.parent
 
 
 def prepare_ownership(directory,uid,gid):
@@ -366,21 +376,21 @@ def submit_sources(paths, uid, value):
                     target = source / name
                     target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                     target.write_bytes(blob); target.chmod(0o444)
+                run_dir = paths.run_dir(project, version, run_id, owner_name=user.pw_name)
                 rec = {'run_id': run_id, 'project': project, 'version': version, 'owner_uid': uid,
-                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(paths.run_dir(project, version, run_id) / 'metadata' / 'source'),
+                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(run_dir / 'metadata' / 'source'),
                        'description': cfg.description, 'experiment_name': cfg.name, 'config_snapshot': cfg.to_yaml_text(),
                        'run_kind': 'tune' if cfg.tune else 'experiment', 'status': 'PENDING',
                        'target_node':cfg.target.node,'seed':cfg.seed,'environment': cfg.environment, 'resources': json.dumps(cfg.resources.model_dump(mode='json')),
                        'submitted_at': now_iso(), 'total_samples': cfg.tune.trial_count if cfg.tune else cfg.total_samples,
                        'research_topic': cfg.research_topic, 'study': cfg.study, 'stage': cfg.stage}
-                create_run_dirs(paths, project, version, run_id)
+                create_run_dirs(paths, project, version, run_id, owner_name=user.pw_name)
                 shutil.copytree(source, rec['source_directory'])
                 if cfg.tune:
                     initialize_search(paths, rec, cfg, _delegated=True)
                 if data['multi_user']:
-                    directory=paths.run_dir(project,version,run_id)
-                    for parent in (directory.parent.parent,directory.parent):parent.chmod(0o711)
-                    prepare_ownership(directory,user.pw_uid,user.pw_gid)
+                    _ensure_run_ancestors_readable(paths, run_dir)
+                    prepare_ownership(run_dir, user.pw_uid, user.pw_gid)
                 store.add_run(rec)
                 return rec
             except Exception:
@@ -668,14 +678,15 @@ def prepare_retry_snapshot(paths, old, new_id, record):
         raise ValueError('Protected source snapshot is missing; resubmit from your SSH workspace')
     source = paths.internal_dir() / 'sources' / new_id
     shutil.copytree(original, source)
-    directory = create_run_dirs(paths, old['project'], old['version'], new_id)
+    directory = create_run_dirs(paths, old['project'], old['version'], new_id, owner_name=old.get('owner_name'))
     target = directory / 'metadata' / 'source'
     shutil.copytree(source, target)
-    data=settings(paths)
+    data = settings(paths)
     if data['multi_user']:
         import pwd
-        user=pwd.getpwuid(old['owner_uid'])
-        prepare_ownership(directory,user.pw_uid,user.pw_gid)
+        user = pwd.getpwuid(old['owner_uid'])
+        _ensure_run_ancestors_readable(paths, directory)
+        prepare_ownership(directory, user.pw_uid, user.pw_gid)
     record.update(source_directory=str(target), yield_resume=0)
 
 

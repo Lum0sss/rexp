@@ -273,7 +273,7 @@ class Scheduler:
                 continue
             if run["status"] == ExperimentStatus.PAUSING.value:
                 continue
-            run_dir = self.paths.run_dir(run["project"], run["version"], run_id)
+            run_dir = self.paths.run_dir_for(run)
             try:
                 from rexp.server import lab_files
                 checkpoint = lab_files.call(self.paths,run,"checkpoint") if lab_files.required(self.paths,run) else latest_checkpoint(run_dir)
@@ -322,7 +322,7 @@ class Scheduler:
                                         status=ExperimentStatus.PAUSING.value,
                                         resume_on_start=int(resume_after_start))
         pause_file = (
-            self.paths.run_dir(run["project"], run["version"], run["run_id"])
+            self.paths.run_dir_for(run)
             / "logs"
             / "pause.request"
         )
@@ -663,11 +663,11 @@ class Scheduler:
             import_root = runner_import_root(self.paths, str(Path(__file__).resolve().parents[2]))
             from rexp.server import lab_files
             delegated=lab_files.required(self.paths,run)
-            run_dir = self.paths.run_dir(run["project"], run["version"], run["run_id"])
+            run_dir = self.paths.run_dir_for(run)
             if delegated:
                 lab_files.call(self.paths,run,'prepare')
             else:
-                create_run_dirs(self.paths,run['project'],run['version'],run['run_id'])
+                create_run_dirs(self.paths,run['project'],run['version'],run['run_id'],owner_name=run.get('owner_name'))
                 (run_dir/'logs/pause.request').unlink(missing_ok=True)
             cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(self.paths.root),
                    "--run-id", run["run_id"]]
@@ -744,7 +744,7 @@ class Scheduler:
                     )
                 else:
                     from rexp.server import lab_files
-                    run_dir = self.paths.run_dir(run["project"], run["version"], run["run_id"])
+                    run_dir = self.paths.run_dir_for(run)
                     try:
                         tail = (
                             lab_files.call(self.paths, cur, "failure_tail")

@@ -38,7 +38,7 @@ class ExperimentContext:
         self.project = run["project"]
         self.version = run["version"]
         self.config = ExperimentConfig.from_yaml_text(run["config_snapshot"])
-        self.run_dir = paths.run_dir(self.project, self.version, self.run_id)
+        self.run_dir = paths.run_dir_for(run)
         self.logger = self._make_logger()
         self._hb_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -133,7 +133,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 3
     import os
     if os.environ.get('REXP_LAB_WORKER_SOCKET'):
-        directory=paths.run_dir(run['project'],run['version'],run['run_id'])
+        directory = paths.run_dir_for(run)
         for descriptor,name in ((1,'runner.out'),(2,'runner.err')):
             fd=os.open(directory/'logs'/name,os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
             os.dup2(fd,descriptor);os.close(fd)

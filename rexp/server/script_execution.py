@@ -36,7 +36,7 @@ def run_project_script(paths: Paths, run: dict, category: str, name: str, *, _de
     script = project_dir / category / f"{name}.py"
     if not script.is_file():
         raise FileNotFoundError(f"{category} script not found: {script}")
-    run_dir = paths.run_dir(run["project"], run["version"], run["run_id"])
+    run_dir = paths.run_dir_for(run)
     output = run_dir / "metadata" / f".{category}-{uuid4().hex}.json"
     log = run_dir / "logs" / f"{category}-{name}.log"
     output.parent.mkdir(parents=True, exist_ok=True)

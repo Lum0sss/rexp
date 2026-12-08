@@ -69,7 +69,7 @@ def initialize_search(paths, run, config, *, _delegated=False):
         from rexp.server import lab_files
         if lab_files.required(paths,run):
             return lab_files.call(paths,run,'initialize_search')
-    directory = paths.run_dir(run["project"], run["version"], run["run_id"]) / "metadata"
+    directory = paths.run_dir_for(run) / "metadata"
     data = {
         "schema_version": 1, "run_id": run["run_id"], "description": config.description,
         "search": config.tune.model_dump(mode="json"), "trials": [], "pareto_trial_ids": [],
@@ -105,7 +105,7 @@ def search_details(paths, run_id, *, include_trials=True, _records=None):
         raise FileNotFoundError(f"Run {run_id} not found")
     if run.get("run_kind") != "tune":
         raise ValueError(f"Run {run_id} is not a parameter search")
-    file = paths.run_dir(run["project"], run["version"], run_id) / "metadata/tune.json"
+    file = paths.run_dir_for(run) / "metadata/tune.json"
     if not include_trials and file.with_name("tune-summary.json").is_file():
         file = file.with_name("tune-summary.json")
     data = read_json(file)

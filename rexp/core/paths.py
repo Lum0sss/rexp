@@ -77,11 +77,25 @@ class Paths:
     def analysis_dir(self, project: str, version: str) -> Path:
         return self.project_dir(project, version) / "analysis"
 
-    def run_dir(self, project: str, version: str, run_id: str) -> Path:
+    def run_dir(self, project: str, version: str, run_id: str, owner_name: str | None = None) -> Path:
+        if owner_name:
+            if owner_name in (".", "..") or any(char in owner_name for char in ("/", "\\", "\0", ":")):
+                raise ValueError(f"invalid owner_name: {owner_name!r}")
+            return self.runs_dir() / owner_name / project / version / run_id
         return self.runs_dir() / project / version / run_id
 
-    def run_subdirs(self, project: str, version: str, run_id: str) -> dict[str, Path]:
-        rd = self.run_dir(project, version, run_id)
+    def run_dir_for(self, run: dict) -> Path:
+        owner = run.get("owner_name")
+        if owner:
+            scoped = self.run_dir(run["project"], run["version"], run["run_id"], owner_name=owner)
+            legacy = self.run_dir(run["project"], run["version"], run["run_id"])
+            if not scoped.exists() and legacy.exists():
+                return legacy
+            return scoped
+        return self.run_dir(run["project"], run["version"], run["run_id"])
+
+    def run_subdirs(self, project: str, version: str, run_id: str, owner_name: str | None = None) -> dict[str, Path]:
+        rd = self.run_dir(project, version, run_id, owner_name=owner_name)
         return {
             "run": rd,
             "metadata": rd / "metadata",

@@ -37,8 +37,14 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def create_run_dirs(paths: Paths, project: str, version: str, run_id: str) -> Path:
-    rd = paths.run_dir(project, version, run_id)
+def create_run_dirs(
+    paths: Paths,
+    project: str,
+    version: str,
+    run_id: str,
+    owner_name: str | None = None,
+) -> Path:
+    rd = paths.run_dir(project, version, run_id, owner_name=owner_name)
     for sub in ("metadata", "logs", "checkpoints", "artifacts", "evaluation", "analysis", "analysis/plots"):
         (rd / sub).mkdir(parents=True, exist_ok=True)
     return rd

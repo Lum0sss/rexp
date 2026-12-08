@@ -92,7 +92,7 @@ class LabApiTests(unittest.TestCase):
         with mock.patch('rexp.server.services.resume_run') as resume:
             lab.resume_yielded(self.paths)
         resume.assert_not_called()
-        directory = self.paths.run_dir(self.run["project"], self.run["version"], self.run["run_id"])
+        directory = self.paths.run_dir_for(self.run)
         save_checkpoint(directory, 2, {"n": 2})
         original_order=store.get_run(self.run['run_id'])['queue_order']
         store.update_run(self.run['run_id'],yield_resume=1)
@@ -149,7 +149,7 @@ class LabApiTests(unittest.TestCase):
         later = self.gpu_run(store, 3, 1, 0)
         target = self.gpu_run(store, 4, 2, -2)
         store.update_run(self.run['run_id'], status='COMPLETED')
-        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder)
+        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder, owner_name=self.run["owner_name"])
         (directory / 'logs').mkdir(parents=True)
         save_checkpoint(directory, 2, {"n": 2})
         original_order = store.get_run(holder)['queue_order']
@@ -172,7 +172,7 @@ class LabApiTests(unittest.TestCase):
                 services.resume_run(self.paths, holder)
             scheduler._dispatch(cfg, pcfg)
             self.assertEqual(start.call_args.args[0]['run_id'], target)
-            (self.paths.run_dir(self.run['project'],self.run['version'],target) / 'logs').mkdir(parents=True)
+            (self.paths.run_dir(self.run['project'],self.run['version'],target,owner_name=self.run['owner_name']) / 'logs').mkdir(parents=True)
             store.update_run(target,status='RUNNING')
             services.cancel_run(self.paths, target)
             scheduler._dispatch(cfg, pcfg)
@@ -258,7 +258,7 @@ class LabApiTests(unittest.TestCase):
         self.assertEqual(by_id[dual_4090]['reserved_gpu_ids'], [1])
 
         # Priority preview for dual_4090 targets only 4090 cards [0, 1] and pauses holder on card 0.
-        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder)
+        directory = self.paths.run_dir(self.run["project"], self.run["version"], holder, owner_name=self.run["owner_name"])
         (directory / 'logs').mkdir(parents=True)
         save_checkpoint(directory, 1, {"n": 1})
         preview = lab_queue.priority_run(self.paths, dual_4090)
@@ -426,7 +426,7 @@ proxy.update_run(sys.argv[2],progress=3)
             res_member = lab.local_call(self.paths, self.uid, {'operation': 'resources'})
             self.assertEqual(res_member['gpus'], [])
 
-        # Submit with explicit version v2 instead of hardcoded v1.
+        # Submit with explicit version v2 instead of hardcoded v1 and verify per-user run directory layout.
         rec = lab.local_call(self.paths, self.uid, {
             'operation': 'submit',
             'project': 'demo',
@@ -435,6 +435,14 @@ proxy.update_run(sys.argv[2],progress=3)
             'files': {'experiment/experiment.py': base64.b64encode(b'pass').decode()},
         })
         self.assertEqual(rec['version'], 'v2')
+        expected_dir = self.paths.runs_dir() / rec['owner_name'] / 'demo' / 'v2' / rec['run_id']
+        self.assertEqual(self.paths.run_dir_for(rec), expected_dir)
+        self.assertTrue((expected_dir / 'metadata' / 'source' / 'experiment' / 'experiment.py').is_file())
+        # Legacy flat run directories without owner subdir still resolve cleanly for backwards compatibility.
+        legacy_run = {**rec, 'run_id': 'run_999'}
+        legacy_dir = self.paths.runs_dir() / 'demo' / 'v2' / 'run_999'
+        legacy_dir.mkdir(parents=True)
+        self.assertEqual(self.paths.run_dir_for(legacy_run), legacy_dir)
 
         # Remove shared root cleanly.
         after = lab.remove_shared_root(self.paths, 'nas_models')
@@ -461,7 +469,7 @@ proxy.update_run(sys.argv[2],progress=3)
         self.assertNotIn(res['name'], names)
 
         # 2. Failure tail extraction captures runner.err when process dies unexpectedly.
-        run_dir = self.paths.run_dir(self.run['project'], self.run['version'], self.run['run_id'])
+        run_dir = self.paths.run_dir_for(self.run)
         (run_dir / 'logs').mkdir(parents=True, exist_ok=True)
         (run_dir / 'logs' / 'runner.err').write_text('RuntimeError: CUDA out of memory\n', encoding='utf-8')
         store = self.store()

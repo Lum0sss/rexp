@@ -156,7 +156,7 @@ def get_run(paths: Paths, run_id: str) -> Optional[dict]:
         if not run:
             return None
         from rexp.server import lab_files
-        directory = paths.run_dir(run["project"], run["version"], run_id)
+        directory = paths.run_dir_for(run)
         from rexp.core.states import QUEUED_VALUES
         plan, _ = store.lab_dispatch_state() if run.get("yield_resume") or run["status"] in QUEUED_VALUES else (None, None)
         awaiting_priority = bool(plan and run.get("yield_target") == plan["target"])
@@ -220,7 +220,7 @@ def pause_run(paths: Paths, run_id: str, *, yield_target: str | None = None, exp
         if not changed and (yield_target or store.get_run(run_id)["status"] != "PAUSING"):
             raise ValueError("Run state changed while requesting pause; inspect the current run state")
         try:
-            pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
+            pause_file = paths.run_dir_for(run) / "logs" / "pause.request"
             from rexp.server import lab_files
             if lab_files.required(paths,run): lab_files.call(paths,run,"pause")
             else: pause_file.write_text(now_iso(), encoding="utf-8")
@@ -252,7 +252,7 @@ def resume_run(paths: Paths, run_id: str) -> dict:
         if is_process_group_alive(run.get("pid")):
             raise ValueError("Previous runner process group is still alive; wait for cleanup before resuming")
         from rexp.server import lab_files
-        checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else latest_checkpoint(paths.run_dir(run["project"], run["version"], run_id)))
+        checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else latest_checkpoint(paths.run_dir_for(run)))
         if checkpoint is None:
             raise ValueError("No valid checkpoint; inspect the experiment before retrying from the beginning")
         if run.get("yield_target"):
@@ -281,7 +281,7 @@ def cancel_run(paths: Paths, run_id: str) -> dict:
         ):
             raise ValueError(f"Run {run_id} is already {run['status']}; nothing to cancel")
         store.update_run(run_id, status=ExperimentStatus.CANCELLED.value, wait_reason="cancelled by user")
-        pause_file = paths.run_dir(run["project"], run["version"], run_id) / "logs" / "pause.request"
+        pause_file = paths.run_dir_for(run) / "logs" / "pause.request"
         from rexp.server import lab_files
         if lab_files.required(paths,run): lab_files.call(paths,run,"pause")
         else: pause_file.write_text(now_iso(), encoding="utf-8")
@@ -351,7 +351,7 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
         prepare_retry_snapshot(paths, old, new_id, rec)
         from rexp.server import lab_files
         if not lab_files.required(paths,rec):
-            create_run_dirs(paths, old["project"], old["version"], new_id)
+            create_run_dirs(paths, old["project"], old["version"], new_id, owner_name=rec.get("owner_name"))
         if new_cfg.tune:
             from rexp.server.tuning import initialize_search
             initialize_search(paths, rec, new_cfg)
@@ -632,7 +632,7 @@ def run_metrics(paths: Paths, run_id: str) -> dict:
     run = get_run(paths, run_id)
     if run is None:
         raise FileNotFoundError(f"Run {run_id} not found")
-    metrics_file = paths.run_dir(run["project"], run["version"], run_id) / "evaluation" / "metrics.json"
+    metrics_file = paths.run_dir_for(run) / "evaluation" / "metrics.json"
     if not metrics_file.exists():
         raise FileNotFoundError(f"metrics.json not found for {run_id}; run evaluation first")
     import json as _json
@@ -643,7 +643,7 @@ def run_analysis_result(paths: Paths, run_id: str) -> dict:
     run = get_run(paths, run_id)
     if run is None:
         raise FileNotFoundError(f"Run {run_id} not found")
-    summary_file = paths.run_dir(run["project"], run["version"], run_id) / "analysis" / "summary.json"
+    summary_file = paths.run_dir_for(run) / "analysis" / "summary.json"
     if not summary_file.exists():
         raise FileNotFoundError(f"summary.json not found for {run_id}; run analysis first")
     import json as _json
@@ -711,7 +711,7 @@ def checkpoint_info(paths: Paths, run: dict) -> dict:
     from rexp.core.process import is_process_group_alive
 
     from rexp.server import lab_files
-    checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else inspect_latest_checkpoint(paths.run_dir(run["project"], run["version"], run["run_id"])))
+    checkpoint = (lab_files.call(paths,run,"checkpoint") if lab_files.required(paths,run) else inspect_latest_checkpoint(paths.run_dir_for(run)))
     reason = None
     if run["status"] not in {"PAUSED", "RECOVERABLE"}:
         reason = "Only PAUSED/RECOVERABLE runs can be resumed"
@@ -741,7 +741,7 @@ def run_logs(paths: Paths, run_id: str, lines: int = 50) -> dict:
     from rexp.server import lab_files
     if lab_files.required(paths, run):
         return lab_files.call(paths, run, "logs", lines=lines)
-    run_dir = paths.run_dir(run["project"], run["version"], run_id)
+    run_dir = paths.run_dir_for(run)
     log = run_dir / "logs" / "experiment.log"
     err_log = run_dir / "logs" / "runner.err"
     text = ""
@@ -768,7 +768,7 @@ def run_results(paths: Paths, run_id: str) -> dict:
     from rexp.server import lab_files
     if lab_files.required(paths, run):
         return lab_files.call(paths, run, "results")
-    return lab_files.collect_run_results(paths.run_dir(run["project"], run["version"], run_id), run)
+    return lab_files.collect_run_results(paths.run_dir_for(run), run)
 
 
 def run_read_file(paths: Paths, run_id: str, rel_path: str, *, max_bytes: int = 262144) -> dict:
@@ -784,7 +784,7 @@ def run_read_file(paths: Paths, run_id: str, rel_path: str, *, max_bytes: int = 
     if lab_files.required(paths, run):
         return lab_files.call(paths, run, "read_file", path=rel_path, max_bytes=max_bytes)
     return lab_files.read_run_text_file(
-        paths.run_dir(run["project"], run["version"], run_id),
+        paths.run_dir_for(run),
         run,
         rel_path,
         max_bytes=max_bytes,

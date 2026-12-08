@@ -88,7 +88,7 @@ def clean_run(paths, run_id: str, *, confirm: bool = False) -> dict:
 
 def _clean_directory(paths,run,*,confirm=False):
     run_id=run['run_id']
-    directory = paths.run_dir(run["project"], run["version"], run_id)
+    directory = paths.run_dir_for(run)
     _plain_path(paths.root, directory)
     if not directory.is_dir():
         raise FileNotFoundError(f"Run directory not found: {directory}")

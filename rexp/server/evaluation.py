@@ -18,7 +18,7 @@ def _run_evaluations(paths: Paths, run: dict, names: list[str], *, _delegated=Fa
     if not _delegated:
         from rexp.server import lab_files
         if lab_files.required(paths,run): return lab_files.call(paths,run,'evaluate',names=names)
-    run_dir = paths.run_dir(run["project"], run["version"], run["run_id"])
+    run_dir = paths.run_dir_for(run)
     merged: dict = {}
     for name in names:
         result = run_project_script(paths, run, "evaluation", name, _delegated=_delegated)

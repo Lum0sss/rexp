@@ -1476,7 +1476,7 @@ def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     console.print(f"progress_since_checkpoint: {checkpoint['progress_since_checkpoint']}")
     console.print(f"evaluation: {evaluation_state}; configured: {configured.evaluation}")
     console.print(f"analysis scripts configured: {configured.analysis or 'none'}")
-    run_dir = paths.run_dir(r["project"], r["version"], run_id)
+    run_dir = paths.run_dir_for(r)
     console.print(f"run_dir: {run_dir}")
     console.print(f"log: {run_dir / 'logs' / 'experiment.log'}")
     console.print(f"results: {run_dir / 'artifacts'} | {run_dir / 'evaluation'} | {run_dir / 'analysis'}")
@@ -1632,7 +1632,7 @@ def eval(
         sys.stderr.write(f"Evaluation failed: {type(exc).__name__}: {exc}\n")
         raise typer.Exit(1)
     console.print(
-        f"[green]Evaluation written: {paths.run_dir(r['project'], r['version'], run_id) / 'evaluation' / 'metrics.json'}[/green]"
+        f"[green]Evaluation written: {paths.run_dir_for(r) / 'evaluation' / 'metrics.json'}[/green]"
     )
     _print_record(results, paths)
     store.close()
@@ -1657,7 +1657,7 @@ def analyze(
         console.print(f"Analysis failed: {type(exc).__name__}: {exc}", markup=False)
         raise typer.Exit(1)
     console.print(
-        f"[green]Analysis written: {paths.run_dir(r['project'], r['version'], run_id) / 'analysis'}[/green]"
+        f"[green]Analysis written: {paths.run_dir_for(r) / 'analysis'}[/green]"
     )
     _print_record(summary, paths)
     store.close()
