@@ -411,3 +411,52 @@ class CentralHubTests(unittest.TestCase):
             self.assertEqual(payload["total"], 3)
             joined_cmd = call_json("admin_join_token", {"node_id": "gpu-node-c"})
             self.assertIn("--join-token", joined_cmd["command"])
+
+    def test_admin_edit_user_uid_binding_owner_filter_and_self_password_change(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+        self._submit_run(self.node_a, self.uid, self.username)
+        self._submit_run(self.node_a, self.uid + 100, "otheruser")
+
+        # Create user bound by explicit server_uid.
+        u = admin.request("POST", "/api/v1/hub/users", body={
+            "username": "alice_old",
+            "password": "old-password",
+            "role": "member",
+            "server_username": self.username,
+            "server_uid": self.uid,
+        })
+        self.assertEqual(u["server_uid"], self.uid)
+
+        # Admin renames user and resets password.
+        updated = admin.request("POST", "/api/v1/hub/users/alice_old", body={
+            "new_username": "alice_new",
+            "password": "reset-password",
+            "server_uid": self.uid,
+            "server_username": self.username,
+            "role": "member",
+        })
+        self.assertEqual(updated["username"], "alice_new")
+        self.assertEqual(updated["server_uid"], self.uid)
+
+        # Member logs in with new username & password, then changes own password.
+        alice = HubClient(base_url=self.hub_url, token="")
+        alice.login("alice_new", "reset-password")
+        self.assertEqual(alice.me()["server_uid"], self.uid)
+        with self.assertRaises(HubClientError) as err:
+            alice.request("POST", "/api/v1/hub/auth/password", body={"old_password": "wrong", "new_password": "new-password"})
+        self.assertEqual(err.exception.status, 403)
+        alice.request("POST", "/api/v1/hub/auth/password", body={"old_password": "reset-password", "new_password": "new-password"})
+
+        # Owner filter narrows runs to the matching submitter.
+        filtered = alice.request("GET", "/api/v1/hub/runs", query={"owner": "otheruser"})
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(filtered["runs"][0]["owner_name"], "otheruser")
+
+        # Re-login succeeds with the self-updated password.
+        alice2 = HubClient(base_url=self.hub_url, token="")
+        alice2.login("alice_new", "new-password")
+        self.assertEqual(alice2.me()["username"], "alice_new")

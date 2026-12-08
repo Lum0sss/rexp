@@ -42,6 +42,13 @@ class HubApi:
         if pathname == "/api/v1/hub/auth/me" and method == "GET":
             return session
 
+        if pathname == "/api/v1/hub/auth/password" and method == "POST":
+            return self.service.change_own_password(
+                session,
+                str(body.get("old_password", "")),
+                str(body.get("new_password", "")),
+            )
+
         if pathname == "/api/v1/hub/overview" and method == "GET":
             include_res = query.get("resources", "1") != "0"
             force = str(query.get("fresh", "")).lower() in ("1", "true", "yes")
@@ -53,6 +60,7 @@ class HubApi:
                 session,
                 status=query.get("status", "all"),
                 search=query.get("search", ""),
+                owner=query.get("owner", ""),
                 limit_per_node=int(query.get("limit_per_node", "20")),
                 mine=mine,
             )
@@ -82,20 +90,40 @@ class HubApi:
             if method == "GET":
                 return self.service.list_users(session)
             if method == "POST":
+                raw_uid = body.get("server_uid")
+                uid_val = int(raw_uid) if raw_uid not in (None, "") else None
                 return self.service.create_user(
                     session,
                     str(body.get("username", "")),
                     str(body.get("password", "")),
                     role=str(body.get("role", "member")),
                     server_username=body.get("server_username"),
+                    server_uid=uid_val,
                 )
+
+        parts = [p for p in pathname.strip("/").split("/") if p]
+        if len(parts) == 5 and parts[:4] == ["api", "v1", "hub", "users"] and method == "POST":
+            target_user = parts[4]
+            raw_uid = body.get("server_uid")
+            clear_uid = "server_uid" in body and raw_uid in (None, "")
+            uid_val = int(raw_uid) if raw_uid not in (None, "") else None
+            return self.service.update_user(
+                session,
+                target_user,
+                new_username=body.get("new_username"),
+                password=body.get("password") or None,
+                role=body.get("role"),
+                server_username=body.get("server_username"),
+                server_uid=uid_val,
+                clear_server_uid=clear_uid,
+                enabled=body.get("enabled"),
+            )
 
         if pathname == "/api/v1/hub/audit" and method == "GET":
             self.service._require_admin(session)
             limit = int(query.get("limit", "100"))
             return {"entries": self.service.store.list_audit(limit=limit)}
 
-        parts = [p for p in pathname.strip("/").split("/") if p]
         # /api/v1/hub/nodes/<node_id>...
         if len(parts) >= 5 and parts[:4] == ["api", "v1", "hub", "nodes"]:
             node_id = parts[4]

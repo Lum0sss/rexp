@@ -86,6 +86,7 @@ class HubStore:
                     username TEXT PRIMARY KEY,
                     role TEXT NOT NULL DEFAULT 'member',
                     server_username TEXT,
+                    server_uid INTEGER,
                     password_hash TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
@@ -133,7 +134,9 @@ class HubStore:
             if "server_username" not in cols:
                 self._conn.execute("ALTER TABLE users ADD COLUMN server_username TEXT")
                 self._conn.execute("UPDATE users SET server_username = username WHERE server_username IS NULL")
-                self._conn.commit()
+            if "server_uid" not in cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN server_uid INTEGER")
+            self._conn.commit()
 
     # ---------------- nodes --------------------------------------------
     def upsert_node(
@@ -234,6 +237,7 @@ class HubStore:
         *,
         role: str = "member",
         server_username: str | None = None,
+        server_uid: int | None = None,
         enabled: bool = True,
     ) -> dict:
         import re
@@ -243,24 +247,102 @@ class HubStore:
         target_server_user = (server_username or username).strip()
         if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", target_server_user):
             raise ValueError("server_username must be a valid POSIX username")
+        if server_uid is not None and (type(server_uid) is not int or server_uid <= 0):
+            raise ValueError("server_uid must be a positive non-root Linux UID")
         if role not in ("member", "admin"):
             raise ValueError("Role must be member or admin")
         pw_hash = hash_password(password)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO users(username, role, server_username, password_hash, enabled, created_at)
-                VALUES(?, ?, ?, ?, ?, ?)
+                INSERT INTO users(username, role, server_username, server_uid, password_hash, enabled, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(username) DO UPDATE SET
                     role=excluded.role,
                     server_username=excluded.server_username,
+                    server_uid=excluded.server_uid,
                     password_hash=excluded.password_hash,
                     enabled=excluded.enabled
                 """,
-                (username, role, target_server_user, pw_hash, int(bool(enabled)), now_iso()),
+                (username, role, target_server_user, server_uid, pw_hash, int(bool(enabled)), now_iso()),
             )
             self._conn.commit()
         return self.get_user(username)
+
+    def update_user(
+        self,
+        target_username: str,
+        *,
+        new_username: str | None = None,
+        password: str | None = None,
+        role: str | None = None,
+        server_username: str | None = None,
+        server_uid: int | None = None,
+        clear_server_uid: bool = False,
+        enabled: bool | None = None,
+    ) -> dict:
+        import re
+
+        with self._lock:
+            existing = self.get_user(target_username, include_hash=True)
+            if not existing:
+                raise FileNotFoundError(f"User {target_username!r} not found")
+            final_username = (new_username or target_username).strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", final_username):
+                raise ValueError("Username must match [A-Za-z0-9_.-]{1,64}")
+            if final_username != target_username and self.get_user(final_username):
+                raise ValueError(f"Username {final_username!r} already exists")
+            final_role = role if role is not None else existing["role"]
+            if final_role not in ("member", "admin"):
+                raise ValueError("Role must be member or admin")
+            final_server_user = (
+                server_username.strip() if server_username is not None and server_username.strip()
+                else existing["server_username"]
+            )
+            if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", final_server_user):
+                raise ValueError("server_username must be a valid POSIX username")
+            if clear_server_uid:
+                final_uid = None
+            elif server_uid is not None:
+                if type(server_uid) is not int or server_uid <= 0:
+                    raise ValueError("server_uid must be a positive non-root Linux UID")
+                final_uid = server_uid
+            else:
+                final_uid = existing.get("server_uid")
+            final_hash = hash_password(password) if password else existing["password_hash"]
+            final_enabled = int(existing["enabled"] if enabled is None else bool(enabled))
+
+            if final_username != target_username:
+                self._conn.execute(
+                    """
+                    UPDATE users SET username=?, role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
+                    WHERE username=?
+                    """,
+                    (final_username, final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
+                )
+                self._conn.execute("UPDATE sessions SET username=?, role=? WHERE username=?", (final_username, final_role, target_username))
+                self._conn.execute("UPDATE user_node_bindings SET username=? WHERE username=?", (final_username, target_username))
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE users SET role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
+                    WHERE username=?
+                    """,
+                    (final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
+                )
+                self._conn.execute("UPDATE sessions SET role=? WHERE username=?", (final_role, target_username))
+            self._conn.commit()
+        return self.get_user(final_username)
+
+    def change_password(self, username: str, old_password: str, new_password: str) -> dict:
+        with self._lock:
+            existing = self.get_user(username, include_hash=True)
+            if not existing or not verify_password(old_password, existing["password_hash"]):
+                raise PermissionError("Current password is incorrect")
+            pw_hash = hash_password(new_password)
+            self._conn.execute("UPDATE users SET password_hash=? WHERE username=?", (pw_hash, username))
+            self._conn.commit()
+        return {"ok": True, "username": username}
 
     def get_user(self, username: str, *, include_hash: bool = False) -> dict | None:
         with self._lock:
@@ -277,7 +359,7 @@ class HubStore:
     def list_users(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT username, role, server_username, enabled, created_at FROM users ORDER BY username"
+                "SELECT username, role, server_username, server_uid, enabled, created_at FROM users ORDER BY username"
             ).fetchall()
         return [
             {

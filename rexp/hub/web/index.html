@@ -155,15 +155,19 @@
     .b-red { background: var(--red-soft); color: var(--red); }
     .b-slate { background: var(--slate-soft); color: #475569; }
 
-    /* GPU Cards */
+    /* GPU Cards — adaptive normal (<=3 GPUs) & dense 4-col (4~16+ GPUs) */
     .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+    .gpu-grid.dense { grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 10px; }
     .gpu-card {
       border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px;
       background: var(--surface-muted); display: flex; flex-direction: column; gap: 8px;
     }
-    .gpu-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .gpu-name { font-weight: 600; font-size: 13px; }
+    .gpu-grid.dense .gpu-card { padding: 10px 12px; gap: 6px; }
+    .gpu-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .gpu-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gpu-grid.dense .gpu-name { font-size: 12px; }
     .bar { height: 7px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
+    .gpu-grid.dense .bar { height: 6px; }
     .bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.25s ease; }
     .bar-fill.busy { background: var(--amber); }
     .bar-fill.done { background: var(--green); }
@@ -171,13 +175,28 @@
     .gpu-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; font-size: 11.5px; color: var(--text-muted); }
     .gpu-metric-box { background: #fff; border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; }
     .gpu-metric-box strong { display: block; color: var(--text); font-size: 12.5px; margin-top: 1px; }
+    .gpu-inline-metrics { display: flex; justify-content: space-between; gap: 6px; font-size: 11.5px; color: var(--text-muted); }
     .gpu-occupant {
-      padding: 7px 10px; border-radius: 8px; font-size: 12px;
-      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 6px 9px; border-radius: 7px; font-size: 11.5px;
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
     }
     .gpu-occupant.platform { background: var(--accent-soft); color: #1e40af; cursor: pointer; }
     .gpu-occupant.platform:hover { background: #dbeafe; }
     .gpu-occupant.external { background: var(--amber-soft); color: #92400e; }
+
+    /* Sleek Scheduler Capsule Toggle */
+    .sched-toggle {
+      display: inline-flex; align-items: center; gap: 7px;
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      border: 1px solid var(--border); background: #fff; color: var(--text);
+      cursor: pointer; transition: all .15s ease;
+    }
+    .sched-toggle:hover { border-color: var(--border-strong); background: var(--surface-muted); }
+    .sched-toggle.on { border-color: #a7f3d0; background: var(--green-soft); color: #065f46; }
+    .sched-toggle.on:hover { border-color: #fecaca; background: var(--red-soft); color: var(--red); }
+    .sched-toggle.off { border-color: #bfdbfe; background: var(--accent-soft); color: var(--accent); }
+    .sched-toggle.off:hover { background: #dbeafe; }
+    .sched-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 
     /* Table & Progress */
     .filter-stack { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
@@ -291,6 +310,7 @@
           </button>
           <span id="user-badge"></span>
           <span id="ttl-badge" class="muted mono"></span>
+          <button id="change-pw-btn" class="btn btn-sm btn-ghost">改密码</button>
           <button id="refresh-btn" class="btn btn-sm">立即刷新</button>
           <button id="logout-btn" class="btn btn-sm">退出</button>
         </div>
@@ -311,12 +331,13 @@
             <div class="filter-row">
               <div class="seg-group" id="view-mode-seg">
                 <button class="seg-btn active" data-mode="runs">全部实验</button>
-                <button class="seg-btn" data-mode="mine">只看我的</button>
+                <button class="seg-btn member-only" data-mode="mine">只看我的</button>
                 <button class="seg-btn" data-mode="queue">等待队列</button>
               </div>
-              <div class="search-box">
+              <div class="search-box" style="max-width:480px;">
+                <input id="run-owner-filter" class="input" style="max-width:155px;" placeholder="按提交者筛选..." />
                 <input id="run-search" class="input" placeholder="搜索项目、说明或 run_id..." />
-                <button id="run-query-btn" class="btn btn-primary btn-sm">搜索</button>
+                <button id="run-query-btn" class="btn btn-primary btn-sm">筛选</button>
               </div>
             </div>
             <div class="filter-row">
@@ -364,29 +385,35 @@
                 <label>Hub 登录用户名</label>
                 <input id="u-name" class="input" required placeholder="例如 alice" />
               </div>
-              <div class="field">
-                <label>关联的算力服务器 Linux 用户名</label>
-                <input id="u-server" class="input" placeholder="留空则与登录用户名相同" />
+              <div class="grid-2" style="gap:10px;">
+                <div class="field">
+                  <label>关联服务器 UID（推荐）</label>
+                  <input id="u-uid" class="input mono" type="number" min="1" placeholder="例如 1000" />
+                </div>
+                <div class="field">
+                  <label>关联服务器用户名</label>
+                  <input id="u-server" class="input" placeholder="留空则同登录名" />
+                </div>
               </div>
               <div class="field">
-                <label>密码（至少 6 位）</label>
+                <label>初始密码（至少 6 位）</label>
                 <input id="u-pass" class="input" type="password" required minlength="6" />
               </div>
               <div class="field">
                 <label>角色</label>
-                <select id="u-role">
-                  <option value="member">member（普通成员：看全员、只管自己）</option>
-                  <option value="admin">admin（管理员：全权管理）</option>
-                </select>
+                <div class="seg-group" id="u-role-seg">
+                  <button type="button" class="seg-btn active" data-role="member">普通成员（看全员 / 管自己）</button>
+                  <button type="button" class="seg-btn" data-role="admin">管理员（全权管理）</button>
+                </div>
               </div>
-              <button class="btn btn-primary" type="submit">保存账号</button>
+              <button class="btn btn-primary" type="submit">创建账号</button>
             </form>
           </div>
           <div class="card">
             <div class="card-header"><h2 class="card-title">已有账号列表</h2></div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Hub 账号</th><th>服务器用户名</th><th>角色</th><th>创建时间</th></tr></thead>
+                <thead><tr><th>Hub 账号</th><th>服务器 UID / 用户名</th><th>角色</th><th>操作</th></tr></thead>
                 <tbody id="users-tbody"></tbody>
               </table>
             </div>
@@ -572,8 +599,14 @@
         $('app-view').classList.remove('hidden');
         const isAdmin = state.me.role === 'admin';
         document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !isAdmin));
+        document.querySelectorAll('.member-only').forEach((el) => el.classList.toggle('hidden', isAdmin));
+        if (isAdmin && state.viewMode === 'mine') {
+          state.viewMode = 'runs';
+          document.querySelectorAll('#view-mode-seg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === 'runs'));
+        }
         const roleTag = isAdmin ? '<span class="badge b-red">管理员</span>' : '<span class="badge b-blue">成员</span>';
-        $('user-badge').innerHTML = `${roleTag} <strong>${esc(state.me.username)}</strong> <span class="muted">(服务器: ${esc(state.me.server_username)})</span>`;
+        const uidText = state.me.server_uid ? `UID ${state.me.server_uid}` : state.me.server_username;
+        $('user-badge').innerHTML = `${roleTag} <strong>${esc(state.me.username)}</strong> <span class="muted">(${esc(uidText)})</span>`;
         clearInterval(state.ttlTimer);
         updateCountdown();
         state.ttlTimer = setInterval(updateCountdown, 1000);
@@ -635,50 +668,54 @@
         const nas = (n.storage?.shared_roots || []).map((r) => `${r.name}: ${r.path}`).join(' · ');
         const schedBtns = (isAdmin && n.online) ? (
           sched.accepting_work
-            ? `<button class="btn btn-sm btn-danger" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')">停止调度器</button>`
-            : `<button class="btn btn-sm btn-primary" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')">启动调度器</button>`
+            ? `<button class="sched-toggle on" title="点击停止该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度运行中 · 停止</button>`
+            : `<button class="sched-toggle off" title="点击启动该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度已暂停 · 启动</button>`
         ) : '';
+        const dense = gpus.length >= 4;
         const gpuCards = gpus.map((g) => {
           const used = g.usedMemory ?? 0, total = g.totalMemory || 1;
           const pct = Math.min(100, Math.round((used / total) * 100));
           const cardProcs = procs.filter((p) => p.gpuIndex === g.index);
           const activeRun = g.activeRun;
           const isExternal = !activeRun && (cardProcs.length > 0 || used * 1024 >= 512);
-          const busy = Boolean(activeRun) || isExternal;
 
           let occupantHtml = '';
           if (activeRun) {
             const prog = activeRun.total_samples ? `${activeRun.progress || 0}/${activeRun.total_samples}` : (activeRun.progress ?? '');
             occupantHtml = `
               <div class="gpu-occupant platform" onclick="openRunDetail('${esc(n.node_id)}','${esc(activeRun.run_id)}')">
-                <span><strong>${esc(activeRun.owner_name || '未知')}</strong> · ${esc(activeRun.run_id)} (${esc(activeRun.project)})</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><strong>${esc(activeRun.owner_name || '未知')}</strong> · ${esc(activeRun.run_id)}</span>
                 <span class="mono">${esc(prog)}</span>
               </div>`;
           } else if (cardProcs.length) {
             occupantHtml = cardProcs.map((p) => `
               <div class="gpu-occupant external">
-                <span>外部进程: <strong>${esc(p.username || 'pid ' + p.pid)}</strong></span>
-                <span class="mono">${(p.usedMemory ?? 0).toFixed(2)} GiB</span>
+                <span>外部: <strong>${esc(p.username || 'pid ' + p.pid)}</strong></span>
+                <span class="mono">${(p.usedMemory ?? 0).toFixed(1)}G</span>
               </div>`).join('');
           } else if (isExternal) {
-            occupantHtml = `<div class="gpu-occupant external"><span>显存未释放 / 外部占用</span><span class="mono">${used.toFixed(1)} GiB</span></div>`;
+            occupantHtml = `<div class="gpu-occupant external"><span>显存占用</span><span class="mono">${used.toFixed(1)}G</span></div>`;
           }
+
+          const metricsHtml = dense
+            ? `<div class="gpu-inline-metrics mono"><span>算力 ${g.utilization ?? '—'}%</span><span>${g.temperature ?? '—'}°C</span><span>${g.powerWatts != null ? Math.round(g.powerWatts) + 'W' : '—'}</span></div>`
+            : `<div class="gpu-metrics mono">
+                <div class="gpu-metric-box">算力<strong>${g.utilization ?? '—'}%</strong></div>
+                <div class="gpu-metric-box">温度<strong>${g.temperature ?? '—'}°C</strong></div>
+                <div class="gpu-metric-box">功耗<strong>${g.powerWatts != null ? Math.round(g.powerWatts) + 'W' : '—'}</strong></div>
+              </div>`;
 
           return `
             <div class="gpu-card">
               <div class="gpu-top">
-                <span class="gpu-name">#${g.index} ${esc(g.name)}</span>
+                <span class="gpu-name" title="${esc(g.name)}">#${g.index} ${esc(g.name)}</span>
                 <span class="badge ${activeRun ? 'b-blue' : (isExternal ? 'b-amber' : 'b-green')}">${activeRun ? '实验中' : (isExternal ? '外部占用' : '空闲')}</span>
               </div>
               <div>
-                <div class="prog-top mono"><span>显存 ${used.toFixed(1)} / ${total.toFixed(1)} GiB</span><span>${pct}%</span></div>
+                <div class="prog-top mono"><span>${used.toFixed(1)} / ${total.toFixed(1)} GiB</span><span>${pct}%</span></div>
                 <div class="bar"><div class="bar-fill ${isExternal ? 'busy' : ''}" style="width:${pct}%"></div></div>
               </div>
-              <div class="gpu-metrics mono">
-                <div class="gpu-metric-box">算力<strong>${g.utilization ?? '—'}%</strong></div>
-                <div class="gpu-metric-box">温度<strong>${g.temperature ?? '—'}°C</strong></div>
-                <div class="gpu-metric-box">功耗<strong>${g.powerWatts != null ? Math.round(g.powerWatts) + 'W' : '—'}</strong></div>
-              </div>
+              ${metricsHtml}
               ${occupantHtml}
             </div>`;
         }).join('');
@@ -690,15 +727,13 @@
                   ${esc(n.node_id)}
                   <span class="badge ${n.online ? 'b-green' : 'b-red'}">${n.online ? '在线' : '离线'}</span>
                   ${n.online ? statusBadge(sched.status) : ''}
+                  ${gpus.length ? `<span class="muted mono" style="font-weight:400;">${gpus.length} 卡</span>` : ''}
                 </h3>
                 <div class="muted mono" style="margin-top:3px;">${esc(n.api_url)} ${n.description ? '· ' + esc(n.description) : ''} ${nas ? '· NAS: ' + esc(nas) : ''}</div>
               </div>
-              <div class="actions">
-                <button class="btn btn-sm" onclick="jumpToNodeRuns('${esc(n.node_id)}')">查看实验与队列</button>
-                ${schedBtns}
-              </div>
+              <div class="actions">${schedBtns}</div>
             </div>
-            ${n.online ? `<div class="gpu-grid">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
+            ${n.online ? `<div class="gpu-grid ${dense ? 'dense' : ''}">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
           </div>`;
       }).join('') || '<div class="card muted">暂未接入任何算力节点。管理员可在「新节点接入」生成接入命令。</div>';
     }
@@ -722,6 +757,7 @@
       const nodeId = state.selectedNode;
       const mode = state.viewMode;
       const search = $('run-search').value.trim();
+      const owner = $('run-owner-filter').value.trim();
       const isQueue = mode === 'queue';
       let runs = [];
 
@@ -734,15 +770,16 @@
       }
 
       if (nodeId === '__all__') {
-        const q = new URLSearchParams({ search, status: state.statusFilter, limit_per_node: '30' });
+        const q = new URLSearchParams({ search, owner, status: state.statusFilter, limit_per_node: '30' });
         if (mode === 'mine') q.set('mine', '1');
         const data = await api('GET', '/api/v1/hub/runs?' + q.toString());
         runs = data.runs || [];
       } else if (isQueue) {
-        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?page=1&page_size=50`);
+        const q = new URLSearchParams({ page: '1', page_size: '50', owner });
+        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?` + q.toString());
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
       } else {
-        const q = new URLSearchParams({ page: '1', page_size: '50', search, status: state.statusFilter });
+        const q = new URLSearchParams({ page: '1', page_size: '50', search, owner, status: state.statusFilter });
         if (mode === 'mine') q.set('mine', '1');
         const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs?` + q.toString());
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
@@ -976,12 +1013,13 @@
         api('GET', '/api/v1/hub/users'),
         api('GET', '/api/v1/hub/audit?limit=40'),
       ]);
-      $('users-tbody').innerHTML = (uData.users || []).map((u) => `
+      window._hubUsers = uData.users || [];
+      $('users-tbody').innerHTML = window._hubUsers.map((u) => `
         <tr>
           <td><strong>${esc(u.username)}</strong></td>
-          <td class="mono">${esc(u.server_username)}</td>
-          <td><span class="badge ${u.role === 'admin' ? 'b-red' : 'b-blue'}">${esc(u.role)}</span></td>
-          <td class="muted">${fmtTime(u.created_at)}</td>
+          <td class="mono">${u.server_uid != null ? 'UID ' + u.server_uid : '未绑定 UID'} <span class="muted">(${esc(u.server_username)})</span></td>
+          <td><span class="badge ${u.role === 'admin' ? 'b-red' : 'b-blue'}">${u.role === 'admin' ? '管理员' : '成员'}</span></td>
+          <td><button class="btn btn-sm" onclick="openEditUser('${esc(u.username)}')">编辑</button></td>
         </tr>`).join('');
       $('audit-tbody').innerHTML = (aData.entries || []).map((a) => `
         <tr>
@@ -992,6 +1030,66 @@
           <td class="mono">${esc(a.target_run || '—')}</td>
         </tr>`).join('');
     }
+
+    window.openEditUser = (username) => {
+      const u = (window._hubUsers || []).find((x) => x.username === username);
+      if (!u) return;
+      window._editRole = u.role;
+      openModal(`编辑账号 · ${username}`, `
+        <form id="edit-user-form">
+          <div class="field">
+            <label>登录账号名</label>
+            <input id="eu-name" class="input" required value="${esc(u.username)}" />
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <div class="field">
+              <label>关联服务器 UID</label>
+              <input id="eu-uid" class="input mono" type="number" min="1" value="${u.server_uid ?? ''}" placeholder="例如 1000" />
+            </div>
+            <div class="field">
+              <label>关联服务器用户名</label>
+              <input id="eu-server" class="input" value="${esc(u.server_username)}" />
+            </div>
+          </div>
+          <div class="field">
+            <label>重置密码（留空则不修改）</label>
+            <input id="eu-pass" class="input" type="password" minlength="6" placeholder="输入新密码以重置" />
+          </div>
+          <div class="field">
+            <label>角色</label>
+            <div class="seg-group" id="eu-role-seg">
+              <button type="button" class="seg-btn ${u.role === 'member' ? 'active' : ''}" onclick="setEditRole('member', this)">普通成员</button>
+              <button type="button" class="seg-btn ${u.role === 'admin' ? 'active' : ''}" onclick="setEditRole('admin', this)">管理员</button>
+            </div>
+          </div>
+          <div class="actions" style="justify-content:flex-end;margin-top:14px;">
+            <button type="button" class="btn" onclick="$('modal-backdrop').classList.add('hidden')">取消</button>
+            <button type="submit" class="btn btn-primary">保存修改</button>
+          </div>
+        </form>
+      `);
+      $('edit-user-form').onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const uidText = $('eu-uid').value.trim();
+          await api('POST', `/api/v1/hub/users/${encodeURIComponent(username)}`, {
+            new_username: $('eu-name').value.trim(),
+            server_uid: uidText ? parseInt(uidText, 10) : null,
+            server_username: $('eu-server').value.trim(),
+            password: $('eu-pass').value || null,
+            role: window._editRole,
+          });
+          $('modal-backdrop').classList.add('hidden');
+          toast('账号信息已更新');
+          await loadUsersAndAudit();
+        } catch (err) { toast(err.message, true); }
+      };
+    };
+
+    window.setEditRole = (role, btn) => {
+      window._editRole = role;
+      btn.parentElement.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    };
 
     function switchTab(tab) {
       state.activeTab = tab;
@@ -1052,6 +1150,33 @@
 
     $('run-query-btn').onclick = loadRuns;
     $('run-search').onkeydown = (e) => { if (e.key === 'Enter') loadRuns(); };
+    $('run-owner-filter').onkeydown = (e) => { if (e.key === 'Enter') loadRuns(); };
+
+    $('change-pw-btn').onclick = () => {
+      openModal('修改我的密码', `
+        <form id="self-pw-form">
+          <div class="field"><label>当前密码</label><input id="sp-old" class="input" type="password" required /></div>
+          <div class="field"><label>新密码（至少 6 位）</label><input id="sp-new" class="input" type="password" required minlength="6" /></div>
+          <div class="field"><label>确认新密码</label><input id="sp-new2" class="input" type="password" required minlength="6" /></div>
+          <div class="actions" style="justify-content:flex-end;margin-top:14px;">
+            <button type="button" class="btn" onclick="$('modal-backdrop').classList.add('hidden')">取消</button>
+            <button type="submit" class="btn btn-primary">确认修改</button>
+          </div>
+        </form>
+      `);
+      $('self-pw-form').onsubmit = async (e) => {
+        e.preventDefault();
+        if ($('sp-new').value !== $('sp-new2').value) return toast('两次输入的新密码不一致', true);
+        try {
+          await api('POST', '/api/v1/hub/auth/password', {
+            old_password: $('sp-old').value,
+            new_password: $('sp-new').value,
+          });
+          $('modal-backdrop').classList.add('hidden');
+          toast('密码修改成功');
+        } catch (err) { toast(err.message, true); }
+      };
+    };
 
     $('join-form').onsubmit = async (e) => {
       e.preventDefault();
@@ -1074,17 +1199,30 @@
       toast('已复制到剪贴板');
     };
 
+    let createUserRole = 'member';
+    document.querySelectorAll('#u-role-seg .seg-btn').forEach((btn) => {
+      btn.onclick = () => {
+        createUserRole = btn.dataset.role;
+        document.querySelectorAll('#u-role-seg .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      };
+    });
+
     $('user-form').onsubmit = async (e) => {
       e.preventDefault();
       try {
+        const uidText = $('u-uid').value.trim();
         await api('POST', '/api/v1/hub/users', {
           username: $('u-name').value.trim(),
+          server_uid: uidText ? parseInt(uidText, 10) : null,
           server_username: $('u-server').value.trim() || null,
           password: $('u-pass').value,
-          role: $('u-role').value,
+          role: createUserRole,
         });
+        $('u-name').value = '';
+        $('u-uid').value = '';
+        $('u-server').value = '';
         $('u-pass').value = '';
-        toast('账号已保存');
+        toast('账号已创建');
         await loadUsersAndAudit();
       } catch (err) { toast(err.message, true); }
     };
