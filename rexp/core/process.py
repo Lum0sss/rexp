@@ -41,9 +41,11 @@ def is_process_alive(pid: Optional[int]) -> bool:
 
 
 def is_process_group_alive(pgid: Optional[int]) -> bool:
-    """Keep a runner's reservation while a child in its process group lives."""
+    """Keep a runner's reservation while the process itself or a child in its group lives."""
     if not pgid:
         return False
+    if is_process_alive(pgid):
+        return True
     if sys.platform.startswith("linux"):
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
@@ -54,8 +56,7 @@ def is_process_group_alive(pgid: Optional[int]) -> bool:
                     return True
             except (OSError, IndexError, ValueError):
                 continue
-        return False
-    return is_process_alive(pgid)
+    return False
 
 
 def kill_process_tree(pid: int) -> None:
