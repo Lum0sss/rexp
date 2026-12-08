@@ -167,6 +167,8 @@ tests/         单元测试与多节点端到端联调测试（python -m unittes
 - [x] **Central Hub 控制面 + 内嵌轻量化 Web UI + 单一入口 Hub MCP**
 - [x] **一次性 Join Token 新节点自动回调接入 & Hub `systemd` 一键部署脚本**
 - [x] **跨节点智能选机（可选 `rexp hub submit auto`）**
+- [ ] **TODO — 全集群显卡虚拟化调度**：将多台服务器的 GPU/NPU 抽象为统一算力池，用户只需声明显卡型号/卡数/显存需求（无需关心具体机器），由 Hub 全局队列统一跨节点排队、留位与自动分发
+- [ ] **TODO — NAS 共享模型与数据集统一管理**：统一管理挂载在 NAS 上的公共模型权重、数据集注册表、下载同步与权限视图，实现全实验室多节点免重复下载、路径一致引用
 - [ ] **TODO — 多机环境配方（Environment Recipes）**：在 Hub 统一登记实验环境配方（Python 版本 + 依赖清单 + 可选 NAS wheel 缓存），新节点收到任务时按需自动用 `uv` 在本机 SSD 构建并缓存对齐环境
 - [ ] **TODO — 基于 NAS 的跨节点 Checkpoint 续跑**：暂停或中断的实验在恢复时，支持由 Hub 调度至拥有同型号空闲卡的其他节点直接读取 NAS 断点继续运行
 - [ ] **TODO — Ray Tune 搜索面板集成**：在 Hub Web UI 实验详情抽屉中直接展示 Ray Tune 参数搜索进度、Pareto 前沿与 Trial 列表
