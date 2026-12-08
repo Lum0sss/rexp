@@ -1,138 +1,185 @@
-# REXP · Research Experiment Platform
+# REXP — Research Experiment Platform (Lab Edition)
 
-**rexprun 是运行在计算节点上的科研实验调度与管理平台。** 它负责实验排队、资源分配、环境登记、运行记录和断点恢复，让实验脚本专注于科研逻辑。
+**面向科研实验室的多用户、多算力节点实验调度与资源管理平台**  
+支持 **NVIDIA CUDA**、**华为昇腾 Ascend NPU** 与 **摩尔线程 MUSA** 异构集群，单包双角色部署，零重型集群依赖，离线/内网优先。
 
-Python 发行包名为 `rexprun`，终端命令和 Python 模块名为 `rexp`。支持 NVIDIA GPU 与昇腾 NPU；CPU 实验也可使用。每个实例管理一台计算节点，可通过终端、Agent 或独立 Web 控制台操作。
+---
 
-## 主要功能
+## 为什么做 REXP Lab？
 
-- **实验队列与资源调度**：按资源需求和优先级派发任务，支持不同卡分别运行不同实验，以及指定卡的任务排队。
-- **共享服务器用卡范围**：配置允许平台使用的 NVIDIA GPU，按驱动 UUID 保存授权；卡号变化仍匹配原卡，掉卡后不补用别人的卡。
-- **实验环境管理**：登记并复用 uv、Conda 或 venv 环境，记录用途与依赖版本；平台环境和实验环境分开。
-- **运行记录与存储管理**：集中保存脚本、配置、中文说明、进度、日志、评测与分析结果；按约定清理大型采集数据和 checkpoint。
-- **断点恢复**：实验脚本配合保存 checkpoint、响应暂停请求后，可从有效断点续跑。
-- **Ray Tune 参数搜索**：一轮搜索对应一个父 run，支持分页查看尝试、按效果排序，并让低优先级尝试为普通实验让位。
-- **CLI 与 MCP 接入**：提供本机命令行和原生 MCP stdio 接口，也可通过 SSH 工具调用同一套命令。
+实验室多台 GPU/NPU 服务器共享时，常见痛点包括：
+- 同学之间抢卡、多卡大任务被单卡小任务长期饿死，或有人直接 SSH 跑野进程导致别人实验 OOM；
+- 服务器分布在不同机器（甚至不同架构的 CUDA / 昇腾 / 摩尔线程），每次找空卡、看谁占了卡、查排队进度都要逐台 SSH 登录；
+- 传统集群调度器（Slurm / Kubernetes）部署与运维门槛过高，而实验室日常只需要「优先级排队 + 人工协商调优 + 安全断点让位 + 轻量化管理面板」。
 
-## 安装与初始化
+REXP Lab 采用 **「中央控制面（Hub）+ 算力节点自治（Node Agent）」** 的极简两层架构：
+- **单仓单包，按角色启动**：同一个 Python 包 `rexprun`（命令 `rexp`），在管理机跑 `rexp hub serve`，在算力机跑 `rexp api serve`，在个人电脑跑 `rexp hub login / mcp`。
+- **Hub 掉线不影响实验**：每台算力节点各自维护本地队列与内嵌调度器；即便 Hub 重启或失联，正在运行的实验照常执行，排队任务照常自动派发。
 
-需要 Python 3.10 或以上。平台自身不依赖 PyTorch；训练、推理或参数搜索的科研依赖安装在所选实验环境中。
+---
+
+## 整体架构
+
+```text
+成员浏览器 (内嵌轻量化 Web UI)   │   成员本机 CLI / 单一 Hub MCP (`rexp hub mcp`)
+                    └────────────────────┼────────────────────┘
+                                         ▼
+              ┌────────────────────────────────────────────────────┐
+              │  Central Hub (`rexp hub serve`，无需 GPU，1核1G即可) │
+              │  - 后台每 5s 定时采样全集群硬件/温度/显存/在跑实验     │
+              │  - 统一账号与服务器 UID 关联、全员透明只读/本人可管理  │
+              │  - 管理员 30 分钟自动过期会话、调优先级、安全让位、审计 │
+              │  - 一次性 Join Token 新服务器引导接入                │
+              │  - 可选跨节点智能选机 (`rexp hub submit auto`)       │
+              └──────────────┬───────────────────────┬─────────────┘
+                             │ HTTPS / 内网 HTTP      │ X-REXP-Node UUID 强校验
+                             ▼                       ▼
+        ┌─────────────────────────────┐   ┌─────────────────────────────┐
+        │ 算力节点 A (`rexp api serve`) │   │ 算力节点 B (`rexp api serve`) │
+        │ - 单守护进程（API+Broker+调度）│   │ - 单守护进程（API+Broker+调度）│
+        │ - Linux root 服务 + UID 降权 │   │ - Linux root 服务 + UID 降权 │
+        │ - 多卡原子分配 + 逻辑留位防饿死│   │ - 多卡原子分配 + 逻辑留位防饿死│
+        │ - 外部野进程占卡自动避让+报人名│   │ - 外部野进程占卡自动避让+报人名│
+        │ - 本机 `rexp lab` 无特权提交  │   │ - 本机 `rexp lab` 无特权提交  │
+        └─────────────────────────────┘   └─────────────────────────────┘
+```
+
+---
+
+## 核心特性
+
+- **多硬件后端支持**：原生支持 NVIDIA CUDA、华为昇腾 Ascend NPU、摩尔线程 MUSA，按驱动 UUID 稳定绑定设备池，支持同机混插多型号显卡按 `resources.gpu_model` + `gpu_count` 自动选卡。
+- **多卡防死锁与防饿死**：多卡任务采用 All-or-Nothing 原子全量分配，队首多卡任务自动逻辑预留兼容空闲卡防止被小任务饿死，不冲突的空闲卡仍可自动回填（Backfill）。
+- **外部野进程占卡保护（「卡不空就不分」）**：派发前自动检查目标卡硬件状态，发现非平台计算进程或显存超过空闲阈值自动跳过不分配，并解析占卡进程对应的 Linux 用户名展示在面板和等待原因中。
+- **安全断点与优先让位**：实验通过 `ctx.checkpoint(...)` 原子保存 SHA-256 校验断点；节点异常中断重启后自动从断点恢复；管理员发起优先让位（`expedite`）时安全暂停占位任务，目标结束后按原顺位自动续跑。
+- **Linux 多用户安全隔离**：算力节点服务以 root 管理控制目录，所有成员实验、环境探测与日志/清理操作均降权至提交者自己的 Linux UID/GID/附加组执行，成员无法读写数据库、凭据或他人源码。
+- **双通道实验提交**：
+  - 日常开发调试：SSH 登录算力机，在自己工作目录改代码后直接 `rexp lab submit`；
+  - 便捷远程提交：在个人电脑通过 `rexp hub submit <node_id | auto>` 直接提交，两种方式进入完全同一个节点队列。
+- **内嵌轻量化 Web UI + 单一入口 Hub MCP**：
+  - `rexp hub serve` 直接提供零构建、离线可用的 Web 面板（算力总览、8 卡+ 高密度网格、实验详情抽屉、日志/配置快照、一键新机接入向导、成员 UID 管理与审计日志）；
+  - AI Agent（Codex / Claude / Cursor 等）只需配置一个 `rexp hub mcp`，新服务器接入 Hub 后无需修改配置即可按 `node_id` 无感调用。
+
+---
+
+## 快速上手
+
+### 1. 安装包
 
 ```bash
-python -m pip install rexprun
-rexp init --root /绝对路径/平台根目录
-rexp doctor
-rexp node env list
+pip install rexprun
+# 或从源码开发安装
+pip install -e .
 ```
 
-初始化集中配置平台数据根目录、环境管理器及命令入口，并准备独立的平台环境与轻量 `default` 实验环境。已有 uv 和 Conda 时优先 uv；都没有时，可选择安装 uv、安装 Conda，或继续使用现有 Python 的 venv。不会自动安装 Torch、CUDA、CANN 或启动实验调度器。
+### 2. 部署 Central Hub（任意一台轻量 Linux 机或 WSL）
 
-命令入口仅登记到当前用户：POSIX（包括 root）使用 `~/.local/bin/rexp`，Windows 使用用户 PATH。远端 `~/.rexp/config.yaml` 保存根目录及运行环境，换管理设备连接同一 SSH 用户即可发现并复用；不需要重新安装。新 POSIX 根目录默认私有，已有目录权限保留；多人隔离需独立系统账户。
-
-所有项目、实验记录、结果和环境集中在用户指定的数据根目录。轻量 `default` 适合基础分析；运行具体模型前，先核对并复用兼容环境，必要时创建独立环境：
+**生产一键部署（推荐，含 `systemd` 守护与可选 NAS 每日 SQLite 备份）**：
 
 ```bash
-rexp node env create baseline --python 3.11 --description "基线实验环境，按项目要求安装依赖"
-rexp node env show baseline --refresh
+sudo bash tools/lab-hub/install-lab-hub.sh \
+  --admin labadmin \
+  --admin-password "请改为强密码" \
+  --host 0.0.0.0 --port 8800 --allow-http \
+  --nas-backup-dir /mnt/nas/backups/rexp-hub
 ```
 
-升级已有平台时，使用平台运行环境的 Python 执行 `-m pip install --upgrade rexprun`，无需重新初始化。升级前安全暂停运行中的任务并停止调度器，升级后再续跑。
-
-## 提交与查看实验
+或手动前台体验：
 
 ```bash
-rexp project create demo --version v1
-rexp submit demo v1 --config /绝对路径/平台根目录/research/demo/v1/configs/smoke.yaml
-rexp start
+rexp hub init --dir ~/.rexp-hub --admin labadmin
+rexp hub serve --dir ~/.rexp-hub --host 0.0.0.0 --port 8800 --allow-http
 ```
 
-`rexp start` 未注册系统服务时在前台运行，需要保持持久会话；Linux 开启 `rexp autostart --enable` 后改为后台服务。`submit` 只负责入队。另开终端查询：
+启动后浏览器打开 `http://<HUB_IP>:8800/` 即可进入管理面板。
+
+### 3. 接入一台新算力服务器（一行命令）
+
+1. 管理员在 Hub Web UI 的 **「新节点接入」** 页面（或执行 `rexp hub join-token`）签发一个 15 分钟有效的一次性接入码，直接复制生成的命令；
+2. 在新算力服务器上以 `root` 执行该命令（例如接入带 NAS 挂载的服务器）：
 
 ```bash
-rexp status
-rexp queue
-rexp runs
-rexp run show run_001
-rexp run logs run_001
+sudo bash tools/lab-node/install-lab-node.sh \
+  --node-id gpu-server-01 \
+  --host <NODE_IP> --port 8787 --allow-http \
+  --shared-root nas_models=/mnt/nas/models \
+  --join http://<HUB_IP>:8800 \
+  --join-token <一次性接入码>
 ```
 
-实验应提供简洁的中文描述与预计样本数，并通过平台的 Experiment API 上报进度、保存断点。平台不会自动为任意脚本生成可恢复的模型状态。首次编写实验前可读取安装包内的使用说明：
+安装脚本会自动创建隔离运行环境、启动单守护进程并主动向 Hub 完成校验注册。
+
+### 4. 成员日常使用
+
+**方式 A：浏览器面板**  
+管理员在 Web UI「成员与审计」页为成员创建账号并关联其算力机 Linux UID 后，成员登录 `http://<HUB_IP>:8800/` 即可查看全实验室卡忙闲、外部占卡人、完整排队顺位与实验详情，管理自己的实验。
+
+**方式 B：在算力机 SSH 本地提交（推荐科研开发与调试）**
 
 ```bash
-rexp skills list
-rexp skills show experiment-authoring
-rexp skills show platform-operations
+rexp lab connect --socket /run/rexp-lab-node/control.sock
+rexp lab info
+rexp lab env-add research --python /home/alice/envs/torch/bin/python --description "PyTorch 2.5"
+rexp lab submit --project-dir ~/work/demo --config ~/work/demo/configs/smoke.yaml
+rexp lab queue
+rexp lab logs run_001
 ```
 
-## 共享服务器的 GPU 范围
-
-先与其他使用者约定可用设备，再为当前平台根目录设置卡池。例如允许当前的卡 0、1：
+**方式 C：在个人电脑通过 Hub CLI / AI Agent（单一 Hub MCP）**
 
 ```bash
-rexp node devices --allow 0 --allow 1
-rexp node devices
+# 登录一次即可保存 Hub 地址（后续切换 Hub 服务器只需重新 login，无需改 MCP 配置）
+rexp hub login --url http://<HUB_IP>:8800 --username alice
+rexp hub overview
+rexp hub my-runs --all
+rexp hub placement-preview --gpu-count 2 --gpu-model "RTX 4090"
+rexp hub submit auto --project-dir ./demo --config ./demo/configs/smoke.yaml
+
+# 注册单一入口 Hub MCP（Codex 示例）
+codex mcp add rexp-hub -- rexp hub mcp
 ```
 
-卡号只在设置时解析一次，实际保存 NVIDIA 驱动 UUID。普通实验和 Ray Tune 尝试都遵守这一范围。修改只影响后续分配，不会强停正在运行的实验。网页的“可用卡设置”使用同一接口。
+---
 
-不设置范围时沿用全部可见设备；`--none` 停止新的算力卡分配，`--all` 显式恢复全部可见设备。此功能约束当前平台的调度，不替代实验室的使用约定，也不阻止其他用户或平台外的程序使用同一张卡。
+## 项目目录结构
 
-## Ray Tune 参数搜索
+```text
+rexp/
+  core/        共享内核：配置 Schema、设备型号/UUID 策略、SQLite 状态库、进程与断点工具
+  server/      算力节点执行器：单守护进程 HTTP API、Unix Socket Broker、多卡留位调度器、
+               外部占卡检测、降权文件操作、Runner、Ray Tune 租约
+  hub/         中央控制面：SQLite 存储、节点安全客户端、后台采样聚合、智能选机、
+               HTTP API、单一入口 MCP、内嵌轻量化 Web UI (`rexp/hub/web/index.html`)
+  cli/         命令行入口：`rexp hub` / `rexp api` / `rexp lab` + 实验模板
+tools/
+  lab-hub/     Central Hub Linux systemd 一键部署与每日 NAS 备份脚本
+  lab-node/    算力节点 Linux systemd 一键接入脚本
+tests/         单元测试与多节点端到端联调测试（python -m unittest discover -s tests）
+```
 
-在**实验环境**中安装 `rexprun[tune]`，通过模板创建搜索项目：
+---
+
+## Roadmap & TODO
+
+- [x] **Node Agent 单守护进程**：合并 HTTP API、Unix Socket Broker 与内嵌调度器，跨进程文件锁 + `WorkerStore` 断线重试
+- [x] **外部野进程占卡检测**：CUDA / Ascend NPU / MUSA 空卡检测 + OS 占卡用户名解析
+- [x] **节点内按 `gpu_model` 调度 & 多卡逻辑留位防饿死**
+- [x] **Central Hub 控制面 + 内嵌轻量化 Web UI + 单一入口 Hub MCP**
+- [x] **一次性 Join Token 新节点自动回调接入 & Hub `systemd` 一键部署脚本**
+- [x] **跨节点智能选机（可选 `rexp hub submit auto`）**
+- [ ] **TODO — 多机环境配方（Environment Recipes）**：在 Hub 统一登记实验环境配方（Python 版本 + 依赖清单 + 可选 NAS wheel 缓存），新节点收到任务时按需自动用 `uv` 在本机 SSD 构建并缓存对齐环境
+- [ ] **TODO — 基于 NAS 的跨节点 Checkpoint 续跑**：暂停或中断的实验在恢复时，支持由 Hub 调度至拥有同型号空闲卡的其他节点直接读取 NAS 断点继续运行
+- [ ] **TODO — Ray Tune 搜索面板集成**：在 Hub Web UI 实验详情抽屉中直接展示 Ray Tune 参数搜索进度、Pareto 前沿与 Trial 列表
+
+---
+
+## 开发与测试
 
 ```bash
-rexp project create search_demo --template ray_tune
-# 昇腾真卡示例使用 --template ray_tune_npu
+pip install -e .
+python -m unittest discover -s tests
 ```
 
-搜索与普通实验一样通过 `rexp submit` 入队。控制器不预占算力卡，每个尝试从平台领取资源租约。启用“让位普通实验”后，新的尝试以较低优先级排队，正在执行的尝试正常完成。
+## License
 
-支持 Random/Grid、Optuna TPE、FIFO/ASHA、多目标结果排序，以及 CPU、CUDA、昇腾 NPU 尝试。可用 `rexp tune list`、`rexp tune show run_XXX` 查看搜索，用 `rexp tune trials --help` 查看尝试分页参数。训练状态的恢复还需要 trainable 保存原生 Ray checkpoint。
-
-## GPU 与昇腾 NPU 支持范围
-
-NVIDIA 设备通过 `nvidia-smi` 探测；昇腾设备通过 Linux `npu-smi` 探测，实验环境需具备兼容的 TorchNPU/CANN。平台不转换 CUDA 实验代码，不安装或升级驱动。
-
-昇腾普通实验和 Ray Tune 尝试已在 A3 / TorchNPU 2.10.0 上完成真卡测试。物理卡数与可见逻辑设备数可能不同，平台按运行时允许的逻辑设备分配；具体模型仍须验证兼容性。当前昇腾探针没有提供经验证的稳定 UUID，因此暂不支持与 NVIDIA 相同的单卡 UUID 持久绑定。
-
-## Agent、SSH 与 Web
-
-[Handfree SSH MCP](https://github.com/Ironboxplus/handfree-ssh-mcp) 可作为通信通道：选择 SSH 主机后，通过通用插件接口获取该主机安装版本的 skill，再调用 `rexp` 命令。服务器不需要为此额外开放 HTTP 服务。
-
-每台主机保留独立的 `platformRoot`、`rexpPath` 和实验环境，个人 SSH 配置与凭据保存在控制端用户目录中。REXP 可以独立使用，不依赖 Handfree，也不需要额外安装 REXP 客户端包。
-
-Web 控制台是独立组件，负责多节点资源展示、实验与参数搜索可视化、通知及管理操作；`pip install rexprun` 安装的是节点端平台。其他 Agent 也可以通过 CLI 或 `rexp mcp` 接入。
-
-## 从旧测试包迁移
-
-旧 `rexp-server` 与 `rexprun` 提供相同的 `rexp` 模块，不应同时安装在同一环境中。迁移前安全停止实验和调度器，准备好正式 PyPI 的 `rexprun` 安装包，再卸载旧包并安装新版。保留已有平台根目录、实验环境和记录，不重新初始化。
-
-
-Linux systemd 节点可用 `rexp autostart --enable` 开启调度器开机自启动，
-`rexp autostart --disable` 关闭；关闭不影响当前实验。自动服务仅从有效断点恢复被中断的任务，
-保留用户主动暂停状态。注册后 `rexp start` / `rexp stop` 可手动启停后台服务。
-
-
-## 摩尔线程 MUSA 节点
-
-整卡 Linux 节点通过 `mthreads-gmi -q --json` 探测，`accelerator_backend: musa`；设备继续显示为 GPU。平台不导入 torch_musa 进行硬件监测，不安装或替换驱动、SDK、PyTorch。实验环境须有兼容的 torch 与 torch_musa，可复用镜像自带解释器：
-
-```sh
-rexp node env add musa --python /path/to/python --description "摩尔线程 MUSA 训练与推理环境；版本见探测信息"
-rexp node env show musa --refresh
-rexp project create musa_check --template musa_smoke
-rexp project create musa_search --template ray_tune_musa
-```
-
-实验配置 `resources.accelerator_backend: musa` 与 `gpu_count` 指定后端和卡数。实验内先导入 torch_musa，再用 `torch.musa` / `musa:0`，不得静默回退 CPU。CUDA 生态依赖不会自动转换；按厂商兼容表选择依赖。
-
-平台保存驱动 UUID 作为授权/分配身份，调度时刷新当前编号；MUSA_VISIBLE_DEVICES 只写数字编号，空任务用 -1。当前驱动会忽略无效字符串和 UUID，因此不要自行填写这些值；非法继承掩码按无授权处理。MTHREADS_VISIBLE_DEVICES 属于容器范围，平台不改写。每个 Ray 尝试获得平台租约后才导入用户代码；Ray 不分配 GPU。支持原有让位、暂停/继续、按页查询和清理。缺少环境能力或设备身份时等待并说明原因。当前支持整卡，不自动猜测 MPC 分区或异构混合节点的映射。
-
-## 实验室 HTTP API 规划
-
-新分支 `codex/lab-http-api` 记录 [实验室集中 Web / 节点 API 规划](docs/lab-http-plan.md)。目前尚未实现或启动 HTTP 节点服务，现有 CLI 与 SSH 使用方式保留。
-
-## 实验室集中管理开发分支
-
-`codex/lab-http-api` 增加独立节点 HTTP API 和成员 `rexp lab` 接口，中央 Web 管理账号、归属和优先级，各服务器仍自行调度。多人共享队列需新建 Linux root 管理的节点服务，成员实验降权执行；不直接转换现有私人平台根目录。部署、命令和验证范围见 `docs/lab-http-plan.md`。本分支尚未更新任何实验服务器。
+MIT License
