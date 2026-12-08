@@ -194,10 +194,39 @@ class HubClient:
         body = {"confirmRunId": run_id} if (action in ("cancel", "clean") and confirm) else {}
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/{action}", body=body)
 
+    def preview_placement(
+        self,
+        *,
+        config_file: str | None = None,
+        gpu_count: int | None = None,
+        gpu_model: str | None = None,
+        min_vram_gb: float = 0.0,
+        accelerator_backend: str = "auto",
+        environment: str | None = None,
+        target_node: str | None = None,
+    ) -> dict:
+        body: dict = {
+            "min_vram_gb": min_vram_gb,
+            "accelerator_backend": accelerator_backend,
+        }
+        if config_file:
+            body["config"] = Path(config_file).expanduser().read_text(encoding="utf-8")
+        if gpu_count is not None:
+            body["gpu_count"] = gpu_count
+        if gpu_model:
+            body["gpu_model"] = gpu_model
+        if environment:
+            body["environment"] = environment
+        if target_node:
+            body["target_node"] = target_node
+        return self.request("POST", "/api/v1/hub/placement/preview", body=body)
+
     def submit(self, node_id: str, project_dir: str, config_file: str, *, version: str = "v1") -> dict:
         from rexp.server.lab_client import pack_project_sources
 
         payload = pack_project_sources(project_dir, config_file, version=version)
+        if not node_id or node_id == "auto":
+            return self.request("POST", "/api/v1/hub/submit", body=payload)
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/submit", body=payload)
 
     def set_priority(self, node_id: str, run_id: str, priority: int) -> dict:

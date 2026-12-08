@@ -274,15 +274,36 @@ def remote_assets(node_id: str, url: str = typer.Option(None, "--url")):
     _out(HubClient(base_url=url).node_assets(node_id))
 
 
+@hub_app.command("placement-preview")
+def placement_preview(
+    config: str = typer.Option(None, "--config", help="Optional experiment YAML config to evaluate."),
+    gpu_count: int = typer.Option(None, "--gpu-count"),
+    gpu_model: str = typer.Option(None, "--gpu-model"),
+    min_vram_gb: float = typer.Option(0.0, "--min-vram-gb"),
+    environment: str = typer.Option(None, "--environment"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Preview which lab compute node the Central Hub would select for an experiment."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).preview_placement(
+        config_file=config,
+        gpu_count=gpu_count,
+        gpu_model=gpu_model,
+        min_vram_gb=min_vram_gb,
+        environment=environment,
+    ))
+
+
 @hub_app.command("submit")
 def remote_submit(
-    node_id: str,
+    node_id: str = typer.Argument("auto", help="Target node ID, or 'auto' for Hub smart placement."),
     project_dir: str = typer.Option(..., "--project-dir"),
     config: str = typer.Option(..., "--config"),
     version: str = typer.Option("v1", "--version"),
     url: str = typer.Option(None, "--url"),
 ):
-    """Submit an experiment directly to a registered node via the Central Hub (no SSH required)."""
+    """Submit an experiment to a specific node or 'auto' (Hub selects the best matching node)."""
     from rexp.hub.client import HubClient
 
     _out(HubClient(base_url=url).submit(node_id, project_dir, config, version=version))

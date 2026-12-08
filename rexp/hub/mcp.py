@@ -65,8 +65,25 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         return _client().node_logs(node_id, run_id, lines=lines)
 
     @mcp.tool()
+    def preview_placement(
+        config_file: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        gpu_model: Optional[str] = None,
+        min_vram_gb: float = 0.0,
+        environment: Optional[str] = None,
+    ) -> dict:
+        """Dry-run cross-node smart placement to see which lab server matches the requested GPU model/VRAM/environment."""
+        return _client().preview_placement(
+            config_file=config_file,
+            gpu_count=gpu_count,
+            gpu_model=gpu_model,
+            min_vram_gb=min_vram_gb,
+            environment=environment,
+        )
+
+    @mcp.tool()
     def submit_experiment(node_id: str, project_dir: str, config_file: str, version: str = "v1") -> dict:
-        """Submit a local experiment project directly to a target node via the Central Hub."""
+        """Submit a local experiment project to a target node (or pass node_id='auto' for Hub smart node selection)."""
         return _client().submit(node_id, project_dir, config_file, version=version)
 
     @mcp.tool()

@@ -405,6 +405,22 @@ def storage_info(paths: Paths) -> dict:
     }
 
 
+def environments_summary(paths: Paths) -> list[dict]:
+    from rexp.core.config import load_nodes_config
+
+    cfg = load_nodes_config(paths)
+    owners_file = paths.internal_dir() / 'lab-environments.json'
+    owners = json.loads(owners_file.read_text()) if owners_file.exists() else {}
+    return [
+        {
+            'name': name,
+            'owner_uid': owners.get(name),
+            'description': env.description or '',
+        }
+        for name, env in sorted(cfg.environments.items())
+    ]
+
+
 def set_shared_root(paths: Paths, name: str, path: str) -> dict:
     import re
     from rexp.core.config import load_nodes_config, save_nodes_config

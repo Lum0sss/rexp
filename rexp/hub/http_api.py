@@ -65,6 +65,12 @@ class HubApi:
                 mine=mine,
             )
 
+        if pathname == "/api/v1/hub/placement/preview" and method == "POST":
+            return self.service.preview_placement(session, body)
+
+        if pathname == "/api/v1/hub/submit" and method == "POST":
+            return self.service.submit_auto(session, body)
+
         if pathname == "/api/v1/hub/join-tokens" and method == "POST":
             return self.service.create_join_token(
                 session,

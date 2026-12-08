@@ -68,7 +68,8 @@ class NodeApi:
                     'scheduler_authority': 'node',
                     'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
                     'storage': lab.storage_info(paths),
-                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit']}
+                    'environments': lab.environments_summary(paths),
+                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             if not owner:

@@ -52,11 +52,11 @@
 - [x] **统一身份与管理员会话**：以一致 Linux 用户名自动在目标节点核验并缓存 `(username, uid)` 映射；成员读写归属隔离、管理员定时过期会话（默认 30 分钟且轮询不自动续期）与管理审计日志 `audit_log`
 - [x] **定向路由与标准 HTTP API 契约**：提供 `/api/v1/hub/health`、`auth/*`、`overview`（聚合全集群节点、卡型统计 `by_gpu_model` 与外部占卡人）、`nodes*`、`users*`、`audit` 及 `/api/v1/hub/nodes/<node_id>/*` 定向路由，供 CLI、AI Agent 及未来新 Web UI 消费
 
-### Phase 3：跨节点虚拟化与生态增强（中远期计划，暂不实施）
-- [ ] **跨节点算力虚拟化调度**：允许提交时省略目标节点，按卡型/卡数/显存/环境要求由中央全局队列跨机自动选点与留位
+### Phase 3：跨节点虚拟化与生态增强（推进中）
+- [x] **跨节点算力智能选机**：新增 `rexp/hub/placement.py`、`POST /api/v1/hub/placement/preview` 与 `POST /api/v1/hub/submit`（`rexp hub submit auto`），支持按 `gpu_model` / `gpu_count` / `min_vram_gb` / `environment` 在全集群自动选机，同时兼容显式指定节点
 - [ ] **环境配方（Recipe）与按需构建**：中央维护环境配方，结合 NAS wheel 缓存由目标节点用 `uv` 在本机 SSD 按需构建并缓存环境
 - [ ] **基于 NAS 的跨节点 Checkpoint 续跑**：暂停任务恢复时可调度至同卡型的其他空闲节点继续执行
-- [ ] **全新 Web UI**：基于 Phase 2 固化的中央 HTTP API 从零构建简洁好用的新版控制台
+- [x] **轻量化内嵌 Web UI**：零构建依赖、离线可用，内嵌于 `rexp hub serve`（`GET /`），提供 5 秒后台定时采样算力总览、高密度 8 卡+ 网格、实验详情抽屉、成员 UID 关联与一键新机接入向导
 
 ---
 

@@ -578,6 +578,36 @@ class HubService:
         runs.sort(key=lambda r: r.get("submitted_at") or "", reverse=True)
         return {"runs": runs, "errors": errors, "total": len(runs)}
 
+    def preview_placement(self, session: dict, body: dict) -> dict:
+        from rexp.hub.placement import evaluate_placement
+
+        overview = self.cluster_overview(session, include_resources=True, force_refresh=True)
+        return evaluate_placement(
+            overview,
+            config_yaml=body.get("config"),
+            gpu_count=body.get("gpu_count"),
+            gpu_model=body.get("gpu_model"),
+            min_vram_gb=body.get("min_vram_gb", 0.0),
+            accelerator_backend=body.get("accelerator_backend", "auto"),
+            environment=body.get("environment"),
+            target_node=body.get("target_node"),
+            requester_uid=session.get("server_uid"),
+        )
+
+    def submit_auto(self, session: dict, body: dict) -> dict:
+        if not isinstance(body, dict) or not body.get("config"):
+            raise HubError(400, "config YAML text is required for auto-placement submit")
+        plan = self.preview_placement(session, {
+            "config": body.get("config"),
+            "target_node": body.get("target_node"),
+        })
+        chosen = plan.get("selected_node")
+        if not chosen:
+            reasons = "; ".join(f"{r['node_id']}: {r['reason']}" for r in plan.get("rejected", []))
+            raise HubError(422, f"No eligible compute node found ({reasons or 'no online nodes'})")
+        result = self.proxy_node_request(session, chosen, "POST", "/submit", {}, body)
+        return {**result, "selected_node": chosen, "placement": plan}
+
     # ---------------- scoped node routing ------------------------------
     def _load_active_node(self, node_id: str, *, allow_maintenance: bool = True) -> dict:
         node = self.store.get_node(node_id, include_secret=True)

@@ -460,3 +460,69 @@ class CentralHubTests(unittest.TestCase):
         alice2 = HubClient(base_url=self.hub_url, token="")
         alice2.login("alice_new", "new-password")
         self.assertEqual(alice2.me()["username"], "alice_new")
+
+    def test_smart_cross_node_placement_preview_and_auto_submit(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+        admin.register_node(self.node_b["url"], self.node_b["token"])
+
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+
+        proj = Path(self.temp.name) / "auto_proj"
+        (proj / "experiment").mkdir(parents=True)
+        (proj / "configs").mkdir(parents=True)
+        (proj / "experiment" / "experiment.py").write_text("class Experiment:\n    pass\n", encoding="utf-8")
+        a100_cfg = proj / "configs" / "a100.yaml"
+        a100_cfg.write_text(
+            "experiment:\n"
+            "  name: a100_job\n"
+            "  description: 自动选机 A100 测试\n"
+            "  total_samples: 2\n"
+            "  resources:\n"
+            "    accelerator_backend: cuda\n"
+            "    gpu_count: 1\n"
+            "    gpu_model: \"A100\"\n"
+            "    min_vram_gb: 40\n",
+            encoding="utf-8",
+        )
+        h100_cfg = proj / "configs" / "h100.yaml"
+        h100_cfg.write_text(a100_cfg.read_text().replace("A100", "H100"), encoding="utf-8")
+
+        orig_dispatch = http_api.NodeApi.dispatch
+
+        def fake_dispatch(node_api_self, method, pathname, query, body):
+            if pathname == "/api/v1/resources" and method == "GET":
+                if node_api_self.paths.root.name == "gpu-node-a":
+                    return {
+                        "acceleratorBackend": "cuda",
+                        "gpus": [
+                            {"index": 0, "name": "NVIDIA GeForce RTX 4090", "usedMemory": 0.1, "totalMemory": 24.0},
+                            {"index": 1, "name": "NVIDIA GeForce RTX 4090", "usedMemory": 0.1, "totalMemory": 24.0},
+                        ],
+                        "processes": [],
+                    }
+                return {
+                    "acceleratorBackend": "cuda",
+                    "gpus": [
+                        {"index": 0, "name": "NVIDIA A100-SXM4-80GB", "usedMemory": 0.1, "totalMemory": 80.0},
+                    ],
+                    "processes": [],
+                }
+            return orig_dispatch(node_api_self, method, pathname, query, body)
+
+        with mock.patch.object(http_api.NodeApi, "dispatch", fake_dispatch):
+            preview = member.preview_placement(config_file=str(a100_cfg))
+            self.assertEqual(preview["selected_node"], "gpu-node-b")
+            self.assertEqual(preview["rejected"][0]["node_id"], "gpu-node-a")
+
+            submitted = member.submit("auto", str(proj), str(a100_cfg))
+            self.assertEqual(submitted["selected_node"], "gpu-node-b")
+            self.assertEqual(submitted["owner_name"], self.username)
+
+            with self.assertRaises(HubClientError) as err:
+                member.submit("auto", str(proj), str(h100_cfg))
+            self.assertEqual(err.exception.status, 422)
