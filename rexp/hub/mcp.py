@@ -30,9 +30,9 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         return _client().overview(include_resources=include_resources)
 
     @mcp.tool()
-    def cluster_runs(status: str = "all", search: str = "", limit_per_node: int = 20) -> dict:
-        """Aggregate experiments across all online lab nodes (members see only their own runs)."""
-        return _client().cluster_runs(status=status, search=search, limit_per_node=limit_per_node)
+    def cluster_runs(status: str = "all", search: str = "", limit_per_node: int = 20, mine: bool = False) -> dict:
+        """Aggregate experiments across all online lab nodes (set mine=True for only your own runs; each run includes is_owner/can_manage)."""
+        return _client().cluster_runs(status=status, search=search, limit_per_node=limit_per_node, mine=mine)
 
     @mcp.tool()
     def node_resources(node_id: str) -> dict:
@@ -45,14 +45,14 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         return _client().node_assets(node_id)
 
     @mcp.tool()
-    def node_runs(node_id: str, page: int = 1, page_size: int = 30, status: str = "all", search: str = "") -> dict:
-        """List paginated experiments on a specific compute node."""
-        return _client().node_runs(node_id, page=page, page_size=page_size, status=status, search=search)
+    def node_runs(node_id: str, page: int = 1, page_size: int = 30, status: str = "all", search: str = "", mine: bool = False) -> dict:
+        """List paginated experiments on a specific compute node (read-all by default; set mine=True for only your own)."""
+        return _client().node_runs(node_id, page=page, page_size=page_size, status=status, search=search, mine=mine)
 
     @mcp.tool()
-    def node_queue(node_id: str, page: int = 1, page_size: int = 30) -> dict:
-        """Inspect a node's dispatch queue, GPU model requests, reservations, and wait reasons."""
-        return _client().node_queue(node_id, page=page, page_size=page_size)
+    def node_queue(node_id: str, page: int = 1, page_size: int = 30, mine: bool = False) -> dict:
+        """Inspect a node's full dispatch queue, GPU model requests, reservations, and wait reasons."""
+        return _client().node_queue(node_id, page=page, page_size=page_size, mine=mine)
 
     @mcp.tool()
     def run_detail(node_id: str, run_id: str) -> dict:

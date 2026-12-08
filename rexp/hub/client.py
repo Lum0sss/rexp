@@ -126,12 +126,27 @@ class HubClient:
     def overview(self, *, include_resources: bool = True) -> dict:
         return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
 
-    def cluster_runs(self, *, status: str = "all", search: str = "", limit_per_node: int = 20) -> dict:
-        return self.request(
-            "GET",
-            "/api/v1/hub/runs",
-            query={"status": status, "search": search, "limit_per_node": limit_per_node},
-        )
+    def cluster_runs(self, *, status: str = "all", search: str = "", limit_per_node: int = 20, mine: bool = False) -> dict:
+        query: dict = {"status": status, "search": search, "limit_per_node": limit_per_node}
+        if mine:
+            query["mine"] = "1"
+        return self.request("GET", "/api/v1/hub/runs", query=query)
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        role: str = "member",
+        server_username: str | None = None,
+    ) -> dict:
+        body: dict = {"username": username, "password": password, "role": role}
+        if server_username:
+            body["server_username"] = server_username
+        return self.request("POST", "/api/v1/hub/users", body=body)
+
+    def list_users(self) -> dict:
+        return self.request("GET", "/api/v1/hub/users")
 
     def register_node(self, api_url: str, token: str, *, node_id: str | None = None, description: str = "") -> dict:
         body = {"api_url": api_url, "token": token, "description": description}
@@ -151,19 +166,17 @@ class HubClient:
             body["node_id"] = node_id
         return self.request("POST", "/api/v1/hub/join-tokens", body=body)
 
-    def node_runs(self, node_id: str, *, page: int = 1, page_size: int = 30, status: str = "all", search: str = "") -> dict:
-        return self.request(
-            "GET",
-            f"/api/v1/hub/nodes/{node_id}/runs",
-            query={"page": page, "page_size": page_size, "status": status, "search": search},
-        )
+    def node_runs(self, node_id: str, *, page: int = 1, page_size: int = 30, status: str = "all", search: str = "", mine: bool = False) -> dict:
+        query: dict = {"page": page, "page_size": page_size, "status": status, "search": search}
+        if mine:
+            query["mine"] = "1"
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs", query=query)
 
-    def node_queue(self, node_id: str, *, page: int = 1, page_size: int = 30) -> dict:
-        return self.request(
-            "GET",
-            f"/api/v1/hub/nodes/{node_id}/queue",
-            query={"page": page, "page_size": page_size},
-        )
+    def node_queue(self, node_id: str, *, page: int = 1, page_size: int = 30, mine: bool = False) -> dict:
+        query: dict = {"page": page, "page_size": page_size}
+        if mine:
+            query["mine"] = "1"
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/queue", query=query)
 
     def node_resources(self, node_id: str) -> dict:
         return self.request("GET", f"/api/v1/hub/nodes/{node_id}/resources")

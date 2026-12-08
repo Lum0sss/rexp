@@ -85,6 +85,7 @@ class HubStore:
                 CREATE TABLE IF NOT EXISTS users (
                     username TEXT PRIMARY KEY,
                     role TEXT NOT NULL DEFAULT 'member',
+                    server_username TEXT,
                     password_hash TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
@@ -128,6 +129,11 @@ class HubStore:
                 """
             )
             self._conn.commit()
+            cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "server_username" not in cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN server_username TEXT")
+                self._conn.execute("UPDATE users SET server_username = username WHERE server_username IS NULL")
+                self._conn.commit()
 
     # ---------------- nodes --------------------------------------------
     def upsert_node(
@@ -221,25 +227,37 @@ class HubStore:
         return data
 
     # ---------------- users & bindings ---------------------------------
-    def upsert_user(self, username: str, password: str, *, role: str = "member", enabled: bool = True) -> dict:
+    def upsert_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        role: str = "member",
+        server_username: str | None = None,
+        enabled: bool = True,
+    ) -> dict:
         import re
 
-        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", username):
-            raise ValueError("Username must be a valid POSIX username")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", username):
+            raise ValueError("Username must match [A-Za-z0-9_.-]{1,64}")
+        target_server_user = (server_username or username).strip()
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", target_server_user):
+            raise ValueError("server_username must be a valid POSIX username")
         if role not in ("member", "admin"):
             raise ValueError("Role must be member or admin")
         pw_hash = hash_password(password)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO users(username, role, password_hash, enabled, created_at)
-                VALUES(?, ?, ?, ?, ?)
+                INSERT INTO users(username, role, server_username, password_hash, enabled, created_at)
+                VALUES(?, ?, ?, ?, ?, ?)
                 ON CONFLICT(username) DO UPDATE SET
                     role=excluded.role,
+                    server_username=excluded.server_username,
                     password_hash=excluded.password_hash,
                     enabled=excluded.enabled
                 """,
-                (username, role, pw_hash, int(bool(enabled)), now_iso()),
+                (username, role, target_server_user, pw_hash, int(bool(enabled)), now_iso()),
             )
             self._conn.commit()
         return self.get_user(username)
@@ -251,6 +269,7 @@ class HubStore:
             return None
         data = dict(row)
         data["enabled"] = bool(data["enabled"])
+        data["server_username"] = data.get("server_username") or data["username"]
         if not include_hash:
             data.pop("password_hash", None)
         return data
@@ -258,9 +277,16 @@ class HubStore:
     def list_users(self) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT username, role, enabled, created_at FROM users ORDER BY username"
+                "SELECT username, role, server_username, enabled, created_at FROM users ORDER BY username"
             ).fetchall()
-        return [{**dict(r), "enabled": bool(r["enabled"])} for r in rows]
+        return [
+            {
+                **dict(r),
+                "server_username": r["server_username"] or r["username"],
+                "enabled": bool(r["enabled"]),
+            }
+            for r in rows
+        ]
 
     def get_binding(self, username: str, node_id: str, node_instance_id: str) -> dict | None:
         with self._lock:

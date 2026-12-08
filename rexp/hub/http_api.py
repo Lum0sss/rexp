@@ -46,11 +46,13 @@ class HubApi:
             return self.service.cluster_overview(session, include_resources=include_res)
 
         if pathname == "/api/v1/hub/runs" and method == "GET":
+            mine = str(query.get("mine", "")).lower() in ("1", "true", "yes")
             return self.service.cluster_runs(
                 session,
                 status=query.get("status", "all"),
                 search=query.get("search", ""),
                 limit_per_node=int(query.get("limit_per_node", "20")),
+                mine=mine,
             )
 
         if pathname == "/api/v1/hub/join-tokens" and method == "POST":
@@ -83,6 +85,7 @@ class HubApi:
                     str(body.get("username", "")),
                     str(body.get("password", "")),
                     role=str(body.get("role", "member")),
+                    server_username=body.get("server_username"),
                 )
 
         if pathname == "/api/v1/hub/audit" and method == "GET":

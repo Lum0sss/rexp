@@ -54,6 +54,7 @@ class HubService:
             raise HubError(401, "User account is disabled")
         return {
             "username": session["username"],
+            "server_username": user["server_username"],
             "role": session["role"],
             "expires_at": session["expires_at"],
         }
@@ -71,14 +72,21 @@ class HubService:
             raise HubError(403, "Administrator role is required for this operation")
 
     # ---------------- users --------------------------------------------
-    def create_user(self, session: dict, username: str, password: str, role: str = "member") -> dict:
+    def create_user(
+        self,
+        session: dict,
+        username: str,
+        password: str,
+        role: str = "member",
+        server_username: str | None = None,
+    ) -> dict:
         self._require_admin(session)
-        user = self.store.upsert_user(username, password, role=role)
+        user = self.store.upsert_user(username, password, role=role, server_username=server_username)
         self.store.record_audit(
             actor=session["username"],
             role=session["role"],
             action="user.upsert",
-            detail={"username": username, "role": role},
+            detail={"username": username, "role": role, "server_username": user["server_username"]},
         )
         return user
 
@@ -356,6 +364,13 @@ class HubService:
             },
         }
 
+    @staticmethod
+    def _annotate_run(run: dict, *, server_username: str, is_admin: bool) -> dict:
+        if not isinstance(run, dict):
+            return run
+        is_owner = run.get("owner_name") == server_username
+        return {**run, "is_owner": is_owner, "can_manage": bool(is_admin or is_owner)}
+
     def cluster_runs(
         self,
         session: dict,
@@ -363,19 +378,21 @@ class HubService:
         status: str = "all",
         search: str = "",
         limit_per_node: int = 20,
+        mine: bool = False,
     ) -> dict:
         limit_per_node = max(1, min(100, int(limit_per_node)))
         nodes = [n for n in self.store.list_nodes(include_secret=True) if n["status"] != "disabled"]
         if not nodes:
             return {"runs": [], "errors": {}, "total": 0}
         is_admin = session["role"] == "admin"
+        server_username = session.get("server_username") or session["username"]
         actor = f"{session['role']}:{session['username']}"
 
         def _fetch(node: dict):
             query: dict = {"page": 1, "page_size": limit_per_node, "status": status, "search": search}
             try:
-                if not is_admin:
-                    query.update(self._resolve_member_scope(node, session["username"]))
+                if mine:
+                    query.update(self._resolve_member_scope(node, server_username))
                 data, _ = request_node(
                     api_url=node["api_url"],
                     token=node["token"],
@@ -386,7 +403,14 @@ class HubService:
                     actor=actor,
                     verify_tls=self.verify_tls,
                 )
-                return node["node_id"], [{**r, "node_id": node["node_id"]} for r in data.get("runs", [])], None
+                return (
+                    node["node_id"],
+                    [
+                        {**self._annotate_run(r, server_username=server_username, is_admin=is_admin), "node_id": node["node_id"]}
+                        for r in data.get("runs", [])
+                    ],
+                    None,
+                )
             except (HubError, NodeClientError) as exc:
                 return node["node_id"], [], exc.message
 
@@ -445,21 +469,23 @@ class HubService:
     ) -> dict:
         node = self._load_active_node(node_id, allow_maintenance=True)
         is_admin = session["role"] == "admin"
+        server_username = session.get("server_username") or session["username"]
         actor = f"{session['role']}:{session['username']}"
         clean_sub = "/" + subpath.lstrip("/")
         node_path = f"/api/v1{clean_sub}"
         parts = [p for p in clean_sub.strip("/").split("/") if p]
 
         # Strip any client-supplied owner_uid / owner_name — Hub is the sole authority.
-        forwarded_query = {k: v for k, v in (query or {}).items() if k not in ("owner_uid", "owner_name")}
+        mine_only = str((query or {}).get("mine", "")).lower() in ("1", "true", "yes")
+        forwarded_query = {k: v for k, v in (query or {}).items() if k not in ("owner_uid", "owner_name", "mine")}
 
         if method == "GET":
             if parts == ["accounts", "resolve"]:
                 self._require_admin(session)
             if len(parts) == 3 and parts[0] == "runs" and parts[2] == "priority-plan":
                 self._require_admin(session)
-            if not is_admin and parts and parts[0] in ("runs", "queue", "tune", "status"):
-                scope = self._resolve_member_scope(node, session["username"])
+            if mine_only and parts and parts[0] in ("runs", "queue", "tune", "status"):
+                scope = self._resolve_member_scope(node, server_username)
                 forwarded_query.update(scope)
             try:
                 data, _ = request_node(
@@ -472,6 +498,17 @@ class HubService:
                     actor=actor,
                     verify_tls=self.verify_tls,
                 )
+                if isinstance(data, dict):
+                    if isinstance(data.get("runs"), list):
+                        data = {
+                            **data,
+                            "runs": [
+                                self._annotate_run(r, server_username=server_username, is_admin=is_admin)
+                                for r in data["runs"]
+                            ],
+                        }
+                    elif len(parts) == 2 and parts[0] == "runs":
+                        data = self._annotate_run(data, server_username=server_username, is_admin=is_admin)
                 return data
             except NodeClientError as exc:
                 raise HubError(exc.status, exc.message) from exc
@@ -480,8 +517,8 @@ class HubService:
             if parts == ["submit"]:
                 if node["status"] == "maintenance":
                     raise HubError(503, f"Node {node_id!r} is in maintenance mode and not accepting new submissions")
-                # Always derive submitter UID/username from Hub session + node /accounts/resolve.
-                scope = self._resolve_member_scope(node, session["username"])
+                # Always derive submitter UID/username from Hub session's linked server_username.
+                scope = self._resolve_member_scope(node, server_username)
                 payload = {
                     **{k: v for k, v in (body or {}).items() if k not in ("owner_uid", "owner_name")},
                     **scope,
@@ -506,7 +543,7 @@ class HubService:
                     action="node.submit",
                     target_node=node_id,
                     target_run=data.get("run_id"),
-                    detail={"project": payload.get("project"), "version": payload.get("version", "v1")},
+                    detail={"project": payload.get("project"), "version": payload.get("version", "v1"), "server_username": server_username},
                 )
                 return data
             if parts == ["scheduler"]:
@@ -521,7 +558,7 @@ class HubService:
                     raise HubError(400, f"Unsupported run action: {action}")
                 elif not is_admin:
                     # Verify ownership on the node before forwarding any mutating action.
-                    scope = self._resolve_member_scope(node, session["username"])
+                    scope = self._resolve_member_scope(node, server_username)
                     try:
                         request_node(
                             api_url=node["api_url"],

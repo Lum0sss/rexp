@@ -113,14 +113,49 @@ def user_add(
     username: str,
     password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
     role: str = typer.Option("member", "--role", help="member | admin"),
+    server_user: str = typer.Option(None, "--server-user", help="Linked Linux username on compute servers (defaults to username)."),
+    url: str = typer.Option(None, "--url", help="Remote Hub URL (or omit with --dir for local Hub DB)."),
     hub_dir: str = typer.Option(None, "--dir"),
 ):
-    """Create or update a Hub user (must match their Linux username across nodes)."""
+    """Create or update a Hub user and link them to their Linux compute server username."""
+    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
+        try:
+            from rexp.hub.client import HubClient
+
+            _out(HubClient(base_url=url).create_user(username, password, role=role, server_username=server_user))
+            return
+        except ValueError:
+            if url:
+                raise
     from rexp.hub.store import HubStore
 
     store = HubStore(_hub_dir(hub_dir))
     try:
-        _out(store.upsert_user(username, password, role=role))
+        _out(store.upsert_user(username, password, role=role, server_username=server_user))
+    finally:
+        store.close()
+
+
+@hub_app.command("user-list")
+def user_list(
+    url: str = typer.Option(None, "--url"),
+    hub_dir: str = typer.Option(None, "--dir"),
+):
+    """List Hub users and their linked Linux server usernames (admin-only remotely)."""
+    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
+        try:
+            from rexp.hub.client import HubClient
+
+            _out(HubClient(base_url=url).list_users())
+            return
+        except ValueError:
+            if url:
+                raise
+    from rexp.hub.store import HubStore
+
+    store = HubStore(_hub_dir(hub_dir))
+    try:
+        _out({"users": store.list_users()})
     finally:
         store.close()
 
@@ -200,12 +235,13 @@ def remote_runs(
     page_size: int = typer.Option(30, "--page-size"),
     status: str = typer.Option("all", "--status"),
     search: str = typer.Option("", "--search"),
+    mine: bool = typer.Option(False, "--mine", help="Only show runs owned by your linked server account."),
     url: str = typer.Option(None, "--url"),
 ):
     """List runs on a registered node via the remote Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_runs(node_id, page=page, page_size=page_size, status=status, search=search))
+    _out(HubClient(base_url=url).node_runs(node_id, page=page, page_size=page_size, status=status, search=search, mine=mine))
 
 
 @hub_app.command("queue")
@@ -213,12 +249,13 @@ def remote_queue(
     node_id: str,
     page: int = 1,
     page_size: int = typer.Option(30, "--page-size"),
+    mine: bool = typer.Option(False, "--mine", help="Only show your own queued runs."),
     url: str = typer.Option(None, "--url"),
 ):
-    """Inspect a node's dispatch queue via the remote Central Hub."""
+    """Inspect a node's dispatch queue via the remote Central Hub (full queue by default)."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_queue(node_id, page=page, page_size=page_size))
+    _out(HubClient(base_url=url).node_queue(node_id, page=page, page_size=page_size, mine=mine))
 
 
 @hub_app.command("resources")
@@ -343,12 +380,13 @@ def cluster_runs_cmd(
     status: str = typer.Option("all", "--status"),
     search: str = typer.Option("", "--search"),
     limit_per_node: int = typer.Option(20, "--limit-per-node"),
+    mine: bool = typer.Option(True, "--mine/--all", help="Show only your runs (--mine) or all lab runs (--all)."),
     url: str = typer.Option(None, "--url"),
 ):
-    """Aggregate your experiments (or all runs as admin) across every registered lab node."""
+    """Aggregate experiments across every registered lab node."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).cluster_runs(status=status, search=search, limit_per_node=limit_per_node))
+    _out(HubClient(base_url=url).cluster_runs(status=status, search=search, limit_per_node=limit_per_node, mine=mine))
 
 
 @hub_app.command("expedite")

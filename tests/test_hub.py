@@ -158,18 +158,28 @@ class CentralHubTests(unittest.TestCase):
         self.assertEqual(overview["totals"]["by_gpu_model"]["RTX 4090"], {"total": 2, "busy": 1, "free": 1})
         self.assertEqual(overview["totals"]["by_gpu_model"]["A100 80GB"], {"total": 1, "busy": 0, "free": 1})
 
-        # 4. Member scoping & RBAC across runs on node A.
+        # 4. Lab dashboard transparency: members see all runs/queue with is_owner/can_manage flags,
+        # can filter with mine=1, and can ONLY mutate their own runs.
         own_run = self._submit_run(self.node_a, self.uid, self.username)
         other_run = self._submit_run(self.node_a, self.uid + 100, "otheruser")
 
-        # Member sees only own run (even if attempting to spoof owner_uid in query).
-        member_runs = self._http(
+        # Full view shows both runs so members know queue position and others' progress.
+        all_member_runs = self._http("GET", "/api/v1/hub/nodes/gpu-node-a/runs", token=member_tok)
+        self.assertEqual(all_member_runs["total"], 2)
+        by_id = {r["run_id"]: r for r in all_member_runs["runs"]}
+        self.assertTrue(by_id[own_run["run_id"]]["is_owner"])
+        self.assertTrue(by_id[own_run["run_id"]]["can_manage"])
+        self.assertFalse(by_id[other_run["run_id"]]["is_owner"])
+        self.assertFalse(by_id[other_run["run_id"]]["can_manage"])
+
+        # mine=1 filters strictly to own runs (even if client tries to spoof owner_uid).
+        mine_runs = self._http(
             "GET",
-            f"/api/v1/hub/nodes/gpu-node-a/runs?owner_uid={self.uid + 100}&owner_name=otheruser",
+            f"/api/v1/hub/nodes/gpu-node-a/runs?mine=1&owner_uid={self.uid + 100}&owner_name=otheruser",
             token=member_tok,
         )
-        self.assertEqual(member_runs["total"], 1)
-        self.assertEqual(member_runs["runs"][0]["run_id"], own_run["run_id"])
+        self.assertEqual(mine_runs["total"], 1)
+        self.assertEqual(mine_runs["runs"][0]["run_id"], own_run["run_id"])
 
         # Member cannot cancel another user's run or change priority.
         with self.assertRaises(HTTPError) as err:
@@ -355,12 +365,23 @@ class CentralHubTests(unittest.TestCase):
         self._submit_run(self.node_a, self.uid + 100, "otheruser")
         self._submit_run(self.node_b, self.uid, self.username)
 
-        # Member sees only their 2 runs aggregated across node A and node B.
+        # Member sees all 3 runs across nodes by default (with is_owner), and 2 with mine=True.
         member = HubClient(base_url=self.hub_url, token="")
         member.login(self.username, "member-secret")
-        m_runs = member.cluster_runs()
-        self.assertEqual(m_runs["total"], 2)
-        self.assertEqual({r["node_id"] for r in m_runs["runs"]}, {"gpu-node-a", "gpu-node-b"})
+        m_all = member.cluster_runs(mine=False)
+        self.assertEqual(m_all["total"], 3)
+        self.assertEqual(sum(1 for r in m_all["runs"] if r["is_owner"]), 2)
+        m_mine = member.cluster_runs(mine=True)
+        self.assertEqual(m_mine["total"], 2)
+        self.assertEqual({r["node_id"] for r in m_mine["runs"]}, {"gpu-node-a", "gpu-node-b"})
+
+        # Admin creates a member with distinct Hub login name mapped to server_username.
+        created = admin.create_user("lab_student_01", "student-pass", role="member", server_username=self.username)
+        self.assertEqual(created["server_username"], self.username)
+        student = HubClient(base_url=self.hub_url, token="")
+        student.login("lab_student_01", "student-pass")
+        self.assertEqual(student.me()["server_username"], self.username)
+        self.assertEqual(student.cluster_runs(mine=True)["total"], 2)
 
         # Admin sees all 3 runs aggregated across both nodes.
         a_runs = admin.cluster_runs()
