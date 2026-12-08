@@ -1,11 +1,6 @@
-# Exclude personal/private documents from published distributions
-exclude 提示词.md
-exclude docs/环境问题记录.md
+# Exclude local agent folders and build caches from sdists
 exclude .codex
 exclude .agents
-
-# Exclude caches and build leftovers from sdists
 global-exclude __pycache__ *.py[cod]
 global-exclude .DS_Store
 recursive-exclude * __pycache__
-exclude HANDOFF.md
