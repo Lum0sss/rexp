@@ -336,3 +336,45 @@ def join_token(
         _out(HubService(store).create_join_token(None, hub_url=url, ttl_seconds=ttl, node_id_hint=node_id, description=description))
     finally:
         store.close()
+
+
+@hub_app.command("my-runs")
+def cluster_runs_cmd(
+    status: str = typer.Option("all", "--status"),
+    search: str = typer.Option("", "--search"),
+    limit_per_node: int = typer.Option(20, "--limit-per-node"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Aggregate your experiments (or all runs as admin) across every registered lab node."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).cluster_runs(status=status, search=search, limit_per_node=limit_per_node))
+
+
+@hub_app.command("expedite")
+def expedite_cmd(
+    node_id: str,
+    run_id: str,
+    confirm: bool = typer.Option(False, "--confirm", help="Confirm and execute the previewed priority preemption plan."),
+    url: str = typer.Option(None, "--url"),
+):
+    """Admin-only: preview (or confirm with --confirm) a safe checkpoint preemption plan for a queued GPU run."""
+    from rexp.hub.client import HubClient
+
+    client = HubClient(base_url=url)
+    plan = client.priority_plan(node_id, run_id)
+    if not confirm:
+        _out({"preview": plan, "confirmed": False, "hint": f"Re-run with --confirm to execute this plan for {node_id}/{run_id}"})
+        return
+    _out({"confirmed": True, "plan": client.expedite(node_id, run_id, plan)})
+
+
+@hub_app.command("mcp")
+def hub_mcp_cmd(
+    url: str = typer.Option(None, "--url", help="Optional override for the Central Hub URL."),
+    insecure_tls: bool = typer.Option(False, "--insecure-tls"),
+):
+    """Run the single-entry Central Hub stdio MCP server for AI Agents."""
+    from rexp.hub.mcp import run_hub_mcp
+
+    run_hub_mcp(base_url=url, verify_tls=False if insecure_tls else None)

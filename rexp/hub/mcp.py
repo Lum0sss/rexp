@@ -1,0 +1,113 @@
+"""Single-entry Central Hub MCP server (stdio).
+
+Allows AI Agents to inspect and manage experiments across all registered lab
+compute nodes through one Central Hub configuration — newly onboarded servers
+become available immediately via `node_id` without editing MCP client configs.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from rexp.hub.client import HubClient
+
+
+def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None):
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("rexp-hub")
+
+    def _client() -> HubClient:
+        return HubClient(base_url=base_url, verify_tls=verify_tls)
+
+    @mcp.tool()
+    def hub_session() -> dict:
+        """Return the authenticated Hub user, role, and session expiration."""
+        return _client().me()
+
+    @mcp.tool()
+    def cluster_overview(include_resources: bool = True) -> dict:
+        """List all registered lab compute nodes, GPU model totals, busy/free cards, external occupants, and NAS paths."""
+        return _client().overview(include_resources=include_resources)
+
+    @mcp.tool()
+    def cluster_runs(status: str = "all", search: str = "", limit_per_node: int = 20) -> dict:
+        """Aggregate experiments across all online lab nodes (members see only their own runs)."""
+        return _client().cluster_runs(status=status, search=search, limit_per_node=limit_per_node)
+
+    @mcp.tool()
+    def node_resources(node_id: str) -> dict:
+        """Inspect live GPU/NPU utilization, VRAM, and occupying process usernames on a specific node."""
+        return _client().node_resources(node_id)
+
+    @mcp.tool()
+    def node_assets(node_id: str) -> dict:
+        """List platform-managed models, datasets, and shared NAS storage roots on a specific node."""
+        return _client().node_assets(node_id)
+
+    @mcp.tool()
+    def node_runs(node_id: str, page: int = 1, page_size: int = 30, status: str = "all", search: str = "") -> dict:
+        """List paginated experiments on a specific compute node."""
+        return _client().node_runs(node_id, page=page, page_size=page_size, status=status, search=search)
+
+    @mcp.tool()
+    def node_queue(node_id: str, page: int = 1, page_size: int = 30) -> dict:
+        """Inspect a node's dispatch queue, GPU model requests, reservations, and wait reasons."""
+        return _client().node_queue(node_id, page=page, page_size=page_size)
+
+    @mcp.tool()
+    def run_detail(node_id: str, run_id: str) -> dict:
+        """Inspect detailed status, checkpoint metadata, and management actions for a run."""
+        return _client().node_run(node_id, run_id)
+
+    @mcp.tool()
+    def run_logs(node_id: str, run_id: str, lines: int = 100) -> dict:
+        """Read tail logs of an experiment on a specific node."""
+        return _client().node_logs(node_id, run_id, lines=lines)
+
+    @mcp.tool()
+    def submit_experiment(node_id: str, project_dir: str, config_file: str, version: str = "v1") -> dict:
+        """Submit a local experiment project directly to a target node via the Central Hub."""
+        return _client().submit(node_id, project_dir, config_file, version=version)
+
+    @mcp.tool()
+    def manage_run(node_id: str, run_id: str, action: str, confirm: bool = False) -> dict:
+        """Manage a run: pause, resume, cancel, clean, or retry. Destructive cancel/clean require confirm=True."""
+        if action in ("cancel", "clean") and not confirm:
+            raise ValueError(f"Pass confirm=True after explicit user confirmation to {action} {node_id}/{run_id}")
+        return _client().node_run_action(node_id, run_id, action, confirm=confirm)
+
+    @mcp.tool()
+    def admin_set_priority(node_id: str, run_id: str, priority: int) -> dict:
+        """Admin-only: set scheduling priority (-100 to 100; smaller runs sooner) on a node."""
+        return _client().set_priority(node_id, run_id, priority)
+
+    @mcp.tool()
+    def admin_priority_plan(node_id: str, run_id: str) -> dict:
+        """Admin-only: preview a safe checkpoint-based preemption plan for a queued GPU experiment."""
+        return _client().priority_plan(node_id, run_id)
+
+    @mcp.tool()
+    def admin_expedite(node_id: str, run_id: str, confirmation: dict) -> dict:
+        """Admin-only: execute a previously previewed priority preemption plan."""
+        return _client().expedite(node_id, run_id, confirmation)
+
+    @mcp.tool()
+    def admin_scheduler(node_id: str, action: Optional[str] = None, confirm_node_id: Optional[str] = None) -> dict:
+        """Inspect or (admin-only) start/stop a node's embedded scheduler. Stopping requires confirm_node_id."""
+        return _client().scheduler(node_id, action, confirm_node_id=confirm_node_id)
+
+    @mcp.tool()
+    def admin_join_token(
+        node_id: Optional[str] = None,
+        description: str = "",
+        ttl_seconds: int = 900,
+    ) -> dict:
+        """Admin-only: mint a one-time onboarding join token and copy-paste command for a new server."""
+        return _client().create_join_token(node_id=node_id, description=description, ttl_seconds=ttl_seconds)
+
+    return mcp
+
+
+def run_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None) -> None:
+    mcp = build_hub_mcp(base_url=base_url, verify_tls=verify_tls)
+    mcp.run(transport="stdio")

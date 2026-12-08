@@ -45,6 +45,14 @@ class HubApi:
             include_res = query.get("resources", "1") != "0"
             return self.service.cluster_overview(session, include_resources=include_res)
 
+        if pathname == "/api/v1/hub/runs" and method == "GET":
+            return self.service.cluster_runs(
+                session,
+                status=query.get("status", "all"),
+                search=query.get("search", ""),
+                limit_per_node=int(query.get("limit_per_node", "20")),
+            )
+
         if pathname == "/api/v1/hub/join-tokens" and method == "POST":
             return self.service.create_join_token(
                 session,

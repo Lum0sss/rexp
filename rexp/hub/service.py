@@ -356,6 +356,51 @@ class HubService:
             },
         }
 
+    def cluster_runs(
+        self,
+        session: dict,
+        *,
+        status: str = "all",
+        search: str = "",
+        limit_per_node: int = 20,
+    ) -> dict:
+        limit_per_node = max(1, min(100, int(limit_per_node)))
+        nodes = [n for n in self.store.list_nodes(include_secret=True) if n["status"] != "disabled"]
+        if not nodes:
+            return {"runs": [], "errors": {}, "total": 0}
+        is_admin = session["role"] == "admin"
+        actor = f"{session['role']}:{session['username']}"
+
+        def _fetch(node: dict):
+            query: dict = {"page": 1, "page_size": limit_per_node, "status": status, "search": search}
+            try:
+                if not is_admin:
+                    query.update(self._resolve_member_scope(node, session["username"]))
+                data, _ = request_node(
+                    api_url=node["api_url"],
+                    token=node["token"],
+                    method="GET",
+                    path="/api/v1/runs",
+                    expected_instance_id=node["node_instance_id"],
+                    query=query,
+                    actor=actor,
+                    verify_tls=self.verify_tls,
+                )
+                return node["node_id"], [{**r, "node_id": node["node_id"]} for r in data.get("runs", [])], None
+            except (HubError, NodeClientError) as exc:
+                return node["node_id"], [], exc.message
+
+        runs: list[dict] = []
+        errors: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            for node_id, node_runs, err in pool.map(_fetch, nodes):
+                if err:
+                    errors[node_id] = err
+                else:
+                    runs.extend(node_runs)
+        runs.sort(key=lambda r: r.get("submitted_at") or "", reverse=True)
+        return {"runs": runs, "errors": errors, "total": len(runs)}
+
     # ---------------- scoped node routing ------------------------------
     def _load_active_node(self, node_id: str, *, allow_maintenance: bool = True) -> dict:
         node = self.store.get_node(node_id, include_secret=True)

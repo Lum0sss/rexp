@@ -126,6 +126,13 @@ class HubClient:
     def overview(self, *, include_resources: bool = True) -> dict:
         return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
 
+    def cluster_runs(self, *, status: str = "all", search: str = "", limit_per_node: int = 20) -> dict:
+        return self.request(
+            "GET",
+            "/api/v1/hub/runs",
+            query={"status": status, "search": search, "limit_per_node": limit_per_node},
+        )
+
     def register_node(self, api_url: str, token: str, *, node_id: str | None = None, description: str = "") -> dict:
         body = {"api_url": api_url, "token": token, "description": description}
         if node_id:
@@ -185,6 +192,16 @@ class HubClient:
             "POST",
             f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/priority",
             body={"priority": priority},
+        )
+
+    def priority_plan(self, node_id: str, run_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/priority-plan")
+
+    def expedite(self, node_id: str, run_id: str, confirmation: dict) -> dict:
+        return self.request(
+            "POST",
+            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/expedite",
+            body={"confirmation": confirmation},
         )
 
     def scheduler(self, node_id: str, action: str | None = None, *, confirm_node_id: str | None = None) -> dict:

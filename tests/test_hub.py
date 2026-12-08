@@ -340,3 +340,49 @@ class CentralHubTests(unittest.TestCase):
         with self.assertRaises(HubClientError) as err:
             member.submit("gpu-node-a", str(proj), str(cfg_file))
         self.assertEqual(err.exception.status, 503)
+
+    def test_cluster_runs_aggregation_and_hub_mcp_tools(self):
+        import asyncio
+        from rexp.hub.client import HubClient, save_hub_client_config
+        from rexp.hub.mcp import build_hub_mcp
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin_sess = admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+        admin.register_node(self.node_b["url"], self.node_b["token"])
+
+        self._submit_run(self.node_a, self.uid, self.username)
+        self._submit_run(self.node_a, self.uid + 100, "otheruser")
+        self._submit_run(self.node_b, self.uid, self.username)
+
+        # Member sees only their 2 runs aggregated across node A and node B.
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+        m_runs = member.cluster_runs()
+        self.assertEqual(m_runs["total"], 2)
+        self.assertEqual({r["node_id"] for r in m_runs["runs"]}, {"gpu-node-a", "gpu-node-b"})
+
+        # Admin sees all 3 runs aggregated across both nodes.
+        a_runs = admin.cluster_runs()
+        self.assertEqual(a_runs["total"], 3)
+
+        # Verify Hub MCP server registers expected tools and executes against live Hub.
+        cfg_file = Path(self.temp.name) / "hub-mcp-client.json"
+        with mock.patch.dict(os.environ, {"REXP_HUB_CLIENT_CONFIG": str(cfg_file)}):
+            save_hub_client_config({"url": self.hub_url, "token": admin_sess["token"], "username": "labadmin", "role": "admin"})
+            mcp = build_hub_mcp()
+            tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+            for required in ("cluster_overview", "cluster_runs", "node_resources", "node_queue",
+                             "submit_experiment", "manage_run", "admin_expedite", "admin_join_token"):
+                self.assertIn(required, tools)
+            def call_json(name, args):
+                result = asyncio.run(mcp.call_tool(name, args))
+                if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+                    return result[1]
+                blocks = result[0] if isinstance(result, tuple) else result
+                return json.loads(blocks[0].text)
+
+            payload = call_json("cluster_runs", {})
+            self.assertEqual(payload["total"], 3)
+            joined_cmd = call_json("admin_join_token", {"node_id": "gpu-node-c"})
+            self.assertIn("--join-token", joined_cmd["command"])
