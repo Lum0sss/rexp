@@ -108,9 +108,13 @@ class CentralHubTests(unittest.TestCase):
         return rec
 
     def test_multi_node_onboarding_overview_rbac_and_identity_verification(self):
-        # 1. Health endpoint requires no auth.
+        # 1. Health endpoint and embedded lightweight Web UI require no auth.
         health = self._http("GET", "/api/v1/hub/health")
         self.assertEqual(health["status"], "ok")
+        with urlopen(self.hub_url + "/", timeout=5) as resp:
+            self.assertIn("text/html", resp.headers.get("Content-Type", ""))
+            html = resp.read().decode("utf-8")
+            self.assertIn("REXP Lab Hub", html)
 
         # 2. Admin and member login.
         admin_tok = self._http("POST", "/api/v1/hub/auth/login", body={"username": "labadmin", "password": "admin-secret"})["token"]

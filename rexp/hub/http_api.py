@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import signal
 import ssl
 import threading
@@ -139,19 +140,33 @@ def make_hub_server(
             self.end_headers()
             self.wfile.write(data)
 
+        def respond_html(self, html_bytes: bytes):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
         def handle_request(self):
             self.connection.settimeout(30)
+            parsed = urlsplit(self.path)
+            clean_path = unquote(parsed.path)
+            if self.command == "GET" and clean_path in ("/", "/index.html"):
+                ui_file = Path(__file__).resolve().parent / "web" / "index.html"
+                if ui_file.is_file():
+                    return self.respond_html(ui_file.read_bytes())
+                return self.respond(404, {"error": "Web UI not installed"})
             auth = self.headers.get("Authorization", "")
             token = auth[7:] if auth.startswith("Bearer ") else ""
             try:
-                parsed = urlsplit(self.path)
                 values = parse_qs(parsed.query, keep_blank_values=True)
                 if any(len(v) != 1 for v in values.values()):
                     raise ValueError("Duplicate query parameters")
                 body = {}
                 if self.command == "POST":
                     size = int(self.headers.get("Content-Length", "0"))
-                    clean_path = unquote(parsed.path)
                     max_size = 24 * 1024 * 1024 if clean_path.endswith("/submit") else 65536
                     if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
                         raise ValueError("Invalid request size")
@@ -160,7 +175,7 @@ def make_hub_server(
                         raise ValueError("Request body must be a JSON object")
                 result = app.dispatch(
                     self.command,
-                    unquote(parsed.path),
+                    clean_path,
                     {k: v[0] for k, v in values.items()},
                     body,
                     token=token,

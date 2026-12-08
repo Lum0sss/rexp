@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>REXP Lab Hub</title>
+  <style>
+    :root {
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --surface-muted: #f9fafb;
+      --border: #e5e7eb;
+      --text: #111827;
+      --text-muted: #6b7280;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --slate-soft: #f3f4f6;
+      --radius: 10px;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+
+    /* Login */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 8px 24px rgba(16, 24, 40, 0.06);
+    }
+    .login-card h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+    .login-card p { margin: 0 0 20px; color: var(--text-muted); font-size: 13px; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; font-weight: 500; color: var(--text-muted); margin-bottom: 5px; }
+    .input, select {
+      width: 100%;
+      padding: 8px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 14px;
+      background: #fff;
+      color: var(--text);
+      outline: none;
+    }
+    .input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37,99,235,0.12); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .btn:hover { background: var(--surface-muted); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-danger { color: var(--red); border-color: #fecaca; background: var(--red-soft); }
+    .btn-danger:hover { background: #fee2e2; }
+    .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    .btn-block { width: 100%; padding: 9px 14px; }
+
+    /* Topbar & Shell */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 20px;
+      height: 56px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+    .nav { display: flex; gap: 4px; }
+    .nav-btn {
+      border: none;
+      background: transparent;
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .nav-btn:hover { color: var(--text); background: var(--slate-soft); }
+    .nav-btn.active { color: var(--accent); background: var(--accent-soft); }
+    .user-box { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+
+    main { max-width: 1240px; margin: 0 auto; padding: 20px; }
+
+    /* Cards & Grids */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+    }
+    .kpi-label { font-size: 12px; color: var(--text-muted); }
+    .kpi-value { font-size: 24px; font-weight: 600; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+      margin-bottom: 16px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 15px; font-weight: 600; margin: 0; display: flex; align-items: center; gap: 8px; }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+    .b-green { background: var(--green-soft); color: var(--green); }
+    .b-blue { background: var(--accent-soft); color: var(--accent); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); }
+    .b-red { background: var(--red-soft); color: var(--red); }
+    .b-slate { background: var(--slate-soft); color: #4b5563; }
+
+    /* GPU Cards */
+    .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+    .gpu-card {
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px 14px;
+      background: var(--surface-muted);
+    }
+    .gpu-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .gpu-name { font-weight: 600; font-size: 13px; }
+    .bar { height: 7px; border-radius: 99px; background: #e5e7eb; overflow: hidden; margin: 6px 0 8px; }
+    .bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.25s ease; }
+    .bar-fill.busy { background: var(--amber); }
+    .gpu-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+    .proc-list { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 12px; }
+    .proc-item { display: flex; justify-content: space-between; gap: 8px; color: var(--amber); font-weight: 500; }
+
+    /* Table */
+    .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .toolbar .input, .toolbar select { width: auto; min-width: 150px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { font-size: 12px; color: var(--text-muted); font-weight: 600; background: var(--surface-muted); white-space: nowrap; }
+    tr:hover td { background: #fafbfd; }
+    .actions { display: flex; gap: 5px; flex-wrap: wrap; }
+    .desc-cell { max-width: 280px; }
+    .desc-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+
+    /* Code box & Modal */
+    .code-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal {
+      width: 100%;
+      max-width: 780px;
+      max-height: 85vh;
+      background: var(--surface);
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.2);
+    }
+    .modal-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .modal-body { padding: 16px 18px; overflow-y: auto; }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 60;
+      padding: 10px 14px;
+      border-radius: 9px;
+      background: #111827;
+      color: #fff;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.18);
+    }
+    .toast.err { background: var(--red); }
+    .err-text { color: var(--red); font-size: 13px; margin-top: 8px; }
+    .muted { color: var(--text-muted); font-size: 12px; }
+    .steps { margin: 12px 0; padding-left: 18px; font-size: 13px; color: #374151; }
+    .steps li { margin-bottom: 6px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+  </style>
+</head>
+<body>
+  <!-- Login View -->
+  <section id="login-view" class="login-wrap">
+    <div class="login-card">
+      <h1>REXP Lab Hub</h1>
+      <p>实验室多节点算力与实验控制面板</p>
+      <form id="login-form">
+        <div class="field">
+          <label for="login-user">Hub 账号</label>
+          <input id="login-user" class="input" autocomplete="username" required placeholder="例如 wang 或 labadmin" />
+        </div>
+        <div class="field">
+          <label for="login-pass">密码</label>
+          <input id="login-pass" class="input" type="password" autocomplete="current-password" required />
+        </div>
+        <button class="btn btn-primary btn-block" type="submit">登录</button>
+        <div id="login-err" class="err-text hidden"></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main App -->
+  <div id="app-view" class="hidden">
+    <header>
+      <div class="topbar">
+        <div style="display:flex;align-items:center;gap:20px;">
+          <div class="brand"><span class="brand-dot"></span> REXP Lab Hub</div>
+          <nav class="nav">
+            <button class="nav-btn active" data-tab="overview">算力总览</button>
+            <button class="nav-btn" data-tab="runs">实验与队列</button>
+            <button class="nav-btn admin-only hidden" data-tab="onboard">新节点接入</button>
+            <button class="nav-btn admin-only hidden" data-tab="users">成员与审计</button>
+          </nav>
+        </div>
+        <div class="user-box">
+          <span id="user-badge"></span>
+          <span id="ttl-badge" class="muted mono"></span>
+          <button id="refresh-btn" class="btn btn-sm">刷新</button>
+          <button id="logout-btn" class="btn btn-sm">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Overview Tab -->
+      <section id="tab-overview">
+        <div id="kpi-grid" class="kpi-grid"></div>
+        <div id="nodes-container"></div>
+      </section>
+
+      <!-- Runs & Queue Tab -->
+      <section id="tab-runs" class="hidden">
+        <div class="card">
+          <div class="toolbar">
+            <select id="run-node-select"></select>
+            <select id="run-view-mode">
+              <option value="runs">全部实验（只读他人 / 可管自己）</option>
+              <option value="mine">只看我的实验</option>
+              <option value="queue">等待队列（含顺位与留位）</option>
+            </select>
+            <input id="run-search" class="input" placeholder="搜索项目 / 说明 / run_id" />
+            <button id="run-query-btn" class="btn btn-primary">查询</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead id="runs-thead"></thead>
+              <tbody id="runs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Onboarding Tab (Admin) -->
+      <section id="tab-onboard" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">接入新算力服务器（一次性 Join Token）</h2>
+          </div>
+          <p class="muted" style="margin-top:0;">签发一个 15 分钟有效、用完即废的接入码。在新服务器执行生成的一行命令后，节点会自动完成安装并主动向 Hub 回调注册。</p>
+          <form id="join-form" class="toolbar">
+            <input id="join-node-id" class="input" placeholder="建议节点名（如 gpu-4090-02）" />
+            <input id="join-desc" class="input" placeholder="备注（如 4x4090 服务器）" />
+            <button class="btn btn-primary" type="submit">生成接入指令</button>
+          </form>
+          <div id="join-result" class="hidden">
+            <ol id="join-steps" class="steps"></ol>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <span class="muted">在新算力服务器上执行：</span>
+              <button id="copy-join-btn" class="btn btn-sm">复制命令</button>
+            </div>
+            <div id="join-cmd" class="code-box"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Users & Audit Tab (Admin) -->
+      <section id="tab-users" class="hidden">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">创建 / 更新成员账号</h2></div>
+            <form id="user-form">
+              <div class="field">
+                <label>Hub 登录用户名</label>
+                <input id="u-name" class="input" required placeholder="例如 alice" />
+              </div>
+              <div class="field">
+                <label>关联的算力服务器 Linux 用户名</label>
+                <input id="u-server" class="input" placeholder="留空则与登录用户名相同" />
+              </div>
+              <div class="field">
+                <label>密码（至少 6 位）</label>
+                <input id="u-pass" class="input" type="password" required minlength="6" />
+              </div>
+              <div class="field">
+                <label>角色</label>
+                <select id="u-role">
+                  <option value="member">member（普通成员：看全员、只管自己）</option>
+                  <option value="admin">admin（管理员：全权管理）</option>
+                </select>
+              </div>
+              <button class="btn btn-primary" type="submit">保存账号</button>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">已有账号列表</h2></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Hub 账号</th><th>服务器用户名</th><th>角色</th><th>创建时间</th></tr></thead>
+                <tbody id="users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header"><h2 class="card-title">最近管理审计日志</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>操作者</th><th>动作</th><th>目标节点</th><th>目标实验</th></tr></thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="modal-title"></strong>
+        <button id="modal-close" class="btn btn-sm">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const state = {
+      token: sessionStorage.getItem('rexp_hub_token') || '',
+      me: null,
+      overview: null,
+      activeTab: 'overview',
+      timer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    function toast(msg, isErr = false) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.className = 'toast' + (isErr ? ' err' : '');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 3000);
+    }
+
+    async function api(method, path, body = null) {
+      const headers = {};
+      if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+      if (body !== null) headers['Content-Type'] = 'application/json';
+      const resp = await fetch(path, { method, headers, body: body !== null ? JSON.stringify(body) : undefined });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401 && path !== '/api/v1/hub/auth/login') {
+        clearSession('登录会话已过期，请重新登录');
+        throw new Error(data.error || '会话已过期');
+      }
+      if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+      return data;
+    }
+
+    function clearSession(msg = '') {
+      state.token = '';
+      state.me = null;
+      sessionStorage.removeItem('rexp_hub_token');
+      clearInterval(state.timer);
+      $('app-view').classList.add('hidden');
+      $('login-view').classList.remove('hidden');
+      if (msg) {
+        $('login-err').textContent = msg;
+        $('login-err').classList.remove('hidden');
+      }
+    }
+
+    function statusBadge(st) {
+      const map = {
+        RUNNING: 'b-blue', COMPLETED: 'b-green', IDLE: 'b-green',
+        PENDING: 'b-amber', WAITING_FOR_RESOURCE: 'b-amber', WAITING_FOR_SCHEDULE: 'b-amber', PAUSING: 'b-amber',
+        PAUSED: 'b-slate', OFF: 'b-slate', CANCELLED: 'b-slate',
+        FAILED: 'b-red', ERROR: 'b-red', RECOVERABLE: 'b-red'
+      };
+      return `<span class="badge ${map[st] || 'b-slate'}">${esc(st || 'UNKNOWN')}</span>`;
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      return isNaN(d) ? iso : d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function openModal(title, html) {
+      $('modal-title').textContent = title;
+      $('modal-body').innerHTML = html;
+      $('modal-backdrop').classList.remove('hidden');
+    }
+    $('modal-close').onclick = () => $('modal-backdrop').classList.add('hidden');
+    $('modal-backdrop').onclick = (e) => { if (e.target === $('modal-backdrop')) $('modal-backdrop').classList.add('hidden'); };
+
+    function updateCountdown() {
+      if (!state.me || !state.me.expires_at) return;
+      const left = Math.max(0, Math.floor(state.me.expires_at - Date.now() / 1000));
+      const m = Math.floor(left / 60), s = left % 60;
+      $('ttl-badge').textContent = state.me.role === 'admin' ? `管理员剩余 ${m}:${String(s).padStart(2, '0')}` : '';
+      if (left <= 0) clearSession('会话已超时自动退出，请重新登录');
+    }
+
+    async function bootSession() {
+      try {
+        state.me = await api('GET', '/api/v1/hub/auth/me');
+        $('login-view').classList.add('hidden');
+        $('app-view').classList.remove('hidden');
+        const isAdmin = state.me.role === 'admin';
+        document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !isAdmin));
+        const roleTag = isAdmin ? '<span class="badge b-red">管理员</span>' : '<span class="badge b-blue">成员</span>';
+        $('user-badge').innerHTML = `${roleTag} <strong>${esc(state.me.username)}</strong> <span class="muted">(服务器: ${esc(state.me.server_username)})</span>`;
+        clearInterval(state.timer);
+        updateCountdown();
+        state.timer = setInterval(updateCountdown, 1000);
+        await loadOverview();
+        if (state.activeTab === 'runs') await loadRuns();
+      } catch (e) {
+        clearSession('');
+      }
+    }
+
+    async function loadOverview() {
+      const data = await api('GET', '/api/v1/hub/overview');
+      state.overview = data;
+      const t = data.totals || {};
+      const modelsHtml = Object.entries(t.by_gpu_model || {}).map(([name, m]) =>
+        `<div class="kpi"><div class="kpi-label">${esc(name)}</div><div class="kpi-value mono">${m.free} <span style="font-size:14px;color:var(--text-muted);">/ ${m.total} 空闲</span></div><div class="kpi-sub">占用 ${m.busy} 张</div></div>`
+      ).join('');
+      $('kpi-grid').innerHTML = `
+        <div class="kpi"><div class="kpi-label">算力节点</div><div class="kpi-value mono">${t.online_nodes || 0} <span style="font-size:14px;color:var(--text-muted);">/ ${t.nodes || 0} 在线</span></div><div class="kpi-sub">节点各自独立调度</div></div>
+        <div class="kpi"><div class="kpi-label">全集群加速卡</div><div class="kpi-value mono">${t.free_gpus ?? 0} <span style="font-size:14px;color:var(--text-muted);">/ ${t.gpus || 0} 空闲</span></div><div class="kpi-sub">当前占用 ${t.busy_gpus || 0} 张</div></div>
+        ${modelsHtml}
+      `;
+
+      // Update node selector for runs tab
+      const sel = $('run-node-select');
+      const prev = sel.value;
+      sel.innerHTML = `<option value="__all__">全部在线节点（汇总）</option>` +
+        (data.nodes || []).map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)}${n.online ? '' : ' (离线)'}</option>`).join('');
+      if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+
+      const isAdmin = state.me?.role === 'admin';
+      $('nodes-container').innerHTML = (data.nodes || []).map((n) => {
+        const sched = n.scheduler || {};
+        const res = n.resources || {};
+        const gpus = res.gpus || [];
+        const procs = res.processes || [];
+        const nas = (n.storage?.shared_roots || []).map((r) => `${r.name}: ${r.path}`).join(' · ');
+        const schedBtns = (isAdmin && n.online) ? (
+          sched.accepting_work
+            ? `<button class="btn btn-sm btn-danger" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')">停止调度器</button>`
+            : `<button class="btn btn-sm btn-primary" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')">启动调度器</button>`
+        ) : '';
+        const gpuCards = gpus.map((g) => {
+          const used = g.usedMemory ?? 0, total = g.totalMemory || 1;
+          const pct = Math.min(100, Math.round((used / total) * 100));
+          const cardProcs = procs.filter((p) => p.gpuIndex === g.index);
+          const busy = cardProcs.length > 0 || used * 1024 >= 512;
+          const procHtml = cardProcs.length ? `<div class="proc-list">${cardProcs.map((p) =>
+            `<div class="proc-item"><span>占卡人: ${esc(p.username || 'pid ' + p.pid)}</span><span class="mono">${(p.usedMemory ?? 0).toFixed(2)} GiB</span></div>`
+          ).join('')}</div>` : '';
+          return `
+            <div class="gpu-card">
+              <div class="gpu-top">
+                <span class="gpu-name">#${g.index} ${esc(g.name)}</span>
+                <span class="badge ${busy ? 'b-amber' : 'b-green'}">${busy ? '占用' : '空闲'}</span>
+              </div>
+              <div class="bar"><div class="bar-fill ${busy ? 'busy' : ''}" style="width:${pct}%"></div></div>
+              <div class="gpu-meta mono">
+                <span>显存 ${used.toFixed(1)} / ${total.toFixed(1)} GiB</span>
+                <span>算力 ${g.utilization ?? '—'}% · ${g.temperature ?? '—'}°C</span>
+              </div>
+              ${procHtml}
+            </div>`;
+        }).join('');
+        return `
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">
+                  ${esc(n.node_id)}
+                  <span class="badge ${n.online ? 'b-green' : 'b-red'}">${n.online ? '在线' : '离线'}</span>
+                  ${n.online ? statusBadge(sched.status) : ''}
+                </h3>
+                <div class="muted mono" style="margin-top:3px;">${esc(n.api_url)} ${n.description ? '· ' + esc(n.description) : ''} ${nas ? '· NAS: ' + esc(nas) : ''}</div>
+              </div>
+              <div class="actions">${schedBtns}</div>
+            </div>
+            ${n.online ? `<div class="gpu-grid">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
+          </div>`;
+      }).join('') || '<div class="card muted">暂未接入任何算力节点。管理员可在「新节点接入」生成接入命令。</div>';
+    }
+
+    async function toggleScheduler(nodeId, action, instanceId) {
+      if (action === 'stop' && !confirm(`确认停止 ${nodeId} 的调度器？运行中的实验将被请求保存检查点。`)) return;
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/scheduler`,
+          action === 'stop' ? { action, confirmNodeId: instanceId } : { action });
+        toast(`已发送调度器 ${action} 指令`);
+        setTimeout(loadOverview, 800);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadRuns() {
+      const nodeId = $('run-node-select').value || '__all__';
+      const mode = $('run-view-mode').value;
+      const search = $('run-search').value.trim();
+      const isAdmin = state.me?.role === 'admin';
+      let runs = [];
+      let isQueue = mode === 'queue';
+
+      if (isQueue && nodeId === '__all__') {
+        const firstOnline = (state.overview?.nodes || []).find((n) => n.online);
+        if (!firstOnline) { $('runs-tbody').innerHTML = '<tr><td colspan="8" class="muted">暂无在线节点</td></tr>'; return; }
+        $('run-node-select').value = firstOnline.node_id;
+        return loadRuns();
+      }
+
+      if (nodeId === '__all__') {
+        const q = new URLSearchParams({ search, limit_per_node: '30' });
+        if (mode === 'mine') q.set('mine', '1');
+        const data = await api('GET', '/api/v1/hub/runs?' + q.toString());
+        runs = data.runs || [];
+      } else if (isQueue) {
+        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?page=1&page_size=50`);
+        runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
+      } else {
+        const q = new URLSearchParams({ page: '1', page_size: '50', search });
+        if (mode === 'mine') q.set('mine', '1');
+        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs?` + q.toString());
+        runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
+      }
+
+      $('runs-thead').innerHTML = isQueue
+        ? '<tr><th>顺位</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>'
+        : '<tr><th>节点</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>状态</th><th>进度</th><th>优先级 / 卡</th><th>操作</th></tr>';
+
+      $('runs-tbody').innerHTML = runs.map((r) => {
+        const ownerTag = r.is_owner ? '<span class="badge b-blue">我</span>' : '';
+        const acts = [];
+        acts.push(`<button class="btn btn-sm" onclick="viewLogs('${esc(r.node_id)}','${esc(r.run_id)}')">日志</button>`);
+        if (r.can_manage) {
+          if (r.status === 'RUNNING') acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','pause')">暂停</button>`);
+          if (r.status === 'PAUSED' || r.status === 'RECOVERABLE') acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','resume')">继续</button>`);
+          if (['PENDING','WAITING_FOR_RESOURCE','WAITING_FOR_SCHEDULE','RUNNING','PAUSING'].includes(r.status)) {
+            acts.push(`<button class="btn btn-sm btn-danger" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','cancel')">取消</button>`);
+          }
+          if (['FAILED','CANCELLED','COMPLETED'].includes(r.status)) {
+            acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','retry')">重试</button>`);
+          }
+        }
+        if (isAdmin) {
+          acts.push(`<button class="btn btn-sm" onclick="editPriority('${esc(r.node_id)}','${esc(r.run_id)}',${r.priority ?? 0})">调优先级</button>`);
+          if (['PENDING','WAITING_FOR_RESOURCE','WAITING_FOR_SCHEDULE'].includes(r.status)) {
+            acts.push(`<button class="btn btn-sm btn-primary" onclick="previewExpedite('${esc(r.node_id)}','${esc(r.run_id)}')">优先让位</button>`);
+          }
+        }
+        if (isQueue) {
+          const req = `${r.requested_gpu_count || 0} 卡${r.requested_gpu_model ? ' (' + esc(r.requested_gpu_model) + ')' : ''}`;
+          const resv = (r.reserved_gpu_ids || []).length ? ` · 留位 ${JSON.stringify(r.reserved_gpu_ids)}` : '';
+          return `<tr>
+            <td class="mono">#${r.queue_position}</td>
+            <td class="mono">${esc(r.run_id)}</td>
+            <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
+            <td class="desc-cell"><strong>${esc(r.project)}</strong><div class="desc-sub">${esc(r.description || '')}</div></td>
+            <td class="mono">${r.priority ?? 0}</td>
+            <td class="mono">${req}${resv}</td>
+            <td class="muted">${esc(r.wait_reason || '等待派发')}</td>
+            <td><div class="actions">${acts.join('')}</div></td>
+          </tr>`;
+        }
+        const prog = (r.progress != null && r.total_samples) ? `${r.progress} / ${r.total_samples}` : (r.progress ?? '—');
+        return `<tr>
+          <td class="mono">${esc(r.node_id)}</td>
+          <td class="mono">${esc(r.run_id)}</td>
+          <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
+          <td class="desc-cell"><strong>${esc(r.project)}</strong> <span class="muted">${esc(r.version || '')}</span><div class="desc-sub">${esc(r.description || '')}</div></td>
+          <td>${statusBadge(r.status)}</td>
+          <td class="mono">${esc(prog)}</td>
+          <td class="mono">P${r.priority ?? 0} · ${esc(r.allocated_gpu_ids || '—')}</td>
+          <td><div class="actions">${acts.join('')}</div></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">暂无记录</td></tr>';
+    }
+
+    async function viewLogs(nodeId, runId) {
+      try {
+        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/logs?lines=150`);
+        openModal(`${nodeId} / ${runId} 日志`, `<div class="code-box">${esc(data.text || '（暂无日志输出）')}</div>`);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function runAction(nodeId, runId, action) {
+      if (action === 'cancel' && !confirm(`确认取消 ${nodeId}/${runId}？`)) return;
+      try {
+        const body = action === 'cancel' ? { confirmRunId: runId } : {};
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/${action}`, body);
+        toast(`已执行 ${action} (${runId})`);
+        await loadRuns();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function editPriority(nodeId, runId, current) {
+      const val = prompt(`设置 ${nodeId}/${runId} 优先级（-100 到 100，数字越小越优先）：`, String(current));
+      if (val === null) return;
+      const num = parseInt(val, 10);
+      if (Number.isNaN(num) || num < -100 || num > 100) return toast('请输入 -100 到 100 的整数', true);
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/priority`, { priority: num });
+        toast(`已将 ${runId} 优先级调整为 ${num}`);
+        await loadRuns();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function previewExpedite(nodeId, runId) {
+      try {
+        const plan = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/priority-plan`);
+        const pauseList = (plan.pause || []).map((p) => p.run_id).join(', ') || '无（可直接占用空闲卡）';
+        window._pendingPlan = { nodeId, runId, plan };
+        openModal(`确认优先运行方案 · ${runId}`, `
+          <p>目标分配卡：<strong class="mono">${esc(JSON.stringify(plan.gpu_ids))}</strong></p>
+          <p>需要安全保存检查点并暂停让位的实验：<strong class="mono">${esc(pauseList)}</strong></p>
+          <p class="muted">确认后，节点将等待让位任务保存 checkpoint 并释放卡后自动启动 ${esc(runId)}；目标结束后让位任务按原顺位恢复。</p>
+          <button class="btn btn-primary" onclick="confirmExpedite()">确认执行让位</button>
+        `);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function confirmExpedite() {
+      const { nodeId, runId, plan } = window._pendingPlan || {};
+      if (!plan) return;
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/expedite`, { confirmation: plan });
+        $('modal-backdrop').classList.add('hidden');
+        toast(`已提交优先运行让位方案 (${runId})`);
+        await loadRuns();
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function loadUsersAndAudit() {
+      const [uData, aData] = await Promise.all([
+        api('GET', '/api/v1/hub/users'),
+        api('GET', '/api/v1/hub/audit?limit=40'),
+      ]);
+      $('users-tbody').innerHTML = (uData.users || []).map((u) => `
+        <tr>
+          <td><strong>${esc(u.username)}</strong></td>
+          <td class="mono">${esc(u.server_username)}</td>
+          <td><span class="badge ${u.role === 'admin' ? 'b-red' : 'b-blue'}">${esc(u.role)}</span></td>
+          <td class="muted">${fmtTime(u.created_at)}</td>
+        </tr>`).join('');
+      $('audit-tbody').innerHTML = (aData.entries || []).map((a) => `
+        <tr>
+          <td class="muted mono">${fmtTime(a.at)}</td>
+          <td>${esc(a.actor)} <span class="muted">(${esc(a.role)})</span></td>
+          <td class="mono">${esc(a.action)}</td>
+          <td class="mono">${esc(a.target_node || '—')}</td>
+          <td class="mono">${esc(a.target_run || '—')}</td>
+        </tr>`).join('');
+    }
+
+    // Event bindings
+    $('login-form').onsubmit = async (e) => {
+      e.preventDefault();
+      $('login-err').classList.add('hidden');
+      try {
+        const res = await api('POST', '/api/v1/hub/auth/login', {
+          username: $('login-user').value.trim(),
+          password: $('login-pass').value,
+        });
+        state.token = res.token;
+        sessionStorage.setItem('rexp_hub_token', res.token);
+        $('login-pass').value = '';
+        await bootSession();
+      } catch (err) {
+        $('login-err').textContent = err.message;
+        $('login-err').classList.remove('hidden');
+      }
+    };
+
+    $('logout-btn').onclick = async () => {
+      try { await api('POST', '/api/v1/hub/auth/logout', {}); } catch (_) {}
+      clearSession('');
+    };
+
+    $('refresh-btn').onclick = async () => {
+      if (state.activeTab === 'overview') await loadOverview();
+      else if (state.activeTab === 'runs') await loadRuns();
+      else if (state.activeTab === 'users') await loadUsersAndAudit();
+      toast('已刷新');
+    };
+
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.onclick = async () => {
+        state.activeTab = btn.dataset.tab;
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        ['overview', 'runs', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== state.activeTab));
+        if (state.activeTab === 'overview') await loadOverview();
+        if (state.activeTab === 'runs') await loadRuns();
+        if (state.activeTab === 'users') await loadUsersAndAudit();
+      };
+    });
+
+    $('run-query-btn').onclick = loadRuns;
+    $('run-node-select').onchange = loadRuns;
+    $('run-view-mode').onchange = loadRuns;
+
+    $('join-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const data = await api('POST', '/api/v1/hub/join-tokens', {
+          hub_url: window.location.origin,
+          node_id: $('join-node-id').value.trim() || null,
+          description: $('join-desc').value.trim(),
+          ttl_seconds: 900,
+        });
+        $('join-steps').innerHTML = (data.steps || []).map((s) => `<li>${esc(s)}</li>`).join('');
+        $('join-cmd').textContent = data.command;
+        $('join-result').classList.remove('hidden');
+        toast('已生成一次性接入命令（15 分钟内有效）');
+      } catch (err) { toast(err.message, true); }
+    };
+
+    $('copy-join-btn').onclick = async () => {
+      await navigator.clipboard.writeText($('join-cmd').textContent);
+      toast('已复制到剪贴板');
+    };
+
+    $('user-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api('POST', '/api/v1/hub/users', {
+          username: $('u-name').value.trim(),
+          server_username: $('u-server').value.trim() || null,
+          password: $('u-pass').value,
+          role: $('u-role').value,
+        });
+        $('u-pass').value = '';
+        toast('账号已保存');
+        await loadUsersAndAudit();
+      } catch (err) { toast(err.message, true); }
+    };
+
+    if (state.token) bootSession();
+  </script>
+</body>
+</html>

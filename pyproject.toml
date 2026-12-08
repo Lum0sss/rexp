@@ -61,6 +61,7 @@ rexp = [
   "cli/templates/**/*.txt",
   "skills/**/*.md",
   "docs/*.md",
+  "hub/web/*.html",
 ]
 
 [tool.pytest.ini_options]
