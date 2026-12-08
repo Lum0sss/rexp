@@ -44,7 +44,8 @@ class HubApi:
 
         if pathname == "/api/v1/hub/overview" and method == "GET":
             include_res = query.get("resources", "1") != "0"
-            return self.service.cluster_overview(session, include_resources=include_res)
+            force = str(query.get("fresh", "")).lower() in ("1", "true", "yes")
+            return self.service.cluster_overview(session, include_resources=include_res, force_refresh=force)
 
         if pathname == "/api/v1/hub/runs" and method == "GET":
             mine = str(query.get("mine", "")).lower() in ("1", "true", "yes")
@@ -225,10 +226,12 @@ def serve_hub(
         def _handle_term(*_):
             threading.Thread(target=server.shutdown, daemon=True).start()
         signal.signal(signal.SIGTERM, _handle_term)
+    server._hub_service.start_poller()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        server._hub_service.stop_poller()
         server.server_close()
         server._hub_store.close()

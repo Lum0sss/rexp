@@ -6,12 +6,13 @@
   <title>REXP Lab Hub</title>
   <style>
     :root {
-      --bg: #f5f7fa;
+      --bg: #f4f6f9;
       --surface: #ffffff;
-      --surface-muted: #f9fafb;
-      --border: #e5e7eb;
-      --text: #111827;
-      --text-muted: #6b7280;
+      --surface-muted: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #64748b;
       --accent: #2563eb;
       --accent-hover: #1d4ed8;
       --accent-soft: #eff6ff;
@@ -21,9 +22,9 @@
       --amber-soft: #fffbeb;
       --red: #dc2626;
       --red-soft: #fef2f2;
-      --slate-soft: #f3f4f6;
-      --radius: 10px;
-      --shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+      --slate-soft: #f1f5f9;
+      --radius: 11px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
       --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     }
@@ -35,241 +36,217 @@
       color: var(--text);
       font-size: 14px;
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
     .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
     .hidden { display: none !important; }
 
     /* Login */
-    .login-wrap {
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-    }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
     .login-card {
-      width: 100%;
-      max-width: 380px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 28px;
-      box-shadow: 0 8px 24px rgba(16, 24, 40, 0.06);
+      width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px; box-shadow: 0 10px 30px rgba(15, 23, 42, 0.07);
     }
     .login-card h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
     .login-card p { margin: 0 0 20px; color: var(--text-muted); font-size: 13px; }
     .field { margin-bottom: 14px; }
     .field label { display: block; font-size: 12px; font-weight: 500; color: var(--text-muted); margin-bottom: 5px; }
     .input, select {
-      width: 100%;
-      padding: 8px 11px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      font-size: 14px;
-      background: #fff;
-      color: var(--text);
-      outline: none;
+      width: 100%; padding: 8px 11px; border: 1px solid var(--border); border-radius: 8px;
+      font-size: 13px; background: #fff; color: var(--text); outline: none; transition: border-color .15s;
     }
     .input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37,99,235,0.12); }
 
     /* Buttons */
     .btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 7px 13px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--text);
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: all 0.12s ease;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 13px; font-weight: 500;
+      cursor: pointer; transition: all 0.12s ease; white-space: nowrap;
     }
-    .btn:hover { background: var(--surface-muted); }
-    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn:hover { background: var(--surface-muted); border-color: var(--border-strong); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
     .btn-danger { color: var(--red); border-color: #fecaca; background: var(--red-soft); }
-    .btn-danger:hover { background: #fee2e2; }
-    .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+    .btn-danger:hover { background: #fee2e2; border-color: #fca5a5; }
+    .btn-amber { color: var(--amber); border-color: #fde68a; background: var(--amber-soft); }
+    .btn-amber:hover { background: #fef3c7; }
+    .btn-ghost { border-color: transparent; background: transparent; color: var(--text-muted); }
+    .btn-ghost:hover { background: var(--slate-soft); color: var(--text); border-color: transparent; }
+    .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
     .btn-block { width: 100%; padding: 9px 14px; }
 
-    /* Topbar & Shell */
+    /* Segmented Control & Filter Pills (No ugly native select!) */
+    .seg-group {
+      display: inline-flex; align-items: center; background: var(--slate-soft);
+      padding: 3px; border-radius: 9px; border: 1px solid var(--border); gap: 2px;
+    }
+    .seg-btn {
+      border: none; background: transparent; color: var(--text-muted); font-size: 12.5px; font-weight: 500;
+      padding: 5px 12px; border-radius: 6px; cursor: pointer; transition: all .14s ease; white-space: nowrap;
+    }
+    .seg-btn:hover { color: var(--text); }
+    .seg-btn.active { background: #fff; color: var(--text); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+
+    .pill-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border);
+      background: #fff; color: var(--text-muted); font-size: 12px; font-weight: 500;
+      cursor: pointer; transition: all .12s ease;
+    }
+    .pill:hover { border-color: var(--border-strong); color: var(--text); }
+    .pill.active { background: var(--accent-soft); border-color: #bfdbfe; color: var(--accent); font-weight: 600; }
+    .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
+    .pill-dot.off { background: var(--red); }
+
+    /* Topbar */
     header {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      background: rgba(255, 255, 255, 0.92);
-      backdrop-filter: blur(8px);
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(255, 255, 255, 0.94); backdrop-filter: blur(8px);
       border-bottom: 1px solid var(--border);
     }
     .topbar {
-      max-width: 1240px;
-      margin: 0 auto;
-      padding: 0 20px;
-      height: 56px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
+      max-width: 1280px; margin: 0 auto; padding: 0 20px; height: 56px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; }
     .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
     .nav { display: flex; gap: 4px; }
     .nav-btn {
-      border: none;
-      background: transparent;
-      padding: 7px 12px;
-      border-radius: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      color: var(--text-muted);
-      cursor: pointer;
+      border: none; background: transparent; padding: 7px 12px; border-radius: 8px;
+      font-size: 13px; font-weight: 500; color: var(--text-muted); cursor: pointer;
     }
     .nav-btn:hover { color: var(--text); background: var(--slate-soft); }
     .nav-btn.active { color: var(--accent); background: var(--accent-soft); }
     .user-box { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 
-    main { max-width: 1240px; margin: 0 auto; padding: 20px; }
+    main { max-width: 1280px; margin: 0 auto; padding: 20px; }
 
     /* Cards & Grids */
-    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .kpi {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 14px 16px;
-      box-shadow: var(--shadow);
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 14px 16px; box-shadow: var(--shadow);
     }
     .kpi-label { font-size: 12px; color: var(--text-muted); }
     .kpi-value { font-size: 24px; font-weight: 600; margin-top: 4px; }
     .kpi-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
     .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 16px 18px;
-      box-shadow: var(--shadow);
-      margin-bottom: 16px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: var(--shadow); margin-bottom: 16px;
     }
     .card-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 14px; flex-wrap: wrap;
     }
     .card-title { font-size: 15px; font-weight: 600; margin: 0; display: flex; align-items: center; gap: 8px; }
 
     /* Badges */
     .badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 600;
-      letter-spacing: 0.01em;
-      white-space: nowrap;
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap;
     }
     .b-green { background: var(--green-soft); color: var(--green); }
     .b-blue { background: var(--accent-soft); color: var(--accent); }
     .b-amber { background: var(--amber-soft); color: var(--amber); }
     .b-red { background: var(--red-soft); color: var(--red); }
-    .b-slate { background: var(--slate-soft); color: #4b5563; }
+    .b-slate { background: var(--slate-soft); color: #475569; }
 
     /* GPU Cards */
-    .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; }
+    .gpu-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
     .gpu-card {
-      border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 12px 14px;
-      background: var(--surface-muted);
+      border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px;
+      background: var(--surface-muted); display: flex; flex-direction: column; gap: 8px;
     }
-    .gpu-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .gpu-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
     .gpu-name { font-weight: 600; font-size: 13px; }
-    .bar { height: 7px; border-radius: 99px; background: #e5e7eb; overflow: hidden; margin: 6px 0 8px; }
+    .bar { height: 7px; border-radius: 99px; background: #e2e8f0; overflow: hidden; }
     .bar-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.25s ease; }
     .bar-fill.busy { background: var(--amber); }
-    .gpu-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
-    .proc-list { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 12px; }
-    .proc-item { display: flex; justify-content: space-between; gap: 8px; color: var(--amber); font-weight: 500; }
+    .bar-fill.done { background: var(--green); }
+    .bar-fill.fail { background: var(--red); }
+    .gpu-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; font-size: 11.5px; color: var(--text-muted); }
+    .gpu-metric-box { background: #fff; border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; }
+    .gpu-metric-box strong { display: block; color: var(--text); font-size: 12.5px; margin-top: 1px; }
+    .gpu-occupant {
+      padding: 7px 10px; border-radius: 8px; font-size: 12px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .gpu-occupant.platform { background: var(--accent-soft); color: #1e40af; cursor: pointer; }
+    .gpu-occupant.platform:hover { background: #dbeafe; }
+    .gpu-occupant.external { background: var(--amber-soft); color: #92400e; }
 
-    /* Table */
-    .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-    .toolbar .input, .toolbar select { width: auto; min-width: 150px; }
+    /* Table & Progress */
+    .filter-stack { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+    .filter-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .search-box { display: flex; align-items: center; gap: 8px; flex: 1; max-width: 340px; min-width: 220px; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th, td { text-align: left; padding: 10px 11px; border-bottom: 1px solid var(--border); vertical-align: middle; }
     th { font-size: 12px; color: var(--text-muted); font-weight: 600; background: var(--surface-muted); white-space: nowrap; }
-    tr:hover td { background: #fafbfd; }
-    .actions { display: flex; gap: 5px; flex-wrap: wrap; }
-    .desc-cell { max-width: 280px; }
-    .desc-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+    tbody tr.clickable { cursor: pointer; transition: background .1s; }
+    tbody tr.clickable:hover td { background: #f8fafc; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .desc-cell { max-width: 300px; }
+    .desc-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    /* Code box & Modal */
-    .code-box {
-      background: #0f172a;
-      color: #e2e8f0;
-      font-family: var(--mono);
-      font-size: 12px;
-      padding: 12px 14px;
-      border-radius: 8px;
-      overflow-x: auto;
-      white-space: pre-wrap;
-      word-break: break-all;
+    .prog-cell { min-width: 130px; }
+    .prog-top { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px; }
+
+    /* Slide-over Detail Drawer */
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.35);
+      z-index: 45; display: flex; justify-content: flex-end;
     }
+    .drawer {
+      width: 100%; max-width: 640px; height: 100%; background: var(--surface);
+      box-shadow: -8px 0 30px rgba(15, 23, 42, 0.14);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .drawer-head {
+      padding: 16px 20px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+    }
+    .drawer-body { padding: 18px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 16px; }
+    .meta-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .meta-item { background: var(--surface-muted); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; }
+    .meta-label { font-size: 11.5px; color: var(--text-muted); }
+    .meta-val { font-size: 13px; font-weight: 500; margin-top: 2px; word-break: break-all; }
+    .section-title { font-size: 12.5px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.03em; margin: 0 0 8px; }
+    .action-panel {
+      background: var(--surface-muted); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    }
+    .code-box {
+      background: #0f172a; color: #e2e8f0; font-family: var(--mono); font-size: 12px;
+      padding: 12px 14px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
+      max-height: 300px; overflow-y: auto;
+    }
+    details summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--accent); margin-bottom: 8px; }
+
+    /* Modal & Toast */
     .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      background: rgba(15, 23, 42, 0.45);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      z-index: 50;
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45);
+      display: flex; align-items: center; justify-content: center; padding: 20px; z-index: 55;
     }
     .modal {
-      width: 100%;
-      max-width: 780px;
-      max-height: 85vh;
-      background: var(--surface);
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.2);
+      width: 100%; max-width: 540px; background: var(--surface); border-radius: 12px;
+      border: 1px solid var(--border); overflow: hidden; box-shadow: 0 20px 45px rgba(15, 23, 42, 0.22);
     }
-    .modal-head {
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .modal-body { padding: 16px 18px; overflow-y: auto; }
+    .modal-head { padding: 14px 18px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .modal-body { padding: 16px 18px; }
     .toast {
-      position: fixed;
-      right: 20px;
-      bottom: 20px;
-      z-index: 60;
-      padding: 10px 14px;
-      border-radius: 9px;
-      background: #111827;
-      color: #fff;
-      font-size: 13px;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.18);
+      position: fixed; right: 20px; bottom: 20px; z-index: 65;
+      padding: 10px 14px; border-radius: 9px; background: #0f172a; color: #fff;
+      font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,0.2);
     }
     .toast.err { background: var(--red); }
     .err-text { color: var(--red); font-size: 13px; margin-top: 8px; }
     .muted { color: var(--text-muted); font-size: 12px; }
-    .steps { margin: 12px 0; padding-left: 18px; font-size: 13px; color: #374151; }
+    .steps { margin: 12px 0; padding-left: 18px; font-size: 13px; color: #334155; }
     .steps li { margin-bottom: 6px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
   </style>
@@ -309,9 +286,12 @@
           </nav>
         </div>
         <div class="user-box">
+          <button id="auto-refresh-btn" class="pill active" title="每 5 秒自动同步 Hub 缓存状态">
+            <span class="pill-dot"></span> 自动同步 5s
+          </button>
           <span id="user-badge"></span>
           <span id="ttl-badge" class="muted mono"></span>
-          <button id="refresh-btn" class="btn btn-sm">刷新</button>
+          <button id="refresh-btn" class="btn btn-sm">立即刷新</button>
           <button id="logout-btn" class="btn btn-sm">退出</button>
         </div>
       </div>
@@ -327,15 +307,22 @@
       <!-- Runs & Queue Tab -->
       <section id="tab-runs" class="hidden">
         <div class="card">
-          <div class="toolbar">
-            <select id="run-node-select"></select>
-            <select id="run-view-mode">
-              <option value="runs">全部实验（只读他人 / 可管自己）</option>
-              <option value="mine">只看我的实验</option>
-              <option value="queue">等待队列（含顺位与留位）</option>
-            </select>
-            <input id="run-search" class="input" placeholder="搜索项目 / 说明 / run_id" />
-            <button id="run-query-btn" class="btn btn-primary">查询</button>
+          <div class="filter-stack">
+            <div class="filter-row">
+              <div class="seg-group" id="view-mode-seg">
+                <button class="seg-btn active" data-mode="runs">全部实验</button>
+                <button class="seg-btn" data-mode="mine">只看我的</button>
+                <button class="seg-btn" data-mode="queue">等待队列</button>
+              </div>
+              <div class="search-box">
+                <input id="run-search" class="input" placeholder="搜索项目、说明或 run_id..." />
+                <button id="run-query-btn" class="btn btn-primary btn-sm">搜索</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <div class="pill-bar" id="node-pills"></div>
+              <div class="pill-bar" id="status-pills"></div>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -349,16 +336,14 @@
       <!-- Onboarding Tab (Admin) -->
       <section id="tab-onboard" class="hidden">
         <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">接入新算力服务器（一次性 Join Token）</h2>
-          </div>
-          <p class="muted" style="margin-top:0;">签发一个 15 分钟有效、用完即废的接入码。在新服务器执行生成的一行命令后，节点会自动完成安装并主动向 Hub 回调注册。</p>
-          <form id="join-form" class="toolbar">
-            <input id="join-node-id" class="input" placeholder="建议节点名（如 gpu-4090-02）" />
-            <input id="join-desc" class="input" placeholder="备注（如 4x4090 服务器）" />
+          <div class="card-header"><h2 class="card-title">接入新算力服务器（一次性 Join Token）</h2></div>
+          <p class="muted" style="margin-top:0;">签发 15 分钟有效、用完即废的接入码。在新服务器执行生成的一行命令后，节点会自动完成安装并主动向 Hub 回调注册。</p>
+          <form id="join-form" class="filter-row" style="justify-content:flex-start;">
+            <input id="join-node-id" class="input" style="max-width:220px;" placeholder="建议节点名（如 gpu-4090-02）" />
+            <input id="join-desc" class="input" style="max-width:260px;" placeholder="备注（如 4x4090 服务器）" />
             <button class="btn btn-primary" type="submit">生成接入指令</button>
           </form>
-          <div id="join-result" class="hidden">
+          <div id="join-result" class="hidden" style="margin-top:14px;">
             <ol id="join-steps" class="steps"></ol>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
               <span class="muted">在新算力服务器上执行：</span>
@@ -420,7 +405,25 @@
     </main>
   </div>
 
-  <!-- Modal -->
+  <!-- Right-Side Experiment Detail Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <aside class="drawer">
+      <div class="drawer-head">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong id="drawer-title" class="mono" style="font-size:16px;"></strong>
+            <span id="drawer-status"></span>
+            <span id="drawer-owner-tag"></span>
+          </div>
+          <div id="drawer-subtitle" class="muted" style="margin-top:4px;"></div>
+        </div>
+        <button id="drawer-close" class="btn btn-sm">关闭</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Confirm Modal -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-head">
@@ -438,7 +441,20 @@
       me: null,
       overview: null,
       activeTab: 'overview',
-      timer: null,
+      selectedNode: '__all__',
+      viewMode: 'runs',
+      statusFilter: 'all',
+      autoRefresh: true,
+      ttlTimer: null,
+      pollTimer: null,
+      drawerRun: null,
+    };
+
+    const STATUS_LABELS = {
+      RUNNING: '运行中', COMPLETED: '已完成', IDLE: '空闲', OFF: '已停止',
+      PENDING: '排队中', WAITING_FOR_RESOURCE: '等待资源', WAITING_FOR_SCHEDULE: '等待时段',
+      PAUSING: '暂停中', PAUSED: '已暂停', RECOVERABLE: '可恢复',
+      CANCELLED: '已取消', FAILED: '失败', ERROR: '异常'
     };
 
     const $ = (id) => document.getElementById(id);
@@ -470,7 +486,9 @@
       state.token = '';
       state.me = null;
       sessionStorage.removeItem('rexp_hub_token');
-      clearInterval(state.timer);
+      clearInterval(state.ttlTimer);
+      clearInterval(state.pollTimer);
+      $('drawer-backdrop').classList.add('hidden');
       $('app-view').classList.add('hidden');
       $('login-view').classList.remove('hidden');
       if (msg) {
@@ -480,19 +498,41 @@
     }
 
     function statusBadge(st) {
-      const map = {
+      const cls = {
         RUNNING: 'b-blue', COMPLETED: 'b-green', IDLE: 'b-green',
         PENDING: 'b-amber', WAITING_FOR_RESOURCE: 'b-amber', WAITING_FOR_SCHEDULE: 'b-amber', PAUSING: 'b-amber',
         PAUSED: 'b-slate', OFF: 'b-slate', CANCELLED: 'b-slate',
         FAILED: 'b-red', ERROR: 'b-red', RECOVERABLE: 'b-red'
-      };
-      return `<span class="badge ${map[st] || 'b-slate'}">${esc(st || 'UNKNOWN')}</span>`;
+      }[st] || 'b-slate';
+      return `<span class="badge ${cls}">${esc(STATUS_LABELS[st] || st || '未知')}</span>`;
+    }
+
+    function progressBarHtml(progress, total, status) {
+      if (total == null || total <= 0) {
+        return `<div class="muted mono">${progress != null ? esc(progress) : '—'}</div>`;
+      }
+      const val = Math.max(0, Number(progress || 0));
+      const pct = Math.min(100, Math.round((val / total) * 100));
+      const fillCls = status === 'COMPLETED' ? 'done' : (status === 'FAILED' ? 'fail' : (status === 'PAUSED' ? 'busy' : ''));
+      return `
+        <div class="prog-cell">
+          <div class="prog-top mono"><span>${val} / ${total}</span><span>${pct}%</span></div>
+          <div class="bar"><div class="bar-fill ${fillCls}" style="width:${pct}%"></div></div>
+        </div>`;
     }
 
     function fmtTime(iso) {
       if (!iso) return '—';
       const d = new Date(iso);
       return isNaN(d) ? iso : d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    function fmtBytes(bytes) {
+      if (bytes == null) return '0 B';
+      const units = ['B', 'KiB', 'MiB', 'GiB'];
+      let v = Number(bytes), i = 0;
+      while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+      return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
     }
 
     function openModal(title, html) {
@@ -503,12 +543,26 @@
     $('modal-close').onclick = () => $('modal-backdrop').classList.add('hidden');
     $('modal-backdrop').onclick = (e) => { if (e.target === $('modal-backdrop')) $('modal-backdrop').classList.add('hidden'); };
 
+    $('drawer-close').onclick = () => { $('drawer-backdrop').classList.add('hidden'); state.drawerRun = null; };
+    $('drawer-backdrop').onclick = (e) => { if (e.target === $('drawer-backdrop')) { $('drawer-backdrop').classList.add('hidden'); state.drawerRun = null; } };
+
     function updateCountdown() {
       if (!state.me || !state.me.expires_at) return;
       const left = Math.max(0, Math.floor(state.me.expires_at - Date.now() / 1000));
       const m = Math.floor(left / 60), s = left % 60;
       $('ttl-badge').textContent = state.me.role === 'admin' ? `管理员剩余 ${m}:${String(s).padStart(2, '0')}` : '';
       if (left <= 0) clearSession('会话已超时自动退出，请重新登录');
+    }
+
+    function startAutoPoll() {
+      clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(async () => {
+        if (!state.autoRefresh || !state.token || document.hidden) return;
+        try {
+          if (state.activeTab === 'overview') await loadOverview(false);
+          else if (state.activeTab === 'runs') await loadRuns();
+        } catch (_) {}
+      }, 5000);
     }
 
     async function bootSession() {
@@ -520,35 +574,57 @@
         document.querySelectorAll('.admin-only').forEach((el) => el.classList.toggle('hidden', !isAdmin));
         const roleTag = isAdmin ? '<span class="badge b-red">管理员</span>' : '<span class="badge b-blue">成员</span>';
         $('user-badge').innerHTML = `${roleTag} <strong>${esc(state.me.username)}</strong> <span class="muted">(服务器: ${esc(state.me.server_username)})</span>`;
-        clearInterval(state.timer);
+        clearInterval(state.ttlTimer);
         updateCountdown();
-        state.timer = setInterval(updateCountdown, 1000);
-        await loadOverview();
+        state.ttlTimer = setInterval(updateCountdown, 1000);
+        startAutoPoll();
+        renderStatusPills();
+        await loadOverview(false);
         if (state.activeTab === 'runs') await loadRuns();
       } catch (e) {
         clearSession('');
       }
     }
 
-    async function loadOverview() {
-      const data = await api('GET', '/api/v1/hub/overview');
+    function renderNodePills() {
+      const nodes = state.overview?.nodes || [];
+      const pills = [
+        `<button class="pill ${state.selectedNode === '__all__' ? 'active' : ''}" onclick="selectNode('__all__')">全部节点</button>`,
+        ...nodes.map((n) => `
+          <button class="pill ${state.selectedNode === n.node_id ? 'active' : ''}" onclick="selectNode('${esc(n.node_id)}')">
+            <span class="pill-dot ${n.online ? '' : 'off'}"></span>${esc(n.node_id)}
+          </button>`)
+      ];
+      $('node-pills').innerHTML = pills.join('');
+    }
+
+    function renderStatusPills() {
+      const items = [
+        ['all', '全部状态'], ['RUNNING', '运行中'], ['PENDING', '排队中'],
+        ['PAUSED', '已暂停'], ['COMPLETED', '已完成'], ['FAILED', '失败']
+      ];
+      $('status-pills').innerHTML = state.viewMode === 'queue' ? '' : items.map(([val, label]) =>
+        `<button class="pill ${state.statusFilter === val ? 'active' : ''}" onclick="selectStatus('${val}')">${label}</button>`
+      ).join('');
+    }
+
+    window.selectNode = (nodeId) => { state.selectedNode = nodeId; renderNodePills(); loadRuns(); };
+    window.selectStatus = (st) => { state.statusFilter = st; renderStatusPills(); loadRuns(); };
+
+    async function loadOverview(fresh = false) {
+      const data = await api('GET', '/api/v1/hub/overview' + (fresh ? '?fresh=1' : ''));
       state.overview = data;
+      renderNodePills();
       const t = data.totals || {};
+      const polledStr = data.polled_at ? new Date(data.polled_at * 1000).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
       const modelsHtml = Object.entries(t.by_gpu_model || {}).map(([name, m]) =>
         `<div class="kpi"><div class="kpi-label">${esc(name)}</div><div class="kpi-value mono">${m.free} <span style="font-size:14px;color:var(--text-muted);">/ ${m.total} 空闲</span></div><div class="kpi-sub">占用 ${m.busy} 张</div></div>`
       ).join('');
       $('kpi-grid').innerHTML = `
-        <div class="kpi"><div class="kpi-label">算力节点</div><div class="kpi-value mono">${t.online_nodes || 0} <span style="font-size:14px;color:var(--text-muted);">/ ${t.nodes || 0} 在线</span></div><div class="kpi-sub">节点各自独立调度</div></div>
+        <div class="kpi"><div class="kpi-label">算力节点</div><div class="kpi-value mono">${t.online_nodes || 0} <span style="font-size:14px;color:var(--text-muted);">/ ${t.nodes || 0} 在线</span></div><div class="kpi-sub">Hub 定时采样 · ${polledStr}</div></div>
         <div class="kpi"><div class="kpi-label">全集群加速卡</div><div class="kpi-value mono">${t.free_gpus ?? 0} <span style="font-size:14px;color:var(--text-muted);">/ ${t.gpus || 0} 空闲</span></div><div class="kpi-sub">当前占用 ${t.busy_gpus || 0} 张</div></div>
         ${modelsHtml}
       `;
-
-      // Update node selector for runs tab
-      const sel = $('run-node-select');
-      const prev = sel.value;
-      sel.innerHTML = `<option value="__all__">全部在线节点（汇总）</option>` +
-        (data.nodes || []).map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)}${n.online ? '' : ' (离线)'}</option>`).join('');
-      if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
 
       const isAdmin = state.me?.role === 'admin';
       $('nodes-container').innerHTML = (data.nodes || []).map((n) => {
@@ -566,22 +642,44 @@
           const used = g.usedMemory ?? 0, total = g.totalMemory || 1;
           const pct = Math.min(100, Math.round((used / total) * 100));
           const cardProcs = procs.filter((p) => p.gpuIndex === g.index);
-          const busy = cardProcs.length > 0 || used * 1024 >= 512;
-          const procHtml = cardProcs.length ? `<div class="proc-list">${cardProcs.map((p) =>
-            `<div class="proc-item"><span>占卡人: ${esc(p.username || 'pid ' + p.pid)}</span><span class="mono">${(p.usedMemory ?? 0).toFixed(2)} GiB</span></div>`
-          ).join('')}</div>` : '';
+          const activeRun = g.activeRun;
+          const isExternal = !activeRun && (cardProcs.length > 0 || used * 1024 >= 512);
+          const busy = Boolean(activeRun) || isExternal;
+
+          let occupantHtml = '';
+          if (activeRun) {
+            const prog = activeRun.total_samples ? `${activeRun.progress || 0}/${activeRun.total_samples}` : (activeRun.progress ?? '');
+            occupantHtml = `
+              <div class="gpu-occupant platform" onclick="openRunDetail('${esc(n.node_id)}','${esc(activeRun.run_id)}')">
+                <span><strong>${esc(activeRun.owner_name || '未知')}</strong> · ${esc(activeRun.run_id)} (${esc(activeRun.project)})</span>
+                <span class="mono">${esc(prog)}</span>
+              </div>`;
+          } else if (cardProcs.length) {
+            occupantHtml = cardProcs.map((p) => `
+              <div class="gpu-occupant external">
+                <span>外部进程: <strong>${esc(p.username || 'pid ' + p.pid)}</strong></span>
+                <span class="mono">${(p.usedMemory ?? 0).toFixed(2)} GiB</span>
+              </div>`).join('');
+          } else if (isExternal) {
+            occupantHtml = `<div class="gpu-occupant external"><span>显存未释放 / 外部占用</span><span class="mono">${used.toFixed(1)} GiB</span></div>`;
+          }
+
           return `
             <div class="gpu-card">
               <div class="gpu-top">
                 <span class="gpu-name">#${g.index} ${esc(g.name)}</span>
-                <span class="badge ${busy ? 'b-amber' : 'b-green'}">${busy ? '占用' : '空闲'}</span>
+                <span class="badge ${activeRun ? 'b-blue' : (isExternal ? 'b-amber' : 'b-green')}">${activeRun ? '实验中' : (isExternal ? '外部占用' : '空闲')}</span>
               </div>
-              <div class="bar"><div class="bar-fill ${busy ? 'busy' : ''}" style="width:${pct}%"></div></div>
-              <div class="gpu-meta mono">
-                <span>显存 ${used.toFixed(1)} / ${total.toFixed(1)} GiB</span>
-                <span>算力 ${g.utilization ?? '—'}% · ${g.temperature ?? '—'}°C</span>
+              <div>
+                <div class="prog-top mono"><span>显存 ${used.toFixed(1)} / ${total.toFixed(1)} GiB</span><span>${pct}%</span></div>
+                <div class="bar"><div class="bar-fill ${isExternal ? 'busy' : ''}" style="width:${pct}%"></div></div>
               </div>
-              ${procHtml}
+              <div class="gpu-metrics mono">
+                <div class="gpu-metric-box">算力<strong>${g.utilization ?? '—'}%</strong></div>
+                <div class="gpu-metric-box">温度<strong>${g.temperature ?? '—'}°C</strong></div>
+                <div class="gpu-metric-box">功耗<strong>${g.powerWatts != null ? Math.round(g.powerWatts) + 'W' : '—'}</strong></div>
+              </div>
+              ${occupantHtml}
             </div>`;
         }).join('');
         return `
@@ -595,12 +693,20 @@
                 </h3>
                 <div class="muted mono" style="margin-top:3px;">${esc(n.api_url)} ${n.description ? '· ' + esc(n.description) : ''} ${nas ? '· NAS: ' + esc(nas) : ''}</div>
               </div>
-              <div class="actions">${schedBtns}</div>
+              <div class="actions">
+                <button class="btn btn-sm" onclick="jumpToNodeRuns('${esc(n.node_id)}')">查看实验与队列</button>
+                ${schedBtns}
+              </div>
             </div>
             ${n.online ? `<div class="gpu-grid">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
           </div>`;
       }).join('') || '<div class="card muted">暂未接入任何算力节点。管理员可在「新节点接入」生成接入命令。</div>';
     }
+
+    window.jumpToNodeRuns = (nodeId) => {
+      state.selectedNode = nodeId;
+      switchTab('runs');
+    };
 
     async function toggleScheduler(nodeId, action, instanceId) {
       if (action === 'stop' && !confirm(`确认停止 ${nodeId} 的调度器？运行中的实验将被请求保存检查点。`)) return;
@@ -608,27 +714,27 @@
         await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/scheduler`,
           action === 'stop' ? { action, confirmNodeId: instanceId } : { action });
         toast(`已发送调度器 ${action} 指令`);
-        setTimeout(loadOverview, 800);
+        setTimeout(() => loadOverview(true), 800);
       } catch (e) { toast(e.message, true); }
     }
 
     async function loadRuns() {
-      const nodeId = $('run-node-select').value || '__all__';
-      const mode = $('run-view-mode').value;
+      const nodeId = state.selectedNode;
+      const mode = state.viewMode;
       const search = $('run-search').value.trim();
-      const isAdmin = state.me?.role === 'admin';
+      const isQueue = mode === 'queue';
       let runs = [];
-      let isQueue = mode === 'queue';
 
       if (isQueue && nodeId === '__all__') {
         const firstOnline = (state.overview?.nodes || []).find((n) => n.online);
-        if (!firstOnline) { $('runs-tbody').innerHTML = '<tr><td colspan="8" class="muted">暂无在线节点</td></tr>'; return; }
-        $('run-node-select').value = firstOnline.node_id;
+        if (!firstOnline) { $('runs-tbody').innerHTML = '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">暂无在线节点</td></tr>'; return; }
+        state.selectedNode = firstOnline.node_id;
+        renderNodePills();
         return loadRuns();
       }
 
       if (nodeId === '__all__') {
-        const q = new URLSearchParams({ search, limit_per_node: '30' });
+        const q = new URLSearchParams({ search, status: state.statusFilter, limit_per_node: '30' });
         if (mode === 'mine') q.set('mine', '1');
         const data = await api('GET', '/api/v1/hub/runs?' + q.toString());
         runs = data.runs || [];
@@ -636,7 +742,7 @@
         const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?page=1&page_size=50`);
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
       } else {
-        const q = new URLSearchParams({ page: '1', page_size: '50', search });
+        const q = new URLSearchParams({ page: '1', page_size: '50', search, status: state.statusFilter });
         if (mode === 'mine') q.set('mine', '1');
         const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs?` + q.toString());
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
@@ -644,72 +750,185 @@
 
       $('runs-thead').innerHTML = isQueue
         ? '<tr><th>顺位</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>'
-        : '<tr><th>节点</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>状态</th><th>进度</th><th>优先级 / 卡</th><th>操作</th></tr>';
+        : '<tr><th>节点</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>状态</th><th>实验进度</th><th>优先级 / 卡</th><th>操作</th></tr>';
 
       $('runs-tbody').innerHTML = runs.map((r) => {
         const ownerTag = r.is_owner ? '<span class="badge b-blue">我</span>' : '';
-        const acts = [];
-        acts.push(`<button class="btn btn-sm" onclick="viewLogs('${esc(r.node_id)}','${esc(r.run_id)}')">日志</button>`);
-        if (r.can_manage) {
-          if (r.status === 'RUNNING') acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','pause')">暂停</button>`);
-          if (r.status === 'PAUSED' || r.status === 'RECOVERABLE') acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','resume')">继续</button>`);
-          if (['PENDING','WAITING_FOR_RESOURCE','WAITING_FOR_SCHEDULE','RUNNING','PAUSING'].includes(r.status)) {
-            acts.push(`<button class="btn btn-sm btn-danger" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','cancel')">取消</button>`);
-          }
-          if (['FAILED','CANCELLED','COMPLETED'].includes(r.status)) {
-            acts.push(`<button class="btn btn-sm" onclick="runAction('${esc(r.node_id)}','${esc(r.run_id)}','retry')">重试</button>`);
-          }
+        const quickBtns = [];
+        if (r.can_manage && r.status === 'RUNNING') {
+          quickBtns.push(`<button class="btn btn-sm btn-amber" onclick="event.stopPropagation();runAction('${esc(r.node_id)}','${esc(r.run_id)}','pause')">暂停</button>`);
         }
-        if (isAdmin) {
-          acts.push(`<button class="btn btn-sm" onclick="editPriority('${esc(r.node_id)}','${esc(r.run_id)}',${r.priority ?? 0})">调优先级</button>`);
-          if (['PENDING','WAITING_FOR_RESOURCE','WAITING_FOR_SCHEDULE'].includes(r.status)) {
-            acts.push(`<button class="btn btn-sm btn-primary" onclick="previewExpedite('${esc(r.node_id)}','${esc(r.run_id)}')">优先让位</button>`);
-          }
-        }
+        quickBtns.push(`<button class="btn btn-sm" onclick="event.stopPropagation();openRunDetail('${esc(r.node_id)}','${esc(r.run_id)}')">详情</button>`);
+
         if (isQueue) {
           const req = `${r.requested_gpu_count || 0} 卡${r.requested_gpu_model ? ' (' + esc(r.requested_gpu_model) + ')' : ''}`;
           const resv = (r.reserved_gpu_ids || []).length ? ` · 留位 ${JSON.stringify(r.reserved_gpu_ids)}` : '';
-          return `<tr>
-            <td class="mono">#${r.queue_position}</td>
+          return `<tr class="clickable" onclick="openRunDetail('${esc(r.node_id)}','${esc(r.run_id)}')">
+            <td class="mono"><strong>#${r.queue_position}</strong></td>
             <td class="mono">${esc(r.run_id)}</td>
             <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
             <td class="desc-cell"><strong>${esc(r.project)}</strong><div class="desc-sub">${esc(r.description || '')}</div></td>
-            <td class="mono">${r.priority ?? 0}</td>
+            <td class="mono">P${r.priority ?? 0}</td>
             <td class="mono">${req}${resv}</td>
             <td class="muted">${esc(r.wait_reason || '等待派发')}</td>
-            <td><div class="actions">${acts.join('')}</div></td>
+            <td><div class="actions">${quickBtns.join('')}</div></td>
           </tr>`;
         }
-        const prog = (r.progress != null && r.total_samples) ? `${r.progress} / ${r.total_samples}` : (r.progress ?? '—');
-        return `<tr>
+        return `<tr class="clickable" onclick="openRunDetail('${esc(r.node_id)}','${esc(r.run_id)}')">
           <td class="mono">${esc(r.node_id)}</td>
-          <td class="mono">${esc(r.run_id)}</td>
+          <td class="mono"><strong>${esc(r.run_id)}</strong></td>
           <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
           <td class="desc-cell"><strong>${esc(r.project)}</strong> <span class="muted">${esc(r.version || '')}</span><div class="desc-sub">${esc(r.description || '')}</div></td>
           <td>${statusBadge(r.status)}</td>
-          <td class="mono">${esc(prog)}</td>
+          <td>${progressBarHtml(r.progress, r.total_samples, r.status)}</td>
           <td class="mono">P${r.priority ?? 0} · ${esc(r.allocated_gpu_ids || '—')}</td>
-          <td><div class="actions">${acts.join('')}</div></td>
+          <td><div class="actions">${quickBtns.join('')}</div></td>
         </tr>`;
-      }).join('') || '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">暂无记录</td></tr>';
+      }).join('') || '<tr><td colspan="8" class="muted" style="text-align:center;padding:28px;">暂无匹配的实验记录</td></tr>';
     }
 
-    async function viewLogs(nodeId, runId) {
+    async function openRunDetail(nodeId, runId) {
+      state.drawerRun = { nodeId, runId };
+      $('drawer-title').textContent = `${nodeId} / ${runId}`;
+      $('drawer-status').innerHTML = '';
+      $('drawer-owner-tag').innerHTML = '';
+      $('drawer-subtitle').textContent = '加载中...';
+      $('drawer-body').innerHTML = '<div class="muted">正在读取实验详情与日志...</div>';
+      $('drawer-backdrop').classList.remove('hidden');
+
       try {
-        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/logs?lines=150`);
-        openModal(`${nodeId} / ${runId} 日志`, `<div class="code-box">${esc(data.text || '（暂无日志输出）')}</div>`);
-      } catch (e) { toast(e.message, true); }
+        const [run, logData] = await Promise.all([
+          api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}`),
+          api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/logs?lines=150`).catch(() => ({ text: '' })),
+        ]);
+        const isAdmin = state.me?.role === 'admin';
+        const canManage = Boolean(run.can_manage);
+        const ckpt = run.checkpoint || {};
+        $('drawer-status').innerHTML = statusBadge(run.status);
+        $('drawer-owner-tag').innerHTML = run.is_owner ? '<span class="badge b-blue">我的实验</span>' : `<span class="badge b-slate">${esc(run.owner_name || '未知')}</span>`;
+        $('drawer-subtitle').textContent = `${run.project} (${run.version || 'v1'}) · ${run.description || '无说明'}`;
+
+        // Build safe management actions inside drawer
+        const btns = [];
+        if (canManage) {
+          if (run.status === 'RUNNING') btns.push(`<button class="btn btn-sm btn-amber" onclick="runAction('${esc(nodeId)}','${esc(runId)}','pause')">安全暂停</button>`);
+          if (['PAUSED', 'RECOVERABLE'].includes(run.status)) {
+            btns.push(`<button class="btn btn-sm btn-primary" ${ckpt.can_resume === false ? 'disabled' : ''} onclick="runAction('${esc(nodeId)}','${esc(runId)}','resume')">继续运行</button>`);
+          }
+          if (['PENDING', 'WAITING_FOR_RESOURCE', 'WAITING_FOR_SCHEDULE', 'RUNNING', 'PAUSING'].includes(run.status)) {
+            btns.push(`<button class="btn btn-sm btn-danger" onclick="runAction('${esc(nodeId)}','${esc(runId)}','cancel')">取消实验</button>`);
+          }
+          if (['COMPLETED', 'FAILED', 'CANCELLED'].includes(run.status)) {
+            btns.push(`<button class="btn btn-sm" onclick="previewClean('${esc(nodeId)}','${esc(runId)}')">清理存储空间</button>`);
+            btns.push(`<button class="btn btn-sm btn-ghost" onclick="confirmRetry('${esc(nodeId)}','${esc(runId)}')">重新提交 (Retry)</button>`);
+          }
+        } else {
+          btns.push(`<span class="muted">仅实验提交者或管理员可执行管理操作</span>`);
+        }
+        if (isAdmin) {
+          btns.push(`<button class="btn btn-sm" onclick="editPriority('${esc(nodeId)}','${esc(runId)}',${run.priority ?? 0})">调优先级 (P${run.priority ?? 0})</button>`);
+          if (['PENDING', 'WAITING_FOR_RESOURCE', 'WAITING_FOR_SCHEDULE'].includes(run.status)) {
+            btns.push(`<button class="btn btn-sm btn-primary" onclick="previewExpedite('${esc(nodeId)}','${esc(runId)}')">优先让位</button>`);
+          }
+        }
+
+        const errBlock = run.error_message ? `<div class="card" style="border-color:#fecaca;background:var(--red-soft);margin:0;padding:10px 12px;"><strong style="color:var(--red);font-size:12px;">错误信息</strong><div class="mono" style="font-size:12px;margin-top:4px;white-space:pre-wrap;">${esc(run.error_message)}</div></div>` : '';
+        const waitBlock = run.wait_reason ? `<div class="card" style="border-color:#fde68a;background:var(--amber-soft);margin:0;padding:10px 12px;"><strong style="color:var(--amber);font-size:12px;">等待原因</strong><div style="font-size:12.5px;margin-top:3px;">${esc(run.wait_reason)}</div></div>` : '';
+
+        $('drawer-body').innerHTML = `
+          <div>
+            <div class="section-title">实验进度</div>
+            ${progressBarHtml(run.progress, run.total_samples, run.status)}
+          </div>
+          <div>
+            <div class="section-title">实验管理</div>
+            <div class="action-panel">${btns.join('')}</div>
+          </div>
+          ${errBlock}
+          ${waitBlock}
+          <div>
+            <div class="section-title">运行信息</div>
+            <div class="meta-grid">
+              <div class="meta-item"><div class="meta-label">提交者 / 环境</div><div class="meta-val mono">${esc(run.owner_name || '—')} · ${esc(run.environment || 'default')}</div></div>
+              <div class="meta-item"><div class="meta-label">分配设备 / 优先级</div><div class="meta-val mono">${esc(run.allocated_gpu_ids || '—')} · P${run.priority ?? 0}</div></div>
+              <div class="meta-item"><div class="meta-label">提交时间</div><div class="meta-val mono">${fmtTime(run.submitted_at)}</div></div>
+              <div class="meta-item"><div class="meta-label">开始 / 结束</div><div class="meta-val mono">${fmtTime(run.started_at)} → ${fmtTime(run.finished_at)}</div></div>
+              <div class="meta-item"><div class="meta-label">Checkpoint 状态</div><div class="meta-val">${ckpt.exists ? (ckpt.valid ? `有效 (progress=${ckpt.progress})` : '校验失败') : '无断点'}${ckpt.resume_blocked_reason ? ' · ' + esc(ckpt.resume_blocked_reason) : ''}</div></div>
+              <div class="meta-item"><div class="meta-label">设备 UUID</div><div class="meta-val mono">${esc(run.allocated_device_uuids || '—')}</div></div>
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <div class="section-title" style="margin:0;">实时日志（最近 150 行）</div>
+              <button class="btn btn-sm" onclick="openRunDetail('${esc(nodeId)}','${esc(runId)}')">刷新详情与日志</button>
+            </div>
+            <div class="code-box">${esc(logData.text || '（暂无日志输出）')}</div>
+          </div>
+          <details>
+            <summary>查看完整配置快照 (config_snapshot)</summary>
+            <div class="code-box">${esc(run.config_snapshot || '')}</div>
+          </details>
+        `;
+      } catch (e) {
+        $('drawer-body').innerHTML = `<div class="err-text">${esc(e.message)}</div>`;
+      }
     }
 
     async function runAction(nodeId, runId, action) {
-      if (action === 'cancel' && !confirm(`确认取消 ${nodeId}/${runId}？`)) return;
+      if (action === 'cancel' && !confirm(`确认取消 ${nodeId}/${runId}？取消后无法继续当前运行。`)) return;
       try {
         const body = action === 'cancel' ? { confirmRunId: runId } : {};
         await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/${action}`, body);
         toast(`已执行 ${action} (${runId})`);
         await loadRuns();
+        if (state.drawerRun && state.drawerRun.runId === runId) await openRunDetail(nodeId, runId);
       } catch (e) { toast(e.message, true); }
     }
+
+    window.confirmRetry = (nodeId, runId) => {
+      openModal(`确认重新提交 · ${runId}`, `
+        <p>确认基于 <strong>${esc(runId)}</strong> 的原始源码快照和配置新建一次运行吗？</p>
+        <p class="muted">这会在节点 <strong>${esc(nodeId)}</strong> 上生成新的 run_id 并进入排队队列。</p>
+        <div class="actions" style="margin-top:14px;justify-content:flex-end;">
+          <button class="btn" onclick="$('modal-backdrop').classList.add('hidden')">取消</button>
+          <button class="btn btn-primary" onclick="executeRetry('${esc(nodeId)}','${esc(runId)}')">确认重新提交</button>
+        </div>
+      `);
+    };
+
+    window.executeRetry = async (nodeId, runId) => {
+      $('modal-backdrop').classList.add('hidden');
+      try {
+        const created = await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/retry`, {});
+        toast(`已创建新实验 ${created.run_id || ''}`);
+        await loadRuns();
+        if (created.run_id) await openRunDetail(nodeId, created.run_id);
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.previewClean = async (nodeId, runId) => {
+      try {
+        const info = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/storage`);
+        const total = info.reclaimable_bytes ?? info.total_bytes ?? 0;
+        openModal(`清理存储预览 · ${runId}`, `
+          <p>预计可释放空间：<strong class="mono">${fmtBytes(total)}</strong></p>
+          <p class="muted">仅清空 checkpoints 与 artifacts 目录内容，保留实验记录、日志、评测与分析结果。清理后该实验不可再从断点恢复。</p>
+          <div class="actions" style="margin-top:14px;justify-content:flex-end;">
+            <button class="btn" onclick="$('modal-backdrop').classList.add('hidden')">取消</button>
+            <button class="btn btn-danger" onclick="executeClean('${esc(nodeId)}','${esc(runId)}')">确认清理</button>
+          </div>
+        `);
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.executeClean = async (nodeId, runId) => {
+      $('modal-backdrop').classList.add('hidden');
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/clean`, { confirmRunId: runId });
+        toast(`已清理 ${runId} 存储`);
+        if (state.drawerRun && state.drawerRun.runId === runId) await openRunDetail(nodeId, runId);
+      } catch (e) { toast(e.message, true); }
+    };
 
     async function editPriority(nodeId, runId, current) {
       const val = prompt(`设置 ${nodeId}/${runId} 优先级（-100 到 100，数字越小越优先）：`, String(current));
@@ -720,6 +939,7 @@
         await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs/${encodeURIComponent(runId)}/actions/priority`, { priority: num });
         toast(`已将 ${runId} 优先级调整为 ${num}`);
         await loadRuns();
+        if (state.drawerRun && state.drawerRun.runId === runId) await openRunDetail(nodeId, runId);
       } catch (e) { toast(e.message, true); }
     }
 
@@ -732,12 +952,15 @@
           <p>目标分配卡：<strong class="mono">${esc(JSON.stringify(plan.gpu_ids))}</strong></p>
           <p>需要安全保存检查点并暂停让位的实验：<strong class="mono">${esc(pauseList)}</strong></p>
           <p class="muted">确认后，节点将等待让位任务保存 checkpoint 并释放卡后自动启动 ${esc(runId)}；目标结束后让位任务按原顺位恢复。</p>
-          <button class="btn btn-primary" onclick="confirmExpedite()">确认执行让位</button>
+          <div class="actions" style="margin-top:14px;justify-content:flex-end;">
+            <button class="btn" onclick="$('modal-backdrop').classList.add('hidden')">取消</button>
+            <button class="btn btn-primary" onclick="confirmExpedite()">确认执行让位</button>
+          </div>
         `);
       } catch (e) { toast(e.message, true); }
     }
 
-    async function confirmExpedite() {
+    window.confirmExpedite = async () => {
       const { nodeId, runId, plan } = window._pendingPlan || {};
       if (!plan) return;
       try {
@@ -746,7 +969,7 @@
         toast(`已提交优先运行让位方案 (${runId})`);
         await loadRuns();
       } catch (e) { toast(e.message, true); }
-    }
+    };
 
     async function loadUsersAndAudit() {
       const [uData, aData] = await Promise.all([
@@ -768,6 +991,15 @@
           <td class="mono">${esc(a.target_node || '—')}</td>
           <td class="mono">${esc(a.target_run || '—')}</td>
         </tr>`).join('');
+    }
+
+    function switchTab(tab) {
+      state.activeTab = tab;
+      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      ['overview', 'runs', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== tab));
+      if (tab === 'overview') loadOverview(false);
+      if (tab === 'runs') { renderNodePills(); renderStatusPills(); loadRuns(); }
+      if (tab === 'users') loadUsersAndAudit();
     }
 
     // Event bindings
@@ -794,27 +1026,32 @@
       clearSession('');
     };
 
+    $('auto-refresh-btn').onclick = () => {
+      state.autoRefresh = !state.autoRefresh;
+      const btn = $('auto-refresh-btn');
+      btn.classList.toggle('active', state.autoRefresh);
+      btn.innerHTML = `<span class="pill-dot ${state.autoRefresh ? '' : 'off'}"></span> ${state.autoRefresh ? '自动同步 5s' : '已暂停同步'}`;
+    };
+
     $('refresh-btn').onclick = async () => {
-      if (state.activeTab === 'overview') await loadOverview();
+      if (state.activeTab === 'overview') await loadOverview(true);
       else if (state.activeTab === 'runs') await loadRuns();
       else if (state.activeTab === 'users') await loadUsersAndAudit();
       toast('已刷新');
     };
 
-    document.querySelectorAll('.nav-btn').forEach((btn) => {
-      btn.onclick = async () => {
-        state.activeTab = btn.dataset.tab;
-        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
-        ['overview', 'runs', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== state.activeTab));
-        if (state.activeTab === 'overview') await loadOverview();
-        if (state.activeTab === 'runs') await loadRuns();
-        if (state.activeTab === 'users') await loadUsersAndAudit();
+    document.querySelectorAll('.nav-btn').forEach((btn) => { btn.onclick = () => switchTab(btn.dataset.tab); });
+    document.querySelectorAll('#view-mode-seg .seg-btn').forEach((btn) => {
+      btn.onclick = () => {
+        state.viewMode = btn.dataset.mode;
+        document.querySelectorAll('#view-mode-seg .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        renderStatusPills();
+        loadRuns();
       };
     });
 
     $('run-query-btn').onclick = loadRuns;
-    $('run-node-select').onchange = loadRuns;
-    $('run-view-mode').onchange = loadRuns;
+    $('run-search').onkeydown = (e) => { if (e.key === 'Enter') loadRuns(); };
 
     $('join-form').onsubmit = async (e) => {
       e.preventDefault();

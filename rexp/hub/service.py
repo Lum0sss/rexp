@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import re
+import threading
+import time
 
 from rexp.hub.node_client import NodeClientError, probe_node, request_node
 from rexp.hub.store import HubStore, verify_password
@@ -29,11 +32,39 @@ class HubService:
         admin_ttl_seconds: float = ADMIN_SESSION_TTL_SECONDS,
         member_ttl_seconds: float = MEMBER_SESSION_TTL_SECONDS,
         verify_tls: bool = True,
+        poll_interval_seconds: float = 5.0,
     ):
         self.store = store
         self.admin_ttl_seconds = float(admin_ttl_seconds)
         self.member_ttl_seconds = float(member_ttl_seconds)
         self.verify_tls = verify_tls
+        self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
+        self._cache_lock = threading.Lock()
+        self._cached_overview: dict | None = None
+        self._cached_at: float = 0.0
+        self._poller_stop = threading.Event()
+        self._poller_thread: threading.Thread | None = None
+
+    def start_poller(self) -> None:
+        if self._poller_thread and self._poller_thread.is_alive():
+            return
+        self._poller_stop.clear()
+
+        def _run():
+            while not self._poller_stop.is_set():
+                try:
+                    self.cluster_overview(force_refresh=True)
+                except Exception:
+                    pass
+                self._poller_stop.wait(self.poll_interval_seconds)
+
+        self._poller_thread = threading.Thread(target=_run, name="rexp-hub-poller", daemon=True)
+        self._poller_thread.start()
+
+    def stop_poller(self) -> None:
+        self._poller_stop.set()
+        if self._poller_thread and self._poller_thread.is_alive():
+            self._poller_thread.join(timeout=3.0)
 
     # ---------------- auth & sessions ----------------------------------
     def login(self, username: str, password: str) -> dict:
@@ -289,6 +320,7 @@ class HubService:
                 verify_tls=self.verify_tls,
             )
             resources = None
+            active_runs: list[dict] = []
             if include_resources:
                 resources, _ = request_node(
                     api_url=node["api_url"],
@@ -299,6 +331,47 @@ class HubService:
                     actor=actor,
                     verify_tls=self.verify_tls,
                 )
+                try:
+                    run_page, _ = request_node(
+                        api_url=node["api_url"],
+                        token=node["token"],
+                        method="GET",
+                        path="/api/v1/runs",
+                        expected_instance_id=node["node_instance_id"],
+                        query={"page": 1, "page_size": 50, "status": "RUNNING"},
+                        actor=actor,
+                        verify_tls=self.verify_tls,
+                    )
+                    active_runs = run_page.get("runs") or []
+                except NodeClientError:
+                    active_runs = []
+                # Attach active platform run owner/project/progress onto each allocated GPU card.
+                gpu_runs: dict[int, dict] = {}
+                for run in active_runs:
+                    raw_ids = run.get("allocated_gpu_ids")
+                    try:
+                        ids = json.loads(raw_ids) if isinstance(raw_ids, str) else (raw_ids or [])
+                    except ValueError:
+                        ids = []
+                    for idx in ids:
+                        if isinstance(idx, int):
+                            gpu_runs[idx] = {
+                                "run_id": run.get("run_id"),
+                                "project": run.get("project"),
+                                "owner_name": run.get("owner_name"),
+                                "status": run.get("status"),
+                                "progress": run.get("progress"),
+                                "total_samples": run.get("total_samples"),
+                                "description": run.get("description"),
+                            }
+                if isinstance(resources, dict) and isinstance(resources.get("gpus"), list):
+                    resources = {
+                        **resources,
+                        "gpus": [
+                            {**g, "activeRun": gpu_runs.get(g.get("index"))}
+                            for g in resources["gpus"]
+                        ],
+                    }
             self.store.record_node_health(node["node_id"], info=info)
             return {
                 **base,
@@ -308,20 +381,40 @@ class HubService:
                 "runs_by_status": status_data.get("runs_by_status"),
                 "storage": info.get("storage"),
                 "resources": resources,
+                "active_runs_count": len(active_runs),
                 "error": None,
             }
         except NodeClientError as exc:
             self.store.record_node_health(node["node_id"], error=exc.message)
             return {**base, "online": False, "error": exc.message}
 
-    def cluster_overview(self, session: dict | None = None, *, include_resources: bool = True) -> dict:
+    def cluster_overview(
+        self,
+        session: dict | None = None,
+        *,
+        include_resources: bool = True,
+        force_refresh: bool = False,
+    ) -> dict:
+        if include_resources and not force_refresh:
+            with self._cache_lock:
+                if (
+                    self._cached_overview is not None
+                    and (time.monotonic() - self._cached_at) < max(3.0, self.poll_interval_seconds + 2.0)
+                ):
+                    return self._cached_overview
         actor = f"{session['role']}:{session['username']}" if session else "central-hub"
         nodes = self.store.list_nodes(include_secret=True)
         if not nodes:
-            return {
+            empty = {
                 "nodes": [],
-                "totals": {"nodes": 0, "online_nodes": 0, "gpus": 0, "busy_gpus": 0, "by_gpu_model": {}},
+                "totals": {"nodes": 0, "online_nodes": 0, "gpus": 0, "busy_gpus": 0, "free_gpus": 0, "by_gpu_model": {}},
+                "polled_at": time.time(),
             }
+            if include_resources:
+                with self._cache_lock:
+                    self._cached_overview = empty
+                    self._cached_at = time.monotonic()
+            return empty
         with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
             results = list(pool.map(lambda n: self._poll_one_node(n, actor=actor, include_resources=include_resources), nodes))
 
@@ -341,7 +434,11 @@ class HubService:
             for gpu in gpus:
                 total_gpus += 1
                 used = gpu.get("usedMemory")
-                is_busy = (gpu.get("index") in busy_indices) or (used is not None and used * 1024 >= 512.0)
+                is_busy = (
+                    bool(gpu.get("activeRun"))
+                    or (gpu.get("index") in busy_indices)
+                    or (used is not None and used * 1024 >= 512.0)
+                )
                 if is_busy:
                     busy_gpus += 1
                 model_name = gpu.get("name") or "Unknown"
@@ -352,7 +449,7 @@ class HubService:
                 else:
                     entry["free"] += 1
 
-        return {
+        snapshot = {
             "nodes": results,
             "totals": {
                 "nodes": len(results),
@@ -362,7 +459,13 @@ class HubService:
                 "free_gpus": total_gpus - busy_gpus,
                 "by_gpu_model": by_model,
             },
+            "polled_at": time.time(),
         }
+        if include_resources:
+            with self._cache_lock:
+                self._cached_overview = snapshot
+                self._cached_at = time.monotonic()
+        return snapshot
 
     @staticmethod
     def _annotate_run(run: dict, *, server_username: str, is_admin: bool) -> dict:
