@@ -1,0 +1,165 @@
+"""Remote HTTP client and local session config for talking to a Central Hub."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import ssl
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from rexp.core.machine import machine_dir
+
+
+def hub_client_config_path() -> Path:
+    override = os.environ.get("REXP_HUB_CLIENT_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    return machine_dir() / "hub-client.json"
+
+
+def load_hub_client_config() -> dict:
+    path = hub_client_config_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_hub_client_config(data: dict) -> Path:
+    path = hub_client_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+    return path
+
+
+class HubClientError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}" if status else message)
+        self.status = status
+        self.message = message
+
+
+class HubClient:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        token: str | None = None,
+        *,
+        verify_tls: bool | None = None,
+        timeout: float = 20.0,
+    ):
+        cfg = load_hub_client_config()
+        resolved_url = base_url or os.environ.get("REXP_HUB_URL") or cfg.get("url")
+        if not resolved_url:
+            raise ValueError("Hub URL is not configured. Run `rexp hub login --url http://<hub>:8800 ...` first.")
+        self.base_url = str(resolved_url).rstrip("/")
+        self.token = token if token is not None else (os.environ.get("REXP_HUB_TOKEN") or cfg.get("token") or "")
+        self.verify_tls = cfg.get("verify_tls", True) if verify_tls is None else verify_tls
+        self.timeout = timeout
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict | None = None,
+        body: dict | None = None,
+        auth: bool = True,
+    ) -> dict:
+        url = f"{self.base_url}{path}"
+        if query:
+            filtered = {k: str(v) for k, v in query.items() if v is not None}
+            if filtered:
+                url = f"{url}?{urlencode(filtered)}"
+        headers = {}
+        if auth and self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        data = None
+        if method.upper() == "POST":
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
+        req = Request(url, data=data, headers=headers, method=method.upper())
+        ctx = ssl._create_unverified_context() if (url.startswith("https://") and not self.verify_tls) else None
+        try:
+            with urlopen(req, timeout=self.timeout, context=ctx) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            message = f"Hub returned HTTP {exc.code}"
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+                if isinstance(err, dict) and err.get("error"):
+                    message = str(err["error"])
+            except Exception:
+                pass
+            raise HubClientError(exc.code, message) from exc
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            raise HubClientError(0, f"Hub unreachable: {exc}") from exc
+
+    def health(self) -> dict:
+        return self.request("GET", "/api/v1/hub/health", auth=False)
+
+    def login(self, username: str, password: str) -> dict:
+        result = self.request(
+            "POST",
+            "/api/v1/hub/auth/login",
+            body={"username": username, "password": password},
+            auth=False,
+        )
+        self.token = result["token"]
+        return result
+
+    def logout(self) -> dict:
+        return self.request("POST", "/api/v1/hub/auth/logout", body={})
+
+    def me(self) -> dict:
+        return self.request("GET", "/api/v1/hub/auth/me")
+
+    def overview(self, *, include_resources: bool = True) -> dict:
+        return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
+
+    def register_node(self, api_url: str, token: str, *, node_id: str | None = None, description: str = "") -> dict:
+        body = {"api_url": api_url, "token": token, "description": description}
+        if node_id:
+            body["node_id"] = node_id
+        return self.request("POST", "/api/v1/hub/nodes", body=body)
+
+    def node_runs(self, node_id: str, *, page: int = 1, page_size: int = 30, status: str = "all", search: str = "") -> dict:
+        return self.request(
+            "GET",
+            f"/api/v1/hub/nodes/{node_id}/runs",
+            query={"page": page, "page_size": page_size, "status": status, "search": search},
+        )
+
+    def node_queue(self, node_id: str, *, page: int = 1, page_size: int = 30) -> dict:
+        return self.request(
+            "GET",
+            f"/api/v1/hub/nodes/{node_id}/queue",
+            query={"page": page, "page_size": page_size},
+        )
+
+    def node_resources(self, node_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/resources")
+
+    def set_priority(self, node_id: str, run_id: str, priority: int) -> dict:
+        return self.request(
+            "POST",
+            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/priority",
+            body={"priority": priority},
+        )
+
+    def scheduler(self, node_id: str, action: str | None = None, *, confirm_node_id: str | None = None) -> dict:
+        if not action:
+            return self.request("GET", f"/api/v1/hub/nodes/{node_id}/scheduler")
+        body: dict = {"action": action}
+        if confirm_node_id:
+            body["confirmNodeId"] = confirm_node_id
+        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/scheduler", body=body)

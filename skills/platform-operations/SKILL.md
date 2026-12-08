@@ -618,4 +618,4 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 
 `rexp api serve` 以单一节点守护进程同时运行 HTTP API、Unix socket broker 和内嵌调度器（`--start-scheduler` 可随守护进程立即开启调度，默认关闭等待管理 API 开启）；控制目录写入受跨进程文件锁保护，实验子进程 `WorkerStore` 在守护进程短暂重启时自动指数退避重试（默认最多 30s）。
 节点可通过 `rexp api storage-add <name> --path <abs_path>` 登记 NAS 共享存储并在 `/api/v1/info`、`/api/v1/assets` 与 `rexp lab info/assets` 中暴露；成员可通过 `rexp lab queue / resources / assets / tune` 查询队列、实时占卡人、公共资产和参数搜索，提交支持 `--version`。
-中央控制面（无 UI）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口。
+中央控制面（无 UI）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口；远程客户端支持 `rexp hub login / me / runs / queue / resources / priority / scheduler / logout`。

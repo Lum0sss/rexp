@@ -234,3 +234,30 @@ class CentralHubTests(unittest.TestCase):
         with self.assertRaises(HubError) as err:
             service.authenticate(session["token"])
         self.assertEqual(err.exception.status, 401)
+
+    def test_hub_remote_client_workflow(self):
+        from rexp.hub.client import HubClient, HubClientError, load_hub_client_config, save_hub_client_config
+
+        cfg_file = Path(self.temp.name) / "hub-client.json"
+        with mock.patch.dict(os.environ, {"REXP_HUB_CLIENT_CONFIG": str(cfg_file)}):
+            client = HubClient(base_url=self.hub_url, token="")
+            self.assertEqual(client.health()["status"], "ok")
+            sess = client.login("labadmin", "admin-secret")
+            save_hub_client_config({"url": self.hub_url, "token": sess["token"], "username": "labadmin", "role": "admin"})
+            self.assertEqual(load_hub_client_config()["role"], "admin")
+
+            # Re-instantiate from saved config without passing url/token.
+            saved = HubClient()
+            self.assertEqual(saved.me()["username"], "labadmin")
+            reg = saved.register_node(self.node_a["url"], self.node_a["token"], description="test-node")
+            self.assertEqual(reg["node_id"], "gpu-node-a")
+            run = self._submit_run(self.node_a, self.uid, self.username)
+            self.assertEqual(saved.node_runs("gpu-node-a")["total"], 1)
+            self.assertEqual(saved.node_queue("gpu-node-a")["total"], 1)
+            prio = saved.set_priority("gpu-node-a", run["run_id"], -5)
+            self.assertEqual(prio["priority"], -5)
+            self.assertIn("alive", saved.scheduler("gpu-node-a"))
+            saved.logout()
+            with self.assertRaises(HubClientError) as err:
+                saved.me()
+            self.assertEqual(err.exception.status, 401)

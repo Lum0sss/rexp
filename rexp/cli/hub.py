@@ -128,9 +128,15 @@ def user_add(
 @hub_app.command("overview")
 def overview(
     hub_dir: str = typer.Option(None, "--dir"),
+    url: str = typer.Option(None, "--url", help="Query a remote Hub over HTTP instead of local DB."),
     insecure_node_tls: bool = typer.Option(False, "--insecure-node-tls"),
 ):
     """Fetch live cluster-wide node, GPU model, and external occupant overview."""
+    if url or os.environ.get("REXP_HUB_URL"):
+        from rexp.hub.client import HubClient
+
+        _out(HubClient(base_url=url).overview())
+        return
     from rexp.hub.service import HubService
     from rexp.hub.store import HubStore
 
@@ -139,3 +145,111 @@ def overview(
         _out(HubService(store, verify_tls=not insecure_node_tls).cluster_overview())
     finally:
         store.close()
+
+
+@hub_app.command("login")
+def login(
+    url: str = typer.Option(..., "--url", help="Central Hub URL (e.g. http://10.100.100.68:8800)."),
+    username: str = typer.Option(..., "--username"),
+    password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
+    insecure_tls: bool = typer.Option(False, "--insecure-tls"),
+):
+    """Authenticate against a remote Central Hub and save the session locally."""
+    from rexp.hub.client import HubClient, save_hub_client_config
+
+    client = HubClient(base_url=url, token="", verify_tls=not insecure_tls)
+    session = client.login(username, password)
+    save_hub_client_config({
+        "url": client.base_url,
+        "token": session["token"],
+        "username": session["username"],
+        "role": session["role"],
+        "verify_tls": not insecure_tls,
+    })
+    _out({k: v for k, v in session.items() if k != "token"})
+
+
+@hub_app.command("logout")
+def logout():
+    """Revoke the current remote Central Hub session."""
+    from rexp.hub.client import HubClient, load_hub_client_config, save_hub_client_config
+
+    cfg = load_hub_client_config()
+    if cfg.get("url") and cfg.get("token"):
+        try:
+            HubClient().logout()
+        except Exception:
+            pass
+    cfg.pop("token", None)
+    save_hub_client_config(cfg)
+    _out({"ok": True})
+
+
+@hub_app.command("me")
+def me(url: str = typer.Option(None, "--url")):
+    """Verify current remote Hub session identity and expiration."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).me())
+
+
+@hub_app.command("runs")
+def remote_runs(
+    node_id: str,
+    page: int = 1,
+    page_size: int = typer.Option(30, "--page-size"),
+    status: str = typer.Option("all", "--status"),
+    search: str = typer.Option("", "--search"),
+    url: str = typer.Option(None, "--url"),
+):
+    """List runs on a registered node via the remote Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_runs(node_id, page=page, page_size=page_size, status=status, search=search))
+
+
+@hub_app.command("queue")
+def remote_queue(
+    node_id: str,
+    page: int = 1,
+    page_size: int = typer.Option(30, "--page-size"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Inspect a node's dispatch queue via the remote Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_queue(node_id, page=page, page_size=page_size))
+
+
+@hub_app.command("resources")
+def remote_resources(node_id: str, url: str = typer.Option(None, "--url")):
+    """Inspect live GPU/NPU utilization and process owners on a node via the Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).node_resources(node_id))
+
+
+@hub_app.command("priority")
+def remote_priority(
+    node_id: str,
+    run_id: str,
+    priority: int = typer.Argument(..., help="Integer priority in [-100, 100]; smaller runs sooner."),
+    url: str = typer.Option(None, "--url"),
+):
+    """Adjust a run's scheduling priority on a node (Hub admin session required)."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).set_priority(node_id, run_id, priority))
+
+
+@hub_app.command("scheduler")
+def remote_scheduler(
+    node_id: str,
+    action: str = typer.Argument(None, help="Optional: start | stop"),
+    confirm_node_id: str = typer.Option(None, "--confirm-node-id", help="Required node_instance_id when stopping."),
+    url: str = typer.Option(None, "--url"),
+):
+    """Inspect or start/stop a node's embedded scheduler via the Central Hub."""
+    from rexp.hub.client import HubClient
+
+    _out(HubClient(base_url=url).scheduler(node_id, action, confirm_node_id=confirm_node_id))

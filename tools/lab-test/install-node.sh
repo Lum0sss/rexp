@@ -74,6 +74,8 @@ ExecStart=/opt/rexp-lab-test/runtime/bin/rexp api serve --host 127.0.0.1 --port 
 RuntimeDirectory=rexp-lab-test
 RuntimeDirectoryMode=0755
 UMask=0077
+KillMode=mixed
+TimeoutStopSec=180
 Restart=on-failure
 RestartSec=3
 
@@ -94,6 +96,7 @@ for attempt in range(40):
         req=Request('http://127.0.0.1:18787/api/v1/info',headers={'Authorization':'Bearer '+registration['token']})
         with urlopen(req,timeout=1) as response: info=json.load(response)
         assert info['multi_user'] and info['node_instance_id']==registration['node_instance_id']
+        assert info.get('daemon_mode')=='single-daemon'
         print('Test API ready. Installation UUID:',info['node_instance_id'])
         break
     except (OSError,AssertionError): time.sleep(.25)
