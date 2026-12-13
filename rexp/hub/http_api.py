@@ -65,6 +65,14 @@ class HubApi:
                 mine=mine,
             )
 
+        if pathname == "/api/v1/hub/tune" and method == "GET":
+            mine = str(query.get("mine", "")).lower() in ("1", "true", "yes")
+            return self.service.cluster_tune_searches(
+                session,
+                owner=query.get("owner", ""),
+                mine=mine,
+            )
+
         if pathname == "/api/v1/hub/placement/preview" and method == "POST":
             return self.service.preview_placement(session, body)
 

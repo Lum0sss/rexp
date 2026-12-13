@@ -390,6 +390,32 @@ def remote_analyze(
     _out(HubClient(base_url=url).node_analyze(node_id, run_id, script=script))
 
 
+@hub_app.command("tune")
+def remote_tune(
+    node_id: str = typer.Argument("all", help="Node ID, or 'all' to list searches across the cluster."),
+    run_id: str = typer.Argument(None, help="Optional Tune run_id to inspect summary."),
+    mine: bool = typer.Option(False, "--mine"),
+    yield_to_normal: bool = typer.Option(None, "--yield-to-normal/--no-yield-to-normal"),
+    url: str = typer.Option(None, "--url"),
+):
+    """Inspect Ray Tune parameter searches or toggle yield-to-normal policy via Hub."""
+    from rexp.hub.client import HubClient
+
+    client = HubClient(base_url=url)
+    if yield_to_normal is not None:
+        if not run_id or node_id == "all":
+            raise typer.BadParameter("Specify both <node_id> and <run_id> when changing Tune policy.")
+        _out(client.node_tune_policy(node_id, run_id, yield_to_normal))
+        return
+    if run_id:
+        _out(client.node_tune_summary(node_id, run_id))
+        return
+    if node_id == "all":
+        _out(client.cluster_tune(mine=mine))
+        return
+    _out(client.node_tune_list(node_id, mine=mine))
+
+
 @hub_app.command("priority")
 def remote_priority(
     node_id: str,

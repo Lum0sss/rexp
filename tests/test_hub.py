@@ -592,3 +592,121 @@ class CentralHubTests(unittest.TestCase):
         with self.assertRaises(HubClientError) as err:
             member.node_evaluate("gpu-node-a", other_run["run_id"])
         self.assertEqual(err.exception.status, 403)
+
+    def test_hub_tune_cluster_aggregation_charts_trials_and_owner_policy_toggle(self):
+        from rexp.core.storage import write_json
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+        admin.register_node(self.node_b["url"], self.node_b["token"])
+
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+
+        tune_yaml = (
+            "experiment:\n"
+            "  name: tune_demo\n"
+            "  description: 多目标搜索工作台测试\n"
+            "  total_samples: 10\n"
+            "  resources:\n"
+            "    gpu_count: 0\n"
+            "    cpu_cores: 2\n"
+            "    ram_gb: 2\n"
+            "  tune:\n"
+            "    num_samples: 4\n"
+            "    max_concurrent_trials: 2\n"
+            "    cpus_per_trial: 1\n"
+            "    gpus_per_trial: 0\n"
+            "    metrics:\n"
+            "      acc: max\n"
+            "      latency: min\n"
+            "    metric_labels:\n"
+            "      acc: 准确率\n"
+            "      latency: 延迟\n"
+            "    space:\n"
+            "      lr:\n"
+            "        type: choice\n"
+            "        values: [0.001, 0.01]\n"
+        )
+        proj = Path(self.temp.name) / "tune_proj"
+        (proj / "experiment").mkdir(parents=True)
+        (proj / "configs").mkdir(parents=True)
+        (proj / "experiment" / "trainable.py").write_text("def trainable(cfg):\n    return {'acc': 0.8, 'latency': 1.2}\n", encoding="utf-8")
+        cfg_file = proj / "configs" / "tune.yaml"
+        cfg_file.write_text(tune_yaml, encoding="utf-8")
+
+        own_tune = member.submit("gpu-node-a", str(proj), str(cfg_file))
+        run_id = own_tune["run_id"]
+
+        # Seed two synthetic completed trials into metadata/tune.json to verify charts, trials, Pareto, and detail endpoints.
+        meta_dir = self.node_a["paths"].run_dir_for(own_tune) / "metadata"
+        snap = json.loads((meta_dir / "tune.json").read_text(encoding="utf-8"))
+        snap["trials"] = [
+            {
+                "trial_id": "t_01",
+                "status": "TERMINATED",
+                "parameters": {"lr": 0.001},
+                "metrics": {"acc": 0.85, "latency": 1.1, "samples_completed": 10},
+                "history": [{"training_iteration": 1, "acc": 0.7, "latency": 1.3}, {"training_iteration": 2, "acc": 0.85, "latency": 1.1}],
+                "submitted_at": "2026-12-10T01:00:00+00:00",
+                "execution_started_at": "2026-12-10T01:00:02+00:00",
+                "finished_at": "2026-12-10T01:00:10+00:00",
+            },
+            {
+                "trial_id": "t_02",
+                "status": "TERMINATED",
+                "parameters": {"lr": 0.01},
+                "metrics": {"acc": 0.91, "latency": 1.5, "samples_completed": 10},
+                "history": [{"training_iteration": 1, "acc": 0.91, "latency": 1.5}],
+                "submitted_at": "2026-12-10T01:00:05+00:00",
+                "execution_started_at": "2026-12-10T01:00:06+00:00",
+                "finished_at": "2026-12-10T01:00:12+00:00",
+            },
+        ]
+        snap["pareto_trial_ids"] = ["t_01", "t_02"]
+        snap["counts"] = {"TERMINATED": 2}
+        write_json(meta_dir / "tune.json", snap)
+        write_json(meta_dir / "tune-summary.json", {k: v for k, v in snap.items() if k != "trials"})
+
+        # Seed a foreign user's Tune run on node B to test cluster aggregation & RBAC on policy toggle.
+        other_tune = member.submit("gpu-node-b", str(proj), str(cfg_file))
+        store_b = StateStore(self.node_b["paths"])
+        try:
+            store_b.update_run(other_tune["run_id"], owner_uid=self.uid + 200, owner_name="otherresearcher")
+        finally:
+            store_b.close()
+
+        cluster = member.cluster_tune()
+        self.assertEqual(cluster["total"], 2)
+        mine_only = member.cluster_tune(mine=True)
+        self.assertEqual(mine_only["total"], 1)
+        self.assertEqual(mine_only["searches"][0]["run_id"], run_id)
+
+        summary = member.node_tune_summary("gpu-node-a", run_id)
+        self.assertTrue(summary["can_manage"])
+        self.assertEqual(summary["counts"]["TERMINATED"], 2)
+
+        trials = member.node_tune_trials("gpu-node-a", run_id, status="pareto")
+        self.assertEqual(trials["total"], 2)
+
+        charts = member.node_tune_charts("gpu-node-a", run_id, "acc")
+        self.assertEqual(charts["analytics"]["successful"], 2)
+        self.assertEqual(charts["analytics"]["best"]["metrics"]["acc"], 0.91)
+
+        detail = member.node_tune_trial("gpu-node-a", run_id, "t_01")
+        self.assertEqual(detail["trial"]["parameters"]["lr"], 0.001)
+
+        # Owner CAN toggle yield_to_normal on their own search; CANNOT toggle on someone else's search.
+        pol = member.node_tune_policy("gpu-node-a", run_id, True)
+        self.assertTrue(pol["yield_to_normal"])
+        self.assertEqual(pol["trial_priority"], 1)
+
+        with self.assertRaises(HubClientError) as denied:
+            member.node_tune_policy("gpu-node-b", other_tune["run_id"], True)
+        self.assertEqual(denied.exception.status, 403)
+
+        # Admin CAN toggle yield_to_normal on any user's search.
+        admin_pol = admin.node_tune_policy("gpu-node-b", other_tune["run_id"], True)
+        self.assertTrue(admin_pol["yield_to_normal"])

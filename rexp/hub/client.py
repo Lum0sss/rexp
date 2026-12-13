@@ -208,6 +208,59 @@ class HubClient:
         body = {"script": script} if script else {}
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/analyze", body=body)
 
+    def cluster_tune(self, *, owner: str = "", mine: bool = False) -> dict:
+        query: dict = {}
+        if owner:
+            query["owner"] = owner
+        if mine:
+            query["mine"] = "1"
+        return self.request("GET", "/api/v1/hub/tune", query=query)
+
+    def node_tune_list(self, node_id: str, *, mine: bool = False) -> dict:
+        query = {"mine": "1"} if mine else {}
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune", query=query)
+
+    def node_tune_summary(self, node_id: str, run_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}")
+
+    def node_tune_trials(
+        self,
+        node_id: str,
+        run_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 30,
+        sort: str = "default",
+        status: str = "all",
+        query: str = "",
+        active: bool = False,
+    ) -> dict:
+        return self.request(
+            "GET",
+            f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/trials",
+            query={
+                "page": page,
+                "page_size": page_size,
+                "sort": sort,
+                "status": status,
+                "query": query,
+                "active": "1" if active else "0",
+            },
+        )
+
+    def node_tune_charts(self, node_id: str, run_id: str, metric: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/charts", query={"metric": metric})
+
+    def node_tune_trial(self, node_id: str, run_id: str, trial_id: str) -> dict:
+        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/trial/{trial_id}")
+
+    def node_tune_policy(self, node_id: str, run_id: str, yield_to_normal: bool) -> dict:
+        return self.request(
+            "POST",
+            f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/policy",
+            body={"yield_to_normal": bool(yield_to_normal)},
+        )
+
     def node_run_action(self, node_id: str, run_id: str, action: str, *, confirm: bool = False) -> dict:
         body = {"confirmRunId": run_id} if (action in ("cancel", "clean") and confirm) else {}
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/{action}", body=body)

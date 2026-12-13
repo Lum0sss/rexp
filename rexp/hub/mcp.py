@@ -85,6 +85,44 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         return _client().node_analyze(node_id, run_id, script=script)
 
     @mcp.tool()
+    def tune_searches(node_id: str = "all", mine: bool = False) -> dict:
+        """List Ray Tune parameter searches across all nodes (node_id='all') or on a specific node."""
+        if not node_id or node_id == "all":
+            return _client().cluster_tune(mine=mine)
+        return _client().node_tune_list(node_id, mine=mine)
+
+    @mcp.tool()
+    def tune_summary(node_id: str, run_id: str) -> dict:
+        """Inspect Ray Tune search summary, objective metrics, trial status counts, and Pareto IDs."""
+        return _client().node_tune_summary(node_id, run_id)
+
+    @mcp.tool()
+    def tune_trials(
+        node_id: str,
+        run_id: str,
+        page: int = 1,
+        page_size: int = 30,
+        sort: str = "default",
+        status: str = "all",
+        query: str = "",
+        active: bool = False,
+    ) -> dict:
+        """Read paginated Ray Tune trials (set active=True for currently RUNNING/PAUSING trials)."""
+        return _client().node_tune_trials(
+            node_id, run_id, page=page, page_size=page_size, sort=sort, status=status, query=query, active=active
+        )
+
+    @mcp.tool()
+    def tune_trial_detail(node_id: str, run_id: str, trial_id: str) -> dict:
+        """Inspect full parameters, metric history, and timing for a single Ray Tune trial."""
+        return _client().node_tune_trial(node_id, run_id, trial_id)
+
+    @mcp.tool()
+    def tune_policy(node_id: str, run_id: str, yield_to_normal: bool) -> dict:
+        """Toggle yield_to_normal on a Ray Tune search (owner or admin)."""
+        return _client().node_tune_policy(node_id, run_id, yield_to_normal)
+
+    @mcp.tool()
     def preview_placement(
         config_file: Optional[str] = None,
         gpu_count: Optional[int] = None,

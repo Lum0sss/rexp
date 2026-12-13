@@ -155,6 +155,7 @@ def search_details(paths, run_id, *, include_trials=True, _records=None):
         if lease['status'] in {'GRANTED', 'RELEASING'} and not stopped:
             active_devices.update(json.loads(lease['allocated_gpu_ids'] or '[]'))
     return {**data, "status": run["status"], "project": run["project"], "version": run["version"],
+            "owner_uid": run.get("owner_uid"), "owner_name": run.get("owner_name"),
             "allocated_gpu_ids": sorted(active_devices),
             "waiting_trials": 0 if stopped else sum(l["status"] == "REQUESTED" for l in by_trial.values()),
             "environment": run.get("environment"), "submitted_at": run.get("submitted_at"),

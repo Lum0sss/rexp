@@ -6,7 +6,7 @@
 
 ## 1. 定位与核心设计原则
 
-本分支面向**多用户、多算力节点实验室集群**，聚焦于**稳定可靠的算力资源管理与实验调度**。现阶段不投入 Web UI 开发，所有控制与查询能力均通过稳定的 HTTP/JSON API 与 CLI 暴露，供成员、AI Agent 以及未来的新版 Web UI 消费。
+本分支面向**多用户、多算力节点实验室集群**，聚焦于**稳定可靠的算力资源管理与实验调度**，采用「Central Hub 控制面（含内嵌轻量化 Web UI 与单一入口 Hub MCP）+ Node Agent 独立调度」架构。
 
 ### 核心取舍与边界
 1. **多用户调度靠「优先级 + 人工协商」**：默认 `priority=0` 按先来先服务排队；急需插队时由实验室成员协商，由管理员账户（临时会话、定时自动登出防混淆）调整优先级或发起安全让位（`priority-plan` / `expedite`）。暂不引入复杂的 Fair-Share 或硬性配额。
@@ -34,10 +34,10 @@
 
 ## 2. 分阶段实施路线图
 
-### Phase 0：分支清理与个人版剥离（打地基）
+### Phase 0：分支清理与个人版剥离（打地基 — 已完成）
 - [x] 确立实验室专用版架构原则与分阶段路线图（本文档）
-- [ ] 清理 Git 暂存区误入的 `.DS_Store`，补充 `.gitignore` 规则，移除废弃的 `client/`、`rexp/client/` 残留目录
-- [ ] 梳理并逐步剥离个人单机版双轨分叉代码与冗余文档，保留核心引擎（多后端探测、UUID 设备池、Runner/Checkpoint、Ray Tune 租约、环境探测）及单用户本地开发调试模式
+- [x] 清理 Git 暂存区误入的 `.DS_Store`，补充 `.gitignore` 规则，移除废弃的 `client/`、`rexp/client/` 残留目录与过时单人版历史文档
+- [x] 独立维护 GitHub 实验室版主干，保留多后端探测、UUID 设备池、Runner/Checkpoint、Ray Tune 租约、环境探测核心引擎及单用户本地测试模式
 
 ### Phase 1：算力节点执行器（Node Agent）重构（近期核心 — 已完成）
 - [x] **单守护进程**：合并 `api serve` 与 `scheduler` 为单一节点守护进程，统一生命周期与锁机制，消除双进程写 `nodes.yaml` / `lab-environments.json` 竞态
@@ -54,7 +54,7 @@
 
 ### Phase 3：跨节点虚拟化与生态增强（推进中 / TODO）
 - [x] **跨节点算力智能选机（可选）**：新增 `rexp/hub/placement.py`、`POST /api/v1/hub/placement/preview` 与 `POST /api/v1/hub/submit`（`rexp hub submit auto`），支持按 `gpu_model` / `gpu_count` / `min_vram_gb` / `environment` 在全集群自动选机，同时兼容显式指定节点
-- [x] **轻量化内嵌 Web UI**：零构建依赖、离线可用，内嵌于 `rexp hub serve`（`GET /`），提供 5 秒后台定时采样算力总览、高密度 8 卡+ 网格、实验详情抽屉、成员 UID 关联与一键新机接入向导
+- [x] **轻量化内嵌 Web UI & Ray Tune Studio**：零构建依赖、支持深浅色主题切换，内嵌于 `rexp hub serve`（`GET /`），提供 5 秒后台定时采样算力总览、高密度 8 卡+ 网格、实验详情抽屉、**Ray Tune 搜索工作台（SVG 收敛曲线 / 直方图 / 双目标 Pareto 前沿 / Trial 分页与详情 / 动态让位开关）**、成员 UID 关联与一键新机接入向导
 - [ ] **TODO — 全集群显卡虚拟化调度**：将多台服务器抽象为统一算力池，由 Hub 全局队列统一跨节点排队、多卡留位与自动分发
 - [ ] **TODO — NAS 共享模型与数据集统一管理**：统一管理 NAS 公共模型权重、数据集注册表、下载同步与权限视图，避免多机重复下载
 - [ ] **TODO — 环境配方（Recipe）与按需构建**：中央维护环境配方，结合 NAS wheel 缓存由目标节点用 `uv` 在本机 SSD 按需构建并缓存环境
@@ -62,14 +62,11 @@
 
 ---
 
-## 3. 当前已实现节点能力速览（待 Phase 1 重构演进）
+## 3. 核心模块速览
 
-本分支当前已具备以下节点侧基础实现，将在 Phase 1 中重构收口：
-- **节点控制与 Broker**：`rexp/server/lab.py`、`rexp/cli/lab.py`、`rexp/server/lab_client.py`、`rexp/server/lab_files.py`
-- **节点 HTTP API (`/api/v1/*`)**：`rexp/server/http_api.py`（Bearer 鉴权、`X-REXP-Node` 身份校验、SQLite 分页 `runs/queue`、`priority-plan` & `expedite`、`tune` 分页/图表/策略、`scheduler` 启停、审计日志 `api-audit.jsonl`）
-- **多卡留位与让位调度雏形**：`rexp/server/lab_queue.py`
-- **卡级资源采样**：`rexp/server/resource_snapshot.py`（CUDA / MUSA / Ascend NPU）
-- **内部多用户测试节点打包工具**：`tools/lab-test/`
+- **中央控制面（Central Hub）**：`rexp/hub/store.py`、`rexp/hub/node_client.py`、`rexp/hub/service.py`、`rexp/hub/placement.py`、`rexp/hub/http_api.py`、`rexp/hub/client.py`、`rexp/hub/mcp.py`、`rexp/hub/web/index.html`、`rexp/cli/hub.py`
+- **节点控制与 Broker（Node Agent）**：`rexp/server/lab.py`、`rexp/cli/lab.py`、`rexp/server/lab_client.py`、`rexp/server/lab_files.py`、`rexp/server/http_api.py`、`rexp/server/lab_queue.py`、`rexp/server/resource_snapshot.py`
+- **生产部署与验收脚本**：`tools/lab-hub/install-lab-hub.sh`、`tools/lab-node/install-lab-node.sh`、`tools/lab-test/`
 
 ### 节点部署基本要求（Linux 多用户）
 1. 平台运行环境由系统管理员安装在成员不可写的路径（如 `/opt/rexp-runtime`），服务以 Linux root 运行；成员实验与探测子进程自动降权至提交者 UID/GID/附加组。

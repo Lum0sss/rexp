@@ -578,6 +578,58 @@ class HubService:
         runs.sort(key=lambda r: r.get("submitted_at") or "", reverse=True)
         return {"runs": runs, "errors": errors, "total": len(runs)}
 
+    def cluster_tune_searches(
+        self,
+        session: dict,
+        *,
+        owner: str = "",
+        mine: bool = False,
+    ) -> dict:
+        nodes = [n for n in self.store.list_nodes(include_secret=True) if n["status"] != "disabled"]
+        if not nodes:
+            return {"searches": [], "errors": {}, "total": 0}
+        is_admin = session["role"] == "admin"
+        server_username = session.get("server_username") or session["username"]
+        server_uid = session.get("server_uid")
+        actor = f"{session['role']}:{session['username']}"
+        owner_filter = owner.strip().lower()
+
+        def _fetch(node: dict):
+            query: dict = {}
+            try:
+                if mine:
+                    query.update(self._resolve_member_scope(node, server_username, expected_uid=server_uid))
+                data, _ = request_node(
+                    api_url=node["api_url"],
+                    token=node["token"],
+                    method="GET",
+                    path="/api/v1/tune",
+                    expected_instance_id=node["node_instance_id"],
+                    query=query,
+                    actor=actor,
+                    verify_tls=self.verify_tls,
+                )
+                rows = [
+                    {**self._annotate_run(s, server_username=server_username, server_uid=server_uid, is_admin=is_admin), "node_id": node["node_id"]}
+                    for s in data.get("searches", [])
+                ]
+                if owner_filter:
+                    rows = [r for r in rows if owner_filter in str(r.get("owner_name") or "").lower()]
+                return node["node_id"], rows, None
+            except (HubError, NodeClientError) as exc:
+                return node["node_id"], [], exc.message
+
+        searches: list[dict] = []
+        errors: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            for node_id, node_rows, err in pool.map(_fetch, nodes):
+                if err:
+                    errors[node_id] = err
+                else:
+                    searches.extend(node_rows)
+        searches.sort(key=lambda r: r.get("submitted_at") or r.get("updated_at") or "", reverse=True)
+        return {"searches": searches, "errors": errors, "total": len(searches)}
+
     def preview_placement(self, session: dict, body: dict) -> dict:
         from rexp.hub.placement import evaluate_placement
 
@@ -694,7 +746,15 @@ class HubService:
                         if owner_filter:
                             annotated = [r for r in annotated if owner_filter in str(r.get("owner_name") or "").lower()]
                         data = {**data, "runs": annotated, "total": len(annotated) if owner_filter else data.get("total", len(annotated))}
-                    elif len(parts) == 2 and parts[0] == "runs":
+                    elif isinstance(data.get("searches"), list):
+                        annotated = [
+                            self._annotate_run(s, server_username=server_username, server_uid=server_uid, is_admin=is_admin)
+                            for s in data["searches"]
+                        ]
+                        if owner_filter:
+                            annotated = [r for r in annotated if owner_filter in str(r.get("owner_name") or "").lower()]
+                        data = {**data, "searches": annotated}
+                    elif len(parts) == 2 and parts[0] in ("runs", "tune"):
                         data = self._annotate_run(data, server_username=server_username, server_uid=server_uid, is_admin=is_admin)
                 return data
             except NodeClientError as exc:
@@ -736,7 +796,22 @@ class HubService:
             if parts == ["scheduler"]:
                 self._require_admin(session)
             elif len(parts) == 3 and parts[0] == "tune" and parts[2] == "policy":
-                self._require_admin(session)
+                run_id = parts[1]
+                if not is_admin:
+                    scope = self._resolve_member_scope(node, server_username, expected_uid=server_uid)
+                    try:
+                        request_node(
+                            api_url=node["api_url"],
+                            token=node["token"],
+                            method="GET",
+                            path=f"/api/v1/runs/{run_id}",
+                            expected_instance_id=node["node_instance_id"],
+                            query=scope,
+                            actor=actor,
+                            verify_tls=self.verify_tls,
+                        )
+                    except NodeClientError as exc:
+                        raise HubError(exc.status, exc.message) from exc
             elif len(parts) == 4 and parts[0] == "runs" and parts[2] == "actions":
                 run_id, action = parts[1], parts[3]
                 if action in _ADMIN_ONLY_ACTIONS:
