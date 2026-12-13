@@ -1,11 +1,14 @@
-"""Explicit node API lifecycle and ordinary SSH member commands."""
+"""Explicit node API lifecycle and member commands over the local lab broker."""
+from __future__ import annotations
+
 import json
+import os
 from pathlib import Path
 import typer
 from rexp.core.paths import Paths, resolve_platform_root
 
-api_app = typer.Typer(help='Node HTTP API configuration and foreground service.',no_args_is_help=True)
-lab_app = typer.Typer(help='Submit and manage your own experiments through the local lab broker.',no_args_is_help=True)
+api_app = typer.Typer(help='Node HTTP API configuration and foreground service.', no_args_is_help=True)
+lab_app = typer.Typer(help='(Legacy alias) Submit and manage experiments through the local lab broker.', no_args_is_help=True)
 
 
 def paths():
@@ -13,14 +16,35 @@ def paths():
 
 
 def output(value):
-    typer.echo(json.dumps(value,ensure_ascii=False,indent=2))
+    typer.echo(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def configured_socket() -> str | None:
+    """Return the active lab broker socket when configured and no explicit PLATFORM_ROOT overrides it."""
+    explicit_sock = os.environ.get('REXP_LAB_SOCKET')
+    if explicit_sock:
+        return explicit_sock
+    if os.environ.get('PLATFORM_ROOT'):
+        return None
+    from rexp.core.machine import load_machine_config
+    return load_machine_config().get('lab_socket')
+
+
+def socket_path() -> str:
+    path = configured_socket()
+    if not path:
+        from rexp.core.machine import load_machine_config
+        path = load_machine_config().get('lab_socket')
+    if not path:
+        raise typer.BadParameter('Run `rexp connect --socket <node socket>` first')
+    return path
 
 
 @api_app.command('init')
-def initialize(socket_path: str = typer.Option('/run/rexp-lab/control.sock','--socket'),
-               multi_user: bool = typer.Option(False,'--multi-user')):
+def initialize(socket_path_opt: str = typer.Option('/run/rexp-lab/control.sock', '--socket'),
+               multi_user: bool = typer.Option(False, '--multi-user')):
     from rexp.server.lab import initialize
-    output(initialize(paths(),socket_path,multi_user=multi_user))
+    output(initialize(paths(), socket_path_opt, multi_user=multi_user))
 
 
 @api_app.command('rotate-token')
@@ -74,108 +98,120 @@ def api_env_promote(
     output(promote_environment(paths(), source_name, shared_name=name, description=description))
 
 
-def socket_path():
-    import os
-    from rexp.core.machine import load_machine_config
-    path = os.environ.get('REXP_LAB_SOCKET') or load_machine_config().get('lab_socket')
-    if not path:
-        raise typer.BadParameter('Run rexp lab connect --socket <node socket> first')
-    return path
+# ---------------- Member commands (registered at top-level `rexp` and hidden `rexp lab` alias) ----------------
 
-
-@lab_app.command('connect')
-def connect(socket: str = typer.Option(...,'--socket')):
+def connect_cmd(socket: str = typer.Option(..., '--socket', help='Path to the node control.sock.')):
+    """Connect your OS account to the local lab node broker socket."""
     from rexp.server.lab_client import request
     from rexp.core.machine import load_machine_config, save_machine_config
-    identity = request(socket,'identity')
-    cfg = load_machine_config(); cfg['lab_socket'] = str(Path(socket).absolute()); save_machine_config(cfg)
+    identity = request(socket, 'identity')
+    cfg = load_machine_config()
+    cfg['lab_socket'] = str(Path(socket).absolute())
+    save_machine_config(cfg)
     output(identity)
 
 
-@lab_app.command('submit')
-def submit(project_dir: str = typer.Option(..., '--project-dir'),
-           config: str = typer.Option(..., '--config'),
-           version: str = typer.Option('v1', '--version')):
-    from rexp.server.lab_client import submit
-    output(submit(socket_path(), project_dir, config, version=version))
-
-
-@lab_app.command('runs')
-def runs(page: int = 1):
+def info_cmd():
+    """Read node resources, NAS storage roots, and environments available to your OS account."""
     from rexp.server.lab_client import request
-    output(request(socket_path(), 'runs', page=page))
+    output(request(socket_path(), 'facts'))
 
 
-@lab_app.command('queue')
-def queue(page: int = 1, page_size: int = typer.Option(30, '--page-size')):
-    """Inspect your queued experiments, GPU model requests, and wait reasons."""
-    from rexp.server.lab_client import request
-    output(request(socket_path(), 'queue', page=page, page_size=page_size))
-
-
-@lab_app.command('resources')
-def resources():
+def resources_cmd():
     """Inspect live GPU/NPU utilization, memory, and occupying process owners."""
     from rexp.server.lab_client import request
     output(request(socket_path(), 'resources'))
 
 
-@lab_app.command('assets')
-def assets():
+def assets_cmd():
     """List platform-managed models, datasets, and shared storage roots (e.g. NAS)."""
     from rexp.server.lab_client import request
     output(request(socket_path(), 'assets'))
 
 
-@lab_app.command('tune')
-def tune(run_id: str = typer.Argument(None)):
-    """List your Ray Tune searches or inspect one search summary."""
+def env_add_cmd(
+    name: str,
+    python: str = typer.Option(..., '--python', help='Absolute Python interpreter path.'),
+    description: str = typer.Option('', '--description'),
+):
+    """Register a personal experiment environment (`u<UID>_<name>`) on this node."""
     from rexp.server.lab_client import request
-    output(request(socket_path(), 'tune', run_id=run_id))
+    output(request(socket_path(), 'environment', name=name, python=python, description=description))
 
 
-@lab_app.command('env-add')
-def env_add(name: str,python: str = typer.Option(...,'--python'),description: str = ''):
+def logs_cmd(run_id: str, lines: int = typer.Option(100, '--lines', '-n')):
+    """Read tail logs for one of your runs."""
     from rexp.server.lab_client import request
-    output(request(socket_path(),'environment',name=name,python=python,description=description))
+    output(request(socket_path(), 'logs', run_id=run_id, lines=lines))
 
 
-@lab_app.command('run')
-def run(run_id: str,action: str = typer.Option(None,'--action'),yes: bool = typer.Option(False,'--yes')):
-    from rexp.server.lab_client import request
-    if action in ('cancel','clean') and not yes:
-        typer.confirm(f'{action} {run_id}?',abort=True)
-    output(request(socket_path(),'run',run_id=run_id,action=action,body={'confirmRunId':run_id} if action in ('cancel','clean') else {}))
-
-
-@lab_app.command('info')
-def info():
-    """Read node resources and environments available to your OS account."""
-    from rexp.server.lab_client import request
-    output(request(socket_path(),'facts'))
-
-
-@lab_app.command('logs')
-def logs(run_id: str, lines: int = 100):
-    """Read logs for one of your runs."""
-    from rexp.server.lab_client import request
-    output(request(socket_path(),'logs',run_id=run_id,lines=lines))
-
-
-@lab_app.command('results')
-def lab_results(run_id: str):
+def results_cmd(run_id: str):
     """Read structured evaluation metrics, analysis summaries, and output files for one of your runs."""
     from rexp.server.lab_client import request
     output(request(socket_path(), 'results', run_id=run_id))
 
 
-@lab_app.command('evaluate')
-def evaluate(run_id: str, script: str = typer.Option(None,'--script')):
+def register_top_level_member_commands(root_app: typer.Typer) -> None:
+    root_app.command('connect')(connect_cmd)
+    root_app.command('info')(info_cmd)
+    root_app.command('resources')(resources_cmd)
+    root_app.command('assets')(assets_cmd)
+    root_app.command('env-add')(env_add_cmd)
+    root_app.command('logs')(logs_cmd)
+    root_app.command('results')(results_cmd)
+
+
+# Keep hidden `rexp lab <cmd>` backwards-compatible so existing scripts never break.
+lab_app.command('connect')(connect_cmd)
+lab_app.command('info')(info_cmd)
+lab_app.command('resources')(resources_cmd)
+lab_app.command('assets')(assets_cmd)
+lab_app.command('env-add')(env_add_cmd)
+lab_app.command('logs')(logs_cmd)
+lab_app.command('results')(results_cmd)
+
+
+@lab_app.command('submit')
+def _legacy_submit(project_dir: str = typer.Option(..., '--project-dir'),
+                   config: str = typer.Option(..., '--config'),
+                   version: str = typer.Option('v1', '--version')):
+    from rexp.server.lab_client import submit
+    output(submit(socket_path(), project_dir, config, version=version))
+
+
+@lab_app.command('runs')
+def _legacy_runs(page: int = 1):
     from rexp.server.lab_client import request
-    output(request(socket_path(),'evaluate',run_id=run_id,script=script))
+    output(request(socket_path(), 'runs', page=page))
+
+
+@lab_app.command('queue')
+def _legacy_queue(page: int = 1, page_size: int = typer.Option(30, '--page-size')):
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'queue', page=page, page_size=page_size))
+
+
+@lab_app.command('tune')
+def _legacy_tune(run_id: str = typer.Argument(None)):
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'tune', run_id=run_id))
+
+
+@lab_app.command('run')
+def _legacy_run(run_id: str, action: str = typer.Option(None, '--action'), yes: bool = typer.Option(False, '--yes')):
+    from rexp.server.lab_client import request
+    if action in ('cancel', 'clean') and not yes:
+        typer.confirm(f'{action} {run_id}?', abort=True)
+    output(request(socket_path(), 'run', run_id=run_id, action=action, body={'confirmRunId': run_id} if action in ('cancel', 'clean') else {}))
+
+
+@lab_app.command('evaluate')
+def _legacy_evaluate(run_id: str, script: str = typer.Option(None, '--script')):
+    from rexp.server.lab_client import request
+    output(request(socket_path(), 'evaluate', run_id=run_id, script=script))
 
 
 @lab_app.command('analyze')
-def analyze(run_id: str, script: str = typer.Option(None,'--script')):
+def _legacy_analyze(run_id: str, script: str = typer.Option(None, '--script')):
     from rexp.server.lab_client import request
-    output(request(socket_path(),'analyze',run_id=run_id,script=script))
+    output(request(socket_path(), 'analyze', run_id=run_id, script=script))

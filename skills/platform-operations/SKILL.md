@@ -7,12 +7,12 @@ description: 使用 REXP 管理实验队列、环境、日志、断点恢复与�
 
 ## 实验室共享节点（仅 HTTP 实验室分支）
 
-先区分私人平台和实验室共享队列。实验室由 root 维护节点服务，成员通过自己的 SSH 账号使用 `rexp lab`；不要套用下文私人根目录初始化/启动步骤，不重新 init 共享根目录，也不直接写共享 SQLite 或 research。
+先区分私人平台和实验室共享队列。实验室由 root 维护节点服务，成员通过自己的 SSH 账号直接使用顶层 `rexp` 命令连接本机 broker；不要套用下文私人根目录初始化/启动步骤，不重新 init 共享根目录，也不直接写共享 SQLite 或 research。
 
-- 先 `rexp lab connect --socket <管理员提供的 socket>`、`rexp lab info`；信息缺失时向管理员确认，不读取或索取节点管理 token。
-- `rexp lab env-add <name> --python <绝对解释器>` 返回 `u<UID>_<name>`，config.environment 使用返回名。只登记自己的环境，或使用管理员提供的共享环境。
-- 代码上传到当前 OS 用户自己的目录，`rexp lab submit --project-dir ... --config ...`；源码快照禁止 symlink、模型权重和大数据，单文件8MiB、总量16MiB。
-- `rexp lab runs --page N`、`lab run <id>`、`lab logs <id>` 查看自己的记录；`lab run <id> --action pause|resume|retry|cancel|clean` 只操作自己的实验。`lab evaluate/analyze <id> --script <name>` 也验证归属。取消/清理需用户授权并确认目标，clean 仍只清空 checkpoints/artifacts。
+- 先 `rexp connect --socket <管理员提供的 socket>`、`rexp info`；信息缺失时向管理员确认，不读取或索取节点管理 token。
+- `rexp env-add <name> --python <绝对解释器>` 返回 `u<UID>_<name>`，config.environment 使用返回名。只登记自己的环境，或使用管理员提供的共享环境。
+- 代码上传到当前 OS 用户自己的目录，`rexp submit --project-dir ... --config ...`；源码快照禁止 symlink、模型权重和大数据，单文件8MiB、总量16MiB。
+- `rexp runs --page N`、`rexp run show <id>`、`rexp logs <id>`（或 `rexp run logs <id>`）、`rexp results <id>` 查看自己的记录；`rexp run pause|resume|retry|cancel|clean <id>` 只操作自己的实验。`rexp run eval|analyze <id> --script <name>` 也验证归属。取消/清理需用户授权并确认目标，clean 仍只清空 checkpoints/artifacts。
 - 普通 pause 保持暂停。若急需运行一个排队中的 GPU/NPU 实验，管理员在 Web 等待队列选中它，预览设备及需让位的实验后确认。让位实验保存检查点，待目标结束后按原优先级和入队顺序自动恢复排队。优先级、优先运行、Tune 让位策略、调度器启停和其他人的实验只能由 Web 管理员管理。管理员会话5分钟无操作/15分钟绝对到期，新登录会顶掉旧会话。
 - Web 成员账号与节点安装 UUID + OS 用户名 + UID 由管理员绑定，owner 由内核身份确定，不能自报。Web停用账号会撤销网站会话和 MCP token，不等于关闭 Linux SSH 账号；系统账号由管理员另行管理。
 - 中央 MCP 仅使用成员个人 token，提供节点登记和分页读取；登记后仍需管理员配置节点凭据、核验 OS 关联，不传 SSH 密码/私钥，不把节点 API token 交给 Agent。
@@ -617,5 +617,5 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 ## 实验室单守护进程与 Worker 容错
 
 `rexp api serve` 以单一节点守护进程同时运行 HTTP API、Unix socket broker 和内嵌调度器（`--start-scheduler` 可随守护进程立即开启调度，默认关闭等待管理 API 开启）；控制目录写入受跨进程文件锁保护，实验子进程 `WorkerStore` 在守护进程短暂重启时自动指数退避重试（默认最多 30s）。
-节点可通过 `rexp api storage-add <name> --path <abs_path>` 登记 NAS 共享存储并在 `/api/v1/info`、`/api/v1/assets` 与 `rexp lab info/assets` 中暴露；成员可通过 `rexp lab queue / resources / assets / tune` 查询队列、实时占卡人、公共资产和参数搜索，提交支持 `--version`。
+节点可通过 `rexp api storage-add <name> --path <abs_path>` 登记 NAS 共享存储并在 `/api/v1/info`、`/api/v1/assets` 与 `rexp info` / `rexp assets` 中暴露；成员可通过 `rexp queue / resources / assets / tune list` 查询队列、实时占卡人、公共资产和参数搜索，提交支持 `--version`（旧 `rexp lab <cmd>` 仅作为隐藏兼容别名保留）。
 中央控制面（内嵌轻量化 Web UI `GET /` 与 HTTP API 共用服务）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / user-list / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口；管理员可通过 `user-add --server-user` 或 Web UI 按服务器 UID 关联成员账号，并通过 `rexp api env-add / env-promote` 登记或提升全组共享环境。看板默认采用“全员只读透明 + 本人可管理 + 管理员全权”模式（每条记录含 `is_owner`/`can_manage`，支持 `--mine` 与按提交者筛选）。Web UI、CLI（`rexp hub tune`）与 Hub MCP（`tune_searches` / `tune_summary` / `tune_trials` / `tune_trial_detail` / `tune_policy`）完整支持跨节点 Ray Tune 搜索查看、收敛/分布/Pareto 图表与本人或管理员 `yield_to_normal` 让位切换。支持 `rexp hub placement-preview` 与 `rexp hub submit auto` 按显卡型号/显存/环境跨节点智能选机，同时保留显式指定节点。AI Agent 可只配置一个 `rexp hub mcp` 管理全集群实验（含 `run_results`、`run_read_file`、`run_evaluate`、`run_analyze` 直读与触发结果分析，以及失败自动附带 `runner.err` 尾部排障摘要），新机接入 Hub 后按 `node_id` 或 `auto` 立即可用；通用 Linux 排错继续配合 SSH-MCP 使用。新节点可通过 `rexp hub join-token` 签发一次性接入码与复制即用命令，配合 `install-lab-node.sh --join ... --join-token ...` 自动回调注册。

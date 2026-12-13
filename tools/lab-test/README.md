@@ -17,7 +17,7 @@ sudo bash ./install-node.sh
 成员命令使用独立绝对入口，例如：
 
 ```bash
-sudo -u rexp-test-a env REXP_LAB_SOCKET=/run/rexp-lab-test/control.sock /opt/rexp-lab-test/runtime/bin/rexp lab info
+sudo -u rexp-test-a env REXP_LAB_SOCKET=/run/rexp-lab-test/control.sock /opt/rexp-lab-test/runtime/bin/rexp info
 ```
 
 不修改原用户的 PATH、`~/.rexp`、命令链接、实验目录和软件环境。两个调度器不协调设备，测试 GPU 实验期间原平台不要同时派发任务。CPU、GPU 实验和权限测试由后续验收执行，不把 API 健康检查当成 GPU 多用户测试完成。

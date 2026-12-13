@@ -236,5 +236,5 @@ fi
 echo "Onboarding complete for node '${node_id}'."
 echo "  Service:       systemctl status ${service}"
 echo "  Member socket: ${socket_path}"
-echo "  Member CLI:    ${runtime}/runtime/bin/rexp lab connect --socket ${socket_path}"
+echo "  Member CLI:    ${runtime}/runtime/bin/rexp connect --socket ${socket_path}"
 echo "  Registration:  ${data}/.platform/node-registration.json (root-only)"

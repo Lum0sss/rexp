@@ -40,7 +40,7 @@ REXP Lab 采用 **「中央控制面（Hub）+ 算力节点自治（Node Agent�
         │ - Linux root 服务 + UID 降权 │   │ - Linux root 服务 + UID 降权 │
         │ - 多卡原子分配 + 逻辑留位防饿死│   │ - 多卡原子分配 + 逻辑留位防饿死│
         │ - 外部野进程占卡自动避让+报人名│   │ - 外部野进程占卡自动避让+报人名│
-        │ - 本机 `rexp lab` 无特权提交  │   │ - 本机 `rexp lab` 无特权提交  │
+        │ - 本机 `rexp` 无特权直连提交  │   │ - 本机 `rexp` 无特权直连提交  │
         └─────────────────────────────┘   └─────────────────────────────┘
 ```
 
@@ -54,7 +54,7 @@ REXP Lab 采用 **「中央控制面（Hub）+ 算力节点自治（Node Agent�
 - **安全断点与优先让位**：实验通过 `ctx.checkpoint(...)` 原子保存 SHA-256 校验断点；节点异常中断重启后自动从断点恢复；管理员发起优先让位（`expedite`）时安全暂停占位任务，目标结束后按原顺位自动续跑。
 - **Linux 多用户安全隔离与结构化存储**：算力节点服务以 root 管理控制目录，所有成员实验产物按提交者结构化存放在 `runs/<owner_name>/<project>/<version>/<run_id>/`（同名项目互不冲突、磁盘占用一目了然），实验、环境探测与日志/清理操作均降权至提交者自己的 Linux UID/GID/附加组执行，成员无法读写数据库、凭据或他人源码。
 - **双通道实验提交**：
-  - 日常开发调试：SSH 登录算力机，在自己工作目录改代码后直接 `rexp lab submit`；
+  - 日常开发调试：SSH 登录算力机，在自己工作目录改代码后直接 `rexp submit --project-dir ...`；
   - 便捷远程提交：在个人电脑通过 `rexp hub submit <node_id | auto>` 直接提交，两种方式进入完全同一个节点队列。
 - **内嵌轻量化 Web UI + 单一入口 Hub MCP**：
   - `rexp hub serve` 直接提供零构建、离线可用的 Web 面板（算力总览、8 卡+ 高密度网格、实验详情抽屉、日志/配置快照、一键新机接入向导、成员 UID 管理与审计日志）；
@@ -121,12 +121,12 @@ sudo bash tools/lab-node/install-lab-node.sh \
 **方式 B：在算力机 SSH 本地提交（推荐科研开发与调试）**
 
 ```bash
-rexp lab connect --socket /run/rexp-lab-node/control.sock
-rexp lab info
-rexp lab env-add research --python /home/alice/envs/torch/bin/python --description "PyTorch 2.5"
-rexp lab submit --project-dir ~/work/demo --config ~/work/demo/configs/smoke.yaml
-rexp lab queue
-rexp lab logs run_001
+rexp connect --socket /run/rexp-lab-node/control.sock
+rexp info
+rexp env-add research --python /home/alice/envs/torch/bin/python --description "PyTorch 2.5"
+rexp submit --project-dir ~/work/demo --config ~/work/demo/configs/smoke.yaml
+rexp queue
+rexp logs run_001
 ```
 
 **方式 C：在个人电脑通过 Hub CLI / AI Agent（单一 Hub MCP）**
@@ -154,7 +154,7 @@ rexp/
                外部占卡检测、降权文件操作、Runner、Ray Tune 租约
   hub/         中央控制面：SQLite 存储、节点安全客户端、后台采样聚合、智能选机、
                HTTP API、单一入口 MCP、内嵌轻量化 Web UI (`rexp/hub/web/index.html`)
-  cli/         命令行入口：`rexp hub` / `rexp api` / `rexp lab` + 实验模板
+  cli/         命令行入口：`rexp`（成员直连命令）/ `rexp hub` / `rexp api` + 实验模板
 tools/
   lab-hub/     Central Hub Linux systemd 一键部署与每日 NAS 备份脚本
   lab-node/    算力节点 Linux systemd 一键接入脚本

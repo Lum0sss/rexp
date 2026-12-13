@@ -324,6 +324,36 @@ proxy.update_run(sys.argv[2],progress=3)
                        env={**os.environ,**env},check=True,timeout=10)
         self.assertEqual(self.store().get_run(self.run['run_id'])['progress'],3)
 
+        # Verify direct top-level `rexp <cmd>` (no `lab` prefix) routes over the local socket.
+        from typer.testing import CliRunner
+        from rexp.cli.main import app as cli_app
+        runner = CliRunner()
+        help_res = runner.invoke(cli_app, ['--help'])
+        self.assertEqual(help_res.exit_code, 0)
+        self.assertIn('connect', help_res.stdout)
+        self.assertNotIn('│ lab ', help_res.stdout)
+
+        proj_dir = Path(self.temp.name) / 'top_cli_demo'
+        (proj_dir / 'experiment').mkdir(parents=True)
+        (proj_dir / 'configs').mkdir(parents=True)
+        (proj_dir / 'experiment' / 'experiment.py').write_text('class Experiment:\n    pass\n', encoding='utf-8')
+        cfg_path = proj_dir / 'configs' / 'smoke.yaml'
+        cfg_path.write_text(CONFIG, encoding='utf-8')
+
+        with mock.patch.dict(os.environ, {'REXP_LAB_SOCKET': self.socket}):
+            info_out = json.loads(runner.invoke(cli_app, ['info']).stdout)
+            self.assertEqual(info_out['node_instance_id'], lab.settings(self.paths)['node_instance_id'])
+            sub_out = json.loads(runner.invoke(cli_app, ['submit', '--project-dir', str(proj_dir), '--config', str(cfg_path)]).stdout)
+            self.assertEqual(sub_out['project'], 'top_cli_demo')
+            runs_out = json.loads(runner.invoke(cli_app, ['runs']).stdout)
+            self.assertGreaterEqual(runs_out['total'], 2)
+            queue_out = json.loads(runner.invoke(cli_app, ['queue']).stdout)
+            self.assertGreaterEqual(queue_out['total'], 1)
+            show_out = json.loads(runner.invoke(cli_app, ['run', 'show', sub_out['run_id']]).stdout)
+            self.assertEqual(show_out['run_id'], sub_out['run_id'])
+            cancel_out = json.loads(runner.invoke(cli_app, ['run', 'cancel', sub_out['run_id'], '--yes']).stdout)
+            self.assertEqual(cancel_out['status'], 'CANCELLED')
+
     def test_worker_store_retries_transient_disconnect_but_not_permission_error(self):
         attempts = {'count': 0}
 

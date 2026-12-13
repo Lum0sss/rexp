@@ -40,11 +40,12 @@ from rexp.version import __version__
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Experiment Platform (REXP)")
 console = Console()
-from rexp.cli.lab import api_app, lab_app
+from rexp.cli.lab import api_app, configured_socket, lab_app, output as _lab_output, register_top_level_member_commands
 from rexp.cli.hub import hub_app
 app.add_typer(api_app, name="api")
-app.add_typer(lab_app, name="lab")
+app.add_typer(lab_app, name="lab", hidden=True)
 app.add_typer(hub_app, name="hub")
+register_top_level_member_commands(app)
 
 node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and accelerator limits.", no_args_is_help=True)
 env_app = typer.Typer(help="Experiment environments on this node.", no_args_is_help=True)
@@ -71,6 +72,11 @@ app.add_typer(tune_app, name="tune")
 @tune_app.command("list")
 def tune_list(json_output: bool = typer.Option(False, "--json")):
     """List parameter searches without importing Ray."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "tune"))
+        return
     from rexp.server.tuning import search_list
     paths = _paths()
     _require_initialized(paths)
@@ -93,6 +99,11 @@ def tune_list(json_output: bool = typer.Option(False, "--json")):
 def tune_show(run_id: str, json_output: bool = typer.Option(False, "--json"),
               summary_only: bool = typer.Option(False, "--summary", help="Read search metadata without trial payloads (JSON only).")):
     """Show trial parameters, objective metrics and the Pareto frontier."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "tune", run_id=run_id))
+        return
     from rexp.server.tuning import search_details
     paths = _paths()
     _require_initialized(paths)
@@ -1283,11 +1294,25 @@ def dataset_remove(name: str, yes: bool = typer.Option(False, "--yes", "-y", hel
 
 @app.command()
 def submit(
-    project: str,
-    version: str,
+    project: Optional[str] = typer.Argument(None, help="Project name (or omit when using --project-dir)."),
+    version: Optional[str] = typer.Argument(None, help="Version label (default v1)."),
+    project_dir: Optional[str] = typer.Option(None, "--project-dir", help="Local project directory to submit over the lab node broker."),
+    version_opt: Optional[str] = typer.Option(None, "--version", help="Project version when using --project-dir (default v1)."),
     config: str = typer.Option(..., "--config", "-c", help="path to experiment YAML"),
 ):
-    """Submit an experiment (creates runs/<project>/<version>/run_XXX)."""
+    """Submit an experiment (via `--project-dir` to the local lab broker, or `<project> <version>` to PLATFORM_ROOT)."""
+    sock = configured_socket()
+    if project_dir or sock:
+        if not project_dir:
+            raise typer.BadParameter("Pass `--project-dir <path>` when submitting to a lab node broker.")
+        if not sock:
+            from rexp.cli.lab import socket_path
+            sock = socket_path()
+        from rexp.server.lab_client import submit as broker_submit
+        _lab_output(broker_submit(sock, project_dir, config, version=version_opt or version or "v1"))
+        return
+    if not project or not version:
+        raise typer.BadParameter("Specify `<project> <version> --config <yaml>`, or `--project-dir <dir> --config <yaml>`.")
     paths = _paths()
     _require_initialized(paths)
     config_path = Path(config).expanduser().resolve()
@@ -1328,8 +1353,17 @@ def submit(
 
 
 @app.command()
-def queue(json_output: bool = typer.Option(False, "--json")):
+def queue(
+    page: int = typer.Option(1, "--page"),
+    page_size: int = typer.Option(30, "--page-size"),
+    json_output: bool = typer.Option(False, "--json"),
+):
     """List queued descriptions, resource requests and wait reasons."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "queue", page=page, page_size=page_size))
+        return
     paths = _paths()
     _require_initialized(paths)
     snapshot = services.queue_snapshot(paths)
@@ -1362,6 +1396,7 @@ def queue(json_output: bool = typer.Option(False, "--json")):
 
 @app.command()
 def runs(
+    page: int = typer.Option(1, "--page", help="Page number when connected to a lab node broker."),
     project: Optional[str] = typer.Option(None, "--project"),
     search: Optional[str] = typer.Option(None, "--search", help="Search run IDs, descriptions, projects, topics and studies."),
     topic: Optional[str] = typer.Option(None, "--topic", help="Filter by research topic."),
@@ -1372,6 +1407,11 @@ def runs(
     all_runs: bool = typer.Option(False, "--all", help="Show all matching records"),
 ):
     """List runs newest first; terminal defaults to the latest 30."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "runs", page=page))
+        return
     if all_runs and limit is not None:
         console.print("[red]--all and --limit cannot be used together.[/red]")
         raise typer.Exit(1)
@@ -1432,6 +1472,11 @@ def runs(
 @run_app.command("show")
 def run_show(run_id: str, json_output: bool = typer.Option(False, "--json")):
     """Show one run record."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id))
+        return
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -1494,6 +1539,13 @@ def run_clean(
     json_output: bool = typer.Option(False, "--json", help="Return storage estimates and cleanup results as JSON"),
 ):
     """Clear checkpoints/ and artifacts/ contents, keeping run records and analysis."""
+    sock = configured_socket()
+    if sock:
+        if not yes:
+            typer.confirm(f"clean {run_id}?", abort=True)
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id, action="clean", body={"confirmRunId": run_id}))
+        return
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -1526,6 +1578,11 @@ def run_clean(
 def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, max=1000),
              json_output: bool = typer.Option(False, "--json")):
     """Show the last lines of an experiment log."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "logs", run_id=run_id, lines=lines))
+        return
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -1544,6 +1601,11 @@ def run_logs(run_id: str, lines: int = typer.Option(50, "--lines", "-n", min=1, 
 @run_app.command("pause")
 def pause(run_id: str, json_output: bool = typer.Option(False, "--json")):
     """Request a cooperative pause at an experiment checkpoint; do not kill the process."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id, action="pause", body={}))
+        return
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -1560,6 +1622,11 @@ def pause(run_id: str, json_output: bool = typer.Option(False, "--json")):
 @run_app.command("resume")
 def resume(run_id: str, json_output: bool = typer.Option(False, "--json")):
     """Resume a PAUSED/RECOVERABLE run from its latest checkpoint."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id, action="resume", body={}))
+        return
     paths = _paths()
     _require_initialized(paths)
     from rexp.server.services import resume_run
@@ -1578,8 +1645,19 @@ def resume(run_id: str, json_output: bool = typer.Option(False, "--json")):
 
 
 @run_app.command("cancel")
-def cancel(run_id: str, json_output: bool = typer.Option(False, "--json")):
+def cancel(
+    run_id: str,
+    yes: bool = typer.Option(False, "--yes", help="Confirm cancellation when connected to a lab node broker."),
+    json_output: bool = typer.Option(False, "--json"),
+):
     """Cancel scheduling and request a running experiment to exit cooperatively."""
+    sock = configured_socket()
+    if sock:
+        if not yes:
+            typer.confirm(f"cancel {run_id}?", abort=True)
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id, action="cancel", body={"confirmRunId": run_id}))
+        return
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -1601,6 +1679,11 @@ def retry(
     config: Optional[str] = typer.Option(None, "--config", "-c", help="replacement config YAML"),
 ):
     """Retry a run as a NEW run (run_XXX); the old run is preserved."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "run", run_id=run_id, action="retry", body={}))
+        return
     paths = _paths()
     _require_initialized(paths)
     try:
@@ -1616,9 +1699,14 @@ def retry(
 @run_app.command("eval")
 def eval(
     run_id: str,
-    evaluator: Optional[str] = typer.Option(None, "--evaluator"),
+    evaluator: Optional[str] = typer.Option(None, "--evaluator", "--script"),
 ):
     """Run evaluation scripts for a run (writes runs/.../evaluation/metrics.json)."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "evaluate", run_id=run_id, script=evaluator))
+        return
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -1644,6 +1732,11 @@ def analyze(
     script: Optional[str] = typer.Option(None, "--script"),
 ):
     """Run analysis scripts for a run (writes runs/.../analysis/)."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "analyze", run_id=run_id, script=script))
+        return
     paths = _paths()
     _require_initialized(paths)
     store = _store(paths)
@@ -1661,6 +1754,19 @@ def analyze(
     )
     _print_record(summary, paths)
     store.close()
+
+
+@run_app.command("results")
+def run_results_cmd(run_id: str):
+    """Read structured evaluation metrics, analysis summaries, and output file inventory for a run."""
+    sock = configured_socket()
+    if sock:
+        from rexp.server.lab_client import request
+        _lab_output(request(sock, "results", run_id=run_id))
+        return
+    paths = _paths()
+    _require_initialized(paths)
+    _json(services.run_results(paths, run_id))
 
 
 @app.command("mcp")

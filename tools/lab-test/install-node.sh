@@ -103,7 +103,7 @@ for attempt in range(40):
 else: raise SystemExit('Test API did not become healthy; inspect journalctl -u rexp-lab-test.service')
 PY
 for member in rexp-test-a rexp-test-b; do
-  /usr/sbin/runuser -u "$member" -- env REXP_LAB_SOCKET=/run/rexp-lab-test/control.sock "$runtime/runtime/bin/rexp" lab info
+  /usr/sbin/runuser -u "$member" -- env REXP_LAB_SOCKET=/run/rexp-lab-test/control.sock "$runtime/runtime/bin/rexp" info
 done
 echo 'Isolated test node installed. Existing user commands, configs, environments and queues were not replaced.'
 echo 'Scheduler is not started; no boot startup was enabled.'

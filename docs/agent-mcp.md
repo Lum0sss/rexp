@@ -50,12 +50,12 @@ codex mcp add rexp-hub -- rexp hub mcp
 若 Central Hub 临时维护，算力节点上的实验与调度器均完全独立运行，Agent 或成员可直接通过 SSH 在目标节点调用无特权命令：
 
 ```bash
-rexp lab connect --socket /run/rexp-lab-node/control.sock
-rexp lab info
-rexp lab resources
-rexp lab queue
-rexp lab submit --project-dir ~/work/demo --config ~/work/demo/configs/smoke.yaml
-rexp lab runs
-rexp lab results run_001
-rexp lab tune
+rexp connect --socket /run/rexp-lab-node/control.sock
+rexp info
+rexp resources
+rexp queue
+rexp submit --project-dir ~/work/demo --config ~/work/demo/configs/smoke.yaml
+rexp runs
+rexp results run_001
+rexp tune list
 ```

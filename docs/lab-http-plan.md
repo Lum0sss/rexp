@@ -44,7 +44,7 @@
 - [x] **Worker 容错与断网自保**：`WorkerStore` 增加短时连接重试与退避，节点服务重启或中央失联时不中断在跑实验
 - [x] **外部占卡检测**：在 CUDA / Ascend NPU / MUSA 上落地「进程 + 显存阈值」空卡检测，并解析占卡进程用户名写入 `wait_reason` 与 `/api/v1/resources`
 - [x] **节点内按卡型号 + 卡数调度**：配置与调度器支持 `gpu_model` + `gpu_count`（兼容异构混插机器），巩固多卡原子分配与队首逻辑留位
-- [x] **提交、降权文件操作与共享资产重构**：支持 `--version` 提交、`lab_files.py` 透出真实错误输出、声明并上报 `local_root` / `shared_roots`（NAS）存储视图，补齐成员 `rexp lab` 命令（`queue`、`resources`、`assets`、`tune`）
+- [x] **提交、降权文件操作与共享资产重构**：支持 `--version` 提交、`lab_files.py` 透出真实错误输出、声明并上报 `local_root` / `shared_roots`（NAS）存储视图，并将成员命令全部提升为直接顶层 `rexp` 命令（`connect`、`info`、`resources`、`assets`、`env-add`、`submit`、`runs`、`queue`、`logs`、`results`、`run`、`tune`；保留隐藏 `rexp lab` 兼容别名）
 - [x] **新服务器标准化接入脚本**：提供 `tools/lab-node/install-lab-node.sh` 与接入指南，覆盖 Linux `systemd` 单守护进程、NAS 共享目录登记与注册凭据输出
 
 ### Phase 2：轻量中央控制面（Central Hub，近期核心，无 UI — 已完成）

@@ -25,8 +25,8 @@
    - 脚本验证节点健康后，会在 `/srv/rexp-lab/.platform/node-registration.json`（仅 root 可读 `0600`）写入 `node_instance_id` 和一次性 Bearer 凭据，由管理员登记到中央控制面；
    - 成员通过自己的 SSH 账号执行一次即可接入本机 broker：
      ```bash
-     /opt/rexp-lab/runtime/bin/rexp lab connect --socket /run/rexp-lab-node/control.sock
-     /opt/rexp-lab/runtime/bin/rexp lab info
+     /opt/rexp-lab/runtime/bin/rexp connect --socket /run/rexp-lab-node/control.sock
+     /opt/rexp-lab/runtime/bin/rexp info
      ```
 
 4. **日常运维**：
