@@ -2,7 +2,6 @@
 
 Supports domestic-friendly channels:
   - email (shared Hub SMTP + per-user recipient address)
-  - pushplus (PushPlus WeChat token)
   - bark (iOS Bark server + device key)
   - qq_onebot (OneBot v11 HTTP API: NapCat / Lagrange / LLOneBot)
   - dingtalk (DingTalk robot webhook + optional HMAC-SHA256 secret)
@@ -26,7 +25,6 @@ from urllib.request import Request, urlopen
 
 SUPPORTED_CHANNELS = (
     "email",
-    "pushplus",
     "bark",
     "qq_onebot",
     "dingtalk",
@@ -92,19 +90,6 @@ def _send_email(cfg: dict, title: str, body: str, smtp_cfg: dict | None) -> dict
             client.login(username, password)
             client.send_message(msg, from_addr=envelope_from, to_addrs=[to_email])
     return {"delivered_to": to_email}
-
-
-def _send_pushplus(cfg: dict, title: str, body: str) -> dict:
-    token = str(cfg.get("token") or "").strip()
-    if not token:
-        raise ValueError("PushPlus Token is required")
-    res = _post_json(
-        "https://www.pushplus.plus/send",
-        {"token": token, "title": title, "content": body, "template": "txt"},
-    )
-    if isinstance(res, dict) and res.get("code") not in (None, 200):
-        raise RuntimeError(f"PushPlus error: {res.get('msg') or res}")
-    return res
 
 
 def _send_bark(cfg: dict, title: str, body: str) -> dict:
@@ -200,8 +185,6 @@ def send_channel(channel: str, cfg: dict, title: str, body: str, *, smtp_cfg: di
         raise ValueError(f"Unsupported notification channel: {channel!r}")
     if channel == "email":
         return _send_email(cfg, title, body, smtp_cfg)
-    if channel == "pushplus":
-        return _send_pushplus(cfg, title, body)
     if channel == "bark":
         return _send_bark(cfg, title, body)
     if channel == "qq_onebot":
