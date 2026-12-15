@@ -46,6 +46,9 @@ class HubService:
         self._cached_overview: dict | None = None
         self._cached_at: float = 0.0
         self._zero_util_since: dict[tuple[str, int], tuple[str, float]] = {}
+        self._seen_run_status: dict[tuple[str, str], str] = {}
+        self._initialized_nodes: set[str] = set()
+        self._notified_stalls: set[tuple[str, str]] = set()
         self._poller_stop = threading.Event()
         self._poller_thread: threading.Thread | None = None
 
@@ -169,6 +172,121 @@ class HubService:
             action="auth.password_change",
         )
         return result
+
+    # ---------------- notifications & SMTP settings --------------------
+    def get_my_notifications(self, session: dict) -> dict:
+        cfg = self.store.get_user_notifications(session["username"])
+        smtp = self.store.get_hub_setting("smtp") or {}
+        return {
+            "username": session["username"],
+            "channels": cfg.get("channels") if isinstance(cfg.get("channels"), dict) else {},
+            "events": cfg.get("events") if isinstance(cfg.get("events"), dict) else {
+                "completed": True,
+                "failed": True,
+                "stalled": True,
+            },
+            "smtp_configured": bool(smtp.get("host") and smtp.get("username") and smtp.get("password")),
+        }
+
+    def update_my_notifications(self, session: dict, body: dict) -> dict:
+        from rexp.hub.notifications import SUPPORTED_CHANNELS
+
+        existing = self.store.get_user_notifications(session["username"])
+        channels = dict(existing.get("channels") or {})
+        incoming_channels = body.get("channels")
+        if isinstance(incoming_channels, dict):
+            for name, ch_cfg in incoming_channels.items():
+                if name not in SUPPORTED_CHANNELS:
+                    raise HubError(400, f"Unsupported channel: {name}")
+                if not isinstance(ch_cfg, dict):
+                    raise HubError(400, f"Invalid config for channel: {name}")
+                channels[name] = ch_cfg
+        events = dict(existing.get("events") or {"completed": True, "failed": True, "stalled": True})
+        if isinstance(body.get("events"), dict):
+            for key in ("completed", "failed", "stalled"):
+                if key in body["events"]:
+                    events[key] = bool(body["events"][key])
+        self.store.set_user_notifications(session["username"], {"channels": channels, "events": events})
+        return self.get_my_notifications(session)
+
+    def test_my_notification(self, session: dict, channel: str, override_cfg: dict | None = None) -> dict:
+        from rexp.hub.notifications import SUPPORTED_CHANNELS, send_channel
+
+        if channel not in SUPPORTED_CHANNELS:
+            raise HubError(400, f"Unsupported channel: {channel}")
+        saved = self.store.get_user_notifications(session["username"]).get("channels", {}).get(channel, {})
+        cfg = override_cfg if isinstance(override_cfg, dict) and override_cfg else saved
+        smtp_cfg = self.store.get_hub_setting("smtp")
+        title = "[REXP] 通知通道测试成功"
+        body = (
+            f"账号：{session['username']}\n"
+            f"通道：{channel}\n"
+            "说明：这是一条来自 REXP Lab Hub 的测试消息，说明您的个人通知通道已配置通畅。"
+        )
+        try:
+            detail = send_channel(channel, cfg, title, body, smtp_cfg=smtp_cfg)
+        except (ValueError, RuntimeError) as exc:
+            raise HubError(400, str(exc)) from exc
+        return {"ok": True, "channel": channel, "detail": detail}
+
+    def get_smtp_settings(self, session: dict) -> dict:
+        self._require_admin(session)
+        smtp = self.store.get_hub_setting("smtp") or {}
+        return {
+            "host": smtp.get("host", ""),
+            "port": smtp.get("port", 465),
+            "use_ssl": bool(smtp.get("use_ssl", True)),
+            "username": smtp.get("username", ""),
+            "from_email": smtp.get("from_email", ""),
+            "has_password": bool(smtp.get("password")),
+        }
+
+    def update_smtp_settings(self, session: dict, body: dict) -> dict:
+        self._require_admin(session)
+        existing = self.store.get_hub_setting("smtp") or {}
+        updated = {
+            "host": str(body.get("host", existing.get("host", ""))).strip(),
+            "port": int(body.get("port", existing.get("port", 465)) or 465),
+            "use_ssl": bool(body.get("use_ssl", existing.get("use_ssl", True))),
+            "username": str(body.get("username", existing.get("username", ""))).strip(),
+            "from_email": str(body.get("from_email", existing.get("from_email", ""))).strip(),
+            "password": str(body["password"]) if body.get("password") else existing.get("password", ""),
+        }
+        self.store.set_hub_setting("smtp", updated)
+        self.store.record_audit(
+            actor=session["username"],
+            role=session["role"],
+            action="settings.smtp.update",
+            detail={"host": updated["host"], "port": updated["port"]},
+        )
+        return self.get_smtp_settings(session)
+
+    def _find_owner_hub_users(self, owner_uid: int | None, owner_name: str | None) -> list[str]:
+        matched: list[str] = []
+        for user in self.store.list_users():
+            if not user.get("enabled"):
+                continue
+            if user.get("server_uid") is not None and owner_uid is not None:
+                if user["server_uid"] == owner_uid:
+                    matched.append(user["username"])
+            elif owner_name and user.get("server_username") == owner_name:
+                matched.append(user["username"])
+        return matched
+
+    def _notify_owner_async(self, *, owner_uid: int | None, owner_name: str | None, event_key: str, title: str, body: str) -> None:
+        from rexp.hub.notifications import dispatch_user_notification
+
+        usernames = self._find_owner_hub_users(owner_uid, owner_name)
+        for username in usernames:
+            cfg = self.store.get_user_notifications(username)
+            events = cfg.get("events") if isinstance(cfg.get("events"), dict) else {"completed": True, "failed": True, "stalled": True}
+            if not events.get(event_key, True):
+                continue
+            threading.Thread(
+                target=dispatch_user_notification,
+                args=(self.store, username, title, body),
+                daemon=True,
+            ).start()
 
     def list_users(self, session: dict) -> dict:
         self._require_admin(session)
@@ -387,13 +505,43 @@ class HubService:
                         method="GET",
                         path="/api/v1/runs",
                         expected_instance_id=node["node_instance_id"],
-                        query={"page": 1, "page_size": 50, "status": "RUNNING"},
+                        query={"page": 1, "page_size": 30},
                         actor=actor,
                         verify_tls=self.verify_tls,
                     )
-                    active_runs = run_page.get("runs") or []
+                    recent_runs = run_page.get("runs") or []
                 except NodeClientError:
-                    active_runs = []
+                    recent_runs = []
+                active_runs = [r for r in recent_runs if r.get("status") == "RUNNING"]
+                # Detect run completion / failure transitions and notify only the run owner.
+                with self._cache_lock:
+                    initialized = node["node_id"] in self._initialized_nodes
+                    transitions = []
+                    for r in recent_runs:
+                        r_key = (node["node_id"], r.get("run_id") or "")
+                        new_st = r.get("status") or ""
+                        old_st = self._seen_run_status.get(r_key)
+                        self._seen_run_status[r_key] = new_st
+                        if initialized and old_st in {"RUNNING", "PAUSING", "PENDING", "WAITING_FOR_RESOURCE", "WAITING_FOR_SCHEDULE"} and new_st in {"COMPLETED", "FAILED"}:
+                            transitions.append((r, new_st))
+                    self._initialized_nodes.add(node["node_id"])
+                for r, new_st in transitions:
+                    ev = "completed" if new_st == "COMPLETED" else "failed"
+                    title = f"[REXP] 实验{'完成' if new_st == 'COMPLETED' else '失败'} · {node['node_id']}/{r.get('run_id')}"
+                    lines = [
+                        f"项目：{r.get('project')} ({r.get('version') or 'v1'})",
+                        f"说明：{r.get('description') or '无'}",
+                        f"状态：{new_st}",
+                    ]
+                    if r.get("error_message"):
+                        lines.append(f"错误：{str(r['error_message'])[:300]}")
+                    self._notify_owner_async(
+                        owner_uid=r.get("owner_uid"),
+                        owner_name=r.get("owner_name"),
+                        event_key=ev,
+                        title=title,
+                        body="\n".join(lines),
+                    )
                 # Attach active platform run owner/project/progress onto each allocated GPU card.
                 gpu_runs: dict[int, dict] = {}
                 for run in active_runs:
@@ -449,9 +597,26 @@ class HubService:
                                     self._zero_util_since[key] = (holder_tag, since)
                             idle_secs = max(0.0, now_mono - since)
                             stalled = idle_secs >= self.stall_threshold_seconds
+                            if stalled and active_run:
+                                stall_key = (node["node_id"], active_run["run_id"])
+                                with self._cache_lock:
+                                    should_alert = stall_key not in self._notified_stalls
+                                    if should_alert:
+                                        self._notified_stalls.add(stall_key)
+                                if should_alert:
+                                    mins = max(1, int(idle_secs // 60))
+                                    self._notify_owner_async(
+                                        owner_uid=None,
+                                        owner_name=active_run.get("owner_name"),
+                                        event_key="stalled",
+                                        title=f"[REXP] 疑似卡死告警 · {node['node_id']}/{active_run['run_id']}",
+                                        body=f"节点 {node['node_id']} 的 GPU #{idx} 已连续 {mins} 分钟算力为 0%，请检查实验 {active_run['run_id']} ({active_run.get('project')}) 是否死锁或卡住。",
+                                    )
                         elif isinstance(idx, int):
                             with self._cache_lock:
                                 self._zero_util_since.pop(key, None)
+                                if active_run:
+                                    self._notified_stalls.discard((node["node_id"], active_run["run_id"]))
                         enriched_gpus.append({
                             **g,
                             "activeRun": active_run,

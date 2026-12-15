@@ -345,6 +345,25 @@
     .steps { margin: 12px 0; padding-left: 18px; font-size: 13px; color: var(--text-secondary); }
     .steps li { margin-bottom: 6px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+
+    /* Magpie-style Notification Channel Rows */
+    .notify-list { display: flex; flex-direction: column; }
+    .notify-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 13px 4px; border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .notify-row:last-child { border-bottom: none; }
+    .notify-label { min-width: 175px; display: flex; flex-direction: column; gap: 2px; }
+    .notify-label strong { font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+    .notify-controls { display: flex; align-items: center; gap: 8px; flex: 1; justify-content: flex-end; flex-wrap: wrap; }
+    .notify-controls .input { width: auto; min-width: 170px; max-width: 240px; padding: 6px 10px; font-size: 12.5px; }
+    .switch-btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      font-size: 12px; font-weight: 500; border: 1px solid var(--border); background: var(--surface-muted);
+      color: var(--text-muted); cursor: pointer; transition: all .14s;
+    }
+    .switch-btn.on { background: var(--green-soft); border-color: rgba(16,185,129,0.4); color: var(--green); font-weight: 600; }
+    .switch-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
   </style>
 </head>
 <body>
@@ -378,6 +397,7 @@
             <button class="nav-btn active" data-tab="overview">算力总览</button>
             <button class="nav-btn" data-tab="runs">实验与队列</button>
             <button class="nav-btn" data-tab="tune">参数搜索 (Tune)</button>
+            <button class="nav-btn" data-tab="notify">通知设置</button>
             <button class="nav-btn admin-only hidden" data-tab="onboard">新节点接入</button>
             <button class="nav-btn admin-only hidden" data-tab="users">成员与审计</button>
           </nav>
@@ -468,6 +488,46 @@
               <tbody id="tune-list-tbody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- Notification Settings Tab (Per-User, Owner-Scoped Only) -->
+      <section id="tab-notify" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">个人实验通知渠道 <span class="badge b-blue">仅推送我自己的实验</span></h2>
+              <div class="muted" style="margin-top:3px;">配置完成后可点击每行右侧「测试」立即验证通道是否通畅；系统仅在您本人提交的实验完成、失败或疑似卡死时推送。</div>
+            </div>
+            <div class="pill-bar" id="notify-event-pills"></div>
+          </div>
+          <div id="notify-rows" class="notify-list"></div>
+        </div>
+
+        <div class="card admin-only hidden">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">公共 SMTP 发件箱配置 <span class="badge b-red">管理员</span></h2>
+              <div class="muted" style="margin-top:3px;">管理员配置一次公共发件邮箱（如 163 / QQ 邮箱 + 授权码）后，所有成员只需填写自己的收件邮箱即可使用邮件通知。</div>
+            </div>
+          </div>
+          <form id="smtp-form">
+            <div class="grid-2" style="gap:10px;">
+              <div class="field"><label>SMTP 服务器地址</label><input id="smtp-host" class="input mono" placeholder="例如 smtp.qq.com 或 smtp.163.com" /></div>
+              <div class="field"><label>端口（SSL 通常为 465，STARTTLS 为 587）</label><input id="smtp-port" class="input mono" type="number" value="465" /></div>
+              <div class="field"><label>发件账号 (Username)</label><input id="smtp-user" class="input mono" placeholder="例如 lab-bot@qq.com" /></div>
+              <div class="field"><label>授权码 / 密码（留空保留原密码）</label><input id="smtp-pass" class="input" type="password" placeholder="SMTP 授权码" /></div>
+              <div class="field"><label>发件人显示地址 (可选)</label><input id="smtp-from" class="input mono" placeholder="留空则同发件账号" /></div>
+              <div class="field">
+                <label>加密方式</label>
+                <div class="seg-group" id="smtp-ssl-seg">
+                  <button type="button" class="seg-btn active" data-ssl="1">SSL (465)</button>
+                  <button type="button" class="seg-btn" data-ssl="0">STARTTLS (587)</button>
+                </div>
+              </div>
+            </div>
+            <button class="btn btn-primary" type="submit">保存公共 SMTP 配置</button>
+          </form>
         </div>
       </section>
 
@@ -1685,10 +1745,11 @@
     function switchTab(tab) {
       state.activeTab = tab;
       document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-      ['overview', 'runs', 'tune', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== tab));
+      ['overview', 'runs', 'tune', 'notify', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== tab));
       if (tab === 'overview') loadOverview(false);
       if (tab === 'runs') { renderNodePills(); renderStatusPills(); loadRuns(); }
       if (tab === 'tune') loadTuneSearches();
+      if (tab === 'notify') loadNotifications();
       if (tab === 'users') loadUsersAndAudit();
     }
 
@@ -1729,6 +1790,7 @@
       if (state.activeTab === 'overview') await loadOverview(true);
       else if (state.activeTab === 'runs') await loadRuns();
       else if (state.activeTab === 'tune') await loadTuneSearches();
+      else if (state.activeTab === 'notify') await loadNotifications();
       else if (state.activeTab === 'users') await loadUsersAndAudit();
       toast('已刷新');
     };
@@ -1828,6 +1890,211 @@
         $('u-pass').value = '';
         toast('账号已创建');
         await loadUsersAndAudit();
+      } catch (err) { toast(err.message, true); }
+    };
+
+    /* ---------------- Per-User Notification Channels ---------------- */
+    const CHANNEL_DEFS = [
+      { key: 'email', name: '邮件通知 (SMTP)', hint: '微信开启 QQ 邮箱提醒即可零 App 接收', fields: [
+        { id: 'to_email', ph: '您的收件邮箱 (如 xxx@qq.com)' }
+      ]},
+      { key: 'serverchan', name: 'Server酱 (微信)', hint: 'sct.ftqq.com 获取 SendKey', fields: [
+        { id: 'sendkey', ph: 'SendKey', type: 'password' }
+      ]},
+      { key: 'pushplus', name: 'PushPlus (微信)', hint: 'pushplus.plus 获取 Token', fields: [
+        { id: 'token', ph: 'PushPlus Token', type: 'password' }
+      ]},
+      { key: 'bark', name: 'Bark (iOS)', hint: '国内直连，填服务器与设备密钥', fields: [
+        { id: 'server_url', ph: 'https://api.day.app', def: 'https://api.day.app' },
+        { id: 'device_key', ph: '设备密钥', type: 'password' }
+      ]},
+      { key: 'qq_onebot', name: 'QQ 机器人 (OneBot v11)', hint: '兼容 NapCat / Lagrange / LLOneBot', fields: [
+        { id: 'api_url', ph: 'OneBot HTTP 地址 (如 http://127.0.0.1:3000)' },
+        { id: 'target_type', ph: 'private 或 group', def: 'private', narrow: true },
+        { id: 'target_id', ph: '目标 QQ 号 / 群号', narrow: true },
+        { id: 'access_token', ph: 'Access Token (可选)', type: 'password' }
+      ]},
+      { key: 'dingtalk', name: '钉钉机器人', hint: '自定义机器人 Webhook', fields: [
+        { id: 'webhook_url', ph: 'Webhook 地址' },
+        { id: 'secret', ph: '加签密钥 (可选)', type: 'password' }
+      ]},
+      { key: 'feishu', name: '飞书机器人', hint: '自定义机器人 Webhook', fields: [
+        { id: 'webhook_url', ph: 'Webhook 地址' },
+        { id: 'secret', ph: '签名密钥 (可选)', type: 'password' }
+      ]},
+      { key: 'wecom', name: '企业微信机器人', hint: '群机器人 Webhook', fields: [
+        { id: 'webhook_url', ph: 'Webhook 地址' }
+      ]},
+      { key: 'webhook', name: '自定义 Webhook', hint: '通用 JSON POST (title, body)', fields: [
+        { id: 'webhook_url', ph: 'https://your-bot.example/notify' }
+      ]},
+    ];
+
+    let notifyState = { channels: {}, events: { completed: true, failed: true, stalled: true }, smtp_configured: false };
+    let smtpUseSsl = true;
+
+    async function loadNotifications() {
+      notifyState = await api('GET', '/api/v1/hub/notifications/me');
+      renderNotifyUI();
+      if (state.me?.role === 'admin') {
+        try {
+          const smtp = await api('GET', '/api/v1/hub/settings/smtp');
+          $('smtp-host').value = smtp.host || '';
+          $('smtp-port').value = smtp.port || 465;
+          $('smtp-user').value = smtp.username || '';
+          $('smtp-from').value = smtp.from_email || '';
+          $('smtp-pass').value = '';
+          $('smtp-pass').placeholder = smtp.has_password ? '已保存（留空则不修改）' : 'SMTP 授权码';
+          smtpUseSsl = smtp.use_ssl !== false;
+          document.querySelectorAll('#smtp-ssl-seg .seg-btn').forEach((b) => b.classList.toggle('active', (b.dataset.ssl === '1') === smtpUseSsl));
+        } catch (_) {}
+      }
+    }
+
+    function renderNotifyUI() {
+      const evs = notifyState.events || {};
+      const evDefs = [['completed', '实验完成'], ['failed', '异常失败'], ['stalled', '30m 0% 疑似卡死']];
+      $('notify-event-pills').innerHTML = '<span class="muted">触发事件：</span>' + evDefs.map(([k, label]) =>
+        `<button class="pill ${evs[k] !== false ? 'active' : ''}" onclick="toggleNotifyEvent('${k}')">${evs[k] !== false ? '✓ ' : ''}${label}</button>`
+      ).join('');
+
+      const browserSupported = typeof Notification !== 'undefined';
+      const browserEnabled = browserSupported && Notification.permission === 'granted' && localStorage.getItem('rexp_browser_notify') !== '0';
+      const browserRow = `
+        <div class="notify-row">
+          <div class="notify-label">
+            <strong>浏览器桌面弹窗</strong>
+            <span class="muted">开着网页即可弹系统通知，零配置</span>
+          </div>
+          <div class="notify-controls">
+            <button class="switch-btn ${browserEnabled ? 'on' : ''}" onclick="toggleBrowserNotify()">
+              <span class="switch-dot"></span>${browserEnabled ? '已开启' : '未开启'}
+            </button>
+            <button class="btn btn-sm" onclick="testBrowserNotify()">测试</button>
+          </div>
+        </div>`;
+
+      const rowsHtml = CHANNEL_DEFS.map((ch) => {
+        const saved = (notifyState.channels || {})[ch.key] || {};
+        const enabled = Boolean(saved.enabled);
+        const smtpHint = ch.key === 'email' && !notifyState.smtp_configured ? ' <span class="badge b-amber">需管理员先配 SMTP</span>' : '';
+        const inputs = ch.fields.map((f) => {
+          const val = saved[f.id] ?? f.def ?? '';
+          const style = f.narrow ? 'style="min-width:120px;max-width:140px;"' : '';
+          return `<input id="nc-${ch.key}-${f.id}" class="input mono" type="${f.type || 'text'}" value="${esc(val)}" placeholder="${esc(f.ph)}" ${style} />`;
+        }).join('');
+        return `
+          <div class="notify-row">
+            <div class="notify-label">
+              <strong>${esc(ch.name)}${smtpHint}</strong>
+              <span class="muted">${esc(ch.hint)}</span>
+            </div>
+            <div class="notify-controls">
+              ${inputs}
+              <button id="nc-en-${ch.key}" class="switch-btn ${enabled ? 'on' : ''}" onclick="toggleChannelEnable('${ch.key}')">
+                <span class="switch-dot"></span>${enabled ? '已启用' : '未启用'}
+              </button>
+              <button class="btn btn-sm" onclick="testChannel('${ch.key}', this)">测试</button>
+              <button class="btn btn-sm btn-primary" onclick="saveChannel('${ch.key}')">保存</button>
+            </div>
+          </div>`;
+      }).join('');
+
+      $('notify-rows').innerHTML = browserRow + rowsHtml;
+    }
+
+    function readChannelForm(chKey) {
+      const def = CHANNEL_DEFS.find((c) => c.key === chKey);
+      const enBtn = $('nc-en-' + chKey);
+      const cfg = { enabled: enBtn ? enBtn.classList.contains('on') : false };
+      for (const f of def.fields) {
+        cfg[f.id] = ($('nc-' + chKey + '-' + f.id)?.value || '').trim();
+      }
+      return cfg;
+    }
+
+    window.toggleChannelEnable = (chKey) => {
+      const btn = $('nc-en-' + chKey);
+      if (!btn) return;
+      const on = !btn.classList.contains('on');
+      btn.classList.toggle('on', on);
+      btn.innerHTML = `<span class="switch-dot"></span>${on ? '已启用' : '未启用'}`;
+    };
+
+    window.toggleNotifyEvent = async (evKey) => {
+      const next = { ...(notifyState.events || {}), [evKey]: !(notifyState.events?.[evKey] !== false) };
+      try {
+        notifyState = await api('POST', '/api/v1/hub/notifications/me', { events: next });
+        renderNotifyUI();
+        toast('通知事件偏好已更新');
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.saveChannel = async (chKey) => {
+      try {
+        const cfg = readChannelForm(chKey);
+        notifyState = await api('POST', '/api/v1/hub/notifications/me', { channels: { [chKey]: cfg } });
+        renderNotifyUI();
+        toast('通道配置已保存');
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.testChannel = async (chKey, btn) => {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '发送中...';
+      try {
+        const cfg = readChannelForm(chKey);
+        await api('POST', '/api/v1/hub/notifications/test', { channel: chKey, config: cfg });
+        toast(`测试通知已发送 (${chKey})，请检查接收端！`);
+      } catch (e) {
+        toast(`测试失败: ${e.message}`, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    };
+
+    window.toggleBrowserNotify = async () => {
+      if (typeof Notification === 'undefined') return toast('当前浏览器不支持桌面通知', true);
+      if (Notification.permission === 'granted' && localStorage.getItem('rexp_browser_notify') !== '0') {
+        localStorage.setItem('rexp_browser_notify', '0');
+      } else {
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') return toast('浏览器拒绝了通知权限，请在地址栏设置中允许', true);
+        localStorage.setItem('rexp_browser_notify', '1');
+      }
+      renderNotifyUI();
+    };
+
+    window.testBrowserNotify = async () => {
+      if (typeof Notification === 'undefined') return toast('当前浏览器不支持桌面通知', true);
+      const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+      if (perm !== 'granted') return toast('请先允许浏览器通知权限', true);
+      new Notification('[REXP] 浏览器桌面通知测试成功', { body: `账号 ${state.me?.username || ''} 已开启桌面提醒。` });
+      toast('已触发浏览器桌面通知');
+    };
+
+    document.querySelectorAll('#smtp-ssl-seg .seg-btn').forEach((btn) => {
+      btn.onclick = () => {
+        smtpUseSsl = btn.dataset.ssl === '1';
+        document.querySelectorAll('#smtp-ssl-seg .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      };
+    });
+
+    $('smtp-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api('POST', '/api/v1/hub/settings/smtp', {
+          host: $('smtp-host').value.trim(),
+          port: parseInt($('smtp-port').value, 10) || 465,
+          username: $('smtp-user').value.trim(),
+          password: $('smtp-pass').value || null,
+          from_email: $('smtp-from').value.trim(),
+          use_ssl: smtpUseSsl,
+        });
+        toast('公共 SMTP 配置已保存');
+        await loadNotifications();
       } catch (err) { toast(err.message, true); }
     };
 

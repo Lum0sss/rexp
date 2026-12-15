@@ -206,7 +206,7 @@ def resource_snapshot(node: dict | None = None) -> dict:
     processes: list[dict] = []
     process_error: str | None = None
 
-    if backend == "cuda":
+    if backend == "cuda" and devices:
         names = [
             "index", "uuid", "name", "utilization.gpu", "memory.used", "memory.total",
             "temperature.gpu", "fan.speed", "power.draw", "power.limit",
@@ -233,7 +233,7 @@ def resource_snapshot(node: dict | None = None) -> dict:
                 powerLimitWatts=values[6],
             ))
         processes, process_error = _cuda_processes(gpus)
-    elif backend == "musa":
+    elif backend == "musa" and devices:
         rows = json.loads(command(["mthreads-gmi", "-q", "--json"]))["GPU"]
         for gpu in gpus:
             row = next((r for r in rows if int(r["Index"]) == gpu["index"]), {})
@@ -245,7 +245,7 @@ def resource_snapshot(node: dict | None = None) -> dict:
                 temperature=number(row.get("Temperature", {}).get("GPU Current Temp")),
             )
         processes = _musa_processes(rows, gpus)
-    elif backend == "npu":
+    elif backend == "npu" and devices:
         text = command(["npu-smi", "info"])
         board = None
         board_values: dict = {}

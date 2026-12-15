@@ -127,6 +127,16 @@ class HubStore:
                     used_at TEXT,
                     used_by_node TEXT
                 );
+                CREATE TABLE IF NOT EXISTS user_notifications (
+                    username TEXT PRIMARY KEY,
+                    config TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS hub_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._conn.commit()
@@ -322,6 +332,7 @@ class HubStore:
                 )
                 self._conn.execute("UPDATE sessions SET username=?, role=? WHERE username=?", (final_username, final_role, target_username))
                 self._conn.execute("UPDATE user_node_bindings SET username=? WHERE username=?", (final_username, target_username))
+                self._conn.execute("UPDATE user_notifications SET username=? WHERE username=?", (final_username, target_username))
             else:
                 self._conn.execute(
                     """
@@ -501,6 +512,61 @@ class HubStore:
             if cur.rowcount != 1:
                 return None
         return dict(row)
+
+    # ---------------- notifications & hub settings ---------------------
+    def get_user_notifications(self, username: str) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT config FROM user_notifications WHERE username=?",
+                (username,),
+            ).fetchone()
+        if not row:
+            return {}
+        try:
+            data = json.loads(row["config"])
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    def set_user_notifications(self, username: str, config: dict) -> dict:
+        if not isinstance(config, dict):
+            raise ValueError("Notification config must be a JSON object")
+        now = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO user_notifications(username, config, updated_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET config=excluded.config, updated_at=excluded.updated_at
+                """,
+                (username, json.dumps(config, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+        return config
+
+    def get_hub_setting(self, key: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM hub_settings WHERE key=?", (key,)).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["value"])
+        except ValueError:
+            return None
+
+    def set_hub_setting(self, key: str, value: dict) -> dict:
+        now = now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO hub_settings(key, value, updated_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+        return value
 
     # ---------------- audit --------------------------------------------
     def record_audit(

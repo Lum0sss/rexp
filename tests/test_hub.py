@@ -751,3 +751,75 @@ class CentralHubTests(unittest.TestCase):
             gpu0_after = third["nodes"][0]["resources"]["gpus"][0]
             self.assertFalse(gpu0_after["stalled"])
             self.assertEqual(gpu0_after["zeroUtilSeconds"], 0)
+
+    def test_per_user_notifications_test_button_and_owner_only_dispatch(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+
+        # Create a second unrelated member to prove notifications are strictly owner-scoped.
+        admin.create_user("bob_other", "bob-secret", role="member", server_username="bob_other")
+        member = HubClient(base_url=self.hub_url, token="")
+        member.login(self.username, "member-secret")
+        bob = HubClient(base_url=self.hub_url, token="")
+        bob.login("bob_other", "bob-secret")
+
+        # Member cannot touch shared SMTP settings (403); admin can.
+        with self.assertRaises(HubClientError) as err:
+            member.request("POST", "/api/v1/hub/settings/smtp", body={"host": "smtp.example.com"})
+        self.assertEqual(err.exception.status, 403)
+        smtp = admin.request("POST", "/api/v1/hub/settings/smtp", body={
+            "host": "smtp.example.com", "port": 465, "username": "bot@example.com", "password": "secret", "use_ssl": True,
+        })
+        self.assertTrue(smtp["has_password"])
+        self.assertNotIn("password", smtp)
+
+        # Save personal channels for member and bob.
+        saved = member.request("POST", "/api/v1/hub/notifications/me", body={
+            "channels": {
+                "qq_onebot": {"enabled": True, "api_url": "http://127.0.0.1:3000", "target_type": "private", "target_id": "123456"},
+                "serverchan": {"enabled": True, "sendkey": "SCT_TEST_KEY"},
+            }
+        })
+        self.assertTrue(saved["smtp_configured"])
+        self.assertTrue(saved["channels"]["qq_onebot"]["enabled"])
+        bob.request("POST", "/api/v1/hub/notifications/me", body={
+            "channels": {"webhook": {"enabled": True, "webhook_url": "http://127.0.0.1:9999/bob"}}
+        })
+
+        # Test button sends immediately to the requested channel.
+        calls = []
+        with mock.patch("rexp.hub.notifications._post_json", side_effect=lambda url, payload, **kw: calls.append((url, payload)) or {"code": 0}):
+            res = member.request("POST", "/api/v1/hub/notifications/test", body={"channel": "qq_onebot"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(calls[-1][0], "http://127.0.0.1:3000/send_private_msg")
+            self.assertEqual(calls[-1][1]["user_id"], 123456)
+
+        # Automatic transition RUNNING -> COMPLETED notifies ONLY the owner, never bob_other.
+        run = self._submit_run(self.node_a, self.uid, self.username)
+        store_a = StateStore(self.node_a["paths"])
+        try:
+            store_a.update_run(run["run_id"], status="RUNNING")
+        finally:
+            store_a.close()
+
+        svc = self.hub_server._hub_service
+        sent_to = []
+        with mock.patch("rexp.hub.notifications.dispatch_user_notification", side_effect=lambda s, u, t, b: sent_to.append((u, t))):
+            # First poll warms up state (no notification).
+            svc.cluster_overview(force_refresh=True)
+            self.assertEqual(sent_to, [])
+            # Transition run to COMPLETED -> next poll notifies only self.username.
+            store_a = StateStore(self.node_a["paths"])
+            try:
+                store_a.update_run(run["run_id"], status="COMPLETED")
+            finally:
+                store_a.close()
+            svc.cluster_overview(force_refresh=True)
+            deadline = time.time() + 2.0
+            while not sent_to and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertEqual([u for u, _ in sent_to], [self.username])
+        self.assertIn(run["run_id"], sent_to[0][1])

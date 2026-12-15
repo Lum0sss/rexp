@@ -49,6 +49,25 @@ class HubApi:
                 str(body.get("new_password", "")),
             )
 
+        if pathname == "/api/v1/hub/notifications/me":
+            if method == "GET":
+                return self.service.get_my_notifications(session)
+            if method == "POST":
+                return self.service.update_my_notifications(session, body)
+
+        if pathname == "/api/v1/hub/notifications/test" and method == "POST":
+            return self.service.test_my_notification(
+                session,
+                str(body.get("channel", "")),
+                override_cfg=body.get("config") if isinstance(body.get("config"), dict) else None,
+            )
+
+        if pathname == "/api/v1/hub/settings/smtp":
+            if method == "GET":
+                return self.service.get_smtp_settings(session)
+            if method == "POST":
+                return self.service.update_smtp_settings(session, body)
+
         if pathname == "/api/v1/hub/overview" and method == "GET":
             include_res = query.get("resources", "1") != "0"
             force = str(query.get("fresh", "")).lower() in ("1", "true", "yes")
