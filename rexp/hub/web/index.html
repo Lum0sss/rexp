@@ -153,15 +153,24 @@
       border-bottom: 1px solid var(--border);
     }
     .topbar {
-      max-width: 1340px; margin: 0 auto; padding: 0 20px; height: 56px;
-      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      max-width: 1340px; margin: 0 auto; padding: 8px 20px 0;
+      display: flex; flex-direction: column; gap: 6px;
     }
-    .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; }
+    .topbar-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      min-height: 36px;
+    }
+    .topbar-nav-row {
+      display: flex; align-items: center; gap: 4px; padding-bottom: 8px;
+      overflow-x: auto; scrollbar-width: none;
+    }
+    .topbar-nav-row::-webkit-scrollbar { display: none; }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; white-space: nowrap; }
     .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
-    .nav { display: flex; gap: 4px; }
+    .nav { display: flex; gap: 4px; flex-wrap: nowrap; }
     .nav-btn {
-      border: none; background: transparent; padding: 7px 13px; border-radius: 8px;
-      font-size: 13px; font-weight: 500; color: var(--text-muted); cursor: pointer; transition: all .12s;
+      border: none; background: transparent; padding: 6px 13px; border-radius: 8px;
+      font-size: 13px; font-weight: 500; color: var(--text-muted); cursor: pointer; transition: all .12s; white-space: nowrap;
     }
     .nav-btn:hover { color: var(--text); background: var(--slate-soft); }
     .nav-btn.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
@@ -391,8 +400,21 @@
   <div id="app-view" class="hidden">
     <header>
       <div class="topbar">
-        <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;">
+        <div class="topbar-row">
           <div class="brand"><span class="brand-dot"></span> REXP Lab Hub</div>
+          <div class="user-box">
+            <button id="theme-btn" class="btn btn-sm btn-ghost" title="切换深色 / 浅色外观">深色</button>
+            <button id="auto-refresh-btn" class="pill active" title="每 5 秒自动同步 Hub 缓存状态">
+              <span class="pill-dot"></span> 自动同步 5s
+            </button>
+            <span id="user-badge"></span>
+            <span id="ttl-badge" class="muted mono"></span>
+            <button id="change-pw-btn" class="btn btn-sm btn-ghost">改密码</button>
+            <button id="refresh-btn" class="btn btn-sm">刷新</button>
+            <button id="logout-btn" class="btn btn-sm">退出</button>
+          </div>
+        </div>
+        <div class="topbar-nav-row">
           <nav class="nav">
             <button class="nav-btn active" data-tab="overview">算力总览</button>
             <button class="nav-btn" data-tab="runs">实验与队列</button>
@@ -401,17 +423,6 @@
             <button class="nav-btn admin-only hidden" data-tab="onboard">新节点接入</button>
             <button class="nav-btn admin-only hidden" data-tab="users">成员与审计</button>
           </nav>
-        </div>
-        <div class="user-box">
-          <button id="theme-btn" class="btn btn-sm btn-ghost" title="切换深色 / 浅色外观">深色</button>
-          <button id="auto-refresh-btn" class="pill active" title="每 5 秒自动同步 Hub 缓存状态">
-            <span class="pill-dot"></span> 自动同步 5s
-          </button>
-          <span id="user-badge"></span>
-          <span id="ttl-badge" class="muted mono"></span>
-          <button id="change-pw-btn" class="btn btn-sm btn-ghost">改密码</button>
-          <button id="refresh-btn" class="btn btn-sm">刷新</button>
-          <button id="logout-btn" class="btn btn-sm">退出</button>
         </div>
       </div>
     </header>
@@ -1901,14 +1912,6 @@
       { key: 'bark', name: 'Bark (iOS)', hint: '国内直连，填服务器与设备密钥', fields: [
         { id: 'server_url', ph: 'https://api.day.app', def: 'https://api.day.app' },
         { id: 'device_key', ph: '设备密钥', type: 'password' }
-      ]},
-      { key: 'dingtalk', name: '钉钉机器人', hint: '自定义机器人 Webhook', fields: [
-        { id: 'webhook_url', ph: 'Webhook 地址' },
-        { id: 'secret', ph: '加签密钥 (可选)', type: 'password' }
-      ]},
-      { key: 'feishu', name: '飞书机器人', hint: '自定义机器人 Webhook', fields: [
-        { id: 'webhook_url', ph: 'Webhook 地址' },
-        { id: 'secret', ph: '签名密钥 (可选)', type: 'password' }
       ]},
       { key: 'webhook', name: '自定义 Webhook', hint: '通用 JSON POST (title, body)', fields: [
         { id: 'webhook_url', ph: 'https://your-bot.example/notify' }

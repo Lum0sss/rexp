@@ -3,8 +3,6 @@
 Supports domestic-friendly channels:
   - email (shared Hub SMTP + per-user recipient address)
   - bark (iOS Bark server + device key)
-  - dingtalk (DingTalk robot webhook + optional HMAC-SHA256 secret)
-  - feishu (Feishu/Lark robot webhook + optional HMAC-SHA256 secret)
   - webhook (generic JSON POST webhook)
 """
 from __future__ import annotations
@@ -24,8 +22,6 @@ from urllib.request import Request, urlopen
 SUPPORTED_CHANNELS = (
     "email",
     "bark",
-    "dingtalk",
-    "feishu",
     "webhook",
 )
 
@@ -101,41 +97,6 @@ def _send_bark(cfg: dict, title: str, body: str) -> dict:
     return res
 
 
-def _send_dingtalk(cfg: dict, title: str, body: str) -> dict:
-    url = str(cfg.get("webhook_url") or "").strip()
-    secret = str(cfg.get("secret") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("DingTalk webhook_url must start with http:// or https://")
-    if secret:
-        ts = str(int(time.time() * 1000))
-        sign_str = f"{ts}\n{secret}".encode("utf-8")
-        sign = base64.b64encode(hmac.new(secret.encode("utf-8"), sign_str, digestmod=hashlib.sha256).digest()).decode("ascii")
-        sep = "&" if "?" in url else "?"
-        url = f"{url}{sep}{urlencode({'timestamp': ts, 'sign': sign})}"
-    res = _post_json(url, {"msgtype": "text", "text": {"content": f"{title}\n{body}"}})
-    if isinstance(res, dict) and res.get("errcode") not in (None, 0):
-        raise RuntimeError(f"DingTalk error: {res.get('errmsg') or res}")
-    return res
-
-
-def _send_feishu(cfg: dict, title: str, body: str) -> dict:
-    url = str(cfg.get("webhook_url") or "").strip()
-    secret = str(cfg.get("secret") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("Feishu webhook_url must start with http:// or https://")
-    payload: dict = {"msg_type": "text", "content": {"text": f"{title}\n{body}"}}
-    if secret:
-        ts = str(int(time.time()))
-        string_to_sign = f"{ts}\n{secret}".encode("utf-8")
-        sign = base64.b64encode(hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()).decode("ascii")
-        payload["timestamp"] = ts
-        payload["sign"] = sign
-    res = _post_json(url, payload)
-    if isinstance(res, dict) and res.get("code") not in (None, 0) and res.get("StatusCode") not in (None, 0):
-        raise RuntimeError(f"Feishu error: {res.get('msg') or res}")
-    return res
-
-
 def _send_webhook(cfg: dict, title: str, body: str) -> dict:
     url = str(cfg.get("webhook_url") or "").strip()
     if not url.startswith(("http://", "https://")):
@@ -150,10 +111,6 @@ def send_channel(channel: str, cfg: dict, title: str, body: str, *, smtp_cfg: di
         return _send_email(cfg, title, body, smtp_cfg)
     if channel == "bark":
         return _send_bark(cfg, title, body)
-    if channel == "dingtalk":
-        return _send_dingtalk(cfg, title, body)
-    if channel == "feishu":
-        return _send_feishu(cfg, title, body)
     return _send_webhook(cfg, title, body)
 
 
