@@ -779,23 +779,23 @@ class CentralHubTests(unittest.TestCase):
         # Save personal channels for member and bob.
         saved = member.request("POST", "/api/v1/hub/notifications/me", body={
             "channels": {
-                "qq_onebot": {"enabled": True, "api_url": "http://127.0.0.1:3000", "target_type": "private", "target_id": "123456"},
-                "serverchan": {"enabled": True, "sendkey": "SCT_TEST_KEY"},
+                "webhook": {"enabled": True, "webhook_url": "http://127.0.0.1:3000/member"},
+                "bark": {"enabled": True, "server_url": "https://api.day.app", "device_key": "BARK_TEST_KEY"},
             }
         })
         self.assertTrue(saved["smtp_configured"])
-        self.assertTrue(saved["channels"]["qq_onebot"]["enabled"])
+        self.assertTrue(saved["channels"]["webhook"]["enabled"])
         bob.request("POST", "/api/v1/hub/notifications/me", body={
             "channels": {"webhook": {"enabled": True, "webhook_url": "http://127.0.0.1:9999/bob"}}
         })
 
         # Test button sends immediately to the requested channel.
         calls = []
-        with mock.patch("rexp.hub.notifications._post_json", side_effect=lambda url, payload, **kw: calls.append((url, payload)) or {"code": 0}):
-            res = member.request("POST", "/api/v1/hub/notifications/test", body={"channel": "qq_onebot"})
+        with mock.patch("rexp.hub.notifications._post_json", side_effect=lambda url, payload, **kw: calls.append((url, payload)) or {"code": 200}):
+            res = member.request("POST", "/api/v1/hub/notifications/test", body={"channel": "webhook"})
             self.assertTrue(res["ok"])
-            self.assertEqual(calls[-1][0], "http://127.0.0.1:3000/send_private_msg")
-            self.assertEqual(calls[-1][1]["user_id"], 123456)
+            self.assertEqual(calls[-1][0], "http://127.0.0.1:3000/member")
+            self.assertEqual(calls[-1][1]["source"], "rexp-hub")
 
         # Automatic transition RUNNING -> COMPLETED notifies ONLY the owner, never bob_other.
         run = self._submit_run(self.node_a, self.uid, self.username)
