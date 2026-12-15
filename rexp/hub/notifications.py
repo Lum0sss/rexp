@@ -5,7 +5,6 @@ Supports domestic-friendly channels:
   - bark (iOS Bark server + device key)
   - dingtalk (DingTalk robot webhook + optional HMAC-SHA256 secret)
   - feishu (Feishu/Lark robot webhook + optional HMAC-SHA256 secret)
-  - wecom (WeCom/企业微信 robot webhook)
   - webhook (generic JSON POST webhook)
 """
 from __future__ import annotations
@@ -27,7 +26,6 @@ SUPPORTED_CHANNELS = (
     "bark",
     "dingtalk",
     "feishu",
-    "wecom",
     "webhook",
 )
 
@@ -138,16 +136,6 @@ def _send_feishu(cfg: dict, title: str, body: str) -> dict:
     return res
 
 
-def _send_wecom(cfg: dict, title: str, body: str) -> dict:
-    url = str(cfg.get("webhook_url") or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("WeCom webhook_url must start with http:// or https://")
-    res = _post_json(url, {"msgtype": "text", "text": {"content": f"{title}\n{body}"}})
-    if isinstance(res, dict) and res.get("errcode") not in (None, 0):
-        raise RuntimeError(f"WeCom error: {res.get('errmsg') or res}")
-    return res
-
-
 def _send_webhook(cfg: dict, title: str, body: str) -> dict:
     url = str(cfg.get("webhook_url") or "").strip()
     if not url.startswith(("http://", "https://")):
@@ -166,8 +154,6 @@ def send_channel(channel: str, cfg: dict, title: str, body: str, *, smtp_cfg: di
         return _send_dingtalk(cfg, title, body)
     if channel == "feishu":
         return _send_feishu(cfg, title, body)
-    if channel == "wecom":
-        return _send_wecom(cfg, title, body)
     return _send_webhook(cfg, title, body)
 
 
