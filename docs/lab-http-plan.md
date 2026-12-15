@@ -56,7 +56,7 @@
 - [x] **跨节点算力智能选机（可选）**：新增 `rexp/hub/placement.py`、`POST /api/v1/hub/placement/preview` 与 `POST /api/v1/hub/submit`（`rexp hub submit auto`），支持按 `gpu_model` / `gpu_count` / `min_vram_gb` / `environment` 在全集群自动选机，同时兼容显式指定节点
 - [x] **轻量化内嵌 Web UI & Ray Tune Studio**：零构建依赖、支持深浅色主题切换，内嵌于 `rexp hub serve`（`GET /`），提供 5 秒后台定时采样算力总览、高密度 8 卡+ 网格、实验详情抽屉、**Ray Tune 搜索工作台（SVG 收敛曲线 / 直方图 / 双目标 Pareto 前沿 / Trial 分页与详情 / 动态让位开关）**、成员 UID 关联与一键新机接入向导
 - [x] **防爆盘保护、僵尸占卡检测与 `tar.gz` 源码打包**：节点上报磁盘剩余空间与 `runs/<owner>/` 成员占用排行并在低于 `min_free_disk_gb`（默认 5 GiB）时暂停派发新任务；Hub 检测占卡期间连续 30 分钟 `0%` 算力并告警；提交改用压缩 `tar.gz`（单文件 ≤ 32 MiB、总计 ≤ 64 MiB，自动拦截权重文件）
-- [ ] **TODO — 实验完成 / 异常中断主动通知**：待确定具体通知渠道（飞书 / 企微 / 钉钉 / Bark / 邮件）后接入完成、崩溃及长时间 0% 算力卡死推送
+- [ ] **TODO — 实验完成 / 异常中断主动通知**：默认支持浏览器桌面弹窗 + SMTP 邮件（管理员统一配发件箱，成员仅填收件邮箱），并支持成员个人可选配置微信推送（Server酱 / PushPlus）或自定义 Webhook，在完成、崩溃或 30m 0% 算力卡死时自动提醒
 - [ ] **TODO — 全集群显卡虚拟化调度**：将多台服务器抽象为统一算力池，由 Hub 全局队列统一跨节点排队、多卡留位与自动分发
 - [ ] **TODO — NAS 共享模型与数据集统一管理**：统一管理 NAS 公共模型权重、数据集注册表、下载同步与权限视图，避免多机重复下载
 - [ ] **TODO — 环境配方（Recipe）与按需构建**：中央维护环境配方，结合 NAS wheel 缓存由目标节点用 `uv` 在本机 SSD 按需构建并缓存环境
