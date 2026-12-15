@@ -1959,12 +1959,13 @@
       ).join('');
 
       const browserSupported = typeof Notification !== 'undefined';
-      const browserEnabled = browserSupported && Notification.permission === 'granted' && localStorage.getItem('rexp_browser_notify') !== '0';
+      const insecureHttp = !window.isSecureContext;
+      const browserEnabled = browserSupported && !insecureHttp && Notification.permission === 'granted' && localStorage.getItem('rexp_browser_notify') !== '0';
       const browserRow = `
         <div class="notify-row">
           <div class="notify-label">
-            <strong>浏览器桌面弹窗</strong>
-            <span class="muted">开着网页即可弹系统通知，零配置</span>
+            <strong>浏览器桌面弹窗 ${insecureHttp ? '<span class="badge b-amber">需 HTTPS 或 localhost</span>' : ''}</strong>
+            <span class="muted">${insecureHttp ? '当前为非本机 HTTP 访问，浏览器安全策略禁止弹窗；可用 HTTPS/localhost 或在 Chrome/Edge flags 加白名单' : '开着网页即可弹系统通知，零配置'}</span>
           </div>
           <div class="notify-controls">
             <button class="switch-btn ${browserEnabled ? 'on' : ''}" onclick="toggleBrowserNotify()">
@@ -2057,6 +2058,9 @@
 
     window.toggleBrowserNotify = async () => {
       if (typeof Notification === 'undefined') return toast('当前浏览器不支持桌面通知', true);
+      if (!window.isSecureContext) {
+        return toast('非本机 HTTP 下浏览器会直接屏蔽通知授权弹窗。请改用 HTTPS/localhost，或在浏览器打开 chrome://flags/#unsafely-treat-insecure-origin-as-secure 添加当前网址。', true);
+      }
       if (Notification.permission === 'granted' && localStorage.getItem('rexp_browser_notify') !== '0') {
         localStorage.setItem('rexp_browser_notify', '0');
       } else {
@@ -2069,6 +2073,9 @@
 
     window.testBrowserNotify = async () => {
       if (typeof Notification === 'undefined') return toast('当前浏览器不支持桌面通知', true);
+      if (!window.isSecureContext) {
+        return toast('非本机 HTTP 下浏览器禁止桌面通知，请改用 HTTPS/localhost 或添加浏览器白名单。', true);
+      }
       const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
       if (perm !== 'granted') return toast('请先允许浏览器通知权限', true);
       new Notification('[REXP] 浏览器桌面通知测试成功', { body: `账号 ${state.me?.username || ''} 已开启桌面提醒。` });

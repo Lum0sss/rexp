@@ -227,6 +227,8 @@ class HubService:
             detail = send_channel(channel, cfg, title, body, smtp_cfg=smtp_cfg)
         except (ValueError, RuntimeError) as exc:
             raise HubError(400, str(exc)) from exc
+        except Exception as exc:
+            raise HubError(400, f"{type(exc).__name__}: {exc}") from exc
         return {"ok": True, "channel": channel, "detail": detail}
 
     def get_smtp_settings(self, session: dict) -> dict:
