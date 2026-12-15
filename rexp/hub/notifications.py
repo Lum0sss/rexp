@@ -2,7 +2,6 @@
 
 Supports domestic-friendly channels:
   - email (shared Hub SMTP + per-user recipient address)
-  - serverchan (Server酱 Turbo SendKey)
   - pushplus (PushPlus WeChat token)
   - bark (iOS Bark server + device key)
   - qq_onebot (OneBot v11 HTTP API: NapCat / Lagrange / LLOneBot)
@@ -27,7 +26,6 @@ from urllib.request import Request, urlopen
 
 SUPPORTED_CHANNELS = (
     "email",
-    "serverchan",
     "pushplus",
     "bark",
     "qq_onebot",
@@ -85,17 +83,6 @@ def _send_email(cfg: dict, title: str, body: str, smtp_cfg: dict | None) -> dict
             client.login(username, password)
             client.send_message(msg)
     return {"delivered_to": to_email}
-
-
-def _send_serverchan(cfg: dict, title: str, body: str) -> dict:
-    sendkey = str(cfg.get("sendkey") or "").strip()
-    if not sendkey:
-        raise ValueError("Server酱 SendKey is required")
-    url = f"https://sctapi.ftqq.com/{quote(sendkey, safe='')}.send"
-    res = _post_json(url, {"title": title[:32], "desp": body})
-    if isinstance(res, dict) and res.get("code") not in (None, 0):
-        raise RuntimeError(f"Server酱 error: {res.get('message') or res}")
-    return res
 
 
 def _send_pushplus(cfg: dict, title: str, body: str) -> dict:
@@ -204,8 +191,6 @@ def send_channel(channel: str, cfg: dict, title: str, body: str, *, smtp_cfg: di
         raise ValueError(f"Unsupported notification channel: {channel!r}")
     if channel == "email":
         return _send_email(cfg, title, body, smtp_cfg)
-    if channel == "serverchan":
-        return _send_serverchan(cfg, title, body)
     if channel == "pushplus":
         return _send_pushplus(cfg, title, body)
     if channel == "bark":
