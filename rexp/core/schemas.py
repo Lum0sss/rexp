@@ -184,6 +184,7 @@ class NodeConfig(BaseModel):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     allowed_device_uuids: Optional[list[str]] = None
     max_gpus_per_run: Optional[int] = Field(default=None, ge=1)
+    min_free_disk_gb: float = Field(default=5.0, ge=0.0)
     environment_manager: Optional[EnvironmentManager] = None
     environments: dict[str, NodeEnvironment] = Field(default_factory=dict)
     shared_roots: dict[str, str] = Field(default_factory=dict)

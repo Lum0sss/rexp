@@ -823,7 +823,20 @@
         const res = n.resources || {};
         const gpus = res.gpus || [];
         const procs = res.processes || [];
-        const nas = (n.storage?.shared_roots || []).map((r) => `${r.name}: ${r.path}`).join(' · ');
+        const nasList = (n.storage?.shared_roots || []);
+        const nas = nasList.map((r) => `${r.name}: ${r.path}${r.disk ? ` (余 ${r.disk.free_gb}G)` : ''}`).join(' · ');
+        const disk = n.storage?.disk;
+        const diskBadge = disk ? (
+          disk.low_space
+            ? `<span class="badge b-red" title="低于安全阈值 ${disk.min_free_gb} GiB，调度器将暂停派发新任务">磁盘告警 · 仅剩 ${disk.free_gb} / ${disk.total_gb} GiB</span>`
+            : `<span class="badge b-slate mono" title="已用 ${disk.used_percent}%">本地盘余 ${disk.free_gb} / ${disk.total_gb} GiB</span>`
+        ) : '';
+        const usageList = n.storage?.user_usage || [];
+        const usageBarHtml = (n.online && usageList.length) ? `
+          <div style="margin-top:10px;padding-top:9px;border-top:1px dashed var(--border);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
+            <span class="muted">实验空间占用排行：</span>
+            ${usageList.slice(0, 8).map((u) => `<span class="param-tag"><strong>${esc(u.owner)}</strong> · ${u.used_gb >= 0.1 ? u.used_gb.toFixed(2) + ' GiB' : fmtBytes(u.bytes)} (${u.runs} runs)</span>`).join('')}
+          </div>` : '';
         const schedBtns = (isAdmin && n.online) ? (
           sched.accepting_work
             ? `<button class="sched-toggle on" title="点击停止该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度运行中 · 停止</button>`
@@ -836,6 +849,10 @@
           const cardProcs = procs.filter((p) => p.gpuIndex === g.index);
           const activeRun = g.activeRun;
           const isExternal = !activeRun && (cardProcs.length > 0 || used * 1024 >= 512);
+          const stalledMins = g.stalled ? Math.max(30, Math.round((g.zeroUtilSeconds || 1800) / 60)) : 0;
+          const stallBadge = g.stalled
+            ? `<span class="badge b-red" title="占卡期间连续 ${stalledMins} 分钟 GPU 算力为 0%，请检查是否死锁或卡住">疑似卡死 (${stalledMins}m 0%)</span>`
+            : '';
 
           let occupantHtml = '';
           if (activeRun) {
@@ -864,10 +881,13 @@
               </div>`;
 
           return `
-            <div class="gpu-card">
+            <div class="gpu-card" ${g.stalled ? 'style="border-color:rgba(239,68,68,0.5);"' : ''}>
               <div class="gpu-top">
                 <span class="gpu-name" title="${esc(g.name)}">#${g.index} ${esc(g.name)}</span>
-                <span class="badge ${activeRun ? 'b-blue' : (isExternal ? 'b-amber' : 'b-green')}">${activeRun ? '实验中' : (isExternal ? '外部占用' : '空闲')}</span>
+                <div style="display:flex;gap:4px;align-items:center;">
+                  ${stallBadge}
+                  <span class="badge ${activeRun ? 'b-blue' : (isExternal ? 'b-amber' : 'b-green')}">${activeRun ? '实验中' : (isExternal ? '外部占用' : '空闲')}</span>
+                </div>
               </div>
               <div>
                 <div class="prog-top mono"><span>${used.toFixed(1)} / ${total.toFixed(1)} GiB</span><span>${pct}%</span></div>
@@ -886,12 +906,13 @@
                   <span class="badge ${n.online ? 'b-green' : 'b-red'}">${n.online ? '在线' : '离线'}</span>
                   ${n.online ? statusBadge(sched.status) : ''}
                   ${gpus.length ? `<span class="muted mono" style="font-weight:400;">${gpus.length} 卡</span>` : ''}
+                  ${n.online ? diskBadge : ''}
                 </h3>
                 <div class="muted mono" style="margin-top:3px;">${esc(n.api_url)} ${n.description ? '· ' + esc(n.description) : ''} ${nas ? '· NAS: ' + esc(nas) : ''}</div>
               </div>
               <div class="actions">${schedBtns}</div>
             </div>
-            ${n.online ? `<div class="gpu-grid ${dense ? 'dense' : ''}">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
+            ${n.online ? `<div class="gpu-grid ${dense ? 'dense' : ''}">${gpuCards || '<div class="muted">无加速卡（CPU 节点）</div>'}</div>${usageBarHtml}` : `<div class="err-text">${esc(n.error || '节点不可达')}</div>`}
           </div>`;
       }).join('') || '<div class="card muted">暂未接入任何算力节点。管理员可在「新节点接入」生成接入命令。</div>';
     }

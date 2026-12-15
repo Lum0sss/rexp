@@ -435,7 +435,11 @@ proxy.update_run(sys.argv[2],progress=3)
         nas_dir = Path(self.temp.name) / 'nas_models'
         nas_dir.mkdir()
         storage = lab.set_shared_root(self.paths, 'nas_models', str(nas_dir))
-        self.assertEqual(storage['shared_roots'], [{'name': 'nas_models', 'path': str(nas_dir), 'exists': True}])
+        self.assertEqual(len(storage['shared_roots']), 1)
+        self.assertEqual(storage['shared_roots'][0]['name'], 'nas_models')
+        self.assertEqual(storage['shared_roots'][0]['path'], str(nas_dir))
+        self.assertTrue(storage['shared_roots'][0]['exists'])
+        self.assertIn('disk', storage['shared_roots'][0])
 
         api = NodeApi(self.paths)
         info = api.dispatch('GET', '/api/v1/info', {}, {})
@@ -530,6 +534,48 @@ proxy.update_run(sys.argv[2],progress=3)
             services.run_read_file(self.paths, self.run['run_id'], '../escape.txt')
         with self.assertRaises(ValueError):
             services.run_read_file(self.paths, self.run['run_id'], 'artifacts/pred.bin')
+
+    def test_tar_gz_source_snapshot_weight_rejection_disk_stats_and_low_disk_guard(self):
+        from collections import namedtuple
+        DiskUsage = namedtuple('DiskUsage', ['total', 'used', 'free'])
+
+        # 1. tar.gz packing supports larger tokenizer/calibration files (>8 MiB) while rejecting model weights.
+        proj = Path(self.temp.name) / 'tar_proj'
+        (proj / 'experiment').mkdir(parents=True)
+        (proj / 'configs').mkdir(parents=True)
+        (proj / 'experiment' / 'experiment.py').write_text('class Experiment:\n    pass\n', encoding='utf-8')
+        # 10 MiB compressible calibration JSON (> old 8 MiB single-file limit, within new 32 MiB limit)
+        (proj / 'experiment' / 'calib.json').write_bytes(b'{"x": 1}\n' * (1200 * 1024))
+        cfg_file = proj / 'configs' / 'smoke.yaml'
+        cfg_file.write_text(CONFIG, encoding='utf-8')
+
+        packed = lab_client.pack_project_sources(proj, cfg_file)
+        self.assertIn('archive_tar_gz', packed)
+        rec = lab.submit_sources(self.paths, self.uid, packed)
+        self.assertTrue((self.paths.run_dir_for(rec) / 'metadata' / 'source' / 'experiment' / 'calib.json').is_file())
+
+        # Weight files (.safetensors / .pt) are rejected immediately during packing.
+        (proj / 'experiment' / 'weights.safetensors').write_bytes(b'fake')
+        with self.assertRaisesRegex(ValueError, 'weight'):
+            lab_client.pack_project_sources(proj, cfg_file)
+
+        # 2. Storage info reports disk free/total and per-user run usage ranking.
+        st = lab.storage_info(self.paths, include_user_usage=True)
+        self.assertIn('disk', st)
+        self.assertGreater(st['disk']['total_gb'], 0)
+        self.assertTrue(any(u['owner'] == rec['owner_name'] for u in st['user_usage']))
+
+        # 3. Scheduler pauses new dispatch when free disk drops below min_free_disk_gb.
+        store = self.store()
+        cfg, pcfg = self.gpu_node(store, cards=0)
+        cfg.min_free_disk_gb = 10.0
+        sched = Scheduler(self.paths, store)
+        low_usage = DiskUsage(100 * 1024 ** 3, 98 * 1024 ** 3, 2 * 1024 ** 3)
+        with mock.patch('rexp.server.scheduler.shutil.disk_usage', return_value=low_usage), \
+                mock.patch.object(sched, '_resolve_python', return_value=sys.executable):
+            decision, _ = sched._check_can_start(rec, cfg, {'cpu_cores': 8, 'ram_gb': 32, 'gpu_count': 0}, pcfg, [])
+        self.assertIsNotNone(decision)
+        self.assertIn('low disk space', decision[1])
 
     def test_lab_files_surfaces_stderr_on_failure(self):
         from rexp.server import lab_files

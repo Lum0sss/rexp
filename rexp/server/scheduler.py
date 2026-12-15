@@ -476,6 +476,17 @@ class Scheduler:
                 ExperimentStatus.WAITING_FOR_RESOURCE.value,
                 f"environment '{env_name}' could not be resolved (conda env missing on disk?)",
             )
+        min_disk = getattr(node_cfg, "min_free_disk_gb", 0.0) or 0.0
+        if min_disk > 0:
+            try:
+                free_gb = shutil.disk_usage(self.paths.root).free / (1024 ** 3)
+            except OSError:
+                free_gb = None
+            if free_gb is not None and free_gb < min_disk:
+                return wait(
+                    ExperimentStatus.WAITING_FOR_RESOURCE.value,
+                    f"low disk space on node: {free_gb:.1f} GiB free < {min_disk:g} GiB safety threshold; clean old checkpoints/artifacts",
+                )
         exp_cfg = run.get("_trial_config") or ExperimentConfig.from_yaml_text(run["config_snapshot"])
         res = exp_cfg.resources
         # A search controller validates its pool but reserves no device itself.

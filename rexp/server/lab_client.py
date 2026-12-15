@@ -2,11 +2,19 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
 import socket
+import tarfile
 import time
+
+_EXCLUDED_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'node_modules', '.pytest_cache', '.mypy_cache'}
+_WEIGHT_SUFFIXES = {'.safetensors', '.gguf', '.ckpt', '.pth', '.pt', '.onnx'}
+MAX_SOURCE_FILE_BYTES = 32 * 1024 * 1024
+MAX_SOURCE_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_SOCKET_LINE_BYTES = 80 * 1024 * 1024
 
 _TRANSIENT_ERRORS = (
     FileNotFoundError,
@@ -26,7 +34,7 @@ def request(socket_path, operation, **parameters):
         client.connect(str(socket_path))
         client.sendall(payload)
         with client.makefile('rb') as stream:
-            raw = stream.readline(24 * 1024 * 1024)
+            raw = stream.readline(MAX_SOCKET_LINE_BYTES)
     if not raw:
         raise ConnectionResetError('Node broker closed the connection before responding')
     result = json.loads(raw)
@@ -37,26 +45,42 @@ def request(socket_path, operation, **parameters):
 
 def pack_project_sources(project_dir, config_file, *, version='v1') -> dict:
     directory = Path(project_dir).expanduser().resolve()
-    files = {}
     total = 0
-    for file in directory.rglob('*'):
-        relative = file.relative_to(directory)
-        if any(part in {'.git', '__pycache__', '.venv', 'node_modules'} for part in relative.parts):
-            continue
-        if file.is_symlink():
-            raise ValueError(f'Symlinks are not allowed in submitted sources: {relative}')
-        if file.is_file():
-            if file.stat().st_size > 8 * 1024 * 1024:
-                raise ValueError(f'Keep data/model files outside the source snapshot: {relative}')
-            blob = file.read_bytes()
-            total += len(blob)
-            if total > 16 * 1024 * 1024:
-                raise ValueError('Source snapshot exceeds 16 MiB; keep datasets outside project sources')
-            files[relative.as_posix()] = base64.b64encode(blob).decode()
+    count = 0
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz', compresslevel=6) as archive:
+        for file in sorted(directory.rglob('*')):
+            relative = file.relative_to(directory)
+            if any(part in _EXCLUDED_DIRS for part in relative.parts):
+                continue
+            if file.is_symlink():
+                raise ValueError(f'Symlinks are not allowed in submitted sources: {relative}')
+            if not file.is_file():
+                continue
+            size = file.stat().st_size
+            suffix = file.suffix.lower()
+            if suffix in _WEIGHT_SUFFIXES or (suffix == '.bin' and size > 2 * 1024 * 1024):
+                raise ValueError(
+                    f'Model weight/checkpoint files are not allowed in source snapshots ({relative}); '
+                    'store weights in models_store or NAS'
+                )
+            if size > MAX_SOURCE_FILE_BYTES:
+                raise ValueError(f'Individual file exceeds 32 MiB ({relative}); keep datasets/models outside project sources')
+            total += size
+            count += 1
+            if count > 4000:
+                raise ValueError('Source snapshot contains too many files (>4000)')
+            if total > MAX_SOURCE_TOTAL_BYTES:
+                raise ValueError('Source snapshot exceeds 64 MiB uncompressed; keep datasets outside project sources')
+            info = tarfile.TarInfo(name=relative.as_posix())
+            info.size = size
+            info.mode = 0o444
+            with file.open('rb') as stream:
+                archive.addfile(info, stream)
     return {
         'project': directory.name,
         'version': version,
-        'files': files,
+        'archive_tar_gz': base64.b64encode(buf.getvalue()).decode('ascii'),
         'config': Path(config_file).expanduser().read_text(encoding='utf-8'),
     }
 

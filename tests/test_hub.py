@@ -710,3 +710,44 @@ class CentralHubTests(unittest.TestCase):
         # Admin CAN toggle yield_to_normal on any user's search.
         admin_pol = admin.node_tune_policy("gpu-node-b", other_tune["run_id"], True)
         self.assertTrue(admin_pol["yield_to_normal"])
+
+    def test_gpu_zero_utilization_stall_detector_flags_after_threshold_and_clears(self):
+        store = HubStore(Path(self.temp.name) / "hub-stall")
+        self.addCleanup(store.close)
+        svc = HubService(store, stall_threshold_seconds=0.05)
+        svc.register_node(None, api_url=self.node_a["url"], token=self.node_a["token"])
+
+        stalled_snap = {
+            "acceleratorBackend": "cuda",
+            "gpus": [{"index": 0, "name": "RTX 4090", "utilization": 0.0, "usedMemory": 12.0, "totalMemory": 24.0}],
+            "processes": [{"gpuIndex": 0, "pid": 4444, "username": "bob", "usedMemory": 12.0}],
+        }
+        active_snap = {
+            "acceleratorBackend": "cuda",
+            "gpus": [{"index": 0, "name": "RTX 4090", "utilization": 85.0, "usedMemory": 12.0, "totalMemory": 24.0}],
+            "processes": [{"gpuIndex": 0, "pid": 4444, "username": "bob", "usedMemory": 12.0}],
+        }
+
+        with mock.patch("rexp.server.http_api.resource_snapshot", return_value=stalled_snap):
+            first = svc.cluster_overview(force_refresh=True)
+            self.assertFalse(first["nodes"][0]["resources"]["gpus"][0]["stalled"])
+            time.sleep(0.08)
+            # Clear NodeApi's 2s resource cache so fresh poll runs cleanly.
+            second = svc.cluster_overview(force_refresh=True)
+            gpu0 = second["nodes"][0]["resources"]["gpus"][0]
+            self.assertTrue(gpu0["stalled"])
+            self.assertGreaterEqual(gpu0["zeroUtilSeconds"], 0.05)
+
+        # Once utilization rises > 0%, stall flag immediately clears.
+        orig_dispatch = http_api.NodeApi.dispatch
+
+        def active_dispatch(node_self, method, pathname, query, body):
+            if pathname == "/api/v1/resources":
+                return active_snap
+            return orig_dispatch(node_self, method, pathname, query, body)
+
+        with mock.patch.object(http_api.NodeApi, "dispatch", active_dispatch):
+            third = svc.cluster_overview(force_refresh=True)
+            gpu0_after = third["nodes"][0]["resources"]["gpus"][0]
+            self.assertFalse(gpu0_after["stalled"])
+            self.assertEqual(gpu0_after["zeroUtilSeconds"], 0)

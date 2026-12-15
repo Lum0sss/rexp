@@ -80,7 +80,9 @@ class NodeApi:
             finally:
                 store.close()
         if pathname == '/api/v1/resources' and method == 'GET':
-            return self.cached('resources', 2, resource_snapshot)
+            snap = self.cached('resources', 2, resource_snapshot)
+            storage = self.cached('disk_usage', 15, lambda: lab.storage_info(paths, include_user_usage=True))
+            return {**snap, 'storage': storage}
         if pathname == '/api/v1/assets' and method == 'GET':
             return {
                 'models': services.list_models(paths),
@@ -213,7 +215,7 @@ def make_server(paths, host='127.0.0.1', port=8787, *, scheduler_controller=None
                 body = {}
                 if self.command == 'POST':
                     size = int(self.headers.get('Content-Length','0'))
-                    max_size = 24 * 1024 * 1024 if unquote(parsed.path) == '/api/v1/submit' else 32768
+                    max_size = 80 * 1024 * 1024 if unquote(parsed.path) == '/api/v1/submit' else 32768
                     if self.headers.get('Transfer-Encoding') or not 0 <= size <= max_size:
                         raise ValueError('Invalid request size')
                     body = json.loads(self.rfile.read(size) or b'{}')

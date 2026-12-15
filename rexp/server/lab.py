@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import socketserver
 import stat
 import struct
 from subprocess import TimeoutExpired
+import tarfile
 import threading
 import uuid
 
@@ -330,6 +332,73 @@ def worker_call(paths, uid, value, peer_pid=None):
         store.close()
 
 
+def _decode_submitted_sources(value: dict) -> dict[str, bytes]:
+    from rexp.server.lab_client import MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TOTAL_BYTES, _WEIGHT_SUFFIXES
+
+    def _validate_rel(name: str) -> Path:
+        relative = Path(name)
+        if (
+            not name
+            or relative.as_posix() != name
+            or relative.is_absolute()
+            or any(p in ('.', '..') for p in relative.parts)
+            or '\\' in name
+            or '\0' in name
+        ):
+            raise ValueError('Invalid source path')
+        suffix = relative.suffix.lower()
+        if suffix in _WEIGHT_SUFFIXES:
+            raise ValueError(f'Model weight/checkpoint files are not allowed in source snapshots ({name})')
+        return relative
+
+    decoded: dict[str, bytes] = {}
+    total = 0
+
+    if value.get('archive_tar_gz'):
+        raw_archive = base64.b64decode(value['archive_tar_gz'], validate=True)
+        if len(raw_archive) > MAX_SOURCE_TOTAL_BYTES:
+            raise ValueError('Compressed source archive is too large')
+        with tarfile.open(fileobj=io.BytesIO(raw_archive), mode='r:gz') as archive:
+            for member in archive.getmembers():
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise ValueError(f'Symlinks and special files are not allowed in source archives: {member.name}')
+                norm_name = member.name.lstrip('./')
+                rel = _validate_rel(norm_name)
+                if rel.suffix.lower() == '.bin' and member.size > 2 * 1024 * 1024:
+                    raise ValueError(f'Binary weight file is not allowed in source snapshots ({norm_name})')
+                if member.size > MAX_SOURCE_FILE_BYTES:
+                    raise ValueError(f'Individual source exceeds 32 MiB: {norm_name}')
+                total += member.size
+                if len(decoded) >= 4000 or total > MAX_SOURCE_TOTAL_BYTES:
+                    raise ValueError('Source snapshot exceeds 64 MiB or 4000 files')
+                extracted = archive.extractfile(member)
+                blob = extracted.read(MAX_SOURCE_FILE_BYTES + 1) if extracted else b''
+                if len(blob) != member.size:
+                    raise ValueError('Corrupt tar archive entry size')
+                decoded[norm_name] = blob
+    else:
+        files = value.get('files', {})
+        if not isinstance(files, dict) or len(files) > 4000:
+            raise ValueError('Invalid source snapshot')
+        for name, content in files.items():
+            rel = _validate_rel(name)
+            blob = base64.b64decode(content, validate=True)
+            if rel.suffix.lower() == '.bin' and len(blob) > 2 * 1024 * 1024:
+                raise ValueError(f'Binary weight file is not allowed in source snapshots ({name})')
+            if len(blob) > MAX_SOURCE_FILE_BYTES:
+                raise ValueError('Individual source exceeds 32 MiB')
+            total += len(blob)
+            if total > MAX_SOURCE_TOTAL_BYTES:
+                raise ValueError('Source snapshot is too large (max 64 MiB)')
+            decoded[name] = blob
+
+    if any(any(other.startswith(name + '/') for other in decoded) for name in decoded):
+        raise ValueError('Source file/directory collision')
+    return decoded
+
+
 def submit_sources(paths, uid, value):
     import pwd
     from rexp.core.schemas import ExperimentConfig
@@ -346,24 +415,9 @@ def submit_sources(paths, uid, value):
     owner = environment_owner(paths, cfg.environment or 'default')
     if owner is not None and owner != uid:
         raise PermissionError('This environment belongs to another member')
-    files = value.get('files', {})
-    if not isinstance(files, dict) or len(files) > 2000:
-        raise ValueError('Invalid source snapshot')
-    if ('experiment/trainable.py' if cfg.tune else 'experiment/experiment.py') not in files:
+    decoded = _decode_submitted_sources(value)
+    if ('experiment/trainable.py' if cfg.tune else 'experiment/experiment.py') not in decoded:
         raise ValueError('Missing experiment entry')
-    decoded, total = {}, 0
-    for name, content in files.items():
-        relative = Path(name)
-        if not name or relative.as_posix()!=name or relative.is_absolute() or any(p in ('.', '..') for p in relative.parts) or '\\' in name or '\0' in name:
-            raise ValueError('Invalid source path')
-        blob = base64.b64decode(content, validate=True)
-        if len(blob)>8*1024*1024: raise ValueError('Individual source exceeds 8 MiB')
-        total += len(blob)
-        if total > 16 * 1024 * 1024:
-            raise ValueError('Source snapshot is too large')
-        decoded[name] = blob
-    if any(any(other.startswith(name+'/') for other in decoded) for name in decoded):
-        raise ValueError('Source file/directory collision')
     with control_lock(paths):
         store = StateStore(paths)
         try:
@@ -400,19 +454,86 @@ def submit_sources(paths, uid, value):
             store.close()
 
 
-def storage_info(paths: Paths) -> dict:
+def _disk_stats(target: Path, min_free_gb: float = 0.0) -> dict | None:
+    try:
+        target_check = target if target.exists() else target.parent
+        usage = shutil.disk_usage(target_check)
+    except OSError:
+        return None
+    total_gb = round(usage.total / (1024 ** 3), 2)
+    used_gb = round(usage.used / (1024 ** 3), 2)
+    free_gb = round(usage.free / (1024 ** 3), 2)
+    used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+    return {
+        'total_gb': total_gb,
+        'used_gb': used_gb,
+        'free_gb': free_gb,
+        'used_percent': used_pct,
+        'min_free_gb': min_free_gb,
+        'low_space': bool(min_free_gb > 0 and free_gb < min_free_gb),
+    }
+
+
+def _user_runs_usage(runs_dir: Path) -> list[dict]:
+    if not runs_dir.is_dir():
+        return []
+    result = []
+    try:
+        children = sorted(d for d in runs_dir.iterdir() if d.is_dir() and not d.is_symlink())
+    except OSError:
+        return []
+    for child in children:
+        # Per-user directories contain <project>/<version>/run_XXX; skip legacy project dirs cleanly or label them.
+        total_bytes = 0
+        run_count = 0
+        for root_dir, dirs, filenames in os.walk(child, followlinks=False):
+            p = Path(root_dir)
+            if p.name.startswith('run_') and p.parent != runs_dir:
+                run_count += 1
+            for fname in filenames:
+                fpath = p / fname
+                try:
+                    st = fpath.lstat()
+                    if stat.S_ISREG(st.st_mode):
+                        total_bytes += st.st_size
+                except OSError:
+                    continue
+        if total_bytes > 0 or run_count > 0:
+            result.append({
+                'owner': child.name,
+                'bytes': total_bytes,
+                'used_gb': round(total_bytes / (1024 ** 3), 3),
+                'runs': run_count,
+            })
+    result.sort(key=lambda item: item['bytes'], reverse=True)
+    return result
+
+
+def storage_info(paths: Paths, *, include_user_usage: bool = False) -> dict:
     from rexp.core.config import load_nodes_config
 
     cfg = load_nodes_config(paths)
-    return {
+    min_free = float(getattr(cfg, 'min_free_disk_gb', 5.0) or 0.0)
+    shared = []
+    for name, path in sorted(cfg.shared_roots.items()):
+        p = Path(path)
+        exists = p.is_dir()
+        shared.append({
+            'name': name,
+            'path': path,
+            'exists': exists,
+            'disk': _disk_stats(p) if exists else None,
+        })
+    info = {
         'local_root': str(paths.root),
         'models_dir': str(paths.models_dir()),
         'datasets_dir': str(paths.datasets_dir()),
-        'shared_roots': [
-            {'name': name, 'path': path, 'exists': Path(path).is_dir()}
-            for name, path in sorted(cfg.shared_roots.items())
-        ],
+        'disk': _disk_stats(paths.root, min_free_gb=min_free),
+        'shared_roots': shared,
     }
+    if include_user_usage:
+        info['user_usage'] = _user_runs_usage(paths.runs_dir())
+    return info
 
 
 def environments_summary(paths: Paths) -> list[dict]:
@@ -568,8 +689,8 @@ def start_broker(paths):
                 try:peer_pid=struct.unpack('i',self.connection.getsockopt(0,2,4))[0]  # macOS LOCAL_PEERPID
                 except OSError:peer_pid=None
             try:
-                raw = self.rfile.readline(24 * 1024 * 1024 + 1)
-                if not raw.endswith(b'\n') or len(raw) > 24 * 1024 * 1024:
+                raw = self.rfile.readline(80 * 1024 * 1024 + 1)
+                if not raw.endswith(b'\n') or len(raw) > 80 * 1024 * 1024:
                     raise ValueError('Invalid or oversized request')
                 result = {'ok': True, 'data': local_call(paths, uid, json.loads(raw), peer_pid)}
             except Exception as exc:

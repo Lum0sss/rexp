@@ -12,6 +12,7 @@ from rexp.hub.store import HubStore, verify_password
 
 ADMIN_SESSION_TTL_SECONDS = 1800.0   # 30 minutes; never auto-extended by polling
 MEMBER_SESSION_TTL_SECONDS = 86400.0  # 24 hours
+GPU_STALL_THRESHOLD_SECONDS = 1800.0  # 30 minutes of continuous 0% utilization while occupied
 
 _MEMBER_ALLOWED_ACTIONS = {"pause", "resume", "cancel", "clean", "retry", "evaluate", "analyze"}
 _ADMIN_ONLY_ACTIONS = {"priority", "expedite"}
@@ -33,15 +34,18 @@ class HubService:
         member_ttl_seconds: float = MEMBER_SESSION_TTL_SECONDS,
         verify_tls: bool = True,
         poll_interval_seconds: float = 5.0,
+        stall_threshold_seconds: float = GPU_STALL_THRESHOLD_SECONDS,
     ):
         self.store = store
         self.admin_ttl_seconds = float(admin_ttl_seconds)
         self.member_ttl_seconds = float(member_ttl_seconds)
         self.verify_tls = verify_tls
         self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
+        self.stall_threshold_seconds = max(0.01, float(stall_threshold_seconds))
         self._cache_lock = threading.Lock()
         self._cached_overview: dict | None = None
         self._cached_at: float = 0.0
+        self._zero_util_since: dict[tuple[str, int], tuple[str, float]] = {}
         self._poller_stop = threading.Event()
         self._poller_thread: threading.Thread | None = None
 
@@ -410,13 +414,55 @@ class HubService:
                                 "description": run.get("description"),
                             }
                 if isinstance(resources, dict) and isinstance(resources.get("gpus"), list):
-                    resources = {
-                        **resources,
-                        "gpus": [
-                            {**g, "activeRun": gpu_runs.get(g.get("index"))}
-                            for g in resources["gpus"]
-                        ],
-                    }
+                    procs = resources.get("processes") or []
+                    procs_by_gpu: dict[int, list[dict]] = {}
+                    for p in procs:
+                        g_idx = p.get("gpuIndex")
+                        if isinstance(g_idx, int):
+                            procs_by_gpu.setdefault(g_idx, []).append(p)
+                    now_mono = time.monotonic()
+                    enriched_gpus = []
+                    active_keys = set()
+                    for g in resources["gpus"]:
+                        idx = g.get("index")
+                        active_run = gpu_runs.get(idx)
+                        card_procs = procs_by_gpu.get(idx, [])
+                        used_mem = g.get("usedMemory")
+                        occupied = bool(active_run) or bool(card_procs) or (used_mem is not None and used_mem * 1024 >= 512.0)
+                        util = g.get("utilization")
+                        holder_tag = (
+                            f"run:{active_run['run_id']}"
+                            if active_run
+                            else (f"ext:{','.join(str(p.get('pid')) for p in card_procs)}" if card_procs else "vram")
+                        )
+                        key = (node["node_id"], idx)
+                        idle_secs = 0.0
+                        stalled = False
+                        if isinstance(idx, int) and occupied and util is not None and float(util) <= 0.0:
+                            active_keys.add(key)
+                            with self._cache_lock:
+                                prev = self._zero_util_since.get(key)
+                                if prev and prev[0] == holder_tag:
+                                    since = prev[1]
+                                else:
+                                    since = now_mono
+                                    self._zero_util_since[key] = (holder_tag, since)
+                            idle_secs = max(0.0, now_mono - since)
+                            stalled = idle_secs >= self.stall_threshold_seconds
+                        elif isinstance(idx, int):
+                            with self._cache_lock:
+                                self._zero_util_since.pop(key, None)
+                        enriched_gpus.append({
+                            **g,
+                            "activeRun": active_run,
+                            "zeroUtilSeconds": round(idle_secs, 1) if idle_secs > 0 else 0,
+                            "stalled": stalled,
+                        })
+                    with self._cache_lock:
+                        for k in [k for k in self._zero_util_since if k[0] == node["node_id"] and k not in active_keys]:
+                            self._zero_util_since.pop(k, None)
+                    resources = {**resources, "gpus": enriched_gpus}
+            merged_storage = (resources.get("storage") if isinstance(resources, dict) else None) or info.get("storage")
             self.store.record_node_health(node["node_id"], info=info)
             return {
                 **base,
@@ -424,7 +470,7 @@ class HubService:
                 "info": info,
                 "scheduler": status_data.get("scheduler"),
                 "runs_by_status": status_data.get("runs_by_status"),
-                "storage": info.get("storage"),
+                "storage": merged_storage,
                 "resources": resources,
                 "active_runs_count": len(active_runs),
                 "error": None,
