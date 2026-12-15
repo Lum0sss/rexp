@@ -65,23 +65,32 @@ def _send_email(cfg: dict, title: str, body: str, smtp_cfg: dict | None) -> dict
     use_ssl = bool(smtp_cfg.get("use_ssl", True))
     username = str(smtp_cfg["username"]).strip()
     password = str(smtp_cfg["password"])
-    sender = str(smtp_cfg.get("from_email") or username).strip()
+    raw_from = str(smtp_cfg.get("from_email") or "").strip()
+    if raw_from and "@" in raw_from:
+        envelope_from = raw_from
+        header_from = raw_from
+    elif raw_from:
+        envelope_from = username
+        header_from = f"{raw_from} <{username}>"
+    else:
+        envelope_from = username
+        header_from = username
 
     msg = EmailMessage()
     msg["Subject"] = title
-    msg["From"] = sender
+    msg["From"] = header_from
     msg["To"] = to_email
     msg.set_content(body)
 
     if use_ssl:
         with smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) as client:
             client.login(username, password)
-            client.send_message(msg)
+            client.send_message(msg, from_addr=envelope_from, to_addrs=[to_email])
     else:
         with smtplib.SMTP(host, port, timeout=12) as client:
             client.starttls(context=ssl.create_default_context())
             client.login(username, password)
-            client.send_message(msg)
+            client.send_message(msg, from_addr=envelope_from, to_addrs=[to_email])
     return {"delivered_to": to_email}
 
 
