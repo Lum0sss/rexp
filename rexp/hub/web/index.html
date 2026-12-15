@@ -1902,12 +1902,6 @@
         { id: 'server_url', ph: 'https://api.day.app', def: 'https://api.day.app' },
         { id: 'device_key', ph: '设备密钥', type: 'password' }
       ]},
-      { key: 'qq_onebot', name: 'QQ 机器人 (OneBot v11)', hint: '兼容 NapCat / Lagrange / LLOneBot', fields: [
-        { id: 'api_url', ph: 'OneBot HTTP 地址 (如 http://127.0.0.1:3000)' },
-        { id: 'target_type', ph: 'private 或 group', def: 'private', narrow: true },
-        { id: 'target_id', ph: '目标 QQ 号 / 群号', narrow: true },
-        { id: 'access_token', ph: 'Access Token (可选)', type: 'password' }
-      ]},
       { key: 'dingtalk', name: '钉钉机器人', hint: '自定义机器人 Webhook', fields: [
         { id: 'webhook_url', ph: 'Webhook 地址' },
         { id: 'secret', ph: '加签密钥 (可选)', type: 'password' }

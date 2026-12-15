@@ -3,7 +3,6 @@
 Supports domestic-friendly channels:
   - email (shared Hub SMTP + per-user recipient address)
   - bark (iOS Bark server + device key)
-  - qq_onebot (OneBot v11 HTTP API: NapCat / Lagrange / LLOneBot)
   - dingtalk (DingTalk robot webhook + optional HMAC-SHA256 secret)
   - feishu (Feishu/Lark robot webhook + optional HMAC-SHA256 secret)
   - wecom (WeCom/企业微信 robot webhook)
@@ -26,7 +25,6 @@ from urllib.request import Request, urlopen
 SUPPORTED_CHANNELS = (
     "email",
     "bark",
-    "qq_onebot",
     "dingtalk",
     "feishu",
     "wecom",
@@ -105,29 +103,6 @@ def _send_bark(cfg: dict, title: str, body: str) -> dict:
     return res
 
 
-def _send_qq_onebot(cfg: dict, title: str, body: str) -> dict:
-    api_url = str(cfg.get("api_url") or "").strip().rstrip("/")
-    target_type = str(cfg.get("target_type") or "private").strip()
-    target_id = str(cfg.get("target_id") or "").strip()
-    access_token = str(cfg.get("access_token") or "").strip()
-    if not api_url.startswith(("http://", "https://")):
-        raise ValueError("OneBot API URL must start with http:// or https://")
-    if not target_id.isdigit():
-        raise ValueError("QQ target_id (QQ number or group ID) must be numeric")
-    headers = {"Authorization": f"Bearer {access_token}"} if access_token else {}
-    message = f"{title}\n{body}"
-    if target_type == "group":
-        endpoint = f"{api_url}/send_group_msg"
-        payload = {"group_id": int(target_id), "message": message}
-    else:
-        endpoint = f"{api_url}/send_private_msg"
-        payload = {"user_id": int(target_id), "message": message}
-    res = _post_json(endpoint, payload, headers=headers)
-    if isinstance(res, dict) and res.get("status") == "failed":
-        raise RuntimeError(f"OneBot error: {res.get('wording') or res.get('msg') or res}")
-    return res
-
-
 def _send_dingtalk(cfg: dict, title: str, body: str) -> dict:
     url = str(cfg.get("webhook_url") or "").strip()
     secret = str(cfg.get("secret") or "").strip()
@@ -187,8 +162,6 @@ def send_channel(channel: str, cfg: dict, title: str, body: str, *, smtp_cfg: di
         return _send_email(cfg, title, body, smtp_cfg)
     if channel == "bark":
         return _send_bark(cfg, title, body)
-    if channel == "qq_onebot":
-        return _send_qq_onebot(cfg, title, body)
     if channel == "dingtalk":
         return _send_dingtalk(cfg, title, body)
     if channel == "feishu":
