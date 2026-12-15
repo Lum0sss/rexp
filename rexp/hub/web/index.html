@@ -976,6 +976,7 @@
                   ${esc(n.node_id)}
                   <span class="badge ${n.online ? 'b-green' : 'b-red'}">${n.online ? '在线' : '离线'}</span>
                   ${n.online ? statusBadge(sched.status) : ''}
+                  ${n.online && n.info?.platform_version ? `<span class="badge ${n.info.api_version && n.info.api_version !== 1 ? 'b-amber' : 'b-slate'} mono">v${esc(n.info.platform_version)}</span>` : ''}
                   ${gpus.length ? `<span class="muted mono" style="font-weight:400;">${gpus.length} 卡</span>` : ''}
                   ${n.online ? diskBadge : ''}
                 </h3>

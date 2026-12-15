@@ -78,3 +78,11 @@
 ### 当前验证状态
 - 已有本地 HTTP 鉴权、角色/归属、源码快照、worker capability、分页、多卡留位与优先运行让位测试（`tests/test_lab_api.py`、`tests/test_lab_resources.py`）。
 - 尚未在真实 Linux 多卡服务器上完成多 UID、GPU 访问组、跨账号 Ray 进程与外部野进程占卡的真机验收（列入 Phase 1 验收项）。
+
+### 三端兼容契约与安全更新规范
+- **一包三用，低耦合迭代**：Hub（`rexp hub serve`）、Node（`rexp node serve`）与用户端（`rexp hub mcp` / Skill）共用同一个 `rexp` 包，但更新频率解耦：Hub Web UI 与通知可随时迭代，不要求 Node 或用户端同步升级。
+- **`/api/v1` 只增不减**：HTTP API 仅允许新增可选字段或路由，不得删除/重命名旧字段；Hub 对旧版 Node 缺失字段一律安全兜底，并在 Web UI 节点卡片展示各节点 `platform_version`（仅 `api_version` 不兼容时标黄提示）。
+- **三端安全更新方式**：
+  - **Hub**：随时升级并重启（1~2 秒），不影响任何在跑实验，SQLite 自动平滑建表/迁移。
+  - **Node**：优先在 Hub 将节点置为「维护模式」等待在跑实验自然结束再升级；紧急更新时通过「停止调度器」触发安全 Checkpoint 暂停，升级重启后自动续跑。
+  - **用户端 & 降级**：旧版 Skill 与 MCP 继续兼容新版 Hub；若 Hub 宕机，Agent 直接通过 SSH / 通用 SSH MCP 连接目标节点执行本地 `rexp` CLI 即可。

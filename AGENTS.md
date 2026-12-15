@@ -17,6 +17,7 @@
 - 所有运行产物只进 `PLATFORM_ROOT/runs/...`，禁止写入代码仓库或 research/ 项目目录。
 - 平台核心不得绑定具体模型/研究方向（LLaDA/Dream 只是 Model Adapter）。
 - 新能力优先放在项目内扩展或独立适配器；确需改 Core 时按上述文档同步规则执行。
+- Hub / Node / 用户端三端解耦：`/api/v1` 接口保持向后兼容（只增不减、缺省兜底），确保 Hub 频繁迭代时不破坏旧版 Node 与旧版用户 Skill/MCP。
 
 ## 发布与远程验收
 
