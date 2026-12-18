@@ -253,6 +253,15 @@ def serve(paths, host, port, *, cert=None, key=None, allow_http=False, start_sch
         context.load_cert_chain(cert,key)
         server.socket = context.wrap_socket(server.socket, server_side=True)
     broker = lab.start_broker(paths)
+    lab.cleanup_tmp_dir(paths)
+    _stop_tmp_gc = threading.Event()
+    def _tmp_gc_loop():
+        while not _stop_tmp_gc.wait(6 * 3600):
+            try:
+                lab.cleanup_tmp_dir(paths)
+            except Exception:
+                pass
+    threading.Thread(target=_tmp_gc_loop, daemon=True).start()
     if start_scheduler:
         controller.start()
     if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGTERM'):
@@ -264,6 +273,7 @@ def serve(paths, host, port, *, cert=None, key=None, allow_http=False, start_sch
     except KeyboardInterrupt:
         pass
     finally:
+        _stop_tmp_gc.set()
         controller.shutdown()
         server.server_close()
         broker.shutdown(); broker.server_close()

@@ -56,6 +56,39 @@ def _atomic_write_json(path: Path, payload: dict, mode: int = 0o600) -> None:
     temporary.replace(path)
 
 
+_TMP_README = (
+    "# REXP Temporary Staging Directory (PLATFORM_ROOT/tmp)\n"
+    "# All files and subdirectories here are strictly temporary.\n"
+    "# Entries older than 7 days (by mtime) are automatically deleted by the node service.\n"
+    "# Do NOT store important code, datasets, models, or experiment results here.\n"
+)
+
+
+def cleanup_tmp_dir(paths, *, max_age_seconds: float = 7 * 86400) -> list[str]:
+    """Ensure PLATFORM_ROOT/tmp exists with a README and remove entries older than max_age_seconds."""
+    import shutil
+    tmp = paths.tmp_dir()
+    tmp.mkdir(parents=True, exist_ok=True)
+    readme = tmp / "README.txt"
+    if not readme.exists():
+        readme.write_text(_TMP_README, encoding="utf-8")
+    cutoff = time.time() - max_age_seconds
+    removed: list[str] = []
+    for entry in tmp.iterdir():
+        if entry.name == "README.txt":
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed.append(entry.name)
+        except OSError:
+            pass
+    return removed
+
+
 def settings(paths):
     file = paths.internal_dir() / 'lab-control.json'
     return json.loads(file.read_text()) if file.exists() else None
@@ -83,6 +116,8 @@ def initialize(paths, socket_path, *, multi_user=False):
         paths.runs_dir().chmod(0o755)
         paths.config_dir().chmod(0o755)
         paths.cache_dir().chmod(0o755)
+        paths.tmp_dir().mkdir(parents=True, exist_ok=True)
+        paths.tmp_dir().chmod(0o1777)
         paths.internal_dir().chmod(0o700)
         # Runners read the timezone/node metadata, never the private API token.
         paths.platform_config().chmod(0o644)

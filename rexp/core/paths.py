@@ -34,6 +34,9 @@ class Paths:
     def cache_dir(self) -> Path:
         return self.root / "cache"
 
+    def tmp_dir(self) -> Path:
+        return self.root / "tmp"
+
     def config_dir(self) -> Path:
         return self.root / "configs"
 
@@ -116,6 +119,7 @@ class Paths:
             self.models_dir(),
             self.datasets_dir(),
             self.cache_dir(),
+            self.tmp_dir(),
             self.config_dir(),
             self.internal_dir(),
         ):
