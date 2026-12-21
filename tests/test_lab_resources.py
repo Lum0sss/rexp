@@ -99,3 +99,27 @@ class LabResourceTests(unittest.TestCase):
         self.assertEqual(snap['processes'][0]['username'], 'carol')
         self.assertEqual(snap['processes'][0]['gpuIndex'], 0)
         self.assertEqual(snap['processes'][0]['usedMemory'], 10.0)
+
+    def test_cleanup_tmp_dir_retains_fresh_files_and_deletes_older_than_7_days(self):
+        import os
+        import tempfile
+        import time
+        from rexp.core.paths import Paths
+        from rexp.server.lab import cleanup_tmp_dir
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = Paths(tmpdir)
+            tdir = paths.tmp_dir()
+            tdir.mkdir(parents=True, exist_ok=True)
+            fresh = tdir / "fresh.tar.gz"
+            stale = tdir / "stale.tar.gz"
+            fresh.write_bytes(b"new")
+            stale.write_bytes(b"old")
+            old_ts = time.time() - 8 * 86400
+            os.utime(stale, (old_ts, old_ts))
+
+            removed = cleanup_tmp_dir(paths)
+            self.assertEqual(removed, ["stale.tar.gz"])
+            self.assertTrue(fresh.exists())
+            self.assertFalse(stale.exists())
+            self.assertTrue((tdir / "README.txt").exists())

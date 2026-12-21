@@ -16,6 +16,7 @@ import struct
 from subprocess import TimeoutExpired
 import tarfile
 import threading
+import time
 import uuid
 
 from rexp.core.config import load_platform_config

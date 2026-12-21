@@ -238,11 +238,11 @@ scheme="http"
 probe_host="$host"
 [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
 
-"$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${scheme}://${probe_host}:${port}/api/v1/info" "$node_id" <<'PY'
+if ! "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${scheme}://${probe_host}:${port}/api/v1/info" "$node_id" "$service" <<'PY'
 import json, ssl, sys, time
 from urllib.request import Request, urlopen
 
-reg_path, url, expected_node_id = sys.argv[1], sys.argv[2], sys.argv[3]
+reg_path, url, expected_node_id, svc_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 reg = json.load(open(reg_path))
 ctx = ssl._create_unverified_context() if url.startswith("https://") else None
 for _ in range(40):
@@ -261,8 +261,12 @@ for _ in range(40):
     except Exception:
         time.sleep(0.25)
 else:
-    raise SystemExit("Node daemon did not become healthy; check journalctl -u " + expected_node_id)
+    raise SystemExit("Node daemon did not become healthy; check: sudo journalctl -u " + svc_name)
 PY
+then
+  journalctl -u "$service" -n 25 --no-pager >&2 || true
+  exit 1
+fi
 
 echo ""
 if [[ -n "$join_url" ]]; then
