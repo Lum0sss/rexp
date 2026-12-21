@@ -247,8 +247,9 @@ from urllib.request import Request, urlopen
 import time
 
 candidates = [
-    "https://pypi.tuna.tsinghua.edu.cn/simple/",
     "https://mirrors.aliyun.com/pypi/simple/",
+    "https://repo.huaweicloud.com/repository/pypi/simple/",
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
     "https://pypi.org/simple/",
 ]
 best_url, best_dt = "", 999.0
