@@ -12,7 +12,7 @@
    ```bash
    sudo bash tools/lab-node/install-lab-node.sh \
      --node-id gpu-server-02 \
-     --host 10.0.0.12 --port 8787 --allow-http
+     --host 10.0.0.12 --allow-http
    ```
    - 跨公网或非受控网络请使用 `--tls-cert ... --tls-key ...` 替代 `--allow-http`；
    - 默认不自动开启开机自启，也不自动拉起调度器；如需启用可显式加 `--enable-boot` / `--start-scheduler`；

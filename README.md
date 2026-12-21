@@ -104,7 +104,7 @@ rexp hub serve --dir ~/.rexp-hub --host 0.0.0.0 --port 8800 --allow-http
 ```bash
 sudo bash tools/lab-node/install-lab-node.sh \
   --node-id gpu-server-01 \
-  --host <NODE_IP> --port 8787 --allow-http \
+  --host <NODE_IP> --allow-http \
   --join http://<HUB_IP>:8800 \
   --join-token <一次性接入码>
 ```

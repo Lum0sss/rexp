@@ -397,7 +397,7 @@ class HubService:
         ttl_seconds: float = 900.0,
         node_id_hint: str | None = None,
         node_host: str | None = None,
-        node_port: int = 8787,
+        node_port: int | None = None,
         description: str = "",
     ) -> dict:
         if session is not None:
@@ -410,8 +410,8 @@ class HubService:
         clean_host = (node_host or "").strip()
         if clean_host and any(ch in clean_host for ch in (" ", "\t", "\n", ";", "&", "|", "`", "$", "<", ">", '"', "'")):
             raise HubError(400, "Invalid node_host format")
-        port_num = int(node_port or 8787)
-        if not (1 <= port_num <= 65535):
+        port_num = int(node_port) if node_port is not None else None
+        if port_num is not None and not (1 <= port_num <= 65535):
             raise HubError(400, "node_port must be between 1 and 65535")
         record = self.store.create_join_token(
             created_by=actor,
@@ -421,11 +421,12 @@ class HubService:
         )
         resolved_hub = (hub_url or "http://<HUB_HOST>:8800").rstrip("/")
         host_arg = clean_host or "<NODE_IP>"
+        port_flag = f" --port {port_num}" if port_num is not None else ""
         cmd_parts = [
             "sudo bash tools/lab-node/install-lab-node.sh",
             f"--join {resolved_hub}",
             f"--join-token {record['join_token']}",
-            f"--host {host_arg} --port {port_num} --allow-http",
+            f"--host {host_arg}{port_flag} --allow-http",
         ]
         if node_id_hint:
             cmd_parts.append(f"--node-id {node_id_hint}")
@@ -440,7 +441,7 @@ class HubService:
             detail={"ttl_seconds": record["ttl_seconds"], "node_host": clean_host or None, "node_port": port_num},
         )
         step2 = (
-            "2. 直接复制下方完整命令，在新服务器仓库根目录下执行（节点 IP 与端口已自动填入，无需手动修改）。"
+            "2. 直接复制下方完整命令，在新服务器仓库根目录下执行（端口将自动分配并回报给 Hub，无需手动修改）。"
             if clean_host
             else "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP 后，在仓库根目录下执行。"
         )

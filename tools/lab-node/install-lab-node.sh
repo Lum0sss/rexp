@@ -10,7 +10,7 @@ runtime="/opt/rexp-lab"
 data="/srv/rexp-lab"
 service="rexp-lab-node"
 host="127.0.0.1"
-port="8787"
+port="auto"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_candidate="$(cd -- "${script_dir}/../.." 2>/dev/null && pwd || true)"
 if [[ -n "$repo_candidate" && -f "${repo_candidate}/pyproject.toml" && -d "${repo_candidate}/rexp" ]]; then
@@ -38,7 +38,7 @@ Options:
   --runtime DIR               Root-owned runtime venv dir (default: /opt/rexp-lab)
   --service NAME              systemd service name (default: rexp-lab-node)
   --host ADDR                 API bind address (default: 127.0.0.1)
-  --port PORT                 API bind port (default: 8787)
+  --port PORT                 API bind port (default: auto, prefers 8787)
   --tls-cert PATH             TLS certificate for non-loopback binding
   --tls-key PATH              TLS private key for non-loopback binding
   --allow-http                Allow plain HTTP on a trusted private LAN
@@ -92,14 +92,34 @@ for target in "$runtime" "$data" "$unit" "$run_dir"; do
   fi
 done
 
-if command -v ss >/dev/null 2>&1 && ss -Hltn "sport = :$port" | read -r _; then
-  echo "Port $port is already in use (no changes made)." >&2
-  exit 1
-fi
-
 for cmd in /usr/bin/python3 /usr/bin/systemctl; do
   [[ -x "$cmd" ]] || { echo "Missing prerequisite: $cmd" >&2; exit 1; }
 done
+
+if [[ "$port" == "auto" ]]; then
+  port="$(/usr/bin/python3 - "$host" <<'PY'
+import socket, sys
+bind_host = sys.argv[1]
+if bind_host in ("", "localhost"):
+    bind_host = "127.0.0.1"
+for candidate in [*range(8787, 8800), 0]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((bind_host, candidate))
+        chosen = s.getsockname()[1]
+        s.close()
+        print(chosen)
+        sys.exit(0)
+    except OSError:
+        s.close()
+raise SystemExit("Unable to allocate a free TCP port on " + bind_host)
+PY
+)"
+  echo "Auto-selected node API port: ${port}"
+elif command -v ss >/dev/null 2>&1 && ss -Hltn "sport = :$port" | read -r _; then
+  echo "Port $port is already in use (no changes made)." >&2
+  exit 1
+fi
 
 find_uv() {
   if command -v uv >/dev/null 2>&1; then

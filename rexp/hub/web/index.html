@@ -550,14 +550,10 @@
           <div class="card-header"><h2 class="card-title">接入新算力服务器（一次性 Join Token）</h2></div>
           <p class="muted" style="margin-top:0;">签发 15 分钟有效、用完即废的接入码。在新服务器执行生成的一行命令后，节点会自动完成安装并主动向 Hub 回调注册。</p>
           <form id="join-form">
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;align-items:end;">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:end;">
               <div class="field" style="margin:0;">
-                <label>新节点 IP 地址（必填，Hub 将连接此地址）</label>
+                <label>新节点 IP 地址（必填，端口由节点自动分配）</label>
                 <input id="join-node-host" class="input mono" required placeholder="如 10.100.100.67（同机填 127.0.0.1）" />
-              </div>
-              <div class="field" style="margin:0;">
-                <label>节点 API 端口</label>
-                <input id="join-node-port" class="input mono" type="number" min="1" max="65535" value="8787" required />
               </div>
               <div class="field" style="margin:0;">
                 <label>节点名称（建议填写）</label>
@@ -1988,7 +1984,6 @@
         const data = await api('POST', '/api/v1/hub/join-tokens', {
           hub_url: window.location.origin,
           node_host: $('join-node-host').value.trim(),
-          node_port: parseInt($('join-node-port').value, 10) || 8787,
           node_id: $('join-node-id').value.trim() || null,
           description: $('join-desc').value.trim(),
           ttl_seconds: 900,
