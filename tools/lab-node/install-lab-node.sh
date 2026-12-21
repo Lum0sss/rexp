@@ -85,6 +85,25 @@ unit="/etc/systemd/system/${service}.service"
 run_dir="/run/${service}"
 socket_path="${run_dir}/control.sock"
 
+if [[ -n "$join_url" || -n "$join_token" ]]; then
+  [[ -n "$join_url" && -n "$join_token" ]] || { echo "Provide both --join and --join-token together." >&2; exit 1; }
+fi
+
+reuse_existing=0
+if [[ -n "$join_url" && -f "$unit" && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
+  existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$unit" | head -n 1)"
+  if [[ -n "$existing_port" ]]; then
+    port="$existing_port"
+    if grep -q -- "--tls-cert" "$unit"; then
+      tls_cert="existing"
+    fi
+    reuse_existing=1
+    echo "Existing node installation detected at ${data} (port ${port}); reusing it and registering with Central Hub..."
+    systemctl start "$service"
+  fi
+fi
+
+if [[ $reuse_existing -eq 0 ]]; then
 for target in "$runtime" "$data" "$unit" "$run_dir"; do
   if [[ -e "$target" || -L "$target" ]]; then
     echo "Refusing existing path: $target (no changes made)." >&2
@@ -153,9 +172,6 @@ fi
 
 if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
   [[ -f "$tls_cert" && -f "$tls_key" ]] || { echo "Both --tls-cert and --tls-key must exist." >&2; exit 1; }
-fi
-if [[ -n "$join_url" || -n "$join_token" ]]; then
-  [[ -n "$join_url" && -n "$join_token" ]] || { echo "Provide both --join and --join-token together." >&2; exit 1; }
 fi
 
 install -d -m 0755 "$runtime"
@@ -232,6 +248,7 @@ if [[ $enable_boot -eq 1 ]]; then
   systemctl enable "$service"
 fi
 systemctl start "$service"
+fi
 
 scheme="http"
 [[ -n "$tls_cert" ]] && scheme="https"
@@ -273,6 +290,7 @@ if [[ -n "$join_url" ]]; then
   api_advertised="${scheme}://${probe_host}:${port}"
   "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${join_url%/}/api/v1/hub/nodes/join" "$join_token" "$api_advertised" "$node_id" "$description" <<'PY'
 import json, ssl, sys
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 reg_path, endpoint, jtok, api_url, node_id, desc = sys.argv[1:7]
@@ -286,9 +304,22 @@ payload = json.dumps({
 }).encode("utf-8")
 req = Request(endpoint, data=payload, headers={"Content-Type": "application/json"}, method="POST")
 ctx = ssl._create_unverified_context() if endpoint.startswith("https://") else None
-with urlopen(req, timeout=15, context=ctx) as resp:
-    joined = json.load(resp)
-print("Registered with Central Hub:", joined.get("node_id"), "->", joined.get("api_url"))
+try:
+    with urlopen(req, timeout=15, context=ctx) as resp:
+        joined = json.load(resp)
+    print("Registered with Central Hub:", joined.get("node_id"), "->", joined.get("api_url"))
+except HTTPError as exc:
+    raw = exc.read().decode("utf-8", errors="replace")
+    try:
+        msg = json.loads(raw).get("error") or raw
+    except Exception:
+        msg = raw or str(exc)
+    raise SystemExit(
+        f"Central Hub registration failed (HTTP {exc.code}): {msg}\n"
+        "Tip: Generate a fresh join command on the Hub Web UI and run it again (the installed local node will be reused automatically)."
+    )
+except URLError as exc:
+    raise SystemExit(f"Could not reach Central Hub at {endpoint}: {exc}")
 PY
 fi
 
