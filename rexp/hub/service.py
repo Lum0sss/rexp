@@ -396,6 +396,8 @@ class HubService:
         hub_url: str | None = None,
         ttl_seconds: float = 900.0,
         node_id_hint: str | None = None,
+        node_host: str | None = None,
+        node_port: int = 8787,
         description: str = "",
     ) -> dict:
         if session is not None:
@@ -405,6 +407,12 @@ class HubService:
         else:
             actor = "hub-cli"
             role = "admin"
+        clean_host = (node_host or "").strip()
+        if clean_host and any(ch in clean_host for ch in (" ", "\t", "\n", ";", "&", "|", "`", "$", "<", ">", '"', "'")):
+            raise HubError(400, "Invalid node_host format")
+        port_num = int(node_port or 8787)
+        if not (1 <= port_num <= 65535):
+            raise HubError(400, "node_port must be between 1 and 65535")
         record = self.store.create_join_token(
             created_by=actor,
             ttl_seconds=ttl_seconds,
@@ -412,11 +420,12 @@ class HubService:
             description=description,
         )
         resolved_hub = (hub_url or "http://<HUB_HOST>:8800").rstrip("/")
+        host_arg = clean_host or "<NODE_IP>"
         cmd_parts = [
             "sudo bash tools/lab-node/install-lab-node.sh",
             f"--join {resolved_hub}",
             f"--join-token {record['join_token']}",
-            "--host <NODE_IP> --port 8787 --allow-http",
+            f"--host {host_arg} --port {port_num} --allow-http",
         ]
         if node_id_hint:
             cmd_parts.append(f"--node-id {node_id_hint}")
@@ -428,17 +437,24 @@ class HubService:
             role=role,
             action="node.join_token.create",
             target_node=node_id_hint,
-            detail={"ttl_seconds": record["ttl_seconds"]},
+            detail={"ttl_seconds": record["ttl_seconds"], "node_host": clean_host or None, "node_port": port_num},
+        )
+        step2 = (
+            "2. 直接复制下方完整命令，在新服务器仓库根目录下执行（节点 IP 与端口已自动填入，无需手动修改）。"
+            if clean_host
+            else "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP 后，在仓库根目录下执行。"
         )
         return {
             **record,
             "hub_url": resolved_hub,
+            "node_host": clean_host or None,
+            "node_port": port_num,
             "command": command,
             "steps": [
-                "1. 在新算力服务器上准备安装脚本 install-lab-node.sh（并确认硬件驱动与 python3-venv 就绪）。",
-                "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP。",
-                "3. 在新服务器上以 root 执行该命令，脚本会自动安装隔离运行环境、启动单守护进程并主动向 Hub 完成注册。",
-                "4. 回到 Hub（或 Web UI）刷新节点列表，确认新节点在线后按需开启该节点调度器。",
+                "1. 在新算力服务器上克隆或进入 REXP 仓库目录（确认硬件驱动就绪）。",
+                step2,
+                "3. 脚本会自动安装隔离运行环境、启动单守护进程并主动向 Hub 完成注册。",
+                "4. 回到「算力总览」确认新节点在线后，按需点击开启该节点的调度器。",
             ],
         }
 

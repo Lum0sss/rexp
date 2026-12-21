@@ -117,6 +117,8 @@ class HubApi:
                 hub_url=body.get("hub_url"),
                 ttl_seconds=float(body.get("ttl_seconds", 900.0)),
                 node_id_hint=body.get("node_id"),
+                node_host=body.get("node_host"),
+                node_port=int(body.get("node_port", 8787) or 8787),
                 description=str(body.get("description", "")),
             )
 
