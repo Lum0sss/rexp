@@ -5,7 +5,22 @@
 set -euo pipefail
 umask 077
 
-node_id="$(hostname -s)"
+default_node_id() {
+  if command -v hostname >/dev/null 2>&1; then
+    hostname -s 2>/dev/null && return 0
+  fi
+  if [[ -r /proc/sys/kernel/hostname ]]; then
+    head -n 1 /proc/sys/kernel/hostname | cut -d. -f1 | tr -d '[:space:]'
+    return 0
+  fi
+  if command -v uname >/dev/null 2>&1; then
+    uname -n 2>/dev/null | cut -d. -f1 && return 0
+  fi
+  echo "${HOSTNAME:-rexp-node}" | cut -d. -f1
+}
+
+node_id="$(default_node_id)"
+[[ -z "$node_id" ]] && node_id="rexp-node"
 runtime="/opt/rexp-lab"
 data="/srv/rexp-lab"
 service="rexp-lab-node"
@@ -87,39 +102,84 @@ fi
 unit="/etc/systemd/system/${service}.service"
 run_dir="/run/${service}"
 socket_path="${run_dir}/control.sock"
+has_systemd=0
+if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+  has_systemd=1
+fi
 
 if [[ -n "$join_url" || -n "$join_token" ]]; then
   [[ -n "$join_url" && -n "$join_token" ]] || { echo "Provide both --join and --join-token together." >&2; exit 1; }
 fi
 
 reuse_existing=0
-if [[ ( -n "$join_url" || $emit_code -eq 1 ) && -f "$unit" && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
-  existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$unit" | head -n 1)"
-  if [[ -n "$existing_port" ]]; then
-    port="$existing_port"
+if [[ ( -n "$join_url" || $emit_code -eq 1 ) && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
+  existing_port=""
+  if [[ $has_systemd -eq 1 && -f "$unit" ]]; then
+    existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$unit" | head -n 1)"
     if grep -q -- "--tls-cert" "$unit"; then
       tls_cert="existing"
     fi
-    reuse_existing=1
-    echo "Existing node installation detected at ${data} (port ${port}); reusing it and registering with Central Hub..."
-    systemctl start "$service"
+    if [[ -n "$existing_port" ]]; then
+      port="$existing_port"
+      reuse_existing=1
+      echo "Existing systemd node installation detected at ${data} (port ${port}); reusing it..."
+      systemctl start "$service"
+    fi
+  elif [[ -f "$data/.platform/start-daemon.sh" ]]; then
+    existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$data/.platform/start-daemon.sh" | head -n 1)"
+    if grep -q -- "--tls-cert" "$data/.platform/start-daemon.sh"; then
+      tls_cert="existing"
+    fi
+    if [[ -n "$existing_port" ]]; then
+      port="$existing_port"
+      reuse_existing=1
+      echo "Existing container node installation detected at ${data} (port ${port}); reusing it..."
+      install -d -m 0755 "$run_dir"
+      if [[ ! -f "$data/.platform/node-daemon.pid" ]] || ! kill -0 "$(cat "$data/.platform/node-daemon.pid" 2>/dev/null)" 2>/dev/null; then
+        nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
+        echo $! > "$data/.platform/node-daemon.pid"
+      fi
+    fi
   fi
 fi
 
+find_python3() {
+  local cand
+  for cand in \
+    "$(command -v python3 2>/dev/null || true)" \
+    /usr/bin/python3 \
+    /usr/local/bin/python3 \
+    /usr/local/python3*/bin/python3 \
+    /root/miniconda3/bin/python3 \
+    /opt/conda/bin/python3 \
+    /usr/local/miniconda3/bin/python3; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [[ $reuse_existing -eq 0 ]]; then
-for target in "$runtime" "$data" "$unit" "$run_dir"; do
+check_targets=("$runtime" "$data" "$run_dir")
+[[ $has_systemd -eq 1 ]] && check_targets+=("$unit")
+for target in "${check_targets[@]}"; do
   if [[ -e "$target" || -L "$target" ]]; then
     echo "Refusing existing path: $target (no changes made)." >&2
     exit 1
   fi
 done
 
-for cmd in /usr/bin/python3 /usr/bin/systemctl; do
-  [[ -x "$cmd" ]] || { echo "Missing prerequisite: $cmd" >&2; exit 1; }
-done
+py_bin="$(find_python3 || true)"
+if [[ -z "$py_bin" ]]; then
+  echo "Missing prerequisite: Python >= 3.10 not found." >&2
+  exit 1
+fi
 
 if [[ "$port" == "auto" ]]; then
-  port="$(/usr/bin/python3 - "$host" <<'PY'
+  port="$("$py_bin" - "$host" <<'PY'
 import socket, sys
 bind_host = sys.argv[1]
 if bind_host in ("", "localhost"):
@@ -165,11 +225,11 @@ find_uv() {
 
 uv_bin="$(find_uv || true)"
 has_stdlib_venv=0
-if /usr/bin/python3 -c 'import ensurepip, venv' >/dev/null 2>&1; then
+if "$py_bin" -c 'import ensurepip, venv' >/dev/null 2>&1; then
   has_stdlib_venv=1
 elif [[ -z "$uv_bin" ]]; then
-  py_ver=$(/usr/bin/python3 -c 'import sys; print("%s.%s" % sys.version_info[:2])')
-  echo "Missing Python venv support (and uv not found). Install python${py_ver}-venv or uv before retrying." >&2
+  py_ver=$("$py_bin" -c 'import sys; print("%s.%s" % sys.version_info[:2])')
+  echo "Missing Python venv support for ${py_bin} (and uv not found). Install python${py_ver}-venv or uv before retrying." >&2
   exit 1
 fi
 
@@ -179,11 +239,11 @@ fi
 
 install -d -m 0755 "$runtime"
 if [[ $has_stdlib_venv -eq 1 ]]; then
-  /usr/bin/python3 -m venv "$runtime/runtime"
-  "$runtime/runtime/bin/python" -m pip install --upgrade pip
+  "$py_bin" -m venv "$runtime/runtime"
+  "$runtime/runtime/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
   "$runtime/runtime/bin/python" -m pip install "$package_spec"
 else
-  "$uv_bin" venv --python /usr/bin/python3 "$runtime/runtime"
+  "$uv_bin" venv --python "$py_bin" "$runtime/runtime"
   "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"
 fi
 chmod -R a+rX,go-w "$runtime"
@@ -218,6 +278,7 @@ if [[ $start_scheduler -eq 1 ]]; then
   serve_args="${serve_args} --start-scheduler"
 fi
 
+if [[ $has_systemd -eq 1 ]]; then
 cat > "$unit" <<UNIT
 [Unit]
 Description=REXP Lab Node Service (${node_id})
@@ -251,6 +312,23 @@ if [[ $enable_boot -eq 1 ]]; then
   systemctl enable "$service"
 fi
 systemctl start "$service"
+else
+echo "No systemd init detected (container environment); starting node daemon in background..."
+install -d -m 0755 "$run_dir"
+cat > "$data/.platform/start-daemon.sh" <<SCRIPT
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+mkdir -p "${run_dir}" && chmod 0755 "${run_dir}"
+export PLATFORM_ROOT="${data}"
+export REXP_HOME="${data}/.platform/service-home"
+export PATH="${runtime}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib:\${PATH:-}"
+exec "${runtime}/runtime/bin/rexp" api serve ${serve_args}
+SCRIPT
+chmod 0700 "$data/.platform/start-daemon.sh"
+nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
+echo $! > "$data/.platform/node-daemon.pid"
+fi
 fi
 
 scheme="http"
@@ -284,7 +362,11 @@ else:
     raise SystemExit("Node daemon did not become healthy; check: sudo journalctl -u " + svc_name)
 PY
 then
-  journalctl -u "$service" -n 25 --no-pager >&2 || true
+  if [[ $has_systemd -eq 1 ]]; then
+    journalctl -u "$service" -n 25 --no-pager >&2 || true
+  elif [[ -f "$data/.platform/node-daemon.log" ]]; then
+    tail -n 30 "$data/.platform/node-daemon.log" >&2 || true
+  fi
   exit 1
 fi
 
@@ -327,7 +409,11 @@ PY
 fi
 
 echo "Onboarding complete for node '${node_id}'."
-echo "  Service:       systemctl status ${service}"
+if [[ $has_systemd -eq 1 ]]; then
+  echo "  Service:       systemctl status ${service}"
+else
+  echo "  Container PID: $(cat "$data/.platform/node-daemon.pid" 2>/dev/null || echo unknown) (log: ${data}/.platform/node-daemon.log)"
+fi
 echo "  Member socket: ${socket_path}"
 echo "  Member CLI:    ${runtime}/runtime/bin/rexp connect --socket ${socket_path}"
 echo "  Registration:  ${data}/.platform/node-registration.json (root-only)"
