@@ -119,6 +119,7 @@ class HubApi:
                 node_id_hint=body.get("node_id"),
                 node_host=body.get("node_host"),
                 node_port=int(body["node_port"]) if body.get("node_port") else None,
+                auto_start=bool(body.get("auto_start", False)),
                 description=str(body.get("description", "")),
             )
 

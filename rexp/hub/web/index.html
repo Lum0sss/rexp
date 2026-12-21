@@ -564,7 +564,10 @@
                 <input id="join-desc" class="input" placeholder="如 4x4090 服务器" />
               </div>
             </div>
-            <div style="margin-top:12px;">
+            <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+              <button type="button" id="join-autostart-btn" class="switch-btn" onclick="toggleJoinAutostart()" title="开启后节点开机/服务启动时自动拉起调度器，并仅恢复被中断的实验">
+                <span class="switch-dot"></span>接入后开启调度器自启动：未开启
+              </button>
               <button class="btn btn-primary" type="submit">生成完整接入指令（直接复制即可执行）</button>
             </div>
           </form>
@@ -941,10 +944,11 @@
             <span class="muted">实验空间占用排行：</span>
             ${usageList.slice(0, 8).map((u) => `<span class="param-tag"><strong>${esc(u.owner)}</strong> · ${u.used_gb >= 0.1 ? u.used_gb.toFixed(2) + ' GiB' : fmtBytes(u.bytes)} (${u.runs} runs)</span>`).join('')}
           </div>` : '';
+        const autoBtn = `<button class="switch-btn ${sched.auto_start ? 'on' : ''}" title="开启后节点服务启动及主机重启时自动拉起调度器（仅恢复中断实验）" onclick="toggleSchedulerAutostart('${esc(n.node_id)}', ${!sched.auto_start})"><span class="switch-dot"></span>${sched.auto_start ? '自动启动: 开' : '自动启动: 关'}</button>`;
         const schedBtns = (isAdmin && n.online) ? (
-          sched.accepting_work
+          autoBtn + (sched.accepting_work
             ? `<button class="sched-toggle on" title="点击停止该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度运行中 · 停止</button>`
-            : `<button class="sched-toggle off" title="点击启动该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度已暂停 · 启动</button>`
+            : `<button class="sched-toggle off" title="点击启动该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度已暂停 · 启动</button>`)
         ) : '';
         const dense = gpus.length >= 4;
         const gpuCards = gpus.map((g) => {
@@ -1031,6 +1035,14 @@
         setTimeout(() => loadOverview(true), 800);
       } catch (e) { toast(e.message, true); }
     }
+
+    window.toggleSchedulerAutostart = async (nodeId, enabled) => {
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/scheduler`, { action: 'autostart', enabled });
+        toast(enabled ? `已开启 ${nodeId} 调度器自启动（并已启动调度器）` : `已关闭 ${nodeId} 调度器自启动`);
+        setTimeout(() => loadOverview(true), 600);
+      } catch (e) { toast(e.message, true); }
+    };
 
     function formatWaitReason(r, nodeObj) {
       const schedStatus = nodeObj?.scheduler?.status;
@@ -1978,6 +1990,15 @@
       };
     };
 
+    let joinAutoStart = false;
+    window.toggleJoinAutostart = () => {
+      joinAutoStart = !joinAutoStart;
+      const btn = $('join-autostart-btn');
+      if (!btn) return;
+      btn.classList.toggle('on', joinAutoStart);
+      btn.innerHTML = `<span class="switch-dot"></span>接入后开启调度器自启动：${joinAutoStart ? '已开启' : '未开启'}`;
+    };
+
     $('join-form').onsubmit = async (e) => {
       e.preventDefault();
       try {
@@ -1985,6 +2006,7 @@
           hub_url: window.location.origin,
           node_host: $('join-node-host').value.trim(),
           node_id: $('join-node-id').value.trim() || null,
+          auto_start: joinAutoStart,
           description: $('join-desc').value.trim(),
           ttl_seconds: 900,
         });

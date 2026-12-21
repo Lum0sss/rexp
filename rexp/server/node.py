@@ -9,6 +9,7 @@ from pathlib import Path
 import os
 import platform as _platform
 import re
+import shutil
 import socket
 import subprocess
 
@@ -217,10 +218,20 @@ def _detect_musa_gpus(diagnostics=None) -> tuple[str, int, int, str, list[dict]]
         return '', 0, 0, '', []
 
 
+def _nvidia_smi_bin() -> str:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    wsl_smi = Path("/usr/lib/wsl/lib/nvidia-smi")
+    if wsl_smi.is_file():
+        return str(wsl_smi)
+    return "nvidia-smi"
+
+
 def _detect_nvidia_gpus() -> tuple[str, int, int, str, list[dict]]:
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,driver_version",
+            [_nvidia_smi_bin(), "--query-gpu=index,uuid,name,memory.total,driver_version",
              "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,

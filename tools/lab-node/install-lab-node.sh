@@ -228,7 +228,7 @@ Group=root
 WorkingDirectory=/
 Environment=PLATFORM_ROOT=${data}
 Environment=REXP_HOME=${data}/.platform/service-home
-Environment=PATH=${runtime}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=${runtime}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib
 ExecStart=${runtime}/runtime/bin/rexp api serve ${serve_args}
 RuntimeDirectory=${service}
 RuntimeDirectoryMode=0755

@@ -83,13 +83,24 @@ def _resolve_usernames(processes: list[dict]) -> list[dict]:
     return processes
 
 
+def _nvidia_smi_bin() -> str:
+    import shutil
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    wsl_smi = Path("/usr/lib/wsl/lib/nvidia-smi")
+    if wsl_smi.is_file():
+        return str(wsl_smi)
+    return "nvidia-smi"
+
+
 def _cuda_processes(gpus: list[dict]) -> tuple[list[dict], str | None]:
     by_uuid = {gpu["uuid"]: gpu["index"] for gpu in gpus if gpu.get("uuid")}
     if not by_uuid:
         return [], None
     try:
         output = command([
-            "nvidia-smi",
+            _nvidia_smi_bin(),
             "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
             "--format=csv,noheader,nounits",
         ])
@@ -212,7 +223,7 @@ def resource_snapshot(node: dict | None = None) -> dict:
             "temperature.gpu", "fan.speed", "power.draw", "power.limit",
         ]
         rows = list(csv.reader(
-            command(["nvidia-smi", "--query-gpu=" + ",".join(names), "--format=csv,noheader,nounits"]).splitlines()
+            command([_nvidia_smi_bin(), "--query-gpu=" + ",".join(names), "--format=csv,noheader,nounits"]).splitlines()
         ))
         allowed = {d["index"] for d in devices}
         gpus = []

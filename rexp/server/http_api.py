@@ -72,6 +72,8 @@ class NodeApi:
                     'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary','run-results','remote-evaluate-analyze','shared-environments']}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
+            sched_merged = {**(summary.get('scheduler') or {}), **lab.scheduler_autostart_info(paths)}
+            summary = {**summary, 'scheduler': sched_merged}
             if not owner:
                 return summary
             store = StateStore(paths)
@@ -119,12 +121,15 @@ class NodeApi:
             return tuning.search_list(paths, **owner)
         if pathname == '/api/v1/scheduler':
             if method == 'GET':
-                info = services.scheduler_info(paths)
+                info = {**services.scheduler_info(paths), **lab.scheduler_autostart_info(paths)}
                 if self.scheduler_controller is not None:
                     info = {**info, 'embedded': self.scheduler_controller.is_running()}
                 return info
             if method == 'POST':
-                return lab.manage_scheduler(paths, body, controller=self.scheduler_controller)
+                res = lab.manage_scheduler(paths, body, controller=self.scheduler_controller)
+                with self.cache_lock:
+                    self.cache.pop('status', None)
+                return res
         parts = pathname.strip('/').split('/')
         if len(parts) >= 4 and parts[:3] == ['api','v1','runs']:
             run_id = parts[3]
@@ -262,7 +267,12 @@ def serve(paths, host, port, *, cert=None, key=None, allow_http=False, start_sch
             except Exception:
                 pass
     threading.Thread(target=_tmp_gc_loop, daemon=True).start()
-    if start_scheduler:
+    if start_scheduler and not lab.scheduler_autostart_info(paths)['auto_start']:
+        try:
+            lab.set_scheduler_autostart(paths, True, sync_systemd=False)
+        except Exception:
+            pass
+    if start_scheduler or lab.scheduler_autostart_info(paths)['auto_start']:
         controller.start()
     if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGTERM'):
         def _handle_term(*_):

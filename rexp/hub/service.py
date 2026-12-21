@@ -398,6 +398,7 @@ class HubService:
         node_id_hint: str | None = None,
         node_host: str | None = None,
         node_port: int | None = None,
+        auto_start: bool = False,
         description: str = "",
     ) -> dict:
         if session is not None:
@@ -428,6 +429,8 @@ class HubService:
             f"--join-token {record['join_token']}",
             f"--host {host_arg}{port_flag} --allow-http",
         ]
+        if auto_start:
+            cmd_parts.append("--start-scheduler --enable-boot")
         if node_id_hint:
             cmd_parts.append(f"--node-id {node_id_hint}")
         if description:

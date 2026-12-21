@@ -144,6 +144,66 @@ def rotate_token(paths):
         return {'token': token}
 
 
+def _find_lab_systemd_unit(paths: Paths) -> str | None:
+    if not (hasattr(os, 'getuid') and os.getuid() == 0 and Path('/run/systemd/system').is_dir() and shutil.which('systemctl')):
+        return None
+    sys_dir = Path('/etc/systemd/system')
+    if not sys_dir.is_dir():
+        return None
+    marker = f'Environment=PLATFORM_ROOT={paths.root}'
+    for unit_file in sys_dir.glob('*.service'):
+        try:
+            text = unit_file.read_text(encoding='utf-8', errors='ignore')
+        except OSError:
+            continue
+        if marker in text and 'api serve' in text:
+            return unit_file.name
+    return None
+
+
+def scheduler_autostart_info(paths: Paths) -> dict:
+    data = settings(paths) or {}
+    return {'auto_start': bool(data.get('auto_start_scheduler', False))}
+
+
+def set_scheduler_autostart(
+    paths: Paths,
+    enabled: bool,
+    *,
+    controller: EmbeddedSchedulerController | None = None,
+    sync_systemd: bool = True,
+) -> dict:
+    import subprocess
+    flag = bool(enabled)
+    with control_lock(paths):
+        data = settings(paths)
+        if not data:
+            raise ValueError('Run rexp api init first')
+        data['auto_start_scheduler'] = flag
+        _atomic_write_json(paths.internal_dir() / 'lab-control.json', data, mode=0o600)
+    boot_unit = None
+    if sync_systemd:
+        boot_unit = _find_lab_systemd_unit(paths)
+        if boot_unit:
+            try:
+                subprocess.run(
+                    ['systemctl', 'enable' if flag else 'disable', boot_unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if flag and controller is not None and not controller.is_running():
+        controller.start()
+    return {
+        **services.scheduler_info(paths),
+        'auto_start': flag,
+        'boot_unit': boot_unit,
+        'requested': 'autostart',
+    }
+
+
 def authenticate(paths, token):
     data = settings(paths)
     return bool(data and token and secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), data['token_hash']))
@@ -928,12 +988,16 @@ class EmbeddedSchedulerController:
 
 def manage_scheduler(paths, body, controller: EmbeddedSchedulerController | None = None):
     action = body.get('action')
+    if action == 'autostart':
+        if 'enabled' not in body:
+            raise ValueError('enabled boolean is required for autostart action')
+        return set_scheduler_autostart(paths, bool(body.get('enabled')), controller=controller)
     if controller is not None:
         if action == 'start':
             return controller.start()
         if action == 'stop':
             return controller.stop(body.get('confirmNodeId'))
-        raise ValueError('action must be start or stop')
+        raise ValueError('action must be start, stop, or autostart')
     state = services.scheduler_info(paths)
     if action == 'stop':
         if body.get('confirmNodeId') != settings(paths)['node_instance_id']:

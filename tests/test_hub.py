@@ -290,11 +290,15 @@ class CentralHubTests(unittest.TestCase):
         issued = self._http("POST", "/api/v1/hub/join-tokens", token=admin_tok, body={
             "hub_url": self.hub_url,
             "node_id": "gpu-node-b",
+            "node_host": "10.0.0.12",
+            "auto_start": True,
             "description": "auto-joined server",
             "ttl_seconds": 600,
         })
         self.assertIn("--join-token", issued["command"])
         self.assertIn(issued["join_token"], issued["command"])
+        self.assertIn("--host 10.0.0.12", issued["command"])
+        self.assertIn("--start-scheduler --enable-boot", issued["command"])
         self.assertGreaterEqual(len(issued["steps"]), 3)
 
         # New node calls back without an admin session using only the one-time join token.
@@ -860,3 +864,13 @@ class CentralHubTests(unittest.TestCase):
         with self.assertRaises(HubClientError) as err2:
             mcp_client2.me()
         self.assertEqual(err2.exception.status, 401)
+
+        # Admin can toggle persistent scheduler auto_start on a registered node.
+        admin.register_node(self.node_a["url"], self.node_a["token"])
+        s0 = admin.request("GET", "/api/v1/hub/nodes/gpu-node-a/scheduler")
+        self.assertFalse(s0["auto_start"])
+        s1 = admin.request("POST", "/api/v1/hub/nodes/gpu-node-a/scheduler", body={"action": "autostart", "enabled": True})
+        self.assertTrue(s1["auto_start"])
+        self.assertTrue(admin.request("GET", "/api/v1/hub/nodes/gpu-node-a/scheduler")["auto_start"])
+        s2 = admin.request("POST", "/api/v1/hub/nodes/gpu-node-a/scheduler", body={"action": "autostart", "enabled": False})
+        self.assertFalse(s2["auto_start"])
