@@ -6,19 +6,17 @@
 
 1. **确认前提**：
    - Linux 宿主机，已装好 GPU/NPU 驱动（`nvidia-smi` / `npu-smi` / `mthreads-gmi`）与 `python3-venv`；
-   - 实验室成员已有各自独立的 Linux 账号（全集群用户名一致）；
-   - 如挂载了实验室 NAS，确认挂载路径（如 `/mnt/nas/models`）已就绪。
+   - 实验室成员已有各自独立的 Linux 账号（全集群用户名一致）。
 
 2. **以 root 执行安装与初始化**：
    ```bash
    sudo bash tools/lab-node/install-lab-node.sh \
      --node-id gpu-server-02 \
-     --host 10.0.0.12 --port 8787 --allow-http \
-     --shared-root nas_models=/mnt/nas/models \
-     --shared-root nas_datasets=/mnt/nas/datasets
+     --host 10.0.0.12 --port 8787 --allow-http
    ```
    - 跨公网或非受控网络请使用 `--tls-cert ... --tls-key ...` 替代 `--allow-http`；
    - 默认不自动开启开机自启，也不自动拉起调度器；如需启用可显式加 `--enable-boot` / `--start-scheduler`；
+   - 如挂载了共享存储目录，可按需追加 `--shared-root <名称>=<绝对路径>`（可重复）；
    - 离线或内部验收环境可通过 `--package /path/to/rexprun-*.whl` 指定本地 wheel。
 
 3. **获取节点注册信息**：

@@ -78,14 +78,13 @@ pip install -e .
 
 ### 2. 部署 Central Hub（任意一台轻量 Linux 机或 WSL）
 
-**生产一键部署（推荐，含 `systemd` 守护与可选 NAS 每日 SQLite 备份）**：
+**生产一键部署（推荐，含 `systemd` 守护）**：
 
 ```bash
 sudo bash tools/lab-hub/install-lab-hub.sh \
   --admin labadmin \
   --admin-password "请改为强密码" \
-  --host 0.0.0.0 --port 8800 --allow-http \
-  --nas-backup-dir /mnt/nas/backups/rexp-hub
+  --host 0.0.0.0 --port 8800 --allow-http
 ```
 
 或手动前台体验：
@@ -100,16 +99,17 @@ rexp hub serve --dir ~/.rexp-hub --host 0.0.0.0 --port 8800 --allow-http
 ### 3. 接入一台新算力服务器（一行命令）
 
 1. 管理员在 Hub Web UI 的 **「新节点接入」** 页面（或执行 `rexp hub join-token`）签发一个 15 分钟有效的一次性接入码，直接复制生成的命令；
-2. 在新算力服务器上以 `root` 执行该命令（例如接入带 NAS 挂载的服务器）：
+2. 在新算力服务器上以 `root` 执行该命令：
 
 ```bash
 sudo bash tools/lab-node/install-lab-node.sh \
   --node-id gpu-server-01 \
   --host <NODE_IP> --port 8787 --allow-http \
-  --shared-root nas_models=/mnt/nas/models \
   --join http://<HUB_IP>:8800 \
   --join-token <一次性接入码>
 ```
+
+> 更多可选参数（如 TLS 证书、开机自启、扩展存储挂载等）可通过 `--help` 或 `tools/lab-hub/`、`tools/lab-node/` 说明查看。
 
 安装脚本会自动创建隔离运行环境、启动单守护进程并主动向 Hub 完成校验注册。
 
@@ -156,7 +156,7 @@ rexp/
                HTTP API、单一入口 MCP、内嵌轻量化 Web UI (`rexp/hub/web/index.html`)
   cli/         命令行入口：`rexp`（成员直连命令）/ `rexp hub` / `rexp api` + 实验模板
 tools/
-  lab-hub/     Central Hub Linux systemd 一键部署与每日 NAS 备份脚本
+  lab-hub/     Central Hub Linux systemd 一键部署脚本
   lab-node/    算力节点 Linux systemd 一键接入脚本
 tests/         单元测试与多节点端到端联调测试（python -m unittest discover -s tests）
 ```
@@ -172,7 +172,7 @@ tests/         单元测试与多节点端到端联调测试（python -m unittes
 - [x] **一次性 Join Token 新节点自动回调接入 & Hub `systemd` 一键部署脚本**
 - [x] **跨节点智能选机（可选 `rexp hub submit auto`）**
 - [x] **Ray Tune 搜索工作台集成**：Hub Web UI 与 Hub MCP 原生支持跨节点 Ray Tune 超参搜索总览、SVG 优化收敛轨迹、分布直方图、双目标 Pareto 前沿、Trial 分页筛选与 `yield_to_normal` 动态让位开关
-- [x] **防爆盘保护、僵尸占卡告警与 `tar.gz` 源码打包**：节点实时监控本地/NAS 剩余磁盘空间与成员占用排行（低空间自动暂停派发新任务）、Hub 自动高亮连续 30 分钟 `0%` 算力的疑似卡死 GPU、源码快照采用压缩 `tar.gz`（上限提升至 64 MiB 并自动拦截大模型权重文件）
+- [x] **防爆盘保护、僵尸占卡告警与 `tar.gz` 源码打包**：节点实时监控剩余磁盘空间与成员占用排行（低空间自动暂停派发新任务）、Hub 自动高亮连续 30 分钟 `0%` 算力的疑似卡死 GPU、源码快照采用压缩 `tar.gz`（上限提升至 64 MiB 并自动拦截大模型权重文件）
 - [x] **实验完成 / 异常中断主动通知**：支持每个成员独立配置个人通知渠道（浏览器桌面弹窗、公共 SMTP 邮件、Bark、自定义 Webhook），每条渠道内置「测试」按钮，仅推送本人提交的实验完成、失败或 30 分钟 0% 算力疑似卡死事件
 - [ ] **TODO — 全集群显卡虚拟化调度**：将多台服务器的 GPU/NPU 抽象为统一算力池，用户只需声明显卡型号/卡数/显存需求（无需关心具体机器），由 Hub 全局队列统一跨节点排队、留位与自动分发
 - [ ] **TODO — NAS 共享模型与数据集统一管理**：统一管理挂载在 NAS 上的公共模型权重、数据集注册表、下载同步与权限视图，实现全实验室多节点免重复下载、路径一致引用

@@ -409,8 +409,8 @@ class HubService:
             "hub_url": resolved_hub,
             "command": command,
             "steps": [
-                "1. 在新算力服务器上准备安装脚本 install-lab-node.sh（并确认驱动、python3-venv 与 NAS 挂载就绪）。",
-                "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP（如有 NAS 挂载可追加 --shared-root nas=/mnt/nas）。",
+                "1. 在新算力服务器上准备安装脚本 install-lab-node.sh（并确认硬件驱动与 python3-venv 就绪）。",
+                "2. 将下方命令中的 <NODE_IP> 替换为该服务器的 EasyTier / 内网 IP。",
                 "3. 在新服务器上以 root 执行该命令，脚本会自动安装隔离运行环境、启动单守护进程并主动向 Hub 完成注册。",
                 "4. 回到 Hub（或 Web UI）刷新节点列表，确认新节点在线后按需开启该节点调度器。",
             ],
