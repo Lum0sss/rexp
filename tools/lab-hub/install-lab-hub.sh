@@ -13,7 +13,13 @@ host="0.0.0.0"
 port="8800"
 admin_user="labadmin"
 admin_pass=""
-package_spec="rexprun"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_candidate="$(cd -- "${script_dir}/../.." 2>/dev/null && pwd || true)"
+if [[ -n "$repo_candidate" && -f "${repo_candidate}/pyproject.toml" && -d "${repo_candidate}/rexp" ]]; then
+  package_spec="$repo_candidate"
+else
+  package_spec="git+https://github.com/Lum0sss/rexp.git"
+fi
 tls_cert=""
 tls_key=""
 allow_http=0
@@ -37,7 +43,7 @@ Options:
   --allow-http                Allow plain HTTP on a trusted private/EasyTier network
   --no-boot                   Do not enable systemd unit at boot
   --nas-backup-dir DIR        Optional NAS directory for daily SQLite online backups
-  --package SPEC_OR_WHEEL     PyPI package spec or local wheel path (default: rexprun)
+  --package SPEC_OR_WHEEL     Package dir, git URL, wheel, or PyPI spec (default: local repo or GitHub)
   -h, --help                  Show this help message
 EOF
 }
@@ -89,16 +95,45 @@ done
 for cmd in /usr/bin/python3 /usr/bin/systemctl; do
   [[ -x "$cmd" ]] || { echo "Missing prerequisite: $cmd" >&2; exit 1; }
 done
-if ! /usr/bin/python3 -c 'import ensurepip, venv' >/dev/null 2>&1; then
+find_uv() {
+  if command -v uv >/dev/null 2>&1; then
+    command -v uv
+    return 0
+  fi
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    local sudo_home
+    sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    if [[ -n "$sudo_home" && -x "${sudo_home}/.local/bin/uv" ]]; then
+      echo "${sudo_home}/.local/bin/uv"
+      return 0
+    fi
+  fi
+  if [[ -x "/root/.local/bin/uv" ]]; then
+    echo "/root/.local/bin/uv"
+    return 0
+  fi
+  return 1
+}
+
+uv_bin="$(find_uv || true)"
+has_stdlib_venv=0
+if /usr/bin/python3 -c 'import ensurepip, venv' >/dev/null 2>&1; then
+  has_stdlib_venv=1
+elif [[ -z "$uv_bin" ]]; then
   py_ver=$(/usr/bin/python3 -c 'import sys; print("%s.%s" % sys.version_info[:2])')
-  echo "Missing Python venv support. Install python${py_ver}-venv before retrying." >&2
+  echo "Missing Python venv support (and uv not found). Install python${py_ver}-venv or uv before retrying." >&2
   exit 1
 fi
 
 install -d -m 0755 "$runtime"
-/usr/bin/python3 -m venv "$runtime/runtime"
-"$runtime/runtime/bin/python" -m pip install --upgrade pip
-"$runtime/runtime/bin/python" -m pip install "$package_spec"
+if [[ $has_stdlib_venv -eq 1 ]]; then
+  /usr/bin/python3 -m venv "$runtime/runtime"
+  "$runtime/runtime/bin/python" -m pip install --upgrade pip
+  "$runtime/runtime/bin/python" -m pip install "$package_spec"
+else
+  "$uv_bin" venv --python /usr/bin/python3 "$runtime/runtime"
+  "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"
+fi
 
 install -d -m 0700 "$data"
 "$runtime/runtime/bin/rexp" hub init --dir "$data" --admin "$admin_user" --password "$admin_pass" >/dev/null

@@ -49,6 +49,19 @@ class HubApi:
                 str(body.get("new_password", "")),
             )
 
+        if pathname == "/api/v1/hub/auth/mcp-token":
+            if method == "GET":
+                return self.service.get_my_mcp_token(session)
+            if method == "POST":
+                if body.get("action") == "revoke":
+                    return self.service.revoke_my_mcp_token(session)
+                return self.service.create_my_mcp_token(
+                    session,
+                    ttl_days=float(body.get("ttl_days", 365.0)),
+                )
+            if method == "DELETE":
+                return self.service.revoke_my_mcp_token(session)
+
         if pathname == "/api/v1/hub/notifications/me":
             if method == "GET":
                 return self.service.get_my_notifications(session)

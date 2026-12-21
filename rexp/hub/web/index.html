@@ -409,6 +409,7 @@
             </button>
             <span id="user-badge"></span>
             <span id="ttl-badge" class="muted mono"></span>
+            <button id="mcp-setup-btn" class="btn btn-sm btn-violet" title="一键生成个人 MCP Token 并复制 Agent / CLI 接入配置">MCP / CLI 接入</button>
             <button id="change-pw-btn" class="btn btn-sm btn-ghost">改密码</button>
             <button id="refresh-btn" class="btn btn-sm">刷新</button>
             <button id="logout-btn" class="btn btn-sm">退出</button>
@@ -455,6 +456,7 @@
               <div class="pill-bar" id="status-pills"></div>
             </div>
           </div>
+          <div id="queue-active-banner" class="hidden" style="margin-bottom:12px;"></div>
           <div class="table-wrap">
             <table>
               <thead id="runs-thead"></thead>
@@ -700,6 +702,23 @@
       el.className = 'toast' + (isErr ? ' err' : '');
       clearTimeout(el._t);
       el._t = setTimeout(() => el.classList.add('hidden'), 3200);
+    }
+
+    async function copyText(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      toast('已复制到剪贴板');
     }
 
     async function api(method, path, body = null) {
@@ -999,6 +1018,82 @@
       } catch (e) { toast(e.message, true); }
     }
 
+    function formatWaitReason(r, nodeObj) {
+      const schedStatus = nodeObj?.scheduler?.status;
+      if (schedStatus && schedStatus !== 'RUNNING' && schedStatus !== 'IDLE') {
+        return `<span class="badge b-amber">调度器未启动 (${esc(STATUS_LABELS[schedStatus] || schedStatus)})</span> <span class="muted">${esc(r.wait_reason || '开启节点调度器后开始按序派发')}</span>`;
+      }
+      const raw = String(r.wait_reason || '').trim();
+      const low = raw.toLowerCase();
+      if (r.priority_run) {
+        return `<span class="badge b-amber">优先让位准备中</span> <span class="muted">${esc(raw || '正在等待占位实验保存断点释放显卡')}</span>`;
+      }
+      if (!raw) {
+        return `<span class="badge b-slate">按顺位排队</span> <span class="muted">等待前序任务释放资源或下一个调度周期</span>`;
+      }
+      if (low.includes('external')) {
+        return `<span class="badge b-amber">外部进程占卡</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('disk')) {
+        return `<span class="badge b-red">磁盘空间不足</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('environment') || low.includes('python')) {
+        return `<span class="badge b-red">环境未就绪</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('reserv')) {
+        return `<span class="badge b-violet">多卡留位等待</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('vram') || low.includes('memory')) {
+        return `<span class="badge b-amber">显存不足</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('gpu') || low.includes('device') || low.includes('resource') || low.includes('free')) {
+        return `<span class="badge b-blue">等待空闲卡</span> <span>${esc(raw)}</span>`;
+      }
+      if (low.includes('window') || low.includes('schedule')) {
+        return `<span class="badge b-amber">非运行时段</span> <span>${esc(raw)}</span>`;
+      }
+      return esc(raw);
+    }
+
+    function renderQueueActiveBanner(nodeId, runningRuns) {
+      const banner = $('queue-active-banner');
+      const nodeObj = (state.overview?.nodes || []).find((n) => n.node_id === nodeId);
+      const gpus = nodeObj?.resources?.gpus || [];
+      const procs = nodeObj?.resources?.processes || [];
+      const schedStatus = nodeObj?.scheduler?.status || 'UNKNOWN';
+      const schedWarn = (schedStatus !== 'RUNNING' && schedStatus !== 'IDLE')
+        ? `<span class="badge b-amber">调度器状态：${esc(STATUS_LABELS[schedStatus] || schedStatus)}（未开启派发）</span>`
+        : `<span class="badge b-green">调度器运行中 · 按下方顺位自动派发</span>`;
+
+      const runChips = (runningRuns || []).map((r) => {
+        const prog = r.total_samples ? ` (${r.progress || 0}/${r.total_samples})` : '';
+        const cards = r.allocated_gpu_ids ? `GPU ${r.allocated_gpu_ids}` : 'CPU';
+        return `<span class="param-tag" style="cursor:pointer;" onclick="openRunDetail('${esc(nodeId)}','${esc(r.run_id)}')">
+          <span class="badge b-blue">${esc(cards)}</span>
+          <strong>${esc(r.owner_name || '—')}</strong> · ${esc(r.run_id)} (${esc(r.project)})${esc(prog)}
+        </span>`;
+      });
+
+      const activeGpuIndices = new Set();
+      gpus.forEach((g) => { if (g.activeRun) activeGpuIndices.add(g.index); });
+      const extChips = procs
+        .filter((p) => !activeGpuIndices.has(p.gpuIndex))
+        .map((p) => `<span class="param-tag"><span class="badge b-amber">外部占卡 GPU #${p.gpuIndex}</span> <strong>${esc(p.username || 'pid ' + p.pid)}</strong> · ${(p.usedMemory ?? 0).toFixed(1)}G</span>`);
+
+      const items = [...runChips, ...extChips];
+      banner.innerHTML = `
+        <div style="padding:11px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong>当前节点 (${esc(nodeId)}) 正在运行 / 占卡实况</strong>
+            ${schedWarn}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${items.length ? items.join('') : '<span class="muted">当前没有任何正在运行的实验或外部占卡进程。</span>'}
+          </div>
+        </div>`;
+      banner.classList.remove('hidden');
+    }
+
     async function loadRuns() {
       const nodeId = state.selectedNode;
       const mode = state.viewMode;
@@ -1006,6 +1101,11 @@
       const owner = $('run-owner-filter').value.trim();
       const isQueue = mode === 'queue';
       let runs = [];
+      let runningOnNode = [];
+
+      if (!isQueue) {
+        $('queue-active-banner').classList.add('hidden');
+      }
 
       if (isQueue && nodeId === '__all__') {
         const firstOnline = (state.overview?.nodes || []).find((n) => n.online);
@@ -1022,8 +1122,13 @@
         runs = data.runs || [];
       } else if (isQueue) {
         const q = new URLSearchParams({ page: '1', page_size: '50', owner });
-        const data = await api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?` + q.toString());
-        runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
+        const [qData, rData] = await Promise.all([
+          api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/queue?` + q.toString()),
+          api('GET', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/runs?page=1&page_size=25&status=RUNNING`).catch(() => ({ runs: [] })),
+        ]);
+        runs = (qData.runs || []).map((r) => ({ ...r, node_id: nodeId }));
+        runningOnNode = rData.runs || [];
+        renderQueueActiveBanner(nodeId, runningOnNode);
       } else {
         const q = new URLSearchParams({ page: '1', page_size: '50', search, owner, status: state.statusFilter });
         if (mode === 'mine') q.set('mine', '1');
@@ -1031,8 +1136,10 @@
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
       }
 
+      const nodeObj = (state.overview?.nodes || []).find((n) => n.node_id === nodeId);
+
       $('runs-thead').innerHTML = isQueue
-        ? '<tr><th>顺位</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>'
+        ? '<tr><th>调度顺位</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>'
         : '<tr><th>节点</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>状态</th><th>实验进度</th><th>优先级 / 卡</th><th>操作</th></tr>';
 
       $('runs-tbody').innerHTML = runs.map((r) => {
@@ -1047,16 +1154,17 @@
 
         if (isQueue) {
           const isTrialLease = Boolean(r.lease_id);
+          const prioBadge = r.priority_run ? ' <span class="badge b-amber">优先运行</span>' : '';
           const req = `${r.requested_gpu_count || 0} 卡${r.requested_gpu_model ? ' (' + esc(r.requested_gpu_model) + ')' : ''}`;
-          const resv = (r.reserved_gpu_ids || []).length ? ` · 留位 ${JSON.stringify(r.reserved_gpu_ids)}` : '';
+          const resv = (r.reserved_gpu_ids || []).length ? ` <span class="badge b-violet">已留位 GPU ${esc(JSON.stringify(r.reserved_gpu_ids))}</span>` : '';
           return `<tr class="clickable" onclick="openRunDetail('${esc(r.node_id)}','${esc(r.run_id)}')">
-            <td class="mono"><strong>#${r.queue_position}</strong></td>
+            <td class="mono"><strong>#${r.queue_position}</strong>${prioBadge}</td>
             <td class="mono">${esc(r.run_id)}${isTrialLease ? ' <span class="badge b-violet">Trial</span>' : ''}</td>
             <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
             <td class="desc-cell"><strong>${esc(r.project)}</strong>${kindTag}<div class="desc-sub">${esc(r.description || '')}</div></td>
             <td class="mono">P${r.priority ?? 0}</td>
             <td class="mono">${req}${resv}</td>
-            <td class="muted">${esc(r.wait_reason || '等待派发')}</td>
+            <td>${formatWaitReason(r, nodeObj)}</td>
             <td><div class="actions">${quickBtns.join('')}</div></td>
           </tr>`;
         }
@@ -1873,8 +1981,101 @@
     };
 
     $('copy-join-btn').onclick = async () => {
-      await navigator.clipboard.writeText($('join-cmd').textContent);
-      toast('已复制到剪贴板');
+      await copyText($('join-cmd').textContent);
+    };
+
+    let currentMcpPlainToken = '';
+    async function renderMcpSetupModal(mintedToken = '') {
+      currentMcpPlainToken = mintedToken || currentMcpPlainToken;
+      const meta = await api('GET', '/api/v1/hub/auth/mcp-token');
+      const hubUrl = window.location.origin;
+      const tokDisplay = currentMcpPlainToken || (meta.has_token ? '<已保存的_TOKEN_如需查看请点上方重新生成>' : '<请先点击上方按钮生成个人_MCP_TOKEN>');
+      const mcpJson = JSON.stringify({
+        mcpServers: {
+          'rexp-hub': {
+            command: 'rexp',
+            args: ['hub', 'mcp'],
+            env: {
+              REXP_HUB_URL: hubUrl,
+              REXP_HUB_TOKEN: tokDisplay,
+            },
+          },
+        },
+      }, null, 2);
+      const codexCmd = `codex mcp add rexp-hub -e REXP_HUB_URL=${hubUrl} -e REXP_HUB_TOKEN=${tokDisplay} -- rexp hub mcp`;
+      const cliCmd = `rexp hub login --url ${hubUrl} --username ${state.me?.username || ''}`;
+      const statusHtml = meta.has_token
+        ? `<span class="badge b-green">已启用个人 MCP Token</span> <span class="muted mono">创建于 ${(meta.created_at || '').replace('T', ' ').slice(0, 19)}</span>`
+        : `<span class="badge b-slate">尚未生成个人 MCP Token</span>`;
+
+      openModal('一键获取 MCP / CLI 接入配置', `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 12px;border-radius:9px;background:var(--surface-muted);border:1px solid var(--border);">
+            <div>${statusHtml}</div>
+            <div class="actions">
+              ${meta.has_token ? '<button class="btn btn-sm btn-danger" onclick="revokeMcpToken()">吊销</button>' : ''}
+              <button class="btn btn-sm btn-primary" onclick="mintMcpToken()">${meta.has_token ? '重新生成 Token' : '一键生成个人 Token'}</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size:12px;">
+            个人 MCP Token 默认有效期 365 天，固定以安全的 <strong>member</strong> 权限运行（可查全集群卡况、提交与管理本人实验，不会误操作调度器或他人任务）；重新生成后旧 Token 自动失效。
+            ${currentMcpPlainToken ? '<strong style="color:var(--green);">新 Token 已自动填入下方配置，请直接点击复制（关闭后不再明文显示）。</strong>' : ''}
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+              <strong>1. Claude Code / Cursor / Antigravity (mcpServers JSON)</strong>
+              <button class="btn btn-xs" onclick="copyMcpSnippet('json')">复制 JSON</button>
+            </div>
+            <pre id="mcp-snip-json" class="code-box" style="margin:0;max-height:175px;overflow:auto;">${esc(mcpJson)}</pre>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+              <strong>2. Codex CLI 一行注册</strong>
+              <button class="btn btn-xs" onclick="copyMcpSnippet('codex')">复制命令</button>
+            </div>
+            <pre id="mcp-snip-codex" class="code-box" style="margin:0;overflow-x:auto;">${esc(codexCmd)}</pre>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+              <strong>3. 个人电脑终端 CLI 登录</strong>
+              <button class="btn btn-xs" onclick="copyMcpSnippet('cli')">复制命令</button>
+            </div>
+            <pre id="mcp-snip-cli" class="code-box" style="margin:0;overflow-x:auto;">${esc(cliCmd)}</pre>
+          </div>
+        </div>
+      `);
+    }
+
+    $('mcp-setup-btn').onclick = async () => {
+      currentMcpPlainToken = '';
+      try { await renderMcpSetupModal(''); } catch (err) { toast(err.message, true); }
+    };
+
+    window.mintMcpToken = async () => {
+      try {
+        const res = await api('POST', '/api/v1/hub/auth/mcp-token', { ttl_days: 365 });
+        await renderMcpSetupModal(res.token);
+        toast('已生成新的个人 MCP Token 并自动填入下方配置');
+      } catch (err) { toast(err.message, true); }
+    };
+
+    window.revokeMcpToken = async () => {
+      if (!confirm('确认吊销当前个人 MCP Token？吊销后已配置该 Token 的 AI Agent 将需要重新生成。')) return;
+      try {
+        await api('POST', '/api/v1/hub/auth/mcp-token', { action: 'revoke' });
+        currentMcpPlainToken = '';
+        await renderMcpSetupModal('');
+        toast('个人 MCP Token 已吊销');
+      } catch (err) { toast(err.message, true); }
+    };
+
+    window.copyMcpSnippet = async (which) => {
+      const map = { json: 'mcp-snip-json', codex: 'mcp-snip-codex', cli: 'mcp-snip-cli' };
+      const text = $(map[which])?.textContent || '';
+      if (which !== 'cli' && !currentMcpPlainToken) {
+        return toast('请先点击上方「生成个人 Token」，再复制带真实密钥的配置', true);
+      }
+      await copyText(text);
     };
 
     let createUserRole = 'member';

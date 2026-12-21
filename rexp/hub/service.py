@@ -173,6 +173,32 @@ class HubService:
         )
         return result
 
+    def get_my_mcp_token(self, session: dict) -> dict:
+        return {
+            "username": session["username"],
+            **self.store.get_mcp_token_meta(session["username"]),
+        }
+
+    def create_my_mcp_token(self, session: dict, *, ttl_days: float = 365.0) -> dict:
+        ttl = max(1.0, min(3650.0, float(ttl_days))) * 86400.0
+        issued = self.store.create_mcp_token(session["username"], ttl_seconds=ttl)
+        self.store.record_audit(
+            actor=session["username"],
+            role=session["role"],
+            action="auth.mcp_token.create",
+            detail={"ttl_days": round(ttl / 86400.0, 1)},
+        )
+        return issued
+
+    def revoke_my_mcp_token(self, session: dict) -> dict:
+        result = self.store.revoke_mcp_tokens(session["username"])
+        self.store.record_audit(
+            actor=session["username"],
+            role=session["role"],
+            action="auth.mcp_token.revoke",
+        )
+        return result
+
     # ---------------- notifications & SMTP settings --------------------
     def get_my_notifications(self, session: dict) -> dict:
         cfg = self.store.get_user_notifications(session["username"])
@@ -387,7 +413,7 @@ class HubService:
         )
         resolved_hub = (hub_url or "http://<HUB_HOST>:8800").rstrip("/")
         cmd_parts = [
-            "sudo bash install-lab-node.sh",
+            "sudo bash tools/lab-node/install-lab-node.sh",
             f"--join {resolved_hub}",
             f"--join-token {record['join_token']}",
             "--host <NODE_IP> --port 8787 --allow-http",

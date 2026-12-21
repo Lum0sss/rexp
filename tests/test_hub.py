@@ -823,3 +823,40 @@ class CentralHubTests(unittest.TestCase):
                 time.sleep(0.05)
         self.assertEqual([u for u, _ in sent_to], [self.username])
         self.assertIn(run["run_id"], sent_to[0][1])
+
+    def test_personal_mcp_token_rotation_member_scope_and_revocation(self):
+        from rexp.hub.client import HubClient, HubClientError
+
+        admin = HubClient(base_url=self.hub_url, token="")
+        admin.login("labadmin", "admin-secret")
+
+        meta0 = admin.request("GET", "/api/v1/hub/auth/mcp-token")
+        self.assertFalse(meta0["has_token"])
+
+        # Minting an MCP token (even by admin) yields a member-scoped token and keeps Web session alive.
+        tok1 = admin.request("POST", "/api/v1/hub/auth/mcp-token", body={"ttl_days": 90})
+        self.assertEqual(tok1["role"], "member")
+        self.assertTrue(admin.request("GET", "/api/v1/hub/auth/mcp-token")["has_token"])
+
+        mcp_client1 = HubClient(base_url=self.hub_url, token=tok1["token"])
+        self.assertEqual(mcp_client1.me()["role"], "member")
+        # Member-scoped MCP token cannot access admin-only endpoints.
+        with self.assertRaises(HubClientError) as err:
+            mcp_client1.request("GET", "/api/v1/hub/users")
+        self.assertEqual(err.exception.status, 403)
+
+        # Rotating mints a new token, revokes the previous MCP token, and still keeps the admin Web session active.
+        tok2 = admin.request("POST", "/api/v1/hub/auth/mcp-token", body={"ttl_days": 365})
+        with self.assertRaises(HubClientError) as err1:
+            mcp_client1.me()
+        self.assertEqual(err1.exception.status, 401)
+        self.assertEqual(admin.me()["role"], "admin")
+        mcp_client2 = HubClient(base_url=self.hub_url, token=tok2["token"])
+        self.assertEqual(mcp_client2.me()["username"], "labadmin")
+
+        # Explicit revocation disables the MCP token immediately.
+        admin.request("POST", "/api/v1/hub/auth/mcp-token", body={"action": "revoke"})
+        self.assertFalse(admin.request("GET", "/api/v1/hub/auth/mcp-token")["has_token"])
+        with self.assertRaises(HubClientError) as err2:
+            mcp_client2.me()
+        self.assertEqual(err2.exception.status, 401)

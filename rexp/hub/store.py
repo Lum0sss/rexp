@@ -103,6 +103,7 @@ class HubStore:
                     token_hash TEXT PRIMARY KEY,
                     username TEXT NOT NULL,
                     role TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'web',
                     created_at TEXT NOT NULL,
                     expires_at REAL NOT NULL,
                     revoked INTEGER NOT NULL DEFAULT 0
@@ -146,6 +147,9 @@ class HubStore:
                 self._conn.execute("UPDATE users SET server_username = username WHERE server_username IS NULL")
             if "server_uid" not in cols:
                 self._conn.execute("ALTER TABLE users ADD COLUMN server_uid INTEGER")
+            session_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "kind" not in session_cols:
+                self._conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
             self._conn.commit()
 
     # ---------------- nodes --------------------------------------------
@@ -330,7 +334,8 @@ class HubStore:
                     """,
                     (final_username, final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
                 )
-                self._conn.execute("UPDATE sessions SET username=?, role=? WHERE username=?", (final_username, final_role, target_username))
+                self._conn.execute("UPDATE sessions SET username=? WHERE username=?", (final_username, target_username))
+                self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, final_username))
                 self._conn.execute("UPDATE user_node_bindings SET username=? WHERE username=?", (final_username, target_username))
                 self._conn.execute("UPDATE user_notifications SET username=? WHERE username=?", (final_username, target_username))
             else:
@@ -341,7 +346,7 @@ class HubStore:
                     """,
                     (final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
                 )
-                self._conn.execute("UPDATE sessions SET role=? WHERE username=?", (final_role, target_username))
+                self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, target_username))
             self._conn.commit()
         return self.get_user(final_username)
 
@@ -413,16 +418,44 @@ class HubStore:
         }
 
     # ---------------- sessions -----------------------------------------
-    def create_session(self, username: str, role: str, ttl_seconds: float) -> dict:
+    def create_session(self, username: str, role: str, ttl_seconds: float, *, kind: str = "web") -> dict:
         token = secrets.token_urlsafe(40)
+        created_at = now_iso()
         expires_at = time.time() + ttl_seconds
         with self._lock:
             self._conn.execute(
-                "INSERT INTO sessions(token_hash, username, role, created_at, expires_at, revoked) VALUES(?, ?, ?, ?, ?, 0)",
-                (_token_digest(token), username, role, now_iso(), expires_at),
+                "INSERT INTO sessions(token_hash, username, role, kind, created_at, expires_at, revoked) VALUES(?, ?, ?, ?, ?, ?, 0)",
+                (_token_digest(token), username, role, kind, created_at, expires_at),
             )
             self._conn.commit()
-        return {"token": token, "username": username, "role": role, "expires_at": expires_at}
+        return {"token": token, "username": username, "role": role, "kind": kind, "created_at": created_at, "expires_at": expires_at}
+
+    def get_mcp_token_meta(self, username: str) -> dict:
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT created_at, expires_at FROM sessions
+                WHERE username=? AND kind='mcp' AND revoked=0 AND expires_at>?
+                ORDER BY expires_at DESC LIMIT 1
+                """,
+                (username, now),
+            ).fetchone()
+        if not row:
+            return {"has_token": False, "created_at": None, "expires_at": None}
+        return {"has_token": True, "created_at": row["created_at"], "expires_at": row["expires_at"]}
+
+    def create_mcp_token(self, username: str, ttl_seconds: float = 365 * 86400.0) -> dict:
+        with self._lock:
+            self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=? AND kind='mcp'", (username,))
+            self._conn.commit()
+        return self.create_session(username, "member", ttl_seconds, kind="mcp")
+
+    def revoke_mcp_tokens(self, username: str) -> dict:
+        with self._lock:
+            self._conn.execute("UPDATE sessions SET revoked=1 WHERE username=? AND kind='mcp'", (username,))
+            self._conn.commit()
+        return {"ok": True}
 
     def get_session(self, token: str) -> dict | None:
         if not token:
