@@ -163,6 +163,10 @@ find_python3() {
 }
 
 if [[ $reuse_existing -eq 0 ]]; then
+if [[ -d "$runtime" && ! -e "$data" && ! -x "$runtime/runtime/bin/rexp" ]]; then
+  echo "Cleaning up incomplete previous runtime at ${runtime}..."
+  rm -rf "$runtime"
+fi
 check_targets=("$runtime" "$data" "$run_dir")
 [[ $has_systemd -eq 1 ]] && check_targets+=("$unit")
 for target in "${check_targets[@]}"; do
@@ -237,14 +241,54 @@ if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
   [[ -f "$tls_cert" && -f "$tls_key" ]] || { echo "Both --tls-cert and --tls-key must exist." >&2; exit 1; }
 fi
 
+if [[ -z "${PIP_INDEX_URL:-}" && -z "${UV_INDEX_URL:-}" ]]; then
+  selected_mirror="$("$py_bin" - <<'PY'
+from urllib.request import Request, urlopen
+import time
+
+candidates = [
+    "https://pypi.tuna.tsinghua.edu.cn/simple/",
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://pypi.org/simple/",
+]
+best_url, best_dt = "", 999.0
+for url in candidates:
+    t0 = time.monotonic()
+    try:
+        req = Request(url, method="HEAD", headers={"User-Agent": "rexp-installer/1"})
+        with urlopen(req, timeout=2.5) as resp:
+            if resp.status < 400:
+                dt = time.monotonic() - t0
+                if dt < best_dt:
+                    best_dt, best_url = dt, url
+                if dt < 0.8:
+                    break
+    except Exception:
+        continue
+print(best_url)
+PY
+)"
+  if [[ -n "$selected_mirror" ]]; then
+    export PIP_INDEX_URL="$selected_mirror"
+    export UV_INDEX_URL="$selected_mirror"
+    echo "Using PyPI index: ${selected_mirror}"
+  fi
+fi
+
 install -d -m 0755 "$runtime"
-if [[ $has_stdlib_venv -eq 1 ]]; then
-  "$py_bin" -m venv "$runtime/runtime"
-  "$runtime/runtime/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-  "$runtime/runtime/bin/python" -m pip install "$package_spec"
-else
-  "$uv_bin" venv --python "$py_bin" "$runtime/runtime"
-  "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"
+install_pkg() {
+  if [[ $has_stdlib_venv -eq 1 ]]; then
+    "$py_bin" -m venv "$runtime/runtime"
+    "$runtime/runtime/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
+    "$runtime/runtime/bin/python" -m pip install "$package_spec"
+  else
+    "$uv_bin" venv --python "$py_bin" "$runtime/runtime"
+    "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"
+  fi
+}
+if ! install_pkg; then
+  rm -rf "$runtime"
+  exit 1
 fi
 chmod -R a+rX,go-w "$runtime"
 chmod 0755 "$runtime/runtime"
