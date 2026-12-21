@@ -26,6 +26,7 @@ enable_boot=0
 join_url=""
 join_token=""
 description=""
+emit_code=0
 declare -a shared_roots=()
 
 usage() {
@@ -48,6 +49,7 @@ Options:
   --package SPEC_OR_WHEEL     Package dir, git URL, wheel, or PyPI spec (default: local repo or GitHub)
   --join HUB_URL              Auto-register this node with a Central Hub after startup
   --join-token TOKEN          One-time join token issued by the Central Hub
+  --emit-code                 Print a one-line rexp-node:// connection code (for Hub-pull onboarding)
   --description TEXT          Optional human-readable node description for the Hub
   -h, --help                  Show this help message
 EOF
@@ -70,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --package) package_spec="$2"; shift 2 ;;
     --join) join_url="$2"; shift 2 ;;
     --join-token) join_token="$2"; shift 2 ;;
+    --emit-code) emit_code=1; shift ;;
     --description) description="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -90,7 +93,7 @@ if [[ -n "$join_url" || -n "$join_token" ]]; then
 fi
 
 reuse_existing=0
-if [[ -n "$join_url" && -f "$unit" && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
+if [[ ( -n "$join_url" || $emit_code -eq 1 ) && -f "$unit" && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
   existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$unit" | head -n 1)"
   if [[ -n "$existing_port" ]]; then
     port="$existing_port"
@@ -286,8 +289,8 @@ then
 fi
 
 echo ""
+api_advertised="${scheme}://${probe_host}:${port}"
 if [[ -n "$join_url" ]]; then
-  api_advertised="${scheme}://${probe_host}:${port}"
   "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${join_url%/}/api/v1/hub/nodes/join" "$join_token" "$api_advertised" "$node_id" "$description" <<'PY'
 import json, ssl, sys
 from urllib.error import HTTPError, URLError
@@ -328,3 +331,24 @@ echo "  Service:       systemctl status ${service}"
 echo "  Member socket: ${socket_path}"
 echo "  Member CLI:    ${runtime}/runtime/bin/rexp connect --socket ${socket_path}"
 echo "  Registration:  ${data}/.platform/node-registration.json (root-only)"
+
+if [[ -z "$join_url" || $emit_code -eq 1 ]]; then
+  conn_code="$("$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "$api_advertised" "$node_id" "$description" <<'PY'
+import base64, json, sys
+reg_path, api_url, node_id, desc = sys.argv[1:5]
+reg = json.load(open(reg_path))
+raw = json.dumps({
+    "v": 1,
+    "api_url": api_url,
+    "token": reg["token"],
+    "node_id": node_id,
+    "description": desc,
+}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+print("rexp-node://" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
+PY
+)"
+  echo ""
+  echo "=== One-Way Hub Connection Code (keep secret; paste into Hub Web UI) ==="
+  echo "${conn_code}"
+  echo "========================================================================"
+fi

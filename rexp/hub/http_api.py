@@ -133,6 +133,7 @@ class HubApi:
                     token=str(body.get("token", "")),
                     node_id=body.get("node_id"),
                     description=str(body.get("description", "")),
+                    connection_code=body.get("connection_code"),
                 )
 
         if pathname == "/api/v1/hub/users":

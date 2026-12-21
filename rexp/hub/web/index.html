@@ -580,6 +580,58 @@
             <div id="join-cmd" class="code-box"></div>
           </div>
         </div>
+
+        <details class="card" style="cursor:default;">
+          <summary style="cursor:pointer;font-weight:600;font-size:14px;outline:none;user-select:none;">
+            反向 / 离线接入（节点无需知道或访问 Hub 地址，适用于单向跨网段或云容器）
+          </summary>
+          <div style="margin-top:12px;display:flex;flex-direction:column;gap:14px;">
+            <div class="muted" style="font-size:12.5px;">
+              当新服务器无法反向访问 Hub 时，在节点上不带 <code>--join</code> 独立完成安装，脚本会自动分配端口并在终端输出一行 <code>rexp-node://...</code> 连接码；将其粘回下方，由 Hub 主动单向连接节点即可。
+            </div>
+            <div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);">
+              <div style="font-weight:600;margin-bottom:8px;">第一步：在新服务器上独立安装节点（不含 Hub 地址）</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;align-items:end;margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label>节点监听 IP</label>
+                  <input id="ow-host" class="input mono" value="0.0.0.0" placeholder="如 10.100.100.67 或 0.0.0.0" oninput="updateOneWayCmd()" />
+                </div>
+                <div class="field" style="margin:0;">
+                  <label>节点名称（可选）</label>
+                  <input id="ow-node-id" class="input mono" placeholder="如 gpu-musa-01" oninput="updateOneWayCmd()" />
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <button type="button" id="ow-autostart-btn" class="switch-btn" onclick="toggleOneWayAutostart()">
+                    <span class="switch-dot"></span>调度器自启：关
+                  </button>
+                  <button type="button" class="btn btn-sm" onclick="copyText($('ow-cmd').textContent)">复制安装命令</button>
+                </div>
+              </div>
+              <div id="ow-cmd" class="code-box">sudo bash tools/lab-node/install-lab-node.sh --host 0.0.0.0 --allow-http --emit-code</div>
+            </div>
+
+            <form id="oneway-connect-form" style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);">
+              <div style="font-weight:600;margin-bottom:8px;">第二步：粘贴节点输出的连接码（由 Hub 单向连接节点）</div>
+              <div class="field">
+                <label>节点连接码（必填，安装完成后终端输出的 <code>rexp-node://...</code>）</label>
+                <input id="ow-code" class="input mono" required placeholder="rexp-node://eyJ2IjoxLCJhcGlfdXJsI..." />
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
+                <div class="field" style="margin:0;">
+                  <label>覆盖访问地址（可选，仅端口映射 / SSH 隧道时填写）</label>
+                  <input id="ow-override-url" class="input mono" placeholder="留空默认使用连接码内地址；映射时填如 http://10.100.100.xx:8787" />
+                </div>
+                <div class="field" style="margin:0;">
+                  <label>备注（可选）</label>
+                  <input id="ow-desc" class="input" placeholder="如 摩尔线程测试机" />
+                </div>
+              </div>
+              <div style="margin-top:12px;">
+                <button class="btn btn-primary" type="submit">由 Hub 单向连接并添加节点</button>
+              </div>
+            </form>
+          </div>
+        </details>
       </section>
 
       <!-- Users & Audit Tab (Admin) -->
@@ -2019,6 +2071,40 @@
 
     $('copy-join-btn').onclick = async () => {
       await copyText($('join-cmd').textContent);
+    };
+
+    let owAutoStart = false;
+    window.updateOneWayCmd = () => {
+      const host = ($('ow-host')?.value || '').trim() || '0.0.0.0';
+      const nid = ($('ow-node-id')?.value || '').trim();
+      const parts = ['sudo bash tools/lab-node/install-lab-node.sh', `--host ${host}`, '--allow-http', '--emit-code'];
+      if (owAutoStart) parts.push('--start-scheduler --enable-boot');
+      if (nid) parts.push(`--node-id ${nid}`);
+      if ($('ow-cmd')) $('ow-cmd').textContent = parts.join(' ');
+    };
+
+    window.toggleOneWayAutostart = () => {
+      owAutoStart = !owAutoStart;
+      const btn = $('ow-autostart-btn');
+      if (btn) {
+        btn.classList.toggle('on', owAutoStart);
+        btn.innerHTML = `<span class="switch-dot"></span>调度器自启：${owAutoStart ? '开' : '关'}`;
+      }
+      window.updateOneWayCmd();
+    };
+
+    $('oneway-connect-form').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const res = await api('POST', '/api/v1/hub/nodes', {
+          connection_code: $('ow-code').value.trim(),
+          api_url: $('ow-override-url').value.trim(),
+          description: $('ow-desc').value.trim(),
+        });
+        $('ow-code').value = '';
+        toast(`节点 ${res.node_id} 已由 Hub 单向验证并接入成功！`);
+        switchTab('overview');
+      } catch (err) { toast(err.message, true); }
     };
 
     let currentMcpPlainToken = '';

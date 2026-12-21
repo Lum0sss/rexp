@@ -321,17 +321,67 @@ class HubService:
         return {"users": self.store.list_users()}
 
     # ---------------- nodes & onboarding -------------------------------
+    @staticmethod
+    def encode_node_connection_code(
+        *,
+        api_url: str,
+        token: str,
+        node_id: str = "",
+        description: str = "",
+    ) -> str:
+        import base64
+
+        raw = json.dumps(
+            {
+                "v": 1,
+                "api_url": api_url.strip(),
+                "token": token.strip(),
+                "node_id": (node_id or "").strip(),
+                "description": (description or "").strip(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        return f"rexp-node://{encoded}"
+
+    @staticmethod
+    def decode_node_connection_code(code: str) -> dict:
+        import base64
+
+        text = (code or "").strip()
+        if not text.startswith("rexp-node://"):
+            raise HubError(400, "Connection code must start with rexp-node://")
+        b64 = text[len("rexp-node://"):].strip()
+        if not b64:
+            raise HubError(400, "Empty connection code")
+        padded = b64 + "=" * (-len(b64) % 4)
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception as exc:
+            raise HubError(400, "Invalid connection code format") from exc
+        if not isinstance(payload, dict) or not payload.get("api_url") or not payload.get("token"):
+            raise HubError(400, "Connection code is missing api_url or token")
+        return payload
+
     def register_node(
         self,
         session: dict | None,
         *,
-        api_url: str,
-        token: str,
+        api_url: str = "",
+        token: str = "",
         node_id: str | None = None,
         description: str = "",
+        connection_code: str | None = None,
     ) -> dict:
         if session is not None:
             self._require_admin(session)
+        if connection_code and str(connection_code).strip():
+            decoded = self.decode_node_connection_code(str(connection_code))
+            api_url = (api_url or "").strip() or str(decoded.get("api_url", "")).strip()
+            token = (token or "").strip() or str(decoded.get("token", "")).strip()
+            node_id = (node_id or "").strip() or (str(decoded.get("node_id", "")).strip() or None)
+            description = (description or "").strip() or str(decoded.get("description", "")).strip()
         if not api_url or not token:
             raise HubError(400, "Both api_url and token are required")
         try:

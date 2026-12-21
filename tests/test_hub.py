@@ -320,6 +320,22 @@ class CentralHubTests(unittest.TestCase):
             })
         self.assertEqual(err.exception.code, 401)
 
+        # One-way connection code onboarding (node never contacts Hub; Hub connects one-way).
+        from rexp.hub.service import HubService
+        code = HubService.encode_node_connection_code(
+            api_url="http://172.17.0.2:8787",
+            token=self.node_a["token"],
+            node_id="oneway-node-a",
+            description="container behind port map",
+        )
+        oneway = self._http("POST", "/api/v1/hub/nodes", token=admin_tok, body={
+            "connection_code": code,
+            "api_url": self.node_a["url"],  # override internal container URL with external mapped URL
+        })
+        self.assertEqual(oneway["node_id"], "oneway-node-a")
+        self.assertEqual(oneway["api_url"], self.node_a["url"])
+        self.assertEqual(oneway["description"], "container behind port map")
+
     def test_remote_submit_run_logs_assets_and_maintenance_gate(self):
         from rexp.hub.client import HubClient, HubClientError
 
