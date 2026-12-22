@@ -95,7 +95,8 @@ class NodeApi:
             finally:
                 store.close()
         if pathname == '/api/v1/resources' and method == 'GET':
-            snap = self.cached('resources', 2, resource_snapshot)
+            node_hw = self.cached('node_hw', 60, lambda: services.node_info(paths) or None)
+            snap = self.cached('resources', 2, lambda: resource_snapshot(node=node_hw))
             storage = self.cached('disk_usage', 15, lambda: lab.storage_info(paths, include_user_usage=True))
             return {**snap, 'storage': storage}
         if pathname == '/api/v1/assets' and method == 'GET':

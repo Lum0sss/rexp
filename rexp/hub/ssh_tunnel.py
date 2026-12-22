@@ -135,6 +135,7 @@ class _TunnelWorker:
         ssh_bin: str,
         askpass_script: Path,
         pid_file: Path | None = None,
+        adopted_pid: int | None = None,
         spec: dict,
         ssh_password: str,
         local_port: int,
@@ -143,6 +144,7 @@ class _TunnelWorker:
         self.ssh_bin = ssh_bin
         self.askpass_script = askpass_script
         self.pid_file = pid_file
+        self.adopted_pid = adopted_pid
         self.spec = spec
         self.ssh_password = ssh_password
         self.local_port = local_port
@@ -200,6 +202,24 @@ class _TunnelWorker:
 
     def _run(self) -> None:
         first_attempt = True
+        if self.adopted_pid and _is_local_port_open(self.local_port):
+            with self.lock:
+                self.connected = True
+                self.last_error = None
+            first_attempt = False
+            self.ready_event.set()
+            while not self.stop_event.is_set() and self.adopted_pid:
+                try:
+                    os.kill(self.adopted_pid, 0)
+                    if not _is_local_port_open(self.local_port):
+                        break
+                except OSError:
+                    break
+                self.stop_event.wait(1.0)
+            self.adopted_pid = None
+            if self.stop_event.is_set():
+                return
+
         while not self.stop_event.is_set():
             try:
                 proc = self._spawn()
@@ -269,26 +289,36 @@ class _TunnelWorker:
                 self.stop()
                 raise RuntimeError(err or "SSH tunnel timed out before forwarding port became ready")
 
-    def stop(self) -> None:
+    def stop(self, *, detach: bool = False) -> None:
         self.stop_event.set()
         with self.lock:
             proc = self.proc
-            self.proc = None
+            adopted = self.adopted_pid
+            if not detach:
+                self.proc = None
+                self.adopted_pid = None
             self.connected = False
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
+        if not detach:
+            if proc is not None and proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
                 except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if adopted and adopted > 1:
+                import signal
+                try:
+                    os.kill(adopted, signal.SIGTERM)
+                except OSError:
                     pass
-        if self.pid_file is not None:
-            try:
-                self.pid_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if self.pid_file is not None:
+                try:
+                    self.pid_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if self.thread.is_alive() and threading.current_thread() is not self.thread:
             self.thread.join(timeout=2.0)
 
@@ -355,6 +385,27 @@ class SshTunnelManager:
                 pass
         pf.unlink(missing_ok=True)
 
+    def _check_live_tunnel_pid(self, key: str, expected_local_port: int) -> int | None:
+        pf = self._pid_file_for(key)
+        if not pf.is_file():
+            return None
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+            if pid <= 1:
+                return None
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            return None
+        cmdline_file = Path(f"/proc/{pid}/cmdline")
+        if cmdline_file.is_file():
+            try:
+                raw_cmd = cmdline_file.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                if "ssh" not in raw_cmd or f"127.0.0.1:{expected_local_port}:" not in raw_cmd:
+                    return None
+            except OSError:
+                return None
+        return pid if _is_local_port_open(expected_local_port) else None
+
     def restore_persisted(self) -> None:
         saved = self.store.get_hub_setting(self.SETTING_KEY)
         if not isinstance(saved, dict) or not saved:
@@ -368,15 +419,32 @@ class SshTunnelManager:
                 if node_id in self._workers:
                     continue
                 try:
-                    worker = self._start_for_key(
-                        node_id,
-                        ssh_command=str(cfg["ssh_command"]),
-                        ssh_password=str(cfg.get("ssh_password") or ""),
-                        remote_port=int(cfg["remote_port"]),
-                        preferred_local_port=int(cfg["local_port"]),
-                        wait_ready=False,
-                        persist=False,
-                    )
+                    saved_port = int(cfg["local_port"])
+                    live_pid = self._check_live_tunnel_pid(node_id, saved_port)
+                    if live_pid:
+                        spec = parse_ssh_command(str(cfg["ssh_command"]))
+                        worker = _TunnelWorker(
+                            ssh_bin=self._find_ssh_bin(),
+                            askpass_script=self._ensure_askpass(),
+                            pid_file=self._pid_file_for(node_id),
+                            adopted_pid=live_pid,
+                            spec=spec,
+                            ssh_password=str(cfg.get("ssh_password") or ""),
+                            local_port=saved_port,
+                            remote_port=int(cfg["remote_port"]),
+                        )
+                        self._workers[node_id] = worker
+                        worker.start(wait_ready=False)
+                    else:
+                        worker = self._start_for_key(
+                            node_id,
+                            ssh_command=str(cfg["ssh_command"]),
+                            ssh_password=str(cfg.get("ssh_password") or ""),
+                            remote_port=int(cfg["remote_port"]),
+                            preferred_local_port=saved_port,
+                            wait_ready=False,
+                            persist=False,
+                        )
                     updated_cfg = {**cfg, "local_port": int(worker.local_port)}
                     self._configs[node_id] = updated_cfg
                     if updated_cfg["local_port"] != cfg.get("local_port"):
@@ -552,9 +620,9 @@ class SshTunnelManager:
                 "last_error": last_err,
             }
 
-    def stop_all(self) -> None:
+    def stop_all(self, *, detach: bool = False) -> None:
         with self._lock:
             workers = list(self._workers.values())
             self._workers.clear()
         for w in workers:
-            w.stop()
+            w.stop(detach=detach)

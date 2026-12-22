@@ -72,11 +72,11 @@ class HubService:
         self._poller_thread = threading.Thread(target=_run, name="rexp-hub-poller", daemon=True)
         self._poller_thread.start()
 
-    def stop_poller(self) -> None:
+    def stop_poller(self, *, detach_tunnels: bool = False) -> None:
         self._poller_stop.set()
         if self._poller_thread and self._poller_thread.is_alive():
             self._poller_thread.join(timeout=3.0)
-        self.tunnels.stop_all()
+        self.tunnels.stop_all(detach=detach_tunnels)
 
     # ---------------- auth & sessions ----------------------------------
     def login(self, username: str, password: str) -> dict:

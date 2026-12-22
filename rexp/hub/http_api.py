@@ -330,6 +330,6 @@ def serve_hub(
     except KeyboardInterrupt:
         pass
     finally:
-        server._hub_service.stop_poller()
+        server._hub_service.stop_poller(detach_tunnels=True)
         server.server_close()
         server._hub_store.close()
