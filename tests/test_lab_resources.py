@@ -100,6 +100,34 @@ class LabResourceTests(unittest.TestCase):
         self.assertEqual(snap['processes'][0]['gpuIndex'], 0)
         self.assertEqual(snap['processes'][0]['usedMemory'], 10.0)
 
+        # Ascend 910B/A3 dual-die output (npu-smi 26.2+ with Chip Phy-ID column & ~3 GiB idle CANN HBM).
+        a3_node = {
+            'accelerator_backend': 'npu',
+            'gpu_devices': [
+                {'index': 0, 'card_id': 7, 'chip_id': 0, 'name': 'Ascend910', 'memory_mb': 65536},
+                {'index': 1, 'card_id': 7, 'chip_id': 1, 'name': 'Ascend910', 'memory_mb': 65536},
+            ],
+        }
+        a3_text = (
+            '| 7     Ascend910           | OK            | 157.7                37                      0    / 0                |\n'
+            '| 0     14                  | 0000:81:00.0  | 0                    0    / 0                3157 / 65536            |\n'
+            '| 7     Ascend910           | OK            | -                    36                      0    / 0                |\n'
+            '| 1     15                  | 0000:83:00.0  | 0                    0    / 0                2878 / 65536            |\n'
+            '| No running processes found in NPU 7                                                                              |\n'
+        )
+        with mock.patch('rexp.server.resource_snapshot.command', return_value=a3_text):
+            a3_snap = resource_snapshot(node=a3_node)
+            self.assertEqual(a3_snap['gpus'][0]['utilization'], 0.0)
+            self.assertEqual(a3_snap['gpus'][0]['temperature'], 37.0)
+            self.assertEqual(a3_snap['gpus'][0]['powerWatts'], 157.7)
+            self.assertAlmostEqual(a3_snap['gpus'][0]['usedMemory'], 3157 / 1024, places=3)
+            self.assertEqual(a3_snap['gpus'][1]['utilization'], 0.0)
+            self.assertEqual(a3_snap['gpus'][1]['temperature'], 36.0)
+            self.assertIsNone(a3_snap['gpus'][1]['powerWatts'])
+            self.assertAlmostEqual(a3_snap['gpus'][1]['usedMemory'], 2878 / 1024, places=3)
+            # Idle ~3.1 GiB CANN firmware HBM without processes must NOT be flagged as externally occupied!
+            self.assertEqual(external_occupancy(a3_node, snapshot=a3_snap), {})
+
     def test_cleanup_tmp_dir_retains_fresh_files_and_deletes_older_than_7_days(self):
         import os
         import tempfile

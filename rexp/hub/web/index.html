@@ -1030,12 +1030,14 @@
           + maintBtn + removeBtn
         ) : '';
         const dense = gpus.length >= 4;
+        const backend = (res.acceleratorBackend || 'cuda').toLowerCase();
         const gpuCards = gpus.map((g) => {
           const used = g.usedMemory ?? 0, total = g.totalMemory || 1;
           const pct = Math.min(100, Math.round((used / total) * 100));
           const cardProcs = procs.filter((p) => p.gpuIndex === g.index);
           const activeRun = g.activeRun;
-          const isExternal = !activeRun && (cardProcs.length > 0 || used * 1024 >= 512);
+          const vramBusyMb = backend === 'npu' ? Math.max(4608, total * 1024 * 0.08) : 512;
+          const isExternal = !activeRun && (cardProcs.length > 0 || used * 1024 >= vramBusyMb);
           const stalledMins = g.stalled ? Math.max(30, Math.round((g.zeroUtilSeconds || 1800) / 60)) : 0;
           const stallBadge = g.stalled
             ? `<span class="badge b-red" title="占卡期间连续 ${stalledMins} 分钟 GPU 算力为 0%，请检查是否死锁或卡住">疑似卡死 (${stalledMins}m 0%)</span>`

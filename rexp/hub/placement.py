@@ -8,17 +8,19 @@ from __future__ import annotations
 
 from rexp.core.device_policy import device_matches_model
 from rexp.core.schemas import ExperimentConfig
+from rexp.server.resource_snapshot import vram_busy_threshold_mb
 
 _QUEUED_KEYS = ("PENDING", "WAITING_FOR_RESOURCE", "WAITING_FOR_SCHEDULE")
 
 
-def _gpu_is_free(gpu: dict, busy_indices: set[int]) -> bool:
+def _gpu_is_free(gpu: dict, busy_indices: set[int], *, backend: str = "cuda") -> bool:
     if gpu.get("activeRun"):
         return False
     if gpu.get("index") in busy_indices:
         return False
     used = gpu.get("usedMemory")
-    if used is not None and used * 1024.0 >= 512.0:
+    thresh_mb = vram_busy_threshold_mb(backend, gpu.get("totalMemory"))
+    if used is not None and used * 1024.0 >= thresh_mb:
         return False
     return True
 
@@ -103,7 +105,7 @@ def evaluate_placement(
                     "reason": f"need {need_gpus} GPU(s){detail}{vram_detail}, node has {len(matching_gpus)}",
                 })
                 continue
-            free_matching = sum(1 for g in matching_gpus if _gpu_is_free(g, busy_indices))
+            free_matching = sum(1 for g in matching_gpus if _gpu_is_free(g, busy_indices, backend=backend))
 
         counts = node.get("runs_by_status") or {}
         queued_count = sum(int(counts.get(k) or 0) for k in _QUEUED_KEYS)

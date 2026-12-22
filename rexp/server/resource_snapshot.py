@@ -19,6 +19,19 @@ from rexp.server.node import detect_local_node, public_hardware
 EXTERNAL_VRAM_THRESHOLD_MIB = 512.0
 
 
+def vram_busy_threshold_mb(backend: str | None, total_gib: float | None = None, default_mb: float = 512.0) -> float:
+    """Return proc-less VRAM threshold (MiB) above which a device is treated as non-idle.
+
+    Huawei Ascend 910B/A3 CANN firmware reserves ~2.8–3.3 GiB of HBM at idle even
+    with zero compute processes, so proc-less occupancy on NPU uses a 4.5 GiB / 8%
+    floor while any listed compute process still marks the chip busy immediately.
+    """
+    if (backend or "").lower() == "npu":
+        total_mb = (float(total_gib) * 1024.0) if total_gib else 65536.0
+        return max(4608.0, total_mb * 0.08)
+    return float(default_mb)
+
+
 def command(args: list[str]) -> str:
     result = subprocess.run(
         args,
@@ -191,10 +204,16 @@ def _npu_processes(text: str, devices: list[dict], gpus: list[dict]) -> list[dic
             continue
         idx = by_board_chip[key]
         mem_mib = number(cells[3])
+        host_pid = int(cells[1])
+        chosen_pid = host_pid
+        if len(cells) >= 5 and cells[4].isdigit():
+            cont_pid = int(cells[4])
+            if cont_pid > 0 and (Path("/proc") / str(cont_pid)).exists():
+                chosen_pid = cont_pid
         processes.append({
             "gpuIndex": idx,
             "gpuUuid": by_index.get(idx, {}).get("uuid"),
-            "pid": int(cells[1]),
+            "pid": chosen_pid,
             "processName": cells[2] or None,
             "usedMemory": mem_mib / 1024 if mem_mib is not None else None,
         })
@@ -274,7 +293,7 @@ def resource_snapshot(node: dict | None = None) -> dict:
                     "powerWatts": number(facts[0]) if facts else None,
                     "temperature": number(facts[1]) if len(facts) > 1 else None,
                 }
-            elif board is not None and not identity[2]:
+            elif board is not None and (not identity[2] or identity[2].isdigit()) and not cells[1].isdigit():
                 device = next(
                     (d for d in devices if d.get("card_id") == board and d.get("chip_id") == int(identity[1])),
                     None,
@@ -317,7 +336,7 @@ def _format_occupancy_summary(users: list[str], procs: list[dict], used_gib: flo
 def external_occupancy(
     node_info: dict,
     *,
-    vram_threshold_mb: float = EXTERNAL_VRAM_THRESHOLD_MIB,
+    vram_threshold_mb: float | None = None,
     snapshot: dict | None = None,
 ) -> dict[int, dict]:
     """Identify accelerator devices currently non-idle at the hardware level.
@@ -348,7 +367,12 @@ def external_occupancy(
         used_gib = gpu.get("usedMemory")
         total_gib = gpu.get("totalMemory")
         used_mb = used_gib * 1024.0 if used_gib is not None else None
-        if not procs and (used_mb is None or used_mb < vram_threshold_mb):
+        eff_thresh = (
+            float(vram_threshold_mb)
+            if vram_threshold_mb is not None
+            else vram_busy_threshold_mb(node_backend(node_info), total_gib)
+        )
+        if not procs and (used_mb is None or used_mb < eff_thresh):
             continue
         users = sorted({p["username"] for p in procs if p.get("username")})
         busy[idx] = {

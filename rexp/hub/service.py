@@ -10,6 +10,7 @@ import time
 from rexp.hub.node_client import NodeClientError, probe_node, request_node
 from rexp.hub.ssh_tunnel import SshTunnelManager, extract_remote_port
 from rexp.hub.store import HubStore, verify_password
+from rexp.server.resource_snapshot import vram_busy_threshold_mb
 
 ADMIN_SESSION_TTL_SECONDS = 1800.0   # 30 minutes; never auto-extended by polling
 MEMBER_SESSION_TTL_SECONDS = 86400.0  # 24 hours
@@ -728,12 +729,14 @@ class HubService:
                     now_mono = time.monotonic()
                     enriched_gpus = []
                     active_keys = set()
+                    res_backend = resources.get("acceleratorBackend") or "cuda"
                     for g in resources["gpus"]:
                         idx = g.get("index")
                         active_run = gpu_runs.get(idx)
                         card_procs = procs_by_gpu.get(idx, [])
                         used_mem = g.get("usedMemory")
-                        occupied = bool(active_run) or bool(card_procs) or (used_mem is not None and used_mem * 1024 >= 512.0)
+                        thresh_mb = vram_busy_threshold_mb(res_backend, g.get("totalMemory"))
+                        occupied = bool(active_run) or bool(card_procs) or (used_mem is not None and used_mem * 1024 >= thresh_mb)
                         util = g.get("utilization")
                         holder_tag = (
                             f"run:{active_run['run_id']}"
@@ -841,16 +844,18 @@ class HubService:
                 continue
             online_count += 1
             res = item.get("resources") or {}
+            res_backend = res.get("acceleratorBackend") or "cuda"
             gpus = res.get("gpus") or []
             procs = res.get("processes") or []
             busy_indices = {p.get("gpuIndex") for p in procs if isinstance(p.get("gpuIndex"), int)}
             for gpu in gpus:
                 total_gpus += 1
                 used = gpu.get("usedMemory")
+                thresh_mb = vram_busy_threshold_mb(res_backend, gpu.get("totalMemory"))
                 is_busy = (
                     bool(gpu.get("activeRun"))
                     or (gpu.get("index") in busy_indices)
-                    or (used is not None and used * 1024 >= 512.0)
+                    or (used is not None and used * 1024 >= thresh_mb)
                 )
                 if is_busy:
                     busy_gpus += 1
