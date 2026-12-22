@@ -966,6 +966,67 @@ class HubService:
         runs.sort(key=lambda r: r.get("submitted_at") or "", reverse=True)
         return {"runs": runs, "errors": errors, "total": len(runs)}
 
+    def cluster_queue(
+        self,
+        session: dict,
+        *,
+        search: str = "",
+        owner: str = "",
+        limit_per_node: int = 50,
+        mine: bool = False,
+    ) -> dict:
+        limit_per_node = max(1, min(100, int(limit_per_node)))
+        nodes = [n for n in self.store.list_nodes(include_secret=True) if n["status"] != "disabled"]
+        if not nodes:
+            return {"runs": [], "errors": {}, "total": 0}
+        is_admin = session["role"] == "admin"
+        server_username = session.get("server_username") or session["username"]
+        server_uid = session.get("server_uid")
+        actor = f"{session['role']}:{session['username']}"
+        owner_filter = owner.strip().lower()
+        search_terms = [t for t in search.strip().lower().split() if t]
+
+        def _fetch(node: dict):
+            query: dict = {"page": 1, "page_size": limit_per_node}
+            try:
+                if mine:
+                    query.update(self._resolve_member_scope(node, server_username, expected_uid=server_uid))
+                data, _ = request_node(
+                    api_url=node["api_url"],
+                    token=node["token"],
+                    method="GET",
+                    path="/api/v1/queue",
+                    expected_instance_id=node["node_instance_id"],
+                    query=query,
+                    actor=actor,
+                    verify_tls=self.verify_tls,
+                )
+                rows = [
+                    {**self._annotate_run(r, server_username=server_username, server_uid=server_uid, is_admin=is_admin), "node_id": node["node_id"]}
+                    for r in data.get("runs", [])
+                ]
+                if owner_filter:
+                    rows = [r for r in rows if owner_filter in str(r.get("owner_name") or "").lower()]
+                if search_terms:
+                    def _match(row: dict) -> bool:
+                        hay = f"{row.get('run_id', '')} {row.get('project', '')} {row.get('description', '')} {row.get('owner_name', '')}".lower()
+                        return all(term in hay for term in search_terms)
+                    rows = [r for r in rows if _match(r)]
+                return node["node_id"], rows, None
+            except (HubError, NodeClientError) as exc:
+                return node["node_id"], [], exc.message
+
+        runs: list[dict] = []
+        errors: dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            for node_id, node_runs, err in pool.map(_fetch, nodes):
+                if err:
+                    errors[node_id] = err
+                else:
+                    runs.extend(node_runs)
+        runs.sort(key=lambda r: (int(r.get("queue_position") or 0), str(r.get("node_id") or "")))
+        return {"runs": runs, "errors": errors, "total": len(runs)}
+
     def cluster_tune_searches(
         self,
         session: dict,

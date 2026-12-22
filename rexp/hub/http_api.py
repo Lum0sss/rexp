@@ -97,6 +97,16 @@ class HubApi:
                 mine=mine,
             )
 
+        if pathname == "/api/v1/hub/queue" and method == "GET":
+            mine = str(query.get("mine", "")).lower() in ("1", "true", "yes")
+            return self.service.cluster_queue(
+                session,
+                search=query.get("search", ""),
+                owner=query.get("owner", ""),
+                limit_per_node=int(query.get("limit_per_node", "50")),
+                mine=mine,
+            )
+
         if pathname == "/api/v1/hub/tune" and method == "GET":
             mine = str(query.get("mine", "")).lower() in ("1", "true", "yes")
             return self.service.cluster_tune_searches(

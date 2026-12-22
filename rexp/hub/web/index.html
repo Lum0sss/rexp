@@ -1185,34 +1185,55 @@
 
     function renderQueueActiveBanner(nodeId, runningRuns) {
       const banner = $('queue-active-banner');
-      const nodeObj = (state.overview?.nodes || []).find((n) => n.node_id === nodeId);
-      const gpus = nodeObj?.resources?.gpus || [];
-      const procs = nodeObj?.resources?.processes || [];
-      const schedStatus = nodeObj?.scheduler?.status || 'UNKNOWN';
-      const schedWarn = (schedStatus !== 'RUNNING' && schedStatus !== 'IDLE')
-        ? `<span class="badge b-amber">调度器状态：${esc(STATUS_LABELS[schedStatus] || schedStatus)}（未开启派发）</span>`
-        : `<span class="badge b-green">调度器运行中 · 按下方顺位自动派发</span>`;
+      const allNodes = state.overview?.nodes || [];
+      const isAll = nodeId === '__all__';
+      const targetNodes = isAll ? allNodes.filter((n) => n.online) : allNodes.filter((n) => n.node_id === nodeId);
+
+      let schedWarn = '';
+      if (isAll) {
+        const acceptingCount = targetNodes.filter((n) => ['RUNNING', 'IDLE'].includes(n.scheduler?.status)).length;
+        schedWarn = targetNodes.length
+          ? `<span class="badge ${acceptingCount === targetNodes.length ? 'b-green' : 'b-amber'}">在线节点 ${targetNodes.length} 台 · ${acceptingCount} 台已开启调度派发</span>`
+          : '<span class="badge b-slate">当前无在线节点</span>';
+      } else {
+        const nodeObj = targetNodes[0];
+        const schedStatus = nodeObj?.scheduler?.status || 'UNKNOWN';
+        schedWarn = (schedStatus !== 'RUNNING' && schedStatus !== 'IDLE')
+          ? `<span class="badge b-amber">调度器状态：${esc(STATUS_LABELS[schedStatus] || schedStatus)}（未开启派发）</span>`
+          : `<span class="badge b-green">调度器运行中 · 按下方顺位自动派发</span>`;
+      }
 
       const runChips = (runningRuns || []).map((r) => {
+        const rNode = r.node_id || nodeId;
         const prog = r.total_samples ? ` (${r.progress || 0}/${r.total_samples})` : '';
         const cards = r.allocated_gpu_ids ? `GPU ${r.allocated_gpu_ids}` : 'CPU';
-        return `<span class="param-tag" style="cursor:pointer;" onclick="openRunDetail('${esc(nodeId)}','${esc(r.run_id)}')">
-          <span class="badge b-blue">${esc(cards)}</span>
+        const nodePrefix = isAll ? `${rNode} · ` : '';
+        return `<span class="param-tag" style="cursor:pointer;" onclick="openRunDetail('${esc(rNode)}','${esc(r.run_id)}')">
+          <span class="badge b-blue">${esc(nodePrefix + cards)}</span>
           <strong>${esc(r.owner_name || '—')}</strong> · ${esc(r.run_id)} (${esc(r.project)})${esc(prog)}
         </span>`;
       });
 
-      const activeGpuIndices = new Set();
-      gpus.forEach((g) => { if (g.activeRun) activeGpuIndices.add(g.index); });
-      const extChips = procs
-        .filter((p) => !activeGpuIndices.has(p.gpuIndex))
-        .map((p) => `<span class="param-tag"><span class="badge b-amber">外部占卡 GPU #${p.gpuIndex}</span> <strong>${esc(p.username || 'pid ' + p.pid)}</strong> · ${(p.usedMemory ?? 0).toFixed(1)}G</span>`);
+      const extChips = [];
+      targetNodes.forEach((n) => {
+        const gpus = n.resources?.gpus || [];
+        const procs = n.resources?.processes || [];
+        const activeGpuIndices = new Set();
+        gpus.forEach((g) => { if (g.activeRun) activeGpuIndices.add(g.index); });
+        const nodePrefix = isAll ? `${n.node_id} · ` : '';
+        procs
+          .filter((p) => !activeGpuIndices.has(p.gpuIndex))
+          .forEach((p) => {
+            extChips.push(`<span class="param-tag"><span class="badge b-amber">外部占卡 ${esc(nodePrefix)}GPU #${p.gpuIndex}</span> <strong>${esc(p.username || 'pid ' + p.pid)}</strong> · ${(p.usedMemory ?? 0).toFixed(1)}G</span>`);
+          });
+      });
 
       const items = [...runChips, ...extChips];
+      const titleText = isAll ? '全集群在线节点正在运行 / 占卡实况' : `当前节点 (${esc(nodeId)}) 正在运行 / 占卡实况`;
       banner.innerHTML = `
         <div style="padding:11px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <strong>当前节点 (${esc(nodeId)}) 正在运行 / 占卡实况</strong>
+            <strong>${titleText}</strong>
             ${schedWarn}
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1228,6 +1249,7 @@
       const search = $('run-search').value.trim();
       const owner = $('run-owner-filter').value.trim();
       const isQueue = mode === 'queue';
+      const isAllNodes = nodeId === '__all__';
       let runs = [];
       let runningOnNode = [];
 
@@ -1235,15 +1257,16 @@
         $('queue-active-banner').classList.add('hidden');
       }
 
-      if (isQueue && nodeId === '__all__') {
-        const firstOnline = (state.overview?.nodes || []).find((n) => n.online);
-        if (!firstOnline) { $('runs-tbody').innerHTML = '<tr><td colspan="8" class="muted" style="text-align:center;padding:24px;">暂无在线节点</td></tr>'; return; }
-        state.selectedNode = firstOnline.node_id;
-        renderNodePills();
-        return loadRuns();
-      }
-
-      if (nodeId === '__all__') {
+      if (isQueue && isAllNodes) {
+        const q = new URLSearchParams({ search, owner, limit_per_node: '50' });
+        const [qData, rData] = await Promise.all([
+          api('GET', '/api/v1/hub/queue?' + q.toString()),
+          api('GET', '/api/v1/hub/runs?status=RUNNING&limit_per_node=25').catch(() => ({ runs: [] })),
+        ]);
+        runs = qData.runs || [];
+        runningOnNode = rData.runs || [];
+        renderQueueActiveBanner('__all__', runningOnNode);
+      } else if (isAllNodes) {
         const q = new URLSearchParams({ search, owner, status: state.statusFilter, limit_per_node: '30' });
         if (mode === 'mine') q.set('mine', '1');
         const data = await api('GET', '/api/v1/hub/runs?' + q.toString());
@@ -1264,10 +1287,10 @@
         runs = (data.runs || []).map((r) => ({ ...r, node_id: nodeId }));
       }
 
-      const nodeObj = (state.overview?.nodes || []).find((n) => n.node_id === nodeId);
+      const nodesById = Object.fromEntries((state.overview?.nodes || []).map((n) => [n.node_id, n]));
 
       $('runs-thead').innerHTML = isQueue
-        ? '<tr><th>调度顺位</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>'
+        ? `<tr><th>${isAllNodes ? '节点 · 顺位' : '调度顺位'}</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>优先级</th><th>卡需求 / 留位</th><th>等待原因</th><th>操作</th></tr>`
         : '<tr><th>节点</th><th>Run ID</th><th>提交者</th><th>项目 / 说明</th><th>状态</th><th>实验进度</th><th>优先级 / 卡</th><th>操作</th></tr>';
 
       $('runs-tbody').innerHTML = runs.map((r) => {
@@ -1285,14 +1308,17 @@
           const prioBadge = r.priority_run ? ' <span class="badge b-amber">优先运行</span>' : '';
           const req = `${r.requested_gpu_count || 0} 卡${r.requested_gpu_model ? ' (' + esc(r.requested_gpu_model) + ')' : ''}`;
           const resv = (r.reserved_gpu_ids || []).length ? ` <span class="badge b-violet">已留位 GPU ${esc(JSON.stringify(r.reserved_gpu_ids))}</span>` : '';
+          const posHtml = isAllNodes
+            ? `${esc(r.node_id)} · <strong>#${r.queue_position}</strong>${prioBadge}`
+            : `<strong>#${r.queue_position}</strong>${prioBadge}`;
           return `<tr class="clickable" onclick="openRunDetail('${esc(r.node_id)}','${esc(r.run_id)}')">
-            <td class="mono"><strong>#${r.queue_position}</strong>${prioBadge}</td>
+            <td class="mono">${posHtml}</td>
             <td class="mono">${esc(r.run_id)}${isTrialLease ? ' <span class="badge b-violet">Trial</span>' : ''}</td>
             <td>${esc(r.owner_name || '—')} ${ownerTag}</td>
             <td class="desc-cell"><strong>${esc(r.project)}</strong>${kindTag}<div class="desc-sub">${esc(r.description || '')}</div></td>
             <td class="mono">P${r.priority ?? 0}</td>
             <td class="mono">${req}${resv}</td>
-            <td>${formatWaitReason(r, nodeObj)}</td>
+            <td>${formatWaitReason(r, nodesById[r.node_id])}</td>
             <td><div class="actions">${quickBtns.join('')}</div></td>
           </tr>`;
         }

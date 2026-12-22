@@ -408,9 +408,12 @@ class CentralHubTests(unittest.TestCase):
         self.assertEqual(student.me()["server_username"], self.username)
         self.assertEqual(student.cluster_runs(mine=True)["total"], 2)
 
-        # Admin sees all 3 runs aggregated across both nodes.
+        # Admin sees all 3 runs and all 3 queued entries aggregated across both nodes.
         a_runs = admin.cluster_runs()
         self.assertEqual(a_runs["total"], 3)
+        a_queue = admin.request("GET", "/api/v1/hub/queue")
+        self.assertEqual(a_queue["total"], 3)
+        self.assertEqual({r["node_id"] for r in a_queue["runs"]}, {"gpu-node-a", "gpu-node-b"})
 
         # Verify Hub MCP server registers expected tools and executes against live Hub.
         cfg_file = Path(self.temp.name) / "hub-mcp-client.json"
