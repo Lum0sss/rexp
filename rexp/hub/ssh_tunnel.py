@@ -134,6 +134,7 @@ class _TunnelWorker:
         *,
         ssh_bin: str,
         askpass_script: Path,
+        pid_file: Path | None = None,
         spec: dict,
         ssh_password: str,
         local_port: int,
@@ -141,6 +142,7 @@ class _TunnelWorker:
     ):
         self.ssh_bin = ssh_bin
         self.askpass_script = askpass_script
+        self.pid_file = pid_file
         self.spec = spec
         self.ssh_password = ssh_password
         self.local_port = local_port
@@ -210,6 +212,11 @@ class _TunnelWorker:
 
             with self.lock:
                 self.proc = proc
+            if self.pid_file is not None and getattr(proc, "pid", None):
+                try:
+                    self.pid_file.write_text(str(proc.pid), encoding="utf-8")
+                except OSError:
+                    pass
 
             # Poll until local forward port opens or process exits.
             start_t = time.monotonic()
@@ -277,6 +284,11 @@ class _TunnelWorker:
                     proc.kill()
                 except Exception:
                     pass
+        if self.pid_file is not None:
+            try:
+                self.pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         if self.thread.is_alive() and threading.current_thread() is not self.thread:
             self.thread.join(timeout=2.0)
 
@@ -311,19 +323,52 @@ class SshTunnelManager:
     def _save_configs(self) -> None:
         self.store.set_hub_setting(self.SETTING_KEY, self._configs)
 
+    def _pid_file_for(self, key: str) -> Path:
+        safe = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in key)
+        return self.tunnel_dir / f"tunnel-{safe}.pid"
+
+    def _reap_orphan_pidfile(self, key: str) -> None:
+        import signal
+        pf = self._pid_file_for(key)
+        if not pf.is_file():
+            return
+        try:
+            pid = int(pf.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pf.unlink(missing_ok=True)
+            return
+        cmdline_file = Path(f"/proc/{pid}/cmdline")
+        is_our_ssh = True
+        if cmdline_file.is_file():
+            try:
+                raw_cmd = cmdline_file.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                is_our_ssh = ("ssh" in raw_cmd and "127.0.0.1:" in raw_cmd)
+            except OSError:
+                is_our_ssh = False
+        if is_our_ssh and pid > 1:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(15):
+                    time.sleep(0.05)
+                    os.kill(pid, 0)
+            except OSError:
+                pass
+        pf.unlink(missing_ok=True)
+
     def restore_persisted(self) -> None:
         saved = self.store.get_hub_setting(self.SETTING_KEY)
         if not isinstance(saved, dict) or not saved:
             return
-        registered_ids = {n["node_id"] for n in self.store.list_nodes(include_secret=False)}
+        nodes_by_id = {n["node_id"]: n for n in self.store.list_nodes(include_secret=True)}
+        dirty = False
         with self._lock:
             for node_id, cfg in list(saved.items()):
-                if node_id not in registered_ids or not isinstance(cfg, dict):
+                if node_id not in nodes_by_id or not isinstance(cfg, dict):
                     continue
                 if node_id in self._workers:
                     continue
                 try:
-                    self._start_for_key(
+                    worker = self._start_for_key(
                         node_id,
                         ssh_command=str(cfg["ssh_command"]),
                         ssh_password=str(cfg.get("ssh_password") or ""),
@@ -332,9 +377,26 @@ class SshTunnelManager:
                         wait_ready=False,
                         persist=False,
                     )
-                    self._configs[node_id] = cfg
+                    updated_cfg = {**cfg, "local_port": int(worker.local_port)}
+                    self._configs[node_id] = updated_cfg
+                    if updated_cfg["local_port"] != cfg.get("local_port"):
+                        dirty = True
+                    node_rec = nodes_by_id[node_id]
+                    scheme = "https" if str(node_rec["api_url"]).startswith("https://") else "http"
+                    expected_url = f"{scheme}://127.0.0.1:{worker.local_port}"
+                    if node_rec["api_url"] != expected_url:
+                        self.store.upsert_node(
+                            node_id=node_id,
+                            api_url=expected_url,
+                            node_instance_id=node_rec["node_instance_id"],
+                            token=node_rec["token"],
+                            description=node_rec["description"],
+                            info=node_rec.get("last_info"),
+                        )
                 except Exception:
                     self._configs[node_id] = cfg
+            if dirty:
+                self._save_configs()
 
     def _reserved_ports(self, exclude_key: str = "") -> set[int]:
         ports: set[int] = set()
@@ -364,11 +426,13 @@ class SshTunnelManager:
             old = self._workers.pop(key, None)
             if old is not None:
                 old.stop()
+            self._reap_orphan_pidfile(key)
             prev_port = preferred_local_port or (self._configs.get(key) or {}).get("local_port")
             local_port = allocate_local_port(prev_port, reserved=self._reserved_ports(exclude_key=key))
             worker = _TunnelWorker(
                 ssh_bin=ssh_bin,
                 askpass_script=askpass,
+                pid_file=self._pid_file_for(key),
                 spec=spec,
                 ssh_password=ssh_password,
                 local_port=local_port,
@@ -426,6 +490,12 @@ class SshTunnelManager:
             old = self._workers.pop(node_id, None)
             if old is not None and old is not worker:
                 old.stop()
+            worker.pid_file = self._pid_file_for(node_id)
+            if worker.proc is not None and getattr(worker.proc, "pid", None):
+                try:
+                    worker.pid_file.write_text(str(worker.proc.pid), encoding="utf-8")
+                except OSError:
+                    pass
             self._workers[node_id] = worker
             meta = {
                 "ssh_command": ssh_command.strip(),
@@ -444,6 +514,7 @@ class SshTunnelManager:
             worker = self._workers.pop(staging_key, None)
         if worker is not None:
             worker.stop()
+        self._reap_orphan_pidfile(node_id)
 
     def remove_tunnel(self, node_id: str) -> None:
         with self._lock:
@@ -453,6 +524,7 @@ class SshTunnelManager:
                 self._save_configs()
         if worker is not None:
             worker.stop()
+        self._reap_orphan_pidfile(node_id)
 
     def tunnel_status(self, node_id: str) -> dict | None:
         with self._lock:

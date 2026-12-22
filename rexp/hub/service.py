@@ -615,9 +615,24 @@ class HubService:
     # ---------------- cluster overview ---------------------------------
     def _poll_one_node(self, node: dict, *, actor: str, include_resources: bool) -> dict:
         tunnel_info = self.tunnels.tunnel_status(node["node_id"])
+        api_url = node["api_url"]
+        if tunnel_info and tunnel_info.get("local_port"):
+            scheme = "https" if str(api_url).startswith("https://") else "http"
+            expected_url = f"{scheme}://127.0.0.1:{tunnel_info['local_port']}"
+            if api_url != expected_url:
+                api_url = expected_url
+                node = {**node, "api_url": expected_url}
+                self.store.upsert_node(
+                    node_id=node["node_id"],
+                    api_url=expected_url,
+                    node_instance_id=node["node_instance_id"],
+                    token=node["token"],
+                    description=node["description"],
+                    info=node.get("last_info"),
+                )
         base = {
             "node_id": node["node_id"],
-            "api_url": node["api_url"],
+            "api_url": api_url,
             "node_instance_id": node["node_instance_id"],
             "status": node["status"],
             "description": node["description"],
