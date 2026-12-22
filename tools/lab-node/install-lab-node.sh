@@ -23,7 +23,6 @@ node_id="$(default_node_id)"
 [[ -z "$node_id" ]] && node_id="rexp-node"
 runtime="/opt/rexp-lab"
 data="/srv/rexp-lab"
-explicit_root=0
 service="rexp-lab-node"
 host="127.0.0.1"
 port="auto"
@@ -76,7 +75,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --node-id) node_id="$2"; shift 2 ;;
-    --root) data="$2"; explicit_root=1; shift 2 ;;
+    --root) data="$2"; shift 2 ;;
     --runtime) runtime="$2"; shift 2 ;;
     --service) service="$2"; shift 2 ;;
     --host) host="$2"; shift 2 ;;
@@ -218,32 +217,6 @@ py_bin="$(find_python3 || true)"
 if [[ -z "$py_bin" ]]; then
   echo "Missing prerequisite: Python >= 3.10 not found." >&2
   exit 1
-fi
-
-if [[ $explicit_root -eq 0 && ! -e "$data" ]]; then
-  relocated_root="$("$py_bin" - <<'PY'
-import os, shutil
-try:
-    root_free_gb = shutil.disk_usage("/").free / (1024 ** 3)
-except OSError:
-    root_free_gb = 999.0
-if root_free_gb < 10.0:
-    for cand in ("/workspace", "/root/autodl-tmp", "/hy-tmp", "/data"):
-        if os.path.isdir(cand) and os.access(cand, os.W_OK):
-            try:
-                if shutil.disk_usage(cand).free / (1024 ** 3) >= 15.0:
-                    target = os.path.join(cand, "rexp-lab")
-                    if not os.path.exists(target):
-                        print(target)
-                        break
-            except OSError:
-                continue
-PY
-)"
-  if [[ -n "$relocated_root" ]]; then
-    echo "Root filesystem '/' has < 10 GiB free; automatically placing node data root on large volume: ${relocated_root}"
-    data="$relocated_root"
-  fi
 fi
 
 if [[ "$port" == "auto" ]]; then
