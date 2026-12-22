@@ -73,12 +73,17 @@ class LabResourceTests(unittest.TestCase):
                 'FB Memory Usage': {'Used': '4096 MiB'},
                 'Utilization': {'Gpu': '50 %'},
                 'Temperature': {'GPU Current Temp': '60 C'},
+                'Power Readings': {'Power Draw ': '235.47W', 'Current Power Limit': 'N/A'},
+                'Fan': {'Channel': '3', 'Speed': {'Fan0': '100%', 'Fan1': '100%', 'Fan2': '100%'}},
                 'Processes': [{'PID': 7788, 'Process Name': 'python', 'Used GPU Memory': '4096 MiB'}],
             }]
         })
         with mock.patch('rexp.server.resource_snapshot.command', return_value=musa_json), \
                 mock.patch('rexp.server.resource_snapshot.process_username', return_value='alice'):
             snap = resource_snapshot(node=musa_node)
+        self.assertEqual(snap['gpus'][0]['powerWatts'], 235.47)
+        self.assertEqual(snap['gpus'][0]['fanPercent'], 100.0)
+        self.assertIsNone(snap['gpus'][0]['powerLimitWatts'])
         self.assertEqual(len(snap['processes']), 1)
         self.assertEqual(snap['processes'][0]['username'], 'alice')
         self.assertEqual(snap['processes'][0]['gpuIndex'], 0)

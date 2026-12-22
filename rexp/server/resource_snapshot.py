@@ -269,10 +269,28 @@ def resource_snapshot(node: dict | None = None) -> dict:
             row = next((r for r in rows if int(r["Index"]) == gpu["index"]), {})
             memory = row.get("FB Memory Usage", {})
             used = number(memory.get("Used"))
+            raw_power = row.get("Power Readings") or row.get("GPU Power Readings") or {}
+            power_map = {str(k).strip(): v for k, v in raw_power.items()} if isinstance(raw_power, dict) else {}
+            power_draw = number(power_map.get("Power Draw") or power_map.get("Average Power Draw"))
+            power_limit = number(
+                power_map.get("Current Power Limit")
+                or power_map.get("Power Limit")
+                or power_map.get("Default Power Limit")
+            )
+            fan_speed = (row.get("Fan") or {}).get("Speed")
+            fan_pct = None
+            if isinstance(fan_speed, dict):
+                vals = [v for v in (number(x) for x in fan_speed.values()) if v is not None]
+                fan_pct = round(sum(vals) / len(vals), 1) if vals else None
+            else:
+                fan_pct = number(fan_speed)
             gpu.update(
                 utilization=number(row.get("Utilization", {}).get("Gpu")),
                 usedMemory=(used / 1024 if used is not None else None),
                 temperature=number(row.get("Temperature", {}).get("GPU Current Temp")),
+                powerWatts=power_draw,
+                powerLimitWatts=power_limit,
+                fanPercent=fan_pct,
             )
         processes = _musa_processes(rows, gpus)
     elif backend == "npu" and devices:
