@@ -529,12 +529,24 @@ class HubService:
             bind_host = parsed_url.hostname or "0.0.0.0"
             bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
 
-        eff_root = (root_dir or "").strip() or str(info.get("platform_root") or "/srv/rexp-lab")
+        current_root = str(info.get("platform_root") or "/srv/rexp-lab")
+        current_cloud = bool(info.get("cloud_container"))
+        eff_root = (root_dir or "").strip() or current_root
         if not re.fullmatch(r"/[A-Za-z0-9_./-]{1,160}", eff_root) or ".." in eff_root:
             raise HubError(400, "Invalid root_dir: must be a clean absolute POSIX path (e.g. /srv/rexp-lab or /workspace/rexp-lab)")
-        eff_cloud = bool(info.get("cloud_container")) if cloud_container is None else bool(cloud_container)
+        eff_cloud = current_cloud if cloud_container is None else bool(cloud_container)
         eff_auto = cached_auto if auto_start is None else bool(auto_start)
         sudo_prefix = "" if eff_cloud else "sudo "
+
+        cli_upgrade_parts = [f"{sudo_prefix}/opt/rexp-lab/runtime/bin/rexp api upgrade"]
+        if eff_root != current_root:
+            cli_upgrade_parts.append(f"--root {eff_root}")
+        if eff_cloud != current_cloud:
+            cli_upgrade_parts.append("--cloud-container" if eff_cloud else "--multi-user")
+        if eff_auto != cached_auto:
+            cli_upgrade_parts.append("--autostart" if eff_auto else "--no-autostart")
+        upgrade_cmd = " ".join(cli_upgrade_parts)
+        restart_cmd = f"{sudo_prefix}/opt/rexp-lab/runtime/bin/rexp api restart"
 
         install_flags = [
             f"--node-id {node_id}",
@@ -560,20 +572,28 @@ class HubService:
             "  rm -rf \"$SRC_DIR\" && ( [ -f /etc/network_turbo ] && source /etc/network_turbo; git -c http.version=HTTP/1.1 clone https://github.com/Lum0sss/rexp.git \"$SRC_DIR\" ); "
             "fi"
         )
-        upgrade_cmd = f"{git_sync} && {sudo_prefix}bash \"$SRC_DIR/tools/lab-node/install-lab-node.sh\" {flag_str}"
-        restart_cmd = (
-            f"if [ -x /opt/rexp-lab/runtime/bin/rexp-node-ctl ]; then {sudo_prefix}/opt/rexp-lab/runtime/bin/rexp-node-ctl restart; "
-            f"elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then {sudo_prefix}systemctl restart rexp-lab-node; "
-            f"elif [ -f {eff_root}/.platform/start-daemon.sh ]; then "
-            f"kill $(cat {eff_root}/.platform/node-daemon.pid 2>/dev/null) 2>/dev/null || true; sleep 1; "
-            f"nohup bash {eff_root}/.platform/start-daemon.sh >> {eff_root}/.platform/node-daemon.log 2>&1 < /dev/null & echo $! > {eff_root}/.platform/node-daemon.pid; "
+        remote_upgrade_script = (
+            f"if /opt/rexp-lab/runtime/bin/rexp api upgrade --help >/dev/null 2>&1; then\n"
+            f"  {upgrade_cmd}\n"
+            f"else\n"
+            f"  {git_sync} && {sudo_prefix}bash \"$SRC_DIR/tools/lab-node/install-lab-node.sh\" {flag_str}\n"
+            f"fi"
+        )
+        remote_restart_script = (
+            f"if /opt/rexp-lab/runtime/bin/rexp api restart --help >/dev/null 2>&1; then\n"
+            f"  {restart_cmd}\n"
+            f"elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then\n"
+            f"  {sudo_prefix}systemctl restart rexp-lab-node\n"
+            f"elif [ -f {eff_root}/.platform/start-daemon.sh ]; then\n"
+            f"  kill $(cat {eff_root}/.platform/node-daemon.pid 2>/dev/null) 2>/dev/null || true; sleep 1;\n"
+            f"  nohup bash {eff_root}/.platform/start-daemon.sh >> {eff_root}/.platform/node-daemon.log 2>&1 < /dev/null & echo $! > {eff_root}/.platform/node-daemon.pid\n"
             f"fi"
         )
         return {
             "node_id": node_id,
             "description": node.get("description") or "",
             "root_dir": eff_root,
-            "current_root_dir": str(info.get("platform_root") or "/srv/rexp-lab"),
+            "current_root_dir": current_root,
             "host": bind_host,
             "port": bind_port,
             "cloud_container": eff_cloud,
@@ -581,8 +601,8 @@ class HubService:
             "has_ssh_tunnel": bool(tunnel),
             "upgrade_command": upgrade_cmd,
             "restart_command": restart_cmd,
-            "short_upgrade_hint": f"{sudo_prefix}rexp-node-ctl upgrade",
-            "short_restart_hint": f"{sudo_prefix}rexp-node-ctl restart",
+            "_remote_upgrade_script": remote_upgrade_script,
+            "_remote_restart_script": remote_restart_script,
         }
 
     def get_node_deploy_info(self, session: dict, node_id: str, query: dict | None = None) -> dict:
@@ -590,12 +610,13 @@ class HubService:
         q = query or {}
         cloud_arg = None if "cloud_container" not in q else (str(q["cloud_container"]).lower() in ("1", "true", "yes"))
         auto_arg = None if "auto_start" not in q else (str(q["auto_start"]).lower() in ("1", "true", "yes"))
-        return self._node_deploy_spec(
+        spec = self._node_deploy_spec(
             node_id,
             root_dir=q.get("root_dir"),
             cloud_container=cloud_arg,
             auto_start=auto_arg,
         )
+        return {k: v for k, v in spec.items() if not k.startswith("_")}
 
     def manage_node_deploy(self, session: dict, node_id: str, body: dict) -> dict:
         self._require_admin(session)
@@ -611,11 +632,13 @@ class HubService:
             cloud_container=body.get("cloud_container") if "cloud_container" in body else None,
             auto_start=body.get("auto_start") if "auto_start" in body else None,
         )
+        public_spec = {k: v for k, v in spec.items() if not k.startswith("_")}
         if not remote_action:
-            return {"ok": True, "spec": spec}
+            return {"ok": True, "spec": public_spec}
         if remote_action not in ("upgrade", "restart"):
             raise HubError(400, "remote_action must be 'upgrade' or 'restart'")
-        script = "set -e\n" + (spec["upgrade_command"] if remote_action == "upgrade" else spec["restart_command"]) + "\n"
+        raw_script = spec["_remote_upgrade_script"] if remote_action == "upgrade" else spec["_remote_restart_script"]
+        script = "set -e\n" + raw_script + "\n"
         try:
             exec_res = self.tunnels.run_remote_script(node_id, script, timeout=120.0)
         except (ValueError, RuntimeError) as exc:
@@ -632,7 +655,7 @@ class HubService:
         if not exec_res["ok"]:
             err_tail = (exec_res["stderr"] or exec_res["stdout"] or f"exit code {exec_res['returncode']}").strip()[-600:]
             raise HubError(400, f"远程执行失败: {err_tail}")
-        return {"ok": True, "spec": spec, "execution": exec_res}
+        return {"ok": True, "spec": public_spec, "execution": exec_res}
 
     def create_join_token(
         self,

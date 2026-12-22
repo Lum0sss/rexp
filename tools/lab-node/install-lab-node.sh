@@ -167,12 +167,62 @@ stop_container_daemon() {
   fi
 }
 
-prev_data=""
-if [[ -f "$runtime/deploy.json" && -x "$runtime/runtime/bin/python" ]]; then
-  prev_data="$("$runtime/runtime/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("data",""))' "$runtime/deploy.json" 2>/dev/null || true)"
-elif [[ -f "/srv/rexp-lab/.platform/node-registration.json" ]]; then
-  prev_data="/srv/rexp-lab"
-fi
+discover_prev_data() {
+  if [[ -f "$runtime/deploy.json" && -x "$runtime/runtime/bin/python" ]]; then
+    local from_manifest
+    from_manifest="$("$runtime/runtime/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("data",""))' "$runtime/deploy.json" 2>/dev/null || true)"
+    if [[ -n "$from_manifest" && -f "$from_manifest/.platform/node-registration.json" ]]; then
+      echo "$from_manifest"
+      return 0
+    fi
+  fi
+  if [[ -f "$data/.platform/node-registration.json" ]]; then
+    echo "$data"
+    return 0
+  fi
+  if [[ -f "$unit" ]]; then
+    local from_unit
+    from_unit="$(sed -n 's/^Environment=PLATFORM_ROOT=//p' "$unit" | head -n 1 | tr -d '"')"
+    if [[ -n "$from_unit" && -f "$from_unit/.platform/node-registration.json" ]]; then
+      echo "$from_unit"
+      return 0
+    fi
+  fi
+  if [[ -x "$runtime/runtime/bin/python" ]]; then
+    local from_proc
+    from_proc="$("$runtime/runtime/bin/python" - <<'PY' 2>/dev/null || true
+import pathlib
+p = pathlib.Path("/proc")
+if p.is_dir():
+    for d in p.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            cmd = (d / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            if "rexp" in cmd and "api serve" in cmd:
+                for item in (d / "environ").read_bytes().split(b"\x00"):
+                    if item.startswith(b"PLATFORM_ROOT="):
+                        val = item.split(b"=", 1)[1].decode("utf-8", "ignore").strip()
+                        if (pathlib.Path(val) / ".platform/node-registration.json").is_file():
+                            print(val)
+                            raise SystemExit(0)
+        except OSError:
+            continue
+PY
+)"
+    if [[ -n "$from_proc" ]]; then
+      echo "$from_proc"
+      return 0
+    fi
+  fi
+  if [[ -f "/srv/rexp-lab/.platform/node-registration.json" ]]; then
+    echo "/srv/rexp-lab"
+    return 0
+  fi
+  return 1
+}
+
+prev_data="$(discover_prev_data || true)"
 
 reuse_existing=0
 if [[ -x "$runtime/runtime/bin/python" && -n "$prev_data" && -f "$prev_data/.platform/node-registration.json" ]]; then

@@ -99,6 +99,32 @@ def api_env_promote(
     output(promote_environment(paths(), source_name, shared_name=name, description=description))
 
 
+@api_app.command('config')
+def api_config():
+    """Show the saved startup configuration remembered for this node daemon."""
+    from rexp.server.node_lifecycle import load_or_discover_deploy_config
+    output(load_or_discover_deploy_config())
+
+
+@api_app.command('restart')
+def api_restart():
+    """Restart the node daemon reusing its remembered startup configuration."""
+    from rexp.server.node_lifecycle import restart_node_daemon
+    output(restart_node_daemon())
+
+
+@api_app.command('upgrade')
+def api_upgrade(
+    root: str = typer.Option(None, '--root', help='Optional new data root directory to migrate to.'),
+    node_id: str = typer.Option(None, '--node-id', help='Optional new node ID.'),
+    cloud_container: bool | None = typer.Option(None, '--cloud-container/--multi-user', help='Switch container vs multi-user mode.'),
+    autostart: bool | None = typer.Option(None, '--autostart/--no-autostart', help='Toggle scheduler autostart on boot.'),
+):
+    """Pull latest REXP code, reinstall runtime in-place, and restart reusing remembered node config."""
+    from rexp.server.node_lifecycle import upgrade_node_daemon
+    output(upgrade_node_daemon(root_dir=root, node_id=node_id, cloud_container=cloud_container, auto_start=autostart))
+
+
 # ---------------- Member commands (registered at top-level `rexp` and hidden `rexp lab` alias) ----------------
 
 def connect_cmd(socket: str = typer.Option(..., '--socket', help='Path to the node control.sock.')):

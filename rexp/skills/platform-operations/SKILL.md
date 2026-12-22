@@ -16,7 +16,7 @@ description: 使用 REXP 管理实验队列、环境、日志、断点恢复与�
 - 普通 pause 保持暂停。若急需运行一个排队中的 GPU/NPU 实验，管理员在 Web 等待队列选中它，预览设备及需让位的实验后确认。让位实验保存检查点，待目标结束后按原优先级和入队顺序自动恢复排队。优先级、优先运行、Tune 让位策略、调度器启停和其他人的实验只能由 Web 管理员管理。管理员会话5分钟无操作/15分钟绝对到期，新登录会顶掉旧会话。
 - Web 成员账号与节点安装 UUID + OS 用户名 + UID 由管理员绑定，owner 由内核身份确定，不能自报。Web停用账号会撤销网站会话和 MCP token，不等于关闭 Linux SSH 账号；系统账号由管理员另行管理。
 - 中央 MCP 仅使用成员个人 token，提供节点登记和分页读取；登记后仍需管理员配置节点凭据、核验 OS 关联，不传 SSH 密码/私钥，不把节点 API token 交给 Agent。
-- retry 使用最初受保护源码快照并保留 owner/priority；改过代码需从自己的工作目录重新提交。Web离线不会停止节点队列，但节点 API/broker 是运行必需组件，不应随意停止。
+- retry 使用最初受保护源码快照并保留 owner/priority；改过代码需从自己的工作目录重新提交。Web离线不会停止节点队列，但节点 API/broker 是运行必需组件，不应随意停止。节点管理员可在节点本机执行 `/opt/rexp-lab/runtime/bin/rexp api config|restart|upgrade [--root <新目录>]` 自动复用已保存的节点部署配置完成查看、重启、原地更新或迁移数据盘，无需重输启动参数。
 - **Hub 宕机/不可达时的降级规则**：日常优先通过中央 Hub MCP（`rexp hub mcp`）操作多节点；若 Hub 不可达或超时，直接改用 SSH 连接目标算力节点，执行该节点本地的 `rexp` CLI（`rexp status` / `rexp runs` / `rexp submit` / `rexp logs` / `rexp run pause|resume|retry|cancel`）或通过 SSH 拉起节点本地 MCP（`ssh <user>@<node> rexp mcp`）。节点状态库、调度器与实验进程均在节点本地独立运行，降级操作与 Hub 看到的是同一份实时状态。
 
 部署细节见实验室 HTTP 节点文档；这不是把共享目录 chmod 777 或给所有用户同一个 root SSH 账号。

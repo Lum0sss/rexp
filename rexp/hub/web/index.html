@@ -1207,17 +1207,17 @@
 
       openModal(`节点配置与更新重启 · ${s.node_id}`, `
         <div style="display:flex;flex-direction:column;gap:13px;">
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:start;">
             <div class="field" style="margin:0;">
-              <label>数据存储根目录（修改后执行下方命令即可无感迁移数据盘）</label>
+              <label>数据存储根目录</label>
               <input id="nd-root" class="input mono" value="${esc(s.root_dir)}" placeholder="/srv/rexp-lab 或 /workspace/rexp-lab" oninput="refreshNodeDeployCmds()" />
-              ${rootChanged ? `<div style="font-size:11.5px;color:var(--amber);margin-top:3px;">将从 ${esc(s.current_root_dir)} 切换至新目录（自动保留节点密钥与已登记环境）</div>` : ''}
+              ${rootChanged ? `<div style="font-size:11.5px;color:var(--amber);margin-top:3px;">将从 ${esc(s.current_root_dir)} 切换至新目录（自动保留节点密钥）</div>` : ''}
             </div>
             <div class="field" style="margin:0;">
               <label>节点备注</label>
               <div style="display:flex;gap:6px;">
                 <input id="nd-desc" class="input" value="${esc(s.description)}" placeholder="如 AutoDL 4090 / 昇腾 A3" />
-                <button class="btn btn-sm" type="button" onclick="saveNodeDescOnly()">保存备注</button>
+                <button class="btn" type="button" onclick="saveNodeDescOnly()">保存备注</button>
               </div>
             </div>
           </div>
@@ -1235,22 +1235,18 @@
 
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-              <strong>1. 更新最新代码 + 应用上方配置并重启（在节点终端执行，自动记住端口与密钥）</strong>
+              <strong>1. 更新代码并重启（程序自动复用已记住的节点配置）</strong>
               <button class="btn btn-xs" onclick="copyText($('nd-upgrade-cmd').textContent)">复制命令</button>
             </div>
-            <pre id="nd-upgrade-cmd" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-all;max-height:130px;overflow:auto;">${esc(s.upgrade_command)}</pre>
+            <pre id="nd-upgrade-cmd" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-all;">${esc(s.upgrade_command)}</pre>
           </div>
 
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
-              <strong>2. 仅重启节点守护进程（不拉代码）</strong>
+              <strong>2. 仅重启节点服务</strong>
               <button class="btn btn-xs" onclick="copyText($('nd-restart-cmd').textContent)">复制命令</button>
             </div>
             <pre id="nd-restart-cmd" class="code-box" style="margin:0;white-space:pre-wrap;word-break:break-all;">${esc(s.restart_command)}</pre>
-          </div>
-
-          <div class="muted" style="font-size:12px;padding:8px 10px;border-radius:8px;background:var(--surface-muted);border:1px solid var(--border);">
-            提示：执行过一次新版更新后，节点本地会自动安装免参快捷命令 <code>${esc(s.short_upgrade_hint)}</code>（一键拉代码更新重启）与 <code>${esc(s.short_restart_hint)}</code>（一键按原配置重启），无需再记任何参数。
           </div>
         </div>
       `);
