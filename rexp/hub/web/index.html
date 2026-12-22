@@ -1192,16 +1192,43 @@
       const s = ndModalState;
       if (!s) return;
       const rootChanged = s.root_dir.trim() !== s.current_root_dir;
+      const sshInfo = s.ssh_tunnel || {};
+      const sshBadge = sshInfo.enabled
+        ? (sshInfo.connected
+          ? `<span class="badge b-green">已连通 (本机 :${sshInfo.local_port} → 远端 :${sshInfo.remote_port})</span>`
+          : `<span class="badge b-red">已断开${sshInfo.last_error ? ' · ' + esc(sshInfo.last_error) : ''}</span>`)
+        : '<span class="badge b-slate">未配置 SSH 隧道（直连模式）</span>';
+
+      const sshConfigBox = `
+        <div style="padding:11px 13px;border-radius:9px;border:1px solid var(--border);background:var(--surface-muted);display:flex;flex-direction:column;gap:9px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <strong>SSH 隧道连接配置（跳板令过期或云主机换端口后可直接修改重连）</strong>
+            ${sshBadge}
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;align-items:end;">
+            <div class="field" style="margin:0;">
+              <label>SSH 登录指令（清空保存可关闭隧道）</label>
+              <input id="nd-ssh-cmd" class="input mono" value="${esc(sshInfo.ssh_command || '')}" placeholder="如 ssh -J jt_... root@... 或 ssh -p 21595 root@..." />
+            </div>
+            <div class="field" style="margin:0;">
+              <label>SSH 密码</label>
+              <div style="display:flex;gap:6px;">
+                <input id="nd-ssh-pass" class="input mono" type="password" autocomplete="new-password" placeholder="${sshInfo.has_password ? '已保存（留空保留原密码）' : '免密密钥登录可留空'}" />
+                <button class="btn btn-primary" type="button" id="nd-ssh-save-btn" onclick="saveAndReconnectSsh()">保存并重连</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+
       const remoteBox = s.has_ssh_tunnel ? `
         <div style="padding:11px 13px;border-radius:9px;border:1px solid var(--accent-border);background:var(--accent-soft);display:flex;flex-direction:column;gap:8px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <strong>SSH 隧道节点 · 网页一键远程操作（免登终端）</strong>
+            <strong>网页一键远程维护（免登终端）</strong>
             <div class="actions">
               <button class="btn btn-sm" id="nd-remote-restart-btn" onclick="runNodeRemoteDeploy('restart')">仅远程重启</button>
               <button class="btn btn-sm btn-primary" id="nd-remote-upgrade-btn" onclick="runNodeRemoteDeploy('upgrade')">一键远程拉新代码 + 应用配置重启</button>
             </div>
           </div>
-          <div class="muted" style="font-size:12px;">点击后由 Hub 通过已保存的 SSH 通道在节点拉取 GitHub 最新代码、强制覆盖更新运行环境并按上方配置重启（保留原节点密钥，无需重绑）。</div>
           <pre id="nd-remote-log" class="code-box hidden" style="margin:0;max-height:150px;overflow:auto;font-size:11.5px;"></pre>
         </div>` : '';
 
@@ -1231,6 +1258,7 @@
             <span class="muted mono" style="font-size:12px;">监听 ${esc(s.host)}:${s.port}</span>
           </div>
 
+          ${sshConfigBox}
           ${remoteBox}
 
           <div>
@@ -1312,6 +1340,34 @@
         toast('节点备注已保存');
         await loadOverview(true);
       } catch (e) { toast(e.message, true); }
+    };
+
+    window.saveAndReconnectSsh = async () => {
+      if (!ndModalState) return;
+      const btn = $('nd-ssh-save-btn');
+      const orig = btn ? btn.textContent : '保存并重连';
+      if (btn) { btn.disabled = true; btn.textContent = '重连中...'; }
+      try {
+        const sshCmd = ($('nd-ssh-cmd')?.value || '').trim();
+        const sshPass = $('nd-ssh-pass')?.value || '';
+        const res = await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(ndModalState.node_id)}/deploy`, {
+          remote_action: 'reconnect_ssh',
+          ssh_command: sshCmd,
+          ssh_password: sshPass,
+          remote_port: ndModalState.port,
+        });
+        ndModalState = { ...res.spec };
+        renderNodeConfigModal();
+        toast(sshCmd ? `节点 ${ndModalState.node_id} SSH 隧道已更新并重连成功！` : '已关闭该节点的 SSH 隧道');
+        await loadOverview(true);
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        if ($('nd-ssh-save-btn')) {
+          $('nd-ssh-save-btn').disabled = false;
+          $('nd-ssh-save-btn').textContent = orig;
+        }
+      }
     };
 
     window.runNodeRemoteDeploy = async (action) => {

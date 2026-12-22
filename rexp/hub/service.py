@@ -512,6 +512,7 @@ class HubService:
             raise HubError(404, f"Node {node_id!r} not found")
         info = node.get("last_info") if isinstance(node.get("last_info"), dict) else {}
         tunnel = self.tunnels.tunnel_status(node_id)
+        ssh_edit = self.tunnels.get_tunnel_edit_info(node_id)
 
         # Pull latest cached scheduler auto_start if available in overview cache.
         cached_auto = True
@@ -599,6 +600,7 @@ class HubService:
             "cloud_container": eff_cloud,
             "auto_start": eff_auto,
             "has_ssh_tunnel": bool(tunnel),
+            "ssh_tunnel": ssh_edit,
             "upgrade_command": upgrade_cmd,
             "restart_command": restart_cmd,
             "_remote_upgrade_script": remote_upgrade_script,
@@ -626,6 +628,52 @@ class HubService:
                 self._cached_overview = None
 
         remote_action = body.get("remote_action")
+        if remote_action == "reconnect_ssh":
+            node = self.store.get_node(node_id, include_secret=True)
+            if not node:
+                raise HubError(404, f"Node {node_id!r} not found")
+            new_ssh_cmd = str(body.get("ssh_command") or "").strip()
+            raw_pw = body.get("ssh_password")
+            clear_pw = bool(body.get("clear_ssh_password", False))
+            existing_edit = self.tunnels.get_tunnel_edit_info(node_id)
+            default_remote = existing_edit.get("remote_port") or extract_remote_port(node["api_url"])
+            remote_port = int(body.get("remote_port") or default_remote or 8787)
+            try:
+                updated_ssh = self.tunnels.update_node_tunnel(
+                    node_id,
+                    ssh_command=new_ssh_cmd,
+                    ssh_password=str(raw_pw) if raw_pw not in (None, "") else None,
+                    clear_password=clear_pw,
+                    remote_port=remote_port,
+                )
+            except (ValueError, RuntimeError) as exc:
+                raise HubError(400, f"SSH 隧道重连失败: {exc}") from exc
+            if updated_ssh.get("enabled") and updated_ssh.get("local_port"):
+                scheme = "https" if str(node["api_url"]).startswith("https://") else "http"
+                new_api_url = f"{scheme}://127.0.0.1:{updated_ssh['local_port']}"
+                self.store.upsert_node(
+                    node_id=node_id,
+                    api_url=new_api_url,
+                    node_instance_id=node["node_instance_id"],
+                    token=node["token"],
+                    description=node["description"],
+                    info=node.get("last_info"),
+                )
+            with self._cache_lock:
+                self._cached_overview = None
+            self.store.record_audit(
+                actor=session["username"],
+                role=session["role"],
+                action="node.ssh_tunnel.update",
+                target_node=node_id,
+                detail={"enabled": updated_ssh.get("enabled"), "local_port": updated_ssh.get("local_port")},
+            )
+            fresh_spec = self._node_deploy_spec(node_id)
+            return {
+                "ok": True,
+                "spec": {k: v for k, v in fresh_spec.items() if not k.startswith("_")},
+            }
+
         spec = self._node_deploy_spec(
             node_id,
             root_dir=body.get("root_dir"),

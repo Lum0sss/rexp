@@ -582,7 +582,65 @@ class SshTunnelManager:
             worker = self._workers.pop(staging_key, None)
         if worker is not None:
             worker.stop()
-        self._reap_orphan_pidfile(node_id)
+        self._reap_orphan_pidfile(staging_key)
+
+    def get_tunnel_edit_info(self, node_id: str) -> dict:
+        with self._lock:
+            cfg = self._configs.get(node_id)
+            st = self.tunnel_status(node_id)
+            if not cfg and not st:
+                return {
+                    "enabled": False,
+                    "ssh_command": "",
+                    "has_password": False,
+                    "connected": False,
+                    "last_error": None,
+                    "local_port": None,
+                    "remote_port": 8787,
+                }
+            return {
+                "enabled": True,
+                "ssh_command": str((cfg or {}).get("ssh_command") or ""),
+                "has_password": bool((cfg or {}).get("ssh_password")),
+                "connected": bool(st and st.get("connected")),
+                "last_error": st.get("last_error") if st else None,
+                "local_port": st.get("local_port") if st else (cfg or {}).get("local_port"),
+                "remote_port": int((st.get("remote_port") if st else None) or (cfg or {}).get("remote_port") or 8787),
+            }
+
+    def update_node_tunnel(
+        self,
+        node_id: str,
+        *,
+        ssh_command: str,
+        ssh_password: str | None = None,
+        clear_password: bool = False,
+        remote_port: int | None = None,
+    ) -> dict:
+        clean_cmd = (ssh_command or "").strip()
+        if not clean_cmd:
+            self.remove_tunnel(node_id)
+            return self.get_tunnel_edit_info(node_id)
+        with self._lock:
+            existing = dict(self._configs.get(node_id) or {})
+        if clear_password:
+            final_pw = ""
+        elif ssh_password is not None and ssh_password != "":
+            final_pw = str(ssh_password)
+        else:
+            final_pw = str(existing.get("ssh_password") or "")
+        final_remote = int(remote_port or existing.get("remote_port") or 8787)
+        pref_local = int(existing["local_port"]) if existing.get("local_port") else None
+        self._start_for_key(
+            node_id,
+            ssh_command=clean_cmd,
+            ssh_password=final_pw,
+            remote_port=final_remote,
+            preferred_local_port=pref_local,
+            wait_ready=True,
+            persist=True,
+        )
+        return self.get_tunnel_edit_info(node_id)
 
     def remove_tunnel(self, node_id: str) -> None:
         with self._lock:

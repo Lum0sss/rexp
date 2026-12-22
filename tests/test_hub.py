@@ -1062,6 +1062,15 @@ class CentralHubTests(unittest.TestCase):
             dep0 = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy")
             self.assertEqual(dep0["upgrade_command"], "/opt/rexp-lab/runtime/bin/rexp api upgrade")
             self.assertEqual(dep0["restart_command"], "/opt/rexp-lab/runtime/bin/rexp api restart")
+            self.assertTrue(dep0["ssh_tunnel"]["enabled"])
+            self.assertTrue(dep0["ssh_tunnel"]["has_password"])
+            # Updating SSH command (e.g. refreshed jump token or new port) reconnects tunnel in place without re-onboarding.
+            reconn = admin.request("POST", "/api/v1/hub/nodes/autodl-4090/deploy", body={
+                "remote_action": "reconnect_ssh",
+                "ssh_command": "ssh -p 29999 -l root 198.51.100.42",
+            })
+            self.assertTrue(reconn["spec"]["ssh_tunnel"]["connected"])
+            self.assertIn("29999", reconn["spec"]["ssh_tunnel"]["ssh_command"])
             dep = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy", query={"root_dir": "/workspace/rexp-lab"})
             self.assertTrue(dep["has_ssh_tunnel"])
             self.assertTrue(dep["cloud_container"])
