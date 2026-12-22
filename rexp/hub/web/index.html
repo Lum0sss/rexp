@@ -824,10 +824,33 @@
     function clearSession(msg = '') {
       state.token = '';
       state.me = null;
+      state.overview = null;
+      state.drawerRun = null;
+      state.selectedNode = '__all__';
+      state.activeTab = 'overview';
+      if (typeof notifyState !== 'undefined') {
+        notifyState = { channels: {}, events: { completed: true, failed: true, stalled: true }, smtp_configured: false };
+      }
+      if (typeof currentMcpPlainToken !== 'undefined') currentMcpPlainToken = '';
+      if (typeof ndModalState !== 'undefined') ndModalState = null;
+      window._hubUsers = [];
+      window._pendingPlan = null;
       sessionStorage.removeItem('rexp_hub_token');
       clearInterval(state.ttlTimer);
       clearInterval(state.pollTimer);
       $('drawer-backdrop').classList.add('hidden');
+      $('modal-backdrop').classList.add('hidden');
+      if ($('join-result')) $('join-result').classList.add('hidden');
+      ['notify-rows', 'notify-event-pills', 'users-tbody', 'audit-tbody', 'runs-tbody', 'tune-list-tbody', 'join-cmd'].forEach((id) => {
+        if ($(id)) $(id).innerHTML = '';
+      });
+      ['smtp-host', 'smtp-user', 'smtp-from', 'smtp-pass', 'ow-code', 'ow-ssh-pass'].forEach((id) => {
+        if ($(id)) $(id).value = '';
+      });
+      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'overview'));
+      ['overview', 'runs', 'tune', 'notify', 'onboard', 'users'].forEach((t) => {
+        if ($('tab-' + t)) $('tab-' + t).classList.toggle('hidden', t !== 'overview');
+      });
       $('app-view').classList.add('hidden');
       $('login-view').classList.remove('hidden');
       if (msg) {
@@ -945,9 +968,16 @@
         state.ttlTimer = setInterval(updateCountdown, 1000);
         startAutoPoll();
         renderStatusPills();
+        if (!isAdmin && (state.activeTab === 'onboard' || state.activeTab === 'users')) {
+          state.activeTab = 'overview';
+        }
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.activeTab));
+        ['overview', 'runs', 'tune', 'notify', 'onboard', 'users'].forEach((t) => $('tab-' + t).classList.toggle('hidden', t !== state.activeTab));
         await loadOverview(false);
         if (state.activeTab === 'runs') await loadRuns();
         if (state.activeTab === 'tune') await loadTuneSearches();
+        if (state.activeTab === 'notify') await loadNotifications();
+        if (state.activeTab === 'users' && isAdmin) await loadUsersAndAudit();
       } catch (e) {
         clearSession('');
       }
