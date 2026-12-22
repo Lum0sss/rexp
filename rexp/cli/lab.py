@@ -42,9 +42,10 @@ def socket_path() -> str:
 
 @api_app.command('init')
 def initialize(socket_path_opt: str = typer.Option('/run/rexp-lab/control.sock', '--socket'),
-               multi_user: bool = typer.Option(False, '--multi-user')):
+               multi_user: bool = typer.Option(False, '--multi-user'),
+               cloud_container: bool = typer.Option(False, '--cloud-container', help='Shared rented container mode (logical Hub user isolation without per-member Linux accounts).')):
     from rexp.server.lab import initialize
-    output(initialize(paths(), socket_path_opt, multi_user=multi_user))
+    output(initialize(paths(), socket_path_opt, multi_user=multi_user, cloud_container=cloud_container))
 
 
 @api_app.command('rotate-token')
@@ -151,9 +152,24 @@ def results_cmd(run_id: str):
     output(request(socket_path(), 'results', run_id=run_id))
 
 
+def workspace_cmd(
+    path: str = typer.Option(None, '--path', help='Set custom personal workspace path (e.g. /data/<user>/rexp).'),
+    reset: bool = typer.Option(False, '--reset', help='Reset back to default ~/rexp.'),
+):
+    """Inspect or configure your personal experiment workspace directory on this node (default: ~/rexp)."""
+    from rexp.server.lab_client import request
+    if reset:
+        output(request(socket_path(), 'workspace', path=''))
+    elif path is not None:
+        output(request(socket_path(), 'workspace', path=str(Path(path).expanduser())))
+    else:
+        output(request(socket_path(), 'workspace'))
+
+
 def register_top_level_member_commands(root_app: typer.Typer) -> None:
     root_app.command('connect')(connect_cmd)
     root_app.command('info')(info_cmd)
+    root_app.command('workspace')(workspace_cmd)
     root_app.command('resources')(resources_cmd)
     root_app.command('assets')(assets_cmd)
     root_app.command('env-add')(env_add_cmd)
@@ -164,6 +180,7 @@ def register_top_level_member_commands(root_app: typer.Typer) -> None:
 # Keep hidden `rexp lab <cmd>` backwards-compatible so existing scripts never break.
 lab_app.command('connect')(connect_cmd)
 lab_app.command('info')(info_cmd)
+lab_app.command('workspace')(workspace_cmd)
 lab_app.command('resources')(resources_cmd)
 lab_app.command('assets')(assets_cmd)
 lab_app.command('env-add')(env_add_cmd)

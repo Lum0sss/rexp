@@ -42,6 +42,7 @@ join_url=""
 join_token=""
 description=""
 emit_code=0
+cloud_container=0
 declare -a shared_roots=()
 
 usage() {
@@ -65,6 +66,7 @@ Options:
   --join HUB_URL              Auto-register this node with a Central Hub after startup
   --join-token TOKEN          One-time join token issued by the Central Hub
   --emit-code                 Print a one-line rexp-node:// connection code (for Hub-pull onboarding)
+  --cloud-container           Shared rented container mode (AutoDL/cloud: logical user isolation, auto-detects torch env)
   --description TEXT          Optional human-readable node description for the Hub
   -h, --help                  Show this help message
 EOF
@@ -88,6 +90,7 @@ while [[ $# -gt 0 ]]; do
     --join) join_url="$2"; shift 2 ;;
     --join-token) join_token="$2"; shift 2 ;;
     --emit-code) emit_code=1; shift ;;
+    --cloud-container) cloud_container=1; shift ;;
     --description) description="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -280,8 +283,10 @@ install -d -m 0755 "$runtime"
 install_pkg() {
   if [[ $has_stdlib_venv -eq 1 ]]; then
     "$py_bin" -m venv "$runtime/runtime"
-    "$runtime/runtime/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-    "$runtime/runtime/bin/python" -m pip install "$package_spec"
+    if ! "$runtime/runtime/bin/python" -c 'import setuptools' >/dev/null 2>&1; then
+      "$runtime/runtime/bin/python" -m pip install "setuptools>=68"
+    fi
+    "$runtime/runtime/bin/python" -m pip install --no-build-isolation "$package_spec"
   else
     "$uv_bin" venv --python "$py_bin" "$runtime/runtime"
     "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"
@@ -299,9 +304,39 @@ export PLATFORM_ROOT="$data"
 export REXP_HOME="$data/.platform/service-home"
 
 "$runtime/runtime/bin/rexp" init --root "$data" --node-id "$node_id" --yes --skip-default-env
-"$runtime/runtime/bin/rexp" api init --multi-user --socket "$socket_path" > "$data/.platform/node-registration.json"
+if [[ $cloud_container -eq 1 ]]; then
+  "$runtime/runtime/bin/rexp" api init --cloud-container --socket "$socket_path" > "$data/.platform/node-registration.json"
+else
+  "$runtime/runtime/bin/rexp" api init --multi-user --socket "$socket_path" > "$data/.platform/node-registration.json"
+fi
 chmod 0644 "$data/configs/platform.yaml"
 chmod 0600 "$data/.platform/node-registration.json"
+
+if [[ $cloud_container -eq 1 ]]; then
+  detected_torch_py=""
+  for cand_py in \
+    "$(command -v python 2>/dev/null || true)" \
+    "$(command -v python3 2>/dev/null || true)" \
+    /root/miniconda3/bin/python \
+    /opt/conda/bin/python \
+    /usr/local/miniconda3/bin/python \
+    /root/miniconda3/envs/*/bin/python \
+    /opt/conda/envs/*/bin/python \
+    /usr/local/python3*/bin/python3 \
+    /usr/bin/python3; do
+    [[ -n "$cand_py" && -x "$cand_py" ]] || continue
+    [[ "$cand_py" == "$runtime/"* ]] && continue
+    if "$cand_py" -c 'import torch' >/dev/null 2>&1; then
+      detected_torch_py="$cand_py"
+      break
+    fi
+  done
+  if [[ -n "$detected_torch_py" ]]; then
+    echo "Auto-registering pre-installed container PyTorch environment as 'default': ${detected_torch_py}"
+    "$runtime/runtime/bin/rexp" api env-add default --python "$detected_torch_py" --description "Container pre-installed PyTorch environment" >/dev/null || true
+    "$runtime/runtime/bin/rexp" node env show default --refresh --json >/dev/null 2>&1 || true
+  fi
+fi
 
 for entry in "${shared_roots[@]}"; do
   if [[ "$entry" != *=* ]]; then
@@ -393,7 +428,7 @@ for _ in range(40):
         req = Request(url, headers={"Authorization": "Bearer " + reg["token"]})
         with urlopen(req, timeout=2, context=ctx) as resp:
             info = json.load(resp)
-        assert info["multi_user"] and info["node_instance_id"] == reg["node_instance_id"]
+        assert (info["multi_user"] or info.get("cloud_container")) and info["node_instance_id"] == reg["node_instance_id"]
         assert info["node_id"] == expected_node_id
         print("Node daemon healthy.")
         print("  node_id:", info["node_id"])

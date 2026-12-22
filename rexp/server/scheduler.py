@@ -678,7 +678,7 @@ class Scheduler:
             if delegated:
                 lab_files.call(self.paths,run,'prepare')
             else:
-                create_run_dirs(self.paths,run['project'],run['version'],run['run_id'],owner_name=run.get('owner_name'))
+                create_run_dirs(self.paths,run['project'],run['version'],run['run_id'],owner_name=run.get('owner_name'),run_dir=run_dir)
                 (run_dir/'logs/pause.request').unlink(missing_ok=True)
             cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(self.paths.root),
                    "--run-id", run["run_id"]]

@@ -351,7 +351,7 @@ def retry_run(paths: Paths, run_id: str, config_path: Optional[str] = None) -> d
         prepare_retry_snapshot(paths, old, new_id, rec)
         from rexp.server import lab_files
         if not lab_files.required(paths,rec):
-            create_run_dirs(paths, old["project"], old["version"], new_id, owner_name=rec.get("owner_name"))
+            create_run_dirs(paths, old["project"], old["version"], new_id, owner_name=rec.get("owner_name"), run_dir=rec.get("run_dir"))
         if new_cfg.tune:
             from rexp.server.tuning import initialize_search
             initialize_search(paths, rec, new_cfg)

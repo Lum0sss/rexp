@@ -134,6 +134,8 @@ class HubApi:
                     node_id=body.get("node_id"),
                     description=str(body.get("description", "")),
                     connection_code=body.get("connection_code"),
+                    ssh_command=body.get("ssh_command"),
+                    ssh_password=body.get("ssh_password"),
                 )
 
         if pathname == "/api/v1/hub/users":
@@ -275,7 +277,15 @@ def make_hub_server(
         do_POST = handle_request
         do_DELETE = handle_request
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class HubHTTPServer(ThreadingHTTPServer):
+        def server_close(self) -> None:
+            try:
+                service.stop_poller()
+            except Exception:
+                pass
+            super().server_close()
+
+    server = HubHTTPServer((host, port), Handler)
     server._hub_store = store  # type: ignore[attr-defined]
     server._hub_service = service  # type: ignore[attr-defined]
     return server

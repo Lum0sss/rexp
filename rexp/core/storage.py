@@ -43,8 +43,10 @@ def create_run_dirs(
     version: str,
     run_id: str,
     owner_name: str | None = None,
+    *,
+    run_dir: str | Path | None = None,
 ) -> Path:
-    rd = paths.run_dir(project, version, run_id, owner_name=owner_name)
+    rd = Path(run_dir) if run_dir else paths.run_dir(project, version, run_id, owner_name=owner_name)
     for sub in ("metadata", "logs", "checkpoints", "artifacts", "evaluation", "analysis", "analysis/plots"):
         (rd / sub).mkdir(parents=True, exist_ok=True)
     return rd

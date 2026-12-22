@@ -23,7 +23,7 @@ RUNS_COLUMNS = [
     "started_at", "finished_at", "pid", "exit_code", "error_message",
     "wait_reason", "git_commit", "prev_run_id", "progress", "checkpoint_meta",
     "heartbeat_at", "python_executable", "evaluation_results", "resume_requested", "resume_on_start",
-    "priority", "owner_uid", "owner_name", "yield_resume", "yield_target", "source_directory",
+    "priority", "owner_uid", "owner_name", "yield_resume", "yield_target", "source_directory", "run_dir",
     "allocated_gpu_ids", "allocated_device_uuids", "run_kind", "queue_order", "tune_yield", "research_topic", "study", "stage",
 ]
 
@@ -154,7 +154,7 @@ class StateStore:
             for column, definition in (("priority", "INTEGER NOT NULL DEFAULT 0"),
                                        ("owner_uid", "INTEGER"), ("owner_name", "TEXT"),
                                        ("yield_resume", "INTEGER NOT NULL DEFAULT 0"), ("yield_target", "TEXT"),
-                                       ("source_directory", "TEXT")):
+                                       ("source_directory", "TEXT"), ("run_dir", "TEXT")):
                 if column not in run_cols:
                     self._conn.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
             self._conn.execute("CREATE TABLE IF NOT EXISTS lab_workers (run_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, uid INTEGER NOT NULL)")
@@ -500,6 +500,9 @@ class StateStore:
         if owner_uid is not None:
             where.append("owner_uid=? AND owner_name=?")
             params.extend((owner_uid, owner_name))
+        elif owner_name is not None:
+            where.append("owner_name=?")
+            params.append(owner_name)
         if kind is not None:
             where.append("run_kind=?")
             params.append(kind)
@@ -589,8 +592,12 @@ class StateStore:
         self._execute("UPDATE lab_dispatch SET reservations=? WHERE id=1 AND reservations<>?", (value, value))
 
     def run_counts(self, owner_uid=None, owner_name=None):
-        clause = " WHERE owner_uid=? AND owner_name=?" if owner_uid is not None else ""
-        args = (owner_uid, owner_name) if owner_uid is not None else ()
+        if owner_uid is not None:
+            clause, args = " WHERE owner_uid=? AND owner_name=?", (owner_uid, owner_name)
+        elif owner_name is not None:
+            clause, args = " WHERE owner_name=?", (owner_name,)
+        else:
+            clause, args = "", ()
         return {row["status"]: row["count"] for row in self._query(
             "SELECT status,count(*) AS count FROM runs" + clause + " GROUP BY status", args)}
 

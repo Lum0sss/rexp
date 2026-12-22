@@ -43,14 +43,23 @@ class NodeApi:
                 return int(query.get(name, str(default)))
             except (ValueError, TypeError) as exc:
                 raise ValueError(f'Invalid {name}') from exc
+        is_cloud = lab.is_cloud_container(paths)
         owner = {}
         if 'owner_uid' in query or 'owner_name' in query:
-            uid, name = number('owner_uid', -1), query.get('owner_name')
-            if uid < 0 or not name:
-                raise ValueError('Both owner_uid and owner_name are required')
-            if method != 'GET':
-                raise ApiError(403, 'Scoped requests cannot change node state')
-            owner = {'owner_uid': uid, 'owner_name': name}
+            name = query.get('owner_name')
+            if is_cloud:
+                if not name:
+                    raise ValueError('owner_name is required')
+                if method != 'GET':
+                    raise ApiError(403, 'Scoped requests cannot change node state')
+                owner = {'owner_name': name}
+            else:
+                uid = number('owner_uid', -1)
+                if uid < 0 or not name:
+                    raise ValueError('Both owner_uid and owner_name are required')
+                if method != 'GET':
+                    raise ApiError(403, 'Scoped requests cannot change node state')
+                owner = {'owner_uid': uid, 'owner_name': name}
 
         def own(run_id):
             run = lab.owned_run(paths, run_id)
@@ -62,14 +71,18 @@ class NodeApi:
 
         if pathname == '/api/v1/info' and method == 'GET':
             data = lab.settings(paths)
+            caps = ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary','run-results','remote-evaluate-analyze','shared-environments','member-workspaces']
+            if data.get('cloud_container'):
+                caps.append('cloud-container')
             return {'api_version': 1, 'platform_version': __version__,
                     'node_instance_id': data['node_instance_id'], 'platform_root': str(paths.root),
                     'node_id': load_platform_config(paths).node_id, 'multi_user': data['multi_user'],
+                    'cloud_container': bool(data.get('cloud_container')),
                     'scheduler_authority': 'node',
                     'daemon_mode': 'single-daemon' if self.scheduler_controller is not None else 'api-only',
                     'storage': lab.storage_info(paths),
                     'environments': lab.environments_summary(paths),
-                    'capabilities': ['runs-page','tune-page','run-management','priority','system-accounts','owner-scoped-reads','dispatch-queue','priority-plan','external-occupancy','gpu-model-scheduling','embedded-scheduler','storage-roots','assets-readonly','remote-submit','environment-summary','run-results','remote-evaluate-analyze','shared-environments']}
+                    'capabilities': caps}
         if pathname == '/api/v1/status' and method == 'GET':
             summary = self.cached('status', 3, lambda: services.status_summary(paths))
             sched_merged = {**(summary.get('scheduler') or {}), **lab.scheduler_autostart_info(paths)}
@@ -92,9 +105,15 @@ class NodeApi:
                 'storage': lab.storage_info(paths),
             }
         if pathname == '/api/v1/submit' and method == 'POST':
+            import os
             import pwd
-            uid = body.get('owner_uid')
+            import re
             name = body.get('owner_name')
+            if is_cloud:
+                if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', name):
+                    raise ValueError('Valid owner_name is required for cloud container submit')
+                return lab.submit_sources(paths, os.getuid(), body, logical_owner=name)
+            uid = body.get('owner_uid')
             if type(uid) is not int or uid < 0 or not isinstance(name, str) or not name:
                 raise ValueError('Both owner_uid and owner_name are required for remote submit')
             try:
@@ -105,7 +124,14 @@ class NodeApi:
                 raise ApiError(403, 'Submitted owner_uid and owner_name do not match this node')
             return lab.submit_sources(paths, uid, body)
         if pathname == '/api/v1/accounts/resolve' and method == 'GET':
-            return lab.account(query.get('username', ''))
+            import os
+            import re
+            uname = query.get('username', '')
+            if is_cloud:
+                if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', uname):
+                    raise ValueError('Invalid username format')
+                return {'username': uname, 'uid': os.getuid(), 'gid': os.getgid(), 'cloud_container': True}
+            return lab.account(uname)
         if pathname in ('/api/v1/runs', '/api/v1/queue') and method == 'GET':
             store = StateStore(paths)
             paging = {'page': number('page', 1), 'page_size': number('page_size', 30), **owner}

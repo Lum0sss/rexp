@@ -65,22 +65,26 @@ _TMP_README = (
 )
 
 
-def cleanup_tmp_dir(paths, *, max_age_seconds: float = 7 * 86400) -> list[str]:
-    """Ensure PLATFORM_ROOT/tmp exists with a README and remove entries older than max_age_seconds."""
-    import shutil
-    tmp = paths.tmp_dir()
+def _clean_single_tmp_dir(tmp: Path, cutoff: float, *, uid_gid: tuple[int, int] | None = None) -> list[str]:
+    if tmp.exists() and tmp.is_symlink():
+        return []
     tmp.mkdir(parents=True, exist_ok=True)
     readme = tmp / "README.txt"
     if not readme.exists():
         readme.write_text(_TMP_README, encoding="utf-8")
-    cutoff = time.time() - max_age_seconds
+        if uid_gid is not None and hasattr(os, "chown") and os.getuid() == 0:
+            try:
+                os.chown(readme, uid_gid[0], uid_gid[1], follow_symlinks=False)
+            except OSError:
+                pass
     removed: list[str] = []
     for entry in tmp.iterdir():
         if entry.name == "README.txt":
             continue
         try:
-            if entry.stat().st_mtime < cutoff:
-                if entry.is_dir() and not entry.is_symlink():
+            st = entry.lstat()
+            if st.st_mtime < cutoff:
+                if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
                     shutil.rmtree(entry, ignore_errors=True)
                 else:
                     entry.unlink(missing_ok=True)
@@ -90,12 +94,201 @@ def cleanup_tmp_dir(paths, *, max_age_seconds: float = 7 * 86400) -> list[str]:
     return removed
 
 
+def cleanup_tmp_dir(paths, *, max_age_seconds: float = 7 * 86400) -> list[str]:
+    """Ensure PLATFORM_ROOT/tmp and active member ~/rexp/tmp dirs remove entries older than max_age_seconds."""
+    cutoff = time.time() - max_age_seconds
+    removed = _clean_single_tmp_dir(paths.tmp_dir(), cutoff)
+    extra_tmps: set[Path] = set()
+    ws_map = _load_workspaces(paths)
+    for ws_str in ws_map.values():
+        p = Path(ws_str) / "tmp"
+        if p.is_dir() and not p.is_symlink():
+            extra_tmps.add(p)
+    users_root = paths.root / "users"
+    if users_root.is_dir() and not users_root.is_symlink():
+        for child in users_root.iterdir():
+            p = child / "rexp" / "tmp"
+            if p.is_dir() and not p.is_symlink():
+                extra_tmps.add(p)
+    if paths.state_db().is_file():
+        store = StateStore(paths)
+        try:
+            for r in store.list_runs():
+                rd = r.get("run_dir")
+                if rd:
+                    # <ws>/runs/<project>/<version>/<run_id> -> parents[3] is <ws>
+                    rp = Path(rd)
+                    if len(rp.parents) >= 4:
+                        cand = rp.parents[3] / "tmp"
+                        if cand.is_dir() and not cand.is_symlink():
+                            extra_tmps.add(cand)
+        except Exception:
+            pass
+        finally:
+            store.close()
+    for extra in sorted(extra_tmps):
+        if extra != paths.tmp_dir():
+            _clean_single_tmp_dir(extra, cutoff)
+    return removed
+
+
 def settings(paths):
     file = paths.internal_dir() / 'lab-control.json'
     return json.loads(file.read_text()) if file.exists() else None
 
 
-def initialize(paths, socket_path, *, multi_user=False):
+def is_cloud_container(paths: Paths) -> bool:
+    data = settings(paths)
+    return bool(data and data.get('cloud_container'))
+
+
+def _load_workspaces(paths: Paths) -> dict[str, str]:
+    file = paths.internal_dir() / 'lab-workspaces.json'
+    if not file.is_file():
+        return {}
+    try:
+        raw = json.loads(file.read_text(encoding='utf-8'))
+        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def member_workspace_info(paths: Paths, uid: int) -> dict | None:
+    import pwd
+    try:
+        user = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    home = Path(user.pw_dir)
+    configured = _load_workspaces(paths).get(str(uid))
+    entry = Path(configured) if configured else (home / 'rexp')
+    is_link = entry.is_symlink()
+    exists = entry.exists()
+    resolved = str(entry.resolve()) if exists else str(entry)
+    return {
+        'username': user.pw_name,
+        'uid': uid,
+        'workspace_dir': str(entry),
+        'resolved_dir': resolved,
+        'custom_configured': bool(configured),
+        'is_symlink': is_link,
+        'exists': exists,
+        'disk': _disk_stats(Path(resolved) if exists else home),
+        'home_disk': _disk_stats(home),
+    }
+
+
+def set_member_workspace(paths: Paths, uid: int, workspace_path: str | None) -> dict:
+    import pwd
+    user = pwd.getpwuid(uid)
+    data = settings(paths) or {}
+    if data.get('multi_user') and uid == 0:
+        raise PermissionError('Root cannot configure a member workspace')
+    with control_lock(paths):
+        ws_map = _load_workspaces(paths)
+        if not workspace_path:
+            ws_map.pop(str(uid), None)
+        else:
+            p = Path(workspace_path)
+            if not p.is_absolute() or any(part in ('..', '') for part in p.parts[1:]):
+                raise ValueError('Workspace path must be a normalized absolute path')
+            resolved_root = paths.internal_dir().resolve()
+            if p.resolve() == resolved_root or p.resolve().is_relative_to(resolved_root):
+                raise PermissionError('Workspace cannot point inside .platform control directory')
+            ws_map[str(uid)] = str(p)
+        _atomic_write_json(paths.internal_dir() / 'lab-workspaces.json', ws_map, mode=0o600)
+    ensure_member_workspace(paths, uid, user.pw_name, force=True)
+    return member_workspace_info(paths, uid)
+
+
+def ensure_member_workspace(
+    paths: Paths,
+    uid: int | None,
+    owner_name: str,
+    *,
+    force: bool = False,
+) -> Path | None:
+    """Resolve and initialize (if missing) the submitter's personal workspace (`~/rexp` by default)."""
+    import re
+    if not owner_name or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', owner_name) or owner_name in ('.', '..'):
+        raise ValueError(f'Invalid owner_name: {owner_name!r}')
+    data = settings(paths) or {}
+    if data.get('cloud_container'):
+        ws = paths.root / 'users' / owner_name / 'rexp'
+        (ws / 'runs').mkdir(parents=True, exist_ok=True)
+        _clean_single_tmp_dir(ws / 'tmp', time.time() - 7 * 86400)
+        return ws
+
+    ws_map = _load_workspaces(paths)
+    configured = ws_map.get(str(uid)) if uid is not None else None
+    if not data.get('multi_user') and not configured and not force:
+        return None
+    if uid is None:
+        return None
+
+    import pwd
+    user = pwd.getpwuid(uid)
+    multi = bool(data.get('multi_user'))
+    is_root_daemon = hasattr(os, 'getuid') and os.getuid() == 0
+    entry = Path(configured) if configured else (Path(user.pw_dir) / 'rexp')
+
+    if entry.is_symlink():
+        link_st = entry.lstat()
+        if multi and link_st.st_uid != user.pw_uid:
+            raise PermissionError(f'Workspace symlink {entry} is not owned by {user.pw_name}')
+        target = entry.resolve()
+        if not target.exists():
+            raise ValueError(f'Workspace symlink {entry} points to non-existent target {target}; create the target directory first')
+        if not target.is_dir():
+            raise ValueError(f'Workspace symlink target {target} is not a directory')
+        if multi and target.stat().st_uid != user.pw_uid:
+            raise PermissionError(f'Workspace symlink target {target} must be owned by {user.pw_name}')
+        ws = target
+    elif entry.exists():
+        st = entry.lstat()
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f'Workspace path {entry} exists and is not a directory')
+        if multi and st.st_uid not in (user.pw_uid, 0):
+            raise PermissionError(f'Workspace directory {entry} belongs to another UID')
+        ws = entry
+        if multi and is_root_daemon and st.st_uid == 0:
+            os.chown(ws, user.pw_uid, user.pw_gid, follow_symlinks=False)
+            ws.chmod(0o700)
+    else:
+        parent = entry.parent
+        if not parent.is_dir():
+            raise ValueError(f'Parent directory {parent} does not exist for member workspace {entry}')
+        entry.mkdir(mode=0o700, exist_ok=True)
+        if multi and is_root_daemon:
+            os.chown(entry, user.pw_uid, user.pw_gid, follow_symlinks=False)
+            entry.chmod(0o700)
+        ws = entry
+
+    internal_resolved = paths.internal_dir().resolve()
+    ws_resolved = ws.resolve()
+    if ws_resolved == internal_resolved or ws_resolved.is_relative_to(internal_resolved):
+        raise PermissionError('Workspace cannot reside inside .platform control directory')
+
+    for sub_name in ('runs', 'tmp'):
+        sub = ws / sub_name
+        if sub.is_symlink():
+            raise PermissionError(f'Refusing symlink inside workspace: {sub}')
+        created = not sub.exists()
+        sub.mkdir(mode=0o700, exist_ok=True)
+        if multi and is_root_daemon and (created or sub.lstat().st_uid == 0):
+            os.chown(sub, user.pw_uid, user.pw_gid, follow_symlinks=False)
+            sub.chmod(0o700)
+    _clean_single_tmp_dir(
+        ws / 'tmp',
+        time.time() - 7 * 86400,
+        uid_gid=(user.pw_uid, user.pw_gid) if multi else None,
+    )
+    return ws
+
+
+def initialize(paths, socket_path, *, multi_user=False, cloud_container=False):
+    if multi_user and cloud_container:
+        raise ValueError('Choose either --multi-user (bare-metal Linux UIDs) or --cloud-container (shared rented container), not both')
     if multi_user and (not hasattr(os, 'getuid') or os.getuid() != 0 or not hasattr(socket, 'SO_PEERCRED')):
         raise ValueError('Multi-user node mode requires a Linux root-owned service; experiment processes drop to member accounts')
     existing = settings(paths)
@@ -122,9 +315,14 @@ def initialize(paths, socket_path, *, multi_user=False):
         paths.internal_dir().chmod(0o700)
         # Runners read the timezone/node metadata, never the private API token.
         paths.platform_config().chmod(0o644)
+    elif cloud_container:
+        (paths.root / 'users').mkdir(parents=True, exist_ok=True)
+        paths.tmp_dir().mkdir(parents=True, exist_ok=True)
+        paths.internal_dir().chmod(0o700)
     token = secrets.token_urlsafe(40)
     data = {'schema_version': 1, 'node_instance_id': str(uuid.uuid4()),
             'socket': str(Path(socket_path).absolute()), 'multi_user': multi_user,
+            'cloud_container': bool(cloud_container),
             'token_hash': hashlib.sha256(token.encode()).hexdigest()}
     file = paths.internal_dir() / 'lab-control.json'
     fd = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -306,9 +504,32 @@ def resume_yielded(paths, *, active_target=None):
 
 def execution_options(paths, run, env):
     data = settings(paths)
-    if not data or run.get('owner_uid') is None:
+    if not data:
         return {}
     import pwd
+    if data.get('cloud_container'):
+        cur_uid = os.getuid()
+        user = pwd.getpwuid(cur_uid)
+        token = secrets.token_urlsafe(40)
+        store = StateStore(paths)
+        try:
+            store._execute('INSERT OR REPLACE INTO lab_workers(run_id,token_hash,uid) VALUES(?,?,?)',
+                           (run['run_id'], hashlib.sha256(token.encode()).hexdigest(), cur_uid))
+        finally:
+            store.close()
+        backend = env.get("REXP_ACCELERATOR_BACKEND")
+        for key in list(env):
+            if key.startswith(('REXP_', 'HANDFREE_', 'PYTHON')) or key in ('LD_PRELOAD', 'BASH_ENV', 'ENV'):
+                env.pop(key, None)
+        from rexp.server.scheduler import runner_import_root
+        env.update(REXP_LAB_WORKER_SOCKET=data['socket'], REXP_LAB_WORKER_TOKEN=token,
+                   REXP_PLATFORM_ROOT=str(paths.root), HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+                   PYTHONPATH=str(runner_import_root(paths, str(Path(__file__).resolve().parents[2]))))
+        if backend:
+            env["REXP_ACCELERATOR_BACKEND"] = backend
+        return {}
+    if run.get('owner_uid') is None:
+        return {}
     user = pwd.getpwuid(run['owner_uid'])
     if data['multi_user'] and (os.getuid() != 0 or user.pw_uid == 0):
         raise PermissionError('Multi-user execution requires the trusted Linux service and a non-root member UID')
@@ -333,21 +554,39 @@ def execution_options(paths, run, env):
     if not data['multi_user']:
         return {}
     directory = paths.run_dir_for(run)
-    _ensure_run_ancestors_readable(paths, directory)
+    _ensure_run_ancestors_accessible(paths, directory, user.pw_uid, user.pw_gid)
     prepare_ownership(directory, user.pw_uid, user.pw_gid)
     groups = os.getgrouplist(user.pw_name, user.pw_gid)
     return {'user': user.pw_uid, 'group': user.pw_gid, 'extra_groups': groups, 'umask': 0o077}
 
 
-def _ensure_run_ancestors_readable(paths: Paths, directory: Path) -> None:
+def _ensure_run_ancestors_accessible(paths: Paths, directory: Path, uid: int | None = None, gid: int | None = None) -> None:
     runs_root = paths.runs_dir().resolve()
-    cur = directory.parent
-    while cur != runs_root and cur.is_relative_to(runs_root):
-        try:
-            cur.chmod(0o755)
-        except OSError:
-            pass
-        cur = cur.parent
+    dir_resolved = directory.resolve()
+    if dir_resolved.is_relative_to(runs_root):
+        cur = dir_resolved.parent
+        while cur != runs_root and cur.is_relative_to(runs_root):
+            try:
+                cur.chmod(0o755)
+            except OSError:
+                pass
+            cur = cur.parent
+        return
+    # Run resides inside a member workspace (<ws>/runs/<project>/<version>/<run_id>): chown root-created intermediate dirs to member.
+    if uid is not None and gid is not None and hasattr(os, 'chown') and os.getuid() == 0:
+        cur = dir_resolved.parent
+        for _ in range(3):
+            if not cur.is_dir() or cur.is_symlink():
+                break
+            try:
+                if cur.lstat().st_uid == 0:
+                    os.chown(cur, uid, gid, follow_symlinks=False)
+                    cur.chmod(0o700)
+            except OSError:
+                pass
+            if cur.name == 'runs':
+                break
+            cur = cur.parent
 
 
 def prepare_ownership(directory,uid,gid):
@@ -495,21 +734,31 @@ def _decode_submitted_sources(value: dict) -> dict[str, bytes]:
     return decoded
 
 
-def submit_sources(paths, uid, value):
+def submit_sources(paths, uid, value, *, logical_owner: str | None = None):
     import pwd
+    import re
     from rexp.core.schemas import ExperimentConfig
     from rexp.server.tuning import initialize_search
-    user = pwd.getpwuid(uid)
     data = settings(paths)
+    cloud = bool(data and data.get('cloud_container'))
+    user = pwd.getpwuid(uid)
     if data['multi_user'] and uid == 0:
         raise PermissionError('Submit through a member SSH account, not root')
+    if cloud:
+        owner_name = (logical_owner or value.get('owner_name') or user.pw_name).strip()
+        if not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', owner_name):
+            raise ValueError('Invalid owner_name for cloud container submission')
+        record_uid = None
+    else:
+        owner_name = user.pw_name
+        record_uid = uid
     project = value.get('project', '')
     version = value.get('version') or 'v1'
     paths.project_dir(project, version)  # Validate project and version labels.
     cfg = ExperimentConfig.from_yaml_text(value['config'])
     cfg.require_submission_metadata()
     owner = environment_owner(paths, cfg.environment or 'default')
-    if owner is not None and owner != uid:
+    if owner is not None and not cloud and owner != uid:
         raise PermissionError('This environment belongs to another member')
     decoded = _decode_submitted_sources(value)
     if ('experiment/trainable.py' if cfg.tune else 'experiment/experiment.py') not in decoded:
@@ -517,6 +766,7 @@ def submit_sources(paths, uid, value):
     with control_lock(paths):
         store = StateStore(paths)
         try:
+            ws = ensure_member_workspace(paths, uid, owner_name)
             run_id = store.next_run_id(project, version)
             source = paths.internal_dir() / 'sources' / run_id
             source.mkdir(parents=True, exist_ok=False, mode=0o755)
@@ -526,20 +776,27 @@ def submit_sources(paths, uid, value):
                     target = source / name
                     target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
                     target.write_bytes(blob); target.chmod(0o444)
-                run_dir = paths.run_dir(project, version, run_id, owner_name=user.pw_name)
-                rec = {'run_id': run_id, 'project': project, 'version': version, 'owner_uid': uid,
-                       'owner_name': user.pw_name, 'priority': 0, 'source_directory': str(run_dir / 'metadata' / 'source'),
+                if ws is not None:
+                    run_dir = ws / 'runs' / project / version / run_id
+                    explicit_run_dir = str(run_dir)
+                else:
+                    run_dir = paths.run_dir(project, version, run_id, owner_name=owner_name)
+                    explicit_run_dir = None
+                rec = {'run_id': run_id, 'project': project, 'version': version, 'owner_uid': record_uid,
+                       'owner_name': owner_name, 'priority': 0,
+                       'run_dir': explicit_run_dir,
+                       'source_directory': str(run_dir / 'metadata' / 'source'),
                        'description': cfg.description, 'experiment_name': cfg.name, 'config_snapshot': cfg.to_yaml_text(),
                        'run_kind': 'tune' if cfg.tune else 'experiment', 'status': 'PENDING',
                        'target_node':cfg.target.node,'seed':cfg.seed,'environment': cfg.environment, 'resources': json.dumps(cfg.resources.model_dump(mode='json')),
                        'submitted_at': now_iso(), 'total_samples': cfg.tune.trial_count if cfg.tune else cfg.total_samples,
                        'research_topic': cfg.research_topic, 'study': cfg.study, 'stage': cfg.stage}
-                create_run_dirs(paths, project, version, run_id, owner_name=user.pw_name)
+                create_run_dirs(paths, project, version, run_id, owner_name=owner_name, run_dir=explicit_run_dir)
                 shutil.copytree(source, rec['source_directory'])
                 if cfg.tune:
                     initialize_search(paths, rec, cfg, _delegated=True)
                 if data['multi_user']:
-                    _ensure_run_ancestors_readable(paths, run_dir)
+                    _ensure_run_ancestors_accessible(paths, run_dir, user.pw_uid, user.pw_gid)
                     prepare_ownership(run_dir, user.pw_uid, user.pw_gid)
                 store.add_run(rec)
                 return rec
@@ -570,37 +827,80 @@ def _disk_stats(target: Path, min_free_gb: float = 0.0) -> dict | None:
     }
 
 
-def _user_runs_usage(runs_dir: Path) -> list[dict]:
-    if not runs_dir.is_dir():
-        return []
-    result = []
-    try:
-        children = sorted(d for d in runs_dir.iterdir() if d.is_dir() and not d.is_symlink())
-    except OSError:
-        return []
-    for child in children:
-        # Per-user directories contain <project>/<version>/run_XXX; skip legacy project dirs cleanly or label them.
-        total_bytes = 0
-        run_count = 0
-        for root_dir, dirs, filenames in os.walk(child, followlinks=False):
-            p = Path(root_dir)
-            if p.name.startswith('run_') and p.parent != runs_dir:
-                run_count += 1
-            for fname in filenames:
-                fpath = p / fname
+def _dir_regular_bytes(directory: Path) -> int:
+    total = 0
+    if not directory.is_dir() or directory.is_symlink():
+        return 0
+    for root_dir, _, filenames in os.walk(directory, followlinks=False):
+        p = Path(root_dir)
+        for fname in filenames:
+            try:
+                st = (p / fname).lstat()
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                continue
+    return total
+
+
+def _user_runs_usage(paths: Paths) -> list[dict]:
+    by_owner: dict[str, dict] = {}
+    counted_run_dirs: set[Path] = set()
+
+    if paths.state_db().is_file():
+        store = StateStore(paths)
+        try:
+            for r in store.list_runs():
+                owner = r.get('owner_name')
+                if not owner:
+                    continue
+                rd = paths.run_dir_for(r)
                 try:
-                    st = fpath.lstat()
-                    if stat.S_ISREG(st.st_mode):
-                        total_bytes += st.st_size
+                    rd_key = rd.resolve()
                 except OSError:
                     continue
-        if total_bytes > 0 or run_count > 0:
-            result.append({
-                'owner': child.name,
-                'bytes': total_bytes,
-                'used_gb': round(total_bytes / (1024 ** 3), 3),
-                'runs': run_count,
-            })
+                if rd_key in counted_run_dirs:
+                    continue
+                counted_run_dirs.add(rd_key)
+                size = _dir_regular_bytes(rd)
+                bucket = by_owner.setdefault(owner, {'owner': owner, 'bytes': 0, 'runs': 0})
+                bucket['bytes'] += size
+                bucket['runs'] += 1
+        except Exception:
+            pass
+        finally:
+            store.close()
+
+    runs_dir = paths.runs_dir()
+    if runs_dir.is_dir():
+        try:
+            children = sorted(d for d in runs_dir.iterdir() if d.is_dir() and not d.is_symlink())
+        except OSError:
+            children = []
+        for child in children:
+            if child.name in by_owner:
+                continue
+            total_bytes = 0
+            run_count = 0
+            for root_dir, _, filenames in os.walk(child, followlinks=False):
+                p = Path(root_dir)
+                if p.name.startswith('run_') and p.parent != runs_dir:
+                    run_count += 1
+                for fname in filenames:
+                    try:
+                        st = (p / fname).lstat()
+                        if stat.S_ISREG(st.st_mode):
+                            total_bytes += st.st_size
+                    except OSError:
+                        continue
+            if total_bytes > 0 or run_count > 0:
+                by_owner[child.name] = {'owner': child.name, 'bytes': total_bytes, 'runs': run_count}
+
+    result = [
+        {**item, 'used_gb': round(item['bytes'] / (1024 ** 3), 3)}
+        for item in by_owner.values()
+        if item['bytes'] > 0 or item['runs'] > 0
+    ]
     result.sort(key=lambda item: item['bytes'], reverse=True)
     return result
 
@@ -628,7 +928,7 @@ def storage_info(paths: Paths, *, include_user_usage: bool = False) -> dict:
         'shared_roots': shared,
     }
     if include_user_usage:
-        info['user_usage'] = _user_runs_usage(paths.runs_dir())
+        info['user_usage'] = _user_runs_usage(paths)
     return info
 
 
@@ -694,8 +994,13 @@ def local_call(paths, uid, value, peer_pid=None):
         return {'node_instance_id':settings(paths)['node_instance_id'],'node':services.node_info(paths),
                 'scheduler':services.scheduler_info(paths),
                 'storage':storage_info(paths),
+                'workspace':member_workspace_info(paths, uid),
                 'environments':[{**env.model_dump(mode='json'),'name':name} for name,env in cfg.environments.items()
                                 if environment_owner(paths,name) in (None,uid)]}
+    if operation == 'workspace':
+        if 'path' in value:
+            return set_member_workspace(paths, uid, value.get('path'))
+        return member_workspace_info(paths, uid)
     if operation == 'resources':
         from rexp.server.resource_snapshot import resource_snapshot
         return resource_snapshot()
@@ -888,23 +1193,35 @@ def promote_environment(paths, source_name: str, *, shared_name: str | None = No
 
 
 def prepare_retry_snapshot(paths, old, new_id, record):
-    if not settings(paths) or old.get('owner_uid') is None:
+    data = settings(paths)
+    if not data:
+        return
+    cloud = bool(data.get('cloud_container'))
+    if old.get('owner_uid') is None and not (cloud and old.get('owner_name')):
         return
     original = paths.internal_dir() / 'sources' / old['run_id']
     if not original.is_dir():
         raise ValueError('Protected source snapshot is missing; resubmit from your SSH workspace')
     source = paths.internal_dir() / 'sources' / new_id
     shutil.copytree(original, source)
-    directory = create_run_dirs(paths, old['project'], old['version'], new_id, owner_name=old.get('owner_name'))
+    ws = ensure_member_workspace(paths, old.get('owner_uid') if not cloud else os.getuid(), old.get('owner_name') or 'user')
+    if ws is not None:
+        explicit_run_dir = str(ws / 'runs' / old['project'] / old['version'] / new_id)
+    else:
+        explicit_run_dir = None
+    directory = create_run_dirs(
+        paths, old['project'], old['version'], new_id,
+        owner_name=old.get('owner_name'),
+        run_dir=explicit_run_dir,
+    )
     target = directory / 'metadata' / 'source'
     shutil.copytree(source, target)
-    data = settings(paths)
     if data['multi_user']:
         import pwd
         user = pwd.getpwuid(old['owner_uid'])
-        _ensure_run_ancestors_readable(paths, directory)
+        _ensure_run_ancestors_accessible(paths, directory, user.pw_uid, user.pw_gid)
         prepare_ownership(directory, user.pw_uid, user.pw_gid)
-    record.update(source_directory=str(target), yield_resume=0)
+    record.update(source_directory=str(target), run_dir=explicit_run_dir, yield_resume=0)
 
 
 class EmbeddedSchedulerController:

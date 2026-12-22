@@ -75,7 +75,7 @@ def evaluate_placement(
                 rejected.append({"node_id": node_id, "reason": f"environment '{need_env}' not configured on node"})
                 continue
             env_owner = match_env.get("owner_uid")
-            if env_owner is not None and requester_uid is not None and env_owner != requester_uid:
+            if env_owner is not None and not info.get("cloud_container") and requester_uid is not None and env_owner != requester_uid:
                 rejected.append({"node_id": node_id, "reason": f"environment '{need_env}' belongs to another user"})
                 continue
 

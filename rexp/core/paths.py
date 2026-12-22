@@ -88,6 +88,8 @@ class Paths:
         return self.runs_dir() / project / version / run_id
 
     def run_dir_for(self, run: dict) -> Path:
+        if run.get("run_dir"):
+            return Path(run["run_dir"])
         owner = run.get("owner_name")
         if owner:
             scoped = self.run_dir(run["project"], run["version"], run["run_id"], owner_name=owner)

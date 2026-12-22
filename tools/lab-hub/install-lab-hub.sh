@@ -125,11 +125,48 @@ elif [[ -z "$uv_bin" ]]; then
   exit 1
 fi
 
+if [[ -z "${PIP_INDEX_URL:-}" && -z "${UV_INDEX_URL:-}" ]]; then
+  selected_mirror="$(/usr/bin/python3 - <<'PY'
+from urllib.request import Request, urlopen
+import time
+
+candidates = [
+    "https://mirrors.aliyun.com/pypi/simple/",
+    "https://repo.huaweicloud.com/repository/pypi/simple/",
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
+    "https://pypi.org/simple/",
+]
+best_url, best_dt = "", 999.0
+for url in candidates:
+    t0 = time.monotonic()
+    try:
+        req = Request(url, method="HEAD", headers={"User-Agent": "rexp-installer/1"})
+        with urlopen(req, timeout=2.5) as resp:
+            if resp.status < 400:
+                dt = time.monotonic() - t0
+                if dt < best_dt:
+                    best_dt, best_url = dt, url
+                if dt < 0.8:
+                    break
+    except Exception:
+        continue
+print(best_url)
+PY
+)"
+  if [[ -n "$selected_mirror" ]]; then
+    export PIP_INDEX_URL="$selected_mirror"
+    export UV_INDEX_URL="$selected_mirror"
+    echo "Using PyPI index: ${selected_mirror}"
+  fi
+fi
+
 install -d -m 0755 "$runtime"
 if [[ $has_stdlib_venv -eq 1 ]]; then
   /usr/bin/python3 -m venv "$runtime/runtime"
-  "$runtime/runtime/bin/python" -m pip install --upgrade pip
-  "$runtime/runtime/bin/python" -m pip install "$package_spec"
+  if ! "$runtime/runtime/bin/python" -c 'import setuptools' >/dev/null 2>&1; then
+    "$runtime/runtime/bin/python" -m pip install "setuptools>=68"
+  fi
+  "$runtime/runtime/bin/python" -m pip install --no-build-isolation "$package_spec"
 else
   "$uv_bin" venv --python /usr/bin/python3 "$runtime/runtime"
   "$uv_bin" pip install --python "$runtime/runtime/bin/python" "$package_spec"

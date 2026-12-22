@@ -657,3 +657,67 @@ proxy.update_run(sys.argv[2],progress=3)
         lab.rotate_token(self.paths)
         with self.assertRaises(HTTPError) as error:request('/api/v1/info',token)
         self.assertEqual(error.exception.code,401)
+
+    def test_member_home_workspace_auto_create_reuse_symlink_and_tmp_gc(self):
+        fake_home = Path(self.temp.name) / 'home_alice'
+        fake_home.mkdir(parents=True)
+        ws_path = fake_home / 'rexp'
+        self.assertFalse(ws_path.exists())
+
+        # Member configures personal workspace (~/rexp inside fake_home) via local broker.
+        ws_info = lab.local_call(self.paths, self.uid, {'operation': 'workspace', 'path': str(ws_path)})
+        self.assertTrue(ws_info['exists'])
+        self.assertTrue((ws_path / 'runs').is_dir())
+        self.assertTrue((ws_path / 'tmp' / 'README.txt').is_file())
+
+        # First submission writes outputs under ~/rexp/runs/<project>/<version>/<run_id>.
+        rec1 = lab.submit_sources(self.paths, self.uid, {
+            'project': 'ws_demo',
+            'version': 'v1',
+            'config': CONFIG,
+            'files': {'experiment/experiment.py': base64.b64encode(SOURCE.encode()).decode()},
+        })
+        rd1 = self.paths.run_dir_for(rec1)
+        self.assertEqual(rd1, ws_path / 'runs' / 'ws_demo' / 'v1' / rec1['run_id'])
+        self.assertTrue((rd1 / 'metadata' / 'source' / 'experiment' / 'experiment.py').is_file())
+
+        # Second submission reuses existing ~/rexp without recreating or losing prior runs.
+        rec2 = lab.submit_sources(self.paths, self.uid, {
+            'project': 'ws_demo',
+            'version': 'v1',
+            'config': CONFIG,
+            'files': {'experiment/experiment.py': base64.b64encode(SOURCE.encode()).decode()},
+        })
+        self.assertTrue(rd1.is_dir())
+        self.assertEqual(self.paths.run_dir_for(rec2), ws_path / 'runs' / 'ws_demo' / 'v1' / rec2['run_id'])
+
+        # Top-level symlink (e.g. ln -s /data/alice/rexp ~/rexp) is followed safely.
+        big_disk = Path(self.temp.name) / 'big_data_alice_rexp'
+        big_disk.mkdir(parents=True)
+        link_entry = fake_home / 'rexp_link'
+        link_entry.symlink_to(big_disk)
+        lab.local_call(self.paths, self.uid, {'operation': 'workspace', 'path': str(link_entry)})
+        rec3 = lab.submit_sources(self.paths, self.uid, {
+            'project': 'ws_link',
+            'version': 'v1',
+            'config': CONFIG,
+            'files': {'experiment/experiment.py': base64.b64encode(SOURCE.encode()).decode()},
+        })
+        self.assertEqual(self.paths.run_dir_for(rec3), big_disk.resolve() / 'runs' / 'ws_link' / 'v1' / rec3['run_id'])
+
+        # 7-day tmp cleanup cleans stale files in member workspace tmp while preserving fresh ones.
+        stale_file = big_disk / 'tmp' / 'old_upload.tar.gz'
+        fresh_file = big_disk / 'tmp' / 'just_uploaded.tar.gz'
+        stale_file.write_bytes(b'old')
+        fresh_file.write_bytes(b'new')
+        old_ts = time.time() - 8 * 86400
+        os.utime(stale_file, (old_ts, old_ts))
+        lab.cleanup_tmp_dir(self.paths)
+        self.assertFalse(stale_file.exists())
+        self.assertTrue(fresh_file.exists())
+
+        # Storage usage aggregates member workspace runs outside PLATFORM_ROOT/runs.
+        usage = lab.storage_info(self.paths, include_user_usage=True)['user_usage']
+        me_usage = next((u for u in usage if u['owner'] == rec1['owner_name']), None)
+        self.assertIsNotNone(me_usage)
+        self.assertGreaterEqual(me_usage['runs'], 3)

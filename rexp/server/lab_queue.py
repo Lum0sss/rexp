@@ -201,7 +201,7 @@ def queue_page(store, *, page=1, page_size=30, owner_uid=None, owner_name=None):
     for position, run in enumerate(rows[start:start + page_size], start + 1):
         key = run.get("lease_id") or run["run_id"]
         resources = json.loads(run["resources"] or "{}") if run.get("run_kind") != "tune" or run.get("lease_id") else {}
-        if owner_uid is not None:
+        if owner_uid is not None or owner_name is not None:
             from rexp.server.lab import member_run
             run = member_run(run)
         record = {key: value for key, value in run.items() if key not in ("_trial_config", "config_snapshot")}

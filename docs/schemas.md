@@ -479,7 +479,7 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 
 实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。节点服务和调度器分别维护生命周期，Web掉线不影响队列，节点API/broker仍需持续运行。详情见 docs/lab-http-plan.md。
 
-`runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`；旧记录不自动分配 owner。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属。控制目录仅服务账号可写。
+`runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`、`run_dir TEXT`；旧记录不自动分配 owner。多用户节点默认将成员实验写入成员家目录下的 `~/rexp/runs/<project>/<version>/<run_id>/`（记录在 `runs.run_dir`，首次提交自动创建、已存在则复用，支持 `rexp workspace` 查看/设置或顶层 `~/rexp` 软链接）；`--cloud-container` 云租卡容器节点记录逻辑 `owner_name`（`owner_uid` 为 `null`），无需容器内预建 Linux 子账号，产物位于 `PLATFORM_ROOT/users/<owner_name>/rexp/runs/...`。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、cloud_container、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属。控制目录仅服务账号可写。
 
 `api` 命令负责节点凭据与前台服务；`lab` 命令负责成员连接、环境登记、分页、提交及自己run管理。GET /runs 分页在SQLite执行，page_size最大100；Web SSE只在有订阅时采样，普通轮询不延长管理员会话。
 

@@ -583,51 +583,68 @@
 
         <details class="card" style="cursor:default;">
           <summary style="cursor:pointer;font-weight:600;font-size:14px;outline:none;user-select:none;">
-            反向 / 离线接入（节点无需知道或访问 Hub 地址，适用于单向跨网段或云容器）
+            反向 / 离线 / 云端租卡接入（AutoDL 等仅给 SSH 的云容器，节点无需访问 Hub）
           </summary>
           <div style="margin-top:12px;display:flex;flex-direction:column;gap:14px;">
             <div class="muted" style="font-size:12.5px;">
-              当新服务器无法反向访问 Hub 时，在节点上不带 <code>--join</code> 独立完成安装，脚本会自动分配端口并在终端输出一行 <code>rexp-node://...</code> 连接码；将其粘回下方，由 Hub 主动单向连接节点即可。
+              适用于单向跨网段机器，以及 <strong>AutoDL / 昇腾云 / 摩尔线程云</strong> 等只有 SSH 入口、只有 <code>root</code> 账号的租卡容器。开启「云租卡容器模式」后无需在容器内创建成员 Linux 账号，实验仍按 Hub 账号严格隔离并自动识别镜像自带 PyTorch 环境。
             </div>
             <div style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);">
-              <div style="font-weight:600;margin-bottom:8px;">第一步：在新服务器上独立安装节点（不含 Hub 地址）</div>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;align-items:end;margin-bottom:10px;">
+              <div style="font-weight:600;margin-bottom:8px;">第一步：在目标机器 / 云容器内独立安装节点（不含 Hub 地址）</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;align-items:end;margin-bottom:10px;">
                 <div class="field" style="margin:0;">
-                  <label>节点监听 IP</label>
-                  <input id="ow-host" class="input mono" value="0.0.0.0" placeholder="如 10.100.100.67 或 0.0.0.0" oninput="updateOneWayCmd()" />
+                  <label>节点监听 IP（SSH 隧道填 127.0.0.1）</label>
+                  <input id="ow-host" class="input mono" value="0.0.0.0" placeholder="如 127.0.0.1 或 0.0.0.0" oninput="updateOneWayCmd()" />
                 </div>
                 <div class="field" style="margin:0;">
-                  <label>节点名称（可选）</label>
-                  <input id="ow-node-id" class="input mono" placeholder="如 gpu-musa-01" oninput="updateOneWayCmd()" />
+                  <label>节点名称（建议填写）</label>
+                  <input id="ow-node-id" class="input mono" placeholder="如 autodl-4090" oninput="updateOneWayCmd()" />
                 </div>
-                <div style="display:flex;gap:8px;align-items:center;">
-                  <button type="button" id="ow-autostart-btn" class="switch-btn" onclick="toggleOneWayAutostart()">
-                    <span class="switch-dot"></span>调度器自启：关
-                  </button>
-                  <button type="button" class="btn btn-sm" onclick="copyText($('ow-cmd').textContent)">复制安装命令</button>
+                <div class="field" style="margin:0;">
+                  <label>自定义存储根目录（可选，如数据盘）</label>
+                  <input id="ow-root" class="input mono" placeholder="默认 /srv/rexp-lab（AutoDL 可填 /root/autodl-tmp/rexp-lab）" oninput="updateOneWayCmd()" />
                 </div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+                <button type="button" id="ow-cloud-btn" class="switch-btn" onclick="toggleOneWayCloud()" title="单 root 租卡容器专用：免建 Linux 子账号、自动注册容器内 PyTorch 环境">
+                  <span class="switch-dot"></span>云租卡容器模式：关
+                </button>
+                <button type="button" id="ow-autostart-btn" class="switch-btn" onclick="toggleOneWayAutostart()">
+                  <span class="switch-dot"></span>调度器自启：关
+                </button>
+                <button type="button" class="btn btn-sm" onclick="copyText($('ow-cmd').textContent)">复制安装命令</button>
               </div>
               <div id="ow-cmd" class="code-box">sudo bash tools/lab-node/install-lab-node.sh --host 0.0.0.0 --allow-http --emit-code</div>
             </div>
 
             <form id="oneway-connect-form" style="padding:12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-muted);">
-              <div style="font-weight:600;margin-bottom:8px;">第二步：粘贴节点输出的连接码（由 Hub 单向连接节点）</div>
+              <div style="font-weight:600;margin-bottom:8px;">第二步：粘贴节点连接码（支持由 Hub 自动托管 SSH 隧道）</div>
               <div class="field">
                 <label>节点连接码（必填，安装完成后终端输出的 <code>rexp-node://...</code>）</label>
                 <input id="ow-code" class="input mono" required placeholder="rexp-node://eyJ2IjoxLCJhcGlfdXJsI..." />
               </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label>云主机 SSH 登录指令（可选，填了由 Hub 自动建隧道重连）</label>
+                  <input id="ow-ssh-cmd" class="input mono" placeholder="如 ssh -p 27395 root@connect.nmb1.seetacloud.com" />
+                </div>
+                <div class="field" style="margin:0;">
+                  <label>SSH 密码（可选，免密密钥登录可留空）</label>
+                  <input id="ow-ssh-pass" class="input mono" type="password" autocomplete="new-password" placeholder="云平台提供的 SSH 密码" />
+                </div>
+              </div>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;">
                 <div class="field" style="margin:0;">
-                  <label>覆盖访问地址（可选，仅端口映射 / SSH 隧道时填写）</label>
-                  <input id="ow-override-url" class="input mono" placeholder="留空默认使用连接码内地址；映射时填如 http://10.100.100.xx:8787" />
+                  <label>覆盖直连地址（可选，未填上方 SSH 指令且有外部端口映射时填）</label>
+                  <input id="ow-override-url" class="input mono" placeholder="留空默认用连接码地址或上方 SSH 隧道" />
                 </div>
                 <div class="field" style="margin:0;">
                   <label>备注（可选）</label>
-                  <input id="ow-desc" class="input" placeholder="如 摩尔线程测试机" />
+                  <input id="ow-desc" class="input" placeholder="如 AutoDL 4090 临时租卡" />
                 </div>
               </div>
               <div style="margin-top:12px;">
-                <button class="btn btn-primary" type="submit">由 Hub 单向连接并添加节点</button>
+                <button id="ow-submit-btn" class="btn btn-primary" type="submit">由 Hub 连接并添加节点</button>
               </div>
             </form>
           </div>
@@ -996,11 +1013,21 @@
             <span class="muted">实验空间占用排行：</span>
             ${usageList.slice(0, 8).map((u) => `<span class="param-tag"><strong>${esc(u.owner)}</strong> · ${u.used_gb >= 0.1 ? u.used_gb.toFixed(2) + ' GiB' : fmtBytes(u.bytes)} (${u.runs} runs)</span>`).join('')}
           </div>` : '';
+        const isMaint = n.status === 'maintenance';
+        const maintBtn = isAdmin
+          ? `<button class="btn btn-sm ${isMaint ? 'btn-amber' : ''}" title="${isMaint ? '恢复接收新提交实验' : '进入维护模式（在跑实验不受影响，暂停接收新实验提交）'}" onclick="toggleNodeMaintenance('${esc(n.node_id)}', '${isMaint ? 'active' : 'maintenance'}')">${isMaint ? '维护中 · 恢复' : '维护'}</button>`
+          : '';
+        const removeBtn = isAdmin
+          ? `<button class="btn btn-sm btn-danger" title="从 Hub 移除此节点（若是 SSH 隧道云节点将同步关闭隧道）" onclick="removeNode('${esc(n.node_id)}')">移除</button>`
+          : '';
         const autoBtn = `<button class="switch-btn ${sched.auto_start ? 'on' : ''}" title="开启后节点服务启动及主机重启时自动拉起调度器（仅恢复中断实验）" onclick="toggleSchedulerAutostart('${esc(n.node_id)}', ${!sched.auto_start})"><span class="switch-dot"></span>${sched.auto_start ? '自动启动: 开' : '自动启动: 关'}</button>`;
-        const schedBtns = (isAdmin && n.online) ? (
-          autoBtn + (sched.accepting_work
-            ? `<button class="sched-toggle on" title="点击停止该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度运行中 · 停止</button>`
-            : `<button class="sched-toggle off" title="点击启动该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度已暂停 · 启动</button>`)
+        const schedBtns = isAdmin ? (
+          (n.online
+            ? autoBtn + (sched.accepting_work
+              ? `<button class="sched-toggle on" title="点击停止该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','stop','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度运行中 · 停止</button>`
+              : `<button class="sched-toggle off" title="点击启动该节点调度器" onclick="toggleScheduler('${esc(n.node_id)}','start','${esc(n.node_instance_id)}')"><span class="sched-dot"></span>调度已暂停 · 启动</button>`)
+            : '')
+          + maintBtn + removeBtn
         ) : '';
         const dense = gpus.length >= 4;
         const gpuCards = gpus.map((g) => {
@@ -1064,6 +1091,9 @@
                 <h3 class="card-title">
                   ${esc(n.node_id)}
                   <span class="badge ${n.online ? 'b-green' : 'b-red'}">${n.online ? '在线' : '离线'}</span>
+                  ${isMaint ? '<span class="badge b-amber">维护模式</span>' : ''}
+                  ${n.info?.cloud_container ? '<span class="badge b-violet">云租卡容器</span>' : ''}
+                  ${n.ssh_tunnel ? `<span class="badge ${n.ssh_tunnel.connected ? 'b-blue' : 'b-amber'}" title="Hub 托管 SSH 隧道: ${esc(n.ssh_tunnel.target)}:${n.ssh_tunnel.ssh_port}">SSH 隧道${n.ssh_tunnel.connected ? '' : ' (重连中)'}</span>` : ''}
                   ${n.online ? statusBadge(sched.status) : ''}
                   ${n.online && n.info?.platform_version ? `<span class="badge ${n.info.api_version && n.info.api_version !== 1 ? 'b-amber' : 'b-slate'} mono">v${esc(n.info.platform_version)}</span>` : ''}
                   ${gpus.length ? `<span class="muted mono" style="font-weight:400;">${gpus.length} 卡</span>` : ''}
@@ -1093,6 +1123,24 @@
         await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/scheduler`, { action: 'autostart', enabled });
         toast(enabled ? `已开启 ${nodeId} 调度器自启动（并已启动调度器）` : `已关闭 ${nodeId} 调度器自启动`);
         setTimeout(() => loadOverview(true), 600);
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.toggleNodeMaintenance = async (nodeId, status) => {
+      try {
+        await api('POST', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}/status`, { status });
+        toast(status === 'maintenance' ? `${nodeId} 已设为维护模式（不再接收新任务）` : `${nodeId} 已恢复正常接单`);
+        await loadOverview(true);
+      } catch (e) { toast(e.message, true); }
+    };
+
+    window.removeNode = async (nodeId) => {
+      if (!confirm(`确认从 Hub 移除节点「${nodeId}」？\n（不会删除该服务器本地已有的实验文件；若配置了 Hub 托管 SSH 隧道将同步关闭。）`)) return;
+      try {
+        await api('DELETE', `/api/v1/hub/nodes/${encodeURIComponent(nodeId)}`);
+        if (state.selectedNode === nodeId) state.selectedNode = '__all__';
+        toast(`已移除节点 ${nodeId}`);
+        await loadOverview(true);
       } catch (e) { toast(e.message, true); }
     };
 
@@ -2074,13 +2122,31 @@
     };
 
     let owAutoStart = false;
+    let owCloudContainer = false;
     window.updateOneWayCmd = () => {
-      const host = ($('ow-host')?.value || '').trim() || '0.0.0.0';
+      const host = ($('ow-host')?.value || '').trim() || (owCloudContainer ? '127.0.0.1' : '0.0.0.0');
       const nid = ($('ow-node-id')?.value || '').trim();
-      const parts = ['sudo bash tools/lab-node/install-lab-node.sh', `--host ${host}`, '--allow-http', '--emit-code'];
+      const rootDir = ($('ow-root')?.value || '').trim();
+      const prefix = owCloudContainer ? 'bash tools/lab-node/install-lab-node.sh' : 'sudo bash tools/lab-node/install-lab-node.sh';
+      const parts = [prefix, `--host ${host}`, '--allow-http', '--emit-code'];
+      if (owCloudContainer) parts.push('--cloud-container');
+      if (rootDir) parts.push(`--root ${rootDir}`);
       if (owAutoStart) parts.push('--start-scheduler --enable-boot');
       if (nid) parts.push(`--node-id ${nid}`);
       if ($('ow-cmd')) $('ow-cmd').textContent = parts.join(' ');
+    };
+
+    window.toggleOneWayCloud = () => {
+      owCloudContainer = !owCloudContainer;
+      const btn = $('ow-cloud-btn');
+      if (btn) {
+        btn.classList.toggle('on', owCloudContainer);
+        btn.innerHTML = `<span class="switch-dot"></span>云租卡容器模式：${owCloudContainer ? '开' : '关'}`;
+      }
+      if (owCloudContainer && $('ow-host') && $('ow-host').value.trim() === '0.0.0.0') {
+        $('ow-host').value = '127.0.0.1';
+      }
+      window.updateOneWayCmd();
     };
 
     window.toggleOneWayAutostart = () => {
@@ -2095,16 +2161,29 @@
 
     $('oneway-connect-form').onsubmit = async (e) => {
       e.preventDefault();
+      const btn = $('ow-submit-btn');
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '连接验证中...';
       try {
         const res = await api('POST', '/api/v1/hub/nodes', {
           connection_code: $('ow-code').value.trim(),
           api_url: $('ow-override-url').value.trim(),
+          ssh_command: $('ow-ssh-cmd').value.trim(),
+          ssh_password: $('ow-ssh-pass').value,
           description: $('ow-desc').value.trim(),
         });
         $('ow-code').value = '';
-        toast(`节点 ${res.node_id} 已由 Hub 单向验证并接入成功！`);
+        $('ow-ssh-pass').value = '';
+        toast(`节点 ${res.node_id} 已接入成功！`);
         switchTab('overview');
-      } catch (err) { toast(err.message, true); }
+        await loadOverview(true);
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     };
 
     let currentMcpPlainToken = '';

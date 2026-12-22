@@ -205,7 +205,7 @@ def main():
             (directory / "logs" / "pause.request").write_text(now_iso())
             result = None
         elif op == "prepare":
-            create_run_dirs(paths, run["project"], run["version"], run["run_id"], owner_name=run.get("owner_name"))
+            create_run_dirs(paths, run["project"], run["version"], run["run_id"], owner_name=run.get("owner_name"), run_dir=directory)
             (directory / "logs" / "pause.request").unlink(missing_ok=True)
             result = None
         elif op == "provenance":

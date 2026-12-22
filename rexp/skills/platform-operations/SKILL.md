@@ -11,7 +11,7 @@ description: 使用 REXP 管理实验队列、环境、日志、断点恢复与�
 
 - 先 `rexp connect --socket <管理员提供的 socket>`、`rexp info`；信息缺失时向管理员确认，不读取或索取节点管理 token。
 - `rexp env-add <name> --python <绝对解释器>` 返回 `u<UID>_<name>`，config.environment 使用返回名。只登记自己的环境，或使用管理员提供的共享环境。
-- 代码上传到当前 OS 用户自己的目录，`rexp submit --project-dir ... --config ...`；源码快照自动打包为压缩 `tar.gz`（禁止 symlink 和 `.safetensors`/`.ckpt`/`.pth`/`.pt` 等模型权重文件，单文件上限 32 MiB、解压总上限 64 MiB）。若确需跨机临时中转文件（如离线传包/拉取结果），统一放到平台根目录下的 `PLATFORM_ROOT/tmp/`（严禁直接扔进用户 `~` 主目录）；该目录仅作临时中转，节点服务每 6 小时自动清理超过 7 天未修改的文件。
+- 代码上传到当前 OS 用户自己的目录，`rexp submit --project-dir ... --config ...`；源码快照自动打包为压缩 `tar.gz`（禁止 symlink 和 `.safetensors`/`.ckpt`/`.pth`/`.pt` 等模型权重文件，单文件上限 32 MiB、解压总上限 64 MiB）。多用户节点在成员首次提交实验时会自动在成员 Linux 家目录下创建（若已存在则直接复用）个人实验空间 `~/rexp/`（运行产物存放在 `~/rexp/runs/<project>/<version>/<run_id>/`，个人临时中转放在 `~/rexp/tmp/` 或公共 `PLATFORM_ROOT/tmp/`，严禁直接扔进用户 `~` 顶层目录；临时目录每 6 小时自动清理超过 7 天未修改的文件）。可通过 `rexp workspace` 查看当前个人实验空间路径与所在分区剩余磁盘；若检测到默认 `~/rexp` 所在分区剩余空间较小而服务器挂载有更大容量数据盘，Agent 应主动询问用户是否将个人实验空间切换到数据盘目录（`rexp workspace --path /data/<user>/rexp` 或由用户建立 `~/rexp` 顶层软链接），不得未经确认擅自猜测路径。
 - `rexp runs --page N`、`rexp run show <id>`、`rexp logs <id>`（或 `rexp run logs <id>`）、`rexp results <id>` 查看自己的记录；`rexp run pause|resume|retry|cancel|clean <id>` 只操作自己的实验。`rexp run eval|analyze <id> --script <name>` 也验证归属。取消/清理需用户授权并确认目标，clean 仍只清空 checkpoints/artifacts。
 - 普通 pause 保持暂停。若急需运行一个排队中的 GPU/NPU 实验，管理员在 Web 等待队列选中它，预览设备及需让位的实验后确认。让位实验保存检查点，待目标结束后按原优先级和入队顺序自动恢复排队。优先级、优先运行、Tune 让位策略、调度器启停和其他人的实验只能由 Web 管理员管理。管理员会话5分钟无操作/15分钟绝对到期，新登录会顶掉旧会话。
 - Web 成员账号与节点安装 UUID + OS 用户名 + UID 由管理员绑定，owner 由内核身份确定，不能自报。Web停用账号会撤销网站会话和 MCP token，不等于关闭 Linux SSH 账号；系统账号由管理员另行管理。
