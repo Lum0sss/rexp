@@ -626,3 +626,56 @@ class SshTunnelManager:
             self._workers.clear()
         for w in workers:
             w.stop(detach=detach)
+
+    def run_remote_script(self, node_id: str, script: str, *, timeout: float = 90.0) -> dict:
+        with self._lock:
+            cfg = dict(self._configs.get(node_id) or {})
+        if not cfg or not cfg.get("ssh_command"):
+            raise ValueError(f"Node {node_id!r} does not have a Hub-managed SSH connection; copy and run the command on the server directly")
+        spec = parse_ssh_command(str(cfg["ssh_command"]))
+        ssh_bin = self._find_ssh_bin()
+        askpass = self._ensure_askpass()
+        cmd = [
+            ssh_bin,
+            "-T",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ConnectTimeout=12",
+        ]
+        env = dict(os.environ)
+        pw = str(cfg.get("ssh_password") or "")
+        if pw:
+            cmd.extend(["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1"])
+            env["REXP_SSH_PASS"] = pw
+            env["SSH_ASKPASS"] = str(askpass)
+            env["SSH_ASKPASS_REQUIRE"] = "force"
+            env.setdefault("DISPLAY", "rexp:0")
+        else:
+            cmd.extend(["-o", "BatchMode=yes"])
+        if spec.get("port"):
+            cmd.extend(["-p", str(spec["port"])])
+        if spec.get("login_user"):
+            cmd.extend(["-l", str(spec["login_user"])])
+        if spec.get("jump"):
+            cmd.extend(["-J", str(spec["jump"])])
+        if spec.get("identity_file"):
+            cmd.extend(["-i", str(spec["identity_file"])])
+        cmd.extend([str(spec["target"]), "bash -s"])
+        try:
+            res = subprocess.run(
+                cmd,
+                input=script,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Remote SSH command timed out after {int(timeout)}s") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Failed to launch SSH command: {exc}") from exc
+        return {
+            "ok": res.returncode == 0,
+            "returncode": res.returncode,
+            "stdout": (res.stdout or "")[-4000:],
+            "stderr": (res.stderr or "")[-2000:],
+        }

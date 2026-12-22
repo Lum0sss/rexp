@@ -497,6 +497,143 @@ class HubService:
     def list_nodes(self) -> dict:
         return {"nodes": self.store.list_nodes(include_secret=False)}
 
+    def _node_deploy_spec(
+        self,
+        node_id: str,
+        *,
+        root_dir: str | None = None,
+        cloud_container: bool | None = None,
+        auto_start: bool | None = None,
+    ) -> dict:
+        from urllib.parse import urlsplit
+
+        node = self.store.get_node(node_id, include_secret=False)
+        if not node:
+            raise HubError(404, f"Node {node_id!r} not found")
+        info = node.get("last_info") if isinstance(node.get("last_info"), dict) else {}
+        tunnel = self.tunnels.tunnel_status(node_id)
+
+        # Pull latest cached scheduler auto_start if available in overview cache.
+        cached_auto = True
+        with self._cache_lock:
+            if self._cached_overview:
+                ov_node = next((x for x in (self._cached_overview.get("nodes") or []) if x.get("node_id") == node_id), None)
+                if ov_node and isinstance(ov_node.get("scheduler"), dict) and "auto_start" in ov_node["scheduler"]:
+                    cached_auto = bool(ov_node["scheduler"]["auto_start"])
+
+        parsed_url = urlsplit(node["api_url"])
+        if tunnel:
+            bind_host = "127.0.0.1"
+            bind_port = int(tunnel.get("remote_port") or 8787)
+        else:
+            bind_host = parsed_url.hostname or "0.0.0.0"
+            bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
+
+        eff_root = (root_dir or "").strip() or str(info.get("platform_root") or "/srv/rexp-lab")
+        if not re.fullmatch(r"/[A-Za-z0-9_./-]{1,160}", eff_root) or ".." in eff_root:
+            raise HubError(400, "Invalid root_dir: must be a clean absolute POSIX path (e.g. /srv/rexp-lab or /workspace/rexp-lab)")
+        eff_cloud = bool(info.get("cloud_container")) if cloud_container is None else bool(cloud_container)
+        eff_auto = cached_auto if auto_start is None else bool(auto_start)
+        sudo_prefix = "" if eff_cloud else "sudo "
+
+        install_flags = [
+            f"--node-id {node_id}",
+            f"--root {eff_root}",
+            f"--host {bind_host}",
+            f"--port {bind_port}",
+            "--allow-http",
+            "--emit-code",
+        ]
+        if eff_cloud:
+            install_flags.append("--cloud-container")
+        if eff_auto:
+            install_flags.append("--start-scheduler --enable-boot")
+        flag_str = " ".join(install_flags)
+
+        git_sync = (
+            "SRC_DIR=$([ -f /opt/rexp-lab/deploy.json ] && /opt/rexp-lab/runtime/bin/python -c "
+            "'import json; print(json.load(open(\"/opt/rexp-lab/deploy.json\")).get(\"source_dir\",\"\"))' 2>/dev/null || true); "
+            "[ -n \"$SRC_DIR\" ] && [ -d \"$SRC_DIR/.git\" ] || SRC_DIR=/tmp/rexp-lab; "
+            "if [ -d \"$SRC_DIR/.git\" ]; then "
+            "  ( [ -f /etc/network_turbo ] && source /etc/network_turbo; git -C \"$SRC_DIR\" -c http.version=HTTP/1.1 pull --ff-only ); "
+            "else "
+            "  rm -rf \"$SRC_DIR\" && ( [ -f /etc/network_turbo ] && source /etc/network_turbo; git -c http.version=HTTP/1.1 clone https://github.com/Lum0sss/rexp.git \"$SRC_DIR\" ); "
+            "fi"
+        )
+        upgrade_cmd = f"{git_sync} && {sudo_prefix}bash \"$SRC_DIR/tools/lab-node/install-lab-node.sh\" {flag_str}"
+        restart_cmd = (
+            f"if [ -x /opt/rexp-lab/runtime/bin/rexp-node-ctl ]; then {sudo_prefix}/opt/rexp-lab/runtime/bin/rexp-node-ctl restart; "
+            f"elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then {sudo_prefix}systemctl restart rexp-lab-node; "
+            f"elif [ -f {eff_root}/.platform/start-daemon.sh ]; then "
+            f"kill $(cat {eff_root}/.platform/node-daemon.pid 2>/dev/null) 2>/dev/null || true; sleep 1; "
+            f"nohup bash {eff_root}/.platform/start-daemon.sh >> {eff_root}/.platform/node-daemon.log 2>&1 < /dev/null & echo $! > {eff_root}/.platform/node-daemon.pid; "
+            f"fi"
+        )
+        return {
+            "node_id": node_id,
+            "description": node.get("description") or "",
+            "root_dir": eff_root,
+            "current_root_dir": str(info.get("platform_root") or "/srv/rexp-lab"),
+            "host": bind_host,
+            "port": bind_port,
+            "cloud_container": eff_cloud,
+            "auto_start": eff_auto,
+            "has_ssh_tunnel": bool(tunnel),
+            "upgrade_command": upgrade_cmd,
+            "restart_command": restart_cmd,
+            "short_upgrade_hint": f"{sudo_prefix}rexp-node-ctl upgrade",
+            "short_restart_hint": f"{sudo_prefix}rexp-node-ctl restart",
+        }
+
+    def get_node_deploy_info(self, session: dict, node_id: str, query: dict | None = None) -> dict:
+        self._require_admin(session)
+        q = query or {}
+        cloud_arg = None if "cloud_container" not in q else (str(q["cloud_container"]).lower() in ("1", "true", "yes"))
+        auto_arg = None if "auto_start" not in q else (str(q["auto_start"]).lower() in ("1", "true", "yes"))
+        return self._node_deploy_spec(
+            node_id,
+            root_dir=q.get("root_dir"),
+            cloud_container=cloud_arg,
+            auto_start=auto_arg,
+        )
+
+    def manage_node_deploy(self, session: dict, node_id: str, body: dict) -> dict:
+        self._require_admin(session)
+        if "description" in body and body["description"] is not None:
+            self.store.update_node_description(node_id, str(body["description"]))
+            with self._cache_lock:
+                self._cached_overview = None
+
+        remote_action = body.get("remote_action")
+        spec = self._node_deploy_spec(
+            node_id,
+            root_dir=body.get("root_dir"),
+            cloud_container=body.get("cloud_container") if "cloud_container" in body else None,
+            auto_start=body.get("auto_start") if "auto_start" in body else None,
+        )
+        if not remote_action:
+            return {"ok": True, "spec": spec}
+        if remote_action not in ("upgrade", "restart"):
+            raise HubError(400, "remote_action must be 'upgrade' or 'restart'")
+        script = "set -e\n" + (spec["upgrade_command"] if remote_action == "upgrade" else spec["restart_command"]) + "\n"
+        try:
+            exec_res = self.tunnels.run_remote_script(node_id, script, timeout=120.0)
+        except (ValueError, RuntimeError) as exc:
+            raise HubError(400, str(exc)) from exc
+        with self._cache_lock:
+            self._cached_overview = None
+        self.store.record_audit(
+            actor=session["username"],
+            role=session["role"],
+            action=f"node.remote_{remote_action}",
+            target_node=node_id,
+            detail={"root_dir": spec["root_dir"], "cloud_container": spec["cloud_container"], "ok": exec_res["ok"]},
+        )
+        if not exec_res["ok"]:
+            err_tail = (exec_res["stderr"] or exec_res["stdout"] or f"exit code {exec_res['returncode']}").strip()[-600:]
+            raise HubError(400, f"远程执行失败: {err_tail}")
+        return {"ok": True, "spec": spec, "execution": exec_res}
+
     def create_join_token(
         self,
         session: dict | None,

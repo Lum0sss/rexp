@@ -212,6 +212,14 @@ class HubStore:
                 raise FileNotFoundError(f"Node {node_id!r} not found")
         return self.get_node(node_id, include_secret=False)
 
+    def update_node_description(self, node_id: str, description: str) -> dict:
+        with self._lock:
+            cur = self._conn.execute("UPDATE nodes SET description=? WHERE node_id=?", (description.strip(), node_id))
+            self._conn.commit()
+            if cur.rowcount == 0:
+                raise FileNotFoundError(f"Node {node_id!r} not found")
+        return self.get_node(node_id, include_secret=False)
+
     def record_node_health(self, node_id: str, *, info: dict | None = None, error: str | None = None) -> None:
         with self._lock:
             if error is None:

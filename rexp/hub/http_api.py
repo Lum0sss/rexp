@@ -193,6 +193,11 @@ class HubApi:
                 return self.service.remove_node(session, node_id)
             if len(parts) == 6 and parts[5] == "status" and method == "POST":
                 return self.service.set_node_status(session, node_id, str(body.get("status", "")))
+            if len(parts) == 6 and parts[5] == "deploy":
+                if method == "GET":
+                    return self.service.get_node_deploy_info(session, node_id, query)
+                if method == "POST":
+                    return self.service.manage_node_deploy(session, node_id, body)
             if len(parts) >= 6:
                 subpath = "/" + "/".join(parts[5:])
                 return self.service.proxy_node_request(session, node_id, method, subpath, query, body)

@@ -1058,6 +1058,21 @@ class CentralHubTests(unittest.TestCase):
                 alice.node_run_action("autodl-4090", r_bob["run_id"], "cancel", confirm=True)
             self.assertEqual(err.exception.status, 403)
 
+            # Admin can query saved node deployment commands, override root_dir, and run remote SSH upgrade.
+            dep = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy", query={"root_dir": "/workspace/rexp-lab"})
+            self.assertTrue(dep["has_ssh_tunnel"])
+            self.assertTrue(dep["cloud_container"])
+            self.assertIn("--root /workspace/rexp-lab", dep["upgrade_command"])
+            self.assertIn(f"--port {cloud_port}", dep["upgrade_command"])
+            with mock.patch("rexp.hub.ssh_tunnel.SshTunnelManager.run_remote_script", return_value={"ok": True, "returncode": 0, "stdout": "Upgraded ok", "stderr": ""}):
+                up_res = admin.request("POST", "/api/v1/hub/nodes/autodl-4090/deploy", body={
+                    "remote_action": "upgrade",
+                    "root_dir": "/workspace/rexp-lab",
+                    "description": "Updated AutoDL 4090",
+                })
+                self.assertTrue(up_res["ok"])
+                self.assertEqual(up_res["spec"]["description"], "Updated AutoDL 4090")
+
             # Removing the rented cloud node automatically tears down the managed SSH tunnel.
             admin.request("DELETE", "/api/v1/hub/nodes/autodl-4090")
             self.assertIsNone(self.hub_server._hub_service.tunnels.tunnel_status("autodl-4090"))

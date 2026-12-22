@@ -114,34 +114,115 @@ if [[ -n "$join_url" || -n "$join_token" ]]; then
   [[ -n "$join_url" && -n "$join_token" ]] || { echo "Provide both --join and --join-token together." >&2; exit 1; }
 fi
 
+find_uv() {
+  if command -v uv >/dev/null 2>&1; then
+    command -v uv
+    return 0
+  fi
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    local sudo_home
+    sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    if [[ -n "$sudo_home" && -x "${sudo_home}/.local/bin/uv" ]]; then
+      echo "${sudo_home}/.local/bin/uv"
+      return 0
+    fi
+  fi
+  if [[ -x "/root/.local/bin/uv" ]]; then
+    echo "/root/.local/bin/uv"
+    return 0
+  fi
+  return 1
+}
+
+reinstall_local_pkg() {
+  local src="$1"
+  [[ -d "$src" && -f "$src/pyproject.toml" ]] || return 0
+  if "$runtime/runtime/bin/python" -c "import pip" >/dev/null 2>&1; then
+    "$runtime/runtime/bin/python" -m pip install --force-reinstall --no-deps --no-build-isolation "$src"
+  else
+    local uv_exe
+    uv_exe="$(find_uv || true)"
+    if [[ -n "$uv_exe" ]]; then
+      "$uv_exe" pip install --reinstall --no-deps --python "$runtime/runtime/bin/python" "$src"
+    fi
+  fi
+}
+
+stop_container_daemon() {
+  local target_data="$1"
+  if [[ -f "$target_data/.platform/node-daemon.pid" ]]; then
+    local old_pid
+    old_pid="$(cat "$target_data/.platform/node-daemon.pid" 2>/dev/null || true)"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+      for _ in $(seq 1 40); do
+        kill -0 "$old_pid" 2>/dev/null || break
+        sleep 0.25
+      done
+      if kill -0 "$old_pid" 2>/dev/null; then
+        kill -9 "$old_pid" 2>/dev/null || true
+        sleep 0.2
+      fi
+    fi
+  fi
+}
+
+prev_data=""
+if [[ -f "$runtime/deploy.json" && -x "$runtime/runtime/bin/python" ]]; then
+  prev_data="$("$runtime/runtime/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("data",""))' "$runtime/deploy.json" 2>/dev/null || true)"
+elif [[ -f "/srv/rexp-lab/.platform/node-registration.json" ]]; then
+  prev_data="/srv/rexp-lab"
+fi
+
 reuse_existing=0
-if [[ ( -n "$join_url" || $emit_code -eq 1 ) && -f "$data/.platform/node-registration.json" && -x "$runtime/runtime/bin/python" ]]; then
+if [[ -x "$runtime/runtime/bin/python" && -n "$prev_data" && -f "$prev_data/.platform/node-registration.json" ]]; then
   existing_port=""
   if [[ $has_systemd -eq 1 && -f "$unit" ]]; then
     existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$unit" | head -n 1)"
     if grep -q -- "--tls-cert" "$unit"; then
       tls_cert="existing"
     fi
-  elif [[ -f "$data/.platform/start-daemon.sh" ]]; then
-    existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$data/.platform/start-daemon.sh" | head -n 1)"
-    if grep -q -- "--tls-cert" "$data/.platform/start-daemon.sh"; then
+  elif [[ -f "$prev_data/.platform/start-daemon.sh" ]]; then
+    existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$prev_data/.platform/start-daemon.sh" | head -n 1)"
+    if grep -q -- "--tls-cert" "$prev_data/.platform/start-daemon.sh"; then
       tls_cert="existing"
     fi
   fi
   if [[ -n "$existing_port" ]]; then
     port="$existing_port"
     reuse_existing=1
-    echo "Existing node installation detected at ${data} (port ${port}); syncing config & code..."
-    if [[ -d "$package_spec" && -f "$package_spec/pyproject.toml" ]]; then
-      "$runtime/runtime/bin/python" -m pip install --no-deps --no-build-isolation "$package_spec" >/dev/null 2>&1 || true
+    echo "Existing node installation detected (previous root: ${prev_data}, target root: ${data}, port: ${port}); syncing code & config..."
+    reinstall_local_pkg "$package_spec"
+
+    if [[ "$prev_data" != "$data" ]]; then
+      echo "Migrating node data root from ${prev_data} -> ${data} (preserving node identity & credentials)..."
+      if [[ $has_systemd -eq 1 ]]; then
+        systemctl stop "$service" 2>/dev/null || true
+      else
+        stop_container_daemon "$prev_data"
+      fi
+      install -d -m 0700 "$data"
+      export PLATFORM_ROOT="$data"
+      export REXP_HOME="$data/.platform/service-home"
+      if [[ ! -f "$data/configs/platform.yaml" ]]; then
+        "$runtime/runtime/bin/rexp" init --root "$data" --node-id "$node_id" --yes --skip-default-env
+      fi
+      cp -a "$prev_data/.platform/lab-control.json" "$data/.platform/lab-control.json"
+      cp -a "$prev_data/.platform/node-registration.json" "$data/.platform/node-registration.json"
+      [[ -f "$prev_data/.platform/lab-environments.json" ]] && cp -a "$prev_data/.platform/lab-environments.json" "$data/.platform/lab-environments.json"
+      [[ -f "$prev_data/configs/nodes.yaml" ]] && cp -a "$prev_data/configs/nodes.yaml" "$data/configs/nodes.yaml"
+      chmod 0644 "$data/configs/platform.yaml"
+      chmod 0600 "$data/.platform/lab-control.json" "$data/.platform/node-registration.json"
     fi
-    "$runtime/runtime/bin/python" - "$data" "$node_id" "$cloud_container" <<'PY'
+
+    "$runtime/runtime/bin/python" - "$data" "$node_id" "$cloud_container" "$start_scheduler" <<'PY'
 import json, pathlib, sys
 import yaml
 
 root = pathlib.Path(sys.argv[1])
 want_node_id = sys.argv[2]
 want_cloud = bool(int(sys.argv[3]))
+want_autostart = bool(int(sys.argv[4]))
 
 pcfg_file = root / "configs" / "platform.yaml"
 if pcfg_file.is_file():
@@ -153,34 +234,77 @@ if pcfg_file.is_file():
 ctrl_file = root / ".platform" / "lab-control.json"
 if ctrl_file.is_file():
     ctrl = json.loads(ctrl_file.read_text(encoding="utf-8"))
-    changed = False
-    if bool(ctrl.get("cloud_container")) != want_cloud:
-        ctrl["cloud_container"] = want_cloud
-        ctrl["multi_user"] = (not want_cloud)
-        changed = True
+    ctrl["cloud_container"] = want_cloud
+    ctrl["multi_user"] = (not want_cloud)
+    ctrl["auto_start_scheduler"] = want_autostart
     if want_cloud:
         (root / "users").mkdir(parents=True, exist_ok=True)
-    if changed:
-        ctrl_file.write_text(json.dumps(ctrl), encoding="utf-8")
+    else:
+        root.chmod(0o755)
+        (root / "runs").mkdir(parents=True, exist_ok=True); (root / "runs").chmod(0o755)
+        (root / "configs").chmod(0o755)
+        (root / "cache").mkdir(parents=True, exist_ok=True); (root / "cache").chmod(0o755)
+        (root / "tmp").mkdir(parents=True, exist_ok=True); (root / "tmp").chmod(0o1777)
+    ctrl_file.write_text(json.dumps(ctrl), encoding="utf-8")
 PY
+
+    serve_args="--host ${host} --port ${port}"
+    if [[ "$tls_cert" == "existing" && -n "$tls_key" ]]; then
+      serve_args="${serve_args} --tls-cert ${tls_cert} --tls-key ${tls_key}"
+    elif [[ $allow_http -eq 1 ]]; then
+      serve_args="${serve_args} --allow-http"
+    fi
+    if [[ $start_scheduler -eq 1 ]]; then
+      serve_args="${serve_args} --start-scheduler"
+    fi
+
     if [[ $has_systemd -eq 1 ]]; then
+      cat > "$unit" <<UNIT
+[Unit]
+Description=REXP Lab Node Service (${node_id})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/
+Environment=PLATFORM_ROOT=${data}
+Environment=REXP_HOME=${data}/.platform/service-home
+Environment=PATH=${runtime}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib
+ExecStart=${runtime}/runtime/bin/rexp api serve ${serve_args}
+RuntimeDirectory=${service}
+RuntimeDirectoryMode=0755
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=180
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+      chmod 0644 "$unit"
+      systemctl daemon-reload
+      if [[ $enable_boot -eq 1 ]]; then
+        systemctl enable "$service" 2>/dev/null || true
+      fi
       systemctl restart "$service"
     else
+      stop_container_daemon "$data"
       install -d -m 0755 "$run_dir"
-      if [[ -f "$data/.platform/node-daemon.pid" ]]; then
-        old_pid="$(cat "$data/.platform/node-daemon.pid" 2>/dev/null || true)"
-        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-          kill "$old_pid" 2>/dev/null || true
-          for _ in $(seq 1 40); do
-            kill -0 "$old_pid" 2>/dev/null || break
-            sleep 0.25
-          done
-          if kill -0 "$old_pid" 2>/dev/null; then
-            kill -9 "$old_pid" 2>/dev/null || true
-            sleep 0.2
-          fi
-        fi
-      fi
+      cat > "$data/.platform/start-daemon.sh" <<SCRIPT
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+mkdir -p "${run_dir}" && chmod 0755 "${run_dir}"
+export PLATFORM_ROOT="${data}"
+export REXP_HOME="${data}/.platform/service-home"
+export PATH="${runtime}/runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib:\${PATH:-}"
+exec "${runtime}/runtime/bin/rexp" api serve ${serve_args}
+SCRIPT
+      chmod 0700 "$data/.platform/start-daemon.sh"
       nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
       echo $! > "$data/.platform/node-daemon.pid"
     fi
@@ -552,6 +676,142 @@ fi
 echo "  Member socket: ${socket_path}"
 echo "  Member CLI:    ${runtime}/runtime/bin/rexp connect --socket ${socket_path}"
 echo "  Registration:  ${data}/.platform/node-registration.json (root-only)"
+
+# Persist deployment config and install `rexp-node-ctl` so restart/upgrade/reconfigure need zero memorized flags.
+saved_repo=""
+if [[ -d "$package_spec" && -f "$package_spec/pyproject.toml" ]]; then
+  saved_repo="$(cd -- "$package_spec" && pwd)"
+fi
+"$runtime/runtime/bin/python" - "$runtime/deploy.json" "$node_id" "$data" "$runtime" "$service" "$host" "$port" "$allow_http" "$cloud_container" "$start_scheduler" "$enable_boot" "$saved_repo" <<'PY'
+import json, os, sys
+target = sys.argv[1]
+payload = {
+    "node_id": sys.argv[2],
+    "data": sys.argv[3],
+    "runtime": sys.argv[4],
+    "service": sys.argv[5],
+    "host": sys.argv[6],
+    "port": int(sys.argv[7]),
+    "allow_http": bool(int(sys.argv[8])),
+    "cloud_container": bool(int(sys.argv[9])),
+    "start_scheduler": bool(int(sys.argv[10])),
+    "enable_boot": bool(int(sys.argv[11])),
+    "source_dir": sys.argv[12],
+}
+fd = os.open(target, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(payload, f, ensure_ascii=False, indent=2)
+PY
+
+ctl_script="${runtime}/runtime/bin/rexp-node-ctl"
+cat > "$ctl_script" <<'CTL'
+#!/usr/bin/env bash
+# Built-in REXP Lab Node lifecycle helper (remembers saved node deployment config).
+set -euo pipefail
+RUNTIME_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+PY="${RUNTIME_DIR}/runtime/bin/python"
+DEPLOY_JSON="${RUNTIME_DIR}/deploy.json"
+if [[ ${EUID} -ne 0 ]]; then
+  echo "Run rexp-node-ctl as root (e.g. sudo rexp-node-ctl ...)." >&2
+  exit 1
+fi
+if [[ ! -f "$DEPLOY_JSON" ]]; then
+  echo "Deployment manifest not found: ${DEPLOY_JSON}" >&2
+  exit 1
+fi
+
+read_field() {
+  "$PY" -c 'import json,sys; v=json.load(open(sys.argv[1])).get(sys.argv[2],""); print("1" if v is True else ("0" if v is False else v))' "$DEPLOY_JSON" "$1"
+}
+
+NODE_ID="$(read_field node_id)"
+DATA_DIR="$(read_field data)"
+SERVICE="$(read_field service)"
+HOST="$(read_field host)"
+PORT="$(read_field port)"
+ALLOW_HTTP="$(read_field allow_http)"
+CLOUD="$(read_field cloud_container)"
+AUTOSTART="$(read_field start_scheduler)"
+BOOT="$(read_field enable_boot)"
+SRC_DIR="$(read_field source_dir)"
+
+has_sd=0
+[[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1 && has_sd=1
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  status)
+    cat "$DEPLOY_JSON"
+    echo ""
+    if [[ $has_sd -eq 1 ]]; then
+      systemctl status "$SERVICE" --no-pager || true
+    else
+      pid="$(cat "$DATA_DIR/.platform/node-daemon.pid" 2>/dev/null || true)"
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "Container daemon RUNNING (PID ${pid}, root ${DATA_DIR}, port ${PORT})"
+      else
+        echo "Container daemon STOPPED"
+      fi
+    fi
+    ;;
+  restart)
+    if [[ $has_sd -eq 1 ]]; then
+      systemctl restart "$SERVICE"
+      echo "Restarted systemd service ${SERVICE} (${NODE_ID} on ${HOST}:${PORT})."
+    else
+      if [[ -f "$DATA_DIR/.platform/node-daemon.pid" ]]; then
+        old_pid="$(cat "$DATA_DIR/.platform/node-daemon.pid" 2>/dev/null || true)"
+        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+          kill "$old_pid" 2>/dev/null || true
+          for _ in $(seq 1 40); do kill -0 "$old_pid" 2>/dev/null || break; sleep 0.25; done
+        fi
+      fi
+      nohup bash "$DATA_DIR/.platform/start-daemon.sh" >> "$DATA_DIR/.platform/node-daemon.log" 2>&1 < /dev/null &
+      echo $! > "$DATA_DIR/.platform/node-daemon.pid"
+      echo "Restarted container daemon ${NODE_ID} (PID $(cat "$DATA_DIR/.platform/node-daemon.pid"), port ${PORT})."
+    fi
+    ;;
+  upgrade|reconfigure)
+    if [[ -z "$SRC_DIR" || ! -d "$SRC_DIR/.git" ]]; then
+      SRC_DIR="/tmp/rexp-lab"
+      if [[ ! -d "$SRC_DIR/.git" ]]; then
+        rm -rf "$SRC_DIR"
+        if [[ -f /etc/network_turbo ]]; then
+          bash -c "source /etc/network_turbo && git -c http.version=HTTP/1.1 clone https://github.com/Lum0sss/rexp.git '$SRC_DIR'"
+        else
+          git -c http.version=HTTP/1.1 clone https://github.com/Lum0sss/rexp.git "$SRC_DIR"
+        fi
+      fi
+    fi
+    if [[ "$cmd" == "upgrade" ]]; then
+      echo "Pulling latest REXP code in ${SRC_DIR}..."
+      if [[ -f /etc/network_turbo ]]; then
+        bash -c "cd '$SRC_DIR' && source /etc/network_turbo && git -c http.version=HTTP/1.1 pull --ff-only"
+      else
+        git -C "$SRC_DIR" -c http.version=HTTP/1.1 pull --ff-only
+      fi
+    fi
+    args=(--node-id "$NODE_ID" --root "$DATA_DIR" --runtime "$RUNTIME_DIR" --service "$SERVICE" --host "$HOST" --port "$PORT" --emit-code)
+    [[ "$ALLOW_HTTP" == "1" ]] && args+=(--allow-http)
+    [[ "$CLOUD" == "1" ]] && args+=(--cloud-container)
+    [[ "$AUTOSTART" == "1" ]] && args+=(--start-scheduler)
+    [[ "$BOOT" == "1" ]] && args+=(--enable-boot)
+    args+=("$@")
+    exec bash "$SRC_DIR/tools/lab-node/install-lab-node.sh" "${args[@]}"
+    ;;
+  *)
+    echo "Usage: rexp-node-ctl {status|restart|upgrade|reconfigure [--root DIR] [--node-id ID] ...}" >&2
+    exit 2
+    ;;
+esac
+CTL
+chmod 0755 "$ctl_script"
+if [[ -d /usr/local/bin && -w /usr/local/bin ]]; then
+  ln -sf "$ctl_script" /usr/local/bin/rexp-node-ctl
+fi
+echo "  Quick helper:  rexp-node-ctl {status | restart | upgrade | reconfigure --root <NEW_DIR>}"
 
 if [[ -z "$join_url" || $emit_code -eq 1 ]]; then
   conn_code="$("$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "$api_advertised" "$node_id" "$description" <<'PY'
