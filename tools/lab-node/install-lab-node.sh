@@ -171,7 +171,14 @@ PY
         old_pid="$(cat "$data/.platform/node-daemon.pid" 2>/dev/null || true)"
         if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
           kill "$old_pid" 2>/dev/null || true
-          sleep 0.6
+          for _ in $(seq 1 40); do
+            kill -0 "$old_pid" 2>/dev/null || break
+            sleep 0.25
+          done
+          if kill -0 "$old_pid" 2>/dev/null; then
+            kill -9 "$old_pid" 2>/dev/null || true
+            sleep 0.2
+          fi
         fi
       fi
       nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
