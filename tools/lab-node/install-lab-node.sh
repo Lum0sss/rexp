@@ -123,26 +123,60 @@ if [[ ( -n "$join_url" || $emit_code -eq 1 ) && -f "$data/.platform/node-registr
     if grep -q -- "--tls-cert" "$unit"; then
       tls_cert="existing"
     fi
-    if [[ -n "$existing_port" ]]; then
-      port="$existing_port"
-      reuse_existing=1
-      echo "Existing systemd node installation detected at ${data} (port ${port}); reusing it..."
-      systemctl start "$service"
-    fi
   elif [[ -f "$data/.platform/start-daemon.sh" ]]; then
     existing_port="$(sed -n 's/.*--port \([0-9][0-9]*\).*/\1/p' "$data/.platform/start-daemon.sh" | head -n 1)"
     if grep -q -- "--tls-cert" "$data/.platform/start-daemon.sh"; then
       tls_cert="existing"
     fi
-    if [[ -n "$existing_port" ]]; then
-      port="$existing_port"
-      reuse_existing=1
-      echo "Existing container node installation detected at ${data} (port ${port}); reusing it..."
+  fi
+  if [[ -n "$existing_port" ]]; then
+    port="$existing_port"
+    reuse_existing=1
+    echo "Existing node installation detected at ${data} (port ${port}); syncing config & code..."
+    if [[ -d "$package_spec" && -f "$package_spec/pyproject.toml" ]]; then
+      "$runtime/runtime/bin/python" -m pip install --no-deps --no-build-isolation "$package_spec" >/dev/null 2>&1 || true
+    fi
+    "$runtime/runtime/bin/python" - "$data" "$node_id" "$cloud_container" <<'PY'
+import json, pathlib, sys
+import yaml
+
+root = pathlib.Path(sys.argv[1])
+want_node_id = sys.argv[2]
+want_cloud = bool(int(sys.argv[3]))
+
+pcfg_file = root / "configs" / "platform.yaml"
+if pcfg_file.is_file():
+    pcfg = yaml.safe_load(pcfg_file.read_text(encoding="utf-8")) or {}
+    if pcfg.get("node_id") != want_node_id:
+        pcfg["node_id"] = want_node_id
+        pcfg_file.write_text(yaml.safe_dump(pcfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+ctrl_file = root / ".platform" / "lab-control.json"
+if ctrl_file.is_file():
+    ctrl = json.loads(ctrl_file.read_text(encoding="utf-8"))
+    changed = False
+    if bool(ctrl.get("cloud_container")) != want_cloud:
+        ctrl["cloud_container"] = want_cloud
+        ctrl["multi_user"] = (not want_cloud)
+        changed = True
+    if want_cloud:
+        (root / "users").mkdir(parents=True, exist_ok=True)
+    if changed:
+        ctrl_file.write_text(json.dumps(ctrl), encoding="utf-8")
+PY
+    if [[ $has_systemd -eq 1 ]]; then
+      systemctl restart "$service"
+    else
       install -d -m 0755 "$run_dir"
-      if [[ ! -f "$data/.platform/node-daemon.pid" ]] || ! kill -0 "$(cat "$data/.platform/node-daemon.pid" 2>/dev/null)" 2>/dev/null; then
-        nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
-        echo $! > "$data/.platform/node-daemon.pid"
+      if [[ -f "$data/.platform/node-daemon.pid" ]]; then
+        old_pid="$(cat "$data/.platform/node-daemon.pid" 2>/dev/null || true)"
+        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+          kill "$old_pid" 2>/dev/null || true
+          sleep 0.6
+        fi
       fi
+      nohup bash "$data/.platform/start-daemon.sh" >> "$data/.platform/node-daemon.log" 2>&1 < /dev/null &
+      echo $! > "$data/.platform/node-daemon.pid"
     fi
   fi
 fi
@@ -443,30 +477,44 @@ scheme="http"
 probe_host="$host"
 [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]] && probe_host="127.0.0.1"
 
-if ! "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${scheme}://${probe_host}:${port}/api/v1/info" "$node_id" "$service" <<'PY'
+if ! "$runtime/runtime/bin/python" - "$data/.platform/node-registration.json" "${scheme}://${probe_host}:${port}/api/v1/info" "$node_id" "$service" "$has_systemd" "$data/.platform/node-daemon.log" <<'PY'
 import json, ssl, sys, time
 from urllib.request import Request, urlopen
 
-reg_path, url, expected_node_id, svc_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+reg_path, url, expected_node_id, svc_name, has_sd, log_file = sys.argv[1:7]
 reg = json.load(open(reg_path))
 ctx = ssl._create_unverified_context() if url.startswith("https://") else None
+last_err = "no response"
 for _ in range(40):
     try:
         req = Request(url, headers={"Authorization": "Bearer " + reg["token"]})
         with urlopen(req, timeout=2, context=ctx) as resp:
             info = json.load(resp)
-        assert (info["multi_user"] or info.get("cloud_container")) and info["node_instance_id"] == reg["node_instance_id"]
-        assert info["node_id"] == expected_node_id
+        if not (info.get("multi_user") or info.get("cloud_container")):
+            last_err = f"unexpected node mode: {info}"
+            time.sleep(0.25)
+            continue
+        if info.get("node_instance_id") != reg["node_instance_id"]:
+            last_err = f"node_instance_id mismatch ({info.get('node_instance_id')} != {reg['node_instance_id']})"
+            time.sleep(0.25)
+            continue
+        if info.get("node_id") != expected_node_id:
+            last_err = f"node_id mismatch (running daemon has {info.get('node_id')!r}, expected {expected_node_id!r})"
+            time.sleep(0.25)
+            continue
         print("Node daemon healthy.")
         print("  node_id:", info["node_id"])
         print("  node_instance_id:", info["node_instance_id"])
+        print("  cloud_container:", bool(info.get("cloud_container")))
         print("  daemon_mode:", info.get("daemon_mode"))
         print("  shared_roots:", len(info.get("storage", {}).get("shared_roots", [])))
         break
-    except Exception:
+    except Exception as exc:
+        last_err = str(exc)
         time.sleep(0.25)
 else:
-    raise SystemExit("Node daemon did not become healthy; check: sudo journalctl -u " + svc_name)
+    hint = f"sudo journalctl -u {svc_name}" if has_sd == "1" else f"cat {log_file}"
+    raise SystemExit(f"Node daemon did not become healthy ({last_err}); check: {hint}")
 PY
 then
   if [[ $has_systemd -eq 1 ]]; then
