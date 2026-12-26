@@ -6,7 +6,7 @@ overrides, and `importlib.metadata.entry_points(group="rexp.plugins")` auto-disc
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import threading
 import time
@@ -32,6 +32,17 @@ class RouteError(Exception):
         self.message = str(message)
         self.code = str(code)
         self.details = details or {}
+
+
+@dataclass
+class HttpResponse:
+    """Structured HTTP response returned by module plugins needing custom status/headers/content-type."""
+
+    status: int = 200
+    body: Any = None
+    content_type: str = "application/json; charset=utf-8"
+    headers: dict[str, str] = field(default_factory=dict)
+    cache_control: str = "no-store"
 
 
 @dataclass
@@ -96,8 +107,10 @@ class Router:
         *,
         query: Mapping[str, str] | None = None,
         body: Any = None,
+        raw_body: bytes | None = None,
         headers: Mapping[str, str] | None = None,
         user: AuthContext | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> tuple[bool, Any]:
         found = self.match(method, pathname)
         if not found:
@@ -109,8 +122,10 @@ class Router:
             "params": params,
             "query": dict(query or {}),
             "body": body if body is not None else {},
+            "raw_body": raw_body,
             "headers": {str(k).lower(): str(v) for k, v in (headers or {}).items()},
             "user": user,
+            "meta": dict(meta or {}),
         }
         return True, handler(req)
 

@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import err_envelope
-from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.host import HttpResponse, RouteError
 from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
@@ -324,6 +324,29 @@ def make_hub_server(
             self.end_headers()
             self.wfile.write(payload)
 
+        def respond_http_response(self, resp: HttpResponse) -> None:
+            if isinstance(resp.body, (bytes, bytearray)):
+                data = bytes(resp.body)
+            elif isinstance(resp.body, str):
+                data = resp.body.encode("utf-8")
+            elif resp.body is None:
+                data = b""
+            else:
+                data = json.dumps(resp.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+            self.send_response(resp.status)
+            if resp.status != 204:
+                if resp.content_type:
+                    self.send_header("Content-Type", resp.content_type)
+                self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", resp.cache_control)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for hdr_k, hdr_v in resp.headers.items():
+                self.send_header(hdr_k, hdr_v)
+            self.end_headers()
+            if resp.status != 204 and data:
+                self.wfile.write(data)
+
         def _handle_sse_stream(self) -> None:
             auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
             if auth_ctx is None:
@@ -386,6 +409,43 @@ def make_hub_server(
                     active_sse_sockets.discard(self.connection)
                 hub_kernel.sse_hub.unsubscribe(client)
 
+        def _read_raw_body(self, max_size: int = 1024 * 1024) -> bytes:
+            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+                return b""
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line:
+                        break
+                    size_token = line.split(b";", 1)[0].strip()
+                    chunk_len = int(size_token, 16)
+                    if chunk_len == 0:
+                        while True:
+                            trailer = self.rfile.readline(65536)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    if total + chunk_len > max_size:
+                        raise ValueError("Invalid request size")
+                    data = self.rfile.read(chunk_len)
+                    if len(data) != chunk_len:
+                        raise ValueError("Incomplete chunked body")
+                    chunks.append(data)
+                    total += chunk_len
+                    self.rfile.readline(2)
+                return b"".join(chunks)
+            if te:
+                raise ValueError("Invalid request size")
+            size = int(self.headers.get("Content-Length", "0") or "0")
+            if not 0 <= size <= max_size:
+                raise ValueError("Invalid request size")
+            if size == 0:
+                return b""
+            return self.rfile.read(size)
+
         def _read_json_body(self, clean_path: str) -> dict:
             if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
                 return {}
@@ -401,7 +461,12 @@ def make_hub_server(
             return body
 
         def try_serve_web(self, clean_path: str) -> bool:
-            if self.command != "GET" or clean_path.startswith("/api/"):
+            if (
+                self.command != "GET"
+                or clean_path.startswith("/api/")
+                or clean_path == "/mcp"
+                or clean_path.startswith("/mcp/")
+            ):
                 return False
             web_root = resolve_web_root()
             if web_root is None:
@@ -427,10 +492,11 @@ def make_hub_server(
             parsed = urlsplit(self.path)
             clean_path = unquote(parsed.path)
 
-            if self.command == "OPTIONS" and clean_path.startswith("/api/"):
+            if self.command == "OPTIONS" and (clean_path.startswith("/api/") or clean_path == "/mcp"):
                 self.send_response(204)
                 self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization,Mcp-Session-Id")
+                self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
                 self.end_headers()
                 return
 
@@ -450,28 +516,49 @@ def make_hub_server(
                 if any(len(v) != 1 for v in values.values()):
                     raise ValueError("Duplicate query parameters")
                 query = {k: v[0] for k, v in values.items()}
-                body = self._read_json_body(clean_path)
 
-                # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins`, `/api/plugins/*`)
-                if clean_path in ("/api/me", "/api/plugins") or clean_path.startswith("/api/plugins/"):
+                is_kernel_route = (
+                    clean_path in ("/api/me", "/api/plugins", "/mcp")
+                    or clean_path.startswith("/api/plugins/")
+                    or clean_path.startswith("/api/ai/")
+                )
+
+                # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/mcp`)
+                if is_kernel_route:
                     auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
                     if auth_ctx is None:
                         self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                         return
+                    if clean_path == "/mcp":
+                        raw_body = self._read_raw_body() if self.command == "POST" else None
+                        body = {}
+                    else:
+                        raw_body = None
+                        body = self._read_json_body(clean_path)
+                    req_meta = {
+                        "scheme": "https" if isinstance(self.connection, ssl.SSLSocket) else "http",
+                        "port": getattr(self.server, "server_port", None),
+                    }
                     handled, payload = hub_kernel.router.dispatch(
                         self.command,
                         clean_path,
                         query=query,
                         body=body,
+                        raw_body=raw_body,
                         headers=dict(self.headers.items()),
                         user=auth_ctx,
+                        meta=req_meta,
                     )
                     if not handled:
                         self.respond(404, err_envelope("NOT_FOUND", f"Not found: {self.command} {clean_path}", status=404))
                         return
+                    if isinstance(payload, HttpResponse):
+                        self.respond_http_response(payload)
+                        return
                     self.respond(200, payload if isinstance(payload, dict) else {"data": payload})
                     return
 
+                body = self._read_json_body(clean_path)
                 # Legacy `/api/v1/hub/*` routes preserved for backward compatibility
                 auth = self.headers.get("Authorization", "")
                 token = auth[7:] if auth.startswith("Bearer ") else ""

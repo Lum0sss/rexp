@@ -390,7 +390,11 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
   - `schedulers/{slurm,drain_guard}`：原生对齐 Slurm `26.11.1`（`data_parser/v0.0.46`）JSON 协议（安全解包 `{set, infinite, number}` 与 `NO_VAL=4294967294`），支持按机器（`-w`）、排除节点（`-x`）、卡型（`--gres=gpu:<type>:<n>`）、精度/互联特征（`--constraint="bf16&fp8&nvlink&!v100"`）、三类作业（`command`/`interactive`/`experiment`）与单卡 `Drain`/`Resume`；`SingleGpuDrainGuard` 自动对非 Slurm 野进程执行 `external_process:` 单卡 Drain 并在退出后自动 Resume，且严格保护 `manual_exclude:` / `hardware_fault:` 绝不自动恢复。
   - `collectors/{nvidia_smi,linux_cpu,win_cpu,health_probe}`：零代理采集与只读体检；`health_probe` 同步查询 `pstate`，空载 `P8`（或低功耗 `util<=5` 且 `powerW<=25`）的 PCIe Gen1 节能降速标记为正常节能不误报黄标，满载降速才告警；节点 `excludedGpus` 静态屏蔽坏卡并从可用总量中剔除。
   - `providers/{static_ssh,slurm_nodes,mock,autodl,scnet,mornai}`：支持本地/SSH 静态节点、Slurm 叠加层、4 节点异构 Mock 与标准库轻封装云算力（无凭据静默降级，绝不泄露密钥/密码）。
-  - `modules/{monitor,health,jobs,nodes_admin,cloud}`：统一挂载 `/api/me`、`/api/plugins`、`/api/stream` 与 `/api/plugins/*` 路由至 `rexp/hub/http_api.py`，并同步在 `rexp/hub/mcp.py` 暴露对应 MCP 工具。
+  - `modules/{monitor,health,jobs,nodes_admin,cloud,ai_mcp}`：统一挂载 `/api/me`、`/api/plugins`、`/api/stream`、`/api/plugins/*`、`/api/ai/{skill,config}` 与原生 Streamable HTTP `/mcp` 路由至 `rexp/hub/http_api.py`，并同步在 `rexp/hub/mcp.py` 保留 stdio MCP 入口。
+- **原生 Streamable HTTP MCP 与动态集群 Skill（Stage 2c，`ai-mcp` 模块）**：
+  - `rexp/hub/plugins/modules/ai_mcp.py` 仅使用 Python 标准库实现 MCP `2025-03-26` Streamable HTTP（`POST /mcp` JSON-RPC 2.0 + `Mcp-Session-Id` 会话、`notifications/initialized` 返回 `202`、`GET /mcp` 返回 `405 Allow: POST, DELETE`、`DELETE /mcp` 返回 `204`），默认启用且可通过 `plugins.yaml` 中 `plugins.modules.ai-mcp.enabled: false` 显式关闭。
+  - 进程内直接路由 12 个统一工具（只读 7 项 `viewer`+、写入 3 项非 `viewer`、单卡 Drain/Resume 2 项 `admin`）；`slurm_cancel_job` 强制要求 `confirm: true`；严禁向 MCP 暴露云实例释放（`release`）或云电源破坏操作；`/mcp` 与 `/api/ai/*` 统一走 `PluginHost.authenticate`（与 `none` / `forward-auth` Fail-Closed 策略一致）。
+  - `GET /api/ai/skill` 依据实时 `slurm_capabilities`（含节点按卡型可用数 `availableGpuTypes`）动态渲染脱敏 `rexp-cluster` `SKILL.md`（零 RFC1918 私网 IP、零凭据），支持 `Accept: text/markdown` 与 `?format=json`；`GET /api/ai/config` 对 `Host` / `X-Forwarded-Proto` 做白名单校验防注入并返回 `claude` / `codex` / `agy` 接入片段与 Skill 安装命令。
 
 ### 统一 Web 前端（Stage 2b：`web/` 插件化页面，移除过渡期 Node `monitor/`）
 

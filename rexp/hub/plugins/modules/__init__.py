@@ -1,4 +1,5 @@
-"""Built-in ModulePlugin implementations mounting REST/SSE APIs."""
+"""Built-in ModulePlugin implementations mounting REST/SSE/MCP APIs."""
+from rexp.hub.plugins.modules.ai_mcp import AiMcpModulePlugin
 from rexp.hub.plugins.modules.cloud import CloudModulePlugin
 from rexp.hub.plugins.modules.health import HealthModulePlugin
 from rexp.hub.plugins.modules.jobs import JobsModulePlugin
@@ -6,6 +7,7 @@ from rexp.hub.plugins.modules.monitor import MonitorModulePlugin
 from rexp.hub.plugins.modules.nodes_admin import NodesAdminModulePlugin
 
 __all__ = [
+    "AiMcpModulePlugin",
     "CloudModulePlugin",
     "HealthModulePlugin",
     "JobsModulePlugin",

@@ -65,6 +65,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "jobs": {"enabled": True},
             "nodes-admin": {"enabled": True},
             "cloud": {"enabled": True},
+            "ai-mcp": {"enabled": True},
         },
     },
 }

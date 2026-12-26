@@ -10,8 +10,10 @@ CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai")
 
 def _require_admin(req: dict[str, Any]) -> None:
     user = req.get("user")
-    if user is None or getattr(user, "role", None) != "admin":
-        raise RouteError(403, "Admin role required")
+    if user is None:
+        raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+    if getattr(user, "role", None) != "admin":
+        raise RouteError(403, "Admin role required", code="FORBIDDEN")
 
 
 class CloudModulePlugin:

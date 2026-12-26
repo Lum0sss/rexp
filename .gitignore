@@ -14,14 +14,12 @@ dist-release/
 journal.md
 WORKLIST.md
 
-# Frontend & monitor build / runtime artifacts
+# Frontend build / runtime artifacts
 web/node_modules/
 web/dist/
 web/.tsbuildinfo
 rexp/hub/web/index.html
 rexp/hub/web/assets/
-monitor/config.json
-monitor/data/
 
 # Runtime data (only when PLATFORM_ROOT happens to live inside this repo)
 .platform/

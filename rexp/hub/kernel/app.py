@@ -21,6 +21,7 @@ from rexp.hub.plugins.collectors import (
     WinCpuCollector,
 )
 from rexp.hub.plugins.modules import (
+    AiMcpModulePlugin,
     CloudModulePlugin,
     HealthModulePlugin,
     JobsModulePlugin,
@@ -204,6 +205,7 @@ def create_hub_kernel(
     plugin_host.register_module(JobsModulePlugin())
     plugin_host.register_module(NodesAdminModulePlugin())
     plugin_host.register_module(CloudModulePlugin())
+    plugin_host.register_module(AiMcpModulePlugin())
 
     if discover_entry_points:
         plugin_host.load_external_entry_points()

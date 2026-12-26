@@ -121,12 +121,15 @@ class JobsModulePlugin:
             nodes = sched.list_nodes() if (sched and sched.is_available()) else []
             partitions: set[str] = set()
             gpu_types: dict[str, int] = {}
+            avail_gpu_types: dict[str, int] = {}
             all_features: set[str] = set()
             for n in nodes:
                 for p in n.get("partitions") or []:
                     partitions.add(p)
                 for gtype, cnt in (n.get("gpuTypes") or {}).items():
                     gpu_types[gtype] = gpu_types.get(gtype, 0) + int(cnt)
+                for gtype, cnt in (n.get("availableGpuTypes") or {}).items():
+                    avail_gpu_types[gtype] = avail_gpu_types.get(gtype, 0) + int(cnt)
                 for feat in n.get("features") or []:
                     all_features.add(feat)
 
@@ -137,7 +140,10 @@ class JobsModulePlugin:
             return {
                 "available": bool(sched and sched.is_available()),
                 "partitions": sorted(partitions),
-                "gpuTypes": [{"name": k, "total": v} for k, v in sorted(gpu_types.items())],
+                "gpuTypes": [
+                    {"name": k, "total": v, "available": avail_gpu_types.get(k, 0)}
+                    for k, v in sorted(gpu_types.items())
+                ],
                 "features": {
                     "all": sorted(all_features),
                     "precision": precision,
@@ -152,6 +158,7 @@ class JobsModulePlugin:
                         "state": n.get("state") or [],
                         "features": n.get("features") or [],
                         "gpuTypes": n.get("gpuTypes") or {},
+                        "availableGpuTypes": n.get("availableGpuTypes") or {},
                         "gpusTotal": n.get("gpusTotal", 0),
                         "availableGpus": n.get("availableGpus", 0),
                         "drainedGpus": n.get("drainedGpus") or [],
