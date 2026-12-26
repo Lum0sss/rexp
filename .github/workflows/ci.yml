@@ -26,6 +26,7 @@ jobs:
     name: Python Unit Tests (3.12, Shard ${{ matrix.shard }}/8)
     if: >-
       github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'python') ||
       contains(inputs.jobs, 'package')
@@ -37,7 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - id: setup-py
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
@@ -48,14 +50,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: ${{ runner.os }}-py312-venv-v2-${{ hashFiles('pyproject.toml') }}
+          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-${{ hashFiles('pyproject.toml') }}
           restore-keys: |
-            ${{ runner.os }}-py312-venv-v2-
+            ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-
 
       - name: Install dependencies into cached venv
         run: |
           if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m venv .venv
+            python -m venv --clear .venv
             .venv/bin/pip install --upgrade pip setuptools wheel
             .venv/bin/pip install --no-build-isolation -e .
           else
@@ -70,6 +72,7 @@ jobs:
     name: Monitor Backend Unit Tests (Node 22)
     if: >-
       github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'monitor') ||
       contains(inputs.jobs, 'package')
@@ -86,6 +89,7 @@ jobs:
     name: Frontend Typecheck & Vite Build (Multi-Layer Cached)
     if: >-
       github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'frontend') ||
       contains(inputs.jobs, 'ui-smoke') ||
@@ -136,6 +140,7 @@ jobs:
     name: UI Smoke & Visual Screenshots (Desktop + Mobile, Cached Playwright)
     if: >-
       github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'ui-smoke')
     needs: [frontend-build]
@@ -237,6 +242,7 @@ jobs:
     name: Package Verifiable Wheel & Release Bundle
     if: >-
       github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'package')
     needs: [python-tests, monitor-tests, frontend-build]

@@ -60,7 +60,7 @@ def serve(
 
 @hub_app.command("node-add")
 def node_add(
-    url: str = typer.Option(..., "--url", help="Node Agent API base URL (e.g. http://10.0.0.12:8787)."),
+    url: str = typer.Option(..., "--url", help="Node Agent API base URL (e.g. http://<NODE_IP>:8787)."),
     token: str = typer.Option(..., "--token", help="Node Agent bearer credential from node-registration.json."),
     node_id: str = typer.Option(None, "--node-id"),
     description: str = typer.Option("", "--description"),

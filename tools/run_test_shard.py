@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import sys
 import time
 import unittest
@@ -15,15 +16,29 @@ DEFAULT_TOTAL_SHARDS = 8
 
 
 def discover_test_files(tests_dir: Path = DEFAULT_TESTS_DIR) -> list[Path]:
-    """Return all ``test_*.py`` files under ``tests_dir`` in deterministic path order."""
+    """Return all ``test*.py`` files under ``tests_dir`` matching ``unittest discover``.
+
+    Recurses only into subpackages that contain an ``__init__.py`` file (skipping
+    ``__pycache__``), matching ``unittest.TestLoader.discover`` traversal semantics.
+    """
     base = Path(tests_dir).resolve()
     if not base.is_dir():
         raise FileNotFoundError(f"Tests directory does not exist: {base}")
-    files = [
-        p
-        for p in base.rglob("test_*.py")
-        if p.is_file() and "__pycache__" not in p.parts
-    ]
+
+    files: list[Path] = []
+
+    def _walk(current: Path) -> None:
+        for entry in sorted(current.iterdir(), key=lambda p: p.name):
+            if entry.is_file():
+                if fnmatch.fnmatch(entry.name, "test*.py"):
+                    files.append(entry)
+            elif entry.is_dir():
+                if entry.name == "__pycache__":
+                    continue
+                if (entry / "__init__.py").is_file():
+                    _walk(entry)
+
+    _walk(base)
     files.sort(key=lambda p: p.relative_to(base).as_posix())
     return files
 
@@ -87,25 +102,29 @@ def select_shard(
 
 
 def load_shard_suite(files: Sequence[Path], tests_dir: Path = DEFAULT_TESTS_DIR) -> unittest.TestSuite:
-    """Load all unittest cases from the given test files matching ``unittest discover -s tests``."""
+    """Load all unittest cases from the given test files by dotted module name.
+
+    Temporarily adds ``tests_dir`` and its parent directory to ``sys.path`` during
+    module loading and restores ``sys.path`` afterward.
+    """
     base = Path(tests_dir).resolve()
     repo_root = base.parent
-    for entry in (str(repo_root), str(base)):
-        if entry not in sys.path:
-            sys.path.insert(0, entry)
+    orig_sys_path = list(sys.path)
+    try:
+        for entry in (str(repo_root), str(base)):
+            if entry not in sys.path:
+                sys.path.insert(0, entry)
 
-    suite = unittest.TestSuite()
-    for path in files:
-        resolved = Path(path).resolve()
         loader = unittest.TestLoader()
-        suite.addTests(
-            loader.discover(
-                start_dir=str(resolved.parent),
-                pattern=resolved.name,
-                top_level_dir=str(base),
-            )
-        )
-    return suite
+        suite = unittest.TestSuite()
+        for path in files:
+            resolved = Path(path).resolve()
+            rel = resolved.relative_to(base)
+            module_name = ".".join((*rel.parts[:-1], rel.stem))
+            suite.addTests(loader.loadTestsFromName(module_name))
+        return suite
+    finally:
+        sys.path[:] = orig_sys_path
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -158,6 +177,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.list_only:
         return 0
+
+    for entry in (str(tests_dir.parent), str(tests_dir)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
 
     started = time.monotonic()
     suite = load_shard_suite(assigned, tests_dir=tests_dir)
