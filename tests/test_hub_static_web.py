@@ -11,8 +11,7 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
-from rexp.hub.http_api import create_hub_server
-from rexp.hub.store import HubStore
+from rexp.hub.http_api import make_hub_server
 
 
 class TestHubStaticWeb(unittest.TestCase):
@@ -28,15 +27,15 @@ class TestHubStaticWeb(unittest.TestCase):
         (self.web_dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
         (self.root / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
 
-        self.store = HubStore(self.root / "hub.db")
-        self.server = create_hub_server(self.store, host="127.0.0.1", port=0, poll_interval_seconds=60.0)
-        self.port = self.server.server_address[1]
+        self.server = make_hub_server(str(self.root / "hub"), "127.0.0.1", 0, admin_ttl_seconds=60.0)
+        self.port = self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        self.server._hub_store.close()
         self.thread.join(timeout=3)
         self.tmp.cleanup()
 
