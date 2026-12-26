@@ -1,0 +1,642 @@
+"""Single-GPU Drain Guard for zero-disruption coexistence with external GPU processes.
+
+Safety invariants:
+1. Detects non-Slurm compute processes OR high-VRAM/active-compute occupancy
+   (`mem > busy_mem_mib OR util > busy_util`) on a Slurm-managed GPU and automatically
+   calls `scheduler.drain_gpu(node, slurm_idx, "external_process:<user>_pid<pid>")`.
+2. When the external process exits (verified against fresh `gpuUpdatedAt` & `processesUpdatedAt`),
+   automatically calls `scheduler.resume_gpu(...)` ONLY if the Drain reason starts with
+   `external_process:`.
+3. NEVER auto-resumes GPUs drained with `manual_exclude:` or `hardware_fault:`.
+4. Works even in `on-demand` standby via lightweight one-shot `nvidia-smi` + `ps` probes.
+5. Preserves 1-to-1 physical-to-Slurm mapping when `gres.conf` includes faulty GPUs
+   (e.g. `v100_faulty` at idx 0 + healthy GPU at idx 1 -> `gpusTotal == 2`).
+6. Applies a 2-tick post-Slurm release debounce so stale process readings right after a
+   Slurm job exits do not falsely trigger `external_process:` drain.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from typing import Any, Mapping, Sequence
+
+from rexp.hub.kernel.contracts import compute_physical_to_slurm_index
+from rexp.hub.plugins.collectors.nvidia_smi import (
+    GPU_FIELDS,
+    _NVML_ERROR_RE,
+    _PS_MARKER,
+    parse_combined_compute_apps_with_rc,
+    parse_nvidia_smi_line,
+)
+from rexp.hub.plugins.schedulers.slurm import expand_slurm_hostlist
+
+_LOG = logging.getLogger("rexp.hub.drain_guard")
+
+EXTERNAL_PROCESS_PREFIX = "external_process:"
+MANUAL_EXCLUDE_PREFIX = "manual_exclude:"
+HARDWARE_FAULT_PREFIX = "hardware_fault:"
+PROTECTED_DRAIN_PREFIXES = (MANUAL_EXCLUDE_PREFIX, HARDWARE_FAULT_PREFIX)
+
+# Windows WDDM desktop/browser processes that always appear in nvidia-smi with [N/A] VRAM
+_WIN_WDDM_DESKTOP_BASE_NAMES = frozenset({
+    "dwm.exe",
+    "csrss.exe",
+    "logonui.exe",
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "shellhost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "tabtip.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+    "crossdeviceresume.exe",
+    "systemsettings.exe",
+    "windowsterminal.exe",
+    "chrome.exe",
+    "brave.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "code.exe",
+    "awesun.exe",
+    "twinkle tray.exe",
+    "trafficmonitor.exe",
+    "translucenttb.exe",
+    "wiztree64.exe",
+    "chatgpt.exe",
+    "copilotapp.exe",
+    "copilotapphost.exe",
+    "[insufficient permissions]",
+})
+_WIN_WDDM_BUSY_MEM_MIB = 4096.0
+_WIN_WDDM_BUSY_UTIL = 15.0
+
+
+def _is_windows_wddm_gui_proc(proc: Mapping[str, Any]) -> bool:
+    """Return True if a Windows WDDM process entry is benign desktop/GUI noise."""
+    mem = proc.get("memMiB")
+    if isinstance(mem, (int, float)) and not isinstance(mem, bool) and float(mem) > 500.0:
+        return False
+    raw_name = str(proc.get("name") or "").strip()
+    base = raw_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not base or base in _WIN_WDDM_DESKTOP_BASE_NAMES:
+        return True
+    low = raw_name.lower()
+    if low.startswith("c:\\windows\\") or "\\windowsapps\\" in low:
+        return True
+    return False
+_STANDBY_CHANNEL_STATES = frozenset({"", "idle", "standby", "stopped", "paused", "missing"})
+
+_SAFE_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def is_protected_reason(reason: str | None) -> bool:
+    """Return True if a Drain reason is protected (`manual_exclude:` or `hardware_fault:`)."""
+    text = str(reason or "").strip().lower()
+    return any(text.startswith(prefix) for prefix in PROTECTED_DRAIN_PREFIXES)
+
+
+def is_external_managed_reason(reason: str | None) -> bool:
+    """Return True if a Drain reason was created by Drain Guard (`external_process:`)."""
+    text = str(reason or "").strip().lower()
+    return text.startswith(EXTERNAL_PROCESS_PREFIX)
+
+
+def _sanitize_user(user: str | None) -> str:
+    cleaned = _SAFE_USER_RE.sub("_", str(user or "unknown").strip()).strip("_")
+    return cleaned[:32] or "unknown"
+
+
+class SingleGpuDrainGuard:
+    """Reconciles real-time GPU compute processes against Slurm single-GPU allocations."""
+
+    def __init__(
+        self,
+        scheduler: Any,
+        *,
+        hardware_fault_gpus: Mapping[str, Sequence[int]] | None = None,
+        physical_to_slurm_index: Mapping[str, Mapping[int, int]] | None = None,
+        busy_mem_mib: float = 500.0,
+        busy_util: float = 5.0,
+        ssh_runner: Any = None,
+        post_slurm_debounce_ticks: int = 2,
+    ) -> None:
+        self.scheduler = scheduler
+        self.ssh_runner = ssh_runner
+        self._init_faults: dict[str, set[int]] = {
+            str(node): {int(i) for i in idxs}
+            for node, idxs in (hardware_fault_gpus or {}).items()
+        }
+        self._init_phys_map: dict[str, dict[int, int]] = {
+            str(node): {int(k): int(v) for k, v in mapping.items()}
+            for node, mapping in (physical_to_slurm_index or {}).items()
+        }
+        self.hardware_fault_gpus: dict[str, set[int]] = {k: set(v) for k, v in self._init_faults.items()}
+        self.physical_to_slurm_index: dict[str, dict[int, int]] = {k: dict(v) for k, v in self._init_phys_map.items()}
+        self.busy_mem_mib = float(busy_mem_mib)
+        self.busy_util = float(busy_util)
+        self.post_slurm_debounce_ticks = max(1, int(post_slurm_debounce_ticks))
+        self._last_slurm_alloc: dict[str, set[int]] = {}
+        self._post_release_ticks: dict[tuple[str, int], int] = {}
+        self._state_lock = threading.RLock()
+
+    def _resolve_node_mapping(
+        self,
+        node_name: str,
+        gpus: Sequence[Mapping[str, Any]],
+        *,
+        slurm_total_gpus: int | None = None,
+    ) -> dict[int, int]:
+        excluded = self.hardware_fault_gpus.get(node_name, set()) | {
+            int(g["index"]) for g in gpus if g.get("excluded")
+        }
+        explicit = self.physical_to_slurm_index.get(node_name)
+        phys_indices = [int(g["index"]) for g in gpus if "index" in g]
+        return compute_physical_to_slurm_index(
+            phys_indices,
+            excluded,
+            explicit,
+            slurm_total_gpus=slurm_total_gpus,
+        )
+
+    def _collect_slurm_allocated_indices(
+        self,
+        node_name: str,
+        slurm_node: Mapping[str, Any] | None,
+        slurm_jobs: Sequence[Mapping[str, Any]],
+    ) -> tuple[set[int], dict[int, dict[str, Any]]]:
+        allocated: set[int] = set()
+        owners: dict[int, dict[str, Any]] = {}
+        if slurm_node:
+            for idx in slurm_node.get("allocatedGpuIndices") or []:
+                allocated.add(int(idx))
+
+        for job in slurm_jobs:
+            if job.get("state") not in ("running", "preparing", "verifying"):
+                continue
+            job_nodes = job.get("nodeList") if isinstance(job.get("nodeList"), list) else expand_slurm_hostlist(job.get("nodes"))
+            if node_name not in job_nodes:
+                continue
+            by_node = job.get("allocatedGpuIndicesByNode")
+            if isinstance(by_node, Mapping):
+                node_indices = by_node.get(node_name) or []
+            elif len(job_nodes) == 1:
+                node_indices = job.get("allocatedGpuIndices") or []
+            else:
+                node_indices = []
+            for idx in node_indices:
+                i = int(idx)
+                allocated.add(i)
+                owners[i] = {
+                    "source": "slurm",
+                    "jobId": str(job.get("jobId") or ""),
+                    "jobName": str(job.get("name") or ""),
+                    "user": str(job.get("user") or ""),
+                }
+        return allocated, owners
+
+    def _standby_probe_node(
+        self,
+        node: Mapping[str, Any],
+        store: Any,
+        *,
+        now_ms: int,
+    ) -> list[dict[str, Any]] | None:
+        """One-shot lightweight `nvidia-smi` + `ps` probe when collectors are in standby."""
+        ssh = node.get("ssh")
+        if not self.ssh_runner or not ssh or node.get("noGpu") or node.get("accelerator") != "nvidia":
+            return None
+        is_windows = str(node.get("os") or "linux").lower() == "windows"
+        gpu_cmd = f"nvidia-smi --query-gpu={GPU_FIELDS} --format=csv,noheader,nounits"
+        gpu_res = self.ssh_runner.exec(ssh, gpu_cmd, timeout_s=10.0)
+        if gpu_res.get("returncode") == -1:
+            return None
+        gpu_stdout = str(gpu_res.get("stdout") or "")
+        excluded_gpus = list(node.get("excludedGpus") or [])
+        excluded_reasons = dict(node.get("excludedGpuReasons") or {})
+        gpus: list[dict[str, Any]] = []
+        for raw_line in gpu_stdout.splitlines():
+            parsed = parse_nvidia_smi_line(
+                raw_line,
+                excluded_gpus=excluded_gpus,
+                excluded_gpu_reasons=excluded_reasons,
+            )
+            if not parsed:
+                continue
+            if "nvmlError" in parsed:
+                return None
+            gpus.append(parsed)
+        if not gpus:
+            return None
+
+        # Only query healthy GPUs when excludedGpus is configured so broken cards are never poked
+        healthy_idxs = sorted(int(g["index"]) for g in gpus if not g.get("excluded"))
+        if excluded_gpus and not healthy_idxs:
+            procs: list[dict[str, Any]] = []
+        else:
+            idx_flag = f" -i {','.join(str(i) for i in healthy_idxs)}" if (excluded_gpus and healthy_idxs) else ""
+            base_apps_cmd = (
+                f"nvidia-smi{idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
+                "--format=csv,noheader,nounits"
+            )
+            if is_windows:
+                proc_res = self.ssh_runner.exec(ssh, base_apps_cmd, timeout_s=10.0)
+                if proc_res.get("returncode") == -1:
+                    return None
+                proc_out = str(proc_res.get("stdout") or "")
+                procs, _, apps_part = parse_combined_compute_apps_with_rc(proc_out)
+                if not procs and (not proc_res.get("ok") or _NVML_ERROR_RE.search(apps_part)):
+                    return None
+            else:
+                proc_cmd = f"{base_apps_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64="
+                proc_res = self.ssh_runner.exec(ssh, proc_cmd, timeout_s=10.0)
+                if proc_res.get("returncode") == -1:
+                    return None
+                proc_out = str(proc_res.get("stdout") or "")
+                if _PS_MARKER not in proc_out:
+                    return None
+                procs, apps_rc, apps_part = parse_combined_compute_apps_with_rc(proc_out)
+                if not procs and ((apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part)):
+                    return None
+
+        node_id = str(node["id"])
+        store.update_processes(node_id, procs, now_ms=now_ms)
+        store.update_gpus(node_id, gpus, now_ms=now_ms)
+        if hasattr(store, "get_node_gpus"):
+            return store.get_node_gpus(node_id, now_ms=now_ms)
+        return gpus
+
+    def reconcile_node(
+        self,
+        node_name: str,
+        *,
+        gpus: Sequence[Mapping[str, Any]],
+        slurm_nodes: Sequence[Mapping[str, Any]],
+        slurm_jobs: Sequence[Mapping[str, Any]],
+        node_os: str = "linux",
+        exempt_pids: set[int] | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile one node's live GPUs against Slurm node/job state."""
+        with self._state_lock:
+            return self._reconcile_node_locked(
+                node_name,
+                gpus=gpus,
+                slurm_nodes=slurm_nodes,
+                slurm_jobs=slurm_jobs,
+                node_os=node_os,
+                exempt_pids=exempt_pids,
+            )
+
+    def _reconcile_node_locked(
+        self,
+        node_name: str,
+        *,
+        gpus: Sequence[Mapping[str, Any]],
+        slurm_nodes: Sequence[Mapping[str, Any]],
+        slurm_jobs: Sequence[Mapping[str, Any]],
+        node_os: str = "linux",
+        exempt_pids: set[int] | None = None,
+    ) -> dict[str, Any]:
+        slurm_node = next((n for n in slurm_nodes if n.get("name") == node_name), None)
+        actions: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        gpu_owners: dict[str, dict[str, Any]] = {}
+
+        if slurm_node is None:
+            return {"node": node_name, "actions": actions, "skipped": skipped, "gpuOwners": gpu_owners}
+
+        slurm_total_gpus = int(slurm_node.get("gpusTotal") or 0)
+        phys_to_slurm = self._resolve_node_mapping(
+            node_name,
+            gpus,
+            slurm_total_gpus=slurm_total_gpus if slurm_total_gpus > 0 else None,
+        )
+        slurm_alloc, slurm_owners = self._collect_slurm_allocated_indices(node_name, slurm_node, slurm_jobs)
+
+        # Track GPUs that just left Slurm allocation for 2-tick post-release debounce
+        prev_alloc = self._last_slurm_alloc.get(node_name, set())
+        just_released = prev_alloc - slurm_alloc
+        for rel_idx in just_released:
+            self._post_release_ticks[(node_name, rel_idx)] = 0
+        for still_alloc in slurm_alloc:
+            self._post_release_ticks.pop((node_name, still_alloc), None)
+        self._last_slurm_alloc[node_name] = set(slurm_alloc)
+
+        drained_by_uuid: dict[str, dict[str, Any]] = {}
+        drained_by_idx: dict[int, dict[str, Any]] = {}
+        for d in slurm_node.get("drainedGpus") or []:
+            if not isinstance(d, Mapping):
+                continue
+            d_uuid = str(d.get("uuid") or "").strip()
+            if d_uuid:
+                drained_by_uuid[d_uuid] = dict(d)
+            raw_idx = d.get("index")
+            if raw_idx is not None and not isinstance(raw_idx, bool):
+                try:
+                    drained_by_idx[int(raw_idx)] = dict(d)
+                except (TypeError, ValueError):
+                    pass
+
+        for gpu in gpus:
+            phys_idx = int(gpu["index"])
+            if gpu.get("excluded") or phys_idx in self.hardware_fault_gpus.get(node_name, set()):
+                skipped.append({"gpuIndex": phys_idx, "reason": "hardware_fault_static_exclusion"})
+                continue
+
+            slurm_idx = phys_to_slurm.get(phys_idx)
+            if slurm_idx is None:
+                skipped.append({"gpuIndex": phys_idx, "reason": "not_managed_by_slurm"})
+                continue
+
+            # Match drained_tres by UUID first; index fallback refuses mismatched non-empty UUIDs!
+            gpu_uuid = str(gpu.get("uuid") or "").strip()
+            drained_entry = None
+            if gpu_uuid and gpu_uuid in drained_by_uuid:
+                drained_entry = drained_by_uuid[gpu_uuid]
+            elif slurm_idx in drained_by_idx:
+                cand = drained_by_idx[slurm_idx]
+                cand_uuid = str(cand.get("uuid") or "").strip()
+                if not cand_uuid or not gpu_uuid or cand_uuid == gpu_uuid:
+                    drained_entry = cand
+            raw_drained_idx = drained_entry.get("index") if drained_entry is not None else None
+            if raw_drained_idx is not None and not isinstance(raw_drained_idx, bool):
+                try:
+                    eff_slurm_idx = int(raw_drained_idx)
+                except (TypeError, ValueError):
+                    eff_slurm_idx = slurm_idx
+            else:
+                eff_slurm_idx = slurm_idx
+
+            if slurm_idx in slurm_alloc or eff_slurm_idx in slurm_alloc:
+                owner = slurm_owners.get(slurm_idx) or slurm_owners.get(eff_slurm_idx)
+                if owner:
+                    gpu_owners[str(phys_idx)] = owner
+                else:
+                    gpu_owners[str(phys_idx)] = {"source": "slurm", "jobId": "", "user": ""}
+                continue
+
+            raw_procs = list(gpu.get("processes") or [])
+            is_windows_node = str(node_os or "").strip().lower() == "windows"
+            if is_windows_node:
+                procs = [p for p in raw_procs if not _is_windows_wddm_gui_proc(p)]
+                eff_busy_mem = max(self.busy_mem_mib, _WIN_WDDM_BUSY_MEM_MIB)
+                eff_busy_util = max(self.busy_util, _WIN_WDDM_BUSY_UTIL)
+            else:
+                procs = raw_procs
+                eff_busy_mem = self.busy_mem_mib
+                eff_busy_util = self.busy_util
+
+            # Exempt active `rexp-preemptd` borrower PIDs on free GPUs so Slurm does not
+            # mistakenly treat managed borrow workloads as wild external processes.
+            exempt_set = {int(pid) for pid in (exempt_pids or ()) if pid}
+            if exempt_set:
+                exempt_procs = [
+                    p for p in procs if p.get("pid") is not None and int(p["pid"]) in exempt_set
+                ]
+                non_exempt_procs = [
+                    p for p in procs if not (p.get("pid") is not None and int(p["pid"]) in exempt_set)
+                ]
+            else:
+                exempt_procs = []
+                non_exempt_procs = procs
+
+            if exempt_procs and not non_exempt_procs:
+                gpu_owners[str(phys_idx)] = {
+                    "source": "preempt_borrower",
+                    "pids": [int(p["pid"]) for p in exempt_procs if p.get("pid") is not None],
+                }
+                has_external = False
+                procs = []
+            else:
+                procs = non_exempt_procs
+                # OR (never AND!): high VRAM at 0% util MUST NOT be resumed into OOM!
+                has_external = bool(procs) or (
+                    float(gpu.get("memUsedMiB") or 0) > eff_busy_mem
+                    or float(gpu.get("util") or 0) > eff_busy_util
+                )
+
+            if has_external:
+                # 2-tick debounce right after Slurm job exits so stale process snapshots settle
+                deb_key = (node_name, slurm_idx)
+                if deb_key in self._post_release_ticks:
+                    self._post_release_ticks[deb_key] += 1
+                    if self._post_release_ticks[deb_key] < self.post_slurm_debounce_ticks:
+                        skipped.append(
+                            {
+                                "gpuIndex": phys_idx,
+                                "slurmIndex": slurm_idx,
+                                "reason": "post_slurm_release_debounce",
+                            }
+                        )
+                        continue
+                    self._post_release_ticks.pop(deb_key, None)
+
+                first_proc = procs[0] if procs else {}
+                user = _sanitize_user(first_proc.get("user") or first_proc.get("name"))
+                pid = int(first_proc.get("pid") or 0)
+                reason = f"{EXTERNAL_PROCESS_PREFIX}{user}_pid{pid}"
+                gpu_owners[str(phys_idx)] = {
+                    "source": "external",
+                    "user": user,
+                    "pids": [int(p["pid"]) for p in procs if p.get("pid") is not None],
+                    "processName": str(first_proc.get("name") or ""),
+                }
+                if drained_entry is None:
+                    self.scheduler.drain_gpu(node_name, eff_slurm_idx, reason)
+                    new_entry = {
+                        "index": eff_slurm_idx,
+                        "tresName": "gres/gpu",
+                        "gpuType": "",
+                        "reason": reason,
+                        "uuid": gpu_uuid,
+                    }
+                    drained_by_idx[eff_slurm_idx] = new_entry
+                    if gpu_uuid:
+                        drained_by_uuid[gpu_uuid] = new_entry
+                    actions.append(
+                        {
+                            "action": "drain",
+                            "node": node_name,
+                            "physicalIndex": phys_idx,
+                            "slurmIndex": eff_slurm_idx,
+                            "reason": reason,
+                        }
+                    )
+            else:
+                self._post_release_ticks.pop((node_name, slurm_idx), None)
+                if drained_entry is not None:
+                    cur_reason = str(drained_entry.get("reason") or "")
+                    if is_protected_reason(cur_reason):
+                        skipped.append(
+                            {
+                                "gpuIndex": phys_idx,
+                                "slurmIndex": eff_slurm_idx,
+                                "reason": f"protected_drain:{cur_reason}",
+                            }
+                        )
+                    elif is_external_managed_reason(cur_reason):
+                        self.scheduler.resume_gpu(node_name, eff_slurm_idx)
+                        drained_by_idx.pop(eff_slurm_idx, None)
+                        if gpu_uuid:
+                            drained_by_uuid.pop(gpu_uuid, None)
+                        actions.append(
+                            {
+                                "action": "resume",
+                                "node": node_name,
+                                "physicalIndex": phys_idx,
+                                "slurmIndex": eff_slurm_idx,
+                                "previousReason": cur_reason,
+                            }
+                        )
+                    else:
+                        skipped.append(
+                            {
+                                "gpuIndex": phys_idx,
+                                "slurmIndex": eff_slurm_idx,
+                                "reason": f"unmanaged_drain_reason:{cur_reason}",
+                            }
+                        )
+
+        return {
+            "node": node_name,
+            "actions": actions,
+            "skipped": skipped,
+            "gpuOwners": gpu_owners,
+            "drainedGpus": list(drained_by_idx.values()),
+        }
+
+    def reconcile_all(
+        self,
+        store: Any,
+        *,
+        require_fresh: bool = True,
+        max_stale_ms: int = 30_000,
+        now_ms: int | None = None,
+        exempt_pids_by_node: Mapping[str, set[int]] | None = None,
+    ) -> dict[str, Any]:
+        """Run one reconciliation sweep across all nodes in TelemetryStore."""
+        if not self.scheduler or not self.scheduler.is_available():
+            return {"ok": False, "reason": "scheduler_unavailable", "results": []}
+        slurm_nodes = self.scheduler.list_nodes()
+        slurm_jobs = self.scheduler.list_jobs()
+        results: list[dict[str, Any]] = []
+        snapshot = store.build_snapshot(now_ms=now_ms)
+        snap_ts = int(now_ms if now_ms is not None else (snapshot.get("ts") or int(time.time() * 1000)))
+        stale_limit = max(0, int(max_stale_ms))
+        proc_stale_limit = max(stale_limit, 45_000)
+
+        # Rebuild per-node fault & mapping overrides per sweep (preserving constructor defaults)
+        fresh_faults: dict[str, set[int]] = {k: set(v) for k, v in self._init_faults.items()}
+        fresh_explicit: dict[str, dict[int, int]] = {k: dict(v) for k, v in self._init_phys_map.items()}
+        for node in snapshot.get("nodes") or []:
+            sname = str(node.get("slurmNode") or node["id"])
+            excl = node.get("excludedGpus") or []
+            if excl:
+                fresh_faults[sname] = {
+                    int(i) for i in excl if i is not None and not isinstance(i, bool) and int(i) >= 0
+                }
+            raw_map = node.get("physicalToSlurmIndex") or {}
+            if isinstance(raw_map, Mapping) and raw_map:
+                fresh_explicit[sname] = {int(k): int(v) for k, v in raw_map.items()}
+        self.hardware_fault_gpus = fresh_faults
+        self.physical_to_slurm_index = fresh_explicit
+
+        for node in snapshot.get("nodes") or []:
+            slurm_name = str(node.get("slurmNode") or node["id"])
+            matched_snode = next((sn for sn in slurm_nodes if sn.get("name") == slurm_name), None)
+            try:
+                live_gpus = list(node.get("gpus") or [])
+                if require_fresh:
+                    gpu_ch = (node.get("channels") or {}).get("gpu") or {}
+                    gpu_state = str(gpu_ch.get("state") or "").strip().lower()
+                    gpu_updated_at = int(node.get("gpuUpdatedAt") or 0)
+                    proc_updated_at = int(node.get("processesUpdatedAt") or 0)
+                    gpu_age = snap_ts - gpu_updated_at
+                    proc_age = snap_ts - proc_updated_at
+
+                    if gpu_state != "connected":
+                        # Only run standby probe when channel is genuinely in standby/idle, NOT nvml-error/reconnecting
+                        probed = None
+                        if matched_snode is not None and gpu_state in _STANDBY_CHANNEL_STATES:
+                            raw_node_desc = store.get_node(node["id"]) if hasattr(store, "get_node") else node
+                            if raw_node_desc:
+                                probed = self._standby_probe_node(raw_node_desc, store, now_ms=snap_ts)
+                        if probed is not None:
+                            live_gpus = probed
+                        else:
+                            results.append(
+                                {
+                                    "node": slurm_name,
+                                    "actions": [],
+                                    "skipped": [{"reason": f"channel_not_connected:{gpu_state or 'missing'}"}],
+                                    "gpuOwners": {},
+                                }
+                            )
+                            continue
+                    elif gpu_updated_at <= 0 or gpu_age > stale_limit:
+                        results.append(
+                            {
+                                "node": slurm_name,
+                                "actions": [],
+                                "skipped": [{"reason": f"stale_gpu_telemetry:age_ms={gpu_age}"}],
+                                "gpuOwners": {},
+                            }
+                        )
+                        continue
+                    elif proc_updated_at <= 0 or proc_age > proc_stale_limit:
+                        results.append(
+                            {
+                                "node": slurm_name,
+                                "actions": [],
+                                "skipped": [{"reason": f"stale_process_telemetry:age_ms={proc_age}"}],
+                                "gpuOwners": {},
+                            }
+                        )
+                        continue
+
+                node_exempt: set[int] = set()
+                if exempt_pids_by_node:
+                    node_exempt |= set(exempt_pids_by_node.get(slurm_name) or ())
+                    node_exempt |= set(exempt_pids_by_node.get(str(node["id"])) or ())
+
+                res = self.reconcile_node(
+                    slurm_name,
+                    gpus=live_gpus,
+                    slurm_nodes=slurm_nodes,
+                    slurm_jobs=slurm_jobs,
+                    node_os=str(node.get("os") or "linux"),
+                    exempt_pids=node_exempt or None,
+                )
+                if matched_snode:
+                    updated_drained = res.get("drainedGpus") if res.get("actions") else (matched_snode.get("drainedGpus") or [])
+                    store.update_slurm_node_state(
+                        node["id"],
+                        slurm_state=matched_snode.get("state") or [],
+                        features=matched_snode.get("features") or [],
+                        drained_gpus=updated_drained,
+                        gpu_owners=res["gpuOwners"],
+                        gpus_total=matched_snode.get("gpusTotal"),
+                    )
+                results.append(
+                    {
+                        "node": res["node"],
+                        "actions": res["actions"],
+                        "skipped": res["skipped"],
+                        "gpuOwners": res["gpuOwners"],
+                    }
+                )
+            except Exception as exc:
+                _LOG.warning("Drain guard reconcile failed on %s: %s", slurm_name, exc)
+                results.append(
+                    {
+                        "node": slurm_name,
+                        "actions": [],
+                        "skipped": [],
+                        "gpuOwners": {},
+                        "error": str(exc),
+                    }
+                )
+        return {"ok": True, "results": results}

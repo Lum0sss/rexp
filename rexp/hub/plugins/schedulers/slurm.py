@@ -1,0 +1,2191 @@
+"""Slurm 26.11.1 (`data_parser/v0.0.46`) SchedulerPlugin + in-memory MockSlurmSchedulerPlugin.
+
+Strictly aligned with real Slurm 26.11.1 JSON outputs (`scontrol show node --json`,
+`squeue --json`, `sacct --json`) and native single-GPU Drain/Resume:
+`scontrol update TresName=gres/gpu NodeName=<node> Index=<idx> Action=Drain|Resume`
+"""
+from __future__ import annotations
+
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Mapping, Sequence
+
+try:
+    import pwd
+except ImportError:  # Windows
+    pwd = None  # type: ignore[assignment]
+
+from rexp.hub.kernel.contracts import (
+    SubmitJobSpec,
+    _is_secret_key_name,
+    build_allowed_log_roots,
+    is_safe_local_log_path,
+    map_slurm_state,
+    ok_envelope,
+    read_local_log_tail,
+    validate_gpu_index,
+    validate_job_id,
+    validate_log_path,
+    validate_reason,
+    validate_slurm_ident,
+)
+
+# Slurm sentinel for unset unsigned 32-bit/64-bit numbers (e.g. sacct time.start = 4294967294)
+SLURM_NO_VAL = 4294967294
+
+_HUB_SECRET_ENV_PREFIXES: tuple[str, ...] = ("AUTODL_", "SCNET_", "MORNAI_")
+_HUB_SECRET_ENV_EXACT: frozenset[str] = frozenset({"REXP_HUB_TOKEN"})
+_SLURM_PATH_TOKEN_RE = re.compile(r"%(%|j|J|N|x|u)")
+
+
+def _expand_slurm_path_tokens(
+    path: str | None,
+    *,
+    job_id: str,
+    node: str = "",
+    name: str = "",
+    user: str = "",
+) -> str | None:
+    """Expand Slurm filename pattern tokens (`%j`, `%J`, `%N`, `%x`, `%u`, `%%`)."""
+    if not path:
+        return None
+    clean = str(path).replace("\\/", "/").strip()
+    if not clean:
+        return None
+    jid = str(job_id or "").strip()
+    n_val = str(node or "").strip()
+    x_val = str(name or "").strip()
+    u_val = str(user or "").strip()
+
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(1)
+        if tok == "%":
+            return "%"
+        if tok in ("j", "J"):
+            return jid if jid else match.group(0)
+        if tok == "N":
+            return n_val if n_val else match.group(0)
+        if tok == "x":
+            return x_val if x_val else match.group(0)
+        if tok == "u":
+            return u_val if u_val else match.group(0)
+        return match.group(0)
+
+    return _SLURM_PATH_TOKEN_RE.sub(_repl, clean)
+
+_ANCHORED_GRES_GPU_RE = re.compile(
+    r"^(?:gres[/:])?gpu(?::([A-Za-z0-9_.-]+))?:(\d+)(?:\(([^)]*)\))?$",
+    re.IGNORECASE,
+)
+_SBATCH_PARSABLE_JOBID_RE = re.compile(r"^([0-9]{1,12}(?:_[0-9]{1,8})?)(?:;.*)?$")
+
+_MAX_EXPANDED_HOSTS = 1024
+
+_UNAVAILABLE_NODE_STATES = frozenset({
+    "DOWN",
+    "DRAIN",
+    "DRAINING",
+    "DRAINED",
+    "FAIL",
+    "FAILING",
+    "NOT_RESPONDING",
+    "POWERED_DOWN",
+    "POWERING_DOWN",
+    "POWER_DOWN",
+    "FUTURE",
+    "UNKNOWN",
+    "OFFLINE",
+    "REBOOT_REQUESTED",
+    "REBOOT_ISSUED",
+    "MAINTENANCE",
+    "INVAL",
+    "ERROR",
+})
+
+
+def resolve_local_os_user() -> str | None:
+    """Return the actual OS username of the current process (never synthetic 'local-admin')."""
+    if pwd is not None and hasattr(os, "getuid"):
+        try:
+            name = pwd.getpwuid(os.getuid()).pw_name
+            if name:
+                return name
+        except Exception:
+            pass
+    try:
+        name = getpass.getuser()
+        if name:
+            return name
+    except Exception:
+        pass
+    return None
+
+
+def _clean_dir_path(raw: str) -> str:
+    stripped = str(raw).strip()
+    if stripped == "/":
+        return "/"
+    return stripped.rstrip("/")
+
+
+def resolve_default_slurm_log_dir(configured: str | None = None) -> str:
+    """Resolve & validate the default Slurm job stdout/stderr log directory."""
+    if configured and str(configured).strip():
+        cand = _clean_dir_path(str(configured))
+        if os.name != "nt":
+            validate_log_path(cand, label="logDir")
+        return cand
+    env_dir = os.environ.get("REXP_SLURM_LOG_DIR", "").strip()
+    if env_dir:
+        cand = _clean_dir_path(env_dir)
+        if os.name != "nt":
+            validate_log_path(cand, label="REXP_SLURM_LOG_DIR")
+        return cand
+    if os.path.isdir("/scratch") and os.access("/scratch", os.W_OK):
+        return "/scratch"
+    plat_root = os.environ.get("REXP_PLATFORM_ROOT", "").strip()
+    if plat_root:
+        candidate = Path(plat_root).expanduser() / "runs" / "slurm"
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return _clean_dir_path(candidate.as_posix())
+        except OSError:
+            pass
+    if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+        return "/tmp"
+    return _clean_dir_path(Path(tempfile.gettempdir()).as_posix())
+
+
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    bracket_depth = 0
+    paren_depth = 0
+    for ch in expr:
+        if ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            buf.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            buf.append(ch)
+        elif ch == "," and bracket_depth == 0 and paren_depth == 0:
+            token = "".join(buf).strip()
+            if token:
+                parts.append(token)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _expand_single_host_pattern(pattern: str, limit: int = _MAX_EXPANDED_HOSTS) -> list[str]:
+    lb = pattern.find("[")
+    if lb == -1:
+        return [pattern]
+    rb = pattern.find("]", lb + 1)
+    if rb == -1:
+        return [pattern]
+    prefix = pattern[:lb]
+    bracket = pattern[lb + 1 : rb]
+    suffix = pattern[rb + 1 :]
+
+    variants: list[str] = []
+    for item in bracket.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                width = len(lo_s) if (len(lo_s) > 1 and lo_s.startswith("0")) else 0
+                if lo <= hi:
+                    for n in range(lo, min(hi + 1, lo + limit)):
+                        variants.append(str(n).zfill(width) if width else str(n))
+                    continue
+        variants.append(tok)
+
+    out: list[str] = []
+    for v in variants:
+        for tail in _expand_single_host_pattern(suffix, limit=max(1, limit - len(out))):
+            out.append(f"{prefix}{v}{tail}")
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def expand_slurm_hostlist(expr: str | None) -> list[str]:
+    """Expand Slurm compressed hostlist expressions (e.g. `node-[01-02,04],node-a,node-b`)."""
+    raw = str(expr or "").strip()
+    if not raw or raw.lower() == "none assigned":
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _split_top_level_commas(raw):
+        for host in _expand_single_host_pattern(token):
+            if host and host not in seen:
+                seen.add(host)
+                out.append(host)
+                if len(out) >= _MAX_EXPANDED_HOSTS:
+                    return out
+    return out
+
+
+def _normalize_comment(raw_comment: Any) -> str:
+    if raw_comment is None:
+        return ""
+    if isinstance(raw_comment, Mapping):
+        for k in ("job", "administrator", "system"):
+            val = raw_comment.get(k)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+    return str(raw_comment).strip()
+
+
+def _parse_feature_constraints(expr: str | None) -> tuple[list[str], list[str]]:
+    """Split a Slurm feature constraint string into `(requiredFeatures, excludedFeatures)`."""
+    text = str(expr or "").strip()
+    if not text:
+        return [], []
+    req: list[str] = []
+    excl: list[str] = []
+    seen_req: set[str] = set()
+    seen_excl: set[str] = set()
+    for raw_tok in re.split(r"[&|,()\[\]]+", text):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok.startswith("!"):
+            feat = tok.lstrip("!").strip()
+            if feat and feat not in seen_excl:
+                seen_excl.add(feat)
+                excl.append(feat)
+        else:
+            if tok not in seen_req:
+                seen_req.add(tok)
+                req.append(tok)
+    return req, excl
+
+
+def _parse_job_report_payload(comment: Any, extra: Any) -> dict[str, Any] | None:
+    """Extract optional JSON self-reported progress/stage/metrics from Slurm `extra` or `comment`."""
+    candidates: list[Any] = [extra]
+    if isinstance(comment, Mapping):
+        candidates.extend([comment.get("job"), comment.get("administrator"), comment.get("system")])
+    else:
+        candidates.append(comment)
+
+    for cand in candidates:
+        if isinstance(cand, Mapping):
+            parsed = dict(cand)
+        elif isinstance(cand, str):
+            text = cand.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                loaded = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            parsed = loaded
+        else:
+            continue
+
+        report: dict[str, Any] = {}
+        if "progress" in parsed:
+            report["progress"] = parsed["progress"]
+        if "stage" in parsed:
+            report["stage"] = str(parsed["stage"])
+        if "message" in parsed:
+            report["message"] = str(parsed["message"])
+        if isinstance(parsed.get("metrics"), Mapping):
+            report["metrics"] = dict(parsed["metrics"])
+        if report:
+            return report
+    return None
+
+
+def unwrap_slurm_number(val: Any, *, zero_is_none: bool = False) -> int | float | None:
+    """Safely unwrap Slurm 26.11 `{set, infinite, number}` objects and `NO_VAL` sentinels."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Mapping):
+        if val.get("infinite") is True or val.get("set") is False:
+            return None
+        num = val.get("number")
+    else:
+        num = val
+
+    if not isinstance(num, (int, float)) or isinstance(num, bool):
+        return None
+    if num >= SLURM_NO_VAL:
+        return None
+    if zero_is_none and num == 0:
+        return None
+    return num
+
+
+def parse_idx_spec(raw: str | None) -> list[int]:
+    """Parse Slurm GPU index ranges like `'0'`, `'0,2-3'`, `'IDX:0,2'`, `'N/A'` -> sorted ints."""
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if text.upper().startswith("IDX:"):
+        text = text[4:].strip()
+    if not text or text.upper() in ("N/A", "NONE", "-"):
+        return []
+    out: set[int] = set()
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            try:
+                lo, hi = int(bounds[0]), int(bounds[1])
+                if 0 <= lo <= hi <= 128:
+                    out.update(range(lo, hi + 1))
+            except ValueError:
+                continue
+        else:
+            try:
+                idx = int(token)
+                if 0 <= idx <= 128:
+                    out.add(idx)
+            except ValueError:
+                continue
+    return sorted(out)
+
+
+def parse_gres_spec(gres_str: str | None) -> dict[str, Any]:
+    """Parse Slurm `gres` or `gres_used` strings strictly matching `gpu` (rejecting `vgpu`/`mig_gpu`)."""
+    total = 0
+    by_type: dict[str, int] = {}
+    indices: set[int] = set()
+    if not gres_str:
+        return {"total": 0, "byType": {}, "indices": []}
+
+    clean_str = str(gres_str).replace("\\/", "/")
+    for item in _split_top_level_commas(clean_str):
+        match = _ANCHORED_GRES_GPU_RE.fullmatch(item.strip())
+        if not match:
+            continue
+        gpu_type = match.group(1) or "generic"
+        count = int(match.group(2))
+        paren = match.group(3) or ""
+        total += count
+        by_type[gpu_type] = by_type.get(gpu_type, 0) + count
+        if "IDX:" in paren.upper():
+            for token in paren.split(";"):
+                if "IDX:" in token.upper():
+                    indices.update(parse_idx_spec(token))
+    return {"total": total, "byType": by_type, "indices": sorted(indices)}
+
+
+def _parse_gres_indices_by_type(gres_str: str | None) -> dict[str, set[int]]:
+    """Extract per-GPU-type index sets from a Slurm `gres_used` string."""
+    by_type: dict[str, set[int]] = {}
+    if not gres_str:
+        return by_type
+    clean_str = str(gres_str).replace("\\/", "/")
+    for item in _split_top_level_commas(clean_str):
+        match = _ANCHORED_GRES_GPU_RE.fullmatch(item.strip())
+        if not match:
+            continue
+        gpu_type = match.group(1) or "generic"
+        paren = match.group(3) or ""
+        slot = by_type.setdefault(gpu_type, set())
+        if "IDX:" in paren.upper():
+            for token in paren.split(";"):
+                if "IDX:" in token.upper():
+                    slot.update(parse_idx_spec(token))
+    return by_type
+
+
+def _gpu_type_for_index(gpu_types: Mapping[str, int], gpu_index: int) -> str:
+    """Resolve the GPU model for a Slurm GRES index on (possibly heterogeneous) nodes."""
+    if gpu_index < 0:
+        return "generic"
+    offset = 0
+    for gpu_type, count in gpu_types.items():
+        cnt = max(0, int(count))
+        if offset <= gpu_index < offset + cnt:
+            return gpu_type
+        offset += cnt
+    return "generic"
+
+
+def _compute_available_gpu_types(
+    gpu_types: Mapping[str, int],
+    *,
+    gres_used_str: str | None = None,
+    allocated_indices: Sequence[int] = (),
+    drained_gpus: Sequence[Mapping[str, Any]] = (),
+    available_gpus: int | None = None,
+) -> dict[str, int]:
+    """Compute per-GPU-type available counts (`total - union(allocated, drained)`)."""
+    if not gpu_types:
+        return {}
+
+    used_spec = parse_gres_spec(gres_used_str) if gres_used_str else {"total": 0, "byType": {}, "indices": []}
+    raw_used_indices_by_type = _parse_gres_indices_by_type(gres_used_str) if gres_used_str else {}
+
+    mapped_used_indices: dict[str, set[int]] = {k: set() for k in gpu_types}
+    for raw_type, idxs in raw_used_indices_by_type.items():
+        if raw_type in mapped_used_indices:
+            mapped_used_indices[raw_type].update(int(i) for i in idxs)
+        else:
+            for idx in idxs:
+                gtype = _gpu_type_for_index(gpu_types, int(idx))
+                if gtype in mapped_used_indices:
+                    mapped_used_indices[gtype].add(int(idx))
+
+    already_mapped = set().union(*mapped_used_indices.values()) if mapped_used_indices else set()
+    for idx in allocated_indices:
+        idx_int = int(idx)
+        if idx_int not in already_mapped:
+            gtype = _gpu_type_for_index(gpu_types, idx_int)
+            if gtype in mapped_used_indices:
+                mapped_used_indices[gtype].add(idx_int)
+                already_mapped.add(idx_int)
+
+    drained_by_type: dict[str, set[int]] = {k: set() for k in gpu_types}
+    for dg in drained_gpus:
+        if not isinstance(dg, Mapping):
+            continue
+        raw_idx = dg.get("index")
+        if raw_idx is None or isinstance(raw_idx, bool):
+            continue
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        raw_type = str(dg.get("gpuType") or "").strip()
+        if raw_type in gpu_types:
+            gtype = raw_type
+        else:
+            matched = next((t for t, idxs in mapped_used_indices.items() if idx in idxs and t in gpu_types), None)
+            gtype = matched or _gpu_type_for_index(gpu_types, idx)
+        if gtype in drained_by_type:
+            drained_by_type[gtype].add(idx)
+
+    available: dict[str, int] = {}
+    for gtype, total_raw in gpu_types.items():
+        total_cnt = max(0, int(total_raw))
+        alloc_idxs = mapped_used_indices.get(gtype, set())
+        drain_idxs = drained_by_type.get(gtype, set())
+        used_cnt = int(used_spec["byType"].get(gtype, 0))
+        raw_indexed_cnt = len(raw_used_indices_by_type.get(gtype, set()))
+        unindexed_for_type = max(0, used_cnt - raw_indexed_cnt)
+        unavail = min(total_cnt, len(alloc_idxs | drain_idxs) + unindexed_for_type)
+        available[gtype] = max(0, total_cnt - unavail)
+
+    unindexed_unknown = 0
+    for raw_type, raw_cnt in (used_spec.get("byType") or {}).items():
+        if raw_type not in gpu_types:
+            unindexed_unknown += max(0, int(raw_cnt) - len(raw_used_indices_by_type.get(raw_type, set())))
+
+    excess = unindexed_unknown
+    if available_gpus is not None:
+        cap = max(0, int(available_gpus))
+        excess = max(excess, sum(available.values()) - cap)
+
+    while excess > 0:
+        candidates = [t for t, v in available.items() if v > 0]
+        if not candidates:
+            break
+        pick = max(candidates, key=lambda t: available[t])
+        available[pick] -= 1
+        excess -= 1
+
+    return available
+
+
+def _parse_tres_gpu_count(tres_str: str | None) -> tuple[int, str | None]:
+    if not tres_str:
+        return 0, None
+    total = 0
+    typed_counts: dict[str, int] = {}
+    for part in str(tres_str).split(","):
+        item = part.strip()
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k_clean = k.strip().replace("\\/", "/")
+        try:
+            cnt = int(v)
+        except ValueError:
+            continue
+        if cnt <= 0 or cnt >= SLURM_NO_VAL:
+            continue
+        if k_clean == "gres/gpu":
+            total = max(total, cnt)
+        elif k_clean.startswith("gres/gpu:"):
+            tname = k_clean.split("gres/gpu:", 1)[1]
+            typed_counts[tname] = typed_counts.get(tname, 0) + cnt
+    if total == 0 and typed_counts:
+        total = sum(typed_counts.values())
+    gpu_type = next(iter(typed_counts.keys())) if len(typed_counts) == 1 else (
+        next(iter(typed_counts.keys())) if typed_counts else None
+    )
+    return total, gpu_type
+
+
+def parse_scontrol_nodes_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Parse `scontrol show node --json` (Slurm 26.11.1 `data_parser/v0.0.46`)."""
+    raw_errors = payload.get("errors") or []
+    raw_nodes = payload.get("nodes") or []
+    if raw_errors and not raw_nodes:
+        msgs = [
+            str(e.get("error") or e.get("description") or e) if isinstance(e, Mapping) else str(e)
+            for e in raw_errors
+        ]
+        raise RuntimeError(f"scontrol JSON errors: {'; '.join(msgs)}")
+
+    nodes_out: list[dict[str, Any]] = []
+    for raw in raw_nodes:
+        if not isinstance(raw, Mapping):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            continue
+
+        gres_total = parse_gres_spec(raw.get("gres"))
+        gres_used = parse_gres_spec(raw.get("gres_used"))
+
+        drained_gpus: list[dict[str, Any]] = []
+        drained_indices: set[int] = set()
+        for dt in raw.get("drained_tres") or []:
+            if not isinstance(dt, Mapping):
+                continue
+            tres_name = str(dt.get("tres_name") or "").replace("\\/", "/")
+            if not tres_name.startswith("gres/gpu"):
+                continue
+            gpu_type = tres_name.split("gres/gpu:", 1)[1] if "gres/gpu:" in tres_name else ""
+            raw_idx = dt.get("index")
+            idx_str = "" if raw_idx is None else str(raw_idx)
+            idx_list = parse_idx_spec(idx_str)
+            reason = str(dt.get("reason") or "")
+            uuid = str(dt.get("uuid") or "")
+            for idx in idx_list:
+                drained_indices.add(idx)
+                drained_gpus.append(
+                    {
+                        "index": idx,
+                        "tresName": tres_name,
+                        "gpuType": gpu_type,
+                        "reason": reason,
+                        "uuid": uuid,
+                    }
+                )
+
+        states = [str(s).upper() for s in (raw.get("state") or []) if str(s).strip()]
+        node_unavailable = any(s.rstrip("*+~#$@^!") in _UNAVAILABLE_NODE_STATES for s in states)
+
+        alloc_indices = set(gres_used["indices"])
+        unindexed_alloc = max(0, int(gres_used["total"]) - len(alloc_indices))
+        unavailable_count = min(
+            gres_total["total"],
+            len(alloc_indices | drained_indices) + unindexed_alloc,
+        )
+        if node_unavailable:
+            available_gpus = 0
+            available_gpu_types = {k: 0 for k in gres_total["byType"]}
+        else:
+            available_gpus = max(0, gres_total["total"] - unavailable_count)
+            available_gpu_types = _compute_available_gpu_types(
+                gres_total["byType"],
+                gres_used_str=raw.get("gres_used"),
+                allocated_indices=sorted(alloc_indices),
+                drained_gpus=drained_gpus,
+                available_gpus=available_gpus,
+            )
+
+        features = [str(f) for f in (raw.get("features") or []) if str(f).strip()]
+        active_features = [str(f) for f in (raw.get("active_features") or []) if str(f).strip()]
+        partitions = [str(p) for p in (raw.get("partitions") or []) if str(p).strip()]
+
+        nodes_out.append(
+            {
+                "name": name,
+                "hostname": str(raw.get("hostname") or name),
+                "state": states,
+                "partitions": partitions,
+                "features": features,
+                "activeFeatures": active_features,
+                "cpus": int(unwrap_slurm_number(raw.get("cpus")) or 0),
+                "allocCpus": int(unwrap_slurm_number(raw.get("alloc_cpus")) or 0),
+                "idleCpus": int(unwrap_slurm_number(raw.get("alloc_idle_cpus")) or 0),
+                "realMemoryMb": int(unwrap_slurm_number(raw.get("real_memory")) or 0),
+                "allocMemoryMb": int(unwrap_slurm_number(raw.get("alloc_memory")) or 0),
+                "freeMemoryMb": unwrap_slurm_number(raw.get("free_mem")),
+                "cpuLoad": unwrap_slurm_number(raw.get("cpu_load")),
+                "gres": str(raw.get("gres") or ""),
+                "gresUsed": str(raw.get("gres_used") or ""),
+                "gpusTotal": gres_total["total"],
+                "gpusAllocated": gres_used["total"],
+                "gpuTypes": gres_total["byType"],
+                "availableGpuTypes": available_gpu_types,
+                "allocatedGpuIndices": sorted(alloc_indices),
+                "drainedGpus": drained_gpus,
+                "availableGpus": available_gpus,
+                "reason": str(raw.get("reason") or ""),
+                "version": str(raw.get("version") or ""),
+                "bootTime": unwrap_slurm_number(raw.get("boot_time"), zero_is_none=True),
+                "slurmdStartTime": unwrap_slurm_number(raw.get("slurmd_start_time"), zero_is_none=True),
+                "lastBusy": unwrap_slurm_number(raw.get("last_busy"), zero_is_none=True),
+            }
+        )
+    return nodes_out
+
+
+def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Parse `squeue --json` or `scontrol show job --json` (Slurm 26.11.1 `data_parser/v0.0.46`)."""
+    raw_errors = payload.get("errors") or []
+    raw_jobs = payload.get("jobs") or []
+    if raw_errors and not raw_jobs:
+        msgs = [
+            str(e.get("error") or e.get("description") or e) if isinstance(e, Mapping) else str(e)
+            for e in raw_errors
+        ]
+        raise RuntimeError(f"squeue JSON errors: {'; '.join(msgs)}")
+
+    jobs_out: list[dict[str, Any]] = []
+    for raw in raw_jobs:
+        if not isinstance(raw, Mapping):
+            continue
+        job_id = raw.get("job_id")
+        if job_id is None:
+            continue
+        raw_states = [str(s).upper() for s in (raw.get("job_state") or []) if str(s).strip()]
+        canonical_state = map_slurm_state(raw_states)
+
+        req_gpus, req_gpu_type = _parse_tres_gpu_count(raw.get("tres_req_str"))
+        alloc_gpus, alloc_gpu_type = _parse_tres_gpu_count(raw.get("tres_alloc_str"))
+        if req_gpus == 0 and raw.get("tres_per_node"):
+            parsed_tpn = parse_gres_spec(str(raw.get("tres_per_node")).replace("\\/", "/"))
+            req_gpus = parsed_tpn["total"]
+            if parsed_tpn["byType"]:
+                req_gpu_type = next(iter(parsed_tpn["byType"].keys()))
+
+        nodes_raw = str(raw.get("nodes") or "")
+        if nodes_raw.strip().lower() == "none assigned":
+            nodes_raw = ""
+        node_list = expand_slurm_hostlist(nodes_raw)
+        raw_gres_detail = [str(gd) for gd in (raw.get("gres_detail") or [])]
+
+        alloc_by_node: dict[str, list[int]] = {}
+        alloc_gpu_indices: list[int] = []
+        if node_list and raw_gres_detail:
+            if len(node_list) == 1:
+                merged_idxs: set[int] = set()
+                for gd in raw_gres_detail:
+                    merged_idxs.update(parse_gres_spec(gd)["indices"])
+                alloc_by_node[node_list[0]] = sorted(merged_idxs)
+                alloc_gpu_indices = sorted(merged_idxs)
+            elif len(raw_gres_detail) == len(node_list):
+                for nname, gd in zip(node_list, raw_gres_detail):
+                    idxs = sorted(set(parse_gres_spec(gd)["indices"]))
+                    alloc_by_node[nname] = idxs
+                    alloc_gpu_indices.extend(idxs)
+                alloc_gpu_indices = sorted(set(alloc_gpu_indices))
+            else:
+                for gd in raw_gres_detail:
+                    alloc_gpu_indices.extend(parse_gres_spec(gd)["indices"])
+                alloc_gpu_indices = sorted(set(alloc_gpu_indices))
+        else:
+            for gd in raw_gres_detail:
+                alloc_gpu_indices.extend(parse_gres_spec(gd)["indices"])
+            alloc_gpu_indices = sorted(set(alloc_gpu_indices))
+
+        exit_rc = None
+        exit_obj = raw.get("exit_code")
+        if isinstance(exit_obj, Mapping):
+            exit_rc = unwrap_slurm_number(exit_obj.get("return_code"))
+
+        features_str = str(raw.get("features") or "").strip()
+        req_features, excl_features = _parse_feature_constraints(features_str)
+        raw_comment = raw.get("comment")
+        comment_str = _normalize_comment(raw_comment)
+        extra_str = str(raw.get("extra") or "")
+        parsed_report = _parse_job_report_payload(raw_comment, extra_str)
+
+        state_reason = str(raw.get("state_reason") or "").strip()
+        if state_reason.lower() == "none":
+            state_reason = ""
+
+        cpus_val = int(unwrap_slurm_number(raw.get("cpus")) or unwrap_slurm_number(raw.get("cpus_per_task")) or 0)
+        mem_mb = unwrap_slurm_number(raw.get("memory_per_node"))
+        if not mem_mb:
+            mem_per_cpu = unwrap_slurm_number(raw.get("memory_per_cpu"))
+            if mem_per_cpu and cpus_val > 0:
+                mem_mb = mem_per_cpu * cpus_val
+
+        batch_host_val = str(raw.get("batch_host") or "").strip() or None
+        job_name = str(raw.get("name") or "")
+        job_user = str(raw.get("user_name") or raw.get("user") or "")
+        first_node = batch_host_val or (node_list[0] if node_list else "")
+
+        raw_stdout_exp = str(raw.get("stdout_expanded") or "").replace("\\/", "/").strip()
+        stdout_val = (
+            raw_stdout_exp
+            if raw_stdout_exp
+            else _expand_slurm_path_tokens(
+                str(raw.get("standard_output") or "") or None,
+                job_id=str(job_id),
+                node=first_node,
+                name=job_name,
+                user=job_user,
+            )
+        )
+        raw_stderr_exp = str(raw.get("stderr_expanded") or "").replace("\\/", "/").strip()
+        stderr_val = (
+            raw_stderr_exp
+            if raw_stderr_exp
+            else _expand_slurm_path_tokens(
+                str(raw.get("standard_error") or "") or None,
+                job_id=str(job_id),
+                node=first_node,
+                name=job_name,
+                user=job_user,
+            )
+        )
+
+        jobs_out.append(
+            {
+                "jobId": str(job_id),
+                "name": str(raw.get("name") or ""),
+                "user": str(raw.get("user_name") or raw.get("user") or ""),
+                "account": str(raw.get("account") or ""),
+                "partition": str(raw.get("partition") or ""),
+                "qos": str(raw.get("qos") or ""),
+                "state": canonical_state,
+                "slurmStates": raw_states,
+                "stateReason": state_reason,
+                "stateDescription": str(raw.get("state_description") or ""),
+                "nodes": nodes_raw,
+                "nodeList": node_list,
+                "requiredNodes": str(raw.get("required_nodes") or ""),
+                "excludedNodes": str(raw.get("excluded_nodes") or ""),
+                "batchHost": batch_host_val,
+                "features": features_str,
+                "featureList": req_features,
+                "requiredFeatures": req_features,
+                "excludedFeatures": excl_features,
+                "cpus": cpus_val,
+                "memoryMb": mem_mb,
+                "timeLimitMin": unwrap_slurm_number(raw.get("time_limit"), zero_is_none=True),
+                "gpuCount": alloc_gpus or req_gpus,
+                "gpuType": alloc_gpu_type or req_gpu_type,
+                "allocatedGpuIndices": alloc_gpu_indices,
+                "allocatedGpuIndicesByNode": alloc_by_node,
+                "submitTime": unwrap_slurm_number(raw.get("submit_time"), zero_is_none=True),
+                "eligibleTime": unwrap_slurm_number(raw.get("eligible_time"), zero_is_none=True),
+                "startTime": unwrap_slurm_number(raw.get("start_time"), zero_is_none=True),
+                "endTime": unwrap_slurm_number(raw.get("end_time"), zero_is_none=True),
+                "command": str(raw.get("command") or ""),
+                "submitLine": str(raw.get("submit_line") or ""),
+                "workdir": str(raw.get("current_working_directory") or "").replace("\\/", "/"),
+                "stdout": stdout_val,
+                "stderr": stderr_val,
+                "comment": comment_str,
+                "extra": extra_str,
+                "report": parsed_report,
+                "exitCode": exit_rc,
+            }
+        )
+    return jobs_out
+
+
+def _sum_sacct_tres_gpus(items: Any) -> tuple[int, str | None]:
+    if not isinstance(items, list):
+        return 0, None
+    generic_total = 0
+    typed_totals: dict[str, int] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("type") != "gres":
+            continue
+        name_part = str(item.get("name") or "").strip()
+        if not (name_part == "gpu" or name_part.startswith("gpu:")):
+            continue
+        raw_cnt = unwrap_slurm_number(item.get("count"))
+        if raw_cnt is None or int(raw_cnt) <= 0:
+            continue
+        cnt = int(raw_cnt)
+        if name_part == "gpu":
+            generic_total = max(generic_total, cnt)
+        else:
+            tname = name_part.split(":", 1)[1]
+            typed_totals[tname] = typed_totals.get(tname, 0) + cnt
+    total = generic_total if generic_total > 0 else sum(typed_totals.values())
+    gpu_type = next(iter(typed_totals.keys())) if len(typed_totals) == 1 else (
+        next(iter(typed_totals.keys())) if typed_totals else None
+    )
+    return total, gpu_type
+
+
+def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Parse `sacct --json` (Slurm 26.11.1 `data_parser/v0.0.46`, handling `NO_VAL=4294967294`)."""
+    raw_errors = payload.get("errors") or []
+    raw_jobs = payload.get("jobs") or []
+    if raw_errors and not raw_jobs:
+        msgs = [
+            str(e.get("error") or e.get("description") or e) if isinstance(e, Mapping) else str(e)
+            for e in raw_errors
+        ]
+        raise RuntimeError(f"sacct JSON errors: {'; '.join(msgs)}")
+
+    jobs_out: list[dict[str, Any]] = []
+    for raw in raw_jobs:
+        if not isinstance(raw, Mapping):
+            continue
+        job_id = raw.get("job_id")
+        if job_id is None:
+            continue
+
+        state_obj = raw.get("state") if isinstance(raw.get("state"), Mapping) else {}
+        raw_states = [str(s).upper() for s in (state_obj.get("current") or []) if str(s).strip()]
+        canonical_state = map_slurm_state(raw_states)
+        state_reason = str(state_obj.get("reason") or "").strip()
+        if state_reason.lower() == "none":
+            state_reason = ""
+
+        time_obj = raw.get("time") if isinstance(raw.get("time"), Mapping) else {}
+        req_obj = raw.get("required") if isinstance(raw.get("required"), Mapping) else {}
+        tres_obj = raw.get("tres") if isinstance(raw.get("tres"), Mapping) else {}
+
+        gpu_count, gpu_type = _sum_sacct_tres_gpus(tres_obj.get("allocated"))
+        if gpu_count == 0:
+            gpu_count, gpu_type = _sum_sacct_tres_gpus(tres_obj.get("requested"))
+
+        nodes_str = str(raw.get("nodes") or "").strip()
+        if nodes_str.lower() == "none assigned":
+            nodes_str = ""
+        node_list = expand_slurm_hostlist(nodes_str)
+
+        exit_rc = None
+        exit_obj = raw.get("exit_code")
+        if isinstance(exit_obj, Mapping):
+            exit_rc = unwrap_slurm_number(exit_obj.get("return_code"))
+
+        raw_comment = raw.get("comment")
+        comment_str = _normalize_comment(raw_comment)
+        extra_str = str(raw.get("extra") or "")
+        parsed_report = _parse_job_report_payload(raw_comment, extra_str)
+
+        features_str = str(raw.get("constraints") or "").strip()
+        req_features, excl_features = _parse_feature_constraints(features_str)
+
+        batch_host_val = str(raw.get("batch_host") or "").strip() or (node_list[0] if node_list else None)
+        job_name = str(raw.get("name") or "")
+        job_user = str(raw.get("user") or raw.get("user_name") or "")
+        first_node = batch_host_val or ""
+
+        raw_stdout_exp = str(raw.get("stdout_expanded") or "").replace("\\/", "/").strip()
+        stdout_val = (
+            raw_stdout_exp
+            if raw_stdout_exp
+            else _expand_slurm_path_tokens(
+                str(raw.get("stdout") or raw.get("standard_output") or "") or None,
+                job_id=str(job_id),
+                node=first_node,
+                name=job_name,
+                user=job_user,
+            )
+        )
+        raw_stderr_exp = str(raw.get("stderr_expanded") or "").replace("\\/", "/").strip()
+        stderr_val = (
+            raw_stderr_exp
+            if raw_stderr_exp
+            else _expand_slurm_path_tokens(
+                str(raw.get("stderr") or raw.get("standard_error") or "") or None,
+                job_id=str(job_id),
+                node=first_node,
+                name=job_name,
+                user=job_user,
+            )
+        )
+
+        cpus_val = int(unwrap_slurm_number(req_obj.get("CPUs")) or 0)
+        mem_mb = unwrap_slurm_number(req_obj.get("memory_per_node"))
+        if not mem_mb:
+            mem_per_cpu = unwrap_slurm_number(req_obj.get("memory_per_cpu"))
+            if mem_per_cpu and cpus_val > 0:
+                mem_mb = mem_per_cpu * cpus_val
+
+        jobs_out.append(
+            {
+                "jobId": str(job_id),
+                "name": str(raw.get("name") or ""),
+                "user": str(raw.get("user") or ""),
+                "account": str(raw.get("account") or ""),
+                "partition": str(raw.get("partition") or ""),
+                "qos": str(raw.get("qos") or ""),
+                "state": canonical_state,
+                "slurmStates": raw_states,
+                "stateReason": state_reason,
+                "stateDescription": "",
+                "nodes": nodes_str,
+                "nodeList": node_list,
+                "batchHost": batch_host_val,
+                "features": features_str,
+                "featureList": req_features,
+                "requiredFeatures": req_features,
+                "excludedFeatures": excl_features,
+                "cpus": cpus_val,
+                "memoryMb": mem_mb,
+                "timeLimitMin": unwrap_slurm_number(time_obj.get("limit"), zero_is_none=True),
+                "gpuCount": gpu_count,
+                "gpuType": gpu_type,
+                "submitTime": unwrap_slurm_number(time_obj.get("submission"), zero_is_none=True),
+                "eligibleTime": unwrap_slurm_number(time_obj.get("eligible"), zero_is_none=True),
+                "startTime": unwrap_slurm_number(time_obj.get("start"), zero_is_none=True),
+                "endTime": unwrap_slurm_number(time_obj.get("end"), zero_is_none=True),
+                "elapsedSec": int(unwrap_slurm_number(time_obj.get("elapsed")) or 0),
+                "submitLine": str(raw.get("submit_line") or ""),
+                "workdir": str(raw.get("working_directory") or "").replace("\\/", "/"),
+                "stdout": stdout_val,
+                "stderr": stderr_val,
+                "comment": comment_str,
+                "extra": extra_str,
+                "report": parsed_report,
+                "exitCode": exit_rc,
+            }
+        )
+    return jobs_out
+
+
+def build_constraint_expr(
+    features: Sequence[str],
+    exclude_features: Sequence[str],
+    *,
+    enforce_nvlink: bool = False,
+) -> str:
+    """Build a Slurm `--constraint` expression like `bf16&fp8&nvlink&!v100&!rtx2080ti`."""
+    pos = list(features)
+    if enforce_nvlink and "nvlink" not in pos:
+        pos.append("nvlink")
+    neg = [f"!{f}" for f in exclude_features]
+    parts = [*pos, *neg]
+    return "&".join(parts)
+
+
+def _time_limit_to_sleep_seconds(time_limit: str | None) -> int:
+    """Convert any valid Slurm time limit format into seconds (min 60s).
+
+    Supports:
+    - `MM` (minutes)
+    - `MM:SS` (minutes:seconds)
+    - `HH:MM:SS` (hours:minutes:seconds)
+    - `D-HH` (days-hours)
+    - `D-HH:MM` (days-hours:minutes)
+    - `D-HH:MM:SS` (days-hours:minutes:seconds)
+    """
+    if not time_limit:
+        return 4 * 3600
+    text = str(time_limit).strip()
+    if text.isdigit():
+        return max(60, int(text) * 60)
+    if "-" in text:
+        d_part, rest = text.split("-", 1)
+        days = int(d_part)
+        parts = [int(p) for p in rest.split(":")]
+        if len(parts) == 1:
+            h, m, s = parts[0], 0, 0
+        elif len(parts) == 2:
+            h, m, s = parts[0], parts[1], 0
+        elif len(parts) == 3:
+            h, m, s = parts[0], parts[1], parts[2]
+        else:
+            return 4 * 3600
+        return max(60, days * 86400 + h * 3600 + m * 60 + s)
+
+    parts = [int(p) for p in text.split(":")]
+    if len(parts) == 2:
+        h, m, s = 0, parts[0], parts[1]
+    elif len(parts) == 3:
+        h, m, s = parts[0], parts[1], parts[2]
+    else:
+        return 4 * 3600
+    return max(60, h * 3600 + m * 60 + s)
+
+
+def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None) -> list[str]:
+    """Build a strict, injection-safe `sbatch` argv list (`shell=False`)."""
+    spec.validate()
+    argv = ["sbatch", "--parsable", f"--job-name={spec.name}"]
+    if spec.partition:
+        argv.append(f"--partition={spec.partition}")
+    if spec.nodelist:
+        argv.append(f"--nodelist={','.join(spec.nodelist)}")
+    if spec.exclude_nodes:
+        argv.append(f"--exclude={','.join(spec.exclude_nodes)}")
+    if spec.gpu_count > 0:
+        if spec.gpu_type:
+            argv.append(f"--gres=gpu:{spec.gpu_type}:{spec.gpu_count}")
+        else:
+            argv.append(f"--gres=gpu:{spec.gpu_count}")
+    constraint = build_constraint_expr(
+        spec.features,
+        spec.exclude_features,
+        enforce_nvlink=spec.enforce_nvlink,
+    )
+    if constraint:
+        argv.append(f"--constraint={constraint}")
+    argv.append(f"--cpus-per-task={spec.cpus}")
+    argv.append(f"--mem={spec.mem_mb}M")
+    if spec.time_limit:
+        argv.append(f"--time={spec.time_limit}")
+    if spec.workdir:
+        argv.append(f"--chdir={spec.workdir}")
+    if spec.output_path:
+        argv.append(f"--output={spec.output_path}")
+    elif default_log_dir:
+        argv.append(f"--output={str(default_log_dir).rstrip('/')}/rexp-slurm-%j.out")
+    if spec.error_path:
+        argv.append(f"--error={spec.error_path}")
+    if spec.signal_before_end:
+        argv.append(f"--signal={spec.signal_before_end}")
+    if spec.extra_env:
+        # Pass ONLY variable names on CLI argv; values are injected via subprocess env
+        # so secrets never appear in process args, submit_line, or Slurm command logs.
+        export_keys = ",".join(sorted(spec.extra_env.keys()))
+        argv.append(f"--export=ALL,{export_keys}")
+    argv.append(f"--comment=rexp:{spec.job_kind}")
+
+    if spec.job_kind == "interactive":
+        sleep_sec = _time_limit_to_sleep_seconds(spec.time_limit)
+        wrap_cmd = spec.command or f"sleep {sleep_sec}"
+    else:
+        wrap_cmd = spec.command
+    argv.append(f"--wrap={wrap_cmd}")
+    return argv
+
+
+def _redacted_spec_dict(spec: SubmitJobSpec) -> dict[str, Any]:
+    """Return a JSON-safe spec dict with `extraEnv` secret values stripped."""
+    d = spec.to_dict()
+    raw_env = d.pop("extraEnv", None)
+    if isinstance(raw_env, Mapping) and raw_env:
+        d["extraEnvKeys"] = sorted(str(k) for k in raw_env.keys())
+    else:
+        d["extraEnvKeys"] = []
+    return d
+
+
+def build_drain_gpu_argv(node: str, gpu_index: int, reason: str) -> list[str]:
+    """Build Slurm 26.11 single-GPU Drain command argv (`shell=False`)."""
+    clean_node = validate_slurm_ident(node, label="node")
+    clean_idx = validate_gpu_index(gpu_index)
+    clean_reason = validate_reason(reason)
+    return [
+        "scontrol",
+        "update",
+        "TresName=gres/gpu",
+        f"NodeName={clean_node}",
+        f"Index={clean_idx}",
+        "Action=Drain",
+        f"Reason={clean_reason}",
+    ]
+
+
+def build_resume_gpu_argv(node: str, gpu_index: int) -> list[str]:
+    """Build Slurm 26.11 single-GPU Resume command argv (`shell=False`)."""
+    clean_node = validate_slurm_ident(node, label="node")
+    clean_idx = validate_gpu_index(gpu_index)
+    return [
+        "scontrol",
+        "update",
+        "TresName=gres/gpu",
+        f"NodeName={clean_node}",
+        f"Index={clean_idx}",
+        "Action=Resume",
+    ]
+
+
+def build_interactive_session_info(
+    job_id: str,
+    *,
+    node: str | None = None,
+    workdir: str | None = None,
+    user: str | None = None,
+    time_limit: str | None = None,
+) -> dict[str, Any]:
+    """Build Contract-3 interactive session attachment info (never using synthetic 'local-admin')."""
+    clean_user = str(user).strip() if user else ""
+    if clean_user.lower() == "local-admin":
+        clean_user = ""
+    eff_user = clean_user or resolve_local_os_user()
+    target_dir = workdir or "/scratch"
+    srun_cmd = f"srun --jobid={job_id} --overlap --pty bash -l"
+
+    if not node:
+        return {
+            "jobId": str(job_id),
+            "status": "pending_allocation",
+            "node": None,
+            "sshAlias": None,
+            "user": eff_user,
+            "workdir": target_dir,
+            "timeLimit": time_limit,
+            "sshCommand": None,
+            "srunAttachCommand": srun_cmd,
+            "vscodeUri": None,
+        }
+
+    ssh_target = f"{eff_user}@{node}" if eff_user else node
+    return {
+        "jobId": str(job_id),
+        "status": "ready",
+        "node": node,
+        "sshAlias": node,
+        "user": eff_user,
+        "workdir": target_dir,
+        "timeLimit": time_limit,
+        "sshCommand": f"ssh {ssh_target}",
+        "srunAttachCommand": srun_cmd,
+        "vscodeUri": f"vscode://vscode-remote/ssh-remote+{ssh_target}{target_dir}",
+    }
+
+
+def _extract_sbatch_job_id(stdout: str) -> str:
+    """Scan `sbatch --parsable` stdout bottom-up for the job ID line."""
+    for raw_line in reversed(str(stdout or "").splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _SBATCH_PARSABLE_JOBID_RE.fullmatch(line)
+        if m:
+            return validate_job_id(m.group(1))
+    raise ValueError(f"Could not parse Slurm job_id from sbatch output: {stdout!r}")
+
+
+class SlurmSchedulerPlugin:
+    """Real Slurm 26.11.1 (`data_parser/v0.0.46`) scheduler plugin."""
+
+    id = "slurm"
+    name = "Slurm 26.11 Scheduler"
+    version = "0.2.0"
+    description = "对接 Slurm 26.11.1（支持机器/卡型/精度能力筛选、节点排除、单卡 Drain/Resume 与交互开卡）。"
+    supports_in_memory_logs = False
+
+    def __init__(
+        self,
+        *,
+        timeout_s: float = 15.0,
+        runner: Any = None,
+        log_dir: str | None = None,
+        extra_log_roots: Sequence[str] | None = None,
+        history_days: int = 7,
+        interactive_poll_timeout_s: float = 2.5,
+        interactive_poll_interval_s: float = 0.5,
+    ) -> None:
+        self.timeout_s = max(1.0, float(timeout_s))
+        self._runner = runner
+        self.log_dir = resolve_default_slurm_log_dir(log_dir)
+        self.extra_log_roots: list[str] = [str(r).strip() for r in (extra_log_roots or []) if str(r or "").strip()]
+        self.history_days = max(1, int(history_days))
+        self.interactive_poll_timeout_s = max(0.0, float(interactive_poll_timeout_s))
+        self.interactive_poll_interval_s = max(0.05, float(interactive_poll_interval_s))
+        self.last_history_warning: str | None = None
+
+    def allowed_log_roots(self) -> list[str]:
+        return build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
+
+    def _run(
+        self,
+        argv: list[str],
+        *,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if callable(self._runner):
+            if extra_env:
+                try:
+                    return self._runner(argv, extra_env=dict(extra_env))
+                except TypeError:
+                    return self._runner(argv)
+            return self._runner(argv)
+        run_argv = list(argv)
+        if os.name == "nt" and run_argv:
+            resolved = shutil.which(run_argv[0])
+            if resolved and resolved.lower().endswith((".cmd", ".bat")):
+                run_argv = ["cmd.exe", "/c", resolved, *run_argv[1:]]
+        run_env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            ku = k.upper()
+            if ku in _HUB_SECRET_ENV_EXACT or ku.startswith(_HUB_SECRET_ENV_PREFIXES) or _is_secret_key_name(k):
+                continue
+            run_env[k] = v
+        if extra_env:
+            for k, v in extra_env.items():
+                run_env[str(k)] = str(v)
+        return subprocess.run(
+            run_argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=self.timeout_s,
+            shell=False,
+            env=run_env,
+        )
+
+    def is_available(self) -> bool:
+        if callable(self._runner):
+            return True
+        return all(bool(shutil.which(cmd)) for cmd in ("scontrol", "squeue", "sbatch", "scancel"))
+
+    def status(self) -> dict[str, Any]:
+        if not self.is_available():
+            return {
+                "available": False,
+                "backend": self.id,
+                "reason": "Slurm CLI (scontrol/squeue/sbatch/scancel) is not installed on this host",
+            }
+        try:
+            res = self._run(["scontrol", "show", "node", "--json"])
+            if res.returncode != 0:
+                return {
+                    "available": False,
+                    "backend": self.id,
+                    "reason": (res.stderr or res.stdout or f"scontrol exited {res.returncode}").strip(),
+                }
+            data = json.loads(res.stdout or "{}")
+            raw_errors = data.get("errors") or []
+            if raw_errors and not (data.get("nodes") or []):
+                msgs = [
+                    str(e.get("error") or e.get("description") or e) if isinstance(e, Mapping) else str(e)
+                    for e in raw_errors
+                ]
+                return {"available": False, "backend": self.id, "reason": "; ".join(msgs)}
+            meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
+            slurm_meta = meta.get("slurm") if isinstance(meta.get("slurm"), Mapping) else {}
+            plugin_meta = meta.get("plugin") if isinstance(meta.get("plugin"), Mapping) else {}
+            return {
+                "available": True,
+                "backend": self.id,
+                "release": slurm_meta.get("release", ""),
+                "cluster": slurm_meta.get("cluster", ""),
+                "dataParser": plugin_meta.get("data_parser", ""),
+                "nodeCount": len(data.get("nodes") or []),
+                "logDir": self.log_dir,
+            }
+        except Exception as exc:
+            return {"available": False, "backend": self.id, "reason": str(exc)}
+
+    def list_nodes(self) -> list[dict[str, Any]]:
+        if not self.is_available():
+            return []
+        res = self._run(["scontrol", "show", "node", "--json"])
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scontrol exited {res.returncode}").strip())
+        return parse_scontrol_nodes_json(json.loads(res.stdout or "{}"))
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        if not self.is_available():
+            return []
+        res = self._run(["squeue", "--json"])
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"squeue exited {res.returncode}").strip())
+        return parse_squeue_json(json.loads(res.stdout or "{}"))
+
+    def get_job_detail(self, job_id: str) -> dict[str, Any] | None:
+        """Query live job details via `squeue -j <id> --json` or `scontrol show job <id> --json`."""
+        clean_id = validate_job_id(job_id)
+        if not self.is_available():
+            return None
+        for argv in (
+            ["squeue", "-j", clean_id, "--json"],
+            ["scontrol", "show", "job", clean_id, "--json"],
+        ):
+            try:
+                res = self._run(argv)
+                if res.returncode == 0 and (res.stdout or "").strip():
+                    jobs = parse_squeue_json(json.loads(res.stdout))
+                    if jobs:
+                        return jobs[0]
+            except Exception:
+                continue
+        return None
+
+    def get_sacct_job(self, job_id: str) -> dict[str, Any] | None:
+        """Query a specific job from `sacct -a -X -j <id> --json`."""
+        clean_id = validate_job_id(job_id)
+        if not self.is_available():
+            return None
+        if not callable(self._runner) and not shutil.which("sacct"):
+            return None
+        try:
+            res = self._run(["sacct", "-a", "-X", "-j", clean_id, "--json"])
+            if res.returncode == 0 and (res.stdout or "").strip():
+                jobs = parse_sacct_json(json.loads(res.stdout))
+                if jobs:
+                    return jobs[0]
+        except Exception:
+            pass
+        return None
+
+    def read_job_logs(
+        self,
+        job_id: str,
+        *,
+        lines: int = 200,
+        stream: str = "stdout",
+    ) -> dict[str, Any]:
+        """Read bounded local tail logs for a Slurm job (direct scheduler helper)."""
+        clean_id = validate_job_id(job_id)
+        eff_lines = max(1, min(2000, int(lines)))
+        eff_stream = str(stream or "stdout").strip().lower()
+        if eff_stream not in ("stdout", "stderr"):
+            raise ValueError("stream must be 'stdout' or 'stderr'")
+        detail = self.get_job_detail(clean_id) or self.get_sacct_job(clean_id)
+        target_path = None
+        target_node = None
+        if detail:
+            target_path = detail.get(eff_stream) or (detail.get("stdout") if eff_stream == "stderr" else None)
+            nlist = detail.get("nodeList") or []
+            target_node = detail.get("batchHost") or (nlist[0] if nlist else None)
+            target_path = _expand_slurm_path_tokens(
+                target_path,
+                job_id=clean_id,
+                node=str(target_node or ""),
+                name=str(detail.get("name") or ""),
+                user=str(detail.get("user") or ""),
+            )
+        if not target_path:
+            ext = "err" if eff_stream == "stderr" else "out"
+            base = self.log_dir if self.log_dir == "/" else self.log_dir.rstrip("/")
+            target_path = f"{base}/rexp-slurm-{clean_id}.{ext}" if base != "/" else f"/rexp-slurm-{clean_id}.{ext}"
+        allowed_roots = self.allowed_log_roots()
+        if not is_safe_local_log_path(target_path, allowed_roots=allowed_roots):
+            raise PermissionError(f"Refused to read log path outside allowed roots: {target_path}")
+        p = Path(target_path)
+        if p.is_file():
+            content, count, truncated = read_local_log_tail(target_path, eff_lines)
+            return {
+                "ok": True,
+                "jobId": clean_id,
+                "stream": eff_stream,
+                "path": target_path,
+                "node": target_node,
+                "lines": count,
+                "truncated": truncated,
+                "content": content,
+                "warning": None,
+            }
+        return {
+            "ok": True,
+            "jobId": clean_id,
+            "stream": eff_stream,
+            "path": target_path,
+            "node": target_node,
+            "lines": 0,
+            "truncated": False,
+            "content": "",
+            "warning": f"Log file not found locally at {target_path}",
+        }
+
+    def job_history(self, limit: int = 50, *, days: int | None = None) -> list[dict[str, Any]]:
+        self.last_history_warning = None
+        if not self.is_available():
+            self.last_history_warning = "Slurm CLI is not available"
+            return []
+        if not callable(self._runner) and not shutil.which("sacct"):
+            self.last_history_warning = "sacct command is not installed"
+            return []
+        eff_days = max(1, int(days if days is not None else self.history_days))
+        try:
+            res = self._run(["sacct", "-a", "-X", "-S", f"now-{eff_days}days", "--json"])
+            if res.returncode != 0:
+                self.last_history_warning = (res.stderr or res.stdout or f"sacct exited {res.returncode}").strip()
+                return []
+            jobs = parse_sacct_json(json.loads(res.stdout or "{}"))
+        except Exception as exc:
+            self.last_history_warning = str(exc)
+            return []
+        jobs.sort(key=lambda j: j.get("submitTime") or 0, reverse=True)
+        return jobs[: max(1, int(limit))]
+
+    def _poll_allocated_job(self, job_id: str) -> dict[str, Any] | None:
+        if self.interactive_poll_timeout_s <= 0:
+            return self.get_job_detail(job_id)
+        deadline = time.monotonic() + self.interactive_poll_timeout_s
+        last_seen: dict[str, Any] | None = None
+        while True:
+            detail = self.get_job_detail(job_id)
+            if detail:
+                last_seen = detail
+                node_list = detail.get("nodeList") or []
+                if detail.get("batchHost") or node_list:
+                    return detail
+            if time.monotonic() >= deadline:
+                return last_seen
+            time.sleep(min(self.interactive_poll_interval_s, max(0.01, deadline - time.monotonic())))
+
+    def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
+        argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
+        allowed_roots = self.allowed_log_roots()
+        if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
+            raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
+        if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
+            raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (sbatch) is not available on this host")
+        res = self._run(argv, extra_env=spec.extra_env)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"sbatch exited {res.returncode}").strip())
+        job_id = _extract_sbatch_job_id(res.stdout or "")
+
+        out_template = spec.output_path or f"{self.log_dir.rstrip('/')}/rexp-slurm-%j.out"
+        resolved_stdout = out_template.replace("%j", job_id).replace("%J", job_id)
+        resolved_stderr = (
+            spec.error_path.replace("%j", job_id).replace("%J", job_id) if spec.error_path else None
+        )
+
+        job_state = "queued"
+        assigned_node: str | None = None
+        details: dict[str, Any] = {
+            "argv": argv,
+            "spec": _redacted_spec_dict(spec),
+            "stdout": resolved_stdout,
+            "stderr": resolved_stderr,
+        }
+        extra_top: dict[str, Any] = {}
+
+        if spec.job_kind == "interactive":
+            polled = self._poll_allocated_job(job_id)
+            if polled:
+                job_state = polled.get("state") or "queued"
+                node_list = polled.get("nodeList") or []
+                assigned_node = polled.get("batchHost") or (node_list[0] if node_list else None)
+                if polled.get("stdout"):
+                    resolved_stdout = polled["stdout"]
+                    details["stdout"] = resolved_stdout
+                if polled.get("stderr"):
+                    resolved_stderr = polled["stderr"]
+                    details["stderr"] = resolved_stderr
+            details["assignedNode"] = assigned_node
+            session_info = build_interactive_session_info(
+                job_id,
+                node=assigned_node,
+                workdir=spec.workdir,
+                user=spec.user,
+                time_limit=spec.time_limit,
+            )
+            details["interactive"] = session_info
+            extra_top.update(session_info)
+
+        return ok_envelope(
+            job_id=job_id,
+            state=job_state,
+            message=f"Submitted Slurm {spec.job_kind} job {job_id}",
+            next_action="GET /api/plugins/jobs/list",
+            details=details,
+            **extra_top,
+        )
+
+    def create_interactive(self, spec: SubmitJobSpec) -> dict[str, Any]:
+        spec.job_kind = "interactive"
+        return self.submit_job(spec)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        clean_id = validate_job_id(job_id)
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scancel) is not available on this host")
+        argv = ["scancel", clean_id]
+        res = self._run(argv)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scancel exited {res.returncode}").strip())
+        return ok_envelope(
+            job_id=clean_id,
+            state="cancelling",
+            message=f"Cancelled Slurm job {clean_id}",
+            details={"argv": argv},
+        )
+
+    def drain_gpu(self, node: str, gpu_index: int, reason: str) -> dict[str, Any]:
+        argv = build_drain_gpu_argv(node, gpu_index, reason)
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
+        res = self._run(argv)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scontrol drain exited {res.returncode}").strip())
+        return ok_envelope(
+            message=f"Drained GPU {gpu_index} on {node}",
+            details={"node": node, "gpuIndex": gpu_index, "reason": reason, "argv": argv},
+        )
+
+    def resume_gpu(self, node: str, gpu_index: int) -> dict[str, Any]:
+        argv = build_resume_gpu_argv(node, gpu_index)
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
+        res = self._run(argv)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scontrol resume exited {res.returncode}").strip())
+        return ok_envelope(
+            message=f"Resumed GPU {gpu_index} on {node}",
+            details={"node": node, "gpuIndex": gpu_index, "argv": argv},
+        )
+
+
+class MockSlurmSchedulerPlugin:
+    """In-memory Slurm 26.11 simulator for CI Playwright visual QA & offline UI dev."""
+
+    id = "slurm"
+    name = "Mock Slurm 26.11 Scheduler"
+    version = "0.2.0"
+    description = "内存级 Slurm 26.11 模拟器（支持选卡、精度约束、单卡 Drain/Resume、历史作业与交互开卡）。"
+    supports_in_memory_logs = True
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._next_job_id = 105
+        self.log_dir = "/scratch"
+        self.extra_log_roots: list[str] = []
+        self.last_history_warning: str | None = None
+        now = int(time.time())
+        self._nodes: dict[str, dict[str, Any]] = {
+            "node-flagship": {
+                "name": "node-flagship",
+                "hostname": "flagship-a",
+                "state": ["MIXED"],
+                "partitions": ["zone-a"],
+                "features": ["fp16", "bf16", "fp8", "fp4", "vram32g", "rtx5090", "rtx4090", "zone-a"],
+                "activeFeatures": ["fp16", "bf16", "fp8", "fp4", "vram32g", "rtx5090", "rtx4090", "zone-a"],
+                "cpus": 64,
+                "allocCpus": 16,
+                "idleCpus": 48,
+                "realMemoryMb": 512000,
+                "allocMemoryMb": 96000,
+                "freeMemoryMb": 410000,
+                "cpuLoad": 240,
+                "gres": "gpu:rtx4090:2(S:0),gpu:rtx5090:2(S:1)",
+                "gresUsed": "gpu:rtx4090:1(IDX:0),gpu:rtx5090:1(IDX:2)",
+                "gpusTotal": 4,
+                "gpusAllocated": 2,
+                "gpuTypes": {"rtx4090": 2, "rtx5090": 2},
+                "availableGpuTypes": {"rtx4090": 1, "rtx5090": 1},
+                "allocatedGpuIndices": [0, 2],
+                "drainedGpus": [],
+                "availableGpus": 2,
+                "reason": "",
+                "version": "26.11.1",
+            },
+            "node-main": {
+                "name": "node-main",
+                "hostname": "main-gpu8",
+                "state": ["MIXED", "DEGRADED"],
+                "partitions": ["zone-a"],
+                "features": ["fp16", "bf16", "nvlink", "vram24g", "rtx3090", "zone-a"],
+                "activeFeatures": ["fp16", "bf16", "nvlink", "vram24g", "rtx3090", "zone-a"],
+                "cpus": 128,
+                "allocCpus": 32,
+                "idleCpus": 96,
+                "realMemoryMb": 512000,
+                "allocMemoryMb": 128000,
+                "freeMemoryMb": 380000,
+                "cpuLoad": 410,
+                "gres": "gpu:rtx3090:8(S:0-1)",
+                "gresUsed": "gpu:rtx3090:4(IDX:0-3)",
+                "gpusTotal": 8,
+                "gpusAllocated": 4,
+                "gpuTypes": {"rtx3090": 8},
+                "availableGpuTypes": {"rtx3090": 3},
+                "allocatedGpuIndices": [0, 1, 2, 3],
+                "drainedGpus": [
+                    {
+                        "index": 5,
+                        "tresName": "gres/gpu:rtx3090",
+                        "gpuType": "rtx3090",
+                        "reason": "external_process:alice_pid18204",
+                        "uuid": "",
+                    }
+                ],
+                "availableGpus": 3,
+                "reason": "",
+                "version": "26.11.1",
+            },
+            "node-mixed-a": {
+                "name": "node-mixed-a",
+                "hostname": "mixed-4080s",
+                "state": ["IDLE", "DEGRADED"],
+                "partitions": ["zone-a"],
+                "features": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
+                "activeFeatures": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
+                "cpus": 32,
+                "allocCpus": 0,
+                "idleCpus": 32,
+                "realMemoryMb": 480000,
+                "allocMemoryMb": 0,
+                "freeMemoryMb": 201084,
+                "cpuLoad": 138,
+                "gres": "gpu:rtx4080s:1(S:0)",
+                "gresUsed": "gpu:rtx4080s:0(IDX:N/A)",
+                "gpusTotal": 1,
+                "gpusAllocated": 0,
+                "gpuTypes": {"rtx4080s": 1},
+                "availableGpuTypes": {"rtx4080s": 0},
+                "allocatedGpuIndices": [],
+                "drainedGpus": [
+                    {
+                        "index": 0,
+                        "tresName": "gres/gpu:rtx4080s",
+                        "gpuType": "rtx4080s",
+                        "reason": "external_process:researcher_pid13138",
+                        "uuid": "",
+                    }
+                ],
+                "availableGpus": 0,
+                "reason": "",
+                "version": "26.11.1",
+            },
+            "node-win-b": {
+                "name": "node-win-b",
+                "hostname": "win11-ws",
+                "state": ["IDLE"],
+                "partitions": ["zone-b"],
+                "features": ["fp16", "bf16", "vram24g", "rtx3090", "zone-b"],
+                "activeFeatures": ["fp16", "bf16", "vram24g", "rtx3090", "zone-b"],
+                "cpus": 24,
+                "allocCpus": 0,
+                "idleCpus": 24,
+                "realMemoryMb": 65536,
+                "allocMemoryMb": 0,
+                "freeMemoryMb": 49152,
+                "cpuLoad": 18,
+                "gres": "gpu:rtx3090:1(S:0)",
+                "gresUsed": "gpu:rtx3090:0(IDX:N/A)",
+                "gpusTotal": 1,
+                "gpusAllocated": 0,
+                "gpuTypes": {"rtx3090": 1},
+                "availableGpuTypes": {"rtx3090": 1},
+                "allocatedGpuIndices": [],
+                "drainedGpus": [],
+                "availableGpus": 1,
+                "reason": "",
+                "version": "26.11.1",
+            },
+        }
+        self._jobs: dict[str, dict[str, Any]] = {
+            "101": {
+                "jobId": "101",
+                "name": "qwen3-sft-bf16",
+                "user": "alice",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "running",
+                "slurmStates": ["RUNNING"],
+                "stateReason": "",
+                "stateDescription": "",
+                "nodes": "node-main",
+                "nodeList": ["node-main"],
+                "requiredNodes": "node-main",
+                "excludedNodes": "",
+                "batchHost": "node-main",
+                "features": "bf16&nvlink",
+                "featureList": ["bf16", "nvlink"],
+                "requiredFeatures": ["bf16", "nvlink"],
+                "excludedFeatures": [],
+                "cpus": 16,
+                "memoryMb": 65536,
+                "timeLimitMin": 720,
+                "gpuCount": 4,
+                "gpuType": "rtx3090",
+                "allocatedGpuIndices": [0, 1, 2, 3],
+                "allocatedGpuIndicesByNode": {"node-main": [0, 1, 2, 3]},
+                "submitTime": now - 3600,
+                "eligibleTime": now - 3600,
+                "startTime": now - 3590,
+                "endTime": None,
+                "command": "torchrun --nproc_per_node=4 train.py",
+                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx3090:4 --constraint=bf16&nvlink",
+                "workdir": "/srv/rexp/projects/qwen3",
+                "stdout": "/scratch/rexp-slurm-101.out",
+                "stderr": None,
+                "comment": "rexp:command",
+                "exitCode": None,
+            },
+            "102": {
+                "jobId": "102",
+                "name": "fp8-eval-5090",
+                "user": "bob",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "running",
+                "slurmStates": ["RUNNING"],
+                "stateReason": "",
+                "stateDescription": "",
+                "nodes": "node-flagship",
+                "nodeList": ["node-flagship"],
+                "requiredNodes": "",
+                "excludedNodes": "",
+                "batchHost": "node-flagship",
+                "features": "bf16&fp8",
+                "featureList": ["bf16", "fp8"],
+                "requiredFeatures": ["bf16", "fp8"],
+                "excludedFeatures": [],
+                "cpus": 8,
+                "memoryMb": 32768,
+                "timeLimitMin": 180,
+                "gpuCount": 1,
+                "gpuType": "rtx5090",
+                "allocatedGpuIndices": [2],
+                "allocatedGpuIndicesByNode": {"node-flagship": [2]},
+                "submitTime": now - 2400,
+                "eligibleTime": now - 2400,
+                "startTime": now - 2395,
+                "endTime": None,
+                "command": "python eval_fp8.py",
+                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx5090:1 --constraint=bf16&fp8",
+                "workdir": "/srv/rexp/projects/fp8-eval",
+                "stdout": "/scratch/rexp-slurm-102.out",
+                "stderr": None,
+                "comment": "rexp:command",
+                "exitCode": None,
+            },
+            "104": {
+                "jobId": "104",
+                "name": "sft-eval-4090",
+                "user": "bob",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "running",
+                "slurmStates": ["RUNNING"],
+                "stateReason": "",
+                "stateDescription": "",
+                "nodes": "node-flagship",
+                "nodeList": ["node-flagship"],
+                "requiredNodes": "",
+                "excludedNodes": "",
+                "batchHost": "node-flagship",
+                "features": "bf16&fp8",
+                "featureList": ["bf16", "fp8"],
+                "requiredFeatures": ["bf16", "fp8"],
+                "excludedFeatures": [],
+                "cpus": 8,
+                "memoryMb": 32768,
+                "timeLimitMin": 180,
+                "gpuCount": 1,
+                "gpuType": "rtx4090",
+                "allocatedGpuIndices": [0],
+                "allocatedGpuIndicesByNode": {"node-flagship": [0]},
+                "submitTime": now - 2400,
+                "eligibleTime": now - 2400,
+                "startTime": now - 2395,
+                "endTime": None,
+                "command": "python eval_4090.py",
+                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx4090:1 --constraint=bf16&fp8",
+                "workdir": "/srv/rexp/projects/sft-eval",
+                "stdout": "/scratch/rexp-slurm-104.out",
+                "stderr": None,
+                "comment": "rexp:command",
+                "exitCode": None,
+            },
+            "103": {
+                "jobId": "103",
+                "name": "waiting-4080s",
+                "user": "carol",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "queued",
+                "slurmStates": ["PENDING"],
+                "stateReason": "Resources",
+                "stateDescription": "Waiting for GPU on node-mixed-a (currently drained)",
+                "nodes": "",
+                "nodeList": [],
+                "requiredNodes": "node-mixed-a",
+                "excludedNodes": "",
+                "batchHost": None,
+                "features": "bf16",
+                "featureList": ["bf16"],
+                "requiredFeatures": ["bf16"],
+                "excludedFeatures": [],
+                "cpus": 4,
+                "memoryMb": 8192,
+                "timeLimitMin": 60,
+                "gpuCount": 1,
+                "gpuType": "rtx4080s",
+                "allocatedGpuIndices": [],
+                "allocatedGpuIndicesByNode": {},
+                "submitTime": now - 300,
+                "eligibleTime": now - 300,
+                "startTime": None,
+                "endTime": None,
+                "command": "python bench.py",
+                "submitLine": "sbatch --partition=zone-a --nodelist=node-mixed-a --gres=gpu:rtx4080s:1 --constraint=bf16",
+                "workdir": "/srv/rexp/projects/bench",
+                "stdout": "/scratch/rexp-slurm-103.out",
+                "stderr": None,
+                "comment": "rexp:command",
+                "exitCode": None,
+            },
+        }
+        self._history: list[dict[str, Any]] = [
+            {
+                "jobId": "100",
+                "name": "smoke-bf16",
+                "user": "alice",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "completed",
+                "slurmStates": ["COMPLETED"],
+                "stateReason": "",
+                "stateDescription": "",
+                "nodes": "node-mixed-a",
+                "nodeList": ["node-mixed-a"],
+                "batchHost": "node-mixed-a",
+                "features": "bf16",
+                "featureList": ["bf16"],
+                "requiredFeatures": ["bf16"],
+                "excludedFeatures": [],
+                "cpus": 2,
+                "memoryMb": 512,
+                "timeLimitMin": 10,
+                "gpuCount": 0,
+                "gpuType": None,
+                "submitTime": now - 7200,
+                "eligibleTime": now - 7200,
+                "startTime": now - 7198,
+                "endTime": now - 7190,
+                "elapsedSec": 8,
+                "submitLine": "srun --partition=zone-a --constraint=bf16 --cpus-per-task=2 --mem=512M",
+                "workdir": "/srv/rexp/projects/smoke",
+                "stdout": "/scratch/rexp-slurm-100.out",
+                "stderr": None,
+                "comment": "rexp:command",
+                "exitCode": 0,
+            }
+        ]
+        self._logs: dict[str, str] = {
+            "101": "[step 1200] epoch 3/5 loss=1.284 lr=2e-5 tokens/s=18400\n[step 1250] epoch 3/5 loss=1.261 lr=2e-5 tokens/s=18520\n",
+            "102": "[eval] 340/1000 samples · fp8 acc=0.712 (bf16 delta=-0.004)\n",
+            "104": "[eval] 4090 sft checkpoint eval running...\n",
+            "100": "smoke-bf16 ok · exit 0\n",
+        }
+
+    def is_available(self) -> bool:
+        return True
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "available": True,
+                "backend": "slurm-mock",
+                "release": "26.11.1-mock",
+                "cluster": "rexp-lab-mock",
+                "dataParser": "data_parser/v0.0.46",
+                "nodeCount": len(self._nodes),
+                "activeJobs": len(self._jobs),
+                "logDir": self.log_dir,
+            }
+
+    def list_nodes(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [json.loads(json.dumps(n)) for n in self._nodes.values()]
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [json.loads(json.dumps(j)) for j in self._jobs.values()]
+
+    def job_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            return [json.loads(json.dumps(j)) for j in self._history[: max(1, int(limit))]]
+
+    def read_job_logs(self, job_id: str, *, lines: int = 200, stream: str = "stdout") -> dict[str, Any]:
+        clean_id = validate_job_id(job_id)
+        with self._lock:
+            job = self._jobs.get(clean_id) or next((h for h in self._history if h["jobId"] == clean_id), None)
+            raw_text = self._logs.get(clean_id, "")
+            if stream == "stderr":
+                raw_text = ""
+            all_lines = raw_text.splitlines()
+            clipped = all_lines[-max(1, int(lines)):]
+            return {
+                "ok": True,
+                "jobId": clean_id,
+                "stream": stream,
+                "path": (job.get("stderr") if stream == "stderr" else job.get("stdout")) if job else f"{self.log_dir}/rexp-slurm-{clean_id}.out",
+                "node": (job.get("batchHost") or (job.get("nodeList") or [None])[0]) if job else None,
+                "lines": len(clipped),
+                "truncated": len(all_lines) > len(clipped),
+                "content": "\n".join(clipped),
+                "warning": None if (job or raw_text) else f"No mock log output for job {clean_id}",
+            }
+
+    def _recompute_node_capacity_locked(self, node: dict[str, Any]) -> None:
+        alloc = sorted(set(int(i) for i in node.get("allocatedGpuIndices") or []))
+        drained = [int(d["index"]) for d in node.get("drainedGpus") or [] if "index" in d]
+        node["allocatedGpuIndices"] = alloc
+        node["gpusAllocated"] = len(alloc)
+        unavail = len(set(alloc) | set(drained))
+        node["availableGpus"] = max(0, int(node["gpusTotal"]) - unavail)
+        # Reconstruct gresUsed from allocatedGpuIndices
+        by_type_idxs: dict[str, list[int]] = {}
+        for idx in alloc:
+            gt = _gpu_type_for_index(node["gpuTypes"], idx)
+            by_type_idxs.setdefault(gt, []).append(idx)
+        if by_type_idxs:
+            node["gresUsed"] = ",".join(
+                f"gpu:{gt}:{len(idxs)}(IDX:{','.join(str(x) for x in sorted(idxs))})"
+                for gt, idxs in by_type_idxs.items()
+            )
+        else:
+            first_gt = next(iter(node["gpuTypes"].keys()), "generic")
+            node["gresUsed"] = f"gpu:{first_gt}:0(IDX:N/A)"
+        node["availableGpuTypes"] = _compute_available_gpu_types(
+            node["gpuTypes"],
+            gres_used_str=node["gresUsed"],
+            allocated_indices=alloc,
+            drained_gpus=node.get("drainedGpus") or [],
+            available_gpus=node["availableGpus"],
+        )
+
+    def _allocate_gpus_on_node_locked(self, node: dict[str, Any], gpu_count: int, gpu_type: str | None) -> list[int]:
+        if gpu_count <= 0:
+            return []
+        busy = set(int(i) for i in node.get("allocatedGpuIndices") or []) | {
+            int(d["index"]) for d in node.get("drainedGpus") or [] if "index" in d
+        }
+        picked: list[int] = []
+        offset = 0
+        for gtype, cnt in node["gpuTypes"].items():
+            for idx in range(offset, offset + int(cnt)):
+                if idx in busy:
+                    continue
+                if gpu_type and gtype != gpu_type:
+                    continue
+                picked.append(idx)
+                if len(picked) == gpu_count:
+                    return picked
+            offset += int(cnt)
+        return []
+
+    def _match_candidate_node(self, spec: SubmitJobSpec) -> str | None:
+        required_features = set(spec.features)
+        if spec.enforce_nvlink:
+            required_features.add("nvlink")
+        excluded_features = set(spec.exclude_features)
+
+        for name, node in self._nodes.items():
+            if spec.partition and spec.partition not in node["partitions"]:
+                continue
+            if spec.nodelist and name not in spec.nodelist:
+                continue
+            if name in spec.exclude_nodes:
+                continue
+            n_feats = set(node["features"])
+            if not required_features.issubset(n_feats):
+                continue
+            if excluded_features & n_feats:
+                continue
+            if spec.gpu_count > 0:
+                if spec.gpu_type:
+                    if spec.gpu_type not in node["gpuTypes"]:
+                        continue
+                    avail_for_type = int((node.get("availableGpuTypes") or {}).get(spec.gpu_type, 0))
+                    if avail_for_type < spec.gpu_count:
+                        continue
+                elif node["availableGpus"] < spec.gpu_count:
+                    continue
+            return name
+        return None
+
+    def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
+        argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
+        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
+        if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
+            raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
+        if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
+            raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
+        with self._lock:
+            job_id = str(self._next_job_id)
+            self._next_job_id += 1
+            now = int(time.time())
+            matched_node = self._match_candidate_node(spec)
+            allocated_indices: list[int] = []
+            if matched_node and spec.gpu_count > 0:
+                allocated_indices = self._allocate_gpus_on_node_locked(
+                    self._nodes[matched_node], spec.gpu_count, spec.gpu_type
+                )
+                if len(allocated_indices) == spec.gpu_count:
+                    self._nodes[matched_node]["allocatedGpuIndices"].extend(allocated_indices)
+                    self._recompute_node_capacity_locked(self._nodes[matched_node])
+                else:
+                    matched_node = None
+                    allocated_indices = []
+            state = "running" if matched_node else "queued"
+            slurm_states = ["RUNNING"] if matched_node else ["PENDING"]
+            constraint = build_constraint_expr(
+                spec.features,
+                spec.exclude_features,
+                enforce_nvlink=spec.enforce_nvlink,
+            )
+            stdout_path = (spec.output_path or f"{self.log_dir}/rexp-slurm-%j.out").replace("%j", job_id)
+            eff_user = spec.user if (spec.user and spec.user != "local-admin") else (resolve_local_os_user() or "researcher")
+            record = {
+                "jobId": job_id,
+                "name": spec.name,
+                "user": eff_user,
+                "account": "lab",
+                "partition": spec.partition or "zone-a",
+                "qos": "normal",
+                "state": state,
+                "slurmStates": slurm_states,
+                "stateReason": "" if matched_node else "Resources",
+                "stateDescription": "",
+                "nodes": matched_node or "",
+                "nodeList": [matched_node] if matched_node else [],
+                "requiredNodes": ",".join(spec.nodelist),
+                "excludedNodes": ",".join(spec.exclude_nodes),
+                "batchHost": matched_node,
+                "features": constraint,
+                "featureList": list(spec.features),
+                "requiredFeatures": list(spec.features),
+                "excludedFeatures": list(spec.exclude_features),
+                "cpus": spec.cpus,
+                "memoryMb": spec.mem_mb,
+                "timeLimitMin": _time_limit_to_sleep_seconds(spec.time_limit) // 60 if spec.time_limit else 240,
+                "gpuCount": spec.gpu_count,
+                "gpuType": spec.gpu_type,
+                "allocatedGpuIndices": allocated_indices,
+                "allocatedGpuIndicesByNode": {matched_node: allocated_indices} if (matched_node and allocated_indices) else {},
+                "submitTime": now,
+                "eligibleTime": now,
+                "startTime": now if matched_node else None,
+                "endTime": None,
+                "command": spec.command or "sleep 14400",
+                "submitLine": " ".join(argv),
+                "workdir": spec.workdir or "/scratch",
+                "stdout": stdout_path,
+                "stderr": spec.error_path.replace("%j", job_id) if spec.error_path else None,
+                "comment": f"rexp:{spec.job_kind}",
+                "exitCode": None,
+            }
+            self._jobs[job_id] = record
+            self._logs[job_id] = f"[mock-slurm] started job {job_id} ({spec.name}) on {matched_node or 'queue'}\n"
+            details: dict[str, Any] = {
+                "argv": argv,
+                "spec": _redacted_spec_dict(spec),
+                "assignedNode": matched_node,
+                "stdout": stdout_path,
+                "stderr": record["stderr"],
+            }
+            extra_top: dict[str, Any] = {}
+            if spec.job_kind == "interactive":
+                session_info = build_interactive_session_info(
+                    job_id,
+                    node=matched_node,
+                    workdir=spec.workdir,
+                    user=spec.user,
+                    time_limit=spec.time_limit,
+                )
+                details["interactive"] = session_info
+                extra_top.update(session_info)
+            return ok_envelope(
+                job_id=job_id,
+                state=state,
+                message=f"Submitted mock Slurm {spec.job_kind} job {job_id}",
+                next_action="GET /api/plugins/jobs/list",
+                details=details,
+                **extra_top,
+            )
+
+    def create_interactive(self, spec: SubmitJobSpec) -> dict[str, Any]:
+        spec.job_kind = "interactive"
+        return self.submit_job(spec)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        clean_id = validate_job_id(job_id)
+        with self._lock:
+            job = self._jobs.pop(clean_id, None)
+            if job is None:
+                raise KeyError(f"Job not found: {clean_id}")
+            node_name = job.get("batchHost") or job.get("nodes")
+            if node_name and node_name in self._nodes and job.get("allocatedGpuIndices"):
+                n = self._nodes[node_name]
+                released = set(int(i) for i in job["allocatedGpuIndices"])
+                n["allocatedGpuIndices"] = [i for i in n["allocatedGpuIndices"] if i not in released]
+                self._recompute_node_capacity_locked(n)
+            job["state"] = "cancelled"
+            job["slurmStates"] = ["CANCELLED"]
+            job["endTime"] = int(time.time())
+            self._history.insert(0, job)
+            return ok_envelope(
+                job_id=clean_id,
+                state="cancelled",
+                message=f"Cancelled mock Slurm job {clean_id}",
+            )
+
+    def drain_gpu(self, node: str, gpu_index: int, reason: str) -> dict[str, Any]:
+        argv = build_drain_gpu_argv(node, gpu_index, reason)
+        with self._lock:
+            n = self._nodes.get(node)
+            if n is None:
+                raise KeyError(f"Slurm node not found: {node}")
+            gpus_total = int(n.get("gpusTotal") or 0)
+            if not (0 <= gpu_index < gpus_total):
+                raise ValueError(f"GPU index {gpu_index} out of range for {node} (gpusTotal={gpus_total})")
+            drained = [d for d in n["drainedGpus"] if int(d["index"]) != gpu_index]
+            gpu_type = _gpu_type_for_index(n["gpuTypes"], gpu_index)
+            drained.append(
+                {
+                    "index": gpu_index,
+                    "tresName": f"gres/gpu:{gpu_type}",
+                    "gpuType": gpu_type,
+                    "reason": reason,
+                    "uuid": "",
+                }
+            )
+            n["drainedGpus"] = drained
+            if "DEGRADED" not in n["state"]:
+                n["state"].append("DEGRADED")
+            self._recompute_node_capacity_locked(n)
+            return ok_envelope(
+                message=f"Drained GPU {gpu_index} on {node}",
+                details={"node": node, "gpuIndex": gpu_index, "reason": reason, "argv": argv},
+            )
+
+    def resume_gpu(self, node: str, gpu_index: int) -> dict[str, Any]:
+        argv = build_resume_gpu_argv(node, gpu_index)
+        with self._lock:
+            n = self._nodes.get(node)
+            if n is None:
+                raise KeyError(f"Slurm node not found: {node}")
+            gpus_total = int(n.get("gpusTotal") or 0)
+            if not (0 <= gpu_index < gpus_total):
+                raise ValueError(f"GPU index {gpu_index} out of range for {node} (gpusTotal={gpus_total})")
+            n["drainedGpus"] = [d for d in n["drainedGpus"] if int(d["index"]) != gpu_index]
+            if not n["drainedGpus"] and "DEGRADED" in n["state"]:
+                n["state"].remove("DEGRADED")
+            self._recompute_node_capacity_locked(n)
+            return ok_envelope(
+                message=f"Resumed GPU {gpu_index} on {node}",
+                details={"node": node, "gpuIndex": gpu_index, "argv": argv},
+            )

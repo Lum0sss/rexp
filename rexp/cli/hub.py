@@ -39,13 +39,38 @@ def serve(
     hub_dir: str = typer.Option(None, "--dir"),
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8800, "--port"),
+    config: str = typer.Option(None, "--config", help="YAML/JSON Hub & host inventory config file."),
+    plugins_config: str = typer.Option(None, "--plugins-config", help="Declarative plugins.yaml manifest override."),
+    mock: bool = typer.Option(False, "--mock", help="Run with 4-node heterogeneous Mock fleet & Mock Slurm scheduler."),
+    monitoring_mode: str = typer.Option(
+        None,
+        "--monitoring-mode",
+        help="Telemetry collection mode override: on-demand | always (defaults to config/plugins.yaml).",
+    ),
+    standby_grace: float = typer.Option(
+        None,
+        "--standby-grace",
+        help="Seconds to wait with 0 active viewers before releasing SSH collectors.",
+    ),
+    allowed_hosts: str = typer.Option(
+        None,
+        "--allowed-hosts",
+        help="Comma-separated additional allowed HTTP Host header values (for reverse proxies/domains).",
+    ),
     tls_cert: str = typer.Option(None, "--tls-cert"),
     tls_key: str = typer.Option(None, "--tls-key"),
     allow_http: bool = typer.Option(False, "--allow-http"),
     insecure_node_tls: bool = typer.Option(False, "--insecure-node-tls"),
 ):
-    """Run the Central Hub HTTP API server in the foreground."""
+    """Run the unified Open Micro-Kernel Hub HTTP/SSE server in the foreground."""
     from rexp.hub.http_api import serve_hub
+
+    if monitoring_mode is not None and monitoring_mode not in ("on-demand", "always"):
+        raise typer.BadParameter("--monitoring-mode must be 'on-demand' or 'always'")
+    if standby_grace is not None and standby_grace < 0:
+        raise typer.BadParameter("--standby-grace must be >= 0")
+
+    extra_hosts = [h.strip() for h in allowed_hosts.split(",") if h.strip()] if allowed_hosts else None
 
     serve_hub(
         _hub_dir(hub_dir),
@@ -55,12 +80,18 @@ def serve(
         key=tls_key,
         allow_http=allow_http,
         verify_tls=not insecure_node_tls,
+        config_path=config,
+        plugins_config_path=plugins_config,
+        mock_mode=mock,
+        monitoring_mode=monitoring_mode,
+        standby_grace_s=standby_grace,
+        allowed_hosts=extra_hosts,
     )
 
 
 @hub_app.command("node-add")
 def node_add(
-    url: str = typer.Option(..., "--url", help="Node Agent API base URL (e.g. http://10.0.0.12:8787)."),
+    url: str = typer.Option(..., "--url", help="Node Agent API base URL (e.g. http://<NODE_IP>:8787)."),
     token: str = typer.Option(..., "--token", help="Node Agent bearer credential from node-registration.json."),
     node_id: str = typer.Option(None, "--node-id"),
     description: str = typer.Option("", "--description"),
@@ -108,30 +139,35 @@ def node_status(
         store.close()
 
 
+def _has_remote_hub_target(url: str | None) -> bool:
+    if url or os.environ.get("REXP_HUB_URL"):
+        return True
+    from rexp.hub.client import load_hub_client_config
+
+    return bool(load_hub_client_config().get("url"))
+
+
 @hub_app.command("user-add")
 def user_add(
     username: str,
     password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
     role: str = typer.Option("member", "--role", help="member | admin"),
     server_user: str = typer.Option(None, "--server-user", help="Linked Linux username on compute servers (defaults to username)."),
+    server_uid: int = typer.Option(None, "--server-uid", help="Optional Linux UID on compute servers."),
     url: str = typer.Option(None, "--url", help="Remote Hub URL (or omit with --dir for local Hub DB)."),
     hub_dir: str = typer.Option(None, "--dir"),
 ):
     """Create or update a Hub user and link them to their Linux compute server username."""
-    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
-        try:
-            from rexp.hub.client import HubClient
+    if not hub_dir and _has_remote_hub_target(url):
+        from rexp.hub.client import HubClient
 
-            _out(HubClient(base_url=url).create_user(username, password, role=role, server_username=server_user))
-            return
-        except ValueError:
-            if url:
-                raise
+        _out(HubClient(base_url=url).create_user(username, password, role=role, server_username=server_user, server_uid=server_uid))
+        return
     from rexp.hub.store import HubStore
 
     store = HubStore(_hub_dir(hub_dir))
     try:
-        _out(store.upsert_user(username, password, role=role, server_username=server_user))
+        _out(store.upsert_user(username, password, role=role, server_username=server_user, server_uid=server_uid))
     finally:
         store.close()
 
@@ -142,15 +178,11 @@ def user_list(
     hub_dir: str = typer.Option(None, "--dir"),
 ):
     """List Hub users and their linked Linux server usernames (admin-only remotely)."""
-    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
-        try:
-            from rexp.hub.client import HubClient
+    if not hub_dir and _has_remote_hub_target(url):
+        from rexp.hub.client import HubClient
 
-            _out(HubClient(base_url=url).list_users())
-            return
-        except ValueError:
-            if url:
-                raise
+        _out(HubClient(base_url=url).list_users())
+        return
     from rexp.hub.store import HubStore
 
     store = HubStore(_hub_dir(hub_dir))
@@ -167,7 +199,7 @@ def overview(
     insecure_node_tls: bool = typer.Option(False, "--insecure-node-tls"),
 ):
     """Fetch live cluster-wide node, GPU model, and external occupant overview."""
-    if url or os.environ.get("REXP_HUB_URL"):
+    if not hub_dir and _has_remote_hub_target(url):
         from rexp.hub.client import HubClient
 
         _out(HubClient(base_url=url).overview())
@@ -184,7 +216,7 @@ def overview(
 
 @hub_app.command("login")
 def login(
-    url: str = typer.Option(..., "--url", help="Central Hub URL (e.g. http://10.100.100.68:8800)."),
+    url: str = typer.Option(..., "--url", help="Central Hub URL (e.g. http://<HUB_IP>:8800)."),
     username: str = typer.Option(..., "--username"),
     password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
     insecure_tls: bool = typer.Option(False, "--insecure-tls"),
@@ -212,7 +244,11 @@ def logout():
     cfg = load_hub_client_config()
     if cfg.get("url") and cfg.get("token"):
         try:
-            HubClient().logout()
+            HubClient(
+                base_url=str(cfg["url"]),
+                token=str(cfg["token"]),
+                verify_tls=bool(cfg.get("verify_tls", True)),
+            ).logout()
         except Exception:
             pass
     cfg.pop("token", None)
@@ -451,15 +487,11 @@ def join_token(
     ttl: int = typer.Option(900, "--ttl", help="Token lifetime in seconds (default 900s = 15 min)."),
 ):
     """Generate a one-time onboarding token and copy-paste command for a new compute node."""
-    if url or os.environ.get("REXP_HUB_URL") or not hub_dir:
-        try:
-            from rexp.hub.client import HubClient
+    if not hub_dir and _has_remote_hub_target(url):
+        from rexp.hub.client import HubClient
 
-            _out(HubClient(base_url=url).create_join_token(node_id=node_id, description=description, ttl_seconds=ttl))
-            return
-        except ValueError:
-            if url:
-                raise
+        _out(HubClient(base_url=url).create_join_token(node_id=node_id, description=description, ttl_seconds=ttl))
+        return
     from rexp.hub.service import HubService
     from rexp.hub.store import HubStore
 

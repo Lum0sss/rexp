@@ -1,0 +1,283 @@
+@import "tailwindcss";
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   GPU-Hub design tokens — neutral graphite (dark, default) / clean paper (light).
+
+   Hierarchy comes from layered neutral surfaces, 1px hairlines and restrained
+   colour — no glows, no gradients, no blur. The theme switch only swaps these
+   variables, so every utility (bg-surface, text-ink-3, border-line…) follows.
+
+   Performance rules (Chromium repaint budget on laptop GPUs):
+   - no background-attachment: fixed, no backdrop-filter anywhere;
+   - no infinite animations — only one-shot transitions on state change.
+   ───────────────────────────────────────────────────────────────────────────── */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces: canvas → card → wells / hover → raised controls */
+  --gh-canvas: #09090b;
+  --gh-surface: #111113;
+  --gh-surface-2: #18181b;
+  --gh-surface-3: #1f1f23;
+  --gh-surface-4: #27272a;
+  --gh-raised: #2a2a2e;
+
+  /* Hairlines */
+  --gh-line: rgb(255 255 255 / 0.07);
+  --gh-line-strong: rgb(255 255 255 / 0.11);
+  --gh-line-bright: rgb(255 255 255 / 0.2);
+
+  /* Ink */
+  --gh-ink: #f4f4f5;
+  --gh-ink-2: #a1a1aa;
+  --gh-ink-3: #80808a;
+  --gh-ink-4: #56565f;
+
+  /* Accent: focus rings, active navigation */
+  --gh-accent: #8b9cff;
+
+  /* Compute load hue (water colour) */
+  --gh-load: #5b8def;
+
+  /* Status — always paired with an icon, shape or label, never colour alone */
+  --gh-ok: #3fb97a;
+  --gh-warn: #e5a93b;
+  --gh-crit: #ef5f68;
+  --gh-standby: #80808a;
+
+  /* GPU water: level 0 = memory held but compute idle (neutral), 1–4 = load intensity */
+  --gh-water-0: rgb(161 161 170 / 0.22);
+  --gh-water-1: rgb(91 141 239 / 0.3);
+  --gh-water-2: rgb(91 141 239 / 0.48);
+  --gh-water-3: rgb(91 141 239 / 0.68);
+  --gh-water-4: rgb(91 141 239 / 0.9);
+
+  --gh-overlay: rgb(0 0 0 / 0.55);
+  --gh-shadow-card: 0 0 #0000;
+  --gh-shadow-pop: 0 16px 40px -12px rgb(0 0 0 / 0.7), 0 2px 6px -2px rgb(0 0 0 / 0.5);
+  --gh-shadow-sheet: -24px 0 60px -24px rgb(0 0 0 / 0.75);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --gh-canvas: #fafafa;
+  --gh-surface: #ffffff;
+  --gh-surface-2: #f4f4f5;
+  --gh-surface-3: #ececef;
+  --gh-surface-4: #e4e4e7;
+  --gh-raised: #ffffff;
+
+  --gh-line: rgb(0 0 0 / 0.075);
+  --gh-line-strong: rgb(0 0 0 / 0.12);
+  --gh-line-bright: rgb(0 0 0 / 0.22);
+
+  --gh-ink: #09090b;
+  --gh-ink-2: #3f3f46;
+  --gh-ink-3: #66666e;
+  --gh-ink-4: #a1a1aa;
+
+  --gh-accent: #4f5bd5;
+  --gh-load: #2f6fe4;
+
+  --gh-ok: #15803d;
+  --gh-warn: #b45309;
+  --gh-crit: #dc2626;
+  --gh-standby: #71717a;
+
+  --gh-water-0: rgb(113 113 122 / 0.16);
+  --gh-water-1: rgb(47 111 228 / 0.18);
+  --gh-water-2: rgb(47 111 228 / 0.34);
+  --gh-water-3: rgb(47 111 228 / 0.56);
+  --gh-water-4: rgb(47 111 228 / 0.82);
+
+  --gh-overlay: rgb(24 24 27 / 0.28);
+  --gh-shadow-card: 0 1px 2px rgb(0 0 0 / 0.04);
+  --gh-shadow-pop: 0 12px 32px -10px rgb(0 0 0 / 0.18), 0 2px 6px -2px rgb(0 0 0 / 0.08);
+  --gh-shadow-sheet: -16px 0 48px -20px rgb(0 0 0 / 0.2);
+}
+
+@theme inline {
+  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", "Fira Code", ui-monospace, Menlo, Consolas,
+    monospace;
+
+  --color-canvas: var(--gh-canvas);
+  --color-surface: var(--gh-surface);
+  --color-surface-2: var(--gh-surface-2);
+  --color-surface-3: var(--gh-surface-3);
+  --color-surface-4: var(--gh-surface-4);
+  --color-raised: var(--gh-raised);
+
+  --color-line: var(--gh-line);
+  --color-line-strong: var(--gh-line-strong);
+  --color-line-bright: var(--gh-line-bright);
+
+  --color-ink: var(--gh-ink);
+  --color-ink-2: var(--gh-ink-2);
+  --color-ink-3: var(--gh-ink-3);
+  --color-ink-4: var(--gh-ink-4);
+
+  --color-accent: var(--gh-accent);
+  --color-load: var(--gh-load);
+
+  --color-ok: var(--gh-ok);
+  --color-warn: var(--gh-warn);
+  --color-crit: var(--gh-crit);
+  --color-standby: var(--gh-standby);
+
+  --color-water-0: var(--gh-water-0);
+  --color-water-1: var(--gh-water-1);
+  --color-water-2: var(--gh-water-2);
+  --color-water-3: var(--gh-water-3);
+  --color-water-4: var(--gh-water-4);
+}
+
+@layer base {
+  /* Tailwind v4 defaults borders to currentColor — keep every border a calm hairline. */
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--gh-line, currentColor);
+  }
+
+  html {
+    background-color: var(--gh-canvas);
+    scrollbar-gutter: stable;
+    -webkit-tap-highlight-color: transparent;
+    text-size-adjust: 100%;
+  }
+
+  /* Plain colour only: no gradients, never background-attachment: fixed. */
+  body {
+    min-height: 100dvh;
+    overflow-x: clip;
+    color: var(--gh-ink);
+    font-family: var(--font-sans);
+    background-color: var(--gh-canvas);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--gh-accent) 32%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--gh-accent) 75%, transparent);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--gh-ink-4);
+  }
+}
+
+/* Card elevation: a hairline does the work in dark mode, a whisper of shadow in light mode. */
+@utility shadow-card {
+  box-shadow: var(--gh-shadow-card);
+}
+
+/* Floating layers (popovers, menus, dialogs). */
+@utility shadow-pop {
+  box-shadow: var(--gh-shadow-pop);
+}
+
+@utility shadow-sheet {
+  box-shadow: var(--gh-shadow-sheet);
+}
+
+/* 45° texture — "no current reading" (collector offline, reconnecting). */
+@utility hatch {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--gh-ink-4) 55%, transparent) 0 1px,
+    transparent 1px 5px
+  );
+}
+
+/* Denser 45° ink stripes — "已排除" (an operator took the card out of scheduling). */
+@utility hatch-strong {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--gh-ink-3) 70%, transparent) 0 1.5px,
+    transparent 1.5px 4.5px
+  );
+}
+
+/* Red cross-hatch on a dark well — "故障屏蔽" (broken card, never scheduled, never auto-resumed). */
+@utility hatch-crit {
+  background-color: color-mix(in oklab, var(--gh-crit) 7%, var(--gh-surface-2));
+  background-image:
+    repeating-linear-gradient(135deg, color-mix(in oklab, var(--gh-crit) 45%, transparent) 0 1px, transparent 1px 6px),
+    repeating-linear-gradient(45deg, color-mix(in oklab, var(--gh-crit) 45%, transparent) 0 1px, transparent 1px 6px);
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/*
+ * One-shot entrance used when a filter or view changes. `backwards` applies the start
+ * frame only during the delay; once finished the animation leaves no lingering layer.
+ */
+@keyframes gh-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@utility rise-in {
+  animation: gh-rise 280ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+
+/* Theme switch: suppress colour transitions for one frame so 100s of nodes don't animate. */
+.gh-no-transitions,
+.gh-no-transitions * {
+  transition: none !important;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--gh-line-strong);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--gh-line-bright);
+  background-clip: padding-box;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rise-in {
+    animation: none;
+  }
+}

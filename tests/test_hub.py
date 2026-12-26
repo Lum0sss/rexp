@@ -290,14 +290,14 @@ class CentralHubTests(unittest.TestCase):
         issued = self._http("POST", "/api/v1/hub/join-tokens", token=admin_tok, body={
             "hub_url": self.hub_url,
             "node_id": "gpu-node-b",
-            "node_host": "10.0.0.12",
+            "node_host": "198.51.100.12",
             "auto_start": True,
             "description": "auto-joined server",
             "ttl_seconds": 600,
         })
         self.assertIn("--join-token", issued["command"])
         self.assertIn(issued["join_token"], issued["command"])
-        self.assertIn("--host 10.0.0.12", issued["command"])
+        self.assertIn("--host 198.51.100.12", issued["command"])
         self.assertIn("--start-scheduler --enable-boot", issued["command"])
         self.assertGreaterEqual(len(issued["steps"]), 3)
 
@@ -323,7 +323,7 @@ class CentralHubTests(unittest.TestCase):
         # One-way connection code onboarding (node never contacts Hub; Hub connects one-way).
         from rexp.hub.service import HubService
         code = HubService.encode_node_connection_code(
-            api_url="http://172.17.0.2:8787",
+            api_url="http://198.51.100.2:8787",
             token=self.node_a["token"],
             node_id="oneway-node-a",
             description="container behind port map",
@@ -894,23 +894,12 @@ class CentralHubTests(unittest.TestCase):
         s2 = admin.request("POST", "/api/v1/hub/nodes/gpu-node-a/scheduler", body={"action": "autostart", "enabled": False})
         self.assertFalse(s2["auto_start"])
 
-    def test_cloud_container_logical_isolation_and_managed_ssh_tunnel(self):
+    def test_cloud_container_logical_isolation(self):
         from rexp.hub.client import HubClient, HubClientError
         from rexp.hub.service import HubService
-        from rexp.hub.ssh_tunnel import parse_ssh_command
         from rexp.server.http_api import make_server
 
-        # 1. Validate safe SSH command parser (AutoDL / jump host formats) & reject unsafe options.
-        parsed = parse_ssh_command("ssh -p 27395 -l root 198.51.100.42")
-        self.assertEqual(parsed["target"], "198.51.100.42")
-        self.assertEqual(parsed["login_user"], "root")
-        self.assertEqual(parsed["port"], 27395)
-        parsed_j = parse_ssh_command("ssh -J 198.51.100.10:2234 10.0.0.8")
-        self.assertEqual(parsed_j["jump"], "198.51.100.10:2234")
-        with self.assertRaises(ValueError):
-            parse_ssh_command("ssh -o ProxyCommand=evil 198.51.100.42")
-
-        # 2. Spin up a cloud_container node (single container OS user, no Linux accounts for alice/bob).
+        # Spin up a cloud_container node (single container OS user, no Linux accounts for alice/bob).
         cloud_root = Path(self.temp.name) / "cloud-autodl-node"
         cloud_paths = init_platform(cloud_root, node_id="autodl-4090")
         c_store = StateStore(cloud_paths)
@@ -935,72 +924,6 @@ class CentralHubTests(unittest.TestCase):
         threading.Thread(target=cloud_srv.serve_forever, daemon=True).start()
         cloud_port = cloud_srv.server_port
 
-        # 3. Mock SSH tunnel worker to forward a local tunnel port -> cloud_port, then onboard via ssh_command + connection_code.
-        import socket as _sock
-
-        def _fake_tcp_proxy(listen_port: int, dest_port: int, stop_ev: threading.Event):
-            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
-            srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", listen_port))
-            srv.listen(16)
-            srv.settimeout(0.2)
-
-            def _pipe(src, dst):
-                try:
-                    while True:
-                        chunk = src.recv(16384)
-                        if not chunk:
-                            break
-                        dst.sendall(chunk)
-                except OSError:
-                    pass
-                finally:
-                    try:
-                        dst.shutdown(_sock.SHUT_WR)
-                    except OSError:
-                        pass
-                    try:
-                        src.close()
-                    except OSError:
-                        pass
-
-            try:
-                while not stop_ev.is_set():
-                    try:
-                        cli, _ = srv.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    up = _sock.create_connection(("127.0.0.1", dest_port), timeout=3.0)
-                    t1 = threading.Thread(target=_pipe, args=(cli, up), daemon=True)
-                    t2 = threading.Thread(target=_pipe, args=(up, cli), daemon=True)
-                    t1.start(); t2.start()
-            finally:
-                srv.close()
-
-        class _FakeProc:
-            def __init__(self, local_port: int, dest_port: int):
-                self._stop = threading.Event()
-                self.returncode = None
-                self.stderr = None
-                self._t = threading.Thread(target=_fake_tcp_proxy, args=(local_port, dest_port, self._stop), daemon=True)
-                self._t.start()
-
-            def poll(self):
-                return self.returncode
-
-            def terminate(self):
-                self._stop.set()
-                self.returncode = 0
-
-            def wait(self, timeout=None):
-                self._t.join(timeout=timeout)
-                return 0
-
-            def kill(self):
-                self.terminate()
-
         admin = HubClient(base_url=self.hub_url, token="")
         admin.login("labadmin", "admin-secret")
         # Create two Hub members whose names do NOT exist as Linux OS users on this machine!
@@ -1014,76 +937,54 @@ class CentralHubTests(unittest.TestCase):
             description="AutoDL rented 4090",
         )
 
-        with mock.patch("rexp.hub.ssh_tunnel.SshTunnelManager._find_ssh_bin", return_value="/usr/bin/ssh"), \
-                mock.patch("rexp.hub.ssh_tunnel._TunnelWorker._spawn", autospec=True, side_effect=lambda worker: _FakeProc(worker.local_port, worker.remote_port)):
-            added = admin.request("POST", "/api/v1/hub/nodes", body={
-                "connection_code": conn_code,
-                "ssh_command": "ssh -p 27395 -l root 198.51.100.42",
-                "ssh_password": "autodl-secret-pass",
-            })
-            self.assertEqual(added["node_id"], "autodl-4090")
-            self.assertTrue(added["ssh_tunnel"]["connected"])
-            self.assertNotEqual(added["ssh_tunnel"]["local_port"], cloud_port)
+        added = admin.request("POST", "/api/v1/hub/nodes", body={"connection_code": conn_code})
+        self.assertEqual(added["node_id"], "autodl-4090")
 
-            ov = admin.request("GET", "/api/v1/hub/overview", query={"fresh": "1"})
-            c_node = next(n for n in ov["nodes"] if n["node_id"] == "autodl-4090")
-            self.assertTrue(c_node["online"])
-            self.assertTrue(c_node["info"]["cloud_container"])
-            self.assertTrue(c_node["ssh_tunnel"]["connected"])
+        ov = admin.request("GET", "/api/v1/hub/overview", query={"fresh": "1"})
+        c_node = next(n for n in ov["nodes"] if n["node_id"] == "autodl-4090")
+        self.assertTrue(c_node["online"])
+        self.assertTrue(c_node["info"]["cloud_container"])
 
-            # Alice and Bob submit experiments to the shared cloud container without needing Linux accounts!
-            proj = Path(self.temp.name) / "cloud_proj"
-            (proj / "experiment").mkdir(parents=True)
-            (proj / "configs").mkdir(parents=True)
-            (proj / "experiment" / "experiment.py").write_text("class Experiment:\n    pass\n", encoding="utf-8")
-            cfg_file = proj / "configs" / "smoke.yaml"
-            cfg_file.write_text(CONFIG, encoding="utf-8")
+        # Alice and Bob submit experiments to the shared cloud container without needing Linux accounts!
+        proj = Path(self.temp.name) / "cloud_proj"
+        (proj / "experiment").mkdir(parents=True)
+        (proj / "configs").mkdir(parents=True)
+        (proj / "experiment" / "experiment.py").write_text("class Experiment:\n    pass\n", encoding="utf-8")
+        cfg_file = proj / "configs" / "smoke.yaml"
+        cfg_file.write_text(CONFIG, encoding="utf-8")
 
-            alice = HubClient(base_url=self.hub_url, token="")
-            alice.login("alice_cloud", "alice-password")
-            bob = HubClient(base_url=self.hub_url, token="")
-            bob.login("bob_cloud", "bob-password")
+        alice = HubClient(base_url=self.hub_url, token="")
+        alice.login("alice_cloud", "alice-password")
+        bob = HubClient(base_url=self.hub_url, token="")
+        bob.login("bob_cloud", "bob-password")
 
-            r_alice = alice.submit("autodl-4090", str(proj), str(cfg_file))
-            r_bob = bob.submit("autodl-4090", str(proj), str(cfg_file))
-            self.assertEqual(r_alice["owner_name"], "alice_cloud")
-            self.assertEqual(r_bob["owner_name"], "bob_cloud")
-            self.assertIn("/users/alice_cloud/rexp/runs/", r_alice["run_dir"])
-            self.assertIn("/users/bob_cloud/rexp/runs/", r_bob["run_dir"])
+        r_alice = alice.submit("autodl-4090", str(proj), str(cfg_file))
+        r_bob = bob.submit("autodl-4090", str(proj), str(cfg_file))
+        self.assertEqual(r_alice["owner_name"], "alice_cloud")
+        self.assertEqual(r_bob["owner_name"], "bob_cloud")
+        self.assertIn("/users/alice_cloud/rexp/runs/", r_alice["run_dir"])
+        self.assertIn("/users/bob_cloud/rexp/runs/", r_bob["run_dir"])
 
-            # Alice sees only her own run with mine=True and CANNOT cancel Bob's run (403)!
-            alice_mine = alice.cluster_runs(mine=True)
-            self.assertEqual([r["run_id"] for r in alice_mine["runs"]], [r_alice["run_id"]])
-            with self.assertRaises(HubClientError) as err:
-                alice.node_run_action("autodl-4090", r_bob["run_id"], "cancel", confirm=True)
-            self.assertEqual(err.exception.status, 403)
+        # Alice sees only her own run with mine=True and CANNOT cancel Bob's run (403)!
+        alice_mine = alice.cluster_runs(mine=True)
+        self.assertEqual([r["run_id"] for r in alice_mine["runs"]], [r_alice["run_id"]])
+        with self.assertRaises(HubClientError) as err:
+            alice.node_run_action("autodl-4090", r_bob["run_id"], "cancel", confirm=True)
+        self.assertEqual(err.exception.status, 403)
 
-            # Admin can query saved node deployment commands, override root_dir, and run remote SSH upgrade.
-            dep0 = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy")
-            self.assertEqual(dep0["upgrade_command"], "/opt/rexp-lab/runtime/bin/rexp api upgrade")
-            self.assertEqual(dep0["restart_command"], "/opt/rexp-lab/runtime/bin/rexp api restart")
-            self.assertTrue(dep0["ssh_tunnel"]["enabled"])
-            self.assertTrue(dep0["ssh_tunnel"]["has_password"])
-            # Updating SSH command (e.g. refreshed jump token or new port) reconnects tunnel in place without re-onboarding.
-            reconn = admin.request("POST", "/api/v1/hub/nodes/autodl-4090/deploy", body={
-                "remote_action": "reconnect_ssh",
-                "ssh_command": "ssh -p 29999 -l root 198.51.100.42",
-            })
-            self.assertTrue(reconn["spec"]["ssh_tunnel"]["connected"])
-            self.assertIn("29999", reconn["spec"]["ssh_tunnel"]["ssh_command"])
-            dep = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy", query={"root_dir": "/workspace/rexp-lab"})
-            self.assertTrue(dep["has_ssh_tunnel"])
-            self.assertTrue(dep["cloud_container"])
-            self.assertEqual(dep["upgrade_command"], "/opt/rexp-lab/runtime/bin/rexp api upgrade --root /workspace/rexp-lab")
-            with mock.patch("rexp.hub.ssh_tunnel.SshTunnelManager.run_remote_script", return_value={"ok": True, "returncode": 0, "stdout": "Upgraded ok", "stderr": ""}):
-                up_res = admin.request("POST", "/api/v1/hub/nodes/autodl-4090/deploy", body={
-                    "remote_action": "upgrade",
-                    "root_dir": "/workspace/rexp-lab",
-                    "description": "Updated AutoDL 4090",
-                })
-                self.assertTrue(up_res["ok"])
-                self.assertEqual(up_res["spec"]["description"], "Updated AutoDL 4090")
+        # Admin can query saved node deployment commands & update description.
+        dep0 = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy")
+        self.assertEqual(dep0["upgrade_command"], "/opt/rexp-lab/runtime/bin/rexp api upgrade")
+        self.assertEqual(dep0["restart_command"], "/opt/rexp-lab/runtime/bin/rexp api restart")
+        dep = admin.request("GET", "/api/v1/hub/nodes/autodl-4090/deploy", query={"root_dir": "/workspace/rexp-lab"})
+        self.assertTrue(dep["cloud_container"])
+        self.assertEqual(dep["upgrade_command"], "/opt/rexp-lab/runtime/bin/rexp api upgrade --root /workspace/rexp-lab")
 
-            # Removing the rented cloud node automatically tears down the managed SSH tunnel.
-            admin.request("DELETE", "/api/v1/hub/nodes/autodl-4090")
-            self.assertIsNone(self.hub_server._hub_service.tunnels.tunnel_status("autodl-4090"))
+        up_res = admin.request("POST", "/api/v1/hub/nodes/autodl-4090/deploy", body={
+            "root_dir": "/workspace/rexp-lab",
+            "description": "Updated AutoDL 4090",
+        })
+        self.assertTrue(up_res["ok"])
+        self.assertEqual(up_res["spec"]["description"], "Updated AutoDL 4090")
+
+        admin.request("DELETE", "/api/v1/hub/nodes/autodl-4090")

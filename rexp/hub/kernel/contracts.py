@@ -1,0 +1,1196 @@
+"""Canonical domain contracts, envelopes, job FSM, and security validators.
+
+Design draws on:
+- `web/src/types.ts` (the unified web UI) for frontend-compatible snapshots; the transitional
+  Node `monitor/` server was removed in Stage 2b and its snapshot shape lives on here
+- `handfree-ssh-mcp` (`src/contracts/envelope.ts` & `src/contracts/job.ts`) for unified
+  response envelopes and a single generic job finite state machine
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import errno
+import os
+from pathlib import Path
+import posixpath
+import re
+import shlex
+import stat
+from typing import Any, Literal, Mapping, Sequence
+
+# ---------------------------------------------------------------------------
+# Unified response envelopes
+# ---------------------------------------------------------------------------
+
+
+def ok_envelope(
+    data: Any = None,
+    *,
+    message: str = "ok",
+    job_id: str | None = None,
+    state: str | None = None,
+    next_action: str | None = None,
+    details: dict[str, Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a standardized success response envelope."""
+    payload: dict[str, Any] = {"ok": True, "message": str(message)}
+    if job_id is not None:
+        payload["jobId"] = str(job_id)
+    if state is not None:
+        if state not in JOB_STATES:
+            raise ValueError(f"Unknown job state: {state!r}")
+        payload["state"] = state
+    if next_action is not None:
+        payload["next"] = str(next_action)
+    if data is not None:
+        payload["data"] = data
+    if details is not None:
+        payload["details"] = dict(details)
+    elif job_id is not None:
+        payload["details"] = {}
+    for k, v in extra.items():
+        payload[k] = v
+    return payload
+
+
+def err_envelope(
+    code: str,
+    message: str,
+    *,
+    retriable: bool = False,
+    details: dict[str, Any] | None = None,
+    status: int = 400,
+) -> dict[str, Any]:
+    """Build a standardized error response envelope."""
+    err_obj: dict[str, Any] = {
+        "code": str(code),
+        "message": str(message),
+        "retriable": bool(retriable),
+        "status": int(status),
+    }
+    if details:
+        err_obj["details"] = dict(details)
+    return {
+        "ok": False,
+        "error": str(message),
+        "errorDetail": err_obj,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generic Job Finite State Machine (aligned with handfree-ssh-mcp)
+# ---------------------------------------------------------------------------
+
+JOB_STATES: tuple[str, ...] = (
+    "queued",
+    "preparing",
+    "running",
+    "verifying",
+    "completed",
+    "cancelling",
+    "cancelled",
+    "failed",
+    "recovering",
+    "orphaned",
+)
+
+TERMINAL_JOB_STATES: frozenset[str] = frozenset({"completed", "cancelled", "failed"})
+
+_API_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "queued": ("preparing", "cancelling", "failed"),
+    "preparing": ("running", "cancelling", "failed"),
+    "running": ("verifying", "cancelling", "failed"),
+    "verifying": ("completed", "cancelling", "failed"),
+    "cancelling": ("cancelled", "failed"),
+    "recovering": ("running", "verifying", "completed", "cancelled", "failed", "orphaned"),
+    "orphaned": ("recovering", "failed"),
+    "completed": (),
+    "cancelled": (),
+    "failed": (),
+}
+
+_SYSTEM_ONLY_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "preparing": ("recovering",),
+    "running": ("recovering",),
+    "verifying": ("recovering",),
+    "cancelling": ("recovering",),
+}
+
+
+def is_terminal_state(state: str) -> bool:
+    return state in TERMINAL_JOB_STATES
+
+
+def allowed_transitions(state: str, actor: Literal["api", "system"] = "api") -> tuple[str, ...]:
+    base = _API_TRANSITIONS.get(state, ())
+    if actor == "system":
+        return base + _SYSTEM_ONLY_TRANSITIONS.get(state, ())
+    return base
+
+
+def is_valid_transition(src: str, dst: str, actor: Literal["api", "system"] = "api") -> bool:
+    return dst in allowed_transitions(src, actor=actor)
+
+
+def assert_valid_transition(src: str, dst: str, actor: Literal["api", "system"] = "api") -> None:
+    if not is_valid_transition(src, dst, actor=actor):
+        raise ValueError(f"INVALID_STATE_TRANSITION: {src} -> {dst} is not a legal {actor} transition")
+
+
+_SLURM_STATE_MAP: dict[str, str] = {
+    "PENDING": "queued",
+    "REQUEUED": "queued",
+    "SUSPENDED": "queued",
+    "RESV_DEL_HOLD": "queued",
+    "REQUEUE_FED": "queued",
+    "REQUEUE_HOLD": "queued",
+    "CONFIGURING": "preparing",
+    "STAGE_OUT": "preparing",
+    "RESIZING": "preparing",
+    "POWER_UP_NODE": "preparing",
+    "RUNNING": "running",
+    "COMPLETING": "verifying",
+    "SIGNALING": "verifying",
+    "COMPLETED": "completed",
+    "CANCELLED": "cancelled",
+    "REVOKED": "cancelled",
+    "STOPPED": "cancelled",
+    "FAILED": "failed",
+    "TIMEOUT": "failed",
+    "NODE_FAIL": "failed",
+    "OUT_OF_MEMORY": "failed",
+    "BOOT_FAIL": "failed",
+    "DEADLINE": "failed",
+    "PREEMPTED": "failed",
+    "SPECIAL_EXIT": "failed",
+}
+
+
+_CANONICAL_STATE_PRIORITY: dict[str, int] = {
+    "failed": 60,
+    "cancelled": 55,
+    "completed": 50,
+    "verifying": 40,
+    "running": 30,
+    "preparing": 20,
+    "queued": 10,
+}
+
+
+def map_slurm_state(slurm_states: str | Sequence[str] | None) -> str:
+    """Map Slurm 26.11 `job_state` array (or string) onto canonical `JOB_STATES`."""
+    if not slurm_states:
+        return "orphaned"
+    items = [slurm_states] if isinstance(slurm_states, str) else list(slurm_states)
+    best: str | None = None
+    best_prio = -1
+    for raw in items:
+        raw_text = str(raw).strip()
+        if not raw_text:
+            continue
+        token = raw_text.upper().split()[0].rstrip("+*~#$@^!")
+        mapped = _SLURM_STATE_MAP.get(token)
+        if mapped is not None:
+            prio = _CANONICAL_STATE_PRIORITY.get(mapped, 0)
+            if prio > best_prio:
+                best = mapped
+                best_prio = prio
+    return best if best is not None else "orphaned"
+
+
+# ---------------------------------------------------------------------------
+# Strict security validators for Slurm & scheduler arguments (anti-injection)
+# ---------------------------------------------------------------------------
+
+_SLURM_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SLURM_GPU_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SLURM_FEATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SLURM_JOB_ID_RE = re.compile(r"^[0-9]{1,12}(?:_[0-9]{1,8})?$")
+_SLURM_TIME_RE = re.compile(
+    r"^(?:\d{1,3}-\d{1,2}(?::[0-5]\d){0,2}|\d{1,4}:[0-5]\d(?::[0-5]\d)?|\d{1,6})$"
+)
+_SLURM_REASON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@ -]{0,119}$")
+_SLURM_SIGNAL_RE = re.compile(r"^(?:[BR]:)?(?:SIG)?[A-Z0-9]{1,12}@\d{1,6}$")
+_SAFE_WORKDIR_RE = re.compile(r"^/[A-Za-z0-9_./+-]{1,256}$")
+_SAFE_LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./%+-]{1,256}$")
+_SAFE_CONFIG_PATH_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,256}$")
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_DEBUG",
+    "LD_ORIGIN_PATH",
+    "LD_CONFIG",
+    "LD_PROFILE",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "GCONV_PATH",
+    "LOCPATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "PATH",
+    "IFS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "GIT_SSH_COMMAND",
+    "ZDOTDIR",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+})
+_FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = ("SLURM_", "SBATCH_", "SRUN_")
+_JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
+_SECRET_KEY_TOKENS: frozenset[str] = frozenset({
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "private_key",
+    "apikey",
+    "xapikey",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "sk",
+    "ak",
+    "authorization",
+    "cookie",
+    "credential",
+    "credentials",
+    "bearer",
+})
+_SECRET_KEY_SUFFIXES: tuple[str, ...] = ("apikey", "secret", "token", "password", "passwd")
+_KEY_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
+
+VALID_JOB_KINDS = ("command", "interactive", "experiment")
+
+
+def validate_slurm_ident(value: str, label: str = "identifier") -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-") or not _SLURM_IDENT_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm {label}: {value!r}")
+    return clean
+
+
+def validate_job_name(value: str) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-") or not _JOB_NAME_RE.fullmatch(clean):
+        raise ValueError(f"Invalid job name: {value!r}")
+    return clean
+
+
+def validate_node_list(nodes: Sequence[str] | None, label: str = "nodelist") -> list[str]:
+    if not nodes:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in nodes:
+        item = validate_slurm_ident(raw, label=label)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def validate_feature_list(features: Sequence[str] | None, label: str = "feature") -> list[str]:
+    if not features:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in features:
+        clean = str(raw or "").strip()
+        if not clean or clean.startswith("-") or not _SLURM_FEATURE_RE.fullmatch(clean):
+            raise ValueError(f"Invalid Slurm {label}: {raw!r}")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def validate_gpu_type(gpu_type: str | None) -> str | None:
+    if gpu_type is None or str(gpu_type).strip() == "":
+        return None
+    clean = str(gpu_type).strip()
+    if clean.startswith("-") or not _SLURM_GPU_TYPE_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm gpu_type: {gpu_type!r}")
+    return clean
+
+
+def validate_job_id(job_id: str | int) -> str:
+    clean = str(job_id if job_id is not None else "").strip()
+    if not _SLURM_JOB_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm job_id: {job_id!r}")
+    return clean
+
+
+def validate_time_limit(time_limit: str | None) -> str | None:
+    if time_limit is None or str(time_limit).strip() == "":
+        return None
+    clean = str(time_limit).strip()
+    if not _SLURM_TIME_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm time_limit: {time_limit!r}")
+    return clean
+
+
+def validate_reason(reason: str) -> str:
+    clean = str(reason or "").strip()
+    if not clean or "=" in clean or "\n" in clean or "\r" in clean or not _SLURM_REASON_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm reason: {reason!r}")
+    return clean
+
+
+def validate_signal(signal_spec: str | None) -> str | None:
+    if signal_spec is None or str(signal_spec).strip() == "":
+        return None
+    clean = str(signal_spec).strip().upper()
+    if not _SLURM_SIGNAL_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm signal_before_end: {signal_spec!r}")
+    return clean
+
+
+def validate_workdir(workdir: str | None) -> str | None:
+    if workdir is None or str(workdir).strip() == "":
+        return None
+    clean = str(workdir).strip()
+    if ".." in clean.split("/") or not _SAFE_WORKDIR_RE.fullmatch(clean):
+        raise ValueError(f"Invalid workdir (must be clean absolute POSIX path): {workdir!r}")
+    return clean
+
+
+def validate_log_path(log_path: str | None, label: str = "output_path") -> str | None:
+    if log_path is None or str(log_path).strip() == "":
+        return None
+    clean = str(log_path).strip()
+    if not _SAFE_LOG_PATH_RE.fullmatch(clean):
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    collapsed = re.sub(r"/+", "/", clean)
+    parts = collapsed.split("/")
+    if ".." in parts or "." in parts:
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    norm = posixpath.normpath(collapsed)
+    if not norm.startswith("/") or norm == "/":
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    low = norm.lower()
+    if ".ssh" in {p.lower() for p in norm.split("/")}:
+        raise ValueError(f"Forbidden {label}: {log_path!r}")
+    if any(low.startswith(pref) or low == pref.rstrip("/") for pref in FORBIDDEN_LOG_PREFIXES):
+        raise ValueError(f"Forbidden {label}: {log_path!r}")
+    return norm
+
+
+FORBIDDEN_LOG_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/proc/",
+    "/sys/",
+    "/boot/",
+    "/dev/",
+    "/root/.ssh/",
+    "/var/lib/",
+)
+MAX_LOG_READ_BYTES = 512 * 1024
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def redact_bearer_tokens(text: str) -> str:
+    """Redact any `Bearer <token>` credentials from log/event strings."""
+    return _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", str(text))
+
+
+def _clean_absolute_log_root(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return None
+    norm_posix = re.sub(r"/+", "/", s.replace("\\", "/"))
+    parts = norm_posix.split("/")
+    if ".." in parts or "." in parts:
+        return None
+    is_posix_abs = norm_posix.startswith("/")
+    is_win_abs = os.name == "nt" and len(norm_posix) >= 3 and norm_posix[1] == ":" and norm_posix[2] == "/"
+    if not (is_posix_abs or is_win_abs):
+        return None
+    if is_posix_abs:
+        collapsed = posixpath.normpath(norm_posix)
+        if not collapsed.startswith("/") or collapsed == "/":
+            return None
+        return collapsed
+    tail = posixpath.normpath(norm_posix[2:])
+    if not tail.startswith("/") or tail == "/":
+        return None
+    return s
+
+
+def build_allowed_log_roots(
+    *,
+    log_dir: str | None = None,
+    extra_log_roots: Sequence[str] | None = None,
+) -> list[str]:
+    """Build the canonical list of allowed Slurm log roots."""
+    roots: list[str] = []
+    clean_log_dir = _clean_absolute_log_root(log_dir)
+    if clean_log_dir:
+        roots.append(clean_log_dir)
+    roots.extend(["/scratch", "/tmp"])
+    plat_root = os.environ.get("REXP_PLATFORM_ROOT", "").strip()
+    if plat_root:
+        clean_plat = _clean_absolute_log_root(str(Path(plat_root).expanduser() / "runs"))
+        if clean_plat:
+            roots.append(clean_plat)
+    if extra_log_roots:
+        for r in extra_log_roots:
+            clean_extra = _clean_absolute_log_root(r)
+            if clean_extra:
+                roots.append(clean_extra)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            deduped.append(r)
+    return deduped
+
+
+def _check_log_path_syntax(path_str: str, *, allow_windows: bool = True) -> str | None:
+    if not path_str:
+        return None
+    raw = str(path_str)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    clean = raw.strip()
+    if not clean:
+        return None
+    if "\\" in clean:
+        if not (allow_windows and os.name == "nt"):
+            return None
+    norm_posix = re.sub(r"/+", "/", clean.replace("\\", "/"))
+    is_posix_abs = norm_posix.startswith("/")
+    is_win_abs = allow_windows and os.name == "nt" and len(norm_posix) >= 3 and norm_posix[1] == ":" and norm_posix[2] == "/"
+    if not (is_posix_abs or is_win_abs):
+        return None
+    parts = norm_posix.split("/")
+    if ".." in parts or "." in parts:
+        return None
+    if ".ssh" in {p.lower() for p in parts}:
+        return None
+    if is_posix_abs:
+        collapsed = posixpath.normpath(norm_posix)
+        if not collapsed.startswith("/") or collapsed == "/":
+            return None
+        check_posix = collapsed.lower()
+    else:
+        tail = posixpath.normpath(norm_posix[2:])
+        if not tail.startswith("/") or tail == "/":
+            return None
+        collapsed = clean
+        check_posix = tail.lower()
+    if any(check_posix.startswith(p) or check_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return None
+    return collapsed
+
+
+def _is_forbidden_resolved_path(resolved: Path) -> bool:
+    posix = resolved.as_posix().lower()
+    if len(posix) >= 3 and posix[1] == ":" and posix[2] == "/":
+        check_posix = posix[2:]
+    else:
+        check_posix = posix
+    if any(check_posix.startswith(p) or check_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return True
+    if ".ssh" in {part.lower() for part in resolved.parts}:
+        return True
+    return False
+
+
+def is_safe_local_log_path(
+    path_str: str,
+    *,
+    allowed_roots: Sequence[str],
+) -> bool:
+    """Symlink-safe local log path validator.
+
+    Rejects symlink leaf files (while allowing symlinked parent/root dirs like
+    `/scratch -> <storage_root>`), checks forbidden prefixes and `.ssh` against
+    the RESOLVED path, and requires `resolved != root_resolved` and
+    `resolved.is_relative_to(Path(r).resolve())`.
+    Never accepts an unresolved raw string prefix.
+    """
+    clean = _check_log_path_syntax(path_str, allow_windows=True)
+    if clean is None:
+        return False
+    p = Path(clean)
+    try:
+        if p.is_symlink():
+            return False
+        resolved = p.resolve()
+    except OSError:
+        return False
+    if _is_forbidden_resolved_path(resolved):
+        return False
+    for root in allowed_roots:
+        clean_root = _clean_absolute_log_root(root)
+        if not clean_root:
+            continue
+        try:
+            root_resolved = Path(clean_root).resolve()
+        except OSError:
+            continue
+        if root_resolved.parent == root_resolved:
+            continue
+        if resolved != root_resolved and resolved.is_relative_to(root_resolved):
+            return True
+    return False
+
+
+def is_safe_remote_log_path(
+    path_str: str,
+    *,
+    allowed_roots: Sequence[str],
+) -> bool:
+    """Validate a candidate remote POSIX log path before issuing SSH tail."""
+    clean = _check_log_path_syntax(path_str, allow_windows=False)
+    if clean is None or not clean.startswith("/"):
+        return False
+    norm_posix = posixpath.normpath(re.sub(r"/+", "/", clean))
+    if not norm_posix.startswith("/") or norm_posix == "/":
+        return False
+    low_posix = norm_posix.lower()
+    if any(low_posix.startswith(p) or low_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return False
+    if ".ssh" in {p.lower() for p in norm_posix.split("/")}:
+        return False
+    for root in allowed_roots:
+        r_str = str(root or "").strip().replace("\\", "/")
+        if not r_str.startswith("/"):
+            continue
+        r_collapsed = re.sub(r"/+", "/", r_str)
+        r_parts = r_collapsed.split("/")
+        if ".." in r_parts or "." in r_parts:
+            continue
+        r_norm = posixpath.normpath(r_collapsed)
+        if not r_norm.startswith("/") or r_norm == "/":
+            continue
+        if norm_posix.startswith(r_norm + "/"):
+            return True
+    return False
+
+
+def build_safe_remote_log_tail_cmd(
+    target_path: str,
+    lines: int,
+    *,
+    allowed_roots: Sequence[str],
+    max_bytes: int = MAX_LOG_READ_BYTES,
+) -> str:
+    """Build a symlink-safe, root-confined, byte-bounded remote POSIX shell command to tail a Slurm log file.
+
+    Exits 44 on symlink, outside-root, or forbidden resolved target, 42 when missing, 0 on success.
+    """
+    posix_roots: list[str] = []
+    seen_roots: set[str] = set()
+    for root in allowed_roots:
+        r_str = str(root or "").strip().replace("\\", "/")
+        if not r_str.startswith("/"):
+            continue
+        r_collapsed = re.sub(r"/+", "/", r_str)
+        r_parts = r_collapsed.split("/")
+        if ".." in r_parts or "." in r_parts:
+            continue
+        r_norm = posixpath.normpath(r_collapsed)
+        if not r_norm.startswith("/") or r_norm == "/" or r_norm in seen_roots:
+            continue
+        seen_roots.add(r_norm)
+        posix_roots.append(r_norm)
+
+    if not posix_roots:
+        return 'echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44'
+
+    q_path = shlex.quote(target_path)
+    q_roots = " ".join(shlex.quote(r) for r in posix_roots)
+    n = max(1, min(2000, int(lines)))
+    mb = max(1, int(max_bytes))
+    return (
+        f"p={q_path}; "
+        'if [ -L "$p" ]; then echo "REXP_LOG_FORBIDDEN_SYMLINK" >&2; exit 44; fi; '
+        'if [ ! -f "$p" ]; then echo "REXP_LOG_NOT_FOUND" >&2; exit 42; fi; '
+        'rp=$(readlink -f -- "$p" 2>/dev/null || realpath -- "$p" 2>/dev/null) '
+        '|| { echo "REXP_LOG_RESOLVE_FAILED" >&2; exit 44; }; '
+        'if [ -z "$rp" ] || [ ! -f "$rp" ] || [ -L "$rp" ]; then echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44; fi; '
+        f"allowed=0; for r in {q_roots}; do "
+        'rr=$(readlink -f -- "$r" 2>/dev/null || realpath -- "$r" 2>/dev/null || true); '
+        'if [ -n "$rr" ] && [ "$rr" != "/" ]; then '
+        'rr=${rr%/}; '
+        'if [ "${rp#"$rr"/}" != "$rp" ]; then allowed=1; break; fi; '
+        'fi; done; '
+        'if [ "$allowed" -ne 1 ]; then echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44; fi; '
+        'case "$rp" in '
+        '/etc/*|/proc/*|/sys/*|/boot/*|/dev/*|/var/lib/*|*/.ssh/*) '
+        'echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44 ;; '
+        'esac; '
+        'if [ ! -r "$rp" ]; then echo "REXP_LOG_UNREADABLE" >&2; exit 43; fi; '
+        f'tail -c {mb} -- "$rp" | tail -n {n}'
+    )
+
+
+def read_local_log_tail(
+    path_str: str,
+    lines: int,
+    *,
+    max_bytes: int = MAX_LOG_READ_BYTES,
+) -> tuple[str, int, bool]:
+    """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + bounded seek."""
+    p = Path(path_str)
+    if p.is_symlink():
+        raise PermissionError(f"Refused to follow symlink log path: {path_str}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refused to read non-regular log file: {path_str}")
+        size = int(st.st_size)
+        truncated_bytes = size > max_bytes
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            if truncated_bytes:
+                f.seek(size - max_bytes)
+            raw = f.read(max_bytes)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    if truncated_bytes and len(all_lines) > 1:
+        # First line may be partial after seeking mid-file; keep single-line logs intact
+        all_lines = all_lines[1:]
+    eff_lines = max(1, int(lines))
+    clipped = all_lines[-eff_lines:]
+    truncated = truncated_bytes or (len(all_lines) > len(clipped))
+    return "\n".join(clipped), len(clipped), truncated
+
+
+def parse_strict_int(value: Any, label: str, *, default: int | None = None) -> int:
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"{label} is required and must be an integer")
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, not boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"-?\d+", text):
+            return int(text)
+    raise ValueError(f"{label} must be an integer, got {value!r}")
+
+
+def parse_strict_bool(value: Any, label: str = "flag", *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    raise ValueError(f"{label} must be a boolean, got {value!r}")
+
+
+def validate_gpu_index(gpu_index: int) -> int:
+    if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0 or gpu_index > 128:
+        raise ValueError(f"Invalid gpu_index: {gpu_index!r}")
+    return gpu_index
+
+
+def _to_str_list(val: Any) -> list[str]:
+    if val is None or val == "":
+        return []
+    if isinstance(val, str):
+        return [s.strip() for s in val.split(",") if s.strip()]
+    if isinstance(val, (list, tuple, set)):
+        return [str(s).strip() for s in val if str(s).strip()]
+    raise ValueError(f"Expected string or list of strings, got {type(val).__name__}")
+
+
+@dataclass
+class SubmitJobSpec:
+    """Validated job submission specification for SchedulerPlugin implementations."""
+
+    job_kind: Literal["command", "interactive", "experiment"] = "command"
+    name: str = "rexp-job"
+    command: str = ""
+    partition: str | None = None
+    nodelist: list[str] = field(default_factory=list)
+    exclude_nodes: list[str] = field(default_factory=list)
+    gpu_type: str | None = None
+    gpu_count: int = 0
+    features: list[str] = field(default_factory=list)
+    exclude_features: list[str] = field(default_factory=list)
+    cpus: int = 2
+    mem_mb: int = 4096
+    time_limit: str | None = None
+    enforce_nvlink: bool = False
+    workdir: str | None = None
+    output_path: str | None = None
+    error_path: str | None = None
+    signal_before_end: str | None = None
+    user: str | None = None
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+    def validate(self) -> "SubmitJobSpec":
+        if self.job_kind not in VALID_JOB_KINDS:
+            raise ValueError(f"job_kind must be one of {VALID_JOB_KINDS}, got {self.job_kind!r}")
+        self.name = validate_job_name(self.name)
+        if self.partition is not None and str(self.partition).strip() != "":
+            self.partition = validate_slurm_ident(self.partition, label="partition")
+        else:
+            self.partition = None
+        self.nodelist = validate_node_list(self.nodelist, label="nodelist")
+        self.exclude_nodes = validate_node_list(self.exclude_nodes, label="exclude_nodes")
+        overlap_nodes = set(self.nodelist) & set(self.exclude_nodes)
+        if overlap_nodes:
+            raise ValueError(f"Nodes cannot be both selected and excluded: {sorted(overlap_nodes)}")
+
+        self.gpu_type = validate_gpu_type(self.gpu_type)
+        if isinstance(self.gpu_count, bool) or not isinstance(self.gpu_count, int) or self.gpu_count < 0 or self.gpu_count > 64:
+            raise ValueError(f"gpu_count must be an integer between 0 and 64, got {self.gpu_count!r}")
+        if self.gpu_type and self.gpu_count == 0:
+            self.gpu_count = 1
+
+        self.features = validate_feature_list(self.features, label="feature")
+        self.exclude_features = validate_feature_list(self.exclude_features, label="exclude_feature")
+        overlap_feats = set(self.features) & set(self.exclude_features)
+        if overlap_feats:
+            raise ValueError(f"Features cannot be both required and excluded: {sorted(overlap_feats)}")
+
+        if isinstance(self.cpus, bool) or not isinstance(self.cpus, int) or self.cpus < 1 or self.cpus > 1024:
+            raise ValueError(f"cpus must be an integer between 1 and 1024, got {self.cpus!r}")
+        if isinstance(self.mem_mb, bool) or not isinstance(self.mem_mb, int) or self.mem_mb < 64 or self.mem_mb > 8 * 1024 * 1024:
+            raise ValueError(f"mem_mb must be an integer between 64 and 8388608, got {self.mem_mb!r}")
+
+        self.time_limit = validate_time_limit(self.time_limit)
+        self.enforce_nvlink = bool(self.enforce_nvlink)
+        if self.enforce_nvlink and "nvlink" in self.exclude_features:
+            raise ValueError("Cannot both enforce_nvlink=True and exclude feature 'nvlink'")
+        self.workdir = validate_workdir(self.workdir)
+        self.output_path = validate_log_path(self.output_path, label="output_path")
+        self.error_path = validate_log_path(self.error_path, label="error_path")
+        self.signal_before_end = validate_signal(self.signal_before_end)
+
+        if self.user is not None and str(self.user).strip() != "":
+            self.user = validate_slurm_ident(self.user, label="user")
+        else:
+            self.user = None
+
+        cmd = str(self.command or "").strip()
+        if "\x00" in cmd:
+            raise ValueError("command must not contain NUL bytes")
+        if self.job_kind in ("command", "experiment") and not cmd:
+            raise ValueError(f"command is required for job_kind={self.job_kind!r}")
+        self.command = cmd
+
+        if not isinstance(self.extra_env, Mapping):
+            raise ValueError("extra_env must be an object mapping variable names to strings")
+        clean_env: dict[str, str] = {}
+        for k, v in (self.extra_env or {}).items():
+            key = str(k).strip()
+            if not _SAFE_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable name: {k!r}")
+            upper_key = key.upper()
+            if upper_key in _FORBIDDEN_ENV_KEYS or upper_key.startswith(_FORBIDDEN_ENV_PREFIXES):
+                raise ValueError(f"Forbidden environment variable name: {key!r}")
+            val_str = str(v)
+            if "\x00" in val_str or "\n" in val_str or "\r" in val_str:
+                raise ValueError(f"Invalid environment value for {key!r} (control characters are forbidden)")
+            clean_env[key] = val_str
+        self.extra_env = clean_env
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "SubmitJobSpec":
+        """Construct and validate a SubmitJobSpec accepting snake_case or camelCase keys."""
+        if not isinstance(raw, Mapping):
+            raise ValueError("Job specification payload must be a JSON object")
+
+        def pick(*keys: str, default: Any = None) -> Any:
+            for key in keys:
+                if key in raw and raw[key] is not None:
+                    return raw[key]
+            return default
+
+        job_kind = str(pick("job_kind", "jobKind", default="command")).strip()
+        command = str(pick("command", "cmd", default="")).strip()
+        if job_kind == "experiment" and not command:
+            project = str(pick("project", default="") or "").strip()
+            version = str(pick("version", default="v1") or "v1").strip()
+            config_file = str(pick("config", "configPath", "config_path", default="") or "").strip()
+            if project and config_file:
+                clean_proj = validate_slurm_ident(project, label="project")
+                clean_ver = validate_slurm_ident(version, label="version")
+                if (
+                    config_file.startswith("-")
+                    or ".." in config_file.split("/")
+                    or not _SAFE_CONFIG_PATH_RE.fullmatch(config_file)
+                ):
+                    raise ValueError(f"Invalid experiment config path: {config_file!r}")
+                command = f"rexp exec {shlex.quote(clean_proj)} {shlex.quote(clean_ver)} --config={shlex.quote(config_file)}"
+
+        raw_extra_env = pick("extra_env", "extraEnv", default={})
+        if raw_extra_env is None:
+            raw_extra_env = {}
+        if not isinstance(raw_extra_env, Mapping):
+            raise ValueError("extra_env must be a JSON object")
+
+        spec = cls(
+            job_kind=job_kind,  # type: ignore[arg-type]
+            name=str(pick("name", "job_name", "jobName", default="rexp-job")).strip(),
+            command=command,
+            partition=pick("partition"),
+            nodelist=_to_str_list(pick("nodelist", "nodeList", "nodes")),
+            exclude_nodes=_to_str_list(pick("exclude_nodes", "excludeNodes")),
+            gpu_type=pick("gpu_type", "gpuType"),
+            gpu_count=parse_strict_int(pick("gpu_count", "gpuCount"), "gpu_count", default=0),
+            features=_to_str_list(pick("features", "constraints")),
+            exclude_features=_to_str_list(pick("exclude_features", "excludeFeatures")),
+            cpus=parse_strict_int(pick("cpus", "cpusPerTask"), "cpus", default=2),
+            mem_mb=parse_strict_int(pick("mem_mb", "memMb"), "mem_mb", default=4096),
+            time_limit=pick("time_limit", "timeLimit"),
+            enforce_nvlink=parse_strict_bool(pick("enforce_nvlink", "enforceNvlink"), "enforce_nvlink", default=False),
+            workdir=pick("workdir", "workDir"),
+            output_path=pick("output_path", "outputPath"),
+            error_path=pick("error_path", "errorPath"),
+            signal_before_end=pick("signal_before_end", "signalBeforeEnd"),
+            user=pick("user"),
+            extra_env=dict(raw_extra_env),
+        )
+        return spec.validate()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "jobKind": self.job_kind,
+            "name": self.name,
+            "command": self.command,
+            "partition": self.partition,
+            "nodelist": list(self.nodelist),
+            "excludeNodes": list(self.exclude_nodes),
+            "gpuType": self.gpu_type,
+            "gpuCount": self.gpu_count,
+            "features": list(self.features),
+            "excludeFeatures": list(self.exclude_features),
+            "cpus": self.cpus,
+            "memMb": self.mem_mb,
+            "timeLimit": self.time_limit,
+            "enforceNvlink": self.enforce_nvlink,
+            "workdir": self.workdir,
+            "outputPath": self.output_path,
+            "errorPath": self.error_path,
+            "signalBeforeEnd": self.signal_before_end,
+            "user": self.user,
+            "extraEnv": dict(self.extra_env),
+        }
+
+
+# ---------------------------------------------------------------------------
+# AuthContext & Capabilities / Node normalization (web/src/types.ts compatible)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    """Authenticated caller identity passed through HTTP/SSE and module plugins."""
+
+    user_id: str
+    name: str
+    email: str = ""
+    groups: tuple[str, ...] = ()
+    role: Literal["admin", "writer", "viewer"] = "admin"
+    strategy: str = "none"
+    authenticated: bool = True
+
+    def to_client_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.user_id,
+            "name": self.name,
+            "email": self.email,
+            "groups": list(self.groups),
+            "role": self.role,
+            "strategy": self.strategy,
+        }
+
+
+DEFAULT_CAPABILITIES: dict[str, bool] = {
+    "listInstances": False,
+    "telemetryGpu": False,
+    "telemetryCpu": False,
+    "healthCheck": False,
+    "market": False,
+    "billing": False,
+    "create": False,
+    "power": False,
+    "release": False,
+    "nonGpu": False,
+}
+
+
+def normalize_capabilities(partial: Mapping[str, Any] | None = None) -> dict[str, bool]:
+    merged = dict(DEFAULT_CAPABILITIES)
+    if partial:
+        for k in DEFAULT_CAPABILITIES:
+            if k in partial:
+                merged[k] = bool(partial[k])
+    return merged
+
+
+def num_or_null(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or text in ("[N/A]", "N/A", "Not Supported", "-"):
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _normalize_excluded_gpus(raw_list: Any) -> list[int]:
+    if not raw_list:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw_list:
+        if isinstance(item, bool):
+            continue
+        try:
+            idx = int(item)
+        except (TypeError, ValueError):
+            continue
+        if idx >= 0 and idx not in seen:
+            seen.add(idx)
+            out.append(idx)
+    out.sort()
+    return out
+
+
+def _normalize_physical_to_slurm_map(raw_map: Any, excluded_gpus: Sequence[int]) -> dict[str, int]:
+    if not isinstance(raw_map, Mapping):
+        return {}
+    excluded_set = set(excluded_gpus)
+    out: dict[str, int] = {}
+    for k, v in raw_map.items():
+        try:
+            phys = int(k)
+            slurm_idx = int(v)
+        except (TypeError, ValueError):
+            continue
+        if phys < 0 or slurm_idx < 0 or phys in excluded_set:
+            continue
+        out[str(phys)] = slurm_idx
+    return out
+
+
+def compute_physical_to_slurm_index(
+    physical_indices: Sequence[int],
+    excluded_gpus: Sequence[int] = (),
+    explicit_map: Mapping[Any, Any] | None = None,
+    *,
+    slurm_total_gpus: int | None = None,
+) -> dict[int, int]:
+    """Compute physical GPU index -> Slurm GRES index mapping.
+
+    Uses explicit mapping when provided. When `slurm_total_gpus` equals or exceeds
+    the total number of physical GPUs (e.g. a faulty GPU is still present in
+    `gres.conf` as `v100_faulty`), defaults to identity `{phys: phys}` for usable
+    GPUs instead of shifting indices. Otherwise compresses non-excluded physical
+    indices in ascending order to `0..N-1` (e.g. physical `[0, 1]` with
+    `excluded=[0]` and `gres.conf` omitting GPU 0 maps physical `1 -> slurm 0`).
+    """
+    excluded_set = {int(i) for i in excluded_gpus if not isinstance(i, bool) and int(i) >= 0}
+    if explicit_map:
+        resolved: dict[int, int] = {}
+        for k, v in explicit_map.items():
+            if isinstance(k, bool) or isinstance(v, bool):
+                continue
+            try:
+                p, s = int(k), int(v)
+            except (TypeError, ValueError):
+                continue
+            if p >= 0 and s >= 0 and p not in excluded_set:
+                resolved[p] = s
+        if resolved:
+            return resolved
+
+    all_phys = sorted({int(i) for i in physical_indices if not isinstance(i, bool) and int(i) >= 0})
+    usable = [phys for phys in all_phys if phys not in excluded_set]
+    if not excluded_set:
+        return {phys: phys for phys in usable}
+    if slurm_total_gpus is not None and not isinstance(slurm_total_gpus, bool):
+        total_phys_count = len(set(all_phys) | excluded_set)
+        if int(slurm_total_gpus) >= total_phys_count and total_phys_count > 0:
+            return {phys: phys for phys in usable}
+    return {phys: slurm_idx for slurm_idx, phys in enumerate(usable)}
+
+
+_NORMALIZED_SECRET_KEYS: frozenset[str] = frozenset({
+    "password", "passwd", "secret", "token", "privatekey", "apikey", "xapikey",
+    "accesskey", "secretkey", "sk", "ak", "authorization", "cookie",
+    "credential", "credentials", "bearer", "sshpassword", "webtoken", "devtoken",
+})
+
+
+def _is_secret_key_name(key: str) -> bool:
+    low = str(key).strip().lower()
+    if low in _SECRET_KEY_TOKENS:
+        return True
+    compact = re.sub(r"[^a-z0-9]", "", low)
+    if compact in _NORMALIZED_SECRET_KEYS or compact.endswith(_SECRET_KEY_SUFFIXES):
+        return True
+    words = [tok.lower() for tok in _KEY_WORD_RE.findall(str(key))]
+    if any(w in _SECRET_KEY_TOKENS for w in words):
+        return True
+    bigrams = {f"{words[i]}_{words[i + 1]}" for i in range(len(words) - 1)}
+    return bool(bigrams & _SECRET_KEY_TOKENS)
+
+
+def _sanitize_recursive(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 16:
+        return None
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sanitize_recursive(v, _depth=_depth + 1)
+            for k, v in value.items()
+            if not _is_secret_key_name(str(k))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_recursive(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, str):
+        return redact_bearer_tokens(value)
+    return value
+
+
+def sanitize_event_payload(value: Any) -> Any:
+    """Recursively strip secret keys and redact Bearer tokens from event metadata."""
+    return _sanitize_recursive(value)
+
+
+def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a NodeDescriptor registered by any ProviderPlugin."""
+    node_id = str(raw.get("id") or "").strip()
+    provider = str(raw.get("provider") or "").strip()
+    if not node_id or not provider:
+        raise ValueError("Node descriptor requires id and provider")
+
+    accelerator = str(raw.get("accelerator") or "nvidia")
+    excluded_gpus = _normalize_excluded_gpus(raw.get("excludedGpus") or raw.get("excluded_gpus"))
+    raw_reasons = raw.get("excludedGpuReasons") or raw.get("excluded_gpu_reasons") or {}
+    excluded_reasons = {str(k): str(v) for k, v in raw_reasons.items()} if isinstance(raw_reasons, Mapping) else {}
+    for idx in excluded_gpus:
+        excluded_reasons.setdefault(str(idx), "hardware_fault")
+    phys_to_slurm = _normalize_physical_to_slurm_map(
+        raw.get("physicalToSlurmIndex") or raw.get("physical_to_slurm_index"),
+        excluded_gpus,
+    )
+
+    features_raw = raw.get("features") or []
+    features = [str(f).strip() for f in features_raw if str(f).strip()]
+    tags_raw = raw.get("tags") or []
+    tags = [str(t).strip() for t in tags_raw if str(t).strip()]
+
+    zone = str(raw.get("zone") or "").strip()
+    if not zone:
+        for f in features:
+            if f.startswith("zone-"):
+                zone = f
+                break
+        if not zone:
+            zone = "cloud" if provider in ("autodl", "scnet", "mornai") else "zone-a"
+
+    pricing = raw.get("pricing")
+    if not isinstance(pricing, Mapping):
+        pricing = {"amount": 0, "unit": "free", "currency": "CNY"}
+    else:
+        pricing = {
+            "amount": float(pricing.get("amount", 0) or 0),
+            "unit": str(pricing.get("unit") or "free"),
+            "currency": str(pricing.get("currency") or "CNY"),
+        }
+
+    return {
+        "id": node_id,
+        "provider": provider,
+        "name": str(raw.get("name") or node_id),
+        "group": str(raw.get("group") or provider),
+        "region": str(raw.get("region") or ""),
+        "zone": zone,
+        "status": str(raw.get("status") or "running"),
+        "os": "windows" if str(raw.get("os") or "linux").lower() == "windows" else "linux",
+        "accelerator": accelerator,
+        "noGpu": bool(raw.get("noGpu") or raw.get("no_gpu") or accelerator == "none"),
+        "protected": bool(raw.get("protected", False)),
+        "ssh": dict(raw["ssh"]) if isinstance(raw.get("ssh"), Mapping) else None,
+        "gpuFilter": str(raw["gpuFilter"]) if raw.get("gpuFilter") else None,
+        "pricing": pricing,
+        "tags": tags,
+        "features": features,
+        "slurmNode": str(raw.get("slurmNode") or raw.get("slurm_node") or "") or None,
+        "excludedGpus": excluded_gpus,
+        "excludedGpuReasons": excluded_reasons,
+        "physicalToSlurmIndex": phys_to_slurm,
+        "capabilities": normalize_capabilities(raw.get("capabilities")),
+        "preemption": dict(raw["preemption"]) if isinstance(raw.get("preemption"), Mapping) else None,
+        "meta": dict(raw.get("meta") or {}) if isinstance(raw.get("meta"), Mapping) else {},
+    }
+
+
+def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip secrets/credentials before sending node metadata over HTTP/SSE."""
+    raw_ssh = node.get("ssh")
+    ssh_out: dict[str, Any] | None = None
+    if isinstance(raw_ssh, Mapping):
+        hint = raw_ssh.get("commandHint")
+        if not hint:
+            if raw_ssh.get("local"):
+                hint = "local"
+            elif raw_ssh.get("alias"):
+                hint = f"ssh {raw_ssh['alias']}"
+            elif raw_ssh.get("host"):
+                user = raw_ssh.get("user") or "root"
+                port = int(raw_ssh.get("port") or 22)
+                port_part = f" -p {port}" if port != 22 else ""
+                hint = f"ssh {user}@{raw_ssh['host']}{port_part}"
+        ssh_out = {
+            "local": True if raw_ssh.get("local") else None,
+            "alias": raw_ssh.get("alias"),
+            "host": raw_ssh.get("host"),
+            "port": raw_ssh.get("port"),
+            "user": raw_ssh.get("user"),
+            "jumpHost": raw_ssh.get("jumpHost"),
+            "commandHint": hint,
+        }
+        ssh_out = {k: v for k, v in ssh_out.items() if v is not None}
+
+    result = dict(node)
+    result["ssh"] = ssh_out
+    raw_meta = node.get("meta")
+    if isinstance(raw_meta, Mapping):
+        result["meta"] = _sanitize_recursive(raw_meta)
+    return result

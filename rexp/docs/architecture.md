@@ -345,3 +345,71 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 ### MUSA backend
 
 `resources.accelerator_backend` accepts `musa`. Vendor JSON inventory supplies numeric runtime indices, immutable GPU UUIDs, per-card MiB and backend=musa. env_cache adds nullable torch_musa, musa_available, musa_device_count and musa_error columns through additive migration. Environment probes run in the registered experiment interpreter. Missing/false MUSA capability blocks admission even if CUDA is available. GPU access policy and lease identity retain vendor UUIDs; runtime masks use numeric MUSA_VISIBLE_DEVICES resolved from current inventory. Invalid inherited masks grant no devices; container MTHREADS_VISIBLE_DEVICES is preserved. Ray advertises musa capability while platform leases, not Ray GPU slots, govern each trial. MPC partitions and mixed-vendor topology are outside this initial mapping contract.
+
+## SSH 用户安装登记
+
+`~/.rexp/config.yaml` 为当前远端 OS 账户保存默认根目录与绝对运行环境/命令入口；
+控制端无需持有安装历史。init 在绑定平台运行环境、注册用户入口后保存登记；
+切换默认根目录会移除旧运行环境登记，防止混用。非交互 SSH 的发现不依赖 PATH，
+插件优先使用明确设置或已登记环境，失效时报告错误，不代用全局包。
+新建 POSIX 数据根目录及配置目录默认私有；已有目录、系统入口和运行中进程不改动。
+
+
+## 实验室 HTTP 分支补充
+
+实验室采用中央Web管理、各节点独立调度。新成员提交由 Linux Unix socket peer UID 鉴权，节点 HTTP 的全权限 bearer 只存在中央后端。Web角色/归属检查不能由前端代替，SSH成员接口不允许调整 priority。`rexp api serve` 以单一节点守护进程同时承载 HTTP API、Unix socket broker 与内嵌调度器控制器（`EmbeddedSchedulerController`；默认启动时不自动开启调度，可由管理 API 或 `--start-scheduler` 开启），并对控制目录写操作加跨进程文件锁（`.platform/lab-control.lock`）和原子替换。实验子进程的 `WorkerStore` 在遇到 broker 短暂重启或连接中断时自动指数退避重试（默认最多 30s），避免长任务因守护进程重启而崩溃。详情见 docs/lab-http-plan.md。
+
+`runs` 增加 `priority INTEGER NOT NULL DEFAULT 0`、`owner_uid INTEGER`、`owner_name TEXT`、`yield_resume INTEGER NOT NULL DEFAULT 0`、`source_directory TEXT`、`run_dir TEXT`；旧记录不自动分配 owner。多用户物理节点在成员首次提交实验时自动在其家目录下创建或复用个人实验空间 `~/rexp/`（产物存放在 `~/rexp/runs/<project>/<version>/<run_id>/`，支持成员通过 `rexp workspace --path` 或本人持有的顶层 `~/rexp` 软链接指向数据盘；旧路径 `PLATFORM_ROOT/runs/<owner_name>/...` 与平铺路径自动向后兼容）；云端单 `root` 租卡容器（`--cloud-container`）则在 `PLATFORM_ROOT/users/<owner_name>/rexp/runs/...` 下按 Hub 逻辑用户名隔离。priority越小越先，Tune lease继承父级priority并叠加让位值。`lab_workers(run_id PRIMARY KEY, token_hash, uid)` 保存每次启动的 run capability，成员worker不能更新归属/优先级/资源。`.platform/lab-control.json` 保存安装UUID、socket、multi_user、cloud_container、token_hash，raw token仅在创建/轮换时返回；`.platform/sources/<run>`保存受保护源码，成员运行副本在run metadata/source；`.platform/lab-environments.json` 保存成员环境归属；`.platform/lab-workspaces.json` 保存成员自定义实验空间路径。控制目录仅服务账号可写。
+
+`api` 命令负责节点凭据与前台服务；`lab` 命令负责成员连接、环境登记、分页、提交及自己run管理。GET /runs 分页在SQLite执行，page_size最大100；Web SSE只在有订阅时采样，普通轮询不延长管理员会话。
+
+
+### 实验室节点调度
+
+普通实验和 Tune 尝试共用节点派发顺序。实验室节点向中央 Web 提供同源的分页等待队列，中央只调用管理 API。兼容卡被部分占用时，节点可以为前面的多卡实验留住空闲卡，再派发使用其他卡的实验。管理员确认优先运行方案后，节点在检查点边界暂停必要的实验，待设备实际释放后派发目标。目标结束后，让位实验按原顺位续跑。普通手动暂停由用户继续。
+
+派发前通过 `resource_snapshot.external_occupancy` 探测硬件空卡状态（CUDA / MUSA / Ascend NPU）：对平台未分配的卡，只要存在活跃计算进程或已用显存达到 512 MiB 阈值，即视为外部占用，自动跳过不分配也不纳入优先运行让位方案；同时解析占卡进程的 OS 用户名，在 `wait_reason` 与 `/api/v1/resources` 的 `processes[]` 中返回。
+
+支持通过 `resources.gpu_model` 在单节点内按显卡/NPU 型号（词边界忽略大小写匹配）与 `gpu_count` 自动选卡、多卡逻辑留位及优先运行让位，无需在配置中写死物理卡号 `gpu_ids`，兼容同机混插多型号设备的场景。
+
+### 轻量中央控制面（Central Hub）
+
+`rexp/hub/` 与 `rexp hub` CLI 提供无 UI 的中央控制面（`hub.db` 存放在中央服务器本地盘，不放 NAS）：登记并健康检查多个 Node Agent，每次调用强制校验 `X-REXP-Node` 实例 UUID 且禁止 HTTP 重定向；提供全集群节点/卡型/外部占卡聚合视图（`/api/v1/hub/overview`）；基于一致 Linux 用户名自动向节点核验并缓存 `(username, uid)` 绑定，在定向路由 `/api/v1/hub/nodes/<node_id>/*` 上强制实施成员归属隔离、管理员定时过期会话（轮询不自动续期）与集中审计日志。
+
+### 开放微内核架构（Open Micro-Kernel + Slurm 26.11，v0.3）
+
+为统一 GPU 实时遥测、硬件健康体检、Slurm 26.11 全网调度与云算力 Provider，`rexp/hub/kernel/` 与 `rexp/hub/plugins/` 引入纯标准库 + PyYAML 的开放微内核（零重依赖，不再依赖 `ssh_tunnel.py` 常驻隧道）：
+
+- **微内核核心（`rexp/hub/kernel/`）**：
+  - `contracts.py`：统一响应包络（`ok_envelope`/`err_envelope`）、通用作业 10 态有限状态机（`queued`/`preparing`/`running`/`verifying`/`completed`/`cancelling`/`cancelled`/`failed`/`recovering`/`orphaned` 与 `map_slurm_state`）、`SubmitJobSpec` 及 Slurm 参数白名单安全校验（所有外部命令一律 `shell=False`）。
+  - `protocols.py`：5 类开放 `typing.Protocol`（`AuthPlugin`、`SchedulerPlugin` 含预留 `PreemptionHook` 接口、`ProviderPlugin`、`CollectorPlugin`、`ModulePlugin`）。
+  - `registry.py`：声明式 `schemaVersion: 1` YAML 插件清单加载器（内置默认清单 + `~/.config/rexp/plugins.yaml` / `REXP_PLUGINS_CONFIG` 覆盖、支持热重载与 `enabled: false` 显式禁用、非法清单仅记录结构化错误不拖垮核心）及 `importlib.metadata.entry_points(group="rexp.plugins")` 外部插件自动发现。
+  - `store.py` / `sse.py` / `host.py` / `ssh_runner.py`：2s 环形历史 + 1m SQLite 降采样、30min 僵尸卡识别（`stalled`）、1.5s 合并 SSE 推送 + 20s 心跳（`X-Accel-Buffering: no`）、按需待机控制器 `OnDemandController`（0 访客自动释放全部 SSH 采集子进程，1 访客连入 `/api/stream` 立即唤醒）与直接复用 `~/.ssh/config` 的 `SshRunner`。
+- **官方内置插件（`rexp/hub/plugins/`）**：
+  - `auth/{none,forward_auth}`：第一版默认 `none` 免登录直通；预留外部反代（Traefik + Authelia / Pocket ID）`forward-auth` 身份头插件（强制校验 `trustedProxies` 对端 IP CIDR，可选 `sharedSecretHeader`/`sharedSecret`，重复身份头 Fail-Closed）。
+  - `schedulers/{slurm,drain_guard,preemption}`：原生对齐 Slurm `26.11.1`（`data_parser/v0.0.46`）JSON 协议（安全解包 `{set, infinite, number}` 与 `NO_VAL=4294967294`），提交自动附加 `--output=<logDir>/rexp-slurm-%j.out` 并持久化 `job_meta`（支持运行中与 `sacct` 历史任务的本地/跨节点安全日志尾读），`extraEnv` 通过子进程环境注入且 `--export=ALL,<KEY>` 仅传变量名、剥离 Hub 进程密钥；支持按机器（`-w`）、排除节点（`-x`）、卡型（`--gres=gpu:<type>:<n>`）、精度/互联特征（`--constraint`）、三类作业（`command`/`interactive` 含 `--overlap` 与真实 OS 用户/`experiment` 走前台 `rexp exec`）与单卡 `Drain`/`Resume`；`SingleGpuDrainGuard` 以 `mem > 500 MiB OR util > 5%`、`gpuUpdatedAt`/`processesUpdatedAt` 独立时间戳、2-tick 释放防抖及待机单次探针保护非 Slurm 野进程，支持豁免 `rexp-preemptd` 管理的借卡 PID，且严格保护 `manual_exclude:` / `hardware_fault:` 绝不自动恢复。
+  - `collectors/{nvidia_smi,linux_cpu,win_cpu,health_probe}`：零代理采集与只读体检；`nvidia_smi` 对 `excludedGpus` 输出屏蔽槽位而不丢失计数，`health_probe` 同步查询 `pstate`（空载 `P8` PCIe Gen1 正常节能不误报、限频掩码 `0xE8`、兼容 4/8 位 PCIe 域与 V100 Page Blacklist / SRAM Uncorrectable），且对含坏卡节点通过 `-i <healthy>` 避免触发坏卡 NVML 异常。
+  - `providers/{static_ssh,slurm_nodes,mock,autodl,scnet,mornai}`：支持本地/SSH 静态节点、Slurm 叠加层、4 节点异构 Mock 与标准库轻封装云算力（AutoDL Standard+Pro 分流、SCNet HMAC、MornAI，全员限制 `http(s)://` 防 SSRF，无凭据静默降级）。
+  - `modules/{monitor,health,jobs,nodes_admin,cloud,ai_mcp,preemption}`：统一挂载 `/api/me`、`/api/plugins`、`/api/stream`（`HTTP/1.1` + `Connection: close` + `event: ping`）、`/api/plugins/*`（含 `GET /api/plugins/jobs/:jobId/logs`）、`/api/preemption/*`、`/api/ai/{skill,config}` 与原生 Streamable HTTP `/mcp` 路由至 `rexp/hub/http_api.py`（`POST /api/plugins/reload` 实时启停模块路由），并同步在 `rexp/hub/mcp.py` 保留 stdio MCP 入口。
+- **原生 Streamable HTTP MCP 与动态集群 Skill（Stage 2c，`ai-mcp` 模块）**：
+  - `rexp/hub/plugins/modules/ai_mcp.py` 仅使用 Python 标准库实现 MCP `2025-03-26` Streamable HTTP（`HTTP/1.1` 持久连接、`POST /mcp` JSON-RPC 2.0 + `protocolVersion` 协商 + `Mcp-Session-Id` 会话、`notifications/initialized` 与 JSON-RPC Response 返回无 `Content-Type` 的 `202` 空体、`GET /mcp` 返回 `405 Allow: POST, DELETE`、`DELETE /mcp` 返回 `204`），默认启用且可通过 `plugins.yaml` 中 `plugins.modules.ai-mcp.enabled: false` 实时热禁用。
+  - 进程内直接路由 16 个统一工具（只读 9 项 `viewer`+ 含 `slurm_job_logs` 与 `preemption_status`、写入 5 项非 `viewer` 含 `preemption_submit_borrow`/`preemption_cancel_borrow`、单卡 Drain/Resume 2 项 `admin`）；`slurm_cancel_job` 与 `preemption_cancel_borrow` 强制要求 `confirm: true`；严禁向 MCP 暴露云实例释放（`release`）或云电源破坏操作；`/mcp` 与 `/api/ai/*` 统一走 `PluginHost.authenticate`（与 `none` / `forward-auth` Fail-Closed 策略一致）。
+- **事件触发式透明单卡借还子系统（`rexp/preempt/` + `tools/slurm-preempt/`）**：
+  - **零 Slurm C 源码补丁**：保持上游 Slurm 26.11 + `cgroup/v2` 原样，通过 `Prolog` / `Epilog` / `TaskProlog` 钩子与节点级守护进程 `rexp-preemptd`（SQLite WAL 持久化与启动崩溃恢复）实现透明借卡。
+  - **`LD_PRELOAD` CUDA Driver 拦截门（`rexp/preempt/c/librexp_gpu_gate.c`）**：进程以严格只读方式映射 64 字节 `RexpGateShm`（`0=ACTIVE`、`1=LENT_OWNER`、`2=FROZEN_BORROWER`）；x86_64 下使用编译期只读 `.text` 静态跳板表（2048 槽位，快路径 ~1.5ns 且零寄存器破坏，支持 `dlsym` + 递归 `cuGetProcAddress`/`cuGetProcAddress_v2` 拦截及 `flags=0`/`flags=2` 去重，内置 `pthread_atfork`）；仅在实际调用 `cuMemAllocManaged`/`cuIpc*`/`cuCtxEnablePeerAccess`/`ncclCommInit*` 时一次性上报 `UNSUPPORTED` 禁用 State B 借出（绝不在符号解析期误报）。
+  - **严格事件触发归还**：`IdleCycleTracker` 仅用于借出侧防 DataLoader 抖动与周期自适应阈值（永不主动提前归还）；归还仅由 Owner CUDA 调用（`gate.sock` + 内核 `SO_PEERCRED` 校验）、Slurm `Prolog` 或管理员 `/api/preemption/reclaim` 触发；强制执行 Host `MemAvailable` 安全裕量、WSL2 熔断、NVIDIA `#53` suspend-before-kill 与 `#66` `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`，冻结恢复严格遵守 `SIGCONT -> restore -> unlock -> borr_shm=0`。
+  - **Hub 微内核集成**：`CudaCheckpointPreemptionPlugin` / `MockPreemptionPlugin` 实现 `PreemptionHook`（`id="cuda-checkpoint"`），本地节点直连 `control.sock`、远端节点复用 `SshRunner` 调用 `rexp preempt ... --json`（零新增节点 TCP 端口），并在 `TelemetryStore` 上叠加可选 `GpuMetric.preemption` 字段及向 `SingleGpuDrainGuard` 注入借卡 PID 豁免。
+  - `GET /api/ai/skill` 依据实时 `slurm_capabilities`（含节点按卡型可用数 `availableGpuTypes` 与 `gpuTypeFeatures`）动态渲染脱敏 `rexp-cluster` `SKILL.md`（零 RFC1918 私网 IP、零凭据），支持 `Accept: text/markdown` 与 `?format=json`；`GET /api/ai/config` 对 `Host` / `X-Forwarded-Proto` 做白名单校验防注入并返回 `claude` / `codex` / `agy` 接入片段与 Skill 安装命令。
+
+### 统一 Web 前端（Stage 2b：`web/` 插件化页面，移除过渡期 Node `monitor/`）
+
+`web/`（React 19 + Tailwind v4 + motion/react）是唯一前端，由 `rexp hub serve` 直接托管（`REXP_WEB_DIST` → 包内 `rexp/hub/web` → 仓库 `web/dist` 依次查找），支持哈希路由（`#/monitor`、`#/jobs`、`#/cloud`、`#/system`）与 `npm --prefix web test`（Node 22 内置 `node:test` 白盒单测）。过渡期的 Node.js `monitor/` 服务端与其旧用例已整体删除，全部接口由 Python 微内核提供（`/api/me`、`/api/plugins`、`/api/stream`、`/api/plugins/*`）。
+
+- **前端插件注册表**（`web/src/lib/plugin-registry.tsx`）：每个页面是一个 `UiPlugin`，注册顶层导航（`NavItemDef`，可带手机端短标签 `shortLabel`）或插槽（`node-card-badges` / `node-card-actions` / `node-detail-tabs`），壳层（`web/src/shell/AppShell.tsx`）不感知具体业务，并以服务端时间戳对齐时钟偏移、监听 `event: ping` 心跳及标签页隐藏时暂停轮询定时器。内置：`monitor`（算力大盘）、`health`（节点抽屉「硬件体检」页签）、`jobs`（作业与选卡 + 实时日志弹窗 `JobLogsDialog`）、`cloud`（云算力）、`system`（插件与节点）。
+- **共享词汇**（`web/src/lib/fleet.ts`）：区域（Zone A 万兆主力 / Zone B 边缘 / 云端）、能力标签（FP16/BF16/FP8/FP4/NVLink/P2P、显存档位，支持异构节点按卡型 `gpuTypeFeatures` 精准过滤）与每卡调度角色 `gpuRole()`（空闲 / Slurm 作业 / 野进程 / 僵尸卡 / 已排除 / 故障屏蔽），大盘、悬停卡片、抽屉与选卡器对同一张卡给出同一结论，规则与 `store.py` / `drain_guard.py` 一致；故障屏蔽卡与 `*_faulty` 卡型永不计为空闲或容量。
+- **算力大盘**：区域 × 状态（全部 / 有空闲 / 满载 / 需关注，含硬件严重告警与 Slurm DOWN/DRAIN）组合筛选；GPU 水箱叠加野进程、僵尸卡、已排除（斜纹 + 禁止图标）与故障屏蔽（红色交叉斜纹 + 扳手、无水位）；节点抽屉展示能力标签、每卡「物理 # / Slurm #」编号与归属作业进度，并可就地「手动排除 / 恢复调度」（调用 `POST /api/plugins/jobs/nodes/:node/gpus/:idx/drain|resume`，`indexSpace=physical`，toast 撤销；非静态 `hardware_fault` 卡支持管理员二次确认强制恢复，静态 `excludedGpus` 需在主机配置中解除）。
+- **作业与选卡**：候选机器按共享 GPU 轴对齐成条，需求卡数为分界线；硬条件不满足的机器进入带原因的收纳区（一键放宽）；实时显示与后端 `build_sbatch_argv` 同序的 `--partition/--nodelist/--exclude/--gres/--constraint`；三种模式（任意命令 / 交互开发卡 / 规范实验）显式提交；队列按 运行中 / 排队中 / 已结束 分栏，展示通过 `POST /api/plugins/jobs/<job_id>/report` 或 `scontrol update JobId=$SLURM_JOB_ID Extra=...` 上报的进度与指标，取消需二次确认。可用卡数 = Slurm 未分配 ∩ 遥测空闲：异构节点（如 2×4090 + 2×5090）按 `/api/plugins/jobs/capabilities` 的 `availableGpuTypes[卡型]` 精确计数，卡型按规范化全等匹配（`4090` = `rtx4090` ≠ `rtx4090d`）；「野进程 −N」只在该卡型上真实存在野进程时出现；无逐卡遥测（待机 / 纯 Slurm 节点 / 型号名对不上 GRES 类型）时回退到 Slurm 计数而非归零；整机 `DRAIN` / `DRAINING` / `DRAINED` 进入收纳区（单卡排空的 `DEGRADED` 仍可调度）；卡数减到 0 时同时清空卡型（仅 CPU 作业）。
+- **云算力**：AutoDL / SCNet / MornAI 状态与余额（仅对已配置账户请求钱包）、按计费状态分栏的实例、SSH 复制；开机 / 无卡开机 / 关机立即生效带撤销，释放需输入实例名确认。
+- **插件与节点 · AI CLI 集成**：页面顶部的「AI CLI 集成」卡片读取 `GET /api/ai/config`，常显 MCP 接入地址（一键复制），把 16 个工具按 只读 / 写入需确认 / 管理员 画成一格一工具的分层条与泳道（按当前账号角色标出不可用的层，点按工具名看用途），并单列「已禁止 AI 触发」（云实例释放 / 开关机）；Claude Code / Codex CLI / Antigravity / 动态 Skill 分段切换真实接入命令或 `mcpServers` JSON；展开时才请求 `GET /api/ai/skill?format=json` 预览并复制当前集群的脱敏 `SKILL.md`。模块未启用（404）时显示待机说明。插件徽章同时认 `running` / `active`，状态全部中文化；主机保存仅当前会话热重载（`persist=False`）。
+- **零空闲 GPU 红线**：无常驻 `backdrop-filter`、无 `background-attachment: fixed`、无无限动画（状态点静态）；实时数值只用 CSS `transform` + `React.memo`，弹簧动效只在交互瞬间。
+- **CI**：`frontend-build` 产出 `web/dist`；`ui-smoke` 复用 `python-tests` 的 `.venv` 缓存，以 `python -m rexp hub serve --mock --monitoring-mode always` 托管该产物，运行 `tools/ui_smoke.cjs`（Playwright）采集 `desktop-1440 / desktop-drawer / desktop-jobs / desktop-cloud / desktop-system / mobile-390 / mobile-jobs-390 / mobile-system-390` 截图并断言 0 console error、0 page error、0 个 4xx/5xx 请求、v2 排版修复项、异构节点按 `rtx5090` 筛选不误报野进程，以及 AI 集成卡片（16 工具 9/5/2 分层、接入片段、SKILL.md 预览无私网 IP、390px 代码框不溢出）。

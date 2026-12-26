@@ -15,24 +15,109 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  verify-before-publish:
+    name: Pre-Publish Real Test Gate
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Run frontend tests & build
+        run: |
+          npm --prefix web ci --prefer-offline --no-audit
+          if node -e "const p=require('./web/package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+            npm --prefix web test
+          fi
+          npm --prefix web run build
+
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Run Python real test suite
+        run: |
+          pip install --quiet -e .
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+  publish:
+    needs: [verify-before-publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build unified Web UI (web/dist -> rexp/hub/web)
+        run: |
+          npm --prefix web ci --prefer-offline --no-audit
+          npm --prefix web run build
+          rm -rf rexp/hub/web
+          mkdir -p rexp/hub/web
+          cp -R web/dist/. rexp/hub/web/
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
       - name: Install build
         run: pip install build
+
       - name: Build server package (rexprun)
         run: python -m build --outdir dist
+
+      - name: Verify embedded SPA assets in wheel & sdist
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          import zipfile
+
+          whls = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert whls, "No wheel built"
+          assert sdists, "No sdist built"
+          with zipfile.ZipFile(whls[0]) as z:
+              names = z.namelist()
+              assert "rexp/hub/web/index.html" in names, "Missing embedded rexp/hub/web/index.html in wheel"
+              assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded rexp/hub/web/assets/ in wheel"
+              print("Publish wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
+          with tarfile.open(sdists[0], "r:gz") as t:
+              tnames = t.getnames()
+              assert any("/rexp/hub/web/index.html" in n for n in tnames), "Missing embedded rexp/hub/web/index.html in sdist"
+              print("Publish sdist verified:", sdists[0], "with", len(tnames), "entries")
+          PY
+
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.TEST_PYPI_TOKEN }}
           repository-url: https://test.pypi.org/legacy/
+
       - name: Publish to PyPI
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.target == 'pypi'
         uses: pypa/gh-action-pypi-publish@release/v1
