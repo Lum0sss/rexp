@@ -50,17 +50,20 @@ export function CopyField({
   label,
   className,
   copyLabel = "复制",
+  codeClassName = "truncate",
 }: {
   value: string;
   label?: string;
   className?: string;
   copyLabel?: string;
+  /** Overflow behaviour of the code box (default `truncate`; e.g. `break-all sm:truncate` wraps on phones). */
+  codeClassName?: string;
 }) {
   return (
     <div className={cn("flex min-w-0 items-center gap-2", className)}>
       {label && <span className="shrink-0 text-[11px] text-ink-3">{label}</span>}
       <code
-        className="min-w-0 flex-1 truncate rounded-md bg-surface-2 px-2 py-1 font-mono text-[11px] text-ink-2 ring-1 ring-inset ring-line"
+        className={cn("min-w-0 flex-1 rounded-md bg-surface-2 px-2 py-1 font-mono text-[11px] text-ink-2 ring-1 ring-inset ring-line", codeClassName)}
         title={value}
       >
         {value}

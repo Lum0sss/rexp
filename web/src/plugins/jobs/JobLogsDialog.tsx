@@ -167,15 +167,16 @@ function LogsBody({
 
       <dl className="mt-3 grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 text-[12px] sm:grid-cols-[88px_minmax(0,1fr)]">
         <Detail label="节点">
-          <span className="inline-flex min-w-0 items-center gap-1.5 text-ink-2">
-            <Server className="size-3.5 shrink-0 text-ink-4" />
+          {/* One baseline: `node-main · GPU 0,1,2,3` — the node name is not repeated when the placement is on it. */}
+          <span data-testid="job-log-node" className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-ink-2">
+            <Server className="size-3.5 shrink-0 self-center text-ink-4" />
             <span className="min-w-0 truncate">{nodeText || (lane === "queued" ? "尚未分配" : "—")}</span>
+            {placement.map((p) => (
+              <span key={p.node || "_"} className="shrink-0 font-mono text-[11.5px] text-ink-3">
+                · {p.node && p.node !== nodeText && p.node !== job.nodes ? `${p.node} ` : ""}GPU {p.physical.join(",")}
+              </span>
+            ))}
           </span>
-          {placement.length > 0 && (
-            <span className="ml-2 font-mono text-[11.5px] text-ink-3">
-              {placement.map((p) => `${p.node ? `${p.node}: ` : ""}GPU ${p.physical.join(",")}`).join(" · ")}
-            </span>
-          )}
         </Detail>
         <Detail label="工作目录">
           <span className="block min-w-0 break-all font-mono text-[11.5px] text-ink-2">{job.workdir || "—"}</span>
@@ -187,7 +188,8 @@ function LogsBody({
         )}
         {job.submitLine && (
           <Detail label="提交行">
-            <CopyField value={job.submitLine} />
+            {/* Phones cannot hover the title: wrap below `sm` so --gres / --constraint stay readable. */}
+            <CopyField value={job.submitLine} codeClassName="break-all sm:truncate" />
           </Detail>
         )}
         {(required.length > 0 || excluded.length > 0) && (

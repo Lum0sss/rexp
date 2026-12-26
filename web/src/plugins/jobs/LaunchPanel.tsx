@@ -639,7 +639,7 @@ function Resources({
   idPrefix: string;
 }) {
   return (
-    <div className="space-y-2">
+    <div className="space-y-2.5">
       <ResourceRow
         id={`${idPrefix}-cpu`}
         label="CPU 核"
@@ -717,8 +717,9 @@ function ResourceRow({
   };
   return (
     <div>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 sm:grid-cols-[3.25rem_minmax(0,1fr)_auto]">
-        <span className="col-span-2 text-[11.5px] font-medium text-ink-2 sm:col-span-1">{label}</span>
+      {/* Label stacked above at every width: the 5 presets + pencil get the full row, so `128G` / `256G` never truncate. */}
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+        <span className="col-span-2 text-[11.5px] font-medium text-ink-2">{label}</span>
         {custom ? (
           <span className="flex min-w-0 items-center gap-1.5">
             <TextInput value={value} onChange={onChange} placeholder={placeholder} mono={mono} invalid={!!error} ariaLabel={`${ariaLabel}（自定义）`} inputMode={inputMode} />
@@ -737,7 +738,7 @@ function ResourceRow({
           title={custom ? "回到预设" : "自定义数值"}
         />
       </div>
-      {custom && error && <span className="mt-1 block text-[11px] text-crit sm:pl-[3.75rem]">{error}</span>}
+      {custom && error && <span className="mt-1 block text-[11px] text-crit">{error}</span>}
     </div>
   );
 }
@@ -757,7 +758,7 @@ function SignalToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
       <BellRing className={cn("size-3.5 shrink-0", on ? "text-accent" : "text-ink-4")} />
       <span className="min-w-0 flex-1">
         <span className="block text-[12px] font-medium text-ink-2">到时前 2 分钟发 USR1</span>
-        <span className="block text-[10.5px] text-ink-4">程序收到信号后保存 checkpoint · --signal={SIGNAL}</span>
+        <span className="block text-[10.5px] text-ink-4">程序收到信号后保存 checkpoint · <span className="whitespace-nowrap">--signal={SIGNAL}</span></span>
       </span>
       <span
         aria-hidden="true"

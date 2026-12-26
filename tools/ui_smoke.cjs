@@ -190,6 +190,9 @@ async function overlayFits(page, selector, label) {
   check(over.length === 0, `${label}: overlay fits the viewport (${over.join(", ") || "all fit"})`);
 }
 
+/** Launch-panel resource preset groups (aria-labels of the segmented controls in `ResourceRow`). */
+const RESOURCE_GROUPS = ["CPU 核数", "内存", "时限"];
+
 async function noTruncatedRadios(page, groupLabel) {
   const group = page.locator(`[role="radiogroup"][aria-label="${groupLabel}"]`).first();
   const truncated = await group.locator('[role="radio"] .truncate').evaluateAll((els) =>
@@ -304,7 +307,11 @@ async function noTruncatedRadios(page, groupLabel) {
       dlgText.includes("/srv/rexp/projects/qwen3"),
     "logs dialog shows command, submit line and workdir"
   );
-  check(dlgText.includes("node-main: GPU 0,1,2,3"), "logs dialog shows the physical placement");
+  const nodeRow = (await dlg.locator('[data-testid="job-log-node"]').innerText()).replace(/\s+/g, " ").trim();
+  check(
+    /^node-main\s*·\s*GPU 0,1,2,3(?![\d,])/.test(nodeRow) && (nodeRow.match(/node-main/g) || []).length === 1,
+    `logs dialog shows the physical placement once on one line (${nodeRow})`
+  );
   await radio(page, "日志流", 1);
   check(await waitText(page, '[data-testid="job-log-content"]', "stderr 暂无输出"), "stderr toggle fetches the other stream");
   await radio(page, "日志流", 0);
@@ -352,6 +359,11 @@ async function noTruncatedRadios(page, groupLabel) {
   const stash5090 = await page.locator('[data-testid="stash-item"]').count();
   check(hits5090 === 1 && stash5090 === 3, `rtx5090 → 1 hit + 3 stashed (${hits5090} / ${stash5090})`);
   await noInnerOverflow(page, '[data-testid="candidate-row"][data-fits="true"] [data-testid="candidate-name"]', "desktop candidate names (1440)");
+  // Resource presets (128G / 256G …) never truncate in the 380 px launch panel.
+  for (const g of RESOURCE_GROUPS) {
+    check((await page.locator(`[role="radiogroup"][aria-label="${g}"]`).count()) >= 1, `desktop launch panel renders the ${g} presets`);
+    await noTruncatedRadios(page, g);
+  }
   await page.mouse.move(5, 5);
   await toTop(page);
   await shot(page, "desktop-jobs.png", true);
@@ -439,7 +451,12 @@ async function noTruncatedRadios(page, groupLabel) {
   await m.waitForTimeout(800);
   await noHorizontalOverflow(m, "mobile jobs");
   await noTruncatedRadios(m, "作业类型");
+  for (const g of RESOURCE_GROUPS) {
+    check((await m.locator(`[role="radiogroup"][aria-label="${g}"]`).count()) >= 1, `mobile launch panel renders the ${g} presets`);
+    await noTruncatedRadios(m, g);
+  }
   await noInnerOverflow(m, '[data-testid="job-card"]', "mobile job cards");
+  await toTop(m);
   await shot(m, "mobile-jobs-390.png", true);
 
   // Job Logs dialog at 390: controls wrap, the tail wraps, nothing scrolls sideways.
