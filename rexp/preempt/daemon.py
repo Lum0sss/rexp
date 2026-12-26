@@ -3142,6 +3142,17 @@ class PreemptDaemon:
                 return False
             if gpu_index in self._owners or gpu_index in self._active_borrow_by_gpu:
                 return False
+        if not self._has_waiting_borrower_locked(gpu_index):
+            return False
+        # Refresh live nvidia-smi processes before checking GPU occupancy so a just-frozen or
+        # just-cancelled borrower PID never blocks immediate epilog resume / next dispatch!
+        self._refresh_probe_now()
+        with self._lock:
+            sm = self._ensure_gpu_slot_locked(gpu_index)
+            if sm.state != GpuPreemptState.IDLE_FREE:
+                return False
+            if gpu_index in self._owners or gpu_index in self._active_borrow_by_gpu:
+                return False
             ext_procs = [p for p in self._live_procs.get(gpu_index, []) if int(p.get("pid") or 0) > 0]
             if ext_procs:
                 return False
@@ -3288,13 +3299,6 @@ class PreemptDaemon:
             if sm.state != GpuPreemptState.OWNER_ACTIVE or owner.lent:
                 return False
             live_gpu_procs = list(self._live_procs.get(gpu_index, []))
-            live_g = self._live_gpus.get(gpu_index) or {}
-            if owner.pid:
-                owner_live = [p for p in live_gpu_procs if int(p.get("pid") or 0) == int(owner.pid)]
-                if owner_live:
-                    owner.vram_mib = sum(int(p.get("usedMemoryMiB") or 0) for p in owner_live)
-                elif not live_gpu_procs:
-                    owner.vram_mib = int(live_g.get("memUsedMiB") or 0)
 
         eligible, _reason = owner.is_lending_eligible()
         if not eligible:

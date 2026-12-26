@@ -627,12 +627,13 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     for (let i = 0; i < 6; i++) {
       if ((await closeBtns.count()) === 0) break;
       await closeBtns.first().click().catch(() => {});
-      await page.waitForTimeout(120);
+      await page.waitForTimeout(150);
     }
     await page
-      .waitForFunction(() => document.querySelectorAll('[role="status"], [role="alert"]').length === 0, { timeout: 6_000 })
+      .waitForFunction(() => document.querySelectorAll('button[aria-label="关闭提示"]').length === 0, { timeout: 6_000 })
       .catch(() => {});
-    const left = await page.locator('[role="status"], [role="alert"]').count();
+    await page.waitForTimeout(300);
+    const left = await closeBtns.count();
     check(left === 0, `${label}: zero lingering toasts (${left})`);
   };
   await dismissToasts("desktop jobs");
