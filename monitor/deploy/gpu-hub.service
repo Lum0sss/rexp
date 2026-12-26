@@ -1,0 +1,16 @@
+[Unit]
+Description=GPU-Hub Plugin Telemetry & Resource Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gpu-hub
+ExecStart=/usr/bin/node /opt/gpu-hub/server/index.mjs
+Restart=always
+RestartSec=3
+Environment=NODE_ENV=production
+# Environment=GPU_HUB_CONFIG=/opt/gpu-hub/config.json
+
+[Install]
+WantedBy=multi-user.target

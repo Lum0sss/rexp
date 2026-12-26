@@ -1,18 +1,274 @@
-name: CI
+name: REXP Unified CI & Package
 
 on:
   push:
+    branches: ["main", "feat/**", "fix/**"]
   pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: "Selective jobs to run (comma-separated: all,python,monitor,frontend,ui-smoke,package)"
+        required: false
+        default: "all"
+        type: string
+
+# Per-commit concurrency (dev-workflow CI parallel fixing: new fix commits never cancel earlier runs)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  python-tests:
+    name: Python Unit Tests (3.12, Cached)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'python') ||
+      contains(inputs.jobs, 'package')
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package and dependencies
-        run: pip install -e .
-      - name: Run tests
-        run: python -m unittest discover -s tests -v
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Restore Python virtualenv cache
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: ${{ runner.os }}-py312-venv-${{ hashFiles('pyproject.toml') }}
+
+      - name: Install dependencies into cached venv
+        run: |
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m venv .venv
+            .venv/bin/pip install --upgrade pip
+            .venv/bin/pip install -e .
+          else
+            .venv/bin/pip install --no-deps --no-build-isolation -e .
+          fi
+
+      - name: Run full Python unittest suite
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+  monitor-tests:
+    name: Monitor Backend Unit Tests (Node 22)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'monitor') ||
+      contains(inputs.jobs, 'package')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run zero-dependency monitor backend tests
+        run: node --test monitor/tests/*.test.mjs
+
+  frontend-build:
+    name: Frontend Typecheck & Vite Build (Multi-Layer Cached)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'frontend') ||
+      contains(inputs.jobs, 'ui-smoke') ||
+      contains(inputs.jobs, 'package')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Restore web/node_modules cache
+        id: nm-cache
+        uses: actions/cache@v4
+        with:
+          path: web/node_modules
+          key: ${{ runner.os }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install frontend dependencies (on cache miss)
+        if: steps.nm-cache.outputs.cache-hit != 'true'
+        run: npm --prefix web ci --prefer-offline --no-audit
+
+      - name: Restore Vite & TypeScript incremental build caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            web/node_modules/.vite
+            web/.tsbuildinfo
+          key: ${{ runner.os }}-web-build-${{ hashFiles('web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-web-build-${{ hashFiles('web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-
+            ${{ runner.os }}-web-build-
+
+      - name: TypeScript check & Vite production build
+        run: npm --prefix web run build
+
+      - name: Upload built web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: web/dist
+          retention-days: 7
+
+  ui-smoke:
+    name: UI Smoke & Visual Screenshots (Desktop + Mobile, Cached Playwright)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'ui-smoke')
+    needs: [frontend-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download built web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: web/dist
+
+      - name: Cache Playwright runner & Chromium browser
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            /tmp/pw-runner/node_modules
+          key: ${{ runner.os }}-playwright-chromium-v1.52.0
+
+      - name: Prepare Playwright (reuse cached browser & runner)
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p /tmp/pw-runner
+            npm --prefix /tmp/pw-runner init -y >/dev/null 2>&1
+            npm --prefix /tmp/pw-runner install --no-save playwright@1.52.0 >/dev/null
+            /tmp/pw-runner/node_modules/.bin/playwright install chromium --with-deps
+          else
+            /tmp/pw-runner/node_modules/.bin/playwright install-deps chromium
+          fi
+
+      - name: Start monitor server in mock mode and capture desktop + mobile screenshots
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("monitor/config.example.json", "utf8"));
+            cfg.storage.sqlitePath = ":memory:";
+            cfg.monitoring = { mode: "on-demand", standbyGraceMs: 15000 };
+            cfg.plugins.providers["static-ssh"].enabled = false;
+            cfg.plugins.providers.mock.enabled = true;
+            cfg.plugins.providers.mock.intervalMs = 800;
+            fs.writeFileSync("/tmp/ci-config.json", JSON.stringify(cfg, null, 2));
+          '
+          GPU_HUB_CONFIG=/tmp/ci-config.json GPU_HUB_HOST=127.0.0.1 GPU_HUB_PORT=3800 node monitor/server/index.mjs &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3800/api/healthz && break
+            sleep 0.5
+          done
+          mkdir -p /tmp/shots
+          NODE_PATH=/tmp/pw-runner/node_modules node -e '
+            const { chromium } = require("playwright");
+            (async () => {
+              const browser = await chromium.launch();
+              const errors = [];
+              const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+              page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
+              page.on("console", (m) => { if (m.type() === "error") errors.push("console.error: " + m.text()); });
+              await page.goto("http://127.0.0.1:3800", { waitUntil: "networkidle" });
+              await page.waitForTimeout(1800);
+              await page.screenshot({ path: "/tmp/shots/desktop-1440.png", fullPage: true });
+              const firstCard = page.locator("[data-testid=\"node-card\"], article").first();
+              if (await firstCard.count()) {
+                await firstCard.click();
+                await page.waitForTimeout(800);
+                await page.screenshot({ path: "/tmp/shots/desktop-drawer.png" });
+                await page.keyboard.press("Escape");
+                await page.waitForTimeout(400);
+              }
+              const mob = await browser.newPage({ viewport: { width: 390, height: 844 } });
+              mob.on("pageerror", (e) => errors.push("mobile pageerror: " + e.message));
+              await mob.goto("http://127.0.0.1:3800", { waitUntil: "networkidle" });
+              await mob.waitForTimeout(1500);
+              await mob.screenshot({ path: "/tmp/shots/mobile-390.png", fullPage: true });
+              await browser.close();
+              if (errors.length) {
+                console.error("UI runtime errors:\n" + errors.join("\n"));
+                process.exit(1);
+              }
+              console.log("UI smoke & screenshots captured cleanly!");
+            })();
+          '
+
+      - name: Upload UI screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots-${{ github.sha }}
+          path: /tmp/shots
+          retention-days: 7
+
+  package-verify:
+    name: Package Verifiable Wheel & Release Bundle
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'package')
+    needs: [python-tests, monitor-tests, frontend-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Download built web/dist into rexp/hub/web
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: rexp/hub/web
+
+      - name: Build Python wheel & verify embedded SPA assets
+        run: |
+          pip install --quiet build
+          python -m build --outdir dist-release
+          python -c '
+            import zipfile, glob, sys
+            whls = glob.glob("dist-release/*.whl")
+            assert whls, "No wheel built"
+            with zipfile.ZipFile(whls[0]) as z:
+              names = z.namelist()
+              assert "rexp/hub/web/index.html" in names, "Missing embedded index.html in wheel"
+              assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded assets/ in wheel"
+              print("Wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
+          '
+          (cd dist-release && sha256sum *.whl *.tar.gz > SHA256SUMS)
+          cat dist-release/SHA256SUMS
+
+      - name: Upload verifiable release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: rexp-release-${{ github.sha }}
+          path: dist-release
+          retention-days: 7

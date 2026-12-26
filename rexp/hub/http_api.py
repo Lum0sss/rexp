@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
+import os
 from pathlib import Path
 import signal
 import ssl
@@ -12,6 +14,52 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
 from rexp.version import __version__
+
+
+_EXTRA_MIME_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+_FALLBACK_HTML = (
+    "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
+    "<title>REXP Lab Hub</title></head><body>"
+    "<h1>REXP Lab Hub</h1>"
+    "<p>Web UI bundle (<code>web/dist</code>) is not built in this checkout. "
+    "Download the CI release artifact or build <code>web/</code> in GitHub Actions.</p>"
+    "</body></html>"
+).encode("utf-8")
+
+
+def resolve_web_root() -> Path | None:
+    """Locate the built SPA root (env override -> packaged hub/web -> repo web/dist)."""
+    env_dir = os.environ.get("REXP_WEB_DIST", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    pkg_web = Path(__file__).resolve().parent / "web"
+    candidates.append(pkg_web)
+    repo_dist = Path(__file__).resolve().parents[2] / "web" / "dist"
+    candidates.append(repo_dist)
+    for root in candidates:
+        if (root / "index.html").is_file():
+            return root.resolve()
+    return None
+
+
+def _content_type_for(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _EXTRA_MIME_TYPES:
+        return _EXTRA_MIME_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
 
 
 class HubApi:
@@ -236,24 +284,43 @@ def make_hub_server(
             self.end_headers()
             self.wfile.write(data)
 
-        def respond_html(self, html_bytes: bytes):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(html_bytes)))
+        def respond_bytes(self, code: int, payload: bytes, content_type: str, cache_control: str = "no-store"):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(html_bytes)
+            self.wfile.write(payload)
+
+        def try_serve_web(self, clean_path: str) -> bool:
+            if self.command != "GET" or clean_path.startswith("/api/"):
+                return False
+            web_root = resolve_web_root()
+            if web_root is None:
+                if clean_path in ("/", "/index.html"):
+                    self.respond_bytes(200, _FALLBACK_HTML, "text/html; charset=utf-8", "no-store")
+                    return True
+                return False
+            rel = clean_path.lstrip("/") or "index.html"
+            candidate = (web_root / rel).resolve()
+            if candidate.is_relative_to(web_root) and candidate.is_file():
+                is_hashed_asset = clean_path.startswith("/assets/")
+                cache = "public, max-age=31536000, immutable" if is_hashed_asset else "no-store"
+                self.respond_bytes(200, candidate.read_bytes(), _content_type_for(candidate), cache)
+                return True
+            if clean_path in ("/", "/index.html"):
+                index_file = web_root / "index.html"
+                self.respond_bytes(200, index_file.read_bytes(), "text/html; charset=utf-8", "no-store")
+                return True
+            return False
 
         def handle_request(self):
             self.connection.settimeout(30)
             parsed = urlsplit(self.path)
             clean_path = unquote(parsed.path)
-            if self.command == "GET" and clean_path in ("/", "/index.html"):
-                ui_file = Path(__file__).resolve().parent / "web" / "index.html"
-                if ui_file.is_file():
-                    return self.respond_html(ui_file.read_bytes())
-                return self.respond(404, {"error": "Web UI not installed"})
+            if self.try_serve_web(clean_path):
+                return
             auth = self.headers.get("Authorization", "")
             token = auth[7:] if auth.startswith("Bearer ") else ""
             try:

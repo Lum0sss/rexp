@@ -1,0 +1,116 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 3800,
+    "trustProxy": true,
+    "corsOrigin": "",
+    "staticDir": "../web/dist"
+  },
+  "monitoring": {
+    "mode": "on-demand",
+    "standbyGraceMs": 15000
+  },
+  "storage": {
+    "sqlitePath": "./data/gpu-hub.db",
+    "ringBufferPoints": 1800,
+    "rollupIntervalMs": 60000,
+    "retentionDays": 14
+  },
+  "ssh": {
+    "binary": "",
+    "connectTimeoutSec": 15,
+    "serverAliveIntervalSec": 15,
+    "serverAliveCountMax": 3,
+    "reconnectBaseMs": 5000,
+    "reconnectMaxMs": 60000
+  },
+  "auth": {
+    "strategy": "none",
+    "forwardAuth": {
+      "userHeader": "x-auth-request-user",
+      "emailHeader": "x-auth-request-email",
+      "groupsHeader": "x-auth-request-groups",
+      "adminGroups": ["admin", "gpu-admin"],
+      "fallbackUserHeader": "x-forwarded-user"
+    },
+    "oidc": {
+      "issuer": "",
+      "clientId": "",
+      "clientSecretEnv": "GPU_HUB_OIDC_SECRET",
+      "redirectUri": "",
+      "scopes": "openid profile email"
+    }
+  },
+  "plugins": {
+    "providers": {
+      "static-ssh": {
+        "enabled": true,
+        "hosts": [
+          {
+            "id": "local-host",
+            "name": "Local GPU Host",
+            "group": "Local / Mesh",
+            "local": true,
+            "os": "linux",
+            "accelerator": "nvidia",
+            "tags": ["Local"],
+            "enabled": true
+          },
+          {
+            "id": "gpu-node-01",
+            "name": "GPU Node 01 (Linux)",
+            "group": "Local / Mesh",
+            "alias": "gpu-node-01",
+            "os": "linux",
+            "accelerator": "nvidia",
+            "tags": ["Mesh", "Linux"],
+            "enabled": false
+          },
+          {
+            "id": "gpu-node-win",
+            "name": "GPU Workstation (Windows)",
+            "group": "Local / Mesh",
+            "alias": "gpu-node-win",
+            "os": "windows",
+            "accelerator": "nvidia",
+            "tags": ["LAN", "Windows"],
+            "enabled": false
+          }
+        ]
+      },
+      "mock": {
+        "enabled": false,
+        "intervalMs": 2000
+      }
+    },
+    "collectors": {
+      "nvidia-smi": {
+        "enabled": true,
+        "intervalMs": 2000,
+        "processPollMs": 10000
+      },
+      "linux-cpu": {
+        "enabled": true,
+        "intervalMs": 2000
+      },
+      "win-cpu": {
+        "enabled": true,
+        "intervalMs": 3000
+      }
+    },
+    "modules": {
+      "monitor": {
+        "enabled": true,
+        "staleMultiplier": 5,
+        "idleUtilThreshold": 5,
+        "idleMemMiBThreshold": 500
+      },
+      "health": {
+        "enabled": true
+      },
+      "nodes-admin": {
+        "enabled": true
+      }
+    }
+  }
+}

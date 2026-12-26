@@ -1,0 +1,147 @@
+import React, { useMemo } from "react";
+import { Activity, Flame, HardDrive, Server, Thermometer, Zap } from "lucide-react";
+import { formatMiB, percentOf, TEMP_HOT_C, TEMP_WARM_C, tempLevel } from "../../lib/format";
+import { cn } from "../../lib/utils";
+import type { ClusterSummary, NodeSnapshot } from "../../types";
+import { VRAM_FULL_PCT } from "./node-state";
+
+interface StatProps {
+  icon: React.ComponentType<{ className?: string }>;
+  label: string;
+  value: React.ReactNode;
+  unit?: React.ReactNode;
+  caption: React.ReactNode;
+  captionClass?: string;
+  title?: string;
+}
+
+function Stat({ icon: Icon, label, value, unit, caption, captionClass, title }: StatProps) {
+  return (
+    <div className="min-w-0 bg-surface px-3 py-3 sm:px-4" title={title}>
+      <div className="flex items-center gap-1.5 text-[11.5px] text-ink-3">
+        <Icon className="size-3.5 shrink-0 text-ink-4" />
+        <span className="truncate">{label}</span>
+      </div>
+      <div className="mt-1.5 flex min-w-0 items-baseline gap-1 tabular-nums">
+        <span className="text-[20px] font-semibold leading-none tracking-[-0.02em] text-ink sm:text-[22px]">{value}</span>
+        {unit && <span className="truncate text-[11.5px] text-ink-3">{unit}</span>}
+      </div>
+      <div className={cn("mt-1.5 truncate text-[11.5px]", captionClass ?? "text-ink-3")}>{caption}</div>
+    </div>
+  );
+}
+
+/** Dashed square mirrors the idle tank, so the summary and the matrix share one visual word. */
+function IdleGlyph({ className }: { className?: string }) {
+  return <span className={cn("inline-block size-3 rounded-[3px] border border-dashed border-ok/80 bg-ok/10", className)} />;
+}
+
+function splitWatts(w: number): { value: string; unit: string } {
+  if (w >= 1000) return { value: (w / 1000).toFixed(w >= 10_000 ? 1 : 2), unit: "kW" };
+  return { value: String(Math.round(w)), unit: "W" };
+}
+
+/**
+ * Fleet summary — one slim band of six readouts. Each answers a question in plain words
+ * ("可立即分配", "全部低于 70°C") rather than showing a bare number on its own card.
+ */
+export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summary: ClusterSummary | undefined }) {
+  const derived = useMemo(() => {
+    let utilSum = 0;
+    let count = 0;
+    let hottest: { node: string; index: number; temp: number } | null = null;
+    for (const n of nodes) {
+      for (const g of n.gpus) {
+        utilSum += g.util ?? 0;
+        count += 1;
+        if (g.tempC !== null && g.tempC !== undefined && (hottest === null || g.tempC > hottest.temp)) {
+          hottest = { node: n.name, index: g.index, temp: g.tempC };
+        }
+      }
+    }
+    return { avgUtil: count ? utilSum / count : 0, hottest };
+  }, [nodes]);
+
+  const total = summary?.totalGpus ?? 0;
+  const idle = summary?.idleGpus ?? 0;
+  const active = summary?.activeGpus ?? 0;
+  const vramPct = percentOf(summary?.usedVramMiB, summary?.totalVramMiB);
+  const powerW = summary?.totalPowerW ?? 0;
+  const powerLimitW = summary?.totalPowerLimitW ?? 0;
+  const powerPct = percentOf(powerW, powerLimitW);
+  const pw = splitWatts(powerW);
+  const pl = splitWatts(powerLimitW);
+  const hot = derived.hottest;
+  const tLevel = tempLevel(hot?.temp ?? null);
+  const cpuPct = percentOf(summary?.usedCores, summary?.totalCores);
+  const memPct = percentOf(summary?.usedMemBytes, summary?.totalMemBytes);
+
+  return (
+    <section
+      aria-label="集群概览"
+      className="grid grid-cols-3 gap-px overflow-hidden rounded-xl border border-line bg-line shadow-card xl:grid-cols-6"
+    >
+      <Stat
+        icon={IdleGlyph}
+        label="空闲 GPU"
+        value={<span className={idle > 0 ? "text-ok" : undefined}>{idle}</span>}
+        unit={`/ ${total} 张`}
+        caption={total === 0 ? "暂无 GPU" : idle > 0 ? "可立即分配使用" : "全部 GPU 均已占用"}
+        title="无进程、算力 ≤ 5%、显存 ≤ 500 MiB 的 GPU"
+      />
+      <Stat
+        icon={Activity}
+        label="平均算力"
+        value={Math.round(derived.avgUtil)}
+        unit="%"
+        caption={`${active} / ${total} 张忙碌`}
+        title="全部 GPU 的平均利用率；忙碌 = 利用率 ≥ 30% 或有计算进程"
+      />
+      <Stat
+        icon={HardDrive}
+        label="显存"
+        value={formatMiB(summary?.usedVramMiB ?? 0, 0)}
+        unit={`/ ${formatMiB(summary?.totalVramMiB ?? 0, 0)} GiB`}
+        caption={`已占用 ${Math.round(vramPct)}%`}
+        captionClass={vramPct >= VRAM_FULL_PCT ? "text-warn" : undefined}
+      />
+      <Stat
+        icon={Zap}
+        label="GPU 功耗"
+        value={pw.value}
+        unit={pw.unit}
+        caption={powerLimitW > 0 ? `上限 ${pl.value} ${pl.unit} · ${Math.round(powerPct)}%` : "无功耗读数"}
+        captionClass={powerPct >= 90 ? "text-warn" : undefined}
+      />
+      <Stat
+        icon={tLevel === "hot" ? Flame : Thermometer}
+        label="最高温度"
+        value={
+          <span className={tLevel === "hot" ? "text-crit" : tLevel === "warm" ? "text-warn" : undefined}>
+            {hot ? Math.round(hot.temp) : "-"}
+          </span>
+        }
+        unit="°C"
+        caption={
+          !hot
+            ? "暂无温度读数"
+            : tLevel === "hot"
+              ? `${hot.node} · GPU ${hot.index} 过热`
+              : tLevel === "warm"
+                ? `${hot.node} · GPU ${hot.index}`
+                : `全部低于 ${TEMP_WARM_C}°C`
+        }
+        captionClass={tLevel === "hot" ? "text-crit" : tLevel === "warm" ? "text-warn" : undefined}
+        title={`≥ ${TEMP_WARM_C}°C 偏高，≥ ${TEMP_HOT_C}°C 过热（可能降频）`}
+      />
+      <Stat
+        icon={Server}
+        label="在线主机"
+        value={summary?.onlineNodes ?? 0}
+        unit={`/ ${summary?.totalNodes ?? 0} 台`}
+        caption={`CPU ${Math.round(cpuPct)}% · 内存 ${Math.round(memPct)}%`}
+        title="宿主机 CPU 与内存的整体占用"
+      />
+    </section>
+  );
+}
