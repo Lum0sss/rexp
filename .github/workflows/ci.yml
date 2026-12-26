@@ -44,15 +44,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: ${{ runner.os }}-py312-venv-${{ hashFiles('pyproject.toml') }}
+          key: ${{ runner.os }}-py312-venv-v2-${{ hashFiles('pyproject.toml') }}
 
       - name: Install dependencies into cached venv
         run: |
           if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
             python -m venv .venv
-            .venv/bin/pip install --upgrade pip
-            .venv/bin/pip install -e .
+            .venv/bin/pip install --upgrade pip setuptools wheel
+            .venv/bin/pip install --no-build-isolation -e .
           else
+            .venv/bin/python -c "import setuptools" 2>/dev/null || .venv/bin/pip install --quiet setuptools wheel
             .venv/bin/pip install --no-deps --no-build-isolation -e .
           fi
 
