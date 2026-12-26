@@ -10,7 +10,9 @@ export function formatBytesGiB(bytes: number): string {
   return gib >= 100 ? gib.toFixed(0) : gib.toFixed(1);
 }
 
+/** "1h 5m"; non-finite input (NaN / ±Infinity from a missing timestamp) renders as "-". */
 export function formatDuration(ms: number): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "-";
   if (ms < 0) return "0s";
   const sec = Math.floor(ms / 1000);
   if (sec < 60) return `${sec}s`;
@@ -24,12 +26,13 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatTime(ts: number): string {
-  if (!ts) return "-";
+  if (!ts || !Number.isFinite(ts)) return "-";
   return new Date(ts).toLocaleTimeString("zh-CN", { hour12: false });
 }
 
-/** Axis tick label: HH:mm within a day, MM-DD HH:mm for longer spans. */
+/** Axis tick label: HH:mm within a day, MM-DD HH:mm for longer spans ("" for a non-finite stamp). */
 export function formatTick(ts: number, spanMs: number): string {
+  if (!Number.isFinite(ts)) return "";
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
@@ -47,6 +50,7 @@ export function formatStamp(ts: number, spanMs: number): string {
 
 /** Relative age, e.g. "8s 前". */
 export function formatAgo(ms: number): string {
+  if (!Number.isFinite(ms)) return "-";
   return `${formatDuration(Math.max(0, ms))} 前`;
 }
 
@@ -94,6 +98,18 @@ export function tempClass(tempC: number | null): string {
   return "text-ink-2";
 }
 
+/**
+ * `now` must be on the SERVER clock (see `serverNow`): every `updatedAt` / `idleSince` is a hub
+ * timestamp, and a browser clock a minute off would otherwise flag every node stale (or none).
+ */
 export function isNodeStale(updatedAt: number, now: number, staleMs = 12000): boolean {
-  return updatedAt > 0 && now - updatedAt > staleMs;
+  return Number.isFinite(updatedAt) && Number.isFinite(now) && updatedAt > 0 && now - updatedAt > staleMs;
+}
+
+/**
+ * Browser time mapped onto the hub clock. `offsetMs` = `snapshot.ts − Date.now()` measured when a
+ * snapshot arrived; a non-finite offset (no snapshot yet) falls back to the browser clock.
+ */
+export function serverNow(offsetMs: number | null | undefined, browserNow: number = Date.now()): number {
+  return browserNow + (typeof offsetMs === "number" && Number.isFinite(offsetMs) ? offsetMs : 0);
 }

@@ -36,11 +36,19 @@ function present(status: StreamStatus, always: boolean, viewers: number): Presen
       return { tone: "warn", text: "正在连接实时推送…", short: "连接中", active: true };
     case "reconnecting":
       return { tone: "warn", text: "推送中断 · 自动重连中", short: "重连中", active: true };
+    // Two different situations: the viewer paused *this page* (others may still be watching, the
+    // hub may keep collecting) vs. the tab went to the background and released its stream.
     case "paused":
+      return {
+        tone: "standby",
+        text: always ? "本页已暂停 · 服务端仍常驻采集" : viewers > 1 ? "本页已暂停 · 其他人在看时服务端继续采集" : "本页已暂停 · 服务端将转入待机",
+        short: "本页暂停",
+        active: false,
+      };
     case "standby":
       return {
         tone: "standby",
-        text: always ? "已暂停刷新 · 服务端常驻采集" : "待机节能 · 无人查看不刷新",
+        text: always ? "后台待机 · 服务端常驻采集" : "服务端待机 · 无人查看不采集",
         short: "待机节能",
         active: false,
       };
@@ -72,6 +80,8 @@ export const MonitoringControl = memo(function MonitoringControl({
     <div
       role="status"
       aria-live="polite"
+      data-testid="monitoring-control"
+      data-status={status}
       className="flex h-8 items-center gap-2 rounded-lg border border-line bg-surface pl-2.5 pr-1 transition-colors duration-300"
     >
       <StatusDot tone={p.tone} />

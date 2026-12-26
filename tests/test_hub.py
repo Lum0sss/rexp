@@ -290,14 +290,14 @@ class CentralHubTests(unittest.TestCase):
         issued = self._http("POST", "/api/v1/hub/join-tokens", token=admin_tok, body={
             "hub_url": self.hub_url,
             "node_id": "gpu-node-b",
-            "node_host": "10.0.0.12",
+            "node_host": "198.51.100.12",
             "auto_start": True,
             "description": "auto-joined server",
             "ttl_seconds": 600,
         })
         self.assertIn("--join-token", issued["command"])
         self.assertIn(issued["join_token"], issued["command"])
-        self.assertIn("--host 10.0.0.12", issued["command"])
+        self.assertIn("--host 198.51.100.12", issued["command"])
         self.assertIn("--start-scheduler --enable-boot", issued["command"])
         self.assertGreaterEqual(len(issued["steps"]), 3)
 
@@ -323,7 +323,7 @@ class CentralHubTests(unittest.TestCase):
         # One-way connection code onboarding (node never contacts Hub; Hub connects one-way).
         from rexp.hub.service import HubService
         code = HubService.encode_node_connection_code(
-            api_url="http://172.17.0.2:8787",
+            api_url="http://198.51.100.2:8787",
             token=self.node_a["token"],
             node_id="oneway-node-a",
             description="container behind port map",

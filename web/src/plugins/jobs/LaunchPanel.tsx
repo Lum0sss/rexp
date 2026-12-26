@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   BellRing,
@@ -7,7 +7,9 @@ import {
   FlaskConical,
   Hourglass,
   Laptop,
+  PenLine,
   Rocket,
+  RotateCcw,
   Terminal,
   X,
 } from "lucide-react";
@@ -16,16 +18,18 @@ import { CopyField } from "../../components/ui/CopyButton";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
-import { gpuTypeLabel } from "../../lib/fleet";
+import { featureLabel, gpuTypeLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { InteractiveSession, JobKind, SubmitJobPayload } from "../../types";
+import type { InteractiveSession, JobKind, SlurmJob, SubmitJobPayload } from "../../types";
 import type { PickResult } from "./CandidateChart";
+import { resolveInteractiveSession } from "./job-lanes";
 import {
-  CONFIG_PATH_RE,
   effectiveGpuCount,
   IDENT_RE,
   slurmFlags,
+  TIME_RE,
+  validateConfigPath,
   validateName,
   validateWorkdir,
   type PickerState,
@@ -34,44 +38,72 @@ import {
 const MODE_OPTIONS: SegmentedOption<JobKind>[] = [
   { value: "command", label: "任意命令", icon: Terminal, title: "sbatch --wrap 运行一条命令" },
   { value: "interactive", label: "交互开发卡", icon: Laptop, title: "占一张卡给 VS Code Remote-SSH / 终端调试" },
-  { value: "experiment", label: "规范实验", icon: FlaskConical, title: "rexp submit 提交登记过的实验版本" },
+  { value: "experiment", label: "规范实验", icon: FlaskConical, title: "rexp exec 在分配到的节点上前台运行登记过的实验版本" },
 ];
 
-const CPU_OPTIONS: SegmentedOption<string>[] = ["2", "4", "8", "16", "32"].map((v) => ({ value: v, label: v }));
-const MEM_OPTIONS: SegmentedOption<string>[] = ["8", "16", "32", "64", "128"].map((v) => ({ value: v, label: `${v}G` }));
+const opts = (values: string[], suffix = ""): SegmentedOption<string>[] => values.map((v) => ({ value: v, label: `${v}${suffix}` }));
+
+const CPU_OPTIONS = opts(["4", "8", "16", "32", "64"]);
+const MEM_OPTIONS = opts(["16", "32", "64", "128", "256"], "G");
 const TIME_OPTIONS: SegmentedOption<string>[] = [
-  { value: "01:00:00", label: "1h" },
   { value: "04:00:00", label: "4h" },
   { value: "12:00:00", label: "12h" },
   { value: "1-00:00:00", label: "1d" },
   { value: "3-00:00:00", label: "3d" },
+  { value: "7-00:00:00", label: "7d" },
 ];
 const DEV_TIME_OPTIONS: SegmentedOption<string>[] = [
   { value: "02:00:00", label: "2h" },
   { value: "04:00:00", label: "4h" },
   { value: "08:00:00", label: "8h" },
   { value: "1-00:00:00", label: "1d" },
+  { value: "3-00:00:00", label: "3d" },
 ];
-const DEV_CPU_OPTIONS: SegmentedOption<string>[] = ["2", "4", "8"].map((v) => ({ value: v, label: v }));
-const DEV_MEM_OPTIONS: SegmentedOption<string>[] = ["8", "16", "32"].map((v) => ({ value: v, label: `${v}G` }));
+const DEV_CPU_OPTIONS = opts(["2", "4", "8", "16"]);
+const DEV_MEM_OPTIONS = opts(["8", "16", "32", "64"], "G");
+
+/** Backend bounds (SubmitJobSpec.validate): 1..1024 cores, 64 MiB..8 TiB. */
+const MAX_CPUS = 1024;
+const MAX_MEM_GB = 8192;
 
 const SIGNAL = "B:USR1@120";
 
 const SUBMIT_LABEL: Record<JobKind, string> = { command: "提交作业", interactive: "申请开发卡", experiment: "提交实验" };
 
+type FieldKey = "name" | "command" | "workdir" | "project" | "version" | "config" | "cpus" | "mem" | "time";
+
+function cpuError(v: string): string | null {
+  const n = Number(v);
+  return /^\d+$/.test(v.trim()) && n >= 1 && n <= MAX_CPUS ? null : `CPU 核数须为 1–${MAX_CPUS} 的整数`;
+}
+
+function memError(v: string): string | null {
+  const n = Number(v);
+  return v.trim() !== "" && Number.isFinite(n) && n >= 0.0625 && n <= MAX_MEM_GB ? null : `内存须在 0.0625–${MAX_MEM_GB} GB 之间`;
+}
+
+function timeError(v: string): string | null {
+  return TIME_RE.test(v.trim()) ? null : "时限格式：分钟数、HH:MM:SS 或 D-HH:MM:SS";
+}
+
+const memMb = (gb: string) => Math.max(64, Math.round(Number(gb) * 1024));
+
 interface LaunchPanelProps {
   pick: PickerState;
   result: PickResult;
-  isAdmin: boolean;
+  /** Any non-viewer may submit (the hub's `_require_writer`). */
+  canWrite: boolean;
   schedulerReady: boolean;
+  /** Live squeue jobs — an interactive session's node is resolved from here once Slurm places it. */
+  active: SlurmJob[];
   onSubmitted: () => void;
 }
 
 /**
- * Launch: mode (segmented) → a few fields → one explicit submit. Resources are preset segments,
- * not free-form dropdowns; the selection summary repeats exactly what the picker will request.
+ * Launch: mode (segmented) → a few fields → one explicit submit. Resources are preset segments
+ * with a custom escape hatch; the selection summary repeats exactly what the picker will request.
  */
-export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted }: LaunchPanelProps) {
+export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, onSubmitted }: LaunchPanelProps) {
   const [mode, setMode] = useState<JobKind>("command");
   const [name, setName] = useState("train-job");
   const [command, setCommand] = useState("python train.py --config configs/base.yaml");
@@ -84,53 +116,85 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
   const [devTime, setDevTime] = useState("04:00:00");
   const [devCpus, setDevCpus] = useState("4");
   const [devMem, setDevMem] = useState("16");
+  const [devWorkdir, setDevWorkdir] = useState("");
   const [project, setProject] = useState("");
   const [version, setVersion] = useState("");
   const [config, setConfig] = useState("configs/base.yaml");
+  const [expWorkdir, setExpWorkdir] = useState("");
+  /** null = follow the generated `rexp exec …` line; a string = the user edited it. */
+  const [expCmdOverride, setExpCmdOverride] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState<InteractiveSession | null>(null);
+  const [sessionSeen, setSessionSeen] = useState(false);
 
   const need = effectiveGpuCount(pick);
   const flags = slurmFlags(pick);
   const eligible = result.hits.length + result.waiting.length;
 
-  const expCommand = `rexp submit ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
+  const autoExpCommand = `rexp exec ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
+  const expCommand = expCmdOverride ?? autoExpCommand;
   const expName = project.trim() && version.trim() ? `${project.trim()}-${version.trim()}`.slice(0, 64) : "";
 
+  // The submitted dev card, kept in sync with the live queue (node appears once Slurm places it).
+  const sessionJob = useMemo(() => (session ? active.find((j) => j.jobId === session.jobId) : undefined), [session, active]);
+  useEffect(() => {
+    if (sessionJob) setSessionSeen(true);
+  }, [sessionJob]);
+  const live = useMemo(() => (session ? resolveInteractiveSession(session, sessionJob) : null), [session, sessionJob]);
+  const sessionEnded = Boolean(session && sessionSeen && !sessionJob);
+
   const errors = useMemo(() => {
-    const e: Partial<Record<"name" | "command" | "workdir" | "project" | "version" | "config", string>> = {};
+    const e: Partial<Record<FieldKey, string>> = {};
+    const res = (c: string, m: string, t: string) => {
+      const ce = cpuError(c);
+      if (ce) e.cpus = ce;
+      const me = memError(m);
+      if (me) e.mem = me;
+      const te = timeError(t);
+      if (te) e.time = te;
+    };
     if (mode === "command") {
       const n = validateName(name);
       if (n) e.name = n;
       if (!command.trim()) e.command = "请填写要运行的命令";
       const w = validateWorkdir(workdir);
       if (w) e.workdir = w;
+      res(cpus, mem, time);
     } else if (mode === "interactive") {
       const n = validateName(devName);
       if (n) e.name = n;
+      const w = validateWorkdir(devWorkdir);
+      if (w) e.workdir = w;
+      res(devCpus, devMem, devTime);
     } else {
       if (!IDENT_RE.test(project.trim())) e.project = "项目名：字母数字开头，只含 _ . -";
       if (!IDENT_RE.test(version.trim())) e.version = "版本号：字母数字开头，只含 _ . -";
-      const c = config.trim();
-      if (!c || c.includes("..") || !CONFIG_PATH_RE.test(c)) e.config = "配置路径只含字母数字和 _ . / + -，不含 ..";
+      // Also rejects a leading "-": the path is an argv token (`--config <path>`), never an option.
+      const configErr = validateConfigPath(config);
+      if (configErr) e.config = configErr;
+      if (!expCommand.trim()) e.command = "请填写要运行的命令";
+      const w = validateWorkdir(expWorkdir);
+      if (w) e.workdir = w;
       const n = validateName(expName || "x");
       if (n && expName) e.name = n;
+      res(cpus, mem, time);
     }
     return e;
-  }, [mode, name, command, workdir, devName, project, version, config, expName]);
+  }, [mode, name, command, workdir, devName, devWorkdir, project, version, config, expCommand, expWorkdir, expName, cpus, mem, time, devCpus, devMem, devTime]);
 
   const blocker = !schedulerReady
     ? "调度器未就绪"
-    : !isAdmin
-      ? "提交作业需要管理员权限"
+    : !canWrite
+      ? "当前账号为只读（viewer），不能提交作业"
       : eligible === 0
         ? "没有任何机器满足选卡条件，提交后永远不会开始"
-        : Object.values(errors)[0] ?? null;
+        : (Object.values(errors)[0] ?? null);
 
   const submit = async () => {
     if (blocker) return;
     setBusy(true);
     setSession(null);
+    setSessionSeen(false);
     const base: Omit<SubmitJobPayload, "jobKind" | "name"> = {
       partition: pick.partition,
       nodelist: pick.pin ? [pick.pin] : [],
@@ -145,9 +209,10 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
         const res = await api.createInteractive({
           ...base,
           name: devName.trim(),
-          timeLimit: devTime,
+          timeLimit: devTime.trim(),
           cpus: Number(devCpus),
-          memMb: Number(devMem) * 1024,
+          memMb: memMb(devMem),
+          workdir: devWorkdir.trim() || null,
         });
         if (res.ok === false) throw new Error(res.message || "申请失败");
         const s = res.details?.interactive ?? null;
@@ -155,7 +220,7 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
         toast.push({
           tone: "ok",
           text: `开发卡已申请 · 作业 #${res.jobId ?? "?"}`,
-          detail: s?.node ? `分配到 ${s.node}，连接方式见右侧卡片` : "排队中，分配后在作业队列中可见",
+          detail: s?.node ? `分配到 ${s.node}，连接方式见右侧卡片` : "等待 Slurm 分配节点，分配后右侧卡片自动给出连接方式",
         });
       } else {
         const payload: SubmitJobPayload =
@@ -167,18 +232,23 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
                 command: command.trim(),
                 workdir: workdir.trim() || null,
                 cpus: Number(cpus),
-                memMb: Number(mem) * 1024,
-                timeLimit: time,
+                memMb: memMb(mem),
+                timeLimit: time.trim(),
                 signalBeforeEnd: signal ? SIGNAL : null,
               }
             : {
                 ...base,
                 jobKind: "experiment",
                 name: expName,
-                command: expCommand,
+                // Foreground run inside the allocation (`rexp exec`), never the queue-only `rexp submit`.
+                command: expCommand.trim(),
+                project: project.trim(),
+                version: version.trim(),
+                config: config.trim(),
+                workdir: expWorkdir.trim() || null,
                 cpus: Number(cpus),
-                memMb: Number(mem) * 1024,
-                timeLimit: time,
+                memMb: memMb(mem),
+                timeLimit: time.trim(),
                 signalBeforeEnd: signal ? SIGNAL : null,
               };
         const res = await api.submitJob(payload);
@@ -214,9 +284,9 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
       {/* What the picker will request — repeated here so the submit is never a surprise. */}
       <div className="rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-inset ring-line">
         <div className="flex items-center justify-between gap-2 text-[12px]">
-          <span className="text-ink-2">
+          <span className="min-w-0 text-ink-2">
             <b className="font-semibold text-ink">{need}</b> 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : " GPU"}
-            {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.join(" + ")}</span>}
+            {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.map(featureLabel).join(" + ")}</span>}
           </span>
           <span
             className={cn(
@@ -252,16 +322,7 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
                 <TextInput value={name} onChange={setName} placeholder="train-job" invalid={!!errors.name} />
               </Field>
               <Field label="命令" error={errors.command} hint="sbatch --wrap 执行；产物请写到 PLATFORM_ROOT/runs">
-                <textarea
-                  value={command}
-                  onChange={(e) => setCommand(e.target.value)}
-                  rows={3}
-                  spellCheck={false}
-                  className={cn(
-                    "w-full resize-y rounded-lg border bg-surface px-2.5 py-2 font-mono text-[12px] leading-relaxed text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
-                    errors.command ? "border-crit/50" : "border-line-strong"
-                  )}
-                />
+                <CommandArea value={command} onChange={setCommand} invalid={!!errors.command} />
               </Field>
               <Resources
                 cpus={cpus}
@@ -273,6 +334,8 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
                 cpuOptions={CPU_OPTIONS}
                 memOptions={MEM_OPTIONS}
                 timeOptions={TIME_OPTIONS}
+                defaults={{ cpus: "8", mem: "32", time: "12:00:00" }}
+                errors={errors}
                 idPrefix="cmd"
               />
               <SignalToggle on={signal} onToggle={() => setSignal((v) => !v)} />
@@ -297,11 +360,16 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
                 cpuOptions={DEV_CPU_OPTIONS}
                 memOptions={DEV_MEM_OPTIONS}
                 timeOptions={DEV_TIME_OPTIONS}
+                defaults={{ cpus: "4", mem: "16", time: "04:00:00" }}
+                errors={errors}
                 idPrefix="dev"
               />
+              <Field label="工作目录" hint="可选 · VS Code 打开的目录" error={errors.workdir}>
+                <TextInput value={devWorkdir} onChange={setDevWorkdir} placeholder="/srv/rexp/projects/demo" mono invalid={!!errors.workdir} />
+              </Field>
               <p className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-ink-3">
                 <Hourglass className="mt-0.5 size-3.5 shrink-0 text-ink-4" />
-                以占位作业保留所选的卡，到时自动释放；分配成功后给出 VS Code Remote-SSH 与终端连接命令。
+                以占位作业保留所选的卡，到时自动释放；Slurm 分配节点后给出 VS Code Remote-SSH 与终端连接命令。
               </p>
             </>
           )}
@@ -319,11 +387,33 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
               <Field label="配置" error={errors.config}>
                 <TextInput value={config} onChange={setConfig} placeholder="configs/base.yaml" mono invalid={!!errors.config} />
               </Field>
-              <div className="rounded-lg bg-surface-2 px-2.5 py-2 ring-1 ring-inset ring-line">
-                <div className="mb-0.5 text-[10.5px] text-ink-4">将执行</div>
-                <code className="block truncate font-mono text-[11.5px] text-ink" title={expCommand}>
-                  {expCommand}
-                </code>
+              <Field label="工作目录" hint="可选 · 配置路径相对于此目录" error={errors.workdir}>
+                <TextInput value={expWorkdir} onChange={setExpWorkdir} placeholder="/srv/rexp/projects/qwen3" mono invalid={!!errors.workdir} />
+              </Field>
+              <div data-testid="experiment-command" className="space-y-1">
+                <span className="flex items-baseline justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-ink-2">将在分配到的节点上前台执行</span>
+                  {expCmdOverride !== null ? (
+                    <button
+                      type="button"
+                      onClick={() => setExpCmdOverride(null)}
+                      className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-ink-3 hover:text-ink"
+                    >
+                      <RotateCcw className="size-3" />
+                      恢复自动生成
+                    </button>
+                  ) : (
+                    <span className="truncate text-[10.5px] text-ink-4">可直接修改</span>
+                  )}
+                </span>
+                <CommandArea
+                  value={expCommand}
+                  onChange={(v) => setExpCmdOverride(v)}
+                  invalid={!!errors.command}
+                  rows={2}
+                  ariaLabel="实验执行命令"
+                />
+                {errors.command && <span className="block text-[11px] text-crit">{errors.command}</span>}
               </div>
               <Resources
                 cpus={cpus}
@@ -335,6 +425,8 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
                 cpuOptions={CPU_OPTIONS}
                 memOptions={MEM_OPTIONS}
                 timeOptions={TIME_OPTIONS}
+                defaults={{ cpus: "8", mem: "32", time: "12:00:00" }}
+                errors={errors}
                 idPrefix="exp"
               />
               <SignalToggle on={signal} onToggle={() => setSignal((v) => !v)} />
@@ -357,7 +449,7 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
           {busy ? "提交中…" : SUBMIT_LABEL[mode]}
         </Button>
         {blocker ? (
-          <p className="flex items-center justify-center gap-1 text-[11.5px] text-ink-3">
+          <p className="flex items-center justify-center gap-1 text-center text-[11.5px] text-ink-3">
             <CircleAlert className="size-3.5 shrink-0 text-warn" />
             {blocker}
           </p>
@@ -369,34 +461,56 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
       </div>
 
       <AnimatePresence initial={false}>
-        {session && (
+        {session && live && (
           <motion.div
             key={session.jobId}
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 4 }}
             transition={spring.pop}
-            className="space-y-2 rounded-lg border border-ok/30 bg-ok/[0.05] p-3"
+            className={cn(
+              "space-y-2 rounded-lg border p-3",
+              sessionEnded ? "border-line bg-surface-2/60" : live.pending ? "border-warn/30 bg-warn/[0.04]" : "border-ok/30 bg-ok/[0.05]"
+            )}
             data-testid="interactive-session"
+            data-status={sessionEnded ? "ended" : live.pending ? "pending_allocation" : "ready"}
           >
             <div className="flex items-center gap-2">
-              <Laptop className="size-4 shrink-0 text-ok" />
-              <span className="min-w-0 flex-1 text-[12.5px] font-medium text-ink">
+              <Laptop className={cn("size-4 shrink-0", sessionEnded ? "text-ink-4" : live.pending ? "text-warn" : "text-ok")} />
+              <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
                 开发卡 #{session.jobId}
-                {session.node && <span className="font-normal text-ink-3"> · {session.node}</span>}
+                <span className="font-normal text-ink-3">
+                  {" · "}
+                  {sessionEnded ? "会话已结束" : live.node ? live.node : "等待分配节点…"}
+                </span>
               </span>
               <Button size="icon-sm" variant="ghost" icon={X} onClick={() => setSession(null)} aria-label="收起" />
             </div>
-            <a
-              href={session.vscodeUri}
-              className="flex h-8 items-center justify-center gap-1.5 rounded-lg bg-ink text-[12px] font-medium text-canvas transition-colors hover:bg-ink/88"
-            >
-              <Code2 className="size-3.5" />
-              在 VS Code 中打开（Remote-SSH）
-            </a>
-            <CopyField label="SSH" value={session.sshCommand} />
-            <CopyField label="附着" value={session.srunAttachCommand} />
-            <p className="text-[10.5px] text-ink-4">工作目录 {session.workdir} · 结束开发请在作业队列中取消，立即释放卡</p>
+            {!sessionEnded && live.vscodeUri && !live.pending ? (
+              <a
+                href={live.vscodeUri}
+                className="flex h-8 items-center justify-center gap-1.5 rounded-lg bg-ink text-[12px] font-medium text-canvas transition-colors hover:bg-ink/88"
+              >
+                <Code2 className="size-3.5" />
+                在 VS Code 中打开（Remote-SSH）
+              </a>
+            ) : (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={Code2}
+                disabled
+                className="w-full"
+                title={sessionEnded ? "作业已不在队列中" : "Slurm 分配节点后即可打开"}
+              >
+                {sessionEnded ? "会话已结束" : "等待分配节点…"}
+              </Button>
+            )}
+            {!sessionEnded && live.sshCommand && <CopyField label="SSH" value={live.sshCommand} />}
+            {!sessionEnded && <CopyField label="附着" value={live.srunAttachCommand} />}
+            <p className="text-[10.5px] text-ink-4">
+              {live.workdir ? `工作目录 ${live.workdir} · ` : ""}结束开发请在作业队列中取消，立即释放卡
+            </p>
           </motion.div>
         )}
       </AnimatePresence>
@@ -418,8 +532,8 @@ function Field({
   return (
     <label className="block min-w-0">
       <span className="mb-1 flex items-baseline justify-between gap-2">
-        <span className="text-[11.5px] font-medium text-ink-2">{label}</span>
-        {hint && <span className="truncate text-[10.5px] text-ink-4">{hint}</span>}
+        <span className="shrink-0 text-[11.5px] font-medium text-ink-2">{label}</span>
+        {hint && <span className="min-w-0 truncate text-[10.5px] text-ink-4">{hint}</span>}
       </span>
       {children}
       {error && (
@@ -438,12 +552,16 @@ function TextInput({
   placeholder,
   mono,
   invalid,
+  ariaLabel,
+  inputMode,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   mono?: boolean;
   invalid?: boolean;
+  ariaLabel?: string;
+  inputMode?: "numeric" | "decimal" | "text";
 }) {
   return (
     <input
@@ -452,9 +570,41 @@ function TextInput({
       placeholder={placeholder}
       spellCheck={false}
       autoComplete="off"
+      aria-label={ariaLabel}
+      aria-invalid={invalid || undefined}
+      inputMode={inputMode}
       className={cn(
-        "h-8 w-full rounded-lg border bg-surface px-2.5 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
+        "h-8 w-full min-w-0 rounded-lg border bg-surface px-2.5 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
         mono && "font-mono text-[12px]",
+        invalid ? "border-crit/50" : "border-line-strong"
+      )}
+    />
+  );
+}
+
+function CommandArea({
+  value,
+  onChange,
+  invalid,
+  rows = 3,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  invalid?: boolean;
+  rows?: number;
+  ariaLabel?: string;
+}) {
+  return (
+    <textarea
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      rows={rows}
+      spellCheck={false}
+      aria-label={ariaLabel}
+      aria-invalid={invalid || undefined}
+      className={cn(
+        "w-full resize-y rounded-lg border bg-surface px-2.5 py-2 font-mono text-[12px] leading-relaxed text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
         invalid ? "border-crit/50" : "border-line-strong"
       )}
     />
@@ -471,6 +621,8 @@ function Resources({
   cpuOptions,
   memOptions,
   timeOptions,
+  defaults,
+  errors,
   idPrefix,
 }: {
   cpus: string;
@@ -482,28 +634,110 @@ function Resources({
   cpuOptions: SegmentedOption<string>[];
   memOptions: SegmentedOption<string>[];
   timeOptions: SegmentedOption<string>[];
+  defaults: { cpus: string; mem: string; time: string };
+  errors: Partial<Record<FieldKey, string>>;
   idPrefix: string;
 }) {
   return (
     <div className="space-y-2">
-      <ResourceRow label="CPU 核">
-        <Segmented<string> id={`${idPrefix}-cpu`} ariaLabel="CPU 核数" value={cpus} onChange={setCpus} options={cpuOptions} stretch />
-      </ResourceRow>
-      <ResourceRow label="内存">
-        <Segmented<string> id={`${idPrefix}-mem`} ariaLabel="内存" value={mem} onChange={setMem} options={memOptions} stretch />
-      </ResourceRow>
-      <ResourceRow label="时限">
-        <Segmented<string> id={`${idPrefix}-time`} ariaLabel="时限" value={time} onChange={setTime} options={timeOptions} stretch />
-      </ResourceRow>
+      <ResourceRow
+        id={`${idPrefix}-cpu`}
+        label="CPU 核"
+        ariaLabel="CPU 核数"
+        value={cpus}
+        onChange={setCpus}
+        options={cpuOptions}
+        fallback={defaults.cpus}
+        placeholder={`1–${MAX_CPUS}`}
+        unit="核"
+        inputMode="numeric"
+        error={errors.cpus}
+      />
+      <ResourceRow
+        id={`${idPrefix}-mem`}
+        label="内存"
+        ariaLabel="内存"
+        value={mem}
+        onChange={setMem}
+        options={memOptions}
+        fallback={defaults.mem}
+        placeholder="例如 384"
+        unit="GB"
+        inputMode="decimal"
+        error={errors.mem}
+      />
+      <ResourceRow
+        id={`${idPrefix}-time`}
+        label="时限"
+        ariaLabel="时限"
+        value={time}
+        onChange={setTime}
+        options={timeOptions}
+        fallback={defaults.time}
+        placeholder="D-HH:MM:SS"
+        mono
+        error={errors.time}
+      />
     </div>
   );
 }
 
-function ResourceRow({ label, children }: { label: string; children: React.ReactNode }) {
+/** Preset segments + a "自定义" escape hatch (free value, validated against the hub's bounds). */
+function ResourceRow({
+  id,
+  label,
+  ariaLabel,
+  value,
+  onChange,
+  options,
+  fallback,
+  placeholder,
+  unit,
+  mono,
+  inputMode,
+  error,
+}: {
+  id: string;
+  label: string;
+  ariaLabel: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: SegmentedOption<string>[];
+  fallback: string;
+  placeholder: string;
+  unit?: string;
+  mono?: boolean;
+  inputMode?: "numeric" | "decimal" | "text";
+  error?: string;
+}) {
+  const [custom, setCustom] = useState(() => !options.some((o) => o.value === value));
+  const toggle = () => {
+    if (custom && !options.some((o) => o.value === value)) onChange(fallback);
+    setCustom((v) => !v);
+  };
   return (
-    <div className="grid grid-cols-[3.25rem_minmax(0,1fr)] items-center gap-2">
-      <span className="text-[11.5px] font-medium text-ink-2">{label}</span>
-      {children}
+    <div>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 sm:grid-cols-[3.25rem_minmax(0,1fr)_auto]">
+        <span className="col-span-2 text-[11.5px] font-medium text-ink-2 sm:col-span-1">{label}</span>
+        {custom ? (
+          <span className="flex min-w-0 items-center gap-1.5">
+            <TextInput value={value} onChange={onChange} placeholder={placeholder} mono={mono} invalid={!!error} ariaLabel={`${ariaLabel}（自定义）`} inputMode={inputMode} />
+            {unit && <span className="shrink-0 text-[11px] text-ink-3">{unit}</span>}
+          </span>
+        ) : (
+          <Segmented<string> id={id} ariaLabel={ariaLabel} value={value} onChange={onChange} options={options} stretch />
+        )}
+        <Button
+          size="icon-sm"
+          variant={custom ? "secondary" : "ghost"}
+          icon={custom ? X : PenLine}
+          onClick={toggle}
+          aria-pressed={custom}
+          aria-label={custom ? `${ariaLabel}：回到预设` : `${ariaLabel}：自定义`}
+          title={custom ? "回到预设" : "自定义数值"}
+        />
+      </div>
+      {custom && error && <span className="mt-1 block text-[11px] text-crit sm:pl-[3.75rem]">{error}</span>}
     </div>
   );
 }

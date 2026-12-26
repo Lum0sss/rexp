@@ -1,7 +1,7 @@
 import type { ComponentType } from "react";
 import { ShieldAlert, ShieldCheck, ShieldX } from "lucide-react";
 import { Pill, type PillTone } from "../../components/ui/Pill";
-import type { NodeSlotProps, UiPlugin } from "../../lib/plugin-registry";
+import type { AppRuntimeContext, NodeSlotProps, UiPlugin } from "../../lib/plugin-registry";
 import type { HealthReport } from "../../types";
 import { HealthTab } from "./HealthTab";
 
@@ -22,7 +22,8 @@ export const healthUiPlugin: UiPlugin = {
       order: 20,
       render: ({ node }: NodeSlotProps) => {
         if (!node.health) return null;
-        const b = BADGE[node.health.status];
+        // An unknown status from a newer hub degrades to the warning badge instead of crashing the card.
+        const b = BADGE[node.health.status as HealthReport["status"]] ?? BADGE.warn;
         return (
           <Pill tone={b.tone} icon={b.icon} title={`硬件体检 · ${new Date(node.health.checkedAt).toLocaleString("zh-CN", { hour12: false })}`}>
             {b.label}
@@ -35,7 +36,10 @@ export const healthUiPlugin: UiPlugin = {
       slot: "node-detail-tabs",
       order: 20,
       tabLabel: "硬件体检",
-      render: ({ node }: NodeSlotProps) => <HealthTab node={node} />,
+      // Pass a snapshot refresh so a finished check updates the card badge and filters at once.
+      render: ({ node, ctx }: NodeSlotProps & { ctx: AppRuntimeContext }) => (
+        <HealthTab node={node} onChecked={() => void ctx.refreshSnapshot()} />
+      ),
     },
   ],
 };

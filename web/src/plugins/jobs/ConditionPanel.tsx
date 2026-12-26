@@ -1,10 +1,34 @@
 import React, { memo } from "react";
-import { Ban, Check, Minus, Plus, RotateCcw } from "lucide-react";
+import { Ban, Check, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CAPABILITY_FEATURES, featureLabel, featureTitle, gpuTypeLabel, zoneLabel } from "../../lib/fleet";
 import { cn } from "../../lib/utils";
 import type { JobCapabilities } from "../../types";
-import { EMPTY_PICK, MAX_PICK_GPUS, type PickerState } from "./picker";
+import {
+  dropConstraint,
+  EMPTY_PICK,
+  MAX_PICK_GPUS,
+  offeredGpuTypes,
+  vanishedConstraints,
+  type PickerState,
+  type VanishedConstraint,
+} from "./picker";
+
+const VANISHED_LABEL: Record<VanishedConstraint["kind"], string> = {
+  feature: "必须",
+  excludeFeature: "排除",
+  gpuType: "卡型",
+  partition: "分区",
+  pin: "固定",
+  excludeNode: "排除机器",
+};
+
+function vanishedText(c: VanishedConstraint): string {
+  if (c.kind === "feature" || c.kind === "excludeFeature") return featureLabel(c.value);
+  if (c.kind === "gpuType") return gpuTypeLabel(c.value);
+  if (c.kind === "partition") return zoneLabel(c.value);
+  return c.value;
+}
 
 interface ConditionPanelProps {
   caps: JobCapabilities | null;
@@ -28,8 +52,11 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
   );
   const capFeatures = [...CAPABILITY_FEATURES, ...extra];
   const vramFeatures = caps?.features.vram ?? [];
-  const gpuTypes = caps?.gpuTypes ?? [];
+  // Broken-hardware GRES types (`v100_faulty`…) are never offered as a model to ask for.
+  const gpuTypes = offeredGpuTypes(caps);
   const partitions = caps?.partitions ?? [];
+  // Conditions still shaping the request whose option disappeared (caps reload, node left Slurm).
+  const vanished = vanishedConstraints(caps, pick);
 
   const toggleRequire = (f: string) => {
     const required = pick.features.includes(f);
@@ -73,6 +100,26 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
           重置
         </Button>
       </div>
+
+      {vanished.length > 0 && (
+        <Row label="已失效" hint="集群已不再提供">
+          {vanished.map((c) => (
+            <button
+              key={`${c.kind}:${c.value}`}
+              type="button"
+              data-testid="vanished-constraint"
+              data-kind={c.kind}
+              onClick={() => onChange(dropConstraint(pick, c))}
+              title={`「${vanishedText(c)}」已不在当前 Slurm 能力中，但仍在约束本次请求 · 点击移除`}
+              className="inline-flex h-7 max-w-full items-center gap-1 rounded-md bg-warn/[0.07] pl-2 pr-1.5 text-[12px] font-medium text-ink-2 ring-1 ring-inset ring-warn/40 hover:bg-warn/[0.12]"
+            >
+              <span className="shrink-0 text-[10.5px] font-normal text-warn">{VANISHED_LABEL[c.kind]}</span>
+              <span className="min-w-0 truncate">{vanishedText(c)}</span>
+              <X className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
+            </button>
+          ))}
+        </Row>
+      )}
 
       <Row
         label="精度 / 互联"

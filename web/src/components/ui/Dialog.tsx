@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { TriangleAlert, X } from "lucide-react";
+import { lockBodyScroll } from "../../lib/body-scroll-lock";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import { Button } from "./Button";
@@ -30,8 +31,8 @@ export function Dialog({
 
   useEffect(() => {
     if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Ref-counted: a ConfirmDialog nested in the node drawer may unmount together with it.
+    const unlockScroll = lockBodyScroll();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -43,7 +44,7 @@ export function Dialog({
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = prevOverflow;
+      unlockScroll();
     };
   }, [open]);
 
@@ -95,8 +96,10 @@ export interface ConfirmDialogProps {
   /** What exactly will happen — consequences in plain words. */
   consequence: React.ReactNode;
   confirmLabel: string;
-  /** Typed confirmation for irreversible actions (e.g. the instance name). */
+  /** Typed confirmation for irreversible actions (e.g. the instance name). Compared trimmed. */
   requireText?: string;
+  /** The action no longer applies (e.g. the job ended meanwhile): keep the dialog, block the button. */
+  confirmDisabled?: boolean;
   busy?: boolean;
   onConfirm: () => void;
   onClose: () => void;
@@ -112,6 +115,7 @@ export function ConfirmDialog({
   consequence,
   confirmLabel,
   requireText,
+  confirmDisabled = false,
   busy = false,
   onConfirm,
   onClose,
@@ -121,7 +125,9 @@ export function ConfirmDialog({
   useEffect(() => {
     if (open) setTyped("");
   }, [open]);
-  const ready = !busy && (!requireText || typed.trim() === requireText);
+  // Both sides trimmed: an instance name with a stray space must still be confirmable.
+  const expected = requireText?.trim() ?? "";
+  const ready = !busy && !confirmDisabled && (!expected || typed.trim() === expected);
 
   return (
     <Dialog open={open} onClose={busy ? () => {} : onClose} labelledBy={titleId} className="max-w-[460px]">
@@ -138,10 +144,13 @@ export function ConfirmDialog({
         <Button size="icon-sm" variant="ghost" icon={X} onClick={onClose} disabled={busy} aria-label="关闭（Esc）" />
       </div>
 
-      {requireText && (
+      {expected && !confirmDisabled && (
         <label className="mt-4 block">
           <span className="mb-1 block text-[11.5px] text-ink-3">
-            输入 <code className="rounded bg-surface-2 px-1 py-px font-mono text-[11px] text-ink ring-1 ring-inset ring-line">{requireText}</code>{" "}
+            输入{" "}
+            <code className="break-all rounded bg-surface-2 px-1 py-px font-mono text-[11px] text-ink ring-1 ring-inset ring-line">
+              {expected}
+            </code>{" "}
             以确认
           </span>
           <input
@@ -160,7 +169,7 @@ export function ConfirmDialog({
         <Button variant="ghost" size="md" onClick={onClose} disabled={busy}>
           保留
         </Button>
-        <Button variant="danger" size="md" onClick={onConfirm} disabled={!ready} autoFocus={!requireText}>
+        <Button variant="danger" size="md" onClick={onConfirm} disabled={!ready} autoFocus={!expected && !confirmDisabled}>
           {busy ? "处理中…" : confirmLabel}
         </Button>
       </div>

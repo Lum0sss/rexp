@@ -2,10 +2,12 @@
 
 Produces snapshots 100% backward-compatible with `web/src/types.ts` (`MonitorSnapshot`),
 while adding Slurm 26.11 state (`slurmState`, `features`, `drainedGpus`, `excludedGpus`,
-`gpuOwners`, `zone`, per-GPU `stalled`/`drained`/`excluded`/`owner`).
+`gpuOwners`, `zone`, per-GPU `stalled`/`drained`/`excluded`/`owner`, `gpuUpdatedAt`,
+`processesUpdatedAt`, and persisted `job_meta` for Slurm job logs & interactive info).
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 import sqlite3
@@ -16,11 +18,15 @@ from typing import Any, Mapping, Sequence
 from rexp.hub.kernel.contracts import (
     compute_physical_to_slurm_index,
     normalize_node,
+    redact_bearer_tokens,
+    sanitize_event_payload,
     sanitize_node_for_client,
 )
 from rexp.hub.kernel.event_bus import EventBus
 
 DEFAULT_STALL_THRESHOLD_MS = 30 * 60 * 1000  # 30 minutes of occupied VRAM at ~0% util
+_MAX_EVENTS_ROWS = 10_000
+_MAX_JOB_META_ROWS = 5_000
 
 
 def _now_ms() -> int:
@@ -41,6 +47,8 @@ class TelemetryStore:
         stall_threshold_ms: int = DEFAULT_STALL_THRESHOLD_MS,
     ) -> None:
         self._lock = threading.RLock()
+        self._db_lock = threading.RLock()
+        self._closed = False
         self.event_bus = event_bus
         self.ring_limit = max(10, int(ring_limit))
         self.rollup_interval_s = max(1.0, float(rollup_interval_s))
@@ -50,8 +58,9 @@ class TelemetryStore:
         self.nodes: dict[str, dict[str, Any]] = {}
         self.runtime: dict[str, dict[str, Any]] = {}
         self.history: dict[str, list[dict[str, Any]]] = {}
-        self.idle_tracker: dict[tuple[str, int], int] = {}
-        self.stall_tracker: dict[tuple[str, int], int] = {}
+        # Trackers store `(wall_ms, monotonic_s)` so elapsed durations resist NTP jumps
+        self.idle_tracker: dict[tuple[str, int], tuple[int, float]] = {}
+        self.stall_tracker: dict[tuple[str, int], tuple[int, float]] = {}
         self.monitoring_state: dict[str, Any] = {
             "mode": "on-demand",
             "active": False,
@@ -64,7 +73,7 @@ class TelemetryStore:
         path_str = str(sqlite_path)
         if path_str != ":memory:":
             Path(path_str).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(path_str, check_same_thread=False)
+        self._conn = sqlite3.connect(path_str, timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
@@ -72,42 +81,57 @@ class TelemetryStore:
         self._rollup_thread: threading.Thread | None = None
 
     def _init_schema(self) -> None:
-        with self._lock:
-            self._conn.executescript(
-                """
-                PRAGMA journal_mode = WAL;
-                CREATE TABLE IF NOT EXISTS rollup_1m (
-                  ts INTEGER NOT NULL,
-                  node_id TEXT NOT NULL,
-                  cpu_pct REAL,
-                  mem_pct REAL,
-                  gpu_avg_util REAL,
-                  gpu_avg_mem_pct REAL,
-                  gpu_max_temp REAL,
-                  gpu_total_power REAL,
-                  gpus_json TEXT,
-                  PRIMARY KEY (node_id, ts)
-                );
-                CREATE INDEX IF NOT EXISTS idx_rollup_ts ON rollup_1m (ts);
-                CREATE TABLE IF NOT EXISTS events (
-                  id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  ts INTEGER NOT NULL,
-                  level TEXT NOT NULL,
-                  source TEXT NOT NULL,
-                  node_id TEXT,
-                  message TEXT NOT NULL,
-                  meta_json TEXT
-                );
-                CREATE TABLE IF NOT EXISTS plugin_kv (
-                  plugin_id TEXT NOT NULL,
-                  key TEXT NOT NULL,
-                  value_json TEXT,
-                  updated_at INTEGER NOT NULL,
-                  PRIMARY KEY (plugin_id, key)
-                );
-                """
-            )
-            self._conn.commit()
+        with self._db_lock:
+            self._conn.execute("PRAGMA busy_timeout = 15000;")
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            with self._conn:
+                self._conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS rollup_1m (
+                      ts INTEGER NOT NULL,
+                      node_id TEXT NOT NULL,
+                      cpu_pct REAL,
+                      mem_pct REAL,
+                      gpu_avg_util REAL,
+                      gpu_avg_mem_pct REAL,
+                      gpu_max_temp REAL,
+                      gpu_total_power REAL,
+                      gpus_json TEXT,
+                      PRIMARY KEY (node_id, ts)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_rollup_ts ON rollup_1m (ts);
+                    CREATE TABLE IF NOT EXISTS events (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      ts INTEGER NOT NULL,
+                      level TEXT NOT NULL,
+                      source TEXT NOT NULL,
+                      node_id TEXT,
+                      message TEXT NOT NULL,
+                      meta_json TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts);
+                    CREATE TABLE IF NOT EXISTS plugin_kv (
+                      plugin_id TEXT NOT NULL,
+                      key TEXT NOT NULL,
+                      value_json TEXT,
+                      updated_at INTEGER NOT NULL,
+                      PRIMARY KEY (plugin_id, key)
+                    );
+                    CREATE TABLE IF NOT EXISTS job_meta (
+                      job_id TEXT PRIMARY KEY,
+                      stdout TEXT,
+                      stderr TEXT,
+                      node TEXT,
+                      job_kind TEXT,
+                      user_name TEXT,
+                      workdir TEXT,
+                      submitted_at INTEGER NOT NULL,
+                      meta_json TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_job_meta_submitted ON job_meta (submitted_at);
+                    """
+                )
 
     def start_rollup(self) -> None:
         with self._lock:
@@ -133,7 +157,10 @@ class TelemetryStore:
         t = self._rollup_thread
         if t and t.is_alive():
             t.join(timeout=2.0)
-        with self._lock:
+        with self._db_lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
@@ -146,9 +173,10 @@ class TelemetryStore:
     def upsert_node(self, raw_node: Mapping[str, Any]) -> dict[str, Any]:
         node = normalize_node(raw_node)
         node_id = node["id"]
+        base_features = list(node.get("features") or [])
         with self._lock:
-            self.nodes[node_id] = node
-            if node_id not in self.runtime:
+            prev_rt = self.runtime.get(node_id)
+            if prev_rt is None:
                 self.runtime[node_id] = {
                     "gpus": [],
                     "processes": [],
@@ -157,15 +185,25 @@ class TelemetryStore:
                     "health": None,
                     "slurmState": [],
                     "slurmFeatures": [],
+                    "baseFeatures": base_features,
+                    "slurmGpusTotal": None,
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "updatedAt": 0,
+                    "gpuUpdatedAt": 0,
+                    "processesUpdatedAt": 0,
                 }
-            # Re-apply excluded flag if GPUs already exist
+            else:
+                prev_rt["baseFeatures"] = base_features
+                merged_feats = list(dict.fromkeys([*base_features, *(prev_rt.get("slurmFeatures") or [])]))
+                node["features"] = merged_feats
+            self.nodes[node_id] = node
+            # Re-apply excluded flag & placeholders if GPUs already exist
             self._redecorate_gpus_locked(node_id)
+            out_copy = copy.deepcopy(node)
         if self.event_bus:
-            self.event_bus.emit("node:upsert", node)
-        return node
+            self.event_bus.emit("node:upsert", out_copy)
+        return out_copy
 
     def remove_node(self, node_id: str) -> None:
         with self._lock:
@@ -184,11 +222,11 @@ class TelemetryStore:
     def get_node(self, node_id: str) -> dict[str, Any] | None:
         with self._lock:
             node = self.nodes.get(node_id)
-            return dict(node) if node else None
+            return copy.deepcopy(node) if node else None
 
     def list_nodes(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(n) for n in self.nodes.values()]
+            return [copy.deepcopy(n) for n in self.nodes.values()]
 
     def set_node_excluded_gpus(
         self,
@@ -200,17 +238,29 @@ class TelemetryStore:
             node = self.nodes.get(node_id)
             if not node:
                 return None
-            clean_ids = sorted({int(i) for i in excluded_gpus if int(i) >= 0})
-            merged_reasons = dict(node.get("excludedGpuReasons") or {})
+            clean_ids = sorted({int(i) for i in excluded_gpus if not isinstance(i, bool) and int(i) >= 0})
+            clean_set = set(clean_ids)
+            prev_reasons = dict(node.get("excludedGpuReasons") or {})
             if reasons:
                 for k, v in reasons.items():
-                    merged_reasons[str(k)] = str(v)
+                    prev_reasons[str(k)] = str(v)
+            # Prune stale reasons for GPUs no longer excluded
+            pruned_reasons: dict[str, str] = {}
             for idx in clean_ids:
-                merged_reasons.setdefault(str(idx), "manual_exclude")
+                pruned_reasons[str(idx)] = prev_reasons.get(str(idx)) or "manual_exclude"
             node["excludedGpus"] = clean_ids
-            node["excludedGpuReasons"] = merged_reasons
+            node["excludedGpuReasons"] = pruned_reasons
+
+            # Drop any explicit mapping entries pointing from excluded physical GPUs
+            raw_map = dict(node.get("physicalToSlurmIndex") or {})
+            node["physicalToSlurmIndex"] = {
+                str(k): v for k, v in raw_map.items() if str(k).isdigit() and int(k) not in clean_set
+            }
+            for idx in clean_ids:
+                self.idle_tracker.pop((node_id, idx), None)
+                self.stall_tracker.pop((node_id, idx), None)
             self._redecorate_gpus_locked(node_id)
-            updated = dict(node)
+            updated = copy.deepcopy(node)
         if self.event_bus:
             self.event_bus.emit("node:upsert", updated)
         return updated
@@ -233,8 +283,13 @@ class TelemetryStore:
         if self.event_bus:
             self.event_bus.emit("telemetry:channel", {"nodeId": node_id, "channel": channel, "status": status_copy})
 
-    def get_node_gpu_mapping(self, node_or_slurm_name: str) -> dict[str, Any]:
-        """Return `{nodeId, excludedGpus, physicalToSlurm, slurmToPhysical}` for a node."""
+    def get_node_gpu_mapping(
+        self,
+        node_or_slurm_name: str,
+        *,
+        slurm_total_gpus: int | None = None,
+    ) -> dict[str, Any]:
+        """Return `{nodeId, slurmNode, excludedGpus, physicalToSlurm, slurmToPhysical}` for a node."""
         with self._lock:
             node = self.nodes.get(node_or_slurm_name)
             if node is None:
@@ -243,20 +298,39 @@ class TelemetryStore:
                     None,
                 )
             if node is None:
-                return {"nodeId": None, "excludedGpus": [], "physicalToSlurm": {}, "slurmToPhysical": {}}
+                return {
+                    "nodeId": None,
+                    "slurmNode": None,
+                    "excludedGpus": [],
+                    "physicalToSlurm": {},
+                    "slurmToPhysical": {},
+                }
             node_id = node["id"]
             rt = self.runtime.get(node_id) or {}
             phys_indices = [int(g["index"]) for g in (rt.get("gpus") or []) if "index" in g]
             excluded = list(node.get("excludedGpus") or [])
             explicit = node.get("physicalToSlurmIndex") or {}
-            phys_to_slurm = compute_physical_to_slurm_index(phys_indices, excluded, explicit)
+            eff_slurm_total = slurm_total_gpus if slurm_total_gpus is not None else rt.get("slurmGpusTotal")
+            phys_to_slurm = compute_physical_to_slurm_index(
+                phys_indices,
+                excluded,
+                explicit,
+                slurm_total_gpus=eff_slurm_total,
+            )
             slurm_to_phys = {s: p for p, s in phys_to_slurm.items()}
             return {
                 "nodeId": node_id,
+                "slurmNode": node.get("slurmNode") or node_id,
                 "excludedGpus": excluded,
                 "physicalToSlurm": phys_to_slurm,
                 "slurmToPhysical": slurm_to_phys,
             }
+
+    def _elapsed_ms(self, tracker_entry: tuple[int, float], *, explicit_now_ms: int | None, now_wall_ms: int, now_mono_s: float) -> int:
+        wall_since, mono_since = tracker_entry
+        if explicit_now_ms is not None:
+            return max(0, int(explicit_now_ms - wall_since))
+        return max(0, int(round((now_mono_s - mono_since) * 1000.0)))
 
     def _redecorate_gpus_locked(self, node_id: str, *, now_ms: int | None = None) -> None:
         node = self.nodes.get(node_id)
@@ -264,14 +338,48 @@ class TelemetryStore:
         if not node or not rt:
             return
         now = now_ms if now_ms is not None else _now_ms()
+        now_mono = time.monotonic()
         excluded_set = set(node.get("excludedGpus") or [])
         excluded_reasons = node.get("excludedGpuReasons") or {}
-        raw_gpus = rt.get("gpus") or []
+        raw_gpus = list(rt.get("gpus") or [])
+
+        # Synthesize shielded placeholders for configured excludedGpus missing from live telemetry
+        present_indices = {int(g["index"]) for g in raw_gpus if "index" in g}
+        for excl_idx in sorted(excluded_set):
+            if excl_idx not in present_indices:
+                raw_gpus.append(
+                    {
+                        "index": excl_idx,
+                        "uuid": f"excluded-{node_id}-{excl_idx}",
+                        "name": "Excluded GPU",
+                        "util": 0,
+                        "memUsedMiB": 0,
+                        "memTotalMiB": 0,
+                        "powerW": None,
+                        "powerLimitW": None,
+                        "tempC": None,
+                        "fanPct": None,
+                        "clockGrMHz": None,
+                        "pstate": None,
+                        "processes": [],
+                        "idleSince": None,
+                        "_syntheticExcluded": True,
+                    }
+                )
+        raw_gpus.sort(key=lambda g: int(g["index"]))
+
+        # Drop synthetic placeholders that are no longer excluded
+        raw_gpus = [
+            g for g in raw_gpus
+            if not (g.get("_syntheticExcluded") and int(g["index"]) not in excluded_set)
+        ]
+
         phys_indices = [int(g["index"]) for g in raw_gpus if "index" in g]
         phys_to_slurm = compute_physical_to_slurm_index(
             phys_indices,
             excluded_set,
             node.get("physicalToSlurmIndex") or {},
+            slurm_total_gpus=rt.get("slurmGpusTotal"),
         )
 
         drained_by_uuid: dict[str, dict[str, Any]] = {}
@@ -293,19 +401,32 @@ class TelemetryStore:
             excl_reason = excluded_reasons.get(str(idx), "hardware_fault") if is_excluded else None
             slurm_idx: int | None = None if is_excluded else phys_to_slurm.get(idx)
 
-            # Match drained_tres strictly by GPU UUID first, then by mapped Slurm GRES index!
+            # Match drained_tres strictly by GPU UUID first; index fallback refuses mismatched non-empty UUIDs!
             drain_info = None
             if not is_excluded:
                 gpu_uuid = str(g.get("uuid") or "").strip()
                 if gpu_uuid and gpu_uuid in drained_by_uuid:
                     drain_info = drained_by_uuid[gpu_uuid]
                 elif slurm_idx is not None and slurm_idx in drained_by_slurm_idx:
-                    drain_info = drained_by_slurm_idx[slurm_idx]
+                    cand = drained_by_slurm_idx[slurm_idx]
+                    cand_uuid = str(cand.get("uuid") or "").strip()
+                    if not cand_uuid or not gpu_uuid or cand_uuid == gpu_uuid:
+                        drain_info = cand
 
-            owner_info = owners_by_idx.get(str(idx)) or g.get("owner")
-            stalled_since = self.stall_tracker.get((node_id, idx))
-            is_stalled = bool(stalled_since is not None and (now - stalled_since) >= self.stall_threshold_ms)
-            stalled_minutes = int((now - stalled_since) // 60000) if is_stalled and stalled_since is not None else 0
+            owner_info = owners_by_idx.get(str(idx))
+            stall_entry = None if is_excluded else self.stall_tracker.get((node_id, idx))
+            if stall_entry is not None:
+                elapsed = self._elapsed_ms(stall_entry, explicit_now_ms=now_ms, now_wall_ms=now, now_mono_s=now_mono)
+                is_stalled = elapsed >= self.stall_threshold_ms
+                stalled_since = stall_entry[0] if is_stalled else None
+                stalled_minutes = int(elapsed // 60000) if is_stalled else 0
+            else:
+                is_stalled = False
+                stalled_since = None
+                stalled_minutes = 0
+
+            idle_entry = None if is_excluded else self.idle_tracker.get((node_id, idx))
+            idle_since = idle_entry[0] if idle_entry is not None else None
 
             decorated.append(
                 {
@@ -315,10 +436,11 @@ class TelemetryStore:
                     "excludedReason": excl_reason,
                     "drained": bool(drain_info),
                     "drainReason": drain_info.get("reason") if drain_info else None,
-                    "owner": owner_info,
+                    "owner": copy.deepcopy(owner_info) if owner_info else None,
+                    "idleSince": idle_since,
                     "stalled": is_stalled,
-                    "stalledSince": stalled_since if is_stalled else None,
-                    "stalledMinutes": stalled_minutes if is_stalled else 0,
+                    "stalledSince": stalled_since,
+                    "stalledMinutes": stalled_minutes,
                 }
             )
         rt["gpus"] = decorated
@@ -333,6 +455,7 @@ class TelemetryStore:
         now_ms: int | None = None,
     ) -> None:
         now = now_ms if now_ms is not None else _now_ms()
+        now_mono = time.monotonic()
         with self._lock:
             rt = self.runtime.get(node_id)
             node = self.nodes.get(node_id)
@@ -341,25 +464,30 @@ class TelemetryStore:
             excluded_set = set(node.get("excludedGpus") or [])
             procs_by_uuid: dict[str, list[dict[str, Any]]] = {}
             for p in rt.get("processes") or []:
-                uuid = str(p.get("gpuUuid") or "")
-                procs_by_uuid.setdefault(uuid, []).append(dict(p))
+                uuid = str(p.get("gpuUuid") or "").strip()
+                if uuid:
+                    procs_by_uuid.setdefault(uuid, []).append(dict(p))
 
             out_gpus: list[dict[str, Any]] = []
             for raw_g in gpus:
                 g = dict(raw_g)
+                g.pop("_syntheticExcluded", None)
                 idx = int(g["index"])
-                uuid = str(g.get("uuid") or "")
-                procs = list(g.get("processes")) if isinstance(g.get("processes"), list) else procs_by_uuid.get(uuid, [])
+                uuid = str(g.get("uuid") or "").strip()
+                if isinstance(g.get("processes"), list):
+                    procs = [dict(p) for p in g["processes"]]
+                else:
+                    procs = [dict(p) for p in procs_by_uuid.get(uuid, [])] if uuid else []
                 util = float(g.get("util") or 0)
                 mem_used = float(g.get("memUsedMiB") or 0)
 
                 key = (node_id, idx)
-                is_excluded = idx in excluded_set
+                is_excluded = idx in excluded_set or bool(g.get("excluded"))
                 is_occupied = (mem_used > idle_mem_mib_threshold) or (len(procs) > 0)
                 is_idle = (not is_excluded) and (util <= idle_util_threshold) and (not is_occupied)
 
                 if is_idle:
-                    self.idle_tracker.setdefault(key, now)
+                    self.idle_tracker.setdefault(key, (now, now_mono))
                 else:
                     self.idle_tracker.pop(key, None)
 
@@ -368,21 +496,24 @@ class TelemetryStore:
                 if is_stalling_now:
                     explicit_since = g.get("stalledSince")
                     if isinstance(explicit_since, (int, float)) and explicit_since > 0:
-                        self.stall_tracker[key] = int(explicit_since)
+                        delta_s = max(0.0, (now - int(explicit_since)) / 1000.0)
+                        self.stall_tracker[key] = (int(explicit_since), now_mono - delta_s)
                     else:
-                        self.stall_tracker.setdefault(key, now)
+                        self.stall_tracker.setdefault(key, (now, now_mono))
                 else:
                     self.stall_tracker.pop(key, None)
 
                 g["processes"] = procs
-                g["idleSince"] = self.idle_tracker.get(key)
+                idle_entry = self.idle_tracker.get(key)
+                g["idleSince"] = idle_entry[0] if idle_entry is not None else None
                 out_gpus.append(g)
 
             rt["gpus"] = out_gpus
             self._redecorate_gpus_locked(node_id, now_ms=now)
-            rt["updatedAt"] = now
+            rt["gpuUpdatedAt"] = now
+            rt["updatedAt"] = max(int(rt.get("updatedAt") or 0), now)
             self._append_history_point_locked(node_id, now)
-            gpus_copy = [dict(x) for x in rt["gpus"]]
+            gpus_copy = copy.deepcopy(rt["gpus"])
 
         if self.event_bus:
             self.event_bus.emit("telemetry:gpu", {"nodeId": node_id, "gpus": gpus_copy, "ts": now})
@@ -397,34 +528,47 @@ class TelemetryStore:
         now_ms: int | None = None,
     ) -> None:
         now = now_ms if now_ms is not None else _now_ms()
+        now_mono = time.monotonic()
         with self._lock:
             rt = self.runtime.get(node_id)
-            if rt is None:
+            node = self.nodes.get(node_id)
+            if rt is None or node is None:
                 return
+            excluded_set = set(node.get("excludedGpus") or [])
             proc_list = [dict(p) for p in processes]
             rt["processes"] = proc_list
+            rt["processesUpdatedAt"] = now
             if rt["gpus"]:
                 procs_by_uuid: dict[str, list[dict[str, Any]]] = {}
                 for p in proc_list:
-                    procs_by_uuid.setdefault(str(p.get("gpuUuid") or ""), []).append(p)
+                    uuid = str(p.get("gpuUuid") or "").strip()
+                    if uuid:
+                        procs_by_uuid.setdefault(uuid, []).append(dict(p))
                 for g in rt["gpus"]:
-                    uuid = str(g.get("uuid") or "")
-                    procs = procs_by_uuid.get(uuid, [])
+                    idx = int(g["index"])
+                    if idx in excluded_set or g.get("excluded"):
+                        g["processes"] = []
+                        self.idle_tracker.pop((node_id, idx), None)
+                        self.stall_tracker.pop((node_id, idx), None)
+                        continue
+                    uuid = str(g.get("uuid") or "").strip()
+                    procs = [dict(p) for p in procs_by_uuid.get(uuid, [])] if uuid else []
                     g["processes"] = procs
-                    key = (node_id, int(g["index"]))
+                    key = (node_id, idx)
                     util = float(g.get("util") or 0)
                     mem_used = float(g.get("memUsedMiB") or 0)
                     is_occupied = (mem_used > idle_mem_mib_threshold) or (len(procs) > 0)
-                    if procs or is_occupied:
+                    if is_occupied:
                         self.idle_tracker.pop(key, None)
                         g["idleSince"] = None
                         if util <= idle_util_threshold:
-                            self.stall_tracker.setdefault(key, now)
+                            self.stall_tracker.setdefault(key, (now, now_mono))
                     else:
                         self.stall_tracker.pop(key, None)
                 self._redecorate_gpus_locked(node_id, now_ms=now)
+            out_procs = copy.deepcopy(proc_list)
         if self.event_bus:
-            self.event_bus.emit("telemetry:processes", {"nodeId": node_id, "processes": proc_list, "ts": now})
+            self.event_bus.emit("telemetry:processes", {"nodeId": node_id, "processes": out_procs, "ts": now})
 
     def update_cpu(self, node_id: str, cpu: Mapping[str, Any], *, now_ms: int | None = None) -> None:
         now = now_ms if now_ms is not None else _now_ms()
@@ -434,18 +578,18 @@ class TelemetryStore:
                 return
             cpu_dict = dict(cpu)
             rt["cpu"] = cpu_dict
-            rt["updatedAt"] = now
+            rt["updatedAt"] = max(int(rt.get("updatedAt") or 0), now)
             self._append_history_point_locked(node_id, now)
         if self.event_bus:
-            self.event_bus.emit("telemetry:cpu", {"nodeId": node_id, "cpu": cpu_dict, "ts": now})
+            self.event_bus.emit("telemetry:cpu", {"nodeId": node_id, "cpu": dict(cpu_dict), "ts": now})
 
     def update_health(self, node_id: str, report: Mapping[str, Any]) -> None:
         with self._lock:
             rt = self.runtime.get(node_id)
             if rt is None:
                 return
-            rt["health"] = dict(report)
-            rep_copy = dict(report)
+            rt["health"] = copy.deepcopy(dict(report))
+            rep_copy = copy.deepcopy(rt["health"])
         if self.event_bus:
             self.event_bus.emit("health:update", {"nodeId": node_id, "report": rep_copy})
 
@@ -457,6 +601,7 @@ class TelemetryStore:
         features: Sequence[str] | None = None,
         drained_gpus: Sequence[Mapping[str, Any]] | None = None,
         gpu_owners: Mapping[str, Mapping[str, Any]] | None = None,
+        gpus_total: int | None = None,
     ) -> None:
         with self._lock:
             rt = self.runtime.get(node_id)
@@ -467,12 +612,14 @@ class TelemetryStore:
                 rt["slurmState"] = [str(s) for s in slurm_state]
             if features is not None:
                 rt["slurmFeatures"] = [str(f) for f in features]
-                merged = list(dict.fromkeys([*(node.get("features") or []), *rt["slurmFeatures"]]))
-                node["features"] = merged
+                base = list(rt.get("baseFeatures") or [])
+                node["features"] = list(dict.fromkeys([*base, *rt["slurmFeatures"]]))
             if drained_gpus is not None:
                 rt["drainedGpus"] = [dict(d) for d in drained_gpus]
             if gpu_owners is not None:
                 rt["gpuOwners"] = {str(k): dict(v) for k, v in gpu_owners.items()}
+            if gpus_total is not None and not isinstance(gpus_total, bool):
+                rt["slurmGpusTotal"] = int(gpus_total)
             self._redecorate_gpus_locked(node_id)
         if self.event_bus:
             self.event_bus.emit("slurm:update", {"nodeId": node_id})
@@ -516,13 +663,14 @@ class TelemetryStore:
     def get_recent_history(self, node_id: str, limit: int = 60) -> list[dict[str, Any]]:
         with self._lock:
             buf = self.history.get(node_id, [])
-            return [dict(p) for p in buf[-max(1, int(limit)):]]
+            return [copy.deepcopy(p) for p in buf[-max(1, int(limit)):]]
 
     def persist_rollup(self, *, now_ms: int | None = None) -> int:
         now = now_ms if now_ms is not None else _now_ms()
         bucket_ts = (now // 60000) * 60000
         cutoff_ts = now - self.retention_days * 86400 * 1000
-        written = 0
+
+        rows_to_write: list[tuple[Any, ...]] = []
         with self._lock:
             for node_id, rt in self.runtime.items():
                 if not rt.get("updatedAt") or (now - rt["updatedAt"]) > 120000:
@@ -565,12 +713,7 @@ class TelemetryStore:
                         for g in active_gpus
                     ]
                 )
-                self._conn.execute(
-                    """
-                    INSERT OR REPLACE INTO rollup_1m
-                      (ts, node_id, cpu_pct, mem_pct, gpu_avg_util, gpu_avg_mem_pct, gpu_max_temp, gpu_total_power, gpus_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                rows_to_write.append(
                     (
                         bucket_ts,
                         node_id,
@@ -581,16 +724,40 @@ class TelemetryStore:
                         gpu_max_temp,
                         gpu_total_power,
                         gpus_json,
-                    ),
+                    )
                 )
-                written += 1
-            self._conn.execute("DELETE FROM rollup_1m WHERE ts < ?", (cutoff_ts,))
-            self._conn.commit()
-        return written
+
+        with self._db_lock:
+            if self._closed:
+                return 0
+            with self._conn:
+                if rows_to_write:
+                    self._conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO rollup_1m
+                          (ts, node_id, cpu_pct, mem_pct, gpu_avg_util, gpu_avg_mem_pct, gpu_max_temp, gpu_total_power, gpus_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows_to_write,
+                    )
+                self._conn.execute("DELETE FROM rollup_1m WHERE ts < ?", (cutoff_ts,))
+                self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff_ts,))
+                self._conn.execute(
+                    "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
+                    (_MAX_EVENTS_ROWS,),
+                )
+                self._conn.execute("DELETE FROM job_meta WHERE submitted_at < ?", (cutoff_ts,))
+                self._conn.execute(
+                    "DELETE FROM job_meta WHERE job_id NOT IN (SELECT job_id FROM job_meta ORDER BY submitted_at DESC LIMIT ?)",
+                    (_MAX_JOB_META_ROWS,),
+                )
+        return len(rows_to_write)
 
     def get_rolled_up_history(self, node_id: str, hours: float = 24.0) -> list[dict[str, Any]]:
         since = _now_ms() - int(hours * 3600 * 1000)
-        with self._lock:
+        with self._db_lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT ts, cpu_pct, mem_pct, gpu_avg_util, gpu_avg_mem_pct, gpu_max_temp, gpu_total_power, gpus_json
@@ -615,7 +782,7 @@ class TelemetryStore:
         ]
 
     # ------------------------------------------------------------------
-    # Events & Plugin KV
+    # Events, Job Metadata & Plugin KV
     # ------------------------------------------------------------------
 
     def record_event(
@@ -628,19 +795,24 @@ class TelemetryStore:
         meta: Any = None,
     ) -> dict[str, Any]:
         ts = _now_ms()
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO events (ts, level, source, node_id, message, meta_json) VALUES (?, ?, ?, ?, ?, ?)",
-                (ts, str(level), str(source), node_id, str(message), json.dumps(meta) if meta is not None else None),
-            )
-            self._conn.commit()
-        entry = {"ts": ts, "level": level, "source": source, "nodeId": node_id, "message": message, "meta": meta}
+        safe_message = redact_bearer_tokens(str(message))
+        safe_meta = sanitize_event_payload(meta) if meta is not None else None
+        with self._db_lock:
+            if not self._closed:
+                with self._conn:
+                    self._conn.execute(
+                        "INSERT INTO events (ts, level, source, node_id, message, meta_json) VALUES (?, ?, ?, ?, ?, ?)",
+                        (ts, str(level), str(source), node_id, safe_message, json.dumps(safe_meta) if safe_meta is not None else None),
+                    )
+        entry = {"ts": ts, "level": level, "source": source, "nodeId": node_id, "message": safe_message, "meta": safe_meta}
         if self.event_bus:
             self.event_bus.emit("event:logged", entry)
         return entry
 
     def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._db_lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 "SELECT id, ts, level, source, node_id, message, meta_json FROM events ORDER BY id DESC LIMIT ?",
                 (max(1, int(limit)),),
@@ -659,7 +831,9 @@ class TelemetryStore:
         ]
 
     def get_plugin_kv(self, plugin_id: str, key: str) -> Any:
-        with self._lock:
+        with self._db_lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT value_json FROM plugin_kv WHERE plugin_id = ? AND key = ?",
                 (plugin_id, key),
@@ -667,22 +841,164 @@ class TelemetryStore:
         return json.loads(row["value_json"]) if row and row["value_json"] is not None else None
 
     def set_plugin_kv(self, plugin_id: str, key: str, value: Any) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO plugin_kv (plugin_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)",
+                    (plugin_id, key, json.dumps(value), _now_ms()),
+                )
+
+    def prune_plugin_kv(self, plugin_id: str, *, max_rows: int = 2000) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            with self._conn:
+                self._conn.execute(
+                    """
+                    DELETE FROM plugin_kv
+                    WHERE plugin_id = ? AND key NOT IN (
+                      SELECT key FROM plugin_kv WHERE plugin_id = ? ORDER BY updated_at DESC LIMIT ?
+                    )
+                    """,
+                    (plugin_id, plugin_id, max(1, int(max_rows))),
+                )
+
+    def get_node_gpus(self, node_id: str, *, now_ms: int | None = None) -> list[dict[str, Any]]:
+        """Lightweight single-node GPU snapshot without cloning the full fleet."""
         with self._lock:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO plugin_kv (plugin_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)",
-                (plugin_id, key, json.dumps(value), _now_ms()),
-            )
-            self._conn.commit()
+            if node_id not in self.nodes or node_id not in self.runtime:
+                return []
+            self._redecorate_gpus_locked(node_id, now_ms=now_ms)
+            out: list[dict[str, Any]] = []
+            for g in self.runtime[node_id].get("gpus") or []:
+                g_copy = copy.deepcopy(g)
+                g_copy.pop("_syntheticExcluded", None)
+                out.append(g_copy)
+            return out
+
+    def save_job_meta(
+        self,
+        job_id: str,
+        *,
+        stdout: str | None = None,
+        stderr: str | None = None,
+        node: str | None = None,
+        job_kind: str | None = None,
+        user: str | None = None,
+        workdir: str | None = None,
+        submitted_at: int | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        jid = str(job_id).strip()
+        ts = int(submitted_at if submitted_at is not None else _now_ms())
+        with self._db_lock:
+            existing = self.get_job_meta(jid) or {}
+            record = {
+                "jobId": jid,
+                "stdout": stdout if stdout is not None else existing.get("stdout"),
+                "stderr": stderr if stderr is not None else existing.get("stderr"),
+                "node": node if node is not None else existing.get("node"),
+                "jobKind": job_kind if job_kind is not None else existing.get("jobKind"),
+                "user": user if user is not None else existing.get("user"),
+                "workdir": workdir if workdir is not None else existing.get("workdir"),
+                "submittedAt": existing.get("submittedAt") or ts,
+                "meta": {**(existing.get("meta") or {}), **(dict(meta) if meta else {})},
+            }
+            if not self._closed:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO job_meta
+                          (job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            jid,
+                            record["stdout"],
+                            record["stderr"],
+                            record["node"],
+                            record["jobKind"],
+                            record["user"],
+                            record["workdir"],
+                            int(record["submittedAt"]),
+                            json.dumps(record["meta"]) if record["meta"] else None,
+                        ),
+                    )
+        return record
+
+    def get_job_meta(self, job_id: str) -> dict[str, Any] | None:
+        jid = str(job_id).strip()
+        with self._db_lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json
+                FROM job_meta WHERE job_id = ?
+                """,
+                (jid,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "jobId": str(row["job_id"]),
+            "stdout": row["stdout"],
+            "stderr": row["stderr"],
+            "node": row["node"],
+            "jobKind": row["job_kind"],
+            "user": row["user_name"],
+            "workdir": row["workdir"],
+            "submittedAt": int(row["submitted_at"]),
+            "meta": json.loads(row["meta_json"]) if row["meta_json"] else {},
+        }
+
+    def list_job_meta(self, limit: int = 200) -> dict[str, dict[str, Any]]:
+        with self._db_lock:
+            if self._closed:
+                return {}
+            rows = self._conn.execute(
+                """
+                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json
+                FROM job_meta ORDER BY submitted_at DESC LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            out[str(row["job_id"])] = {
+                "jobId": str(row["job_id"]),
+                "stdout": row["stdout"],
+                "stderr": row["stderr"],
+                "node": row["node"],
+                "jobKind": row["job_kind"],
+                "user": row["user_name"],
+                "workdir": row["workdir"],
+                "submittedAt": int(row["submitted_at"]),
+                "meta": json.loads(row["meta_json"]) if row["meta_json"] else {},
+            }
+        return out
 
     def save_job_report(self, job_id: str, report: Mapping[str, Any]) -> dict[str, Any]:
-        payload = {**dict(report), "updatedAt": _now_ms()}
-        self.set_plugin_kv("job_reports", str(job_id), payload)
+        with self._db_lock:
+            existing = self.get_plugin_kv("job_reports", str(job_id))
+            merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+            if "metrics" in report and isinstance(report["metrics"], Mapping) and isinstance(merged.get("metrics"), dict):
+                merged_metrics = {**merged["metrics"], **dict(report["metrics"])}
+                payload = {**merged, **dict(report), "metrics": merged_metrics, "updatedAt": _now_ms()}
+            else:
+                payload = {**merged, **dict(report), "updatedAt": _now_ms()}
+            self.set_plugin_kv("job_reports", str(job_id), payload)
+            self.prune_plugin_kv("job_reports", max_rows=2000)
         if self.event_bus:
             self.event_bus.emit("slurm:update", {"jobId": str(job_id), "report": payload})
         return payload
 
     def get_job_reports(self) -> dict[str, dict[str, Any]]:
-        with self._lock:
+        with self._db_lock:
+            if self._closed:
+                return {}
             rows = self._conn.execute(
                 "SELECT key, value_json FROM plugin_kv WHERE plugin_id = ?",
                 ("job_reports",),
@@ -724,20 +1040,29 @@ class TelemetryStore:
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "updatedAt": 0,
+                    "gpuUpdatedAt": 0,
+                    "processesUpdatedAt": 0,
                 }
                 self._redecorate_gpus_locked(node_id, now_ms=snap_now)
                 client_node = sanitize_node_for_client(desc)
+                gpus_clean = []
+                for g in rt.get("gpus") or []:
+                    g_copy = copy.deepcopy(g)
+                    g_copy.pop("_syntheticExcluded", None)
+                    gpus_clean.append(g_copy)
                 client_node.update(
                     {
-                        "gpus": [dict(g) for g in rt.get("gpus") or []],
-                        "cpu": dict(rt["cpu"]) if rt.get("cpu") else None,
-                        "channels": {k: dict(v) for k, v in (rt.get("channels") or {}).items()},
-                        "health": dict(rt["health"]) if rt.get("health") else None,
+                        "gpus": gpus_clean,
+                        "cpu": copy.deepcopy(rt["cpu"]) if rt.get("cpu") else None,
+                        "channels": copy.deepcopy(rt.get("channels") or {}),
+                        "health": copy.deepcopy(rt["health"]) if rt.get("health") else None,
                         "slurmState": list(rt.get("slurmState") or []),
-                        "drainedGpus": [dict(d) for d in rt.get("drainedGpus") or []],
-                        "gpuOwners": {k: dict(v) for k, v in (rt.get("gpuOwners") or {}).items()},
+                        "drainedGpus": copy.deepcopy(rt.get("drainedGpus") or []),
+                        "gpuOwners": copy.deepcopy(rt.get("gpuOwners") or {}),
                         "updatedAt": rt.get("updatedAt", 0),
-                        "sparkline": [dict(p) for p in self.history.get(node_id, [])[-sparkline_points:]],
+                        "gpuUpdatedAt": rt.get("gpuUpdatedAt", 0),
+                        "processesUpdatedAt": rt.get("processesUpdatedAt", 0),
+                        "sparkline": [copy.deepcopy(p) for p in self.history.get(node_id, [])[-sparkline_points:]],
                     }
                 )
                 nodes_out.append(client_node)
@@ -755,8 +1080,16 @@ class TelemetryStore:
     @staticmethod
     def compute_summary(nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         all_gpus = [g for n in nodes for g in (n.get("gpus") or [])]
-        excluded_gpus = [g for g in all_gpus if g.get("excluded")]
-        usable_gpus = [g for g in all_gpus if not g.get("excluded")]
+
+        def _is_fault_excluded(g: Mapping[str, Any]) -> bool:
+            if g.get("excluded"):
+                return True
+            if g.get("drained") and str(g.get("drainReason") or "").strip().lower().startswith("hardware_fault:"):
+                return True
+            return False
+
+        excluded_gpus = [g for g in all_gpus if _is_fault_excluded(g)]
+        usable_gpus = [g for g in all_gpus if not _is_fault_excluded(g)]
 
         active_gpus = [
             g for g in usable_gpus

@@ -1,9 +1,9 @@
-"""4-node heterogeneous Mock Provider for CI, Playwright visual QA, and offline dev.
+"""4-node heterogeneous Mock Provider for CI Playwright visual QA and offline UI dev.
 
 Simulates:
 1. `node-flagship` (Zone A): 2x RTX 4090 + 2x RTX 5090, Slurm running job + 30min+ stalled zombie GPU
 2. `node-main` (Zone A): 8x RTX 3090 NVLink, Slurm 4-GPU job + external non-Slurm process triggering single-GPU Drain
-3. `node-kss` (Zone A): GPU 0 V100 16G permanently excluded (`hardware_fault`), GPU 1 RTX 4080S 32G P8 Gen1 idle power-saving
+3. `node-mixed-a` (Zone A): GPU 0 V100 16G permanently excluded (`hardware_fault`), GPU 1 RTX 4080S 32G P8 Gen1 idle power-saving
 4. `node-win-b` (Zone B): Win11 RTX 3090 workstation
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ import time
 from typing import Any
 
 from rexp.hub.plugins.collectors.health_probe import parse_gpu_health_output
+
+_MOCK_NODE_IDS = ("node-flagship", "node-main", "node-mixed-a", "node-win-b")
 
 
 class MockProvider:
@@ -35,6 +37,7 @@ class MockProvider:
     }
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._active_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -71,20 +74,20 @@ class MockProvider:
                 "ssh": None,
                 "slurmNode": "node-main",
                 "features": ["fp16", "bf16", "nvlink", "vram24g", "rtx3090", "zone-a"],
-                "tags": ["Mock", "Zone-A", "NVLink", "3090x8"],
+                "tags": ["Mock", "Zone-A", "NVLink", "8x3090"],
                 "capabilities": self.capabilities,
             },
             {
-                "id": "node-kss",
+                "id": "node-mixed-a",
                 "provider": self.id,
-                "name": "Zone-A · kss (4080S 32G + 屏蔽坏卡 V100)",
+                "name": "Zone-A · Mixed-A (4080S 32G + 屏蔽坏卡 V100)",
                 "group": "Zone A · 混合节点",
                 "region": "Zone A",
                 "zone": "zone-a",
                 "os": "linux",
                 "accelerator": "nvidia",
                 "ssh": None,
-                "slurmNode": "node-kss",
+                "slurmNode": "node-mixed-a",
                 "features": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
                 "excludedGpus": [0],
                 "excludedGpuReasons": {"0": "hardware_fault"},
@@ -113,25 +116,22 @@ class MockProvider:
             ctx.store.set_channel_status(d["id"], "gpu", {"state": "connected", "error": "", "at": now})
             ctx.store.set_channel_status(d["id"], "cpu", {"state": "connected", "error": "", "at": now})
 
-        # Seed realistic health report for node-kss showing 4080S P8 Gen1 healthy idle power-saving + GPU 0 excluded
-        kss_csv = "\n".join(
+        mixed_csv = "\n".join(
             [
-                "0, GPU-KSS-V100-FAULT, Tesla V100-SXM2-16GB, 00000000:83:00.0, 1, 3, 16, 16, 42, 32.0, 0, 0x0000000000000001, P8",
-                "1, GPU-KSS-4080S, NVIDIA GeForce RTX 4080 SUPER, 00000000:86:00.0, 1, 4, 16, 16, 36, 16.5, 0, 0x0000000000000001, P8",
+                "0, GPU-MIXED-V100-FAULT, Tesla V100-SXM2-16GB, 00000000:83:00.0, 1, 3, 16, 16, 42, 32.0, 0, 0x0000000000000001, P8",
+                "1, GPU-MIXED-4080S, NVIDIA GeForce RTX 4080 SUPER, 00000000:86:00.0, 1, 4, 16, 16, 36, 16.5, 0, 0x0000000000000001, P8",
             ]
         )
         ctx.store.update_health(
-            "node-kss",
+            "node-mixed-a",
             parse_gpu_health_output(
-                kss_csv,
+                mixed_csv,
                 "",
                 excluded_gpus=[0],
                 excluded_gpu_reasons={"0": "hardware_fault"},
             ),
         )
 
-        # Seed self-reported progress (POST /api/plugins/jobs/<job_id>/report / Slurm Extra) for
-        # running mock Slurm jobs (101 / 102) so the jobs board and drawer render live metrics.
         existing_reports = ctx.store.get_job_reports()
         seeds = {
             "101": {
@@ -152,23 +152,46 @@ class MockProvider:
                 ctx.store.save_job_report(job_id, report)
 
     @staticmethod
-    def _scheduler_overlay(ctx: Any) -> dict[str, dict[str, Any]]:
-        """Snapshot of the active (mock) scheduler's nodes keyed by Slurm node name.
-
-        Drain / Resume issued through `/api/plugins/jobs/nodes/:node/gpus/:idx/*` mutate the
-        scheduler; reading `drainedGpus` / `state` back from it on every tick keeps the simulated
-        telemetry coherent instead of clobbering a manual exclusion with the static seed lists.
-        """
+    def _scheduler_overlay(ctx: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
         getter = getattr(ctx, "get_scheduler", None)
         if getter is None:
-            return {}
+            return {}, []
         try:
             sched = getter()
             if sched is None or not sched.is_available():
-                return {}
-            return {str(n.get("name")): n for n in sched.list_nodes() if n.get("name")}
+                return {}, []
+            nodes_map = {str(n.get("name")): n for n in sched.list_nodes() if n.get("name")}
+            jobs = list(sched.list_jobs())
+            return nodes_map, jobs
         except Exception:
-            return {}
+            return {}, []
+
+    @staticmethod
+    def _derive_slurm_owners(
+        slurm_name: str,
+        jobs: list[dict[str, Any]],
+        *,
+        external_owners: dict[str, dict[str, Any]],
+        slurm_to_phys: dict[int, int] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        owners = dict(external_owners)
+        for job in jobs:
+            if job.get("state") not in ("running", "preparing", "verifying"):
+                continue
+            job_nodes = job.get("nodeList") or ([job["nodes"]] if job.get("nodes") else [])
+            if slurm_name not in job_nodes:
+                continue
+            by_node = job.get("allocatedGpuIndicesByNode") or {}
+            idxs = by_node.get(slurm_name) if slurm_name in by_node else (job.get("allocatedGpuIndices") or [])
+            for s_idx in idxs:
+                phys_idx = slurm_to_phys.get(int(s_idx), int(s_idx)) if slurm_to_phys else int(s_idx)
+                owners[str(phys_idx)] = {
+                    "source": "slurm",
+                    "jobId": str(job.get("jobId") or ""),
+                    "jobName": str(job.get("name") or ""),
+                    "user": str(job.get("user") or ""),
+                }
+        return owners
 
     @staticmethod
     def _overlay_state(
@@ -187,7 +210,7 @@ class MockProvider:
         self._tick += 1
         tick = self._tick
         now = int(time.time() * 1000)
-        overlay = self._scheduler_overlay(ctx)
+        overlay, jobs = self._scheduler_overlay(ctx)
 
         def wave(phase: float, base: float, amp: float) -> int:
             return max(0, min(100, round(base + math.sin((tick + phase) * 0.35) * amp)))
@@ -219,18 +242,20 @@ class MockProvider:
             now_ms=now,
         )
         fl_state, fl_drained = self._overlay_state(overlay, "node-flagship", state=["MIXED"], drained=[])
+        fl_owners = self._derive_slurm_owners(
+            "node-flagship",
+            jobs,
+            external_owners={"1": {"source": "external", "user": "dave", "pids": [20109], "processName": "python3"}},
+        )
         ctx.store.update_slurm_node_state(
             "node-flagship",
             slurm_state=fl_state,
             drained_gpus=fl_drained,
-            gpu_owners={
-                "0": {"source": "slurm", "jobId": "104", "jobName": "sft-eval-4090", "user": "bob"},
-                "1": {"source": "external", "user": "dave", "pids": [20109], "processName": "python3"},
-                "2": {"source": "slurm", "jobId": "102", "jobName": "fp8-eval-5090", "user": "bob"},
-            },
+            gpu_owners=fl_owners,
+            gpus_total=4,
         )
 
-        # 2. Main: 8x RTX 3090 NVLink (0..3 Slurm job 101; 5 external process drained; 4,6,7 idle)
+        # 2. Main: 8x RTX 3090 NVLink
         ctx.store.update_processes(
             "node-main",
             [
@@ -273,50 +298,56 @@ class MockProvider:
             state=["MIXED", "DEGRADED"],
             drained=[{"index": 5, "tresName": "gres/gpu:rtx3090", "gpuType": "rtx3090", "reason": "external_process:alice_pid18204"}],
         )
+        main_owners = self._derive_slurm_owners(
+            "node-main",
+            jobs,
+            external_owners={"5": {"source": "external", "user": "alice", "pids": [18204], "processName": "python3"}},
+        )
         ctx.store.update_slurm_node_state(
             "node-main",
             slurm_state=main_state,
             drained_gpus=main_drained,
-            gpu_owners={
-                "0": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
-                "1": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
-                "2": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
-                "3": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
-                "5": {"source": "external", "user": "alice", "pids": [18204], "processName": "python3"},
-            },
+            gpu_owners=main_owners,
+            gpus_total=8,
         )
 
-        # 3. kss: GPU 0 broken V100 (excluded), GPU 1 RTX 4080 SUPER 32G
+        # 3. node-mixed-a: GPU 0 broken V100 (excluded), GPU 1 RTX 4080 SUPER 32G
         ctx.store.update_processes(
-            "node-kss",
-            [{"gpuUuid": "GPU-KSS-4080S", "pid": 13138, "name": "python3", "user": "researcher", "usedMiB": 24100}],
+            "node-mixed-a",
+            [{"gpuUuid": "GPU-MIXED-4080S", "pid": 13138, "name": "python3", "user": "researcher", "usedMiB": 24100}],
             now_ms=now,
         )
         ctx.store.update_gpus(
-            "node-kss",
+            "node-mixed-a",
             [
-                {"index": 0, "uuid": "GPU-KSS-V100-FAULT", "name": "Tesla V100-SXM2-16GB", "util": 0, "memUsedMiB": 0, "memTotalMiB": 16384, "powerW": 32, "powerLimitW": 300, "tempC": 41, "fanPct": None, "clockGrMHz": 135, "pstate": "P8"},
-                {"index": 1, "uuid": "GPU-KSS-4080S", "name": "RTX 4080 SUPER", "util": wave(1, 82, 8), "memUsedMiB": 24100, "memTotalMiB": 32760, "powerW": 288, "powerLimitW": 320, "tempC": 68, "fanPct": 62, "clockGrMHz": 2550, "pstate": "P2"},
+                {"index": 0, "uuid": "GPU-MIXED-V100-FAULT", "name": "Tesla V100-SXM2-16GB", "util": 0, "memUsedMiB": 0, "memTotalMiB": 16384, "powerW": 32, "powerLimitW": 300, "tempC": 41, "fanPct": None, "clockGrMHz": 135, "pstate": "P8"},
+                {"index": 1, "uuid": "GPU-MIXED-4080S", "name": "RTX 4080 SUPER", "util": wave(1, 82, 8), "memUsedMiB": 24100, "memTotalMiB": 32760, "powerW": 288, "powerLimitW": 320, "tempC": 68, "fanPct": 62, "clockGrMHz": 2550, "pstate": "P2"},
             ],
             now_ms=now,
         )
         ctx.store.update_cpu(
-            "node-kss",
+            "node-mixed-a",
             {"usedCores": 6.4, "cores": 32, "memUsedBytes": 92 * 1024**3, "memTotalBytes": 503 * 1024**3, "load1": "5.20", "isContainer": False},
             now_ms=now,
         )
-        # In Slurm gres.conf, physical GPU 0 (broken V100) is excluded so physical GPU 1 (4080S) is Slurm IDX 0
-        kss_state, kss_drained = self._overlay_state(
+        mixed_state, mixed_drained = self._overlay_state(
             overlay,
-            "node-kss",
+            "node-mixed-a",
             state=["IDLE", "DEGRADED"],
             drained=[{"index": 0, "tresName": "gres/gpu:rtx4080s", "gpuType": "rtx4080s", "reason": "external_process:researcher_pid13138"}],
         )
+        mixed_owners = self._derive_slurm_owners(
+            "node-mixed-a",
+            jobs,
+            external_owners={"1": {"source": "external", "user": "researcher", "pids": [13138], "processName": "python3"}},
+            slurm_to_phys={0: 1},
+        )
         ctx.store.update_slurm_node_state(
-            "node-kss",
-            slurm_state=kss_state,
-            drained_gpus=kss_drained,
-            gpu_owners={"1": {"source": "external", "user": "researcher", "pids": [13138], "processName": "python3"}},
+            "node-mixed-a",
+            slurm_state=mixed_state,
+            drained_gpus=mixed_drained,
+            gpu_owners=mixed_owners,
+            gpus_total=1,
         )
 
         # 4. Win11 Zone-B workstation: 1x RTX 3090 idle
@@ -334,7 +365,14 @@ class MockProvider:
             now_ms=now,
         )
         win_state, win_drained = self._overlay_state(overlay, "node-win-b", state=["IDLE"], drained=[])
-        ctx.store.update_slurm_node_state("node-win-b", slurm_state=win_state, drained_gpus=win_drained, gpu_owners={})
+        win_owners = self._derive_slurm_owners("node-win-b", jobs, external_owners={})
+        ctx.store.update_slurm_node_state(
+            "node-win-b",
+            slurm_state=win_state,
+            drained_gpus=win_drained,
+            gpu_owners=win_owners,
+            gpus_total=1,
+        )
 
     def get_mock_cloud_instances(self) -> list[dict[str, Any]]:
         return [
@@ -348,7 +386,7 @@ class MockProvider:
                 "gpuCount": 1,
                 "hourlyPrice": 2.38,
                 "currency": "CNY",
-                "ssh": {"host": "connect.westc.gpuhub.com", "port": 27395, "user": "root", "commandHint": "ssh -p 27395 root@connect.westc.gpuhub.com"},
+                "ssh": {"host": "gateway.example.invalid", "port": 27395, "user": "root", "commandHint": "ssh -p 27395 root@gateway.example.invalid"},
                 "mock": True,
             },
             {
@@ -375,33 +413,49 @@ class MockProvider:
             self._active_event.clear()
 
     def start(self, ctx: Any) -> None:
-        self._ctx = ctx
-        self._stop_event.clear()
-        self._register_nodes(ctx)
-        self._emit_tick(ctx)
+        with self._lock:
+            self._ctx = ctx
+            if self._thread is not None and self._thread.is_alive():
+                self._register_nodes(ctx)
+                self._emit_tick(ctx)
+                return
+            self._stop_event.clear()
+            self._register_nodes(ctx)
+            self._emit_tick(ctx)
 
-        interval_s = max(0.2, float((ctx.get_plugin_config() or {}).get("intervalMs", 2000)) / 1000.0)
+            interval_s = max(0.2, float((ctx.get_plugin_config() or {}).get("intervalMs", 2000)) / 1000.0)
 
-        def _loop() -> None:
-            while not self._stop_event.is_set():
-                if not self._active_event.wait(timeout=0.5):
-                    continue
-                if self._stop_event.wait(timeout=interval_s):
-                    break
-                if self._active_event.is_set() and self._ctx is not None:
-                    try:
-                        self._emit_tick(self._ctx)
-                    except Exception:
-                        pass
+            def _loop() -> None:
+                while not self._stop_event.is_set():
+                    if not self._active_event.wait(timeout=0.5):
+                        continue
+                    if self._stop_event.wait(timeout=interval_s):
+                        break
+                    if self._active_event.is_set() and self._ctx is not None:
+                        try:
+                            self._emit_tick(self._ctx)
+                        except Exception:
+                            pass
 
-        self._thread = threading.Thread(target=_loop, name="rexp-mock-provider", daemon=True)
-        self._thread.start()
+            self._thread = threading.Thread(target=_loop, name="rexp-mock-provider", daemon=True)
+            self._thread.start()
 
     def refresh(self, ctx: Any) -> None:
+        self._ctx = ctx
         self._emit_tick(ctx)
 
     def stop(self) -> None:
-        self._stop_event.set()
-        self._active_event.clear()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        with self._lock:
+            self._stop_event.set()
+            self._active_event.clear()
+            t = self._thread
+            self._thread = None
+            ctx = self._ctx
+        if t and t.is_alive():
+            t.join(timeout=2.0)
+        if ctx is not None:
+            for nid in _MOCK_NODE_IDS:
+                try:
+                    ctx.remove_node(nid)
+                except Exception:
+                    pass

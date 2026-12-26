@@ -1,10 +1,9 @@
 import React, { useMemo } from "react";
 import { Activity, Flame, HardDrive, Server, Thermometer, Zap } from "lucide-react";
-import { gpuRole } from "../../lib/fleet";
 import { formatMiB, percentOf, TEMP_HOT_C, TEMP_WARM_C, tempLevel } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import type { ClusterSummary, NodeSnapshot } from "../../types";
-import { VRAM_FULL_PCT } from "./node-state";
+import { nodeAgg, sortedGpus, VRAM_FULL_PCT } from "./node-state";
 
 interface StatProps {
   icon: React.ComponentType<{ className?: string }>;
@@ -47,38 +46,41 @@ function splitWatts(w: number): { value: string; unit: string } {
  * ("可立即分配", "全部低于 70°C") rather than showing a bare number on its own card.
  */
 export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summary: ClusterSummary | undefined }) {
+  // One aggregation for the whole fleet — the exact `nodeAgg` the cards, rows and drawer use, so
+  // "空闲 / 总数 / 故障屏蔽" can never disagree between the band and the cards below it.
   const derived = useMemo(() => {
     let utilSum = 0;
     let count = 0;
+    let usable = 0;
+    let idle = 0;
+    let busy = 0;
     let faulty = 0;
     let rogue = 0;
     let zombie = 0;
     let hottest: { node: string; index: number; temp: number } | null = null;
     for (const n of nodes) {
-      for (const g of n.gpus) {
-        const role = gpuRole(g);
-        // Same population as summary.totalGpus / the jobs picker: every statically masked card
-        // (whatever its reason) and every hardware_fault card is out of capacity and alarms.
-        if (role.mask === "fault" || role.staticMask) {
-          faulty += 1;
-          continue;
-        }
-        if (role.rogue) rogue += 1;
-        if (role.zombie) zombie += 1;
-        utilSum += g.util ?? 0;
-        count += 1;
-        if (g.tempC !== null && g.tempC !== undefined && (hottest === null || g.tempC > hottest.temp)) {
-          hottest = { node: n.name, index: g.index, temp: g.tempC };
-        }
+      const agg = nodeAgg(sortedGpus(n));
+      usable += agg.usable;
+      idle += agg.idle;
+      busy += agg.busy;
+      faulty += agg.faulty;
+      rogue += agg.rogue;
+      zombie += agg.zombie;
+      utilSum += agg.avgUtil * agg.usable;
+      count += agg.usable;
+      if (agg.maxTempC !== null && agg.hottestIndex !== null && (hottest === null || agg.maxTempC > hottest.temp)) {
+        hottest = { node: n.name, index: agg.hottestIndex, temp: agg.maxTempC };
       }
     }
-    return { avgUtil: count ? utilSum / count : 0, hottest, faulty, rogue, zombie };
+    return { avgUtil: count ? utilSum / count : 0, hottest, usable, idle, busy, faulty, rogue, zombie };
   }, [nodes]);
 
-  const excludedCount = summary?.excludedGpus ?? derived.faulty;
-  const total = summary?.totalGpus ?? 0;
-  const idle = summary?.idleGpus ?? 0;
-  const active = summary?.activeGpus ?? 0;
+  // Per-card telemetry when there is any; the hub's counters only while every host is in standby.
+  const hasTelemetry = derived.usable + derived.faulty > 0;
+  const excludedCount = hasTelemetry ? derived.faulty : (summary?.excludedGpus ?? 0);
+  const total = hasTelemetry ? derived.usable : (summary?.totalGpus ?? 0);
+  const idle = hasTelemetry ? derived.idle : (summary?.idleGpus ?? 0);
+  const active = hasTelemetry ? derived.busy : (summary?.activeGpus ?? 0);
   const vramPct = percentOf(summary?.usedVramMiB, summary?.totalVramMiB);
   const powerW = summary?.totalPowerW ?? 0;
   const powerLimitW = summary?.totalPowerLimitW ?? 0;

@@ -11,13 +11,25 @@ from rexp.hub.plugins.collectors.linux_cpu import parse_cpu_stat_line
 def build_win_cpu_command(interval_ms: int) -> str:
     ms = max(500, int(interval_ms))
     ps = (
-        "$n=[Environment]::ProcessorCount; $ic=[Globalization.CultureInfo]::InvariantCulture\n"
+        "$ic=[Globalization.CultureInfo]::InvariantCulture; $n=0.0\n"
         "while ($true) {\n"
-        "  $c=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average\n"
-        "  $o=Get-CimInstance Win32_OperatingSystem\n"
-        "  [Console]::Out.WriteLine([string]::Format($ic, 'CPUSTAT {0:F2} {1} {2} {3} - 0', "
-        "$c*$n/100, $n, ($o.TotalVisibleMemorySize-$o.FreePhysicalMemory)*1024, $o.TotalVisibleMemorySize*1024))\n"
-        f"  [Console]::Out.Flush(); Start-Sleep -Milliseconds {ms}\n"
+        "  try {\n"
+        "    $procs=Get-CimInstance Win32_Processor\n"
+        "    if ($n -le 0) {\n"
+        "      $n=[double](($procs | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)\n"
+        "      if ($n -le 0) { $n=[double][Environment]::ProcessorCount }\n"
+        "    }\n"
+        "    $c=($procs | Measure-Object -Property LoadPercentage -Average).Average\n"
+        "    if ($null -eq $c) { $c=0.0 } else { $c=[double]$c }\n"
+        "    $o=Get-CimInstance Win32_OperatingSystem\n"
+        "    $tot=[double]$o.TotalVisibleMemorySize * 1024.0\n"
+        "    $free=[double]$o.FreePhysicalMemory * 1024.0\n"
+        "    $used=[Math]::Max(0.0, $tot - $free)\n"
+        "    [Console]::Out.WriteLine([string]::Format($ic, 'CPUSTAT {0:F2} {1:F0} {2:F0} {3:F0} - 0', "
+        "($c * $n / 100.0), $n, $used, $tot))\n"
+        "    [Console]::Out.Flush()\n"
+        "  } catch { }\n"
+        f"  Start-Sleep -Milliseconds {ms}\n"
         "}"
     )
     encoded = base64.b64encode(ps.encode("utf-16-le")).decode("ascii")

@@ -271,7 +271,7 @@ Assembled shape:
   "nodes": [
     {
       "node_id": "lab-a100",
-      "api_url": "http://10.0.0.21:8787",
+      "api_url": "http://198.51.100.21:8787",
       "node_instance_id": "6f1c2c3e-....",
       "status": "active",
       "description": "A100 x4 机房",
@@ -380,7 +380,7 @@ UI ("算力总览" tab):
 
 #### `GET /api/v1/hub/nodes` (member; note: **no admin check**)
 ```json
-{"nodes":[{"node_id":"lab-a100","api_url":"http://10.0.0.21:8787","node_instance_id":"6f1c...","status":"active",
+{"nodes":[{"node_id":"lab-a100","api_url":"http://198.51.100.21:8787","node_instance_id":"6f1c...","status":"active",
            "description":"A100 x4","added_at":"2026-10-01T02:00:00+00:00","last_seen_at":"2026-12-21T08:15:00+00:00",
            "last_error":null,"last_info":{ "...last /api/v1/info payload..." : "..." }}]}
 ```
@@ -598,8 +598,8 @@ When `config` is given, values are filled from its `resources`, `environment` an
   - `description`.
 ```json
 {"join_token":"q7...","created_by":"admin","node_id_hint":"lab-h20","description":"H20 x8","expires_at":1766306400.0,"ttl_seconds":900.0,
- "hub_url":"http://10.0.0.2:8800","node_host":"10.0.0.31","node_port":null,
- "command":"sudo bash tools/lab-node/install-lab-node.sh --join http://10.0.0.2:8800 --join-token q7... --host 10.0.0.31 --allow-http --start-scheduler --enable-boot --node-id lab-h20 --description \"H20 x8\"",
+ "hub_url":"http://198.51.100.2:8800","node_host":"198.51.100.31","node_port":null,
+ "command":"sudo bash tools/lab-node/install-lab-node.sh --join http://198.51.100.2:8800 --join-token q7... --host 198.51.100.31 --allow-http --start-scheduler --enable-boot --node-id lab-h20 --description \"H20 x8\"",
  "steps":["1. 在新算力服务器上克隆或进入 REXP 仓库目录（确认硬件驱动就绪）。","2. 直接复制下方完整命令...","3. ...","4. ..."]}
 ```
 UI ("新节点接入" tab, join form): it sends `{hub_url: location.origin, node_host, node_id|null, auto_start, description, ttl_seconds:900}` and reads `steps` and `command`.

@@ -4,18 +4,18 @@ on:
   push:
     branches: ["main", "refact", "feat/**", "fix/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "refact"]
   workflow_dispatch:
     inputs:
       jobs:
-        description: "Selective jobs to run (comma-separated: all,python,frontend,ui-smoke,package)"
+        description: "Selective jobs to run (comma-separated: all,python,frontend,ui-smoke,blackbox,package)"
         required: false
         default: "all"
         type: string
 
 # Per-commit concurrency (dev-workflow CI parallel fixing: new fix commits never cancel earlier runs)
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}-${{ inputs.jobs || 'all' }}
   cancel-in-progress: true
 
 permissions:
@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   python-tests:
-    name: Python Unit Tests (3.12, Shard ${{ matrix.shard }}/8)
+    name: Python Real Tests (3.12, Shard ${{ matrix.shard }}/8)
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
@@ -50,9 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-
+          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v3-${{ hashFiles('pyproject.toml') }}
 
       - name: Install dependencies into cached venv
         run: |
@@ -68,14 +66,61 @@ jobs:
       - name: Run Python unittest shard ${{ matrix.shard }}/8
         run: .venv/bin/python tools/run_test_shard.py --shard ${{ matrix.shard }} --total 8
 
+  python-310-check:
+    name: Python 3.10 Compatibility & Real Suite
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'python') ||
+      contains(inputs.jobs, 'package')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Restore Python 3.10 virtualenv cache
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv-310
+          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v3-${{ hashFiles('pyproject.toml') }}
+
+      - name: Install dependencies into Python 3.10 venv
+        run: |
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m venv --clear .venv-310
+            .venv-310/bin/pip install --upgrade pip setuptools wheel
+            .venv-310/bin/pip install --no-build-isolation -e .
+          else
+            .venv-310/bin/python -c "import setuptools" 2>/dev/null || .venv-310/bin/pip install --quiet setuptools wheel
+            .venv-310/bin/pip install --no-deps --no-build-isolation -e .
+          fi
+
+      - name: Run core real test suite on Python 3.10
+        run: |
+          .venv-310/bin/python -m unittest \
+            tests/test_whitebox_parsers.py \
+            tests/test_integration_kernel_io.py \
+            tests/test_integration_cloud_http.py \
+            tests/test_graybox_state_and_os.py \
+            tests/test_blackbox_http_mcp_slurm.py -v
+
   frontend-build:
-    name: Frontend Typecheck & Vite Build (Multi-Layer Cached)
+    name: Frontend Unit Tests, Typecheck & Vite Build (Multi-Layer Cached)
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'frontend') ||
       contains(inputs.jobs, 'ui-smoke') ||
+      contains(inputs.jobs, 'blackbox') ||
       contains(inputs.jobs, 'package')
     runs-on: ubuntu-24.04
     steps:
@@ -109,6 +154,12 @@ jobs:
             ${{ runner.os }}-web-build-${{ hashFiles('web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-
             ${{ runner.os }}-web-build-
 
+      - name: Run frontend unit tests (Node built-in test runner)
+        run: |
+          if node -e "const p=require('./web/package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+            npm --prefix web test
+          fi
+
       - name: TypeScript check & Vite production build
         run: npm --prefix web run build
 
@@ -118,6 +169,350 @@ jobs:
           name: web-dist-${{ github.sha }}
           path: web/dist
           retention-days: 7
+
+  blackbox-e2e:
+    name: Black-Box E2E (Shipped Wheel + Real OS Daemons + TLS + Slurm CLI + Live Runner)
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.jobs == '' ||
+      inputs.jobs == 'all' ||
+      contains(inputs.jobs, 'blackbox') ||
+      contains(inputs.jobs, 'package')
+    needs: [frontend-build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Download built web/dist into rexp/hub/web
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: rexp/hub/web
+
+      - name: Build and install shipped wheel into isolated venv
+        run: |
+          pip install --quiet build
+          python -m build --wheel --outdir /tmp/e2e-dist
+          python -m venv /tmp/e2e-venv
+          /tmp/e2e-venv/bin/pip install --quiet /tmp/e2e-dist/*.whl
+
+      - name: Launch real HTTP/1.1 + TLS + ForwardAuth Hub OS daemons & run live_cluster_test.py
+        run: |
+          set -euo pipefail
+          E2E_DIR=/tmp/rexp-blackbox-e2e
+          rm -rf "$E2E_DIR"
+          mkdir -p "$E2E_DIR/bin" "$E2E_DIR/logs" "$E2E_DIR/hub-http" "$E2E_DIR/hub-tls" "$E2E_DIR/hub-fa"
+
+          # Generate real self-signed TLS cert with SAN=127.0.0.1,localhost
+          openssl req -x509 -newkey rsa:2048 -sha256 -days 2 -nodes \
+            -keyout "$E2E_DIR/key.pem" -out "$E2E_DIR/cert.pem" \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" 2>/dev/null
+
+          # Create real executable Slurm CLI wrapper binaries on PATH writing real job log files
+          cat > "$E2E_DIR/slurm_shim.py" <<'PY'
+          #!/usr/bin/env python3
+          import fcntl, json, os, pathlib, subprocess, sys, time
+
+          STATE_FILE = pathlib.Path(os.environ["REXP_E2E_SLURM_STATE"])
+          LOCK_FILE = STATE_FILE.with_suffix(".lock")
+          LOG_DIR = pathlib.Path(os.environ["REXP_E2E_LOG_DIR"])
+          LOG_DIR.mkdir(parents=True, exist_ok=True)
+          _LOCK_FH = open(LOCK_FILE, "a+", encoding="utf-8")
+          fcntl.flock(_LOCK_FH.fileno(), fcntl.LOCK_EX)
+
+          def load_state():
+              if STATE_FILE.is_file():
+                  return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+              return {
+                  "next_id": 500,
+                  "nodes": [
+                      {
+                          "name": "node-mixed-a",
+                          "hostname": "node-mixed-a",
+                          "state": ["IDLE", "DEGRADED"],
+                          "partitions": ["zone-a"],
+                          "features": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
+                          "active_features": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
+                          "cpus": 32,
+                          "alloc_cpus": 0,
+                          "alloc_idle_cpus": 32,
+                          "real_memory": 128000,
+                          "alloc_memory": 0,
+                          "free_mem": {"set": True, "infinite": False, "number": 100000},
+                          "cpu_load": {"set": True, "infinite": False, "number": 42},
+                          "gres": "gpu:v100_faulty:1(S:0),gpu:rtx4080s:1(S:0)",
+                          "gres_used": "gpu:v100_faulty:0(IDX:N/A),gpu:rtx4080s:0(IDX:N/A)",
+                          "drained_tres": [
+                              {"tres_name": "gres/gpu:v100_faulty", "index": 0, "reason": "hardware_fault:dead_v100", "uuid": "GPU-FAULT-0"}
+                          ],
+                          "boot_time": {"set": True, "infinite": False, "number": int(time.time()) - 3600},
+                          "slurmd_start_time": {"set": True, "infinite": False, "number": int(time.time()) - 3500},
+                          "version": "26.11.1",
+                      },
+                      {
+                          "name": "node-offline",
+                          "hostname": "node-offline",
+                          "state": ["UNKNOWN", "NOT_RESPONDING"],
+                          "partitions": ["zone-a"],
+                          "features": ["fp16", "zone-a"],
+                          "active_features": [],
+                          "cpus": 8,
+                          "real_memory": 32000,
+                          "gres": "gpu:rtx2080ti:1(S:0)",
+                          "gres_used": "gpu:rtx2080ti:0(IDX:N/A)",
+                          "drained_tres": [],
+                          "boot_time": {"set": True, "infinite": False, "number": 0},
+                          "version": "26.11.1",
+                      },
+                  ],
+                  "jobs": [],
+                  "history": [],
+              }
+
+          def save_state(st):
+              tmp = STATE_FILE.with_suffix(f".{os.getpid()}.tmp")
+              tmp.write_text(json.dumps(st), encoding="utf-8")
+              tmp.replace(STATE_FILE)
+
+          cmd = pathlib.Path(sys.argv[0]).name
+          args = sys.argv[1:]
+          st = load_state()
+
+          if cmd == "scontrol":
+              if args[:2] == ["show", "node"] and "--json" in args:
+                  print(json.dumps({"meta": {"slurm": {"release": "26.11.1", "cluster": "ci-e2e"}, "plugin": {"data_parser": "data_parser/v0.0.46"}}, "nodes": st["nodes"], "errors": []}))
+                  sys.exit(0)
+              if args[:2] == ["show", "job"] and "--json" in args:
+                  jid = args[2]
+                  matched = [j for j in st["jobs"] if str(j["job_id"]) == str(jid)]
+                  print(json.dumps({"jobs": matched, "errors": []}))
+                  sys.exit(0)
+              if args[:1] == ["update"]:
+                  kv = dict(a.split("=", 1) for a in args[1:] if "=" in a)
+                  if kv.get("TresName") == "gres/gpu":
+                      node_name = kv.get("NodeName", "")
+                      idx = int(kv.get("Index", "-1"))
+                      action = kv.get("Action", "")
+                      reason = kv.get("Reason", "")
+                      for n in st["nodes"]:
+                          if n["name"] == node_name:
+                              existing = next((d for d in n.get("drained_tres", []) if int(d.get("index", -1)) == idx), None)
+                              drained = [d for d in n.get("drained_tres", []) if int(d.get("index", -1)) != idx]
+                              if action == "Drain":
+                                  tres_name = (existing or {}).get("tres_name") or (
+                                      "gres/gpu:v100_faulty" if (node_name == "node-mixed-a" and idx == 0) else "gres/gpu:rtx4080s"
+                                  )
+                                  uuid_val = (existing or {}).get("uuid") or (
+                                      "GPU-FAULT-0" if (node_name == "node-mixed-a" and idx == 0) else ""
+                                  )
+                                  drained.append({"tres_name": tres_name, "index": idx, "reason": reason, "uuid": uuid_val})
+                              n["drained_tres"] = drained
+                      save_state(st)
+              print("ok")
+              sys.exit(0)
+
+          if cmd == "squeue":
+              target_id = None
+              if "-j" in args:
+                  idx = args.index("-j")
+                  if idx + 1 < len(args):
+                      target_id = args[idx + 1]
+              jobs = [j for j in st["jobs"] if target_id is None or str(j["job_id"]) == str(target_id)]
+              print(json.dumps({"jobs": jobs, "errors": []}))
+              sys.exit(0)
+
+          if cmd == "sacct":
+              target_id = None
+              if "-j" in args:
+                  idx = args.index("-j")
+                  if idx + 1 < len(args):
+                      target_id = args[idx + 1]
+              jobs = [j for j in st["history"] if target_id is None or str(j["job_id"]) == str(target_id)]
+              print(json.dumps({"jobs": jobs, "errors": []}))
+              sys.exit(0)
+
+          if cmd == "sbatch":
+              jid = st["next_id"]
+              st["next_id"] += 1
+              name = "job"
+              wrap = ""
+              out_tpl = str(LOG_DIR / "rexp-slurm-%j.out")
+              comment = ""
+              for a in args:
+                  if a.startswith("--job-name="): name = a.split("=", 1)[1]
+                  elif a.startswith("--wrap="): wrap = a.split("=", 1)[1]
+                  elif a.startswith("--output="): out_tpl = a.split("=", 1)[1]
+                  elif a.startswith("--comment="): comment = a.split("=", 1)[1]
+              out_path = out_tpl.replace("%j", str(jid)).replace("%J", str(jid))
+              now = int(time.time())
+              if comment == "rexp:interactive":
+                  st["jobs"].append({
+                      "job_id": jid, "name": name, "user_name": os.environ.get("USER", "runner"),
+                      "partition": "zone-a", "job_state": ["RUNNING"], "state_reason": "None",
+                      "nodes": "node-mixed-a", "batch_host": "node-mixed-a", "cpus": {"set": True, "number": 1},
+                      "memory_per_node": {"set": True, "number": 256}, "submit_time": {"set": True, "number": now},
+                      "start_time": {"set": True, "number": now}, "standard_output": out_path,
+                      "command": wrap, "comment": comment, "current_working_directory": str(LOG_DIR),
+                  })
+              else:
+                  proc = subprocess.run(["sh", "-c", wrap], capture_output=True, text=True, timeout=10)
+                  pathlib.Path(out_path).write_text((proc.stdout or "") + (proc.stderr or ""), encoding="utf-8")
+                  st["history"].append({
+                      "job_id": jid, "name": name, "user": os.environ.get("USER", "runner"),
+                      "partition": "zone-a", "state": {"current": ["COMPLETED" if proc.returncode == 0 else "FAILED"], "reason": "None"},
+                      "nodes": "node-mixed-a", "required": {"CPUs": 1, "memory_per_node": {"set": True, "number": 256}},
+                      "time": {"submission": now, "start": now, "end": now + 1, "elapsed": 1},
+                      "tres": {"allocated": [], "requested": []}, "stdout": out_path,
+                      "comment": {"job": comment}, "exit_code": {"return_code": {"set": True, "number": proc.returncode}},
+                  })
+              save_state(st)
+              print(str(jid))
+              sys.exit(0)
+
+          if cmd == "scancel":
+              for jid in args:
+                  rem = [j for j in st["jobs"] if str(j["job_id"]) == str(jid)]
+                  st["jobs"] = [j for j in st["jobs"] if str(j["job_id"]) != str(jid)]
+                  for j in rem:
+                      st["history"].append({
+                          "job_id": j["job_id"], "name": j["name"], "user": j.get("user_name", ""),
+                          "partition": j.get("partition", "zone-a"), "state": {"current": ["CANCELLED"], "reason": "None"},
+                          "nodes": j.get("nodes", ""), "required": {"CPUs": 1},
+                          "time": {"submission": int(time.time()), "elapsed": 1},
+                          "tres": {"allocated": [], "requested": []}, "stdout": j.get("standard_output", ""),
+                          "comment": {"job": j.get("comment", "")}, "exit_code": {"return_code": {"set": True, "number": 0}},
+                      })
+              save_state(st)
+              sys.exit(0)
+          PY
+          chmod +x "$E2E_DIR/slurm_shim.py"
+          for tool in scontrol squeue sbatch scancel sacct; do
+            ln -sf "$E2E_DIR/slurm_shim.py" "$E2E_DIR/bin/$tool"
+          done
+
+          cat > "$E2E_DIR/config.json" <<JSON
+          {
+            "monitoring": {"mode": "on-demand", "standbyGraceMs": 2000},
+            "sse": {"coalesceMs": 200, "heartbeatMs": 1500},
+            "plugins": {
+              "schedulers": {"slurm": {"enabled": true, "logDir": "$E2E_DIR/logs"}},
+              "providers": {
+                "static-ssh": {
+                  "enabled": true,
+                  "hosts": [
+                    {
+                      "id": "ci-local",
+                      "name": "CI Local Linux",
+                      "local": true,
+                      "os": "linux",
+                      "accelerator": "none",
+                      "noGpu": true,
+                      "zone": "zone-a"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+          JSON
+
+          cat > "$E2E_DIR/plugins.yaml" <<YAML
+          schemaVersion: 1
+          monitoring:
+            mode: on-demand
+            standbyGraceSeconds: 2
+          plugins:
+            modules:
+              ai-mcp:
+                enabled: true
+          YAML
+
+          cat > "$E2E_DIR/plugins-fa.yaml" <<YAML
+          schemaVersion: 1
+          auth:
+            strategy: forward-auth
+          plugins:
+            auth:
+              forward-auth:
+                enabled: true
+                trustProxyHeaders: true
+                trustedProxies: ["198.51.100.0/24"]
+          YAML
+
+          export PATH="$E2E_DIR/bin:$PATH"
+          export REXP_E2E_SLURM_STATE="$E2E_DIR/slurm_state.json"
+          export REXP_E2E_LOG_DIR="$E2E_DIR/logs"
+          export REXP_SLURM_LOG_DIR="$E2E_DIR/logs"
+
+          /tmp/e2e-venv/bin/rexp hub serve --dir "$E2E_DIR/hub-http" --host 127.0.0.1 --port 8899 \
+            --config "$E2E_DIR/config.json" --plugins-config "$E2E_DIR/plugins.yaml" --standby-grace 2 \
+            > "$E2E_DIR/hub-http.log" 2>&1 &
+          PID_HTTP=$!
+
+          /tmp/e2e-venv/bin/rexp hub serve --dir "$E2E_DIR/hub-tls" --host 127.0.0.1 --port 8900 \
+            --tls-cert "$E2E_DIR/cert.pem" --tls-key "$E2E_DIR/key.pem" \
+            --config "$E2E_DIR/config.json" --plugins-config "$E2E_DIR/plugins.yaml" \
+            > "$E2E_DIR/hub-tls.log" 2>&1 &
+          PID_TLS=$!
+
+          /tmp/e2e-venv/bin/rexp hub serve --dir "$E2E_DIR/hub-fa" --host 127.0.0.1 --port 8901 \
+            --plugins-config "$E2E_DIR/plugins-fa.yaml" \
+            > "$E2E_DIR/hub-fa.log" 2>&1 &
+          PID_FA=$!
+
+          cleanup() {
+            kill "$PID_HTTP" "$PID_TLS" "$PID_FA" 2>/dev/null || true
+            wait "$PID_HTTP" "$PID_TLS" "$PID_FA" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for port in 8899 8901; do
+            READY=0
+            for i in $(seq 1 60); do
+              if curl -fsS "http://127.0.0.1:${port}/api/healthz" >/dev/null 2>&1; then
+                READY=1; break
+              fi
+              sleep 0.25
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "::group::Hub logs (port $port failed)"
+              tail -n 120 "$E2E_DIR/hub-http.log" "$E2E_DIR/hub-tls.log" "$E2E_DIR/hub-fa.log" || true
+              echo "::endgroup::"
+              exit 1
+            fi
+          done
+          READY_TLS=0
+          for i in $(seq 1 60); do
+            if curl -fsS --cacert "$E2E_DIR/cert.pem" "https://127.0.0.1:8900/api/healthz" >/dev/null 2>&1; then
+              READY_TLS=1; break
+            fi
+            sleep 0.25
+          done
+          if [ "$READY_TLS" -ne 1 ]; then
+            echo "::group::Hub TLS log"; tail -n 120 "$E2E_DIR/hub-tls.log" || true; echo "::endgroup::"
+            exit 1
+          fi
+
+          if ! /tmp/e2e-venv/bin/python tools/live_cluster_test.py \
+            --hub-url http://127.0.0.1:8899 \
+            --verify-tls-url https://127.0.0.1:8900 \
+            --ca-cert "$E2E_DIR/cert.pem" \
+            --forward-auth-untrusted-url http://127.0.0.1:8901 \
+            --test-reload-config "$E2E_DIR/plugins.yaml" \
+            --skip-gpu-hardware \
+            --json-report "$E2E_DIR/report.json"; then
+            echo "::group::Hub HTTP log"; tail -n 120 "$E2E_DIR/hub-http.log" || true; echo "::endgroup::"
+            echo "::group::Hub TLS log"; tail -n 120 "$E2E_DIR/hub-tls.log" || true; echo "::endgroup::"
+            echo "::group::Hub ForwardAuth log"; tail -n 120 "$E2E_DIR/hub-fa.log" || true; echo "::endgroup::"
+            exit 1
+          fi
 
   ui-smoke:
     name: UI Smoke & Visual Screenshots (Python Hub --mock, Desktop + Mobile)
@@ -144,9 +539,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .venv
-          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-
+          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v3-${{ hashFiles('pyproject.toml') }}
 
       - name: Install the Hub into the cached venv
         run: |
@@ -225,13 +618,13 @@ jobs:
           retention-days: 7
 
   package-verify:
-    name: Package Verifiable Wheel & Release Bundle
+    name: Package Verifiable Wheel, Sdist & Install Smoke Test
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'package')
-    needs: [python-tests, frontend-build, ui-smoke]
+    needs: [python-tests, python-310-check, frontend-build, ui-smoke, blackbox-e2e]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -248,22 +641,34 @@ jobs:
           name: web-dist-${{ github.sha }}
           path: rexp/hub/web
 
-      - name: Build Python wheel & verify embedded SPA assets
+      - name: Build & verify wheel + sdist + clean install smoke test
         run: |
           pip install --quiet build
           python -m build --outdir dist-release
           python - <<'PY'
           import glob
+          import tarfile
           import zipfile
 
           whls = glob.glob("dist-release/*.whl")
+          sdists = glob.glob("dist-release/*.tar.gz")
           assert whls, "No wheel built"
+          assert sdists, "No sdist (.tar.gz) built"
           with zipfile.ZipFile(whls[0]) as z:
               names = z.namelist()
               assert "rexp/hub/web/index.html" in names, "Missing embedded index.html in wheel"
               assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded assets/ in wheel"
               print("Wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
+          with tarfile.open(sdists[0], "r:gz") as t:
+              tnames = t.getnames()
+              assert any(n.endswith("/pyproject.toml") for n in tnames), "Missing pyproject.toml in sdist"
+              assert any("/rexp/hub/web/index.html" in n for n in tnames), "Missing embedded index.html in sdist"
+              print("Sdist verified:", sdists[0], "with", len(tnames), "entries")
           PY
+          python -m venv /tmp/pkg-smoke
+          /tmp/pkg-smoke/bin/pip install --quiet dist-release/*.whl
+          /tmp/pkg-smoke/bin/rexp version
+          /tmp/pkg-smoke/bin/python -c "from rexp.hub.http_api import resolve_web_root; r = resolve_web_root(); assert r and (r / 'index.html').is_file(), f'Missing packaged web root: {r}'"
           (cd dist-release && sha256sum *.whl *.tar.gz > SHA256SUMS)
           cat dist-release/SHA256SUMS
 

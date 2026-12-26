@@ -297,9 +297,24 @@ def _allocated_gpu_ids(run: dict) -> list[int] | None:
     return value if isinstance(value, list) and all(isinstance(item, int) for item in value) else None
 
 
+def _allocated_device_uuids(run: dict) -> list[str] | None:
+    value = run.get("allocated_device_uuids")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+    return value if isinstance(value, list) and all(isinstance(item, str) for item in value) else None
+
+
 def _gpu_ids_display(run: dict) -> str:
     ids = _allocated_gpu_ids(run)
-    return json.dumps(ids, separators=(",", ":")) if ids else "—"
+    if ids:
+        return json.dumps(ids, separators=(",", ":"))
+    uuids = _allocated_device_uuids(run)
+    return json.dumps(uuids, separators=(",", ":")) if uuids else "—"
 
 
 
@@ -1767,6 +1782,205 @@ def run_results_cmd(run_id: str):
     paths = _paths()
     _require_initialized(paths)
     _json(services.run_results(paths, run_id))
+
+
+@app.command("exec")
+def exec_experiment(
+    project: str = typer.Argument(..., help="Registered project name."),
+    version: str = typer.Argument("v1", help="Project version label."),
+    config: str = typer.Option(..., "--config", "-c", help="Path to experiment YAML config."),
+    root: Optional[str] = typer.Option(None, "--root", help="Optional PLATFORM_ROOT override."),
+):
+    """Execute a registered experiment synchronously in the foreground (designed for Slurm allocations)."""
+    import signal as _signal
+    from rexp.core.accelerators import accelerator_runtime_environment
+    from rexp.core.process import kill_process_tree
+    from rexp.server.scheduler import resolve_env_python, runner_import_root
+
+    paths = _paths(root)
+    _require_initialized(paths)
+    cfg_cand = Path(config).expanduser()
+    if not cfg_cand.is_file() and not cfg_cand.is_absolute():
+        proj_rel = paths.project_dir(project, version) / cfg_cand
+        if proj_rel.is_file():
+            cfg_cand = proj_rel
+    config_path = cfg_cand.resolve()
+    try:
+        rec = submit_run(paths, project, version, str(config_path))
+    except Exception as exc:
+        console.print(f"[red]Failed to prepare experiment run: {type(exc).__name__}: {exc}[/red]")
+        raise typer.Exit(1)
+
+    run_id = rec["run_id"]
+    node_cfg = load_nodes_config(paths)
+    env_name = rec.get("environment") or "default"
+    python_exe = resolve_env_python(node_cfg, env_name)
+    if not python_exe:
+        store = _store(paths)
+        try:
+            store.update_run(
+                run_id,
+                status=ExperimentStatus.FAILED.value,
+                error_message=f"experiment Python for environment {env_name!r} not found",
+                finished_at=now_iso(),
+            )
+        finally:
+            store.close()
+        console.print(f"[red]Experiment Python for environment {env_name!r} not found.[/red]")
+        raise typer.Exit(1)
+
+    # Parse BOTH SLURM_JOB_GPUS (true physical indices under Slurm cgroups) and CUDA_VISIBLE_DEVICES
+    raw_slurm_gpus = os.environ.get("SLURM_JOB_GPUS", "").strip()
+    raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    gpu_ids: list[int] = []
+    vis_gpu_ids: list[int] = []
+    device_uuids: list[str] = []
+
+    if raw_slurm_gpus and raw_slurm_gpus.lower() not in ("none", "nodevfiles"):
+        for tok in raw_slurm_gpus.split(","):
+            t = tok.strip()
+            if t.isdigit():
+                gpu_ids.append(int(t))
+
+    if raw_vis and raw_vis.lower() not in ("none", "nodevfiles"):
+        for tok in raw_vis.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.isdigit():
+                vis_gpu_ids.append(int(t))
+            else:
+                device_uuids.append(t)
+
+    if not gpu_ids:
+        gpu_ids = vis_gpu_ids
+
+    # Atomically claim PENDING -> RUNNING so a concurrent `rexp start` scheduler cannot double-launch
+    store = _store(paths)
+    try:
+        claimed = store.update_run_if_status(
+            run_id,
+            (ExperimentStatus.PENDING.value,),
+            status=ExperimentStatus.RUNNING.value,
+            pid=os.getpid(),
+            started_at=now_iso(),
+            heartbeat_at=now_iso(),
+            python_executable=python_exe,
+            allocated_gpu_ids=json.dumps(gpu_ids) if gpu_ids else None,
+            allocated_device_uuids=json.dumps(device_uuids) if device_uuids else None,
+        )
+    finally:
+        store.close()
+
+    if not claimed:
+        console.print(f"[red]Run {run_id} was already claimed by another scheduler.[/red]")
+        raise typer.Exit(1)
+
+    import_root = runner_import_root(paths, str(Path(__file__).resolve().parents[2]))
+    env = accelerator_runtime_environment()
+    env["PYTHONPATH"] = str(import_root) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PLATFORM_ROOT"] = str(paths.root)
+    env["REXP_PLATFORM_ROOT"] = str(paths.root)
+    cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(paths.root), "--run-id", run_id]
+
+    proc: Optional[subprocess.Popen] = None
+    interrupted = {"flag": False, "sig": 0}
+    prev_handlers: dict[int, object] = {}
+
+    def _forward_signal(signum, _frame):
+        interrupted["flag"] = True
+        interrupted["sig"] = signum
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(_signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = _signal.signal(sig, _forward_signal)
+            except (OSError, ValueError):
+                pass
+
+    rc = 1
+    try:
+        if interrupted["flag"]:
+            rc = 128 + int(interrupted["sig"] or 15)
+        else:
+            popen_kwargs: dict = {"cwd": str(import_root), "env": env}
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            store = _store(paths)
+            try:
+                store.update_run(run_id, pid=proc.pid, heartbeat_at=now_iso())
+            finally:
+                store.close()
+            while True:
+                if interrupted["flag"]:
+                    break
+                try:
+                    rc = proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if interrupted["flag"] and proc.poll() is None:
+                # Graceful SIGTERM first so runner/experiment can flush checkpoints before forced kill
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, _signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except OSError:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    rc = proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        kill_process_tree(proc.pid)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        rc = proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        rc = 128 + int(interrupted["sig"] or 15)
+    except Exception as exc:
+        console.print(f"[red]Failed to launch experiment runner: {type(exc).__name__}: {exc}[/red]")
+        rc = 1
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                _signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        # Atomically finalize DB state if child exited abnormally or via signal while still RUNNING
+        store = _store(paths)
+        try:
+            final_status = (
+                ExperimentStatus.CANCELLED.value
+                if interrupted["flag"]
+                else (ExperimentStatus.COMPLETED.value if rc == 0 else ExperimentStatus.FAILED.value)
+            )
+            err_msg = (
+                f"Terminated by signal {interrupted['sig']}"
+                if interrupted["flag"]
+                else (None if rc == 0 else f"Runner exited with code {rc}")
+            )
+            store.update_run_if_status(
+                run_id,
+                (ExperimentStatus.RUNNING.value,),
+                status=final_status,
+                finished_at=now_iso(),
+                exit_code=rc,
+                error_message=err_msg,
+            )
+        finally:
+            store.close()
+
+    raise typer.Exit(rc)
 
 
 @app.command("mcp")

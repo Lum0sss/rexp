@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   CircleCheck,
@@ -30,7 +30,7 @@ import { Pill, type PillTone } from "../../components/ui/Pill";
 import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
-import { featureKind, featureLabel, sortFeatures, zoneLabel } from "../../lib/fleet";
+import { acceleratorCollected, acceleratorLabel, featureKind, featureLabel, sortFeatures, zoneLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
@@ -150,16 +150,7 @@ function HostRow({
 }) {
   const live = hostLive(host, node);
   const OsIcon = host.os === "windows" ? Monitor : Server;
-  const accel =
-    host.accelerator === "nvidia"
-      ? "NVIDIA"
-      : host.accelerator === "none"
-        ? "无卡"
-        : host.accelerator === "rocm"
-          ? "ROCm"
-          : host.accelerator === "dcu"
-            ? "DCU"
-            : "未指定";
+  const accel = acceleratorLabel(host.accelerator);
   return (
     <motion.li
       initial={{ opacity: 0, y: 6 }}
@@ -198,7 +189,12 @@ function HostRow({
               <OsIcon className="size-3.5 text-ink-4" />
               {host.os === "windows" ? "Windows" : "Linux"}
             </span>
-            <span>{accel}</span>
+            <span
+              data-accelerator={host.accelerator}
+              title={acceleratorCollected(host.accelerator) ? undefined : "暂未实现该加速卡的 GPU 采集，仅采集 CPU / 内存"}
+            >
+              {accel}
+            </span>
             <span className="text-ink-4">{host.group}</span>
             {host.tags.map((t) => (
               <span key={t} className="rounded px-1.5 py-px text-[10.5px] ring-1 ring-inset ring-line">
@@ -457,6 +453,17 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const [pluginReloads, setPluginReloads] = useState(0);
   const dialogTitleId = useId();
+  // A toast's 撤销 can fire after leaving the page: it may still restore the host, but must not
+  // set state on (or refresh) an unmounted page.
+  const mountedRef = useRef(true);
+  const hostsSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isAdmin = ctx.user?.role === "admin";
   const monitoring = ctx.snapshot?.monitoring;
@@ -466,14 +473,19 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   }, []);
 
   const loadHosts = useCallback(async () => {
+    if (!mountedRef.current) return;
+    // Save / delete / undo / reload can overlap: only the newest read may write the list.
+    const seq = ++hostsSeqRef.current;
+    const current = () => mountedRef.current && seq === hostsSeqRef.current;
     try {
       const res = await api.getStaticHosts();
-      setHosts(res.hosts);
-      setFutureProviders(res.futureProviders);
+      if (!current()) return;
+      setHosts(res.hosts ?? []);
+      setFutureProviders(res.futureProviders ?? []);
     } catch (e) {
-      pushToast({ tone: "crit", text: `读取主机列表失败：${e instanceof Error ? e.message : String(e)}` });
+      if (current()) pushToast({ tone: "crit", text: `读取主机列表失败：${e instanceof Error ? e.message : String(e)}` });
     } finally {
-      setHostsLoaded(true);
+      if (current()) setHostsLoaded(true);
     }
   }, [pushToast]);
 
@@ -493,19 +505,21 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     try {
       const res = await api.saveStaticHost(payload);
       pushToast({ tone: "ok", text: `已保存「${res.host.name || res.host.id}」并热重载，采集连接即时生效。` });
+      if (!mountedRef.current) return;
       setEditorOpen(false);
       await loadHosts();
       await ctx.refreshSnapshot();
     } catch (e) {
       pushToast({ tone: "crit", text: `保存失败：${e instanceof Error ? e.message : String(e)}` });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
   const handleDelete = async (h: StaticHostConfig) => {
     try {
       await api.deleteStaticHost(h.id);
+      if (!mountedRef.current) return;
       if (editing?.id === h.id) setEditorOpen(false);
       await loadHosts();
       pushToast({
@@ -518,6 +532,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               try {
                 await api.saveStaticHost(h);
                 pushToast({ tone: "ok", text: `已恢复「${h.name || h.id}」。` });
+                if (!mountedRef.current) return;
                 await loadHosts();
                 await ctx.refreshSnapshot();
               } catch (e) {
@@ -527,7 +542,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           },
         },
       });
-      await ctx.refreshSnapshot();
+      if (mountedRef.current) await ctx.refreshSnapshot();
     } catch (e) {
       pushToast({ tone: "crit", text: `删除失败：${e instanceof Error ? e.message : String(e)}` });
     }
@@ -538,11 +553,12 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     try {
       await api.reloadProvider("static-ssh");
       pushToast({ tone: "ok", text: "已重新加载 static-ssh 主机列表。" });
-      await ctx.refreshSnapshot();
+      // The reload re-reads the config file: show what the hub now holds, not the pre-reload list.
+      await Promise.all([loadHosts(), ctx.refreshSnapshot()]);
     } catch (e) {
       pushToast({ tone: "crit", text: `热重载失败：${e instanceof Error ? e.message : String(e)}` });
     } finally {
-      setReloading(false);
+      if (mountedRef.current) setReloading(false);
     }
   };
 
@@ -556,16 +572,21 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         text: m.valid ? "插件清单已热重载" : `插件清单有 ${m.errors.length} 处错误，已保留上一次的有效配置`,
         detail: m.loadedFromFile ? `来自 ${basename(m.configPath)}` : "未找到清单文件，使用内置默认",
       });
+      if (!mountedRef.current) return;
       setPluginReloads((n) => n + 1);
-      await ctx.refreshSnapshot();
+      // A manifest reload can enable / disable static-ssh or change its hosts.
+      await Promise.all([loadHosts(), ctx.refreshSnapshot()]);
     } catch (e) {
       toast.push({ tone: "crit", text: "热重载插件失败", detail: errorText(e) });
     } finally {
-      setReloadingPlugins(false);
+      if (mountedRef.current) setReloadingPlugins(false);
     }
   };
 
   const nodeById = new Map((ctx.snapshot?.nodes ?? []).map((n) => [n.id, n] as const));
+  // Mask board size for the host being edited: what the live node reports (max physical index + 1).
+  const editingNode = editing ? nodeById.get(editing.id) : undefined;
+  const editingGpuSlots = (editingNode?.gpus ?? []).reduce((m, g) => Math.max(m, (Number.isFinite(g.index) ? g.index : -1) + 1), 0);
   const graceSec = Math.round((monitoring?.standbyGraceMs ?? 15000) / 1000);
   // The AI card refetches its config when ai-mcp is toggled / restarted (also by another admin,
   // via the SSE plugins frame) or after a reload from this page — no full-page refresh needed.
@@ -739,6 +760,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             titleId={dialogTitleId}
             initial={editing}
             existingIds={hosts.map((h) => h.id)}
+            gpuSlots={editingGpuSlots}
             saving={saving}
             onSubmit={(p) => void handleSave(p)}
             onCancel={closeEditor}

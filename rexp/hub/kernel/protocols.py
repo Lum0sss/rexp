@@ -21,8 +21,13 @@ class AuthPlugin(Protocol):
     version: str
     description: str
 
-    def authenticate(self, headers: Mapping[str, str]) -> AuthContext | None:
-        """Inspect request headers and return AuthContext if authorized, else None."""
+    def authenticate(
+        self,
+        headers: Mapping[str, str],
+        *,
+        remote_addr: str | None = None,
+    ) -> AuthContext | None:
+        """Inspect request headers and peer address and return AuthContext if authorized, else None."""
         ...
 
 

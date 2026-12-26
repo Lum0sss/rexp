@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -10,7 +11,7 @@ import yaml
 
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.host import PluginContext, PluginHost, RouteError, Router
-from rexp.hub.kernel.registry import PluginRegistry
+from rexp.hub.kernel.registry import PluginRegistry, _deep_merge
 from rexp.hub.kernel.sse import SseHub
 from rexp.hub.kernel.ssh_runner import SshRunner
 from rexp.hub.kernel.store import TelemetryStore
@@ -40,6 +41,8 @@ from rexp.hub.plugins.providers import (
 )
 from rexp.hub.plugins.schedulers import MockSlurmSchedulerPlugin, SlurmSchedulerPlugin
 
+_LOG = logging.getLogger("rexp.hub.kernel.app")
+
 
 def load_kernel_config_file(path: str | Path | None) -> dict[str, Any]:
     """Load an optional YAML or JSON Hub config file (compatible with monitor/config.json)."""
@@ -50,9 +53,11 @@ def load_kernel_config_file(path: str | Path | None) -> dict[str, Any]:
         raise FileNotFoundError(f"Hub config file not found: {p}")
     text = p.read_text(encoding="utf-8")
     if p.suffix.lower() == ".json":
-        data = json.loads(text)
+        data = json.loads(text) if text.strip() else {}
     else:
         data = yaml.safe_load(text)
+        if data is None:
+            return {}
     if not isinstance(data, Mapping):
         raise ValueError(f"Hub config root must be a mapping: {p}")
     return dict(data)
@@ -125,40 +130,43 @@ class HubKernel:
             self._bg_thread.start()
 
     def run_drain_guard_tick(self, *, now_ms: int | None = None, max_stale_ms: int = 30_000) -> dict[str, Any]:
-        """Run one periodic Slurm overlay refresh + fresh-node SingleGpuDrainGuard sweep."""
+        """Run one periodic Slurm overlay refresh + SingleGpuDrainGuard sweep (deduplicated scontrol)."""
         slurm_entry = self.plugin_host.providers.get("slurm-nodes")
-        if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
-            try:
-                slurm_entry["plugin"].refresh(PluginContext(self.plugin_host, "providers", "slurm-nodes"))
-            except Exception:
-                pass
-
         jobs_entry = self.plugin_host.modules.get("jobs")
         sched = self.plugin_host.get_active_scheduler()
         if not (jobs_entry and jobs_entry.get("enabled")) or sched is None or not sched.is_available():
+            # Still keep Slurm overlay synced if enabled and scheduler available
+            if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
+                try:
+                    slurm_entry["plugin"].refresh(PluginContext(self.plugin_host, "providers", "slurm-nodes"))
+                except Exception as exc:
+                    _LOG.warning("slurm-nodes refresh failed: %s", exc)
             return {"ok": False, "reason": "scheduler_unavailable", "results": []}
 
+        # Single scontrol + squeue pass inside run_drain_guard_reconcile updates store overlay too
         res = run_drain_guard_reconcile(
             self.store,
             sched,
+            ssh_runner=self.ssh_runner,
             require_fresh=True,
             max_stale_ms=max_stale_ms,
             now_ms=now_ms,
         )
-        if any(r.get("actions") for r in (res.get("results") or [])):
-            if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
+        # Only re-sync slurm-nodes provider if actions mutated Slurm state or new nodes need discovery
+        if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
+            if any(r.get("actions") for r in (res.get("results") or [])):
                 try:
                     slurm_entry["plugin"].refresh(PluginContext(self.plugin_host, "providers", "slurm-nodes"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.warning("slurm-nodes post-action refresh failed: %s", exc)
         return res
 
     def _drain_guard_loop(self) -> None:
         while not self._bg_stop.wait(self.drain_guard_interval_s):
             try:
                 self.run_drain_guard_tick()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.warning("Periodic drain guard tick failed: %s", exc)
 
     def healthz(self) -> dict[str, Any]:
         return {
@@ -199,26 +207,33 @@ def create_hub_kernel(
     file_cfg = load_kernel_config_file(config_path) if config_path else {}
     merged_inline: dict[str, Any] = {}
     if file_cfg:
-        merged_inline.update(file_cfg)
+        merged_inline = _deep_merge(merged_inline, file_cfg)
     if config_dict:
-        merged_inline.update(dict(config_dict))
+        merged_inline = _deep_merge(merged_inline, config_dict)
 
     # Map monitor/config.json `standbyGraceMs` -> `standbyGraceSeconds` if provided
     mon_sec = merged_inline.get("monitoring") if isinstance(merged_inline.get("monitoring"), Mapping) else {}
-    if standby_grace_s is None and "standbyGraceMs" in mon_sec:
+    if standby_grace_s is None and mon_sec.get("standbyGraceMs") is not None:
         standby_grace_s = float(mon_sec["standbyGraceMs"]) / 1000.0
 
+    # Keep `--mock` strictly ephemeral in cli_overrides so `registry.save()` NEVER persists mock mode!
+    cli_overrides: dict[str, Any] = {}
     if mock_mode:
-        plugins_ovr = dict(merged_inline.get("plugins") or {})
-        prov_ovr = dict(plugins_ovr.get("providers") or {})
-        prov_ovr["static-ssh"] = {**dict(prov_ovr.get("static-ssh") or {}), "enabled": False}
-        prov_ovr["mock"] = {**dict(prov_ovr.get("mock") or {}), "enabled": True}
-        plugins_ovr["providers"] = prov_ovr
-        merged_inline["plugins"] = plugins_ovr
+        cli_overrides["plugins"] = {
+            "providers": {
+                "static-ssh": {"enabled": False},
+                "slurm-nodes": {"enabled": False},
+                "autodl": {"enabled": False},
+                "scnet": {"enabled": False},
+                "mornai": {"enabled": False},
+                "mock": {"enabled": True},
+            }
+        }
 
     registry = PluginRegistry(
         config_path=plugins_config_path,
         inline_overrides=merged_inline,
+        cli_overrides=cli_overrides,
     )
     event_bus = EventBus()
 
@@ -233,115 +248,152 @@ def create_hub_kernel(
     )
 
     storage_cfg = merged_inline.get("storage") if isinstance(merged_inline.get("storage"), Mapping) else {}
-    eff_sqlite = storage_cfg.get("sqlitePath", sqlite_path)
+    eff_sqlite = storage_cfg.get("sqlitePath") or sqlite_path
     mon_mod_cfg = registry.get_plugin_config("modules", "monitor")
     eff_stall_ms = (
         stall_threshold_ms
         if stall_threshold_ms is not None
         else int(float(mon_mod_cfg.get("stallThresholdMinutes", 30)) * 60 * 1000)
     )
-    store = TelemetryStore(
-        sqlite_path=eff_sqlite,
-        event_bus=event_bus,
-        ring_limit=int(storage_cfg.get("ringBufferPoints", 1800)),
-        rollup_interval_s=float(storage_cfg.get("rollupIntervalMs", 60000)) / 1000.0,
-        retention_days=int(storage_cfg.get("retentionDays", 14)),
-        stall_threshold_ms=eff_stall_ms,
-    )
-    store.start_rollup()
 
-    plugin_host = PluginHost(
-        registry=registry,
-        event_bus=event_bus,
-        store=store,
-        ssh_runner=ssh_runner,
-        monitoring_mode=monitoring_mode,
-        standby_grace_s=standby_grace_s,
-    )
+    store: TelemetryStore | None = None
+    plugin_host: PluginHost | None = None
+    sse_hub: SseHub | None = None
+    try:
+        store = TelemetryStore(
+            sqlite_path=eff_sqlite,
+            event_bus=event_bus,
+            ring_limit=int(storage_cfg.get("ringBufferPoints", 1800)),
+            rollup_interval_s=float(storage_cfg.get("rollupIntervalMs", 60000)) / 1000.0,
+            retention_days=int(storage_cfg.get("retentionDays", 14)),
+            stall_threshold_ms=eff_stall_ms,
+        )
+        store.start_rollup()
 
-    # 1. Built-in Auth plugins (v1 default: `none`)
-    plugin_host.register_auth(NoneAuthPlugin())
-    plugin_host.register_auth(
-        ForwardAuthPlugin(config_getter=lambda: registry.get_plugin_config("auth", "forward-auth"))
-    )
+        plugin_host = PluginHost(
+            registry=registry,
+            event_bus=event_bus,
+            store=store,
+            ssh_runner=ssh_runner,
+            monitoring_mode=monitoring_mode,
+            standby_grace_s=standby_grace_s,
+        )
 
-    # 2. Built-in Scheduler plugin (real Slurm 26.11 or in-memory mock in --mock mode)
-    if mock_mode:
-        plugin_host.register_scheduler(MockSlurmSchedulerPlugin(), enabled=True)
-    else:
-        plugin_host.register_scheduler(SlurmSchedulerPlugin())
+        # 1. Built-in Auth plugins (v1 default: `none`)
+        plugin_host.register_auth(NoneAuthPlugin())
+        plugin_host.register_auth(
+            ForwardAuthPlugin(config_getter=lambda: registry.get_plugin_config("auth", "forward-auth"))
+        )
 
-    # 3. Built-in Provider plugins
-    plugin_host.register_provider(StaticSshProvider())
-    plugin_host.register_provider(SlurmNodesProvider())
-    plugin_host.register_provider(MockProvider())
-    plugin_host.register_provider(AutoDLProvider())
-    plugin_host.register_provider(SCNetProvider())
-    plugin_host.register_provider(MornAIProvider())
+        # 2. Built-in Scheduler plugin (real Slurm 26.11 or in-memory mock in --mock mode)
+        if mock_mode:
+            plugin_host.register_scheduler(MockSlurmSchedulerPlugin(), enabled=True)
+        else:
+            slurm_cfg = registry.get_plugin_config("schedulers", "slurm")
+            plugin_host.register_scheduler(
+                SlurmSchedulerPlugin(
+                    log_dir=slurm_cfg.get("logDir"),
+                    history_days=int(slurm_cfg.get("historyDays", 7)),
+                    extra_log_roots=slurm_cfg.get("extraLogRoots"),
+                )
+            )
 
-    # 4. Built-in Collector plugins
-    plugin_host.register_collector(NvidiaSmiCollector())
-    plugin_host.register_collector(LinuxCpuCollector())
-    plugin_host.register_collector(WinCpuCollector())
-    plugin_host.register_collector(HealthProbeCollector())
+        # 3. Built-in Provider plugins
+        plugin_host.register_provider(StaticSshProvider())
+        plugin_host.register_provider(SlurmNodesProvider())
+        plugin_host.register_provider(MockProvider())
+        plugin_host.register_provider(AutoDLProvider())
+        plugin_host.register_provider(SCNetProvider())
+        plugin_host.register_provider(MornAIProvider())
 
-    # 5. Built-in Module plugins
-    plugin_host.register_module(MonitorModulePlugin())
-    plugin_host.register_module(HealthModulePlugin())
-    plugin_host.register_module(JobsModulePlugin())
-    plugin_host.register_module(NodesAdminModulePlugin())
-    plugin_host.register_module(CloudModulePlugin())
-    plugin_host.register_module(AiMcpModulePlugin())
+        # 4. Built-in Collector plugins
+        plugin_host.register_collector(NvidiaSmiCollector())
+        plugin_host.register_collector(LinuxCpuCollector())
+        plugin_host.register_collector(WinCpuCollector())
+        plugin_host.register_collector(HealthProbeCollector())
 
-    if discover_entry_points:
-        plugin_host.load_external_entry_points()
+        # 5. Built-in Module plugins
+        plugin_host.register_module(MonitorModulePlugin())
+        plugin_host.register_module(HealthModulePlugin())
+        plugin_host.register_module(JobsModulePlugin())
+        plugin_host.register_module(NodesAdminModulePlugin())
+        plugin_host.register_module(CloudModulePlugin())
+        plugin_host.register_module(AiMcpModulePlugin())
 
-    sse_hub = SseHub(
-        event_bus=event_bus,
-        store=store,
-        plugin_host=plugin_host,
-        coalesce_ms=coalesce_ms,
-        heartbeat_ms=heartbeat_ms,
-    )
+        if discover_entry_points:
+            plugin_host.load_external_entry_points()
 
-    router = Router()
+        sse_cfg = merged_inline.get("sse") if isinstance(merged_inline.get("sse"), Mapping) else {}
+        eff_coalesce_ms = int(sse_cfg.get("coalesceMs", coalesce_ms))
+        eff_heartbeat_ms = int(sse_cfg.get("heartbeatMs", heartbeat_ms))
+        sse_hub = SseHub(
+            event_bus=event_bus,
+            store=store,
+            plugin_host=plugin_host,
+            coalesce_ms=eff_coalesce_ms,
+            heartbeat_ms=eff_heartbeat_ms,
+        )
 
-    # Core meta endpoints (100% compatible with web/src/lib/api.ts)
-    router.get(
-        "/api/me",
-        lambda req: {
-            "user": req["user"].to_client_dict() if req.get("user") else None,
-            "authStrategy": plugin_host.active_auth_id,
-        },
-    )
-    router.get("/api/plugins", lambda _req: plugin_host.get_plugin_statuses())
+        router = Router()
 
-    def _reload_manifest(req: dict[str, Any]) -> dict[str, Any]:
-        user = req.get("user")
-        if user is None or getattr(user, "role", None) != "admin":
-            raise RouteError(403, "Admin role required")
-        status = plugin_host.reload_manifest()
-        return {"ok": True, "manifest": status, "plugins": plugin_host.get_plugin_statuses()}
+        # Core meta endpoints (100% compatible with web/src/lib/api.ts)
+        router.get(
+            "/api/me",
+            lambda req: {
+                "user": req["user"].to_client_dict() if req.get("user") else None,
+                "authStrategy": plugin_host.active_auth_id,
+            },
+        )
+        router.get("/api/plugins", lambda _req: plugin_host.get_plugin_statuses())
 
-    router.post("/api/plugins/reload", _reload_manifest)
+        def _reload_manifest(req: dict[str, Any]) -> dict[str, Any]:
+            user = req.get("user")
+            if user is None or getattr(user, "role", None) != "admin":
+                raise RouteError(403, "Admin role required")
+            status = plugin_host.reload_manifest()
+            return {"ok": True, "manifest": status, "plugins": plugin_host.get_plugin_statuses()}
 
-    plugin_host.mount_module_routes(router)
-    plugin_host.start_all()
+        router.post("/api/plugins/reload", _reload_manifest)
 
-    eff_drain_guard_s = _resolve_drain_guard_interval_s(
-        drain_guard_interval_s,
-        merged_inline,
-        registry,
-        mock_mode=mock_mode,
-    )
+        plugin_host.mount_module_routes(router)
+        plugin_host.start_all()
 
-    return HubKernel(
-        registry=registry,
-        event_bus=event_bus,
-        ssh_runner=ssh_runner,
-        store=store,
-        plugin_host=plugin_host,
-        sse_hub=sse_hub,
-        router=router,
-        drain_guard_interval_s=eff_drain_guard_s,
-    )
+        eff_drain_guard_s = _resolve_drain_guard_interval_s(
+            drain_guard_interval_s,
+            merged_inline,
+            registry,
+            mock_mode=mock_mode,
+        )
+
+        return HubKernel(
+            registry=registry,
+            event_bus=event_bus,
+            ssh_runner=ssh_runner,
+            store=store,
+            plugin_host=plugin_host,
+            sse_hub=sse_hub,
+            router=router,
+            drain_guard_interval_s=eff_drain_guard_s,
+        )
+    except Exception:
+        if sse_hub is not None:
+            try:
+                sse_hub.close()
+            except Exception:
+                pass
+        if plugin_host is not None:
+            try:
+                plugin_host.stop_all()
+            except Exception:
+                pass
+        else:
+            try:
+                ssh_runner.stop_all()
+            except Exception:
+                pass
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+        raise

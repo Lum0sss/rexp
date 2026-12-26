@@ -14,7 +14,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { CopyButton } from "../../components/ui/CopyButton";
-import { gpuTypeLabel, zoneLabel } from "../../lib/fleet";
+import { featureLabel, gpuTypeLabel, isPerTypeFeature, zoneLabel } from "../../lib/fleet";
 import { cn } from "../../lib/utils";
 import {
   effectiveGpuCount,
@@ -55,6 +55,7 @@ const STASH_ICON: Record<StashKind, React.ComponentType<{ className?: string }>>
   missingFeature: Puzzle,
   forbiddenFeature: Ban,
   gpuType: Cpu,
+  typeFeature: Puzzle,
   capacity: Layers,
   down: PowerOff,
 };
@@ -72,9 +73,12 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
   const needPct = (need / units) * 100;
   const flags = slurmFlags(pick);
   const flagText = flags.join(" ");
+  const tagsText = pick.features.filter(isPerTypeFeature).map(featureLabel).join(" + ");
 
   const togglePin = (c: Candidate) =>
     onChange({ ...pick, pin: pick.pin === c.name ? null : c.name, excludeNodes: pick.excludeNodes.filter((n) => n !== c.name) });
+  // Heterogeneous host, no model chosen: pin the request to the one model that meets the tags.
+  const chooseType = (t: string) => onChange({ ...pick, gpuType: t, gpuCount: pick.gpuCount === 0 ? 1 : pick.gpuCount });
   const excludeNode = (c: Candidate) =>
     onChange({
       ...pick,
@@ -103,6 +107,10 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
         break;
       case "gpuType":
         onChange({ ...pick, gpuType: null });
+        break;
+      case "typeFeature":
+        // Drop only the per-card tags no model on this host can meet together.
+        onChange({ ...pick, features: r.relaxFeatures ?? pick.features.filter((f) => !isPerTypeFeature(f)) });
         break;
       case "capacity": {
         // A host with no cards of this kind relaxes to a CPU-only request (no type, 0 cards).
@@ -133,31 +141,42 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
         <span className="hidden text-[10.5px] text-ink-4 sm:block sm:self-end">机器 · 分区</span>
         <div className="relative h-9" aria-label="需求卡数轴">
           <div className="absolute inset-x-0 bottom-0 flex">
-            {Array.from({ length: units + 1 }, (_, i) => (
-              <button
-                key={i}
-                type="button"
-                onClick={() => {
-                  const n = Math.min(i, MAX_PICK_GPUS);
-                  onChange({ ...pick, gpuCount: n, gpuType: n === 0 ? null : pick.gpuType });
-                }}
-                disabled={i > MAX_PICK_GPUS}
-                title={i > MAX_PICK_GPUS ? undefined : `需要 ${i} 张 GPU`}
-                className="group absolute bottom-0 flex h-4 w-5 -translate-x-1/2 flex-col items-center justify-end disabled:pointer-events-none"
-                style={{ left: `${(i / units) * 100}%` }}
-              >
-                <span className={cn("text-[10px] tabular-nums leading-none", i === need ? "font-semibold text-ink" : "text-ink-4 group-hover:text-ink-2")}>
-                  {i}
-                </span>
-                <span className={cn("mt-0.5 h-1 w-px", i === need ? "bg-ink" : "bg-line-bright")} />
-              </button>
-            ))}
+            {Array.from({ length: units + 1 }, (_, i) => {
+              // Edge ticks hug the track (0 left-aligned, max right-aligned) so a 390 px phone never
+              // gets half a tick hanging outside the card.
+              const edge = i === 0 ? "start" : i === units ? "end" : "mid";
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => {
+                    const n = Math.min(i, MAX_PICK_GPUS);
+                    onChange({ ...pick, gpuCount: n, gpuType: n === 0 ? null : pick.gpuType });
+                  }}
+                  disabled={i > MAX_PICK_GPUS}
+                  title={i > MAX_PICK_GPUS ? undefined : i === 0 ? "仅 CPU（不占 GPU）" : `需要 ${i} 张 GPU`}
+                  data-tick={i}
+                  className={cn(
+                    "group absolute bottom-0 flex h-4 w-5 flex-col justify-end disabled:pointer-events-none",
+                    edge === "start" ? "items-start" : edge === "end" ? "-translate-x-full items-end" : "-translate-x-1/2 items-center"
+                  )}
+                  style={{ left: `${(i / units) * 100}%` }}
+                >
+                  <span className={cn("text-[10px] tabular-nums leading-none", i === need ? "font-semibold text-ink" : "text-ink-4 group-hover:text-ink-2")}>
+                    {i}
+                  </span>
+                  <span className={cn("mt-0.5 h-1 w-px", i === need ? "bg-ink" : "bg-line-bright")} />
+                </button>
+              );
+            })}
           </div>
+          {/* left = P %, shifted by −P % of its own width: always inside the track, at 0 and at max. */}
           <span
-            className="pointer-events-none absolute top-0 inline-flex h-[18px] -translate-x-1/2 items-center whitespace-nowrap rounded-md bg-ink px-1.5 text-[10.5px] font-medium text-canvas transition-[left] duration-200"
-            style={{ left: `${Math.min(Math.max(needPct, 4), 96)}%` }}
+            data-testid="demand-label"
+            className="pointer-events-none absolute top-0 inline-flex h-[18px] items-center whitespace-nowrap rounded-md bg-ink px-1.5 text-[10.5px] font-medium text-canvas transition-[left,transform] duration-200"
+            style={{ left: `${needPct}%`, transform: `translateX(-${needPct}%)` }}
           >
-            需 {need} 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}
+            {need === 0 ? "仅 CPU · 不占 GPU" : `需 ${need} 张${pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}`}
           </span>
         </div>
         <span className="hidden text-right text-[10.5px] text-ink-4 sm:block sm:self-end">立即可用</span>
@@ -173,7 +192,17 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
       ) : (
         <ul className="divide-y divide-line border-y border-line">
           {result.hits.map((c) => (
-            <CandidateRow key={c.name} c={c} need={need} needPct={needPct} units={units} onPin={togglePin} onExclude={excludeNode} />
+            <CandidateRow
+              key={c.name}
+              c={c}
+              need={need}
+              needPct={needPct}
+              units={units}
+              onPin={togglePin}
+              onExclude={excludeNode}
+              onChooseType={chooseType}
+              tagsText={tagsText}
+            />
           ))}
           {result.waiting.length > 0 && (
             <li className="flex items-center gap-2 bg-surface-2/60 px-1 py-1.5 text-[11px] text-ink-3">
@@ -182,7 +211,17 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
             </li>
           )}
           {result.waiting.map((c) => (
-            <CandidateRow key={c.name} c={c} need={need} needPct={needPct} units={units} onPin={togglePin} onExclude={excludeNode} />
+            <CandidateRow
+              key={c.name}
+              c={c}
+              need={need}
+              needPct={needPct}
+              units={units}
+              onPin={togglePin}
+              onExclude={excludeNode}
+              onChooseType={chooseType}
+              tagsText={tagsText}
+            />
           ))}
         </ul>
       )}
@@ -270,6 +309,8 @@ function CandidateRow({
   units,
   onPin,
   onExclude,
+  onChooseType,
+  tagsText,
 }: {
   c: Candidate;
   need: number;
@@ -277,6 +318,9 @@ function CandidateRow({
   units: number;
   onPin: (c: Candidate) => void;
   onExclude: (c: Candidate) => void;
+  onChooseType: (t: string) => void;
+  /** Requested per-card tags ("FP4 + 32G 显存") for the heterogeneous-host hint. */
+  tagsText: string;
 }) {
   const cells = [...c.cells].sort((a, b) => CELL_ORDER[a.state] - CELL_ORDER[b.state] || a.physical - b.physical);
   const takeIdx = new Set(c.fits ? cells.filter((x) => x.state === "idle").slice(0, need).map((x) => x.physical) : []);
@@ -318,6 +362,24 @@ function CandidateRow({
           {zoneLabel(c.zone)} · {types || "无 GPU"}
           {!c.telemetry && c.total > 0 && " · 按 Slurm 计数"}
         </div>
+        {c.typeHint && c.typeHint.length > 0 && (
+          <div
+            data-testid="type-hint"
+            className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 pl-5 text-[10.5px] text-warn"
+            title={`Slurm 的 --constraint 按整机匹配：不选卡型时，作业仍可能落到本机的其他型号上（${tagsText}）`}
+          >
+            <span className="min-w-0 truncate">仅 {c.typeHint.map(gpuTypeLabel).join(" / ")} 满足{tagsText ? ` ${tagsText}` : ""}</span>
+            {c.typeHint.length === 1 && (
+              <button
+                type="button"
+                onClick={() => onChooseType(c.typeHint![0])}
+                className="shrink-0 rounded px-1 text-ink-2 underline decoration-dotted underline-offset-2 hover:text-ink"
+              >
+                只用 {gpuTypeLabel(c.typeHint[0])}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Bar: one cell per Slurm card of the requested type, free cards packed left */}
@@ -339,8 +401,15 @@ function CandidateRow({
             />
           ))}
         </div>
-        {/* demand line: continuous across rows */}
-        <span aria-hidden="true" className="pointer-events-none absolute -inset-y-[9px] w-px bg-ink/70 transition-[left] duration-200" style={{ left: `calc(${needPct}% - 1px)` }} />
+        {/* demand line: continuous across rows; a CPU-only request (0 cards) has no GPU demand to mark */}
+        {need > 0 && (
+          <span
+            aria-hidden="true"
+            data-testid="demand-line"
+            className="pointer-events-none absolute -inset-y-[9px] w-px bg-ink/70 transition-[left] duration-200"
+            style={{ left: `clamp(0px, calc(${needPct}% - 1px), calc(100% - 1px))` }}
+          />
+        )}
       </div>
 
       <div className="flex items-center justify-end gap-2 sm:contents">

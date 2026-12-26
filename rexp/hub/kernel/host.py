@@ -1,16 +1,19 @@
 """Open Micro-Kernel PluginHost, OnDemandController, and lightweight HTTP Router.
 
 Orchestrates 5 plugin protocols (`auth`, `schedulers`, `providers`, `collectors`, `modules`)
-with per-plugin fault isolation, zero-viewer on-demand standby, declarative YAML manifest
-overrides, and `importlib.metadata.entry_points(group="rexp.plugins")` auto-discovery.
+with per-plugin fault isolation, lock-free plugin I/O, atomic auth snapshot, zero-viewer
+on-demand standby, dynamic module route gating, declarative YAML manifest overrides, and
+`importlib.metadata.entry_points(group="rexp.plugins")` auto-discovery.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import inspect
 import re
 import threading
 import time
 from typing import Any, Callable, Mapping
+from urllib.parse import unquote
 
 from rexp.hub.kernel.contracts import AuthContext, normalize_capabilities
 from rexp.hub.kernel.event_bus import EventBus
@@ -51,10 +54,11 @@ class _RouteEntry:
     pattern: str
     regex: re.Pattern[str]
     handler: Callable[[dict[str, Any]], Any]
+    enabled_check: Callable[[], bool] | None = None
 
 
 class Router:
-    """Minimal parameter-matching HTTP router (`:param` segments)."""
+    """Minimal parameter-matching HTTP router (`:param` segments, post-match unquoting)."""
 
     def __init__(self) -> None:
         self._routes: list[_RouteEntry] = []
@@ -71,23 +75,32 @@ class Router:
                 expr_parts.append(re.escape(part))
         return re.compile("^/" + "/".join(expr_parts) + "$")
 
-    def add(self, method: str, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self._routes.append(_RouteEntry(method.upper(), pattern, self._compile(pattern), handler))
+    def add(
+        self,
+        method: str,
+        pattern: str,
+        handler: Callable[[dict[str, Any]], Any],
+        *,
+        enabled_check: Callable[[], bool] | None = None,
+    ) -> None:
+        self._routes.append(
+            _RouteEntry(method.upper(), pattern, self._compile(pattern), handler, enabled_check=enabled_check)
+        )
 
-    def get(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self.add("GET", pattern, handler)
+    def get(self, pattern: str, handler: Callable[[dict[str, Any]], Any], *, enabled_check: Callable[[], bool] | None = None) -> None:
+        self.add("GET", pattern, handler, enabled_check=enabled_check)
 
-    def post(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self.add("POST", pattern, handler)
+    def post(self, pattern: str, handler: Callable[[dict[str, Any]], Any], *, enabled_check: Callable[[], bool] | None = None) -> None:
+        self.add("POST", pattern, handler, enabled_check=enabled_check)
 
-    def put(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self.add("PUT", pattern, handler)
+    def put(self, pattern: str, handler: Callable[[dict[str, Any]], Any], *, enabled_check: Callable[[], bool] | None = None) -> None:
+        self.add("PUT", pattern, handler, enabled_check=enabled_check)
 
-    def delete(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self.add("DELETE", pattern, handler)
+    def delete(self, pattern: str, handler: Callable[[dict[str, Any]], Any], *, enabled_check: Callable[[], bool] | None = None) -> None:
+        self.add("DELETE", pattern, handler, enabled_check=enabled_check)
 
-    def patch(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self.add("PATCH", pattern, handler)
+    def patch(self, pattern: str, handler: Callable[[dict[str, Any]], Any], *, enabled_check: Callable[[], bool] | None = None) -> None:
+        self.add("PATCH", pattern, handler, enabled_check=enabled_check)
 
     def match(self, method: str, pathname: str) -> tuple[Callable[[dict[str, Any]], Any], dict[str, str]] | None:
         clean = "/" + pathname.strip("/") if pathname.strip("/") else "/"
@@ -95,9 +108,12 @@ class Router:
         for entry in self._routes:
             if entry.method != m_upper:
                 continue
+            if entry.enabled_check is not None and not entry.enabled_check():
+                continue
             m = entry.regex.match(clean)
             if m:
-                return entry.handler, m.groupdict()
+                params = {k: unquote(v) for k, v in m.groupdict().items()}
+                return entry.handler, params
         return None
 
     def dispatch(
@@ -130,13 +146,40 @@ class Router:
         return True, handler(req)
 
 
-class OnDemandController:
-    """Zero-viewer standby controller (`on-demand` | `always`).
+class _ScopedModuleRouter:
+    """Router wrapper binding every route registered by a module to its live enabled state."""
 
-    When `mode == "on-demand"`:
-    - 0 viewers -> after `standby_grace_s`, calls `on_standby()` to release ALL SSH collectors.
-    - >=1 viewer connects -> immediately cancels grace timer and calls `on_wake()`.
-    """
+    def __init__(self, router: Router, enabled_check: Callable[[], bool]) -> None:
+        self._router = router
+        self._enabled_check = enabled_check
+
+    def add(self, method: str, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.add(method, pattern, handler, enabled_check=self._enabled_check)
+
+    def get(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.get(pattern, handler, enabled_check=self._enabled_check)
+
+    def post(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.post(pattern, handler, enabled_check=self._enabled_check)
+
+    def put(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.put(pattern, handler, enabled_check=self._enabled_check)
+
+    def delete(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.delete(pattern, handler, enabled_check=self._enabled_check)
+
+    def patch(self, pattern: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._router.patch(pattern, handler, enabled_check=self._enabled_check)
+
+    def match(self, method: str, pathname: str) -> Any:
+        return self._router.match(method, pathname)
+
+    def dispatch(self, *args: Any, **kwargs: Any) -> Any:
+        return self._router.dispatch(*args, **kwargs)
+
+
+class OnDemandController:
+    """Zero-viewer standby controller (`on-demand` | `always`) with timer-gen safety."""
 
     def __init__(
         self,
@@ -149,6 +192,7 @@ class OnDemandController:
     ) -> None:
         self._lock = threading.RLock()
         self._callback_lock = threading.Lock()
+        self._publish_lock = threading.Lock()
         self.mode = "always" if mode == "always" else "on-demand"
         self.standby_grace_s = max(0.0, float(standby_grace_s))
         self._on_wake = on_wake
@@ -160,6 +204,20 @@ class OnDemandController:
         self._applied_active = self.monitoring_active
         self.standby_at_ms: int | None = None
         self._timer: threading.Timer | None = None
+        self._timer_gen: int = 0
+
+    def _cancel_timer_locked(self) -> None:
+        self._timer_gen += 1
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _publish_latest_state(self) -> None:
+        if not self._on_state_change:
+            return
+        with self._publish_lock:
+            state = self.get_state()
+            self._on_state_change(state)
 
     def _apply_desired_state(self) -> None:
         """Serialize wake/standby callbacks so concurrent transitions never execute out of order."""
@@ -186,72 +244,107 @@ class OnDemandController:
                 "activeSshProcesses": int(active_ssh_processes),
             }
 
+    def configure(self, *, mode: str | None = None, standby_grace_s: float | None = None) -> None:
+        transition_needed = False
+        changed = False
+        with self._lock:
+            if standby_grace_s is not None:
+                new_grace = max(0.0, float(standby_grace_s))
+                if new_grace != self.standby_grace_s:
+                    self.standby_grace_s = new_grace
+                    changed = True
+            if mode is not None:
+                new_mode = "always" if mode == "always" else "on-demand"
+                if new_mode != self.mode:
+                    self.mode = new_mode
+                    changed = True
+                    if new_mode == "always":
+                        self._cancel_timer_locked()
+                        self.standby_at_ms = None
+                        if not self.monitoring_active:
+                            self.monitoring_active = True
+                            transition_needed = True
+                    else:
+                        if self.active_viewers == 0 and self.monitoring_active:
+                            self._cancel_timer_locked()
+                            if self.standby_grace_s <= 0:
+                                self.monitoring_active = False
+                                self.standby_at_ms = None
+                                transition_needed = True
+                            else:
+                                gen = self._timer_gen
+                                self.standby_at_ms = _now_ms() + int(round(self.standby_grace_s * 1000))
+                                timer = threading.Timer(self.standby_grace_s, self._timer_enter_standby, args=(gen,))
+                                timer.daemon = True
+                                self._timer = timer
+                                timer.start()
+        if transition_needed:
+            self._apply_desired_state()
+        if changed:
+            self._publish_latest_state()
+
     def set_viewer_count(self, count: int) -> None:
         next_count = max(0, int(count))
         transition_needed = False
+        should_publish = False
 
         with self._lock:
             prev = self.active_viewers
             self.active_viewers = next_count
 
             if self.mode == "always":
-                changed = prev != next_count
-                state = self.get_state() if changed else None
+                should_publish = prev != next_count
             elif next_count > 0:
-                if self._timer is not None:
-                    self._timer.cancel()
-                    self._timer = None
+                self._cancel_timer_locked()
                 self.standby_at_ms = None
                 if not self.monitoring_active:
                     self.monitoring_active = True
                     transition_needed = True
-                state = self.get_state()
+                should_publish = True
             else:
                 if not self.monitoring_active:
-                    state = self.get_state() if prev != next_count else None
+                    should_publish = prev != next_count
                 else:
-                    if self._timer is not None:
-                        self._timer.cancel()
-                        self._timer = None
+                    self._cancel_timer_locked()
                     if self.standby_grace_s <= 0:
                         self.monitoring_active = False
                         self.standby_at_ms = None
                         transition_needed = True
-                        state = self.get_state()
+                        should_publish = True
                     else:
+                        gen = self._timer_gen
                         self.standby_at_ms = _now_ms() + int(round(self.standby_grace_s * 1000))
-                        timer = threading.Timer(self.standby_grace_s, self._timer_enter_standby)
+                        timer = threading.Timer(self.standby_grace_s, self._timer_enter_standby, args=(gen,))
                         timer.daemon = True
                         self._timer = timer
                         timer.start()
-                        state = self.get_state()
+                        should_publish = True
 
         if transition_needed:
             self._apply_desired_state()
-        if state is not None and self._on_state_change:
-            self._on_state_change(state)
+        if should_publish:
+            self._publish_latest_state()
 
-    def _timer_enter_standby(self) -> None:
+    def _timer_enter_standby(self, expected_gen: int) -> None:
         transition_needed = False
+        should_publish = False
         with self._lock:
+            if expected_gen != self._timer_gen:
+                return
             self._timer = None
             if self.active_viewers == 0 and self.monitoring_active and self.mode == "on-demand":
                 self.monitoring_active = False
                 self.standby_at_ms = None
                 transition_needed = True
-                state = self.get_state()
-            else:
-                state = None
+                should_publish = True
         if transition_needed:
             self._apply_desired_state()
-        if state is not None and self._on_state_change:
-            self._on_state_change(state)
+        if should_publish:
+            self._publish_latest_state()
 
     def cancel_timers(self) -> None:
         with self._lock:
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
+            self._cancel_timer_locked()
 
 
 class PluginContext:
@@ -279,12 +372,26 @@ class PluginContext:
         return self.host.get_active_scheduler()
 
     def get_provider(self, provider_id: str) -> Any:
-        entry = self.host.providers.get(provider_id)
-        return entry["plugin"] if entry and entry["enabled"] else None
+        with self.host._lock:
+            entry = self.host.providers.get(provider_id)
+            return entry["plugin"] if entry and entry["enabled"] else None
 
     def get_collector(self, collector_id: str) -> Any:
-        entry = self.host.collectors.get(collector_id)
-        return entry["plugin"] if entry and entry["enabled"] else None
+        with self.host._lock:
+            entry = self.host.collectors.get(collector_id)
+            return entry["plugin"] if entry and entry["enabled"] else None
+
+
+def _call_auth_plugin(plugin: Any, headers: Mapping[str, str], remote_addr: str | None) -> AuthContext | None:
+    fn = plugin.authenticate
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if "remote_addr" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(headers, remote_addr=remote_addr)
+    except (TypeError, ValueError):
+        pass
+    return fn(headers)
 
 
 class PluginHost:
@@ -301,6 +408,9 @@ class PluginHost:
         standby_grace_s: float | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._auth_lock = threading.RLock()
+        self._reload_lock = threading.Lock()
+        self._provider_locks: dict[str, threading.Lock] = {}
         self.registry = registry
         self.event_bus = event_bus
         self.store = store
@@ -314,10 +424,13 @@ class PluginHost:
 
         self.active_auth_id: str = "none"
         self._auth_fail_closed_reason: str | None = None
+        self._active_auth_plugin: Any = None
         self.active_scheduler_id: str | None = None
         self._collector_handles: dict[str, Any] = {}
         self._entry_point_errors: list[dict[str, Any]] = []
         self._started = False
+        self._explicit_monitoring_mode = monitoring_mode
+        self._explicit_standby_grace_s = standby_grace_s
 
         manifest = registry.get_manifest()
         mon_cfg = manifest.get("monitoring") or {}
@@ -337,6 +450,19 @@ class PluginHost:
         )
         self._publish_monitoring_state(self.get_monitoring_state())
 
+    def _get_provider_lock(self, provider_id: str) -> threading.Lock:
+        with self._lock:
+            lk = self._provider_locks.get(provider_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._provider_locks[provider_id] = lk
+            return lk
+
+    def is_module_enabled(self, module_id: str) -> bool:
+        with self._lock:
+            entry = self.modules.get(module_id)
+            return bool(entry and entry.get("enabled"))
+
     # ------------------------------------------------------------------
     # Monitoring & On-Demand lifecycle
     # ------------------------------------------------------------------
@@ -353,10 +479,12 @@ class PluginHost:
 
     def _on_monitoring_wake(self) -> None:
         self._sync_all_collectors()
-        for pid, entry in list(self.providers.items()):
-            if entry["enabled"] and hasattr(entry["plugin"], "on_monitoring_active"):
+        with self._lock:
+            prov_items = [(pid, entry["plugin"]) for pid, entry in self.providers.items() if entry["enabled"]]
+        for pid, plugin in prov_items:
+            if hasattr(plugin, "on_monitoring_active"):
                 try:
-                    entry["plugin"].on_monitoring_active(True, PluginContext(self, "providers", pid))
+                    plugin.on_monitoring_active(True, PluginContext(self, "providers", pid))
                 except Exception:
                     pass
         self.store.record_event(
@@ -367,11 +495,14 @@ class PluginHost:
 
     def _on_monitoring_standby(self) -> None:
         self._detach_all_collectors()
-        self.ssh_runner.stop_all()
-        for pid, entry in list(self.providers.items()):
-            if entry["enabled"] and hasattr(entry["plugin"], "on_monitoring_active"):
+        # Only stop persistent streams — NEVER abort in-flight one-shot `exec()` health checks / log tails!
+        self.ssh_runner.stop_streams()
+        with self._lock:
+            prov_items = [(pid, entry["plugin"]) for pid, entry in self.providers.items() if entry["enabled"]]
+        for pid, plugin in prov_items:
+            if hasattr(plugin, "on_monitoring_active"):
                 try:
-                    entry["plugin"].on_monitoring_active(False, PluginContext(self, "providers", pid))
+                    plugin.on_monitoring_active(False, PluginContext(self, "providers", pid))
                 except Exception:
                     pass
         self.store.record_event(
@@ -449,178 +580,285 @@ class PluginHost:
         return count
 
     # ------------------------------------------------------------------
-    # Lifecycle orchestration
+    # Lifecycle orchestration (I/O strictly outside self._lock)
     # ------------------------------------------------------------------
 
-    def _resolve_active_auth_locked(self, manifest: Mapping[str, Any]) -> None:
-        """Select active AuthPlugin with strict fail-closed semantics for non-`none` strategies."""
+    def _resolve_active_auth(self, manifest: Mapping[str, Any]) -> None:
+        """Select active AuthPlugin with strict fail-closed semantics and atomic auth snapshot."""
         desired_auth = str((manifest.get("auth") or {}).get("strategy") or "none").strip() or "none"
-        entry = self.auth_plugins.get(desired_auth)
-        if entry is not None and entry["enabled"]:
-            self.active_auth_id = desired_auth
-            self._auth_fail_closed_reason = None
-        else:
-            # FAIL CLOSED: NEVER silently fall back to `none` anonymous admin when a configured auth
-            # strategy is missing or disabled!
-            self.active_auth_id = desired_auth
-            self._auth_fail_closed_reason = (
-                f"Configured auth strategy {desired_auth!r} is missing or disabled; "
-                "refusing fallback to anonymous access (fail-closed)."
-            )
-            self.store.record_event(
-                level="error",
-                source="core:auth",
-                message=self._auth_fail_closed_reason,
-            )
-
-        for aid, aentry in self.auth_plugins.items():
-            if self._auth_fail_closed_reason is None and aid == self.active_auth_id:
-                aentry["status"] = "active"
-                aentry["startedAt"] = aentry["startedAt"] or _now_ms()
+        fail_msg: str | None = None
+        with self._lock:
+            entry = self.auth_plugins.get(desired_auth)
+            if entry is not None and entry["enabled"]:
+                active_plugin = entry["plugin"]
+                fail_reason = None
             else:
-                aentry["status"] = "standby" if aentry["enabled"] else "disabled"
+                active_plugin = None
+                fail_reason = (
+                    f"Configured auth strategy {desired_auth!r} is missing or disabled; "
+                    "refusing fallback to anonymous access (fail-closed)."
+                )
+                fail_msg = fail_reason
+
+            with self._auth_lock:
+                self.active_auth_id = desired_auth
+                self._auth_fail_closed_reason = fail_reason
+                self._active_auth_plugin = active_plugin
+
+            for aid, aentry in self.auth_plugins.items():
+                if fail_reason is None and aid == desired_auth:
+                    aentry["status"] = "active"
+                    aentry["startedAt"] = aentry["startedAt"] or _now_ms()
+                else:
+                    aentry["status"] = "standby" if aentry["enabled"] else "disabled"
+
+        if fail_msg is not None:
+            self.store.record_event(level="error", source="core:auth", message=fail_msg)
+
+    def _refresh_schedulers(self) -> None:
+        with self._lock:
+            sched_snapshot = [(sid, entry["plugin"], entry["enabled"]) for sid, entry in self.schedulers.items()]
+
+        results: list[tuple[str, bool, bool, str | None]] = []
+        for sid, plugin, enabled in sched_snapshot:
+            if not enabled:
+                results.append((sid, False, False, None))
+                continue
+            try:
+                avail = bool(plugin.is_available())
+                results.append((sid, True, avail, None))
+            except Exception as exc:
+                results.append((sid, True, False, str(exc)))
+
+        with self._lock:
+            chosen_id: str | None = None
+            chosen_avail = False
+            now = _now_ms()
+            for sid, enabled, avail, err in results:
+                entry = self.schedulers.get(sid)
+                if not entry:
+                    continue
+                if not enabled:
+                    entry["status"] = "disabled"
+                    entry["error"] = None
+                elif err is not None:
+                    entry["status"] = "error"
+                    entry["error"] = err
+                else:
+                    entry["status"] = "running" if avail else "unavailable"
+                    entry["error"] = None
+                    entry["startedAt"] = entry["startedAt"] or now
+                    if chosen_id is None or (avail and not chosen_avail):
+                        chosen_id = sid
+                        chosen_avail = avail
+            self.active_scheduler_id = chosen_id
 
     def start_all(self) -> None:
         manifest = self.registry.get_manifest()
+        self._resolve_active_auth(manifest)
+        self._refresh_schedulers()
+
+        now = _now_ms()
         with self._lock:
-            self._resolve_active_auth_locked(manifest)
-
-            # Activate first enabled scheduler (preferring available ones)
-            self.active_scheduler_id = None
-            for sid, entry in self.schedulers.items():
-                if not entry["enabled"]:
-                    entry["status"] = "disabled"
-                    continue
-                try:
-                    avail = bool(entry["plugin"].is_available())
-                    entry["status"] = "running" if avail else "unavailable"
-                    entry["startedAt"] = _now_ms()
-                    if self.active_scheduler_id is None or (avail and not self.schedulers[self.active_scheduler_id]["plugin"].is_available()):
-                        self.active_scheduler_id = sid
-                except Exception as exc:
-                    entry["status"] = "error"
-                    entry["error"] = str(exc)
-
-            for cid, entry in self.collectors.items():
+            for entry in self.collectors.values():
                 if entry["enabled"]:
                     entry["status"] = "running" if self.on_demand.monitoring_active else "standby"
-                    entry["startedAt"] = _now_ms()
+                    entry["startedAt"] = now
                 else:
                     entry["status"] = "disabled"
-
-            for pid, entry in self.providers.items():
-                if not entry["enabled"]:
-                    entry["status"] = "disabled"
-                    continue
-                try:
-                    entry["plugin"].start(PluginContext(self, "providers", pid))
-                    entry["status"] = "running"
-                    entry["error"] = None
-                    entry["startedAt"] = _now_ms()
-                    if hasattr(entry["plugin"], "on_monitoring_active"):
-                        entry["plugin"].on_monitoring_active(self.on_demand.monitoring_active, PluginContext(self, "providers", pid))
-                except Exception as exc:
-                    entry["status"] = "error"
-                    entry["error"] = str(exc)
-                    self.store.record_event(level="error", source=f"provider:{pid}", message=f"Provider start failed: {exc}")
-
-            for mid, entry in self.modules.items():
+            for entry in self.modules.values():
                 if entry["enabled"]:
                     entry["status"] = "running"
-                    entry["startedAt"] = _now_ms()
+                    entry["startedAt"] = now
                 else:
                     entry["status"] = "disabled"
+            prov_snapshot = [(pid, entry["plugin"], entry["enabled"]) for pid, entry in self.providers.items()]
 
+        for pid, plugin, enabled in prov_snapshot:
+            if not enabled:
+                with self._lock:
+                    if pid in self.providers:
+                        self.providers[pid]["status"] = "disabled"
+                continue
+            plock = self._get_provider_lock(pid)
+            with plock:
+                try:
+                    ctx = PluginContext(self, "providers", pid)
+                    plugin.start(ctx)
+                    if hasattr(plugin, "on_monitoring_active"):
+                        plugin.on_monitoring_active(self.on_demand.monitoring_active, ctx)
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "running"
+                            self.providers[pid]["error"] = None
+                            self.providers[pid]["startedAt"] = _now_ms()
+                except Exception as exc:
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "error"
+                            self.providers[pid]["error"] = str(exc)
+                    self.store.record_event(
+                        level="error",
+                        source=f"provider:{pid}",
+                        message=f"Provider start failed: {exc}",
+                    )
+
+        with self._lock:
             self._started = True
-            if self.on_demand.monitoring_active:
-                self._sync_all_collectors()
+        if self.on_demand.monitoring_active:
+            self._sync_all_collectors()
         self.event_bus.emit("plugin:status", self.get_plugin_statuses())
 
     def reload_manifest(self) -> dict[str, Any]:
-        """Hot-reload YAML plugin manifest and synchronize enabled states."""
-        manifest_status = self.registry.reload()
-        with self._lock:
-            for category, store_map in (
-                ("auth", self.auth_plugins),
-                ("schedulers", self.schedulers),
-                ("providers", self.providers),
-                ("collectors", self.collectors),
-                ("modules", self.modules),
-            ):
-                for pid, entry in store_map.items():
-                    was_enabled = entry["enabled"]
-                    now_enabled = self.registry.is_enabled(category, pid, default=was_enabled)
-                    entry["enabled"] = now_enabled
-                    if category == "providers":
-                        if was_enabled and not now_enabled:
-                            try:
-                                entry["plugin"].stop()
-                            except Exception:
-                                pass
-                            entry["status"] = "disabled"
-                        elif not was_enabled and now_enabled and self._started:
-                            try:
-                                entry["plugin"].start(PluginContext(self, "providers", pid))
-                                entry["status"] = "running"
-                                entry["error"] = None
-                            except Exception as exc:
-                                entry["status"] = "error"
-                                entry["error"] = str(exc)
-                    else:
-                        if not now_enabled:
-                            entry["status"] = "disabled"
-                        elif entry["status"] == "disabled":
-                            entry["status"] = "running"
+        """Hot-reload YAML plugin manifest and synchronize auth, schedulers, monitoring, providers, collectors & modules."""
+        with self._reload_lock:
+            manifest_status = self.registry.reload()
+            manifest = self.registry.get_manifest()
 
-            self._resolve_active_auth_locked(self.registry.get_manifest())
+            providers_to_stop: list[tuple[str, Any]] = []
+            providers_to_start: list[tuple[str, Any]] = []
+
+            with self._lock:
+                started = self._started
+                mon_active = self.on_demand.monitoring_active
+                for category, store_map in (
+                    ("auth", self.auth_plugins),
+                    ("schedulers", self.schedulers),
+                    ("providers", self.providers),
+                    ("collectors", self.collectors),
+                    ("modules", self.modules),
+                ):
+                    for pid, entry in store_map.items():
+                        was_enabled = entry["enabled"]
+                        now_enabled = self.registry.is_enabled(category, pid, default=was_enabled)
+                        entry["enabled"] = now_enabled
+                        if category == "providers":
+                            if was_enabled and not now_enabled:
+                                providers_to_stop.append((pid, entry["plugin"]))
+                                entry["status"] = "disabled"
+                            elif not was_enabled and now_enabled and started:
+                                providers_to_start.append((pid, entry["plugin"]))
+                        elif category == "collectors":
+                            if not now_enabled:
+                                entry["status"] = "disabled"
+                            elif entry["status"] == "disabled":
+                                entry["status"] = "running" if mon_active else "standby"
+                        else:
+                            if not now_enabled:
+                                entry["status"] = "disabled"
+                            elif entry["status"] == "disabled":
+                                entry["status"] = "running"
+
+            # Execute provider stop/start strictly outside self._lock
+            for pid, plugin in providers_to_stop:
+                with self._get_provider_lock(pid):
+                    try:
+                        plugin.stop()
+                    except Exception:
+                        pass
+
+            for pid, plugin in providers_to_start:
+                with self._get_provider_lock(pid):
+                    try:
+                        ctx = PluginContext(self, "providers", pid)
+                        plugin.start(ctx)
+                        if hasattr(plugin, "on_monitoring_active"):
+                            plugin.on_monitoring_active(self.on_demand.monitoring_active, ctx)
+                        with self._lock:
+                            if pid in self.providers:
+                                self.providers[pid]["status"] = "running"
+                                self.providers[pid]["error"] = None
+                                self.providers[pid]["startedAt"] = _now_ms()
+                    except Exception as exc:
+                        with self._lock:
+                            if pid in self.providers:
+                                self.providers[pid]["status"] = "error"
+                                self.providers[pid]["error"] = str(exc)
+
+            self._resolve_active_auth(manifest)
+            self._refresh_schedulers()
+
+            # Refresh monitoring mode & grace unless explicitly pinned via CLI flags
+            mon_cfg = manifest.get("monitoring") if isinstance(manifest.get("monitoring"), Mapping) else {}
+            new_mode = self._explicit_monitoring_mode or (str(mon_cfg.get("mode")) if mon_cfg.get("mode") else None)
+            new_grace = self._explicit_standby_grace_s
+            if new_grace is None and mon_cfg.get("standbyGraceSeconds") is not None:
+                try:
+                    new_grace = float(mon_cfg["standbyGraceSeconds"])
+                except (TypeError, ValueError):
+                    new_grace = None
+            self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace)
+
             self._sync_all_collectors()
-        self.event_bus.emit("plugin:status", self.get_plugin_statuses())
-        return manifest_status
+            self.event_bus.emit("plugin:status", self.get_plugin_statuses())
+            return manifest_status
 
     def reload_provider(self, provider_id: str) -> dict[str, Any]:
-        entry = self.providers.get(provider_id)
-        if not entry:
-            raise RouteError(404, f"Provider not found: {provider_id}")
-        if not entry["enabled"]:
-            raise RouteError(400, f"Provider is disabled: {provider_id}")
-        try:
-            ctx = PluginContext(self, "providers", provider_id)
-            if hasattr(entry["plugin"], "refresh"):
-                entry["plugin"].refresh(ctx)
-            else:
-                entry["plugin"].stop()
-                entry["plugin"].start(ctx)
-            entry["status"] = "running"
-            entry["error"] = None
-        except Exception as exc:
-            entry["status"] = "error"
-            entry["error"] = str(exc)
-            raise RouteError(500, f"Failed to reload provider {provider_id}: {exc}") from exc
+        with self._lock:
+            entry = self.providers.get(provider_id)
+            if not entry:
+                raise RouteError(404, f"Provider not found: {provider_id}")
+            if not entry["enabled"]:
+                raise RouteError(400, f"Provider is disabled: {provider_id}")
+            plugin = entry["plugin"]
+
+        with self._get_provider_lock(provider_id):
+            try:
+                ctx = PluginContext(self, "providers", provider_id)
+                if hasattr(plugin, "refresh"):
+                    plugin.refresh(ctx)
+                else:
+                    plugin.stop()
+                    plugin.start(ctx)
+                with self._lock:
+                    if provider_id in self.providers:
+                        self.providers[provider_id]["status"] = "running"
+                        self.providers[provider_id]["error"] = None
+            except Exception as exc:
+                with self._lock:
+                    if provider_id in self.providers:
+                        self.providers[provider_id]["status"] = "error"
+                        self.providers[provider_id]["error"] = str(exc)
+                raise RouteError(500, f"Failed to reload provider {provider_id}: {exc}") from exc
+
         self._sync_all_collectors()
         self.event_bus.emit("plugin:status", self.get_plugin_statuses())
         return self.get_plugin_statuses()
 
     def mount_module_routes(self, router: Router) -> None:
-        for mid, entry in self.modules.items():
-            if not entry["enabled"]:
-                continue
-            try:
-                entry["plugin"].register_routes(router, PluginContext(self, "modules", mid))
-            except Exception as exc:
-                entry["status"] = "error"
-                entry["error"] = str(exc)
-                self.store.record_event(level="error", source=f"module:{mid}", message=f"Route registration failed: {exc}")
-
-    def authenticate(self, headers: Mapping[str, str]) -> AuthContext | None:
+        """Mount all registered modules behind live enabled-state checks so reload dynamically gates routes."""
         with self._lock:
+            mod_items = [(mid, entry["plugin"]) for mid, entry in self.modules.items()]
+        for mid, plugin in mod_items:
+            scoped_router = _ScopedModuleRouter(router, lambda m=mid: self.is_module_enabled(m))
+            try:
+                plugin.register_routes(scoped_router, PluginContext(self, "modules", mid))
+            except Exception as exc:
+                with self._lock:
+                    if mid in self.modules:
+                        self.modules[mid]["status"] = "error"
+                        self.modules[mid]["error"] = str(exc)
+                self.store.record_event(
+                    level="error",
+                    source=f"module:{mid}",
+                    message=f"Route registration failed: {exc}",
+                )
+
+    def authenticate(
+        self,
+        headers: Mapping[str, str],
+        *,
+        remote_addr: str | None = None,
+    ) -> AuthContext | None:
+        """Authenticate a request using the atomic auth snapshot (never blocked by plugin I/O)."""
+        with self._auth_lock:
             if self._auth_fail_closed_reason is not None:
                 return None
-            entry = self.auth_plugins.get(self.active_auth_id)
-            if not entry or not entry["enabled"]:
+            plugin = self._active_auth_plugin
+            if plugin is None:
                 return None
-            plugin = entry["plugin"]
         try:
-            return plugin.authenticate({str(k).lower(): str(v) for k, v in headers.items()})
+            return _call_auth_plugin(plugin, headers, remote_addr)
         except Exception:
             return None
 
@@ -636,85 +874,116 @@ class PluginHost:
             return None
 
     # ------------------------------------------------------------------
-    # Collector attachment (zero-agent & on-demand)
+    # Collector attachment (zero-agent & on-demand, lock-free I/O)
     # ------------------------------------------------------------------
 
     def upsert_node_and_sync(self, raw_node: Mapping[str, Any]) -> dict[str, Any]:
         node = self.store.upsert_node(raw_node)
-        with self._lock:
-            if self.on_demand.monitoring_active:
-                self._sync_collectors_for_node(node)
+        if self.on_demand.monitoring_active:
+            self._sync_collectors_for_node(node)
         return node
 
     def remove_node_and_detach(self, node_id: str) -> None:
-        with self._lock:
-            self._detach_collectors_for_node(node_id)
+        self._detach_collectors_for_node(node_id)
         self.store.remove_node(node_id)
 
     def _sync_collectors_for_node(self, node: dict[str, Any]) -> None:
+        node_id = node["id"]
+        if not self.on_demand.monitoring_active:
+            return
         with self._lock:
-            node_id = node["id"]
-            if not self.on_demand.monitoring_active:
-                return
-            for cid, entry in list(self.collectors.items()):
-                key = f"{node_id}:{cid}"
-                should_run = entry["enabled"] and node.get("status") == "running" and bool(entry["plugin"].supports(node))
+            col_snapshot = [(cid, entry["plugin"], entry["enabled"]) for cid, entry in self.collectors.items()]
+
+        for cid, plugin, enabled in col_snapshot:
+            key = f"{node_id}:{cid}"
+            should_run = enabled and node.get("status") == "running" and bool(plugin.supports(node))
+            with self._lock:
                 existing = self._collector_handles.get(key)
-                if should_run and existing is None:
-                    try:
-                        handle = entry["plugin"].attach(node, PluginContext(self, "collectors", cid))
-                        if handle is not None:
-                            self._collector_handles[key] = handle
-                    except Exception as exc:
-                        entry["error"] = str(exc)
-                        self.store.record_event(
-                            level="error",
-                            source=f"collector:{cid}",
-                            node_id=node_id,
-                            message=f"Collector attach failed: {exc}",
+            if should_run and existing is None:
+                try:
+                    handle = plugin.attach(node, PluginContext(self, "collectors", cid))
+                except Exception as exc:
+                    with self._lock:
+                        if cid in self.collectors:
+                            self.collectors[cid]["error"] = str(exc)
+                    self.store.record_event(
+                        level="error",
+                        source=f"collector:{cid}",
+                        node_id=node_id,
+                        message=f"Collector attach failed: {exc}",
+                    )
+                    continue
+                if handle is not None:
+                    # Re-check monitoring_active, node existence, collector enabled & race with concurrent attach
+                    stale_handle = None
+                    with self._lock:
+                        col_entry = self.collectors.get(cid)
+                        still_valid = (
+                            self.on_demand.monitoring_active
+                            and col_entry is not None
+                            and col_entry.get("enabled")
+                            and key not in self._collector_handles
+                            and self.store.get_node(node_id) is not None
                         )
-                elif not should_run and existing is not None:
+                        if not still_valid:
+                            stale_handle = handle
+                        else:
+                            self._collector_handles[key] = handle
+                    if stale_handle is not None:
+                        try:
+                            stale_handle.stop()
+                        except Exception:
+                            pass
+            elif not should_run and existing is not None:
+                with self._lock:
+                    removed = self._collector_handles.pop(key, None)
+                if removed is not None:
                     try:
-                        existing.stop()
+                        removed.stop()
                     except Exception:
                         pass
-                    self._collector_handles.pop(key, None)
 
     def _sync_all_collectors(self) -> None:
+        if not self.on_demand.monitoring_active:
+            self._detach_all_collectors()
+            return
         with self._lock:
-            if not self.on_demand.monitoring_active:
-                self._detach_all_collectors()
-                return
-            for cid, entry in self.collectors.items():
+            for entry in self.collectors.values():
                 if entry["enabled"]:
                     entry["status"] = "running"
-            for node in self.store.list_nodes():
-                self._sync_collectors_for_node(node)
+        for node in self.store.list_nodes():
+            self._sync_collectors_for_node(node)
         self._publish_monitoring_state(self.get_monitoring_state())
 
     def _detach_collectors_for_node(self, node_id: str) -> None:
+        prefix = f"{node_id}:"
+        to_stop: list[Any] = []
         with self._lock:
-            prefix = f"{node_id}:"
             for key in [k for k in self._collector_handles if k.startswith(prefix)]:
                 handle = self._collector_handles.pop(key, None)
                 if handle is not None:
-                    try:
-                        handle.stop()
-                    except Exception:
-                        pass
+                    to_stop.append(handle)
+        for handle in to_stop:
+            try:
+                handle.stop()
+            except Exception:
+                pass
 
     def _detach_all_collectors(self) -> None:
+        to_stop: list[Any] = []
         with self._lock:
             for key in list(self._collector_handles.keys()):
                 handle = self._collector_handles.pop(key, None)
                 if handle is not None:
-                    try:
-                        handle.stop()
-                    except Exception:
-                        pass
-            for cid, entry in self.collectors.items():
+                    to_stop.append(handle)
+            for entry in self.collectors.values():
                 if entry["enabled"] and entry["status"] == "running":
                     entry["status"] = "standby"
+        for handle in to_stop:
+            try:
+                handle.stop()
+            except Exception:
+                pass
         for node in self.store.list_nodes():
             node_id = node["id"]
             if node.get("ssh"):
@@ -761,14 +1030,15 @@ class PluginHost:
 
     def stop_all(self) -> None:
         self.on_demand.cancel_timers()
+        self._detach_all_collectors()
         with self._lock:
-            self._detach_all_collectors()
-            providers_list = list(self.providers.values())
+            providers_list = [(pid, entry["plugin"]) for pid, entry in self.providers.items()]
             self._started = False
-        for entry in providers_list:
-            try:
-                if hasattr(entry["plugin"], "stop"):
-                    entry["plugin"].stop()
-            except Exception:
-                pass
+        for pid, plugin in providers_list:
+            with self._get_provider_lock(pid):
+                try:
+                    if hasattr(plugin, "stop"):
+                        plugin.stop()
+                except Exception:
+                    pass
         self.ssh_runner.stop_all()

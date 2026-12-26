@@ -1,10 +1,10 @@
-import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Button } from "../components/ui/Button";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
 import { ToastViewport } from "../components/ui/Toast";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { press, spring } from "../lib/motion";
 import {
@@ -12,6 +12,7 @@ import {
   uiRegistry,
   type AppRuntimeContext,
   type NavItemDef,
+  type StreamControl,
   type StreamStatus,
 } from "../lib/plugin-registry";
 import { cn } from "../lib/utils";
@@ -20,8 +21,13 @@ import { MonitoringControl } from "./MonitoringControl";
 
 /** Hidden this long → close the EventSource so the backend can drop to 0 viewers and stop SSH polling. */
 const HIDDEN_STANDBY_MS = 25_000;
-/** Retry delay when the browser gave up on the stream (EventSource readyState CLOSED). */
-const HARD_RETRY_MS = 5_000;
+/** Exponential reconnect backoff once the browser gave up on the stream (readyState CLOSED). */
+const RETRY_BASE_MS = 2_000;
+const RETRY_MAX_MS = 60_000;
+/** The hub sends `event: ping` every 20 s when idle: this much silence = a dead stream. */
+const WATCHDOG_MS = 45_000;
+/** Ignore hub/browser clock-offset jitter below this (network latency), so ticks don't re-render. */
+const OFFSET_EPSILON_MS = 1_000;
 /**
  * First paint uses a plain GET snapshot; the long-lived stream opens shortly after `load`,
  * so the initial page load can settle (network idle) before the never-ending SSE request starts.
@@ -30,8 +36,18 @@ const STREAM_BOOT_DELAY_MS = 700;
 
 type SseState = AppRuntimeContext["sseState"];
 
-/** Product name, identical to the document <title>. */
+/** Product name, the prefix of every document <title>. */
 const BRAND = "REXP Lab Hub";
+
+function routeFromHash(items: readonly NavItemDef[]): string | null {
+  let id = window.location.hash.replace(/^#\/?/, "");
+  try {
+    id = decodeURIComponent(id);
+  } catch {
+    return null;
+  }
+  return items.some((n) => n.id === id) ? id : null;
+}
 
 /**
  * Keep the newest snapshot: a slow GET (or a stale SSE frame) that lands after a fresher one
@@ -129,7 +145,9 @@ const TopNav = memo(
 
 export const AppShell: React.FC = () => {
   const navItems = useMemo(() => uiRegistry.getNavItems(), []);
-  const [activeRoute, setActiveRoute] = useState<string>(() => navItems[0]?.id ?? "monitor");
+  const fallbackRoute = navItems[0]?.id ?? "monitor";
+  // Deep links / reloads keep the page: `#/jobs` → jobs. Unknown hashes fall back to the first page.
+  const [activeRoute, setActiveRouteState] = useState<string>(() => routeFromHash(navItems) ?? fallbackRoute);
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
   const [plugins, setPlugins] = useState<PluginStatuses | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -137,6 +155,10 @@ export const AppShell: React.FC = () => {
   const [sseState, setSseState] = useState<SseState>("connecting");
   const [authError, setAuthError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** Hub clock − browser clock; only re-set when it drifts by more than a second (no tick churn). */
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  /** The stream was refused for auth (401/403 on /api/me): stop auto-retrying until something changes. */
+  const [authBlocked, setAuthBlocked] = useState(false);
 
   // On-demand monitoring: explicit pause + automatic standby while the tab is hidden.
   const [manualPaused, setManualPaused] = useState(false);
@@ -145,19 +167,48 @@ export const AppShell: React.FC = () => {
   const [booted, setBooted] = useState(false);
   const shouldConnect = !manualPaused && !hiddenStandby;
 
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+  const retryAttemptRef = useRef(0);
+  const sseStateRef = useRef<SseState>("connecting");
+  sseStateRef.current = sseState;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const noteHubTs = useCallback((ts: unknown) => {
+    if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return;
+    const off = Math.round(ts - Date.now());
+    setServerOffsetMs((prev) => (Math.abs(off - prev) > OFFSET_EPSILON_MS ? off : prev));
+  }, []);
+
   const refreshSnapshot = useCallback(async () => {
+    if (!mountedRef.current) return;
+    // Manual refresh, saves and plugin actions overlap: only the newest request may write state.
+    const seq = ++refreshSeqRef.current;
+    const current = () => mountedRef.current && seq === refreshSeqRef.current;
     setRefreshing(true);
     try {
       const [snap, plg] = await Promise.all([api.getSnapshot(), api.getPlugins()]);
+      if (!mountedRef.current) return;
+      noteHubTs(snap.ts);
+      // newerSnapshot already refuses to roll back in time, whichever request lands last.
       setSnapshot((prev) => newerSnapshot(prev, snap));
-      setPlugins(plg);
-      setAuthError(null);
+      if (current()) {
+        setPlugins(plg);
+        setAuthError(null);
+        setAuthBlocked(false);
+      }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : String(err));
+      if (current()) setAuthError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRefreshing(false);
+      if (current()) setRefreshing(false);
     }
-  }, []);
+  }, [noteHubTs]);
 
   // ── Boot: instant first paint from a GET snapshot, then arm the live stream after `load` ──
   useEffect(() => {
@@ -181,8 +232,8 @@ export const AppShell: React.FC = () => {
       .getMe()
       .then((me) => {
         if (!alive) return;
-        setUser(me.user);
-        setAuthStrategy(me.authStrategy);
+        setUser(me.user ?? null);
+        setAuthStrategy(me.authStrategy || "none");
         setAuthError(null);
       })
       .catch((err: unknown) => {
@@ -192,6 +243,24 @@ export const AppShell: React.FC = () => {
       alive = false;
     };
   }, []);
+
+  // ── Routing: hash ↔ active page (Back / Forward and manual hash edits included) ──
+  const setActiveRoute = useCallback((id: string) => {
+    setActiveRouteState(id);
+    const want = `#/${encodeURIComponent(id)}`;
+    // pushState: Back works, and there is no scroll-to-anchor jump as with location.hash.
+    if (window.location.hash !== want) window.history.pushState(null, "", want);
+  }, []);
+
+  useEffect(() => {
+    const sync = () => setActiveRouteState(routeFromHash(navItems) ?? fallbackRoute);
+    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
+  }, [navItems, fallbackRoute]);
 
   // ── Page Visibility auto-standby ──
   useEffect(() => {
@@ -220,27 +289,70 @@ export const AppShell: React.FC = () => {
     };
   }, []);
 
+  // ── Network back: reconnect at once instead of waiting out the backoff ──
+  useEffect(() => {
+    const onOnline = () => {
+      retryAttemptRef.current = 0;
+      setAuthBlocked(false);
+      if (sseStateRef.current !== "live") setConnectNonce((n) => n + 1);
+      void refreshSnapshot();
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [refreshSnapshot]);
+
   // ── SSE stream lifecycle (open only while someone is actually looking) ──
   useEffect(() => {
     if (!booted) return; // still "connecting" — first paint came from the GET snapshot
-    if (!shouldConnect) {
-      // Transport intentionally closed; `stream.status` explains why (paused / standby).
+    if (!shouldConnect || authBlocked) {
+      // Transport intentionally closed; `stream.status` / the auth banner explain why.
       setSseState("reconnecting");
       return;
     }
 
     let alive = true;
     let retryTimer: number | undefined;
+    let watchdog: number | undefined;
     setSseState((prev) => (prev === "live" ? "reconnecting" : "connecting"));
 
     const es = new EventSource(api.streamUrl, { withCredentials: true });
+
+    const scheduleRetry = (delayMs?: number) => {
+      if (!alive || retryTimer !== undefined) return;
+      const attempt = retryAttemptRef.current++;
+      // 2 s, 4 s, 8 s … capped at 60 s, ±25 % jitter so many tabs don't reconnect in lockstep.
+      const base = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(attempt, 6));
+      const wait = delayMs ?? Math.round(base * (0.75 + Math.random() * 0.5));
+      retryTimer = window.setTimeout(() => {
+        if (alive) setConnectNonce((n) => n + 1);
+      }, wait);
+    };
+
+    // Any frame (snapshot / plugins / ping) proves the stream is alive. The hub pings every 20 s,
+    // so 45 s of silence means a proxy or a sleeping laptop dropped it without an error event.
+    const kick = () => {
+      if (watchdog !== undefined) window.clearTimeout(watchdog);
+      watchdog = window.setTimeout(() => {
+        if (!alive) return;
+        es.close();
+        setSseState("reconnecting");
+        scheduleRetry(0);
+      }, WATCHDOG_MS);
+    };
+    kick();
+
     es.onopen = () => {
-      if (alive) setSseState("live");
+      if (!alive) return;
+      retryAttemptRef.current = 0;
+      setSseState("live");
+      kick();
     };
     es.addEventListener("snapshot", (ev) => {
       if (!alive) return;
+      kick();
       try {
         const next = JSON.parse((ev as MessageEvent<string>).data) as MonitorSnapshot;
+        noteHubTs(next.ts);
         setSnapshot((prev) => newerSnapshot(prev, next));
         setSseState("live");
         setAuthError(null);
@@ -250,58 +362,96 @@ export const AppShell: React.FC = () => {
     });
     es.addEventListener("plugins", (ev) => {
       if (!alive) return;
+      kick();
       try {
         setPlugins(JSON.parse((ev as MessageEvent<string>).data) as PluginStatuses);
       } catch {
         /* ignore malformed frame */
       }
     });
+    es.addEventListener("ping", (ev) => {
+      if (!alive) return;
+      kick();
+      try {
+        noteHubTs((JSON.parse((ev as MessageEvent<string>).data) as { ts?: unknown }).ts);
+      } catch {
+        /* keepalive without a body */
+      }
+    });
     es.onerror = () => {
       if (!alive) return;
       setSseState("reconnecting");
-      // The browser retries on its own unless it gave up (e.g. HTTP error) — then retry ourselves.
-      if (es.readyState === EventSource.CLOSED && retryTimer === undefined) {
-        retryTimer = window.setTimeout(() => {
-          if (alive) setConnectNonce((n) => n + 1);
-        }, HARD_RETRY_MS);
-      }
+      // The browser retries on its own unless it gave up (HTTP error status). Then ask /api/me
+      // whether it was the session: a 401/403 must not become an endless reconnect loop.
+      if (es.readyState !== EventSource.CLOSED) return;
+      api
+        .getMe()
+        .then(() => scheduleRetry())
+        .catch((err: unknown) => {
+          if (!alive) return;
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            setAuthBlocked(true);
+            setAuthError(
+              err.status === 401 ? "登录已失效，实时推送已停止，请重新登录后刷新页面" : "当前账号无权访问实时推送（403）"
+            );
+          } else {
+            scheduleRetry();
+          }
+        });
     };
 
     return () => {
       alive = false;
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      if (watchdog !== undefined) window.clearTimeout(watchdog);
       es.close();
     };
-  }, [booted, shouldConnect, connectNonce]);
+  }, [booted, shouldConnect, authBlocked, connectNonce, noteHubTs]);
 
   const pause = useCallback(() => setManualPaused(true), []);
   const resume = useCallback(() => {
+    retryAttemptRef.current = 0;
     setManualPaused(false);
     setHiddenStandby(false);
   }, []);
 
   const streamStatus: StreamStatus = manualPaused ? "paused" : hiddenStandby ? "standby" : sseState;
 
-  const ctx: AppRuntimeContext = {
-    snapshot,
-    plugins,
-    user,
-    sseState,
-    activeRoute,
-    setActiveRoute,
-    refreshSnapshot,
-    stream: { status: streamStatus, manualPaused, pause, resume },
-  };
+  // Stable identities: plugin pages and memoised slots only re-render when something they read changed.
+  const stream = useMemo<StreamControl>(
+    () => ({ status: streamStatus, manualPaused, pause, resume }),
+    [streamStatus, manualPaused, pause, resume]
+  );
+  const ctx = useMemo<AppRuntimeContext>(
+    () => ({
+      snapshot,
+      plugins,
+      user,
+      sseState,
+      activeRoute,
+      setActiveRoute,
+      refreshSnapshot,
+      stream,
+      serverOffsetMs,
+    }),
+    [snapshot, plugins, user, sseState, activeRoute, setActiveRoute, refreshSnapshot, stream, serverOffsetMs]
+  );
 
   const currentNav = navItems.find((n) => n.id === activeRoute) ?? navItems[0];
   const frozen = streamStatus === "paused" || streamStatus === "standby";
   const badges = navItems.map((item) => item.badge?.(ctx) ?? null);
   const monitoring = snapshot?.monitoring;
+  const pageLabel = currentNav?.label ?? "算力大盘";
+  const displayName = String(user?.name || user?.id || "").trim();
+
+  useEffect(() => {
+    document.title = `${BRAND} · ${pageLabel}`;
+  }, [pageLabel]);
 
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div className="flex min-h-dvh flex-col" data-stream-status={streamStatus} data-sse-state={sseState}>
       <h1 className="sr-only">
-        {BRAND} · {currentNav?.label ?? "算力大盘"}
+        {BRAND} · {pageLabel}
       </h1>
 
       {/* ── Top bar: opaque surface, hairline bottom — no blur, no glow ── */}
@@ -355,9 +505,9 @@ export const AppShell: React.FC = () => {
                 title={`认证方式：${authStrategy}`}
               >
                 <span className="grid size-6 place-items-center rounded-full bg-surface-4 text-[11px] font-semibold uppercase text-ink-2">
-                  {user.name.slice(0, 1) || "?"}
+                  {displayName.slice(0, 1) || "?"}
                 </span>
-                <span className="max-w-[9rem] truncate text-[12px] text-ink-2">{user.name}</span>
+                <span className="max-w-[9rem] truncate text-[12px] text-ink-2">{displayName || "未命名用户"}</span>
                 {user.role === "admin" && (
                   <span className="inline-flex items-center gap-0.5 text-[11px] text-ink-3" title="管理员">
                     <ShieldCheck className="size-3.5" />

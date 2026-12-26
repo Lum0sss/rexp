@@ -1,14 +1,13 @@
-import React from "react";
+import React, { memo } from "react";
 import { Cpu, Grid2x2, MemoryStick, Server, Thermometer, Zap } from "lucide-react";
 import { MetricBar } from "../../components/MetricBar";
 import { StatusDot } from "../../components/ui/StatusDot";
 import { formatWatts, percentOf } from "../../lib/format";
-import { PluginSlot, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
+import { PluginSlot, type NodeSlotProps } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
-import type { NodeSnapshot } from "../../types";
 import { GpuStrip } from "./GpuMatrix";
-import { IdleChip, TempReadout, TONE_TEXT } from "./NodeCard";
-import { gpuView, isMuted, isOffline, modelSummary, nodeAgg, sortedGpus, type NodeStatus } from "./node-state";
+import { IdleChip, sameNodeItemProps, TempReadout, TONE_TEXT, type NodeItemProps } from "./NodeCard";
+import { gpuView, isMuted, isOffline, modelSummary, nodeAgg, sortedGpus } from "./node-state";
 
 /** Column template shared by the header and every row (md and up). */
 const LIST_GRID =
@@ -60,21 +59,7 @@ function RowMeter({ pct, label, muted }: { pct: number; label: string; muted: bo
 }
 
 /** Dense list row (Beszel-style table): one line per node, same GPU encoding as the cards. */
-export function NodeRow({
-  node,
-  status,
-  ctx,
-  onSelect,
-  className,
-  style,
-}: {
-  node: NodeSnapshot;
-  status: NodeStatus;
-  ctx: AppRuntimeContext;
-  onSelect: (nodeId: string) => void;
-  className?: string;
-  style?: React.CSSProperties;
-}) {
+export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, className, style }: NodeItemProps) {
   const gpus = sortedGpus(node);
   const views = gpus.map(gpuView);
   const agg = nodeAgg(gpus);
@@ -116,8 +101,8 @@ export function NodeRow({
           >
             {node.name}
           </button>
-          {status.state !== "live" && (
-            <span className={cn("shrink-0 text-[11px] font-medium", TONE_TEXT[status.tone])} title={status.detail}>
+          {(status.state !== "live" || status.alert) && (
+            <span className={cn("min-w-0 shrink truncate text-[11px] font-medium", TONE_TEXT[status.tone])} title={status.detail}>
               {status.label}
             </span>
           )}
@@ -142,7 +127,15 @@ export function NodeRow({
           <GpuStrip nodeId={node.id} gpus={views} offline={offline} muted={muted} />
         ) : (
           <span className={cn("truncate text-[11.5px]", status.state === "error" ? "text-crit" : "text-ink-4")}>
-            {node.noGpu ? "无 GPU" : status.state === "error" ? status.detail : "等待数据…"}
+            {node.noGpu
+              ? "无 GPU"
+              : status.state === "error"
+                ? status.detail
+                : status.state === "slurm"
+                  ? "仅 Slurm 纳管 · 无逐卡遥测"
+                  : status.state === "standby" || status.state === "frozen"
+                    ? "待机中"
+                    : "等待数据…"}
           </span>
         )}
         {agg.total > 0 && <TempReadout tempC={agg.maxTempC} className="text-[11.5px] md:hidden" />}
@@ -167,4 +160,4 @@ export function NodeRow({
       </div>
     </li>
   );
-}
+}, sameNodeItemProps);

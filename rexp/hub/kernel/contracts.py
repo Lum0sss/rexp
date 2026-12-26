@@ -9,7 +9,13 @@ Design draws on:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
+import os
+from pathlib import Path
+import posixpath
 import re
+import shlex
+import stat
 from typing import Any, Literal, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -161,16 +167,36 @@ _SLURM_STATE_MAP: dict[str, str] = {
 }
 
 
+_CANONICAL_STATE_PRIORITY: dict[str, int] = {
+    "failed": 60,
+    "cancelled": 55,
+    "completed": 50,
+    "verifying": 40,
+    "running": 30,
+    "preparing": 20,
+    "queued": 10,
+}
+
+
 def map_slurm_state(slurm_states: str | Sequence[str] | None) -> str:
     """Map Slurm 26.11 `job_state` array (or string) onto canonical `JOB_STATES`."""
     if not slurm_states:
         return "orphaned"
     items = [slurm_states] if isinstance(slurm_states, str) else list(slurm_states)
+    best: str | None = None
+    best_prio = -1
     for raw in items:
-        token = str(raw).strip().upper().split()[0] if str(raw).strip() else ""
-        if token in _SLURM_STATE_MAP:
-            return _SLURM_STATE_MAP[token]
-    return "orphaned"
+        raw_text = str(raw).strip()
+        if not raw_text:
+            continue
+        token = raw_text.upper().split()[0].rstrip("+*~#$@^!")
+        mapped = _SLURM_STATE_MAP.get(token)
+        if mapped is not None:
+            prio = _CANONICAL_STATE_PRIORITY.get(mapped, 0)
+            if prio > best_prio:
+                best = mapped
+                best_prio = prio
+    return best if best is not None else "orphaned"
 
 
 # ---------------------------------------------------------------------------
@@ -181,21 +207,40 @@ _SLURM_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SLURM_GPU_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _SLURM_FEATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _SLURM_JOB_ID_RE = re.compile(r"^[0-9]{1,12}(?:_[0-9]{1,8})?$")
-_SLURM_TIME_RE = re.compile(r"^(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?$|^\d{1,6}$")
+_SLURM_TIME_RE = re.compile(
+    r"^(?:\d{1,3}-\d{1,2}(?::[0-5]\d){0,2}|\d{1,4}:[0-5]\d(?::[0-5]\d)?|\d{1,6})$"
+)
 _SLURM_REASON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@ -]{0,119}$")
 _SLURM_SIGNAL_RE = re.compile(r"^(?:[BR]:)?(?:SIG)?[A-Z0-9]{1,12}@\d{1,6}$")
 _SAFE_WORKDIR_RE = re.compile(r"^/[A-Za-z0-9_./+-]{1,256}$")
+_SAFE_LOG_PATH_RE = re.compile(r"^/[A-Za-z0-9_./%+-]{1,256}$")
+_SAFE_CONFIG_PATH_RE = re.compile(r"^[A-Za-z0-9_./+-]{1,256}$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
     "LD_PRELOAD",
     "LD_AUDIT",
     "LD_LIBRARY_PATH",
+    "LD_DEBUG",
+    "LD_ORIGIN_PATH",
+    "LD_CONFIG",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "BASH_ENV",
     "ENV",
     "PROMPT_COMMAND",
+    "PATH",
+    "IFS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "GIT_SSH_COMMAND",
+    "ZDOTDIR",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
 })
+_FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = ("SLURM_", "SBATCH_", "SRUN_")
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
 _SECRET_KEY_TOKENS: frozenset[str] = frozenset({
     "password",
@@ -204,13 +249,20 @@ _SECRET_KEY_TOKENS: frozenset[str] = frozenset({
     "token",
     "private_key",
     "apikey",
+    "xapikey",
     "api_key",
     "access_key",
     "secret_key",
     "sk",
     "ak",
+    "authorization",
+    "cookie",
+    "credential",
+    "credentials",
+    "bearer",
 })
-_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
+_SECRET_KEY_SUFFIXES: tuple[str, ...] = ("apikey", "secret", "token", "password", "passwd")
+_KEY_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
 
 VALID_JOB_KINDS = ("command", "interactive", "experiment")
 
@@ -302,9 +354,358 @@ def validate_workdir(workdir: str | None) -> str | None:
     if workdir is None or str(workdir).strip() == "":
         return None
     clean = str(workdir).strip()
-    if ".." in clean or not _SAFE_WORKDIR_RE.fullmatch(clean):
+    if ".." in clean.split("/") or not _SAFE_WORKDIR_RE.fullmatch(clean):
         raise ValueError(f"Invalid workdir (must be clean absolute POSIX path): {workdir!r}")
     return clean
+
+
+def validate_log_path(log_path: str | None, label: str = "output_path") -> str | None:
+    if log_path is None or str(log_path).strip() == "":
+        return None
+    clean = str(log_path).strip()
+    if not _SAFE_LOG_PATH_RE.fullmatch(clean):
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    collapsed = re.sub(r"/+", "/", clean)
+    parts = collapsed.split("/")
+    if ".." in parts or "." in parts:
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    norm = posixpath.normpath(collapsed)
+    if not norm.startswith("/") or norm == "/":
+        raise ValueError(f"Invalid {label} (must be clean absolute POSIX path): {log_path!r}")
+    low = norm.lower()
+    if ".ssh" in {p.lower() for p in norm.split("/")}:
+        raise ValueError(f"Forbidden {label}: {log_path!r}")
+    if any(low.startswith(pref) or low == pref.rstrip("/") for pref in FORBIDDEN_LOG_PREFIXES):
+        raise ValueError(f"Forbidden {label}: {log_path!r}")
+    return norm
+
+
+FORBIDDEN_LOG_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/proc/",
+    "/sys/",
+    "/boot/",
+    "/dev/",
+    "/root/.ssh/",
+    "/var/lib/",
+)
+MAX_LOG_READ_BYTES = 512 * 1024
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+
+
+def redact_bearer_tokens(text: str) -> str:
+    """Redact any `Bearer <token>` credentials from log/event strings."""
+    return _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", str(text))
+
+
+def _clean_absolute_log_root(raw: str | None) -> str | None:
+    s = str(raw or "").strip()
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return None
+    norm_posix = re.sub(r"/+", "/", s.replace("\\", "/"))
+    parts = norm_posix.split("/")
+    if ".." in parts or "." in parts:
+        return None
+    is_posix_abs = norm_posix.startswith("/")
+    is_win_abs = os.name == "nt" and len(norm_posix) >= 3 and norm_posix[1] == ":" and norm_posix[2] == "/"
+    if not (is_posix_abs or is_win_abs):
+        return None
+    if is_posix_abs:
+        collapsed = posixpath.normpath(norm_posix)
+        if not collapsed.startswith("/") or collapsed == "/":
+            return None
+        return collapsed
+    tail = posixpath.normpath(norm_posix[2:])
+    if not tail.startswith("/") or tail == "/":
+        return None
+    return s
+
+
+def build_allowed_log_roots(
+    *,
+    log_dir: str | None = None,
+    extra_log_roots: Sequence[str] | None = None,
+) -> list[str]:
+    """Build the canonical list of allowed Slurm log roots."""
+    roots: list[str] = []
+    clean_log_dir = _clean_absolute_log_root(log_dir)
+    if clean_log_dir:
+        roots.append(clean_log_dir)
+    roots.extend(["/scratch", "/tmp"])
+    plat_root = os.environ.get("REXP_PLATFORM_ROOT", "").strip()
+    if plat_root:
+        clean_plat = _clean_absolute_log_root(str(Path(plat_root).expanduser() / "runs"))
+        if clean_plat:
+            roots.append(clean_plat)
+    if extra_log_roots:
+        for r in extra_log_roots:
+            clean_extra = _clean_absolute_log_root(r)
+            if clean_extra:
+                roots.append(clean_extra)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            deduped.append(r)
+    return deduped
+
+
+def _check_log_path_syntax(path_str: str, *, allow_windows: bool = True) -> str | None:
+    if not path_str:
+        return None
+    raw = str(path_str)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    clean = raw.strip()
+    if not clean:
+        return None
+    if "\\" in clean:
+        if not (allow_windows and os.name == "nt"):
+            return None
+    norm_posix = re.sub(r"/+", "/", clean.replace("\\", "/"))
+    is_posix_abs = norm_posix.startswith("/")
+    is_win_abs = allow_windows and os.name == "nt" and len(norm_posix) >= 3 and norm_posix[1] == ":" and norm_posix[2] == "/"
+    if not (is_posix_abs or is_win_abs):
+        return None
+    parts = norm_posix.split("/")
+    if ".." in parts or "." in parts:
+        return None
+    if ".ssh" in {p.lower() for p in parts}:
+        return None
+    if is_posix_abs:
+        collapsed = posixpath.normpath(norm_posix)
+        if not collapsed.startswith("/") or collapsed == "/":
+            return None
+        check_posix = collapsed.lower()
+    else:
+        tail = posixpath.normpath(norm_posix[2:])
+        if not tail.startswith("/") or tail == "/":
+            return None
+        collapsed = clean
+        check_posix = tail.lower()
+    if any(check_posix.startswith(p) or check_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return None
+    return collapsed
+
+
+def _is_forbidden_resolved_path(resolved: Path) -> bool:
+    posix = resolved.as_posix().lower()
+    if len(posix) >= 3 and posix[1] == ":" and posix[2] == "/":
+        check_posix = posix[2:]
+    else:
+        check_posix = posix
+    if any(check_posix.startswith(p) or check_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return True
+    if ".ssh" in {part.lower() for part in resolved.parts}:
+        return True
+    return False
+
+
+def is_safe_local_log_path(
+    path_str: str,
+    *,
+    allowed_roots: Sequence[str],
+) -> bool:
+    """Symlink-safe local log path validator.
+
+    Rejects symlink leaf files (while allowing symlinked parent/root dirs like
+    `/scratch -> <storage_root>`), checks forbidden prefixes and `.ssh` against
+    the RESOLVED path, and requires `resolved != root_resolved` and
+    `resolved.is_relative_to(Path(r).resolve())`.
+    Never accepts an unresolved raw string prefix.
+    """
+    clean = _check_log_path_syntax(path_str, allow_windows=True)
+    if clean is None:
+        return False
+    p = Path(clean)
+    try:
+        if p.is_symlink():
+            return False
+        resolved = p.resolve()
+    except OSError:
+        return False
+    if _is_forbidden_resolved_path(resolved):
+        return False
+    for root in allowed_roots:
+        clean_root = _clean_absolute_log_root(root)
+        if not clean_root:
+            continue
+        try:
+            root_resolved = Path(clean_root).resolve()
+        except OSError:
+            continue
+        if root_resolved.parent == root_resolved:
+            continue
+        if resolved != root_resolved and resolved.is_relative_to(root_resolved):
+            return True
+    return False
+
+
+def is_safe_remote_log_path(
+    path_str: str,
+    *,
+    allowed_roots: Sequence[str],
+) -> bool:
+    """Validate a candidate remote POSIX log path before issuing SSH tail."""
+    clean = _check_log_path_syntax(path_str, allow_windows=False)
+    if clean is None or not clean.startswith("/"):
+        return False
+    norm_posix = posixpath.normpath(re.sub(r"/+", "/", clean))
+    if not norm_posix.startswith("/") or norm_posix == "/":
+        return False
+    low_posix = norm_posix.lower()
+    if any(low_posix.startswith(p) or low_posix == p.rstrip("/") for p in FORBIDDEN_LOG_PREFIXES):
+        return False
+    if ".ssh" in {p.lower() for p in norm_posix.split("/")}:
+        return False
+    for root in allowed_roots:
+        r_str = str(root or "").strip().replace("\\", "/")
+        if not r_str.startswith("/"):
+            continue
+        r_collapsed = re.sub(r"/+", "/", r_str)
+        r_parts = r_collapsed.split("/")
+        if ".." in r_parts or "." in r_parts:
+            continue
+        r_norm = posixpath.normpath(r_collapsed)
+        if not r_norm.startswith("/") or r_norm == "/":
+            continue
+        if norm_posix.startswith(r_norm + "/"):
+            return True
+    return False
+
+
+def build_safe_remote_log_tail_cmd(
+    target_path: str,
+    lines: int,
+    *,
+    allowed_roots: Sequence[str],
+    max_bytes: int = MAX_LOG_READ_BYTES,
+) -> str:
+    """Build a symlink-safe, root-confined, byte-bounded remote POSIX shell command to tail a Slurm log file.
+
+    Exits 44 on symlink, outside-root, or forbidden resolved target, 42 when missing, 0 on success.
+    """
+    posix_roots: list[str] = []
+    seen_roots: set[str] = set()
+    for root in allowed_roots:
+        r_str = str(root or "").strip().replace("\\", "/")
+        if not r_str.startswith("/"):
+            continue
+        r_collapsed = re.sub(r"/+", "/", r_str)
+        r_parts = r_collapsed.split("/")
+        if ".." in r_parts or "." in r_parts:
+            continue
+        r_norm = posixpath.normpath(r_collapsed)
+        if not r_norm.startswith("/") or r_norm == "/" or r_norm in seen_roots:
+            continue
+        seen_roots.add(r_norm)
+        posix_roots.append(r_norm)
+
+    if not posix_roots:
+        return 'echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44'
+
+    q_path = shlex.quote(target_path)
+    q_roots = " ".join(shlex.quote(r) for r in posix_roots)
+    n = max(1, min(2000, int(lines)))
+    mb = max(1, int(max_bytes))
+    return (
+        f"p={q_path}; "
+        'if [ -L "$p" ]; then echo "REXP_LOG_FORBIDDEN_SYMLINK" >&2; exit 44; fi; '
+        'if [ ! -f "$p" ]; then echo "REXP_LOG_NOT_FOUND" >&2; exit 42; fi; '
+        'rp=$(readlink -f -- "$p" 2>/dev/null || realpath -- "$p" 2>/dev/null) '
+        '|| { echo "REXP_LOG_RESOLVE_FAILED" >&2; exit 44; }; '
+        'if [ -z "$rp" ] || [ ! -f "$rp" ] || [ -L "$rp" ]; then echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44; fi; '
+        f"allowed=0; for r in {q_roots}; do "
+        'rr=$(readlink -f -- "$r" 2>/dev/null || realpath -- "$r" 2>/dev/null || true); '
+        'if [ -n "$rr" ] && [ "$rr" != "/" ]; then '
+        'rr=${rr%/}; '
+        'if [ "${rp#"$rr"/}" != "$rp" ]; then allowed=1; break; fi; '
+        'fi; done; '
+        'if [ "$allowed" -ne 1 ]; then echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44; fi; '
+        'case "$rp" in '
+        '/etc/*|/proc/*|/sys/*|/boot/*|/dev/*|/var/lib/*|*/.ssh/*) '
+        'echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44 ;; '
+        'esac; '
+        'if [ ! -r "$rp" ]; then echo "REXP_LOG_UNREADABLE" >&2; exit 43; fi; '
+        f'tail -c {mb} -- "$rp" | tail -n {n}'
+    )
+
+
+def read_local_log_tail(
+    path_str: str,
+    lines: int,
+    *,
+    max_bytes: int = MAX_LOG_READ_BYTES,
+) -> tuple[str, int, bool]:
+    """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + bounded seek."""
+    p = Path(path_str)
+    if p.is_symlink():
+        raise PermissionError(f"Refused to follow symlink log path: {path_str}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refused to read non-regular log file: {path_str}")
+        size = int(st.st_size)
+        truncated_bytes = size > max_bytes
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            if truncated_bytes:
+                f.seek(size - max_bytes)
+            raw = f.read(max_bytes)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    text = raw.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    if truncated_bytes and len(all_lines) > 1:
+        # First line may be partial after seeking mid-file; keep single-line logs intact
+        all_lines = all_lines[1:]
+    eff_lines = max(1, int(lines))
+    clipped = all_lines[-eff_lines:]
+    truncated = truncated_bytes or (len(all_lines) > len(clipped))
+    return "\n".join(clipped), len(clipped), truncated
+
+
+def parse_strict_int(value: Any, label: str, *, default: int | None = None) -> int:
+    if value is None:
+        if default is not None:
+            return default
+        raise ValueError(f"{label} is required and must be an integer")
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, not boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"-?\d+", text):
+            return int(text)
+    raise ValueError(f"{label} must be an integer, got {value!r}")
+
+
+def parse_strict_bool(value: Any, label: str = "flag", *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    raise ValueError(f"{label} must be a boolean, got {value!r}")
 
 
 def validate_gpu_index(gpu_index: int) -> int:
@@ -342,6 +743,8 @@ class SubmitJobSpec:
     time_limit: str | None = None
     enforce_nvlink: bool = False
     workdir: str | None = None
+    output_path: str | None = None
+    error_path: str | None = None
     signal_before_end: str | None = None
     user: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
@@ -382,6 +785,8 @@ class SubmitJobSpec:
         if self.enforce_nvlink and "nvlink" in self.exclude_features:
             raise ValueError("Cannot both enforce_nvlink=True and exclude feature 'nvlink'")
         self.workdir = validate_workdir(self.workdir)
+        self.output_path = validate_log_path(self.output_path, label="output_path")
+        self.error_path = validate_log_path(self.error_path, label="error_path")
         self.signal_before_end = validate_signal(self.signal_before_end)
 
         if self.user is not None and str(self.user).strip() != "":
@@ -396,16 +801,19 @@ class SubmitJobSpec:
             raise ValueError(f"command is required for job_kind={self.job_kind!r}")
         self.command = cmd
 
+        if not isinstance(self.extra_env, Mapping):
+            raise ValueError("extra_env must be an object mapping variable names to strings")
         clean_env: dict[str, str] = {}
         for k, v in (self.extra_env or {}).items():
             key = str(k).strip()
             if not _SAFE_ENV_KEY_RE.fullmatch(key):
                 raise ValueError(f"Invalid environment variable name: {k!r}")
-            if key.upper() in _FORBIDDEN_ENV_KEYS:
+            upper_key = key.upper()
+            if upper_key in _FORBIDDEN_ENV_KEYS or upper_key.startswith(_FORBIDDEN_ENV_PREFIXES):
                 raise ValueError(f"Forbidden environment variable name: {key!r}")
             val_str = str(v)
-            if "\x00" in val_str or "\n" in val_str or "\r" in val_str or "," in val_str:
-                raise ValueError(f"Invalid environment value for {key!r} (commas and control characters are forbidden)")
+            if "\x00" in val_str or "\n" in val_str or "\r" in val_str:
+                raise ValueError(f"Invalid environment value for {key!r} (control characters are forbidden)")
             clean_env[key] = val_str
         self.extra_env = clean_env
         return self
@@ -422,25 +830,50 @@ class SubmitJobSpec:
                     return raw[key]
             return default
 
+        job_kind = str(pick("job_kind", "jobKind", default="command")).strip()
+        command = str(pick("command", "cmd", default="")).strip()
+        if job_kind == "experiment" and not command:
+            project = str(pick("project", default="") or "").strip()
+            version = str(pick("version", default="v1") or "v1").strip()
+            config_file = str(pick("config", "configPath", "config_path", default="") or "").strip()
+            if project and config_file:
+                clean_proj = validate_slurm_ident(project, label="project")
+                clean_ver = validate_slurm_ident(version, label="version")
+                if (
+                    config_file.startswith("-")
+                    or ".." in config_file.split("/")
+                    or not _SAFE_CONFIG_PATH_RE.fullmatch(config_file)
+                ):
+                    raise ValueError(f"Invalid experiment config path: {config_file!r}")
+                command = f"rexp exec {shlex.quote(clean_proj)} {shlex.quote(clean_ver)} --config={shlex.quote(config_file)}"
+
+        raw_extra_env = pick("extra_env", "extraEnv", default={})
+        if raw_extra_env is None:
+            raw_extra_env = {}
+        if not isinstance(raw_extra_env, Mapping):
+            raise ValueError("extra_env must be a JSON object")
+
         spec = cls(
-            job_kind=str(pick("job_kind", "jobKind", default="command")).strip(),  # type: ignore[arg-type]
+            job_kind=job_kind,  # type: ignore[arg-type]
             name=str(pick("name", "job_name", "jobName", default="rexp-job")).strip(),
-            command=str(pick("command", "cmd", default="")),
+            command=command,
             partition=pick("partition"),
             nodelist=_to_str_list(pick("nodelist", "nodeList", "nodes")),
             exclude_nodes=_to_str_list(pick("exclude_nodes", "excludeNodes")),
             gpu_type=pick("gpu_type", "gpuType"),
-            gpu_count=int(pick("gpu_count", "gpuCount", default=0)),
+            gpu_count=parse_strict_int(pick("gpu_count", "gpuCount"), "gpu_count", default=0),
             features=_to_str_list(pick("features", "constraints")),
             exclude_features=_to_str_list(pick("exclude_features", "excludeFeatures")),
-            cpus=int(pick("cpus", "cpusPerTask", default=2)),
-            mem_mb=int(pick("mem_mb", "memMb", default=4096)),
+            cpus=parse_strict_int(pick("cpus", "cpusPerTask"), "cpus", default=2),
+            mem_mb=parse_strict_int(pick("mem_mb", "memMb"), "mem_mb", default=4096),
             time_limit=pick("time_limit", "timeLimit"),
-            enforce_nvlink=bool(pick("enforce_nvlink", "enforceNvlink", default=False)),
+            enforce_nvlink=parse_strict_bool(pick("enforce_nvlink", "enforceNvlink"), "enforce_nvlink", default=False),
             workdir=pick("workdir", "workDir"),
+            output_path=pick("output_path", "outputPath"),
+            error_path=pick("error_path", "errorPath"),
             signal_before_end=pick("signal_before_end", "signalBeforeEnd"),
             user=pick("user"),
-            extra_env=dict(pick("extra_env", "extraEnv", default={}) or {}),
+            extra_env=dict(raw_extra_env),
         )
         return spec.validate()
 
@@ -461,6 +894,8 @@ class SubmitJobSpec:
             "timeLimit": self.time_limit,
             "enforceNvlink": self.enforce_nvlink,
             "workdir": self.workdir,
+            "outputPath": self.output_path,
+            "errorPath": self.error_path,
             "signalBeforeEnd": self.signal_before_end,
             "user": self.user,
             "extraEnv": dict(self.extra_env),
@@ -480,7 +915,7 @@ class AuthContext:
     name: str
     email: str = ""
     groups: tuple[str, ...] = ()
-    role: Literal["admin", "viewer"] = "admin"
+    role: Literal["admin", "writer", "viewer"] = "admin"
     strategy: str = "none"
     authenticated: bool = True
 
@@ -539,6 +974,8 @@ def _normalize_excluded_gpus(raw_list: Any) -> list[int]:
     out: list[int] = []
     seen: set[int] = set()
     for item in raw_list:
+        if isinstance(item, bool):
+            continue
         try:
             idx = int(item)
         except (TypeError, ValueError):
@@ -571,17 +1008,24 @@ def compute_physical_to_slurm_index(
     physical_indices: Sequence[int],
     excluded_gpus: Sequence[int] = (),
     explicit_map: Mapping[Any, Any] | None = None,
+    *,
+    slurm_total_gpus: int | None = None,
 ) -> dict[int, int]:
     """Compute physical GPU index -> Slurm GRES index mapping.
 
-    Uses explicit mapping when provided; otherwise compresses non-excluded physical
+    Uses explicit mapping when provided. When `slurm_total_gpus` equals or exceeds
+    the total number of physical GPUs (e.g. a faulty GPU is still present in
+    `gres.conf` as `v100_faulty`), defaults to identity `{phys: phys}` for usable
+    GPUs instead of shifting indices. Otherwise compresses non-excluded physical
     indices in ascending order to `0..N-1` (e.g. physical `[0, 1]` with
-    `excluded=[0]` maps physical `1 -> slurm 0`).
+    `excluded=[0]` and `gres.conf` omitting GPU 0 maps physical `1 -> slurm 0`).
     """
-    excluded_set = {int(i) for i in excluded_gpus if int(i) >= 0}
+    excluded_set = {int(i) for i in excluded_gpus if not isinstance(i, bool) and int(i) >= 0}
     if explicit_map:
         resolved: dict[int, int] = {}
         for k, v in explicit_map.items():
+            if isinstance(k, bool) or isinstance(v, bool):
+                continue
             try:
                 p, s = int(k), int(v)
             except (TypeError, ValueError):
@@ -591,18 +1035,57 @@ def compute_physical_to_slurm_index(
         if resolved:
             return resolved
 
-    usable = sorted({int(i) for i in physical_indices if int(i) >= 0 and int(i) not in excluded_set})
+    all_phys = sorted({int(i) for i in physical_indices if not isinstance(i, bool) and int(i) >= 0})
+    usable = [phys for phys in all_phys if phys not in excluded_set]
     if not excluded_set:
         return {phys: phys for phys in usable}
+    if slurm_total_gpus is not None and not isinstance(slurm_total_gpus, bool):
+        total_phys_count = len(set(all_phys) | excluded_set)
+        if int(slurm_total_gpus) >= total_phys_count and total_phys_count > 0:
+            return {phys: phys for phys in usable}
     return {phys: slurm_idx for slurm_idx, phys in enumerate(usable)}
+
+
+_NORMALIZED_SECRET_KEYS: frozenset[str] = frozenset({
+    "password", "passwd", "secret", "token", "privatekey", "apikey", "xapikey",
+    "accesskey", "secretkey", "sk", "ak", "authorization", "cookie",
+    "credential", "credentials", "bearer", "sshpassword", "webtoken", "devtoken",
+})
 
 
 def _is_secret_key_name(key: str) -> bool:
     low = str(key).strip().lower()
     if low in _SECRET_KEY_TOKENS:
         return True
-    tokens = {tok.lower() for tok in _KEY_WORD_RE.findall(str(key))}
-    return bool(tokens & _SECRET_KEY_TOKENS)
+    compact = re.sub(r"[^a-z0-9]", "", low)
+    if compact in _NORMALIZED_SECRET_KEYS or compact.endswith(_SECRET_KEY_SUFFIXES):
+        return True
+    words = [tok.lower() for tok in _KEY_WORD_RE.findall(str(key))]
+    if any(w in _SECRET_KEY_TOKENS for w in words):
+        return True
+    bigrams = {f"{words[i]}_{words[i + 1]}" for i in range(len(words) - 1)}
+    return bool(bigrams & _SECRET_KEY_TOKENS)
+
+
+def _sanitize_recursive(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 16:
+        return None
+    if isinstance(value, Mapping):
+        return {
+            str(k): _sanitize_recursive(v, _depth=_depth + 1)
+            for k, v in value.items()
+            if not _is_secret_key_name(str(k))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_recursive(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, str):
+        return redact_bearer_tokens(value)
+    return value
+
+
+def sanitize_event_payload(value: Any) -> Any:
+    """Recursively strip secret keys and redact Bearer tokens from event metadata."""
+    return _sanitize_recursive(value)
 
 
 def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -704,10 +1187,5 @@ def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
     result["ssh"] = ssh_out
     raw_meta = node.get("meta")
     if isinstance(raw_meta, Mapping):
-        clean_meta = {
-            k: v
-            for k, v in raw_meta.items()
-            if not _is_secret_key_name(str(k))
-        }
-        result["meta"] = clean_meta
+        result["meta"] = _sanitize_recursive(raw_meta)
     return result

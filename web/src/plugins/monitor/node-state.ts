@@ -1,21 +1,13 @@
-import {
-  CircleDashed,
-  Moon,
-  Radio,
-  Snowflake,
-  TimerOff,
-  TriangleAlert,
-  Unplug,
-  type LucideIcon,
-} from "lucide-react";
+// Node live state + GPU view model. Pure logic (no React / icon imports): unit-tested under plain
+// Node (web/test/node-state.test.ts). Icons for each state live in ./node-status-icons.ts.
 import type { DotTone } from "../../components/ui/StatusDot";
-import { gpuRole, type GpuMask } from "../../lib/fleet";
+import { gpuRole, normalizeSlurmStates, SLURM_ALERT_STATES, SLURM_DOWN_STATES, type GpuMask } from "../../lib/fleet";
 import { formatDuration, isNodeStale, percentOf, TEMP_HOT_C, TEMP_WARM_C } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import type { GpuMetric, NodeSnapshot } from "../../types";
 
 /** True while this browser is not receiving live pushes (manual pause or auto-standby). */
-export function isStreamFrozen(ctx: AppRuntimeContext): boolean {
+export function isStreamFrozen(ctx: Pick<AppRuntimeContext, "stream">): boolean {
   const s = ctx.stream?.status;
   return s === "paused" || s === "standby";
 }
@@ -27,7 +19,8 @@ export type NodeState =
   | "stale"
   | "connecting"
   | "reconnecting"
-  | "error";
+  | "error"
+  | "slurm"; // Slurm-only host (no SSH collector configured): state comes from scontrol alone
 
 export interface NodeStatus {
   state: NodeState;
@@ -35,28 +28,66 @@ export interface NodeStatus {
   /** Optional detail line (error text, stale age). */
   detail: string;
   tone: DotTone;
-  icon: LucideIcon;
-  /** Node-level problem (collector error, reconnecting, stale). */
+  /** Node-level problem (collector error, reconnecting, stale, Slurm DOWN / DRAIN). */
   alert: boolean;
+}
+
+/** Node readings older than this (server clock) are stale. */
+export const NODE_STALE_MS = 12_000;
+/** A CPU poll can keep `updatedAt` fresh while nvidia-smi hangs: GPU readings age separately. */
+export const GPU_STALE_MS = 20_000;
+
+export interface SlurmAlert {
+  level: "down" | "drain";
+  /** Normalised states that need a human (e.g. ["IDLE", "NOT_RESPONDING"] → ["NOT_RESPONDING"]). */
+  states: string[];
+}
+
+/** Whole-node Slurm trouble: DOWN / FAIL / NOT_RESPONDING (`idle*`) → down; DRAIN* → drain. */
+export function slurmAlert(node: Pick<NodeSnapshot, "slurmState">): SlurmAlert | null {
+  const states = normalizeSlurmStates(node.slurmState);
+  const bad = states.filter((s) => SLURM_ALERT_STATES.has(s));
+  if (!bad.length) return null;
+  return { level: bad.some((s) => SLURM_DOWN_STATES.has(s)) ? "down" : "drain", states: bad };
+}
+
+function withSlurm(status: NodeStatus, s: SlurmAlert | null): NodeStatus {
+  if (!s) return status;
+  return {
+    ...status,
+    label: `Slurm ${s.states.join("+")}`,
+    detail: s.level === "down" ? "Slurm 判定节点不可用（DOWN / FAIL / 无响应），不会调度新作业" : "Slurm 已将整机撤出调度（DRAIN）",
+    tone: s.level === "down" ? "crit" : "warn",
+    alert: true,
+  };
 }
 
 /**
  * Single source of truth for a node's live state, shared by cards, list rows, filters, the
  * summary band and the drawer — so every surface tells the same story.
+ *
+ * `now` MUST be on the hub clock (`serverNow(ctx.serverOffsetMs)`): `updatedAt` is a hub stamp.
  */
 export function deriveNodeStatus(node: NodeSnapshot, now: number, streamFrozen: boolean): NodeStatus {
   const channels = Object.values(node.channels ?? {});
   const errored = channels.find((c) => c.state === "error" || c.state === "nvml-error");
+  const slurm = slurmAlert(node);
 
   if (streamFrozen) {
-    return {
-      state: "frozen",
-      label: "读数冻结",
-      detail: "采集已暂停，显示最后一次读数",
+    return { state: "frozen", label: "读数冻结", detail: "采集已暂停，显示最后一次读数", tone: "standby", alert: false };
+  }
+
+  // No collector at all and no SSH target: a host Slurm knows about but nobody polls. Never
+  // "连接中" forever — say where the state comes from, and surface Slurm's own verdict.
+  if (channels.length === 0 && !node.ssh) {
+    const base: NodeStatus = {
+      state: "slurm",
+      label: "仅 Slurm",
+      detail: "未配置 SSH 采集：状态取自 Slurm（scontrol），无逐卡遥测",
       tone: "standby",
-      icon: Snowflake,
       alert: false,
     };
+    return slurm ? { ...withSlurm(base, slurm), state: "slurm" } : base;
   }
 
   if (errored) {
@@ -65,21 +96,13 @@ export function deriveNodeStatus(node: NodeSnapshot, now: number, streamFrozen: 
       label: errored.state === "nvml-error" ? "NVML 异常" : "采集异常",
       detail: errored.error || "采集通道报告错误",
       tone: "crit",
-      icon: TriangleAlert,
       alert: true,
     };
   }
 
   if (channels.some((c) => c.state === "reconnecting")) {
     const err = channels.find((c) => c.state === "reconnecting" && c.error)?.error ?? "";
-    return {
-      state: "reconnecting",
-      label: "重连中",
-      detail: err || "SSH 连接中断，正在自动重连",
-      tone: "warn",
-      icon: Unplug,
-      alert: true,
-    };
+    return { state: "reconnecting", label: "重连中", detail: err || "SSH 连接中断，正在自动重连", tone: "warn", alert: true };
   }
 
   const connected = channels.some((c) => c.state === "connected");
@@ -89,39 +112,66 @@ export function deriveNodeStatus(node: NodeSnapshot, now: number, streamFrozen: 
       label: "待机节能",
       detail: "无人查看时已释放 SSH 采集，有人打开看板即自动唤醒",
       tone: "standby",
-      icon: Moon,
       alert: false,
     };
   }
 
   if (!connected) {
-    return {
-      state: "connecting",
-      label: "连接中",
-      detail: "正在建立采集通道…",
-      tone: "off",
-      icon: CircleDashed,
-      alert: false,
-    };
+    return { state: "connecting", label: "连接中", detail: "正在建立采集通道…", tone: "off", alert: false };
   }
 
-  if (isNodeStale(node.updatedAt, now)) {
+  if (isNodeStale(node.updatedAt, now, NODE_STALE_MS)) {
     return {
       state: "stale",
       label: "数据过期",
       detail: `已 ${formatDuration(now - node.updatedAt)} 未收到新读数`,
       tone: "warn",
-      icon: TimerOff,
       alert: true,
     };
   }
 
-  return { state: "live", label: "在线", detail: "", tone: "ok", icon: Radio, alert: false };
+  const gpuStamp = node.gpuUpdatedAt;
+  if (!node.noGpu && (node.gpus?.length ?? 0) > 0 && typeof gpuStamp === "number" && gpuStamp > 0 && isNodeStale(gpuStamp, now, GPU_STALE_MS)) {
+    return {
+      state: "stale",
+      label: "GPU 读数过期",
+      detail: `nvidia-smi 已 ${formatDuration(now - gpuStamp)} 未返回新读数（主机指标仍在更新）`,
+      tone: "warn",
+      alert: true,
+    };
+  }
+
+  return withSlurm({ state: "live", label: "在线", detail: "", tone: "ok", alert: false }, slurm);
 }
 
 /** Readings shown but not current (render muted). */
 export function isMuted(status: NodeStatus): boolean {
-  return status.state === "frozen" || status.state === "standby" || status.state === "stale";
+  return status.state === "frozen" || status.state === "standby" || status.state === "stale" || status.state === "slurm";
+}
+
+/** Two statuses render identically (lets memoised cards skip a clock tick that changed nothing). */
+export function sameStatus(a: NodeStatus, b: NodeStatus): boolean {
+  return a.state === b.state && a.label === b.label && a.detail === b.detail && a.tone === b.tone && a.alert === b.alert;
+}
+
+/**
+ * Why a node belongs under "需关注": collector trouble, Slurm DOWN / DRAIN / FAIL / NOT_RESPONDING,
+ * a critical hardware check, hot cards, rogue processes or zombie cards. Empty = nothing to do.
+ */
+export function attentionReasons(
+  node: Pick<NodeSnapshot, "health" | "slurmState">,
+  status: NodeStatus,
+  agg: Pick<NodeAgg, "hot" | "rogue" | "zombie">
+): string[] {
+  const out: string[] = [];
+  if (status.alert) out.push(status.label);
+  const s = slurmAlert(node);
+  if (s && !out.some((r) => r.startsWith("Slurm"))) out.push(`Slurm ${s.states.join("+")}`);
+  if (node.health?.status === "critical") out.push("硬件体检异常");
+  if (agg.hot > 0) out.push(`${agg.hot} 张过热`);
+  if (agg.rogue > 0) out.push(`${agg.rogue} 张野进程`);
+  if (agg.zombie > 0) out.push(`${agg.zombie} 张僵尸卡`);
+  return out;
 }
 
 /** No trustworthy reading at all (render hatched). */
@@ -189,7 +239,7 @@ export function gpuView(g: GpuMetric): GpuView {
   const faulty = role.mask === "fault";
   return {
     index: g.index,
-    model: shortGpuName(g.name),
+    model: shortGpuName(g.name) || (g.excluded ? "已屏蔽 GPU" : `GPU ${g.index}`),
     util,
     memPct,
     memUsedMiB: g.memUsedMiB,
@@ -223,28 +273,68 @@ export function gpuStateWord(v: GpuView): string {
   return LEVEL_LABEL[v.level];
 }
 
-/** GPUs sorted by index; identity colour slot = position in this list. */
-export function sortedGpus(node: NodeSnapshot): GpuMetric[] {
-  return [...node.gpus].sort((a, b) => a.index - b.index);
+/**
+ * Shielded placeholder for a statically masked card the hub did not report (older hubs drop the
+ * nvidia-smi line of an excluded GPU). Keeps the physical numbering and the fault count honest.
+ */
+export function excludedPlaceholder(index: number, reason?: string | null): GpuMetric {
+  return {
+    index,
+    uuid: "",
+    name: "",
+    util: 0,
+    memUsedMiB: 0,
+    memTotalMiB: 0,
+    powerW: null,
+    powerLimitW: null,
+    tempC: null,
+    fanPct: null,
+    clockGrMHz: null,
+    processes: [],
+    idleSince: null,
+    slurmIndex: null,
+    excluded: true,
+    excludedReason: reason || "hardware_fault",
+  };
+}
+
+/**
+ * GPUs sorted by index; identity colour slot = position in this list. Masked indices from
+ * `excludedGpus` that the hub left out are filled in as shielded placeholders (only once the host
+ * reports telemetry at all — a standby host with no readings stays an empty matrix).
+ */
+export function sortedGpus(node: Pick<NodeSnapshot, "gpus" | "excludedGpus" | "excludedGpuReasons">): GpuMetric[] {
+  const gpus = [...(node.gpus ?? [])];
+  if (gpus.length > 0 && node.excludedGpus?.length) {
+    const have = new Set(gpus.map((g) => g.index));
+    for (const i of node.excludedGpus) {
+      if (!Number.isInteger(i) || i < 0 || have.has(i)) continue;
+      have.add(i);
+      gpus.push(excludedPlaceholder(i, node.excludedGpuReasons?.[String(i)]));
+    }
+  }
+  return gpus.sort((a, b) => a.index - b.index);
 }
 
 /** "NVIDIA GeForce RTX 4090" → "RTX 4090"; "Tesla V100-SXM2-16GB" → "V100 16GB". */
 export function shortGpuName(name: string): string {
-  const s = name
+  const raw = String(name ?? "");
+  const s = raw
     .replace(/^NVIDIA\s+/i, "")
     .replace(/^GeForce\s+/i, "")
     .replace(/^Tesla\s+/i, "")
     .replace(/-(SXM\d?|PCIE)-/i, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return s || name;
+  return s || raw;
 }
 
-/** Model summary in index order: "8× RTX 3090", "2× RTX 4090 · 2× RTX 5090". */
+/** Model summary in index order: "8× RTX 3090", "2× RTX 4090 · 2× RTX 5090" (nameless placeholders skipped). */
 export function modelSummary(gpus: GpuMetric[]): string {
   const counts = new Map<string, number>();
   for (const g of gpus) {
     const m = shortGpuName(g.name);
+    if (!m) continue;
     counts.set(m, (counts.get(m) ?? 0) + 1);
   }
   return [...counts.entries()].map(([m, n]) => (n > 1 ? `${n}× ${m}` : m)).join(" · ");

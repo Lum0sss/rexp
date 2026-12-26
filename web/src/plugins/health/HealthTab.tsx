@@ -55,8 +55,42 @@ const FINDING_META: Record<
   info: { label: "提示", icon: Info, cls: "border-line bg-surface-2", iconCls: "text-ink-3" },
 };
 
-/** Throttle masks that mean "nothing is throttling" (none / GPU idle). */
-const BENIGN_THROTTLE = new Set(["", "-", "0x0", "0x0000000000000000", "0x0000000000000001", "0x1"]);
+/** Unknown status / severity from a newer hub: render as the cautious middle tier, never crash. */
+function statusMeta(status: string) {
+  return STATUS_META[status as HealthReport["status"]] ?? STATUS_META.warn;
+}
+function findingMeta(severity: string) {
+  return FINDING_META[severity as HealthFinding["severity"]] ?? FINDING_META.info;
+}
+
+/**
+ * Same rule as the hub (health_probe.py `_THROTTLE_WARN_MASK = 0xE8`): only hardware slowdown,
+ * thermal slowdown and power-brake bits warn. GPU idle (0x01), application clocks (0x02) and the
+ * everyday software power cap (0x04) are normal operation — never a yellow badge.
+ */
+export const THROTTLE_WARN_MASK = 0xe8;
+const THROTTLE_BITS: Array<[number, string]> = [
+  [0x01, "GPU 空闲"],
+  [0x02, "应用时钟设定"],
+  [0x04, "软件功耗墙"],
+  [0x08, "硬件降速"],
+  [0x10, "同步加速"],
+  [0x20, "软件温控降频"],
+  [0x40, "硬件温控降频"],
+  [0x80, "硬件功耗制动"],
+];
+
+/** Low 16 bits of an nvidia-smi `clocks_throttle_reasons.active` hex mask (null = not a hex mask). */
+export function throttleBits(hex: string | null | undefined): number | null {
+  const m = /^0x([0-9a-f]+)$/i.exec(String(hex ?? "").trim());
+  return m ? parseInt(m[1].slice(-4), 16) : null;
+}
+
+function throttleText(bits: number | null): string {
+  if (bits === null) return "无降频读数";
+  const names = THROTTLE_BITS.filter(([b]) => (bits & b) !== 0).map(([, n]) => n);
+  return names.length ? names.join(" · ") : "无降频";
+}
 
 /** PCIe link drawn as filled / total segments: degradation is visible without reading numbers. */
 function LinkGauge({
@@ -107,8 +141,8 @@ function isPowerSaving(g: HealthGpuInfo): boolean {
 }
 
 function GpuHealthRow({ g }: { g: HealthGpuInfo }) {
-  const throttle = (g.throttleHex || "").toLowerCase();
-  const throttled = !BENIGN_THROTTLE.has(throttle);
+  const bits = throttleBits(g.throttleHex);
+  const throttled = bits !== null && (bits & THROTTLE_WARN_MASK) !== 0;
   const ecc = Boolean(g.eccMode && /enabled/i.test(g.eccMode));
   const powerSaving = isPowerSaving(g);
   const reason = g.excludedReason || "hardware_fault";
@@ -174,7 +208,7 @@ function GpuHealthRow({ g }: { g: HealthGpuInfo }) {
               tone={throttled ? "warn" : "neutral"}
               icon={throttled ? TriangleAlert : CircleCheck}
               mono
-              title={throttled ? "存在降频原因标记" : "无降频"}
+              title={`${throttled ? "存在硬件 / 温控降频标记" : "无需关注"}：${throttleText(bits)}`}
             >
               {g.throttleHex || "-"}
             </Pill>
@@ -185,7 +219,7 @@ function GpuHealthRow({ g }: { g: HealthGpuInfo }) {
   );
 }
 
-export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
+export const HealthTab: React.FC<{ node: NodeSnapshot; onChecked?: () => void }> = ({ node, onChecked }) => {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localReport, setLocalReport] = useState<HealthReport | null>(null);
@@ -208,11 +242,15 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
     setRunning(false);
   }, [node.id]);
 
-  const report = localReport ?? node.health;
+  // The newer of "what I just ran" and "what the hub has": a refreshed snapshot supersedes a stale local copy.
+  const hubReport = node.health ?? null;
+  const report = localReport && (!hubReport || (localReport.checkedAt ?? 0) >= (hubReport.checkedAt ?? 0)) ? localReport : hubReport;
+  const reportGpus = report?.gpus ?? [];
+  const findings = report?.findings ?? [];
   // Mock nodes have no SSH channel but the hub synthesises a read-only report for them.
   const supported = Boolean((node.ssh || node.provider === "mock") && !node.noGpu && node.accelerator === "nvidia");
-  const masked = report ? report.gpus.filter((g) => g.excluded).length : 0;
-  const idleLinks = report ? report.gpus.filter((g) => !g.excluded && isPowerSaving(g)).length : 0;
+  const masked = reportGpus.filter((g) => g.excluded).length;
+  const idleLinks = reportGpus.filter((g) => !g.excluded && isPowerSaving(g)).length;
 
   const runCheck = async () => {
     const requestedFor = node.id;
@@ -222,6 +260,8 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
     try {
       const res = await api.runHealthCheck(requestedFor);
       if (current()) setLocalReport(res.report);
+      // The card badge and the "需关注" filter read node.health from the snapshot: refresh it now.
+      if (mountedRef.current) onChecked?.();
     } catch (err) {
       if (current()) setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -229,7 +269,7 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
     }
   };
 
-  const meta = report ? STATUS_META[report.status] : null;
+  const meta = report ? statusMeta(report.status) : null;
 
   return (
     <div className="space-y-4" data-testid="health-tab">
@@ -241,7 +281,7 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
             GPU 硬件体检
           </h3>
           <p className="mt-1 text-[12px] leading-relaxed text-ink-3">
-            只读检查 ECC、显存行重映射、页退役、PCIe 链路与降频标记，约数秒完成，不影响正在运行的任务。
+            只读检查 ECC、显存行重映射、退役页、PCIe 链路与硬件 / 温控降频标记，约数秒完成，不影响正在运行的任务。
           </p>
         </div>
         <Button
@@ -260,7 +300,7 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
       {!supported && (
         <div className="flex items-start gap-2 rounded-lg border border-line bg-surface-2 px-3.5 py-3 text-[12px] text-ink-3">
           <Info className="mt-px size-4 shrink-0 text-ink-4" />
-          该节点没有 NVIDIA 采集通道（无卡节点或模拟节点），无法执行硬件体检。
+          该节点没有可用的 NVIDIA SSH 采集通道（无卡节点、仅 Slurm 纳管的节点或非 NVIDIA 加速器），无法执行硬件体检。
         </div>
       )}
 
@@ -291,7 +331,7 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
           <div className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-3.5 py-3 text-[12.5px] text-ink", meta.box)}>
             <meta.icon className={cn("size-[18px] shrink-0", meta.iconCls)} />
             <span className="min-w-0 flex-1">
-              <span className="font-medium">{meta.label(report.findings.filter((f) => f.severity !== "info").length)}</span>
+              <span className="font-medium">{meta.label(findings.filter((f) => f.severity !== "info").length)}</span>
               {(masked > 0 || idleLinks > 0) && (
                 <span className="block text-[11.5px] text-ink-3 sm:inline">
                   {masked > 0 && <span className="sm:ml-2">{masked} 张故障屏蔽卡不参与判定</span>}
@@ -304,10 +344,10 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
             <span className="text-[11.5px] tabular-nums text-ink-3">检测于 {formatTime(report.checkedAt)}</span>
           </div>
 
-          {report.findings.length > 0 && (
+          {findings.length > 0 && (
             <ul className="space-y-1.5">
-              {report.findings.map((f, i) => {
-                const fm = FINDING_META[f.severity];
+              {findings.map((f, i) => {
+                const fm = findingMeta(f.severity);
                 return (
                   <li key={i} className={cn("flex items-start gap-2.5 rounded-lg border px-3 py-2", fm.cls)}>
                     <fm.icon className={cn("mt-0.5 size-3.5 shrink-0", fm.iconCls)} />
@@ -322,10 +362,10 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
             </ul>
           )}
 
-          {report.gpus.length > 0 && (
+          {reportGpus.length > 0 && (
             <section className="rounded-xl border border-line px-3.5">
               <ul className="divide-y divide-line">
-                {report.gpus.map((g) => (
+                {reportGpus.map((g) => (
                   <GpuHealthRow key={g.uuid || g.index} g={g} />
                 ))}
               </ul>

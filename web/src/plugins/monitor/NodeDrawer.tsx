@@ -28,24 +28,37 @@ import { HistoryChart, type ChartSeries } from "../../components/HistoryChart";
 import { MetricBar } from "../../components/MetricBar";
 import { Button } from "../../components/ui/Button";
 import { CopyButton } from "../../components/ui/CopyButton";
+import { ConfirmDialog } from "../../components/ui/Dialog";
 import { Pill } from "../../components/ui/Pill";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { StatusDot } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
 import { api, ApiError, errorText } from "../../lib/api";
+import { lockBodyScroll } from "../../lib/body-scroll-lock";
 import {
   featureKind,
   featureLabel,
   featureTitle,
   gpuRole,
   nodeZone,
+  normalizeSlurmStates,
+  SLURM_DOWN_STATES,
   slurmIndexText,
   slurmNodeName,
   sortFeatures,
   zoneLabel,
   type GpuRole,
 } from "../../lib/fleet";
-import { formatBytesGiB, formatDuration, formatMiB, formatTime, formatWatts, percentOf, TEMP_HOT_C } from "../../lib/format";
+import {
+  formatBytesGiB,
+  formatDuration,
+  formatMiB,
+  formatTime,
+  formatWatts,
+  percentOf,
+  serverNow,
+  TEMP_HOT_C,
+} from "../../lib/format";
 import {
   downsample,
   HISTORY_RANGES,
@@ -58,6 +71,7 @@ import {
 import { press, spring } from "../../lib/motion";
 import { gpuColor, MEASURE } from "../../lib/palette";
 import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
+import { useCoarseClock, usePageVisible } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
 import { GpuTank } from "./GpuMatrix";
@@ -77,6 +91,7 @@ import {
   type GpuView,
   type NodeStatus,
 } from "./node-state";
+import { NODE_STATE_ICON } from "./node-status-icons";
 
 interface NodeDrawerProps {
   node: NodeSnapshot;
@@ -97,16 +112,13 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
     [extraTabs]
   );
   const [activeTab, setActiveTab] = useState<string>("overview");
-  const [now, setNow] = useState(() => Date.now());
+  // Coarse hub-clock "now" (stops while the tab is hidden): `updatedAt` / `idleSince` are hub stamps.
+  const browserNow = useCoarseClock(5000);
+  const now = serverNow(ctx.serverOffsetMs, browserNow);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   const frozen = isStreamFrozen(ctx);
   const status = deriveNodeStatus(node, now, frozen);
-
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 5000);
-    return () => window.clearInterval(t);
-  }, []);
 
   // ── Escape to close, body scroll lock, focus management (mount-only; SSE ticks must not re-run it) ──
   const onCloseRef = useRef(onClose);
@@ -116,8 +128,9 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
 
   useEffect(() => {
     const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Shared ref-counted lock: closing the drawer with a ConfirmDialog still open must not leave
+    // <body> stuck at overflow:hidden.
+    const unlockScroll = lockBodyScroll();
     closeRef.current?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -128,7 +141,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
+      unlockScroll();
       prevFocus?.focus({ preventScroll: true });
     };
   }, []);
@@ -317,16 +330,18 @@ function DrawerHeader({
 function NodeTags({ node }: { node: NodeSnapshot }) {
   const zone = nodeZone(node);
   const features = sortFeatures((node.features ?? []).filter((f) => featureKind(f) !== "zone"));
-  const slurmState = (node.slurmState ?? []).map((s) => s.toUpperCase());
-  const slurmBad = slurmState.some((s) => s === "DOWN" || s === "FAIL" || s === "NOT_RESPONDING");
-  const slurmPartial = slurmState.some((s) => s === "DRAIN" || s === "DRAINING" || s === "DEGRADED");
-  const tags = node.tags.filter((t) => !features.includes(t));
+  // `idle*` → IDLE + NOT_RESPONDING, `MIXED+DRAIN` → MIXED, DRAIN: flags stripped, never shown raw.
+  const slurmState = normalizeSlurmStates(node.slurmState);
+  const slurmBad = slurmState.some((s) => SLURM_DOWN_STATES.has(s));
+  const slurmPartial = slurmState.some((s) => s === "DRAIN" || s === "DRAINING" || s === "DRAINED" || s === "DEGRADED");
+  const tags = (node.tags ?? []).filter((t) => !features.includes(t));
   return (
     <div className="mt-2.5 flex flex-wrap items-center gap-1" data-testid="drawer-tags">
       <Pill icon={MapPin} title={`调度区域：${zoneLabel(zone)}`}>
         {zoneLabel(zone)}
       </Pill>
-      {node.slurmNode !== undefined || slurmState.length > 0 ? (
+      {/* The hub sends `slurmNode: null` for nodes Slurm does not manage: no badge for those. */}
+      {Boolean(node.slurmNode) || slurmState.length > 0 ? (
         <Pill
           icon={Workflow}
           tone={slurmBad ? "crit" : slurmPartial ? "warn" : "neutral"}
@@ -369,14 +384,14 @@ function schedulerRunning(plugins: PluginStatuses | null): boolean {
   return (plugins.schedulers ?? []).some((p) => p.enabled && (p.status === "running" || p.status === "active"));
 }
 
-/** Live Slurm queue, fetched while the drawer is open (job report progress for the owner line). */
+/**
+ * Live Slurm queue, fetched while the drawer is open (job report progress for the owner line).
+ * `enabled` is false while collection is paused or the tab is hidden — no polling behind a frozen view.
+ */
 function useJobIndex(enabled: boolean): Map<string, SlurmJob> {
   const [jobs, setJobs] = useState<Map<string, SlurmJob>>(() => new Map());
   useEffect(() => {
-    if (!enabled) {
-      setJobs((prev) => (prev.size ? new Map() : prev));
-      return;
-    }
+    if (!enabled) return; // keep the last index on screen; resume polling when enabled again
     let alive = true;
     let timer: number | undefined;
     const stop = () => {
@@ -438,8 +453,10 @@ function OverviewPanel({
 }) {
   const gpus = sortedGpus(node);
   const agg = nodeAgg(gpus);
-  const jobs = useJobIndex(schedulerRunning(ctx.plugins));
+  const visible = usePageVisible();
+  const jobs = useJobIndex(schedulerRunning(ctx.plugins) && !frozen && visible);
   const isAdmin = ctx.user?.role === "admin";
+  const StatusIcon = status.state === "live" && status.alert ? TriangleAlert : NODE_STATE_ICON[status.state];
   const allProcesses = gpus.flatMap((g, pos) =>
     (g.processes ?? []).map((p) => ({ ...p, gpuIndex: g.index, slot: pos, gpuTotalMiB: g.memTotalMiB }))
   );
@@ -455,7 +472,7 @@ function OverviewPanel({
             status.tone === "crit" ? "border-crit/30 bg-crit/[0.05]" : "border-warn/30 bg-warn/[0.05]"
           )}
         >
-          <status.icon className={cn("mt-px size-4 shrink-0", TONE_TEXT[status.tone])} />
+          <StatusIcon className={cn("mt-px size-4 shrink-0", TONE_TEXT[status.tone])} />
           <div className="min-w-0">
             <div className={cn("font-medium", TONE_TEXT[status.tone])}>{status.label}</div>
             <div className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{status.detail}</div>
@@ -804,7 +821,8 @@ function OwnerLine({
 
 /**
  * In-place scheduling control. Exclude / resume are non-destructive, so they apply immediately and
- * the toast carries the inverse action as "撤销". Fault-masked cards cannot be resumed from here.
+ * the toast carries the inverse action as "撤销". A static host-config mask can never be resumed
+ * from here; a `hardware_fault:` drain can — by an admin, after an explicit confirmation (force).
  */
 function ScheduleAction({
   g,
@@ -820,24 +838,106 @@ function ScheduleAction({
   isAdmin: boolean;
 }) {
   const [busy, setBusy] = useState(false);
+  const [confirmForce, setConfirmForce] = useState(false);
+  // The toast's "撤销" can fire after the drawer closed: never set state on an unmounted row.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const target = slurmNodeName(node);
   const where = `${node.name} · GPU ${g.index}`;
+  const refreshSnapshot = ctx.refreshSnapshot;
 
-  if (role.mask === "fault" || role.staticMask) {
+  const run = async (action: "drain" | "resume", undo: boolean, force = false) => {
+    if (mountedRef.current) setBusy(true);
+    try {
+      const res =
+        action === "drain"
+          ? await api.drainGpu(target, g.index, { reason: "web_ui", kind: "manual", indexSpace: "physical" })
+          : await api.resumeGpu(target, g.index, { indexSpace: "physical", ...(force ? { force: true } : {}) });
+      if (res.ok === false) throw new Error(res.message || (action === "drain" ? "排除失败" : "恢复失败"));
+      const inverse = action === "drain" ? "resume" : "drain";
+      toast.push({
+        tone: "ok",
+        text: undo ? `已撤销 · ${where}` : action === "drain" ? `已排除 ${where}` : force ? `已强制恢复 ${where}` : `已恢复调度 ${where}`,
+        detail: undo
+          ? undefined
+          : action === "drain"
+            ? "Slurm 不再向这张卡派发新作业；运行中的作业不受影响"
+            : force
+              ? "hardware_fault 标记已清除，这张卡重新进入 Slurm 可分配池"
+              : "这张卡重新进入 Slurm 可分配池",
+        // A forced resume of a fault drain has no automatic inverse (re-marking a fault is a decision).
+        action: undo || force ? undefined : { label: "撤销", run: () => void run(inverse, true) },
+      });
+      if (mountedRef.current) setConfirmForce(false);
+      await refreshSnapshot();
+    } catch (err) {
+      toast.push({
+        tone: "crit",
+        text: `${action === "drain" ? "排除" : force ? "强制恢复" : "恢复"} ${where} 失败`,
+        detail: errorText(err),
+      });
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  if (role.staticMask) {
     return (
       <Button
         size="xs"
         variant="secondary"
         icon={Lock}
         disabled
-        title={
-          role.staticMask
-            ? "主机配置中已屏蔽此卡（excludedGpus），需在「插件与节点」中修改后才会重新纳管"
-            : "hardware_fault 屏蔽不会被自动恢复；修复硬件后在「插件与节点」中取消屏蔽"
-        }
+        title="主机配置中已屏蔽此卡（excludedGpus），需在「插件与节点」中修改后才会重新纳管"
       >
         不可自动恢复
       </Button>
+    );
+  }
+
+  if (role.mask === "fault") {
+    if (!isAdmin) {
+      return (
+        <Button size="xs" variant="secondary" icon={Lock} disabled title="hardware_fault 屏蔽不会被自动恢复；需管理员确认后强制恢复">
+          不可自动恢复
+        </Button>
+      );
+    }
+    return (
+      <>
+        <Button
+          size="xs"
+          variant="secondary"
+          icon={Lock}
+          iconClassName={busy ? "opacity-40" : undefined}
+          disabled={busy}
+          onClick={() => setConfirmForce(true)}
+          title="hardware_fault 屏蔽不会被自动恢复；确认硬件已修复后可强制恢复调度"
+        >
+          不可自动恢复 · 强制恢复
+        </Button>
+        <ConfirmDialog
+          open={confirmForce}
+          title={`强制恢复 ${where}？`}
+          consequence={
+            <>
+              这张卡被标记为 <b className="font-medium text-ink">hardware_fault</b>
+              {role.reasonText ? <span className="font-mono text-[11.5px]">（{role.reasonText}）</span> : null}。强制恢复后 Slurm
+              会立即向它派发作业；若硬件仍有故障，作业可能崩溃或产出错误结果。
+            </>
+          }
+          confirmLabel="强制恢复"
+          requireText={`GPU ${g.index}`}
+          busy={busy}
+          onConfirm={() => void run("resume", false, true)}
+          onClose={() => setConfirmForce(false)}
+        />
+      </>
     );
   }
 
@@ -846,37 +946,6 @@ function ScheduleAction({
   }
 
   const drained = role.mask === "manual" || role.drainKind === "external";
-
-  const run = async (action: "drain" | "resume", undo: boolean) => {
-    setBusy(true);
-    try {
-      const res =
-        action === "drain"
-          ? await api.drainGpu(target, g.index, { reason: "web_ui", kind: "manual", indexSpace: "physical" })
-          : await api.resumeGpu(target, g.index, { indexSpace: "physical" });
-      if (res.ok === false) throw new Error(res.message || (action === "drain" ? "排除失败" : "恢复失败"));
-      const inverse = action === "drain" ? "resume" : "drain";
-      toast.push({
-        tone: "ok",
-        text: undo ? `已撤销 · ${where}` : action === "drain" ? `已排除 ${where}` : `已恢复调度 ${where}`,
-        detail: undo
-          ? undefined
-          : action === "drain"
-            ? "Slurm 不再向这张卡派发新作业；运行中的作业不受影响"
-            : "这张卡重新进入 Slurm 可分配池",
-        action: undo ? undefined : { label: "撤销", run: () => void run(inverse, true) },
-      });
-      await ctx.refreshSnapshot();
-    } catch (err) {
-      toast.push({
-        tone: "crit",
-        text: `${action === "drain" ? "排除" : "恢复"} ${where} 失败`,
-        detail: errorText(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return drained ? (
     <Button
@@ -933,7 +1002,23 @@ interface HistoryWindow {
 }
 
 function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntimeContext; frozen: boolean }) {
-  const gpus = sortedGpus(node);
+  // Masked cards have no readings worth charting; keep each card's identity colour (its position
+  // in the full physical list, as in the overview) so a line still matches its row.
+  const gpuSig = sortedGpus(node)
+    .map((g) => `${g.index}:${g.excluded ? 1 : 0}:${g.drained ? 1 : 0}:${g.drainReason ?? ""}`)
+    .join(",");
+  const gpus = useMemo(
+    () =>
+      sortedGpus(node)
+        .map((g, slot) => ({ g, slot }))
+        .filter(({ g }) => {
+          const r = gpuRole(g);
+          return r.mask !== "fault" && !r.staticMask;
+        }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- rebuilt only when the card set / masks change
+    [gpuSig]
+  );
+  const offsetMs = ctx.serverOffsetMs;
   const [mode, setMode] = useState<ViewMode>("live");
   const [range, setRange] = useState<HistoryRange>("1h");
   const [livePoints, setLivePoints] = useState<HistoryPoint[]>(() => node.sparkline);
@@ -942,17 +1027,21 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyNonce, setHistoryNonce] = useState(0);
+  const [seedError, setSeedError] = useState<string | null>(null);
 
   // Seed once from the 15 min ring buffer (only when this tab is opened), then merge every SSE tick.
   useEffect(() => {
     let alive = true;
     setSeeded(false);
+    setSeedError(null);
     api
       .getNodeHistory(node.id, "15m")
       .then((res) => {
-        if (alive) setLivePoints((prev) => mergeHistory(res.points, prev, LIVE_WINDOW_MS));
+        if (alive) setLivePoints((prev) => mergeHistory(res.points ?? [], prev, LIVE_WINDOW_MS));
       })
-      .catch(() => {})
+      .catch((err: unknown) => {
+        if (alive) setSeedError(errorText(err));
+      })
       .finally(() => {
         if (alive) setSeeded(true);
       });
@@ -962,7 +1051,7 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
   }, [node.id]);
 
   useEffect(() => {
-    setLivePoints((prev) => mergeHistory(prev, node.sparkline, LIVE_WINDOW_MS));
+    setLivePoints((prev) => mergeHistory(prev, node.sparkline ?? [], LIVE_WINDOW_MS));
   }, [node.sparkline]);
 
   // Look-back: fetched once per range; the window stays frozen until "刷新窗口".
@@ -977,7 +1066,9 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
     api
       .getNodeHistory(node.id, range)
       .then((res) => {
-        if (alive) setHistoryWin({ nodeId: node.id, range, points: downsample(res.points, MAX_CHART_POINTS), fetchedAt: Date.now() });
+        // fetchedAt on the hub clock: the window's right edge must line up with the hub's point stamps.
+        if (alive)
+          setHistoryWin({ nodeId: node.id, range, points: downsample(res.points ?? [], MAX_CHART_POINTS), fetchedAt: serverNow(offsetMs) });
       })
       .catch((err: unknown) => {
         if (alive) setHistoryError(err instanceof Error ? err.message : String(err));
@@ -988,28 +1079,31 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
     return () => {
       alive = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- offsetMs is read at fetch time only
   }, [mode, range, node.id, historyNonce]);
 
   const points = mode === "live" ? livePoints : (historyWin?.points ?? []);
   const timestamps = useMemo(() => points.map((p) => p.ts), [points]);
-  const liveEnd = livePoints[livePoints.length - 1]?.ts ?? node.updatedAt ?? Date.now();
+  // `||`, not `??`: a 0 stamp (no reading yet) must fall through to the next candidate.
+  const liveEnd = livePoints[livePoints.length - 1]?.ts || node.updatedAt || serverNow(offsetMs);
+  const nowHub = serverNow(offsetMs);
   const domain: [number, number] =
     mode === "live"
       ? [liveEnd - LIVE_WINDOW_MS, liveEnd]
       : historyWin
         ? [historyWin.fetchedAt - RANGE_MS[historyWin.range], historyWin.fetchedAt]
-        : [Date.now() - RANGE_MS[range], Date.now()];
+        : [nowHub - RANGE_MS[range], nowHub];
   const endLabel = mode === "live" ? (frozen ? `${formatTime(liveEnd)} 冻结` : "现在") : formatTime(domain[1]);
 
   const charts = useMemo(() => {
     const gpuSeries = (pick: (g: HistoryPoint["gpus"][number]) => number | null, unit: string): ChartSeries[] =>
-      gpus.map((g, pos) => ({
+      gpus.map(({ g, slot }) => ({
         id: `${unit}-${g.index}`,
         label: `GPU${g.index}`,
-        color: gpuColor(pos),
+        color: gpuColor(slot),
         unit,
         values: points.map((p) => {
-          const row = p.gpus.find((x) => x.index === g.index);
+          const row = (p.gpus ?? []).find((x) => x.index === g.index);
           return row ? pick(row) : null;
         }),
       }));
@@ -1025,7 +1119,11 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
     };
   }, [gpus, points]);
 
-  const hasPower = gpus.some((g) => g.powerW !== null);
+  // Current readings (the memoised list above only carries index + colour slot).
+  // Only the charted cards count (hardware_fault drains and static masks are filtered out above),
+  // read live: the memoised `g` objects only refresh when the card set changes.
+  const chartedIdx = new Set(gpus.map(({ g }) => g.index));
+  const hasPower = (node.gpus ?? []).some((g) => chartedIdx.has(g.index) && g.powerW !== null);
   const chartLoading = mode === "history" ? historyLoading : !seeded && livePoints.length < 2;
   const emptyText = chartLoading ? "正在加载…" : mode === "history" ? "该时间范围内暂无数据（待机期间不记录）" : undefined;
   const common = { timestamps, domain, endLabel, loading: chartLoading, emptyText };
@@ -1090,6 +1188,16 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
         </div>
       ) : (
         frozen && <FrozenBanner ctx={ctx} at={liveEnd} />
+      )}
+
+      {seedError && mode === "live" && (
+        <div
+          data-testid="trends-seed-error"
+          className="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn/[0.05] px-3 py-2 text-[12px] text-ink-2"
+        >
+          <TriangleAlert className="mt-px size-3.5 shrink-0 text-warn" />
+          <span className="min-w-0 break-words">最近 15 分钟历史读取失败（{seedError}），图表只显示打开后收到的实时推送。</span>
+        </div>
       )}
 
       {historyError && mode === "history" && (

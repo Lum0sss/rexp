@@ -1,12 +1,22 @@
 import React, { useId, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, Cpu, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
-import { CAPABILITY_FEATURES, featureLabel, featureTitle, sortFeatures, ZONES } from "../../lib/fleet";
+import {
+  ACCELERATOR_CHOICES,
+  acceleratorCollected,
+  acceleratorLabel,
+  CAPABILITY_FEATURES,
+  featureLabel,
+  featureTitle,
+  sortFeatures,
+  ZONES,
+} from "../../lib/fleet";
 import { collapse, spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { StaticHostConfig, ZoneId } from "../../types";
+import { jumpHostError, maskReasonsPayload, SSH_ALIAS_RE, SSH_USER_RE, validPort, validSshHost } from "./host-form";
 
 /** Matches the backend default group for static-ssh hosts. */
 export const DEFAULT_GROUP = "局域网 / ET";
@@ -31,16 +41,38 @@ interface FormState {
   slurmNode: string;
   features: string[];
   excludedGpus: number[];
-  /** Preserved as-is: the backend derives it from excludedGpus when empty. */
+  /** Why each masked card is out, keyed by physical index (`hardware_fault[:detail]`). */
+  excludedGpuReasons: Record<string, string>;
+  /**
+   * Preserved while the mask is unchanged; reset to `{}` as soon as excludedGpus changes, so the hub
+   * re-derives the physical → Slurm GRES index map instead of keeping one built for the old mask.
+   */
   physicalToSlurmIndex: Record<string, number>;
 }
 
 const FEATURE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/;
 const SUGGESTED_FEATURES = [...CAPABILITY_FEATURES, "vram16g", "vram24g", "vram32g", "vram48g", "vram80g"];
-const GPU_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7];
+/** At least one 8-GPU board is offered; more appear for bigger nodes (hub caps indices at 128). */
+const MIN_GPU_SLOTS = 8;
+const MAX_GPU_INDEX = 128;
+const REASON_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const REASON_SUGGESTIONS = [
+  "hardware_fault",
+  "hardware_fault:ecc",
+  "hardware_fault:xid",
+  "hardware_fault:pcie",
+  "hardware_fault:thermal",
+  "hardware_fault:fan",
+];
 
 function asZone(z: string | undefined): ZoneId {
   return z === "zone-b" || z === "cloud" ? z : "zone-a";
+}
+
+function sameIndexSet(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  const sb = new Set(b);
+  return a.every((x) => sb.has(x));
 }
 
 function toForm(h: StaticHostConfig | null): FormState {
@@ -55,7 +87,8 @@ function toForm(h: StaticHostConfig | null): FormState {
     user: h?.user || "root",
     jumpHost: h?.jumpHost ?? "",
     os: h?.os ?? "linux",
-    accelerator: h?.accelerator ?? "nvidia",
+    // The hub reads an empty accelerator as NVIDIA: show (and save) it as such.
+    accelerator: h?.accelerator || "nvidia",
     gpuFilter: h?.gpuFilter ?? "",
     tags: (h?.tags ?? []).join(", "),
     note: h?.note ?? "",
@@ -64,12 +97,16 @@ function toForm(h: StaticHostConfig | null): FormState {
     slurmNode: h?.slurmNode && h.slurmNode !== h.id ? h.slurmNode : "",
     features: (h?.features ?? []).filter((f) => !f.startsWith("zone-")),
     excludedGpus: [...(h?.excludedGpus ?? [])].sort((a, b) => a - b),
+    excludedGpuReasons: { ...(h?.excludedGpuReasons ?? {}) },
     physicalToSlurmIndex: { ...(h?.physicalToSlurmIndex ?? {}) },
   };
 }
 
 export function toPayload(f: FormState): Partial<StaticHostConfig> {
   const id = f.id.trim();
+  const excluded = [...f.excludedGpus].sort((a, b) => a - b);
+  // Every masked card gets a reason; a cleared field resets to hardware_fault on the hub.
+  const reasons = maskReasonsPayload(excluded, f.excludedGpuReasons);
   return {
     id,
     name: f.name.trim() || id,
@@ -92,7 +129,8 @@ export function toPayload(f: FormState): Partial<StaticHostConfig> {
     zone: f.zone,
     slurmNode: f.slurmNode.trim() || id,
     features: sortFeatures(f.features),
-    excludedGpus: [...f.excludedGpus].sort((a, b) => a - b),
+    excludedGpus: excluded,
+    excludedGpuReasons: reasons,
     physicalToSlurmIndex: f.physicalToSlurmIndex,
   };
 }
@@ -105,6 +143,22 @@ function validate(f: FormState): string | null {
   if (!id) return "请填写节点 ID";
   if (!HOST_ID_RE.test(id)) return "节点 ID 须以字母或数字开头，仅允许字母、数字、点、横线和下划线，最长 80 个字符";
   if (!f.local && !f.alias.trim() && !f.host.trim()) return "SSH 别名或主机地址至少填写一项（或改用本机直采）";
+  if (!f.local) {
+    const alias = f.alias.trim();
+    if (alias) {
+      if (alias.startsWith("-") || !SSH_ALIAS_RE.test(alias)) return "SSH 别名须以字母或数字开头，仅允许字母、数字、点、横线和下划线";
+    } else {
+      if (!validSshHost(f.host.trim())) return "主机地址须为主机名、IPv4 或 IPv6 地址，不能包含空格、@ 或以 - 开头";
+      if (!validPort(f.port.trim())) return "SSH 端口须在 1–65535 之间";
+      const user = f.user.trim();
+      if (user && (user.startsWith("-") || !SSH_USER_RE.test(user))) return "SSH 用户名仅允许字母、数字、点、横线和下划线";
+    }
+    const jump = f.jumpHost.trim();
+    if (jump) {
+      const jumpErr = jumpHostError(jump);
+      if (jumpErr) return jumpErr;
+    }
+  }
   if (f.slurmNode.trim() && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(f.slurmNode.trim())) {
     return "Slurm 节点名仅允许字母、数字、点、横线和下划线，且以字母或数字开头";
   }
@@ -114,6 +168,10 @@ function validate(f: FormState): string | null {
     } catch {
       return "GPU 型号过滤不是有效的正则表达式";
     }
+  }
+  for (const i of f.excludedGpus) {
+    const r = (f.excludedGpuReasons[String(i)] ?? "").trim();
+    if (r && !REASON_RE.test(r)) return `GPU ${i} 的屏蔽原因仅允许字母、数字及 _ . : -，最长 64 个字符`;
   }
   return null;
 }
@@ -188,7 +246,25 @@ const MODE_OPTIONS: SegmentedOption<"ssh" | "local">[] = [
   { value: "local", label: "本机直采", icon: Laptop },
 ];
 
-const ZONE_OPTIONS: SegmentedOption<ZoneId>[] = ZONES.map((z) => ({ value: z.id, label: `${z.label} · ${z.tier}`, title: z.title }));
+/**
+ * static-ssh hosts live in Zone A / B; "云端" is for cloud-provider instances and is only offered
+ * when a legacy host config already carries it (so opening the editor never silently rewrites it).
+ * Below `sm` the tier suffix is dropped so three segments still fit a 390px dialog.
+ */
+function zoneOptions(current: ZoneId): SegmentedOption<ZoneId>[] {
+  return ZONES.filter((z) => z.id !== "cloud" || current === "cloud").map((z) => ({
+    value: z.id,
+    label: (
+      <>
+        <span className="sm:hidden">{z.label}</span>
+        <span className="hidden sm:inline">
+          {z.label} · {z.tier}
+        </span>
+      </>
+    ),
+    title: z.id === "cloud" ? `${z.title}（static-ssh 主机建议改为 Zone A / B）` : `${z.label} · ${z.tier}：${z.title}`,
+  }));
+}
 
 const OS_OPTIONS: SegmentedOption<StaticHostConfig["os"]>[] = [
   { value: "linux", label: "Linux", icon: Server },
@@ -204,9 +280,11 @@ interface HostEditorProps {
   onCancel: () => void;
   /** Id for the heading, so a surrounding dialog can reference it via aria-labelledby. */
   titleId?: string;
+  /** GPUs the live node reports (max physical index + 1): the mask board offers at least this many slots. */
+  gpuSlots?: number;
 }
 
-export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, titleId }) => {
+export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, titleId, gpuSlots }) => {
   const [form, setForm] = useState<FormState>(() => toForm(initial));
   const [touched, setTouched] = useState(false);
   const set = (patch: Partial<FormState>) => setForm((f) => ({ ...f, ...patch }));
@@ -218,15 +296,12 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
   const idChanged = editing && trimmedId !== "" && trimmedId !== originalId;
   const overwrites = !editing && existingIds.includes(trimmedId);
 
-  const acceleratorOptions = useMemo(() => {
-    const base: SegmentedOption<StaticHostConfig["accelerator"]>[] = [
-      { value: "nvidia", label: "NVIDIA" },
-      { value: "none", label: "无卡", icon: Cpu, title: "仅采集 CPU / 内存" },
-      { value: "rocm", label: "ROCm", title: "预留，暂未实现采集" },
-    ];
-    if (form.accelerator === "dcu") base.push({ value: "dcu", label: "DCU", title: "预留，暂未实现采集" });
-    return base;
-  }, [form.accelerator]);
+  // Five-plus vendor kinds never fit a half-width segmented control at 390 px: a native select.
+  // Legacy kinds (`rocm`, …) are only listed when the host already carries them.
+  const acceleratorOptions = useMemo<ReadonlyArray<StaticHostConfig["accelerator"]>>(
+    () => (ACCELERATOR_CHOICES.includes(form.accelerator) ? ACCELERATOR_CHOICES : [...ACCELERATOR_CHOICES, form.accelerator]),
+    [form.accelerator]
+  );
 
   return (
     <form
@@ -387,16 +462,32 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             options={OS_OPTIONS}
           />
         </ChoiceField>
-        <ChoiceField label="加速卡">
-          <Segmented<StaticHostConfig["accelerator"]>
-            id="host-accel"
-            ariaLabel="加速卡类型"
-            value={form.accelerator}
-            onChange={(v) => set({ accelerator: v })}
-            stretch
-            options={acceleratorOptions}
-          />
-        </ChoiceField>
+        <Field
+          label="加速卡"
+          hint={
+            acceleratorCollected(form.accelerator) ? undefined : (
+              <span className="text-warn">预留：暂未实现该加速卡的 GPU 采集，仅采集 CPU / 内存</span>
+            )
+          }
+        >
+          <span className="relative block">
+            <select
+              value={form.accelerator}
+              onChange={(e) => set({ accelerator: e.target.value as StaticHostConfig["accelerator"] })}
+              aria-label="加速卡类型"
+              data-testid="host-accelerator"
+              className={cn(INPUT, "cursor-pointer appearance-none pr-8")}
+            >
+              {acceleratorOptions.map((a) => (
+                <option key={a} value={a}>
+                  {acceleratorLabel(a)}
+                  {ACCELERATOR_CHOICES.includes(a) ? "" : "（当前配置）"}
+                </option>
+              ))}
+            </select>
+            <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-3" />
+          </span>
+        </Field>
         <Field label="GPU 型号过滤（可选）" hint="按型号名正则匹配，留空采集全部 GPU">
           <input
             value={form.gpuFilter}
@@ -414,7 +505,12 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
         </Field>
       </div>
 
-      <SchedulingSection form={form} set={set} />
+      <SchedulingSection
+        form={form}
+        set={set}
+        gpuSlots={gpuSlots ?? 0}
+        maskChanged={!sameIndexSet(form.excludedGpus, initial?.excludedGpus ?? [])}
+      />
 
       <div className="flex items-center gap-3 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
         <Switch checked={form.enabled} onChange={(v) => set({ enabled: v })} label="启用采集" />
@@ -459,17 +555,44 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
  * Zone, Slurm node name, capability tags (`--constraint` features) and fault-masked GPUs. Tags and
  * masks are chips — the same vocabulary as the dashboard and the jobs picker.
  */
-function SchedulingSection({ form, set }: { form: FormState; set: (patch: Partial<FormState>) => void }) {
+function SchedulingSection({
+  form,
+  set,
+  gpuSlots,
+  maskChanged,
+}: {
+  form: FormState;
+  set: (patch: Partial<FormState>) => void;
+  gpuSlots: number;
+  maskChanged: boolean;
+}) {
   const [extra, setExtra] = useState("");
+  const [extraSlots, setExtraSlots] = useState(0);
+  const reasonListId = useId();
   const extraClean = extra.trim().toLowerCase();
   const extraInvalid = extraClean !== "" && !FEATURE_RE.test(extraClean);
   const options = sortFeatures([...SUGGESTED_FEATURES, ...form.features]);
-  const slots = [...new Set([...GPU_SLOTS, ...form.excludedGpus])].sort((a, b) => a - b);
+  const zoneOpts = useMemo(() => zoneOptions(form.zone), [form.zone]);
+  const maxMasked = form.excludedGpus.length ? Math.max(...form.excludedGpus) + 1 : 0;
+  const slotCount = Math.min(MAX_GPU_INDEX + 1, Math.max(MIN_GPU_SLOTS, gpuSlots, maxMasked) + extraSlots);
+  const slots = Array.from({ length: slotCount }, (_, i) => i);
+  const masked = [...form.excludedGpus].sort((a, b) => a - b);
 
   const toggleFeature = (f: string) =>
     set({ features: form.features.includes(f) ? form.features.filter((x) => x !== f) : [...form.features, f] });
-  const toggleGpu = (i: number) =>
-    set({ excludedGpus: form.excludedGpus.includes(i) ? form.excludedGpus.filter((x) => x !== i) : [...form.excludedGpus, i] });
+  // A new mask invalidates the stored physical → Slurm index map: send {} and let the hub re-derive it.
+  const toggleGpu = (i: number) => {
+    const on = form.excludedGpus.includes(i);
+    const reasons = { ...form.excludedGpuReasons };
+    if (on) delete reasons[String(i)];
+    set({
+      excludedGpus: on ? form.excludedGpus.filter((x) => x !== i) : [...form.excludedGpus, i],
+      excludedGpuReasons: reasons,
+      physicalToSlurmIndex: {},
+    });
+  };
+  const setReason = (i: number, value: string) =>
+    set({ excludedGpuReasons: { ...form.excludedGpuReasons, [String(i)]: value } });
   const addExtra = () => {
     if (!extraClean || extraInvalid) return;
     if (!form.features.includes(extraClean)) set({ features: [...form.features, extraClean] });
@@ -485,7 +608,7 @@ function SchedulingSection({ form, set }: { form: FormState; set: (patch: Partia
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
         <ChoiceField label="区域">
-          <Segmented<ZoneId> id="host-zone" ariaLabel="调度区域" value={form.zone} onChange={(v) => set({ zone: v })} stretch options={ZONE_OPTIONS} />
+          <Segmented<ZoneId> id="host-zone" ariaLabel="调度区域" value={form.zone} onChange={(v) => set({ zone: v })} stretch options={zoneOpts} />
         </ChoiceField>
         <Field label="Slurm 节点名" hint="留空 = 与节点 ID 相同">
           <input
@@ -551,12 +674,19 @@ function SchedulingSection({ form, set }: { form: FormState; set: (patch: Partia
       <ChoiceField
         label="故障屏蔽的 GPU"
         hint={
-          form.excludedGpus.length
-            ? `物理序号 ${form.excludedGpus.join(", ")} 不参与调度、空闲统计与告警，不会被自动恢复`
-            : "按 nvidia-smi 物理序号点选坏卡；被屏蔽的卡在看板上显示为红色斜纹"
+          <>
+            {masked.length
+              ? `物理序号 ${masked.join(", ")} 不参与调度、空闲统计与告警，不会被自动恢复`
+              : "按 nvidia-smi 物理序号点选坏卡；被屏蔽的卡在看板上显示为红色斜纹"}
+            {maskChanged && (
+              <span className="mt-0.5 block text-warn" data-testid="mask-remap-note">
+                屏蔽列表已变更：保存后 Hub 将按新列表重新推导 Slurm GRES 序号映射
+              </span>
+            )}
+          </>
         }
       >
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap gap-1.5" data-testid="gpu-mask-slots">
           {slots.map((i) => {
             const on = form.excludedGpus.includes(i);
             return (
@@ -576,7 +706,42 @@ function SchedulingSection({ form, set }: { form: FormState; set: (patch: Partia
               </button>
             );
           })}
+          {slotCount <= MAX_GPU_INDEX && (
+            <button
+              type="button"
+              onClick={() => setExtraSlots((n) => n + 1)}
+              aria-label="增加一个 GPU 槽位"
+              title="节点超过当前槽位数时，增加一个 GPU 序号"
+              className="grid h-9 w-8 place-items-center rounded-md border border-dashed border-line-strong text-ink-3 hover:text-ink-2"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          )}
         </div>
+        {masked.length > 0 && (
+          <div className="mt-2.5 space-y-1.5" data-testid="gpu-mask-reasons">
+            {masked.map((i) => (
+              <label key={i} className="flex min-w-0 items-center gap-2">
+                <span className="w-12 shrink-0 text-[11.5px] font-medium tabular-nums text-crit">GPU {i}</span>
+                <input
+                  value={form.excludedGpuReasons[String(i)] ?? ""}
+                  onChange={(e) => setReason(i, e.target.value)}
+                  placeholder="hardware_fault"
+                  list={reasonListId}
+                  aria-label={`GPU ${i} 屏蔽原因`}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className={cn(INPUT, "h-8 font-mono text-[11.5px]")}
+                />
+              </label>
+            ))}
+            <datalist id={reasonListId}>
+              {REASON_SUGGESTIONS.map((r) => (
+                <option key={r} value={r} />
+              ))}
+            </datalist>
+          </div>
+        )}
       </ChoiceField>
     </div>
   );

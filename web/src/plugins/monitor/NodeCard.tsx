@@ -20,7 +20,17 @@ import { PluginSlot, type AppRuntimeContext, type NodeSlotProps } from "../../li
 import { cn } from "../../lib/utils";
 import type { NodeSnapshot } from "../../types";
 import { GpuMatrix } from "./GpuMatrix";
-import { gpuView, isMuted, isOffline, modelSummary, nodeAgg, sortedGpus, type NodeAgg, type NodeStatus } from "./node-state";
+import {
+  gpuView,
+  isMuted,
+  isOffline,
+  modelSummary,
+  nodeAgg,
+  sameStatus,
+  sortedGpus,
+  type NodeAgg,
+  type NodeStatus,
+} from "./node-state";
 
 export const TONE_TEXT: Record<DotTone, string> = {
   ok: "text-ok",
@@ -30,7 +40,7 @@ export const TONE_TEXT: Record<DotTone, string> = {
   off: "text-ink-3",
 };
 
-interface NodeCardProps {
+export interface NodeItemProps {
   node: NodeSnapshot;
   status: NodeStatus;
   ctx: AppRuntimeContext;
@@ -40,11 +50,26 @@ interface NodeCardProps {
 }
 
 /**
+ * Memo equality for node cards / rows: a clock tick that recomputes an identical status, a fresh
+ * stagger style object or a filter change elsewhere must not re-render (and re-layout) a card.
+ */
+export function sameNodeItemProps(a: NodeItemProps, b: NodeItemProps): boolean {
+  return (
+    a.node === b.node &&
+    sameStatus(a.status, b.status) &&
+    a.ctx === b.ctx &&
+    a.onSelect === b.onSelect &&
+    a.className === b.className &&
+    a.style?.animationDelay === b.style?.animationDelay
+  );
+}
+
+/**
  * Compact, equal-height node card. Every card has the same five bands whatever the GPU count:
  *   name + availability · model summary · GPU matrix (72 px) · temp / power / host CPU & memory.
  * Fine detail (clocks, fans, PIDs, curves, health, SSH) lives in the hover peek and the drawer.
  */
-export function NodeCard({ node, status, ctx, onSelect, className, style }: NodeCardProps) {
+export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, className, style }: NodeItemProps) {
   const gpus = sortedGpus(node);
   const views = gpus.map(gpuView);
   const agg = nodeAgg(gpus);
@@ -88,8 +113,12 @@ export function NodeCard({ node, status, ctx, onSelect, className, style }: Node
           <span className="truncate">{node.name}</span>
           <ChevronRight className="size-3.5 shrink-0 -translate-x-1 text-ink-4 opacity-0 transition-[opacity,transform] duration-150 group-hover:translate-x-0 group-hover:opacity-100" />
         </button>
-        {status.state !== "live" && (
-          <span className={cn("shrink-0 text-[11px] font-medium", TONE_TEXT[status.tone])} title={status.detail}>
+        {(status.state !== "live" || status.alert) && (
+          <span
+            data-testid="node-state-label"
+            className={cn("min-w-0 shrink truncate text-[11px] font-medium", TONE_TEXT[status.tone])}
+            title={status.detail}
+          >
             {status.label}
           </span>
         )}
@@ -135,7 +164,7 @@ export function NodeCard({ node, status, ctx, onSelect, className, style }: Node
       <CardVitals node={node} agg={agg} muted={muted} />
     </article>
   );
-}
+}, sameNodeItemProps);
 
 /**
  * "2/8 空闲" — the answer to "can I start a job here?". Hollow green square mirrors the idle tank.
@@ -276,6 +305,10 @@ function MatrixPlaceholder({ node, status }: { node: NodeSnapshot; status: NodeS
   } else if (status.state === "standby" || status.state === "frozen") {
     icon = Moon;
     text = "待机中 · 恢复采集后自动刷新 GPU 读数";
+  } else if (status.state === "slurm") {
+    icon = Server;
+    text = status.alert ? `${status.label} · 未配置 SSH 遥测` : "仅 Slurm 纳管 · 未配置 SSH 遥测，无逐卡读数";
+    tone = status.tone === "crit" ? "crit" : "plain";
   }
   const Icon = icon;
   return (

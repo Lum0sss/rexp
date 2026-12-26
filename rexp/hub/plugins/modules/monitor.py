@@ -5,6 +5,10 @@ from typing import Any
 
 from rexp.hub.kernel.host import RouteError
 
+_RECENT_RANGES = {"15m": 450, "30m": 900, "1h": 1800}
+_ROLLUP_RANGES = {"6h": 6.0, "24h": 24.0, "7d": 168.0}
+_VALID_RANGES = (*_RECENT_RANGES.keys(), *_ROLLUP_RANGES.keys())
+
 
 class MonitorModulePlugin:
     id = "monitor"
@@ -23,22 +27,26 @@ class MonitorModulePlugin:
             node_id = req["params"]["id"]
             if not ctx.store.get_node(node_id):
                 raise RouteError(404, f"Node not found: {node_id}")
-            range_str = str(req["query"].get("range") or "30m")
-            if range_str in ("15m", "30m", "1h"):
-                limit = {"15m": 450, "30m": 900, "1h": 1800}[range_str]
+            range_str = str(req["query"].get("range") or "30m").strip()
+            if range_str in _RECENT_RANGES:
                 return {
                     "nodeId": node_id,
                     "range": range_str,
                     "resolution": "2s",
-                    "points": ctx.store.get_recent_history(node_id, limit),
+                    "points": ctx.store.get_recent_history(node_id, _RECENT_RANGES[range_str]),
                 }
-            hours = {"6h": 6.0, "24h": 24.0, "7d": 168.0}.get(range_str, 24.0)
-            return {
-                "nodeId": node_id,
-                "range": range_str,
-                "resolution": "1m",
-                "points": ctx.store.get_rolled_up_history(node_id, hours),
-            }
+            if range_str in _ROLLUP_RANGES:
+                return {
+                    "nodeId": node_id,
+                    "range": range_str,
+                    "resolution": "1m",
+                    "points": ctx.store.get_rolled_up_history(node_id, _ROLLUP_RANGES[range_str]),
+                }
+            raise RouteError(
+                400,
+                f"Invalid history range {range_str!r}; expected one of {', '.join(_VALID_RANGES)}",
+                code="INVALID_RANGE",
+            )
 
         def get_events(req: dict[str, Any]) -> dict[str, Any]:
             raw_limit = req["query"].get("limit", "50")

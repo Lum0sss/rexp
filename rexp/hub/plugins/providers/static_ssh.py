@@ -26,30 +26,44 @@ class StaticSshProvider:
 
     def __init__(self) -> None:
         self._registered_ids: set[str] = set()
+        self._ctx: Any = None
 
-    def _build_ssh_descriptor(self, h: Mapping[str, Any]) -> dict[str, Any]:
+    def _build_ssh_descriptor(self, h: Mapping[str, Any]) -> dict[str, Any] | None:
         if isinstance(h.get("ssh"), Mapping):
-            return dict(h["ssh"])
+            out = dict(h["ssh"])
+            if h.get("commandHint") and not out.get("commandHint"):
+                out["commandHint"] = str(h["commandHint"])
+            return out
         if h.get("local"):
             return {
                 "local": True,
                 "commandHint": h.get("commandHint") or (f"ssh {h['alias']}" if h.get("alias") else "local"),
             }
-        if h.get("alias"):
+        alias = str(h.get("alias") or "").strip()
+        if alias:
             out: dict[str, Any] = {
-                "alias": str(h["alias"]),
-                "commandHint": f"ssh {h['alias']}",
+                "alias": alias,
+                "commandHint": str(h.get("commandHint") or f"ssh {alias}"),
             }
             if h.get("jumpHost"):
                 out["jumpHost"] = str(h["jumpHost"])
             if h.get("configFile"):
                 out["configFile"] = str(h["configFile"])
+            if h.get("keyFile"):
+                out["keyFile"] = str(h["keyFile"])
             return out
+        host = str(h.get("host") or "").strip()
+        if not host:
+            return None
+        port = int(h.get("port") or 22)
+        user = str(h.get("user") or "root").strip() or "root"
         out = {
-            "host": str(h.get("host") or ""),
-            "port": int(h.get("port") or 22),
-            "user": str(h.get("user") or "root"),
+            "host": host,
+            "port": port,
+            "user": user,
         }
+        if h.get("commandHint"):
+            out["commandHint"] = str(h["commandHint"])
         if h.get("keyFile"):
             out["keyFile"] = str(h["keyFile"])
         if h.get("jumpHost"):
@@ -59,6 +73,7 @@ class StaticSshProvider:
         return out
 
     def _sync(self, ctx: Any) -> None:
+        self._ctx = ctx
         cfg = ctx.get_plugin_config() or {}
         hosts = cfg.get("hosts") if isinstance(cfg.get("hosts"), list) else []
         next_ids: set[str] = set()
@@ -76,6 +91,7 @@ class StaticSshProvider:
 
             tags = list(h.get("tags") or [])
             region = str(h.get("region") or ("ET Mesh" if "ET" in tags else "LAN"))
+            no_gpu = bool(h.get("noGpu") or h.get("no_gpu") or h.get("accelerator") == "none")
             ctx.upsert_node(
                 {
                     "id": node_id,
@@ -87,7 +103,7 @@ class StaticSshProvider:
                     "status": "running",
                     "os": str(h.get("os") or "linux"),
                     "accelerator": str(h.get("accelerator") or "nvidia"),
-                    "noGpu": bool(h.get("noGpu") or h.get("accelerator") == "none"),
+                    "noGpu": no_gpu,
                     "protected": True,
                     "ssh": self._build_ssh_descriptor(h),
                     "gpuFilter": h.get("gpuFilter"),
@@ -115,4 +131,11 @@ class StaticSshProvider:
         self._sync(ctx)
 
     def stop(self) -> None:
+        ctx = self._ctx
+        for old_id in list(self._registered_ids):
+            if ctx is not None:
+                try:
+                    ctx.remove_node(old_id)
+                except Exception:
+                    pass
         self._registered_ids.clear()

@@ -48,9 +48,9 @@ const FEATURE_TITLES: Record<string, string> = {
   pcie5: "PCIe 5.0",
 };
 
-/** "rtx4080s" → "RTX 4080S", "v100" → "V100", "a100" → "A100". */
+/** "rtx4080s" → "RTX 4080S", "v100" → "V100", "a100_80g" → "A100 80G". */
 export function gpuTypeLabel(t: string): string {
-  const s = t.trim();
+  const s = t.trim().replace(/_+/g, " ");
   const m = /^(rtx|gtx|tesla)?\s*([a-z]*\d+[a-z]*)$/i.exec(s);
   if (!m) return s.toUpperCase();
   const prefix = m[1] ? `${m[1].toUpperCase()} ` : "";
@@ -58,19 +58,147 @@ export function gpuTypeLabel(t: string): string {
 }
 
 /**
- * Slurm GRES type key for an nvidia-smi name, matching the lab's naming convention:
- * "NVIDIA GeForce RTX 4080 SUPER" → "rtx4080s", "Tesla V100-SXM2-16GB" → "v100".
+ * Slurm GRES type key for an nvidia-smi name (or a GRES type), matching the lab's convention:
+ * "NVIDIA GeForce RTX 4080 SUPER" → "rtx4080s", "Tesla V100-SXM2-16GB" → "v100",
+ * "NVIDIA H100 80GB HBM3" → "h100", "a100_80g" → "a100". Memory size and packaging (SXM / PCIe /
+ * NVL / HBM) are dropped; a model whose name ends in "G" without a separator ("A10G") is kept.
  */
 export function gpuTypeKey(name: string): string {
-  return name
-    .replace(/^NVIDIA\s+/i, "")
-    .replace(/^GeForce\s+/i, "")
-    .replace(/^Tesla\s+/i, "")
-    .replace(/-(SXM\d?|PCIE)(-\d+GB)?/i, "")
-    .replace(/\s+\d+\s*GB$/i, "")
-    .replace(/\bSUPER\b/i, "s")
+  return ` ${name} `
+    .replace(/\b(?:NVIDIA|GeForce|Tesla|Quadro)\b/gi, " ")
+    .replace(/[-_\s](?:SXM\d*|PCIe|NVL|NVLink)(?![A-Za-z0-9])/gi, " ")
+    .replace(/[-_\s]\d{1,3}\s*G(?:i?B)?(?![A-Za-z0-9])/gi, " ")
+    .replace(/\bHBM\d*e?\b/gi, " ")
+    .replace(/\bSUPER\b/gi, "s")
     .replace(/[^A-Za-z0-9]/g, "")
     .toLowerCase();
+}
+
+/**
+ * A GRES type that names broken hardware (`v100_faulty`, `a100-broken`, `gpu_disabled`, `bad`):
+ * kept in gres.conf only so the physical numbering lines up — never offered, never counted.
+ */
+export function isFaultyGpuType(t: string): boolean {
+  return /(?:^|[_-])(faulty?|broken|disabled|bad)$/i.test(t.trim());
+}
+
+/** Slurm state flag suffixes (`*` not responding, `~` powered off, `#` powering up, `$` maintenance, …). */
+const SLURM_FLAG_SUFFIX = /[*+~#$@^!%-]+$/;
+
+/**
+ * Normalise Slurm node states from any source (scontrol JSON arrays, sinfo `idle*`, `MIXED+DRAIN`):
+ * upper-case base tokens with flag suffixes stripped; a trailing `*` adds `NOT_RESPONDING`.
+ */
+export function normalizeSlurmStates(states: ReadonlyArray<string> | string | null | undefined): string[] {
+  const raw = Array.isArray(states) ? states : typeof states === "string" ? [states] : [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    const s = String(entry ?? "").trim();
+    if (!s) continue;
+    const suffix = SLURM_FLAG_SUFFIX.exec(s)?.[0] ?? "";
+    if (suffix.includes("*")) out.push("NOT_RESPONDING");
+    for (const tok of s.slice(0, s.length - suffix.length).split("+")) {
+      const t = tok.trim().toUpperCase();
+      if (t) out.push(t === "NOT RESPONDING" ? "NOT_RESPONDING" : t);
+    }
+  }
+  return [...new Set(out)];
+}
+
+/** Node states that need a human (whole-node drain, down, failing, not responding). */
+export const SLURM_ALERT_STATES = new Set([
+  "DOWN",
+  "FAIL",
+  "FAILING",
+  "NOT_RESPONDING",
+  "INVALID",
+  "DRAIN",
+  "DRAINING",
+  "DRAINED",
+]);
+/** Hard failures (crit tone) as opposed to an operator drain (warn tone). */
+export const SLURM_DOWN_STATES = new Set(["DOWN", "FAIL", "FAILING", "NOT_RESPONDING", "INVALID"]);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-GPU-type capabilities (heterogeneous nodes)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Tags that belong to a card model rather than to the machine (precision + VRAM tier). */
+export function isPerTypeFeature(f: string): boolean {
+  const k = f.toLowerCase();
+  return k === "fp16" || k === "bf16" || k === "fp8" || k === "fp4" || k === "fp64" || /^vram\d+g$/.test(k);
+}
+
+/** Same table the hub ships as `capabilities.gpuTypeFeatures` (used when an older hub omits it). */
+const KNOWN_TYPE_FEATURES: Record<string, string[]> = {
+  v100: ["fp16", "vram32g"],
+  rtx2080ti: ["fp16", "vram22g"],
+  rtx3090: ["fp16", "bf16", "vram24g"],
+  rtx4070s: ["fp16", "bf16", "fp8", "vram12g"],
+  rtx4080s: ["fp16", "bf16", "fp8", "vram32g"],
+  rtx4090: ["fp16", "bf16", "fp8", "vram24g"],
+  rtx5090: ["fp16", "bf16", "fp8", "fp4", "vram32g"],
+  a100: ["fp16", "bf16", "vram80g"],
+  h100: ["fp16", "bf16", "fp8", "vram80g"],
+};
+
+/** Precision by architecture when a model is not in the table (no VRAM claim: it varies by SKU). */
+function archFeatures(key: string): string[] | null {
+  const k = key.replace(/^(rtx|gtx)/, "");
+  if (/^(50\d\d|b\d00|gb\d00)/.test(k)) return ["fp16", "bf16", "fp8", "fp4"]; // Blackwell
+  if (/^(40\d\d|l40|l4$|l4[a-z]|h\d00|h800|h20$)/.test(k)) return ["fp16", "bf16", "fp8"]; // Ada / Hopper
+  if (/^(30\d\d|a\d{1,4}$|a\d{1,4}[a-z])/.test(k)) return ["fp16", "bf16"]; // Ampere (A100, A10G, A6000, 3090…)
+  if (/^(20\d\d|t4$|v100|titanv|titanrtx)/.test(k)) return ["fp16"]; // Turing / Volta
+  return null;
+}
+
+/** Same separator-delimited memory token `gpuTypeKey` drops: "a100_40g" / "V100-SXM2-16GB" / "H100 80GB". */
+const MEM_SUFFIX_RE = /[-_\s](\d{1,3})\s*G(?:i?B)?(?![A-Za-z0-9])/i;
+const VRAM_TAG_RE = /^vram(\d+)g$/;
+
+/** Card memory in GB named by a GRES type / model name, or null when it names none ("a100", "A10G"). */
+function memSuffixOf(name: string): number | null {
+  const m = MEM_SUFFIX_RE.exec(` ${name} `);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Whether a table entry may describe a card with `mem` GB: an entry that names (or, via its
+ * `vramNNg` tag, implies) a different memory size is another SKU — `a100` (80G) is not `a100_40g`.
+ */
+function memCompatible(mem: number | null, entryName: string, feats: readonly string[]): boolean {
+  if (mem === null) return true;
+  const tag = feats.map((f) => VRAM_TAG_RE.exec(f)).find(Boolean);
+  const other = memSuffixOf(entryName) ?? (tag ? Number(tag[1]) : null);
+  return other === null || other === mem;
+}
+
+/**
+ * Capability tags of one GRES type: the hub's table first (exact name, then the normalised
+ * lower-case / `_` spelling, then the same model key with a compatible memory size), then the
+ * built-in table, then an architecture guess. A memory suffix on `type` always wins over a
+ * mismatching table entry's VRAM tag. `null` = unknown model — callers must then trust the
+ * node-level features.
+ */
+export function gpuTypeFeatures(type: string, table?: Record<string, string[]> | null): string[] | null {
+  const lower = type.trim().toLowerCase().replace(/-/g, "_");
+  const direct = table?.[type] ?? table?.[lower];
+  if (Array.isArray(direct)) return direct.map((f) => f.toLowerCase());
+  const key = gpuTypeKey(type);
+  const mem = memSuffixOf(type);
+  if (table) {
+    for (const [t, feats] of Object.entries(table)) {
+      if (!Array.isArray(feats) || gpuTypeKey(t) !== key) continue;
+      const lowered = feats.map((f) => f.toLowerCase());
+      if (memCompatible(mem, t, lowered)) return lowered;
+    }
+  }
+  const known = KNOWN_TYPE_FEATURES[key];
+  if (known && memCompatible(mem, key, known)) return known;
+  // Same model, other memory SKU: keep the precision tags, take the VRAM tier from the suffix.
+  const precision = known ? known.filter((f) => !VRAM_TAG_RE.test(f)) : archFeatures(key);
+  if (!precision) return null;
+  return mem !== null ? [...precision, `vram${mem}g`] : precision;
 }
 
 export function featureLabel(f: string): string {
@@ -112,8 +240,76 @@ export function sortFeatures(features: string[]): string[] {
   return [...new Set(features)].sort((a, b) => order(a) - order(b) || a.localeCompare(b));
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Accelerator kinds (same set the hub accepts: nodes_admin._VALID_ACCELERATORS)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type AcceleratorKind = NodeSnapshot["accelerator"];
+
+/**
+ * Kinds offered in the host editor. `rocm` (legacy spelling of `amd`) and `dcu` (Hygon) are
+ * accepted by the hub too, but only offered when a host is already configured with them.
+ */
+export const ACCELERATOR_CHOICES: ReadonlyArray<AcceleratorKind> = ["nvidia", "none", "amd", "ascend", "musa"];
+
+const ACCELERATOR_LABELS: Record<string, string> = {
+  nvidia: "NVIDIA",
+  none: "无卡",
+  amd: "AMD / ROCm",
+  rocm: "ROCm",
+  ascend: "华为昇腾 Ascend",
+  musa: "摩尔线程 MUSA",
+  dcu: "海光 DCU",
+};
+
+/** Display label of an accelerator kind; the hub reads an empty value as its default, NVIDIA. */
+export function acceleratorLabel(a: string | null | undefined): string {
+  const k = String(a ?? "").trim().toLowerCase() || "nvidia";
+  return ACCELERATOR_LABELS[k] ?? `未知（${k}）`;
+}
+
+/** Only NVIDIA GPUs are collected today; the other GPU kinds are accepted but report CPU / memory only. */
+export function acceleratorCollected(a: string | null | undefined): boolean {
+  const k = String(a ?? "").trim().toLowerCase() || "nvidia";
+  return k === "nvidia" || k === "none";
+}
+
 export function slurmNodeName(node: Pick<NodeSnapshot, "slurmNode" | "id">): string {
   return node.slurmNode || node.id;
+}
+
+/**
+ * Slurm GRES index → physical (nvidia-smi) index for one node. Evidence in order: the hub's
+ * per-GPU `slurmIndex` (telemetry), the configured `physicalToSlurmIndex`, then — standby, no
+ * telemetry — the static mask: a masked card has no GRES entry, so Slurm #k is the k-th unmasked
+ * physical card. Without any evidence the numbering is the identity.
+ */
+export function slurmToPhysical(
+  node: Pick<NodeSnapshot, "gpus" | "physicalToSlurmIndex" | "excludedGpus">
+): (slurm: number) => number {
+  const inv = new Map<number, number>();
+  for (const g of node.gpus ?? []) {
+    if (typeof g.slurmIndex === "number") inv.set(g.slurmIndex, g.index);
+  }
+  if (inv.size === 0) {
+    for (const [phys, s] of Object.entries(node.physicalToSlurmIndex ?? {})) {
+      const p = Number(phys);
+      const si = Number(s);
+      if (Number.isInteger(p) && Number.isInteger(si)) inv.set(si, p);
+    }
+  }
+  if (inv.size > 0) return (s) => inv.get(s) ?? s;
+  const masked = new Set((node.excludedGpus ?? []).filter((i) => Number.isInteger(i) && i >= 0));
+  if (masked.size === 0) return (s) => s;
+  return (s) => {
+    let k = -1;
+    for (let p = 0; p < 256; p++) {
+      if (masked.has(p)) continue;
+      k += 1;
+      if (k === s) return p;
+    }
+    return s;
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,75 +1,77 @@
 """Server-Sent Events (SSE) Hub with 1.5s coalescing, 20s heartbeats, and viewer tracking.
 
 Features:
-- Coalesces high-frequency GPU/CPU telemetry updates at 1.5s intervals
-- Sends initial `snapshot` + `plugins` frames immediately on connect
-- Emits `: ping\n\n` every 20s for proxy keepalive (`X-Accel-Buffering: no`)
-- Feeds live viewer count directly into `PluginHost` / `OnDemandController` so 0 viewers
-  automatically puts SSH collectors into standby!
+- Coalesces high-frequency GPU/CPU/Slurm telemetry updates at 1.5s intervals
+- Sends initial `snapshot` + `plugins` frames immediately on connect (before joining broadcast set)
+- Emits named `event: ping\\ndata: {"ts":...}\\n\\n` every 20s for proxy keepalive (`X-Accel-Buffering: no`)
+- Feeds live viewer count directly into `PluginHost` / `OnDemandController` without re-entrant deadlocks
 """
 from __future__ import annotations
 
+from collections import deque
 import json
-import queue
+import math
 import threading
+import time
 from typing import Any, Iterator
 
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.store import TelemetryStore
 
-_CLOSE_SENTINEL = object()
-
 SSE_RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("Content-Type", "text/event-stream; charset=utf-8"),
     ("Cache-Control", "no-cache, no-transform"),
-    ("Connection", "keep-alive"),
+    ("Connection", "close"),
     ("X-Accel-Buffering", "no"),
 )
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None
+        return value
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
 def format_sse_frame(event_name: str, data: Any) -> bytes:
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    safe_data = _sanitize_json_value(data)
+    payload = json.dumps(safe_data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8")
 
 
+def format_sse_ping(ts_ms: int | None = None) -> bytes:
+    now = int(ts_ms if ts_ms is not None else time.time() * 1000)
+    return f'event: ping\ndata: {{"ts":{now}}}\n\n'.encode("utf-8")
+
+
 class SseClient:
-    """Thread-safe outbound frame queue for one connected SSE browser/client."""
+    """Thread-safe bounded outbound frame queue backed by deque(maxlen) + Condition."""
 
     def __init__(self, hub: "SseHub", max_queue: int = 64) -> None:
         self._hub = hub
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=max_queue)
+        self._cond = threading.Condition()
+        self._deque: deque[bytes] = deque(maxlen=max(1, int(max_queue)))
         self._closed = False
 
     def push(self, frame: bytes) -> bool:
-        if self._closed:
-            return False
-        try:
-            self._queue.put_nowait(frame)
-            return True
-        except queue.Full:
-            # Drop oldest frame to keep client caught up without blocking producer threads
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._queue.put_nowait(frame)
-                return True
-            except queue.Full:
+        with self._cond:
+            if self._closed:
                 return False
+            self._deque.append(frame)
+            self._cond.notify()
+            return True
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._queue.put_nowait(_CLOSE_SENTINEL)
-        except queue.Full:
-            try:
-                self._queue.get_nowait()
-                self._queue.put_nowait(_CLOSE_SENTINEL)
-            except Exception:
-                pass
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._cond.notify_all()
 
     def get_frame(self, timeout: float = 0.25) -> tuple[bool, bytes | None]:
         """Wait up to `timeout` seconds for the next frame.
@@ -79,24 +81,27 @@ class SseClient:
         - `(True, None)` on timeout with no frame pending.
         - `(True, frame)` when a frame is ready.
         """
-        if self._closed:
-            return False, None
-        try:
-            item = self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return not self._closed, None
-        if item is _CLOSE_SENTINEL:
-            return False, None
-        return True, item
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while not self._deque and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return True, None
+                self._cond.wait(timeout=remaining)
+            if self._closed:
+                return False, None
+            if self._deque:
+                return True, self._deque.popleft()
+            return True, None
 
     def iter_frames(self, *, heartbeat_s: float = 20.0) -> Iterator[bytes]:
         try:
-            while not self._closed:
+            while True:
                 alive, frame = self.get_frame(timeout=heartbeat_s)
                 if not alive:
                     break
                 if frame is None:
-                    yield b": ping\n\n"
+                    yield format_sse_ping()
                 else:
                     yield frame
         finally:
@@ -122,22 +127,23 @@ class SseHub:
         self.heartbeat_s = max(0.2, heartbeat_ms / 1000.0)
 
         self._lock = threading.RLock()
-        self._viewer_lock = threading.Lock()
         self._clients: set[SseClient] = set()
         self._dirty = False
         self._flush_timer: threading.Timer | None = None
         self._closed = False
+        self._syncing = False
+        self._viewer_sync_needed = False
 
         self._unsubs = [
             event_bus.on("telemetry:gpu", lambda _: self._schedule_snapshot()),
             event_bus.on("telemetry:cpu", lambda _: self._schedule_snapshot()),
             event_bus.on("telemetry:processes", lambda _: self._schedule_snapshot()),
             event_bus.on("telemetry:channel", lambda _: self._schedule_snapshot()),
-            event_bus.on("node:upsert", lambda _: self.broadcast_snapshot()),
-            event_bus.on("node:remove", lambda _: self.broadcast_snapshot()),
-            event_bus.on("health:update", lambda _: self.broadcast_snapshot()),
-            event_bus.on("monitoring:changed", lambda _: self.broadcast_snapshot()),
-            event_bus.on("slurm:update", lambda _: self.broadcast_snapshot()),
+            event_bus.on("node:upsert", lambda _: self._schedule_snapshot()),
+            event_bus.on("node:remove", lambda _: self._schedule_snapshot()),
+            event_bus.on("health:update", lambda _: self._schedule_snapshot()),
+            event_bus.on("monitoring:changed", lambda _: self._schedule_snapshot()),
+            event_bus.on("slurm:update", lambda _: self._schedule_snapshot()),
             event_bus.on("plugin:status", lambda statuses: self.broadcast("plugins", statuses)),
             event_bus.on("event:logged", lambda entry: self.broadcast("event", entry)),
         ]
@@ -148,15 +154,28 @@ class SseHub:
             return len(self._clients)
 
     def _sync_viewer_count(self) -> None:
-        """Serialize viewer count notifications using live client count to prevent race reversals."""
+        """Serialize viewer count notifications without holding locks across callbacks."""
         if self.plugin_host is None:
             return
-        with self._viewer_lock:
+        with self._lock:
+            self._viewer_sync_needed = True
+            if self._syncing:
+                return
+            self._syncing = True
+        try:
+            while True:
+                with self._lock:
+                    if not self._viewer_sync_needed or self._closed:
+                        self._viewer_sync_needed = False
+                        self._syncing = False
+                        return
+                    self._viewer_sync_needed = False
+                    live_count = len(self._clients)
+                self.plugin_host.set_viewer_count(live_count)
+        except Exception:
             with self._lock:
-                if self._closed:
-                    return
-                live_count = len(self._clients)
-            self.plugin_host.set_viewer_count(live_count)
+                self._syncing = False
+            raise
 
     def subscribe(self) -> SseClient:
         client = SseClient(self)
@@ -164,12 +183,18 @@ class SseHub:
             if self._closed:
                 client.close()
                 return client
-            self._clients.add(client)
+        # Push initial snapshot + plugins BEFORE adding to `_clients` so they are
+        # guaranteed to be delivered first and never interleaved with broadcasts.
         try:
-            self._sync_viewer_count()
             client.push(format_sse_frame("snapshot", self.store.build_snapshot()))
             if self.plugin_host is not None:
                 client.push(format_sse_frame("plugins", self.plugin_host.get_plugin_statuses()))
+            with self._lock:
+                if self._closed:
+                    client.close()
+                    return client
+                self._clients.add(client)
+            self._sync_viewer_count()
         except Exception:
             self.unsubscribe(client)
             raise

@@ -111,7 +111,7 @@ export interface HealthGpuInfo {
   pstate?: string | null;
   /** Link trained down because the card idles in P8 — expected, not a fault. */
   pciePowerSaving?: boolean;
-  pcieStatus?: "optimal" | "idle_power_saving" | "degraded";
+  pcieStatus?: "optimal" | "idle_power_saving" | "degraded" | "excluded";
   excluded?: boolean;
   excludedReason?: string | null;
 }
@@ -140,6 +140,12 @@ export interface HistoryPoint {
   }>;
 }
 
+/**
+ * Accelerator kind, same set the hub accepts (`nodes_admin._VALID_ACCELERATORS`). `amd` is the
+ * current spelling for AMD / ROCm (`rocm` is legacy); `dcu` is Hygon.
+ */
+export type AcceleratorType = "nvidia" | "amd" | "rocm" | "ascend" | "musa" | "dcu" | "none";
+
 /** One drained GRES entry, indexed in Slurm index space. */
 export interface SlurmDrainedGpu {
   index: number;
@@ -157,7 +163,7 @@ export interface NodeSnapshot {
   region: string;
   status: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "dcu" | "rocm" | "none";
+  accelerator: AcceleratorType;
   noGpu: boolean;
   protected: boolean;
   ssh: {
@@ -183,14 +189,22 @@ export interface NodeSnapshot {
   zone?: ZoneId | string;
   /** Hardware capability tags shared with Slurm `--constraint` (fp16, bf16, fp8, nvlink, vram32g…). */
   features?: string[];
-  slurmNode?: string;
+  /** Slurm node name; null / absent = the node is not managed by Slurm. */
+  slurmNode?: string | null;
   slurmState?: string[];
   drainedGpus?: SlurmDrainedGpu[];
   excludedGpus?: number[];
   excludedGpuReasons?: Record<string, string>;
   physicalToSlurmIndex?: Record<string, number>;
   gpuOwners?: Record<string, GpuOwner>;
+  /** Server ms of the last nvidia-smi reading (a CPU poll must not mask a hung GPU collector). */
+  gpuUpdatedAt?: number;
+  /** Server ms of the last GPU process poll. */
+  processesUpdatedAt?: number;
 }
+
+/** Alias used by the remediation contracts (`MonitorNode` == one snapshot node). */
+export type MonitorNode = NodeSnapshot;
 
 export interface ClusterSummary {
   totalNodes: number;
@@ -270,7 +284,8 @@ export interface AuthUser {
   name: string;
   email: string;
   groups: string[];
-  role: "admin" | "viewer";
+  /** `admin` / `viewer` plus any writer role the auth plugin maps (write = any non-viewer role). */
+  role: "admin" | "viewer" | "writer" | "user" | (string & {});
   strategy: string;
 }
 
@@ -285,7 +300,7 @@ export interface StaticHostConfig {
   user: string;
   jumpHost: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "dcu" | "rocm" | "none";
+  accelerator: AcceleratorType;
   gpuFilter: string;
   tags: string[];
   note: string;
@@ -294,8 +309,13 @@ export interface StaticHostConfig {
   features?: string[];
   /** Physical GPU indices masked as broken (never scheduled, never auto-resumed). */
   excludedGpus?: number[];
+  /** Why each masked card is out (`{"0": "hardware_fault:ecc"}`), keyed by physical index. */
+  excludedGpuReasons?: Record<string, string>;
   slurmNode?: string;
   physicalToSlurmIndex?: Record<string, number>;
+  region?: string;
+  noGpu?: boolean;
+  commandHint?: string;
 }
 
 export interface FutureProviderBlueprint {
@@ -360,7 +380,15 @@ export interface JobCapabilities {
     zones: string[];
   };
   nodes: SlurmCapNode[];
+  /**
+   * Known per-GRES-type capabilities (`rtx5090 → ["fp16","bf16","fp8","fp4","vram32g"]`), so a
+   * heterogeneous node only offers the cards that really satisfy a precision / VRAM constraint.
+   */
+  gpuTypeFeatures?: Record<string, string[]>;
 }
+
+/** Alias used by the remediation contracts. */
+export type SlurmCapabilities = JobCapabilities;
 
 export interface JobReport {
   progress?: number | null;
@@ -418,6 +446,30 @@ export interface SlurmJob {
   workdir?: string;
   exitCode?: number | null;
   report?: JobReport | null;
+  /** Absolute log paths as Slurm recorded them (`StdOut` / `StdErr`). */
+  stdout?: string | null;
+  stderr?: string | null;
+  /** Node running the batch step (where the log file lives). */
+  batchHost?: string | null;
+  /** `--constraint` split into required / forbidden (`!feature`) tags. */
+  requiredFeatures?: string[];
+  excludedFeatures?: string[];
+  comment?: string;
+  /** Live connect info for an active interactive dev-card job. */
+  interactive?: InteractiveSessionInfo | null;
+}
+
+/** `GET /api/plugins/jobs/:jobId/logs` — a bounded tail of one job's stdout / stderr. */
+export interface JobLogResponse {
+  ok: boolean;
+  jobId: string;
+  stream: "stdout" | "stderr";
+  path: string | null;
+  node: string | null;
+  lines: number;
+  truncated: boolean;
+  content: string;
+  warning: string | null;
 }
 
 export type JobKind = "command" | "interactive" | "experiment";
@@ -439,21 +491,37 @@ export interface SubmitJobPayload {
   enforceNvlink?: boolean;
   workdir?: string | null;
   signalBeforeEnd?: string | null;
+  /** Structured experiment fields (`jobKind: "experiment"`), recorded alongside the foreground command. */
+  project?: string;
+  version?: string;
+  config?: string;
 }
 
-export interface InteractiveSession {
+/**
+ * Interactive dev-card connect info. `pending_allocation` = Slurm has not placed the job yet:
+ * `node`, `sshCommand` and `vscodeUri` are null until it does (only the srun attach line works).
+ */
+export interface InteractiveSessionInfo {
   jobId: string;
+  state?: string;
+  status?: "ready" | "pending_allocation";
   node: string | null;
+  sshAlias?: string | null;
+  user?: string | null;
   workdir: string;
-  sshCommand: string;
+  timeLimit?: string;
+  sshCommand: string | null;
   srunAttachCommand: string;
-  vscodeUri: string;
+  vscodeUri: string | null;
 }
+
+/** Backwards-compatible name. */
+export type InteractiveSession = InteractiveSessionInfo;
 
 export interface SubmitJobDetails {
   argv?: string[];
   assignedNode?: string | null;
-  interactive?: InteractiveSession;
+  interactive?: InteractiveSessionInfo;
 }
 
 export interface GpuActionDetails {
@@ -495,9 +563,22 @@ export interface CloudInstance {
   mock?: boolean;
 }
 
+/** Per-region failures inside one provider (shape varies by hub version: map or list). */
+export type CloudRegionErrors =
+  | Record<string, string>
+  | Array<string | { region?: string; clusterId?: string; error?: string; message?: string }>;
+
+export interface CloudProviderState {
+  configured: boolean;
+  enabled: boolean;
+  message?: string;
+  error?: string;
+  regionErrors?: CloudRegionErrors;
+}
+
 export interface CloudInstancesResponse {
   instances: CloudInstance[];
-  providers: Record<string, { configured: boolean; enabled: boolean; message?: string; error?: string }>;
+  providers: Record<string, CloudProviderState>;
 }
 
 export interface CloudWallet {
@@ -506,6 +587,19 @@ export interface CloudWallet {
   balance: number | null;
   currency?: string;
   message?: string;
+  error?: string;
+}
+
+/** `GET /api/plugins/cloud/:provider/instances/:id/ssh` → `ssh` (SCNet fills sshUrl / serviceIp). */
+export interface CloudSshInfo {
+  host?: string;
+  port?: number;
+  user?: string;
+  commandHint?: string;
+  sshUrl?: string | null;
+  serviceIp?: string | null;
+  node?: string | null;
+  hasPassword?: boolean;
 }
 
 export type CloudPowerAction = "on" | "off" | "non_gpu" | "release";

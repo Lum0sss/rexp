@@ -38,6 +38,12 @@ export interface AppRuntimeContext {
   refreshSnapshot: () => Promise<void>;
   /** On-demand monitoring control (optional for backwards compatibility with older hosts). */
   stream?: StreamControl;
+  /**
+   * Hub clock minus browser clock (`snapshot.ts − Date.now()` when the newest snapshot arrived).
+   * Compare hub timestamps (`updatedAt`, `idleSince`, job times) with `serverNow(serverOffsetMs)`,
+   * never with a raw `Date.now()` — a skewed laptop clock would flag every node stale.
+   */
+  serverOffsetMs?: number;
 }
 
 export interface NavItemDef {

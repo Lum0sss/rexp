@@ -1,14 +1,15 @@
-"""Central Hub HTTP API server (headless; designed for CLI, Agents, and future Web UI)."""
+"""Central Hub HTTP API server (HTTP/1.1 keep-alive, TLS, SSE, Streamable MCP, and SPA)."""
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path, PureWindowsPath
 import re
-import select
+import selectors
 import signal
 import socket
 import ssl
@@ -19,20 +20,43 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
-from rexp.hub.kernel.contracts import err_envelope
+from rexp.hub.kernel.contracts import err_envelope, parse_strict_bool, parse_strict_int
 from rexp.hub.kernel.host import HttpResponse, RouteError
-from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS
+from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, format_sse_ping
+from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
 from rexp.version import __version__
 
+_LOG = logging.getLogger("rexp.hub.http_api")
+
 _CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,8}")
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,12}$")
 _IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
 _HOSTNAME_HOST_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[A-Za-z0-9])(?::(\d{1,5}))?$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _TLS_HANDSHAKE_TIMEOUT_S = 10.0
+_MAX_CONNECTIONS = 256
+_MAX_CHUNKED_TRAILER_LINES = 32
+_MAX_CHUNKED_TRAILER_BYTES = 16384
+_MAX_SUBMIT_BODY_BYTES = 80 * 1024 * 1024
+_SINGLETON_SECURITY_HEADERS = (
+    "Host",
+    "Origin",
+    "Authorization",
+    "Sec-Fetch-Site",
+    "Content-Length",
+    "Transfer-Encoding",
+    "Mcp-Session-Id",
+    "MCP-Protocol-Version",
+)
+_SECRET_TRACE_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
+
+
+class _BadFramingError(ValueError):
+    """Malformed HTTP framing or partial request body requiring immediate connection close."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -89,24 +113,26 @@ def _parse_host_header(raw_host: str | None) -> tuple[str, int | None] | None:
 
 def _collect_allowed_hosts(
     bind_host: str,
-    manifest: Mapping[str, Any] | None = None,
+    raw_manifest_hosts: tuple[str, ...] | Mapping[str, Any] | None = None,
     extra_allowed: list[str] | tuple[str, ...] | None = None,
 ) -> set[tuple[str, int | None]]:
-    """Collect explicit allowed `(hostname, optional_port)` entries from bind host, config, and env."""
+    """Collect explicit allowed `(hostname, optional_port)` entries from bind host, cached registry config, and env."""
     entries: list[str] = []
     clean_bind = str(bind_host or "").strip()
     if clean_bind and clean_bind not in ("0.0.0.0", "::", "[::]"):
         entries.append(clean_bind)
     if extra_allowed:
         entries.extend(str(x).strip() for x in extra_allowed if str(x).strip())
-    if isinstance(manifest, Mapping):
-        for container in (manifest, manifest.get("server")):
+    if isinstance(raw_manifest_hosts, Mapping):
+        for container in (raw_manifest_hosts, raw_manifest_hosts.get("server")):
             if isinstance(container, Mapping):
                 raw_cfg = container.get("allowedHosts")
                 if isinstance(raw_cfg, str):
                     entries.extend(p.strip() for p in raw_cfg.split(",") if p.strip())
                 elif isinstance(raw_cfg, (list, tuple, set)):
                     entries.extend(str(p).strip() for p in raw_cfg if str(p).strip())
+    elif raw_manifest_hosts:
+        entries.extend(str(x).strip() for x in raw_manifest_hosts if str(x).strip())
     env_raw = os.environ.get("REXP_ALLOWED_HOSTS", "").strip()
     if env_raw:
         entries.extend(p.strip() for p in env_raw.split(",") if p.strip())
@@ -145,7 +171,7 @@ def _origin_matches_host(
     *,
     effective_scheme: str,
 ) -> bool:
-    """Verify `Origin` header matches the request `Host` (host & port)."""
+    """Verify `Origin` header matches the request `Host` (scheme, host, and port)."""
     origin = str(raw_origin or "").strip()
     if not origin or origin.lower() == "null":
         return False
@@ -155,6 +181,8 @@ def _origin_matches_host(
         return False
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
+        return False
+    if scheme != effective_scheme.lower():
         return False
     if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return False
@@ -249,8 +277,11 @@ def resolve_web_root() -> Path | None:
     repo_dist = Path(__file__).resolve().parents[2] / "web" / "dist"
     candidates.append(repo_dist)
     for root in candidates:
-        if (root / "index.html").is_file():
-            return root.resolve()
+        try:
+            if (root / "index.html").is_file():
+                return root.resolve()
+        except OSError:
+            continue
     return None
 
 
@@ -260,6 +291,23 @@ def _content_type_for(path: Path) -> str:
         return _EXTRA_MIME_TYPES[ext]
     guessed, _ = mimetypes.guess_type(str(path))
     return guessed or "application/octet-stream"
+
+
+def _is_ipv6_bind_host(host: str) -> bool:
+    clean = str(host or "").strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    try:
+        return isinstance(ipaddress.ip_address(clean), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _normalize_bind_host(host: str) -> str:
+    clean = str(host or "").strip()
+    if clean.startswith("[") and clean.endswith("]"):
+        return clean[1:-1]
+    return clean
 
 
 class HubApi:
@@ -341,7 +389,7 @@ class HubApi:
                 status=query.get("status", "all"),
                 search=query.get("search", ""),
                 owner=query.get("owner", ""),
-                limit_per_node=int(query.get("limit_per_node", "20")),
+                limit_per_node=parse_strict_int(query.get("limit_per_node", "20"), "limit_per_node"),
                 mine=mine,
             )
 
@@ -351,7 +399,7 @@ class HubApi:
                 session,
                 search=query.get("search", ""),
                 owner=query.get("owner", ""),
-                limit_per_node=int(query.get("limit_per_node", "50")),
+                limit_per_node=parse_strict_int(query.get("limit_per_node", "50"), "limit_per_node"),
                 mine=mine,
             )
 
@@ -370,14 +418,16 @@ class HubApi:
             return self.service.submit_auto(session, body)
 
         if pathname == "/api/v1/hub/join-tokens" and method == "POST":
+            raw_port = body.get("node_port")
+            node_port = parse_strict_int(raw_port, "node_port") if raw_port not in (None, "") else None
             return self.service.create_join_token(
                 session,
                 hub_url=body.get("hub_url"),
                 ttl_seconds=float(body.get("ttl_seconds", 900.0)),
                 node_id_hint=body.get("node_id"),
                 node_host=body.get("node_host"),
-                node_port=int(body["node_port"]) if body.get("node_port") else None,
-                auto_start=bool(body.get("auto_start", False)),
+                node_port=node_port,
+                auto_start=parse_strict_bool(body.get("auto_start"), "auto_start", default=False),
                 description=str(body.get("description", "")),
             )
 
@@ -399,7 +449,7 @@ class HubApi:
                 return self.service.list_users(session)
             if method == "POST":
                 raw_uid = body.get("server_uid")
-                uid_val = int(raw_uid) if raw_uid not in (None, "") else None
+                uid_val = parse_strict_int(raw_uid, "server_uid") if raw_uid not in (None, "") else None
                 return self.service.create_user(
                     session,
                     str(body.get("username", "")),
@@ -414,7 +464,8 @@ class HubApi:
             target_user = parts[4]
             raw_uid = body.get("server_uid")
             clear_uid = "server_uid" in body and raw_uid in (None, "")
-            uid_val = int(raw_uid) if raw_uid not in (None, "") else None
+            uid_val = parse_strict_int(raw_uid, "server_uid") if raw_uid not in (None, "") else None
+            enabled_val = parse_strict_bool(body.get("enabled"), "enabled") if body.get("enabled") is not None else None
             return self.service.update_user(
                 session,
                 target_user,
@@ -424,12 +475,13 @@ class HubApi:
                 server_username=body.get("server_username"),
                 server_uid=uid_val,
                 clear_server_uid=clear_uid,
-                enabled=body.get("enabled"),
+                enabled=enabled_val,
             )
 
         if pathname == "/api/v1/hub/audit" and method == "GET":
             self.service._require_admin(session)
-            limit = int(query.get("limit", "100"))
+            raw_limit = query.get("limit", "100")
+            limit = max(1, min(1000, parse_strict_int(raw_limit, "limit")))
             return {"entries": self.service.store.list_audit(limit=limit)}
 
         # /api/v1/hub/nodes/<node_id>...
@@ -470,6 +522,7 @@ def make_hub_server(
     sqlite_path: str | Path | None = None,
     kernel: HubKernel | None = None,
     allowed_hosts: list[str] | tuple[str, ...] | None = None,
+    max_connections: int = _MAX_CONNECTIONS,
 ):
     store = HubStore(hub_dir)
     kwargs = {"verify_tls": verify_tls}
@@ -478,30 +531,46 @@ def make_hub_server(
     service = HubService(store, **kwargs)
     app = HubApi(service)
     default_telemetry_db = sqlite_path if sqlite_path is not None else (Path(hub_dir) / "telemetry.db")
-    hub_kernel = kernel or create_hub_kernel(
-        config_path=config_path,
-        config_dict=kernel_config,
-        plugins_config_path=plugins_config_path,
-        mock_mode=mock_mode,
-        monitoring_mode=monitoring_mode,
-        standby_grace_s=standby_grace_s,
-        sqlite_path=default_telemetry_db,
-        coalesce_ms=sse_coalesce_ms,
-        heartbeat_ms=sse_heartbeat_ms,
-        stall_threshold_ms=stall_threshold_ms,
-    )
-    sse_sock_lock = threading.Lock()
-    active_sse_sockets: set[socket.socket] = set()
+    try:
+        hub_kernel = kernel or create_hub_kernel(
+            config_path=config_path,
+            config_dict=kernel_config,
+            plugins_config_path=plugins_config_path,
+            mock_mode=mock_mode,
+            monitoring_mode=monitoring_mode,
+            standby_grace_s=standby_grace_s,
+            sqlite_path=default_telemetry_db,
+            coalesce_ms=sse_coalesce_ms,
+            heartbeat_ms=sse_heartbeat_ms,
+            stall_threshold_ms=stall_threshold_ms,
+        )
+    except Exception:
+        store.close()
+        raise
+
+    sock_lock = threading.Lock()
+    active_sockets: set[socket.socket] = set()
+    conn_sem = threading.BoundedSemaphore(max(4, int(max_connections)))
+    bind_host = _normalize_bind_host(host)
+    use_ipv6 = _is_ipv6_bind_host(bind_host)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 65.0
         server_version = "REXP-Hub/2"
 
         def setup(self) -> None:
             self._tls_handshake_failed = False
+            self._headers_sent = False
+            try:
+                self.request.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
             if isinstance(self.request, ssl.SSLSocket):
                 try:
                     self.request.settimeout(_TLS_HANDSHAKE_TIMEOUT_S)
                     self.request.do_handshake()
+                    self.request.settimeout(self.timeout)
                 except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
                     self._tls_handshake_failed = True
                     return
@@ -520,51 +589,102 @@ def make_hub_server(
         def log_message(self, *_):
             pass  # Never log bearer tokens or credentials.
 
+        def send_response(self, code: int, message: str | None = None) -> None:
+            self._headers_sent = True
+            super().send_response(code, message)
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            self.close_connection = True
+            if getattr(self, "_headers_sent", False):
+                return
+            payload = json.dumps(
+                err_envelope("HTTP_ERROR", message or f"HTTP {code}", status=code),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                if self.command != "HEAD" and code not in (204, 304) and not (100 <= code < 200):
+                    self.wfile.write(payload)
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        def handle_expect_100(self) -> bool:
+            cl_all = self.headers.get_all("Content-Length") or []
+            if len(cl_all) == 1 and _CONTENT_LENGTH_RE.fullmatch(cl_all[0].strip()):
+                if int(cl_all[0].strip()) > _MAX_SUBMIT_BODY_BYTES:
+                    self.send_error(413, "Payload Too Large")
+                    return False
+            self.send_response_only(100, "Continue")
+            self.end_headers()
+            try:
+                self.wfile.flush()
+            except OSError:
+                return False
+            return True
+
+        def _suppress_body(self, code: int) -> bool:
+            return self.command == "HEAD" or code in (204, 304) or (100 <= code < 200)
+
         def respond(self, code: int, value: dict, *, close_connection: bool = False):
-            data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if getattr(self, "_headers_sent", False):
+                return
+            try:
+                data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                _LOG.exception("Failed to serialize JSON response (code=%s): %s", code, exc)
+                code = 500
+                close_connection = True
+                data = b'{"ok":false,"error":"Hub internal serialization error"}'
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if code not in (204, 304) and not (100 <= code < 200):
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            if close_connection:
+            if close_connection or self.close_connection:
                 self.send_header("Connection", "close")
                 self.close_connection = True
             self.end_headers()
-            self.wfile.write(data)
+            if not self._suppress_body(code) and data:
+                self.wfile.write(data)
             self.wfile.flush()
 
-        def _drain_small_unread_body(self) -> None:
-            """Drain small unread request bodies before sending an early error to avoid TCP RST."""
-            if getattr(self, "_body_consumed", False):
+        def respond_bytes(
+            self,
+            code: int,
+            payload: bytes,
+            content_type: str,
+            cache_control: str = "no-store",
+            *,
+            close_connection: bool = False,
+        ):
+            if getattr(self, "_headers_sent", False):
                 return
-            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
-                return
-            if self.headers.get("Transfer-Encoding"):
-                return
-            cl_raw = (self.headers.get("Content-Length") or "").strip()
-            try:
-                size = int(cl_raw) if cl_raw else 0
-            except ValueError:
-                return
-            if 0 < size <= 65536:
-                try:
-                    self.connection.settimeout(1.0)
-                    self.rfile.read(size)
-                    self._body_consumed = True
-                except OSError:
-                    pass
-
-        def respond_bytes(self, code: int, payload: bytes, content_type: str, cache_control: str = "no-store"):
             self.send_response(code)
-            self.send_header("Content-Type", content_type)
+            if code not in (204, 304) and not (100 <= code < 200):
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", cache_control)
-            self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if close_connection or self.close_connection:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
-            self.wfile.write(payload)
+            if not self._suppress_body(code) and payload:
+                self.wfile.write(payload)
+            self.wfile.flush()
 
         def respond_http_response(self, resp: HttpResponse) -> None:
+            if getattr(self, "_headers_sent", False):
+                return
             if isinstance(resp.body, (bytes, bytearray)):
                 data = bytes(resp.body)
             elif isinstance(resp.body, str):
@@ -572,56 +692,322 @@ def make_hub_server(
             elif resp.body is None:
                 data = b""
             else:
-                data = json.dumps(resp.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                try:
+                    data = json.dumps(resp.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                except (TypeError, ValueError) as exc:
+                    _LOG.exception("Failed to serialize HttpResponse JSON body: %s", exc)
+                    self.respond(500, {"ok": False, "error": "Hub internal serialization error"}, close_connection=True)
+                    return
+
+            custom_headers = {str(k).lower(): (str(k), str(v)) for k, v in (resp.headers or {}).items()}
+            conn_val = custom_headers.get("connection", ("", ""))[1].strip().lower()
+            want_close = self.close_connection or conn_val == "close"
 
             self.send_response(resp.status)
-            if resp.status != 204:
-                if resp.content_type:
-                    self.send_header("Content-Type", resp.content_type)
-                self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", resp.cache_control)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            for hdr_k, hdr_v in resp.headers.items():
-                self.send_header(hdr_k, hdr_v)
+            no_entity_status = resp.status in (204, 304) or (100 <= resp.status < 200)
+            if not no_entity_status:
+                if "content-type" not in custom_headers:
+                    # Omit Content-Type on empty 202/204 responses or when explicitly empty
+                    if resp.content_type and not (resp.status == 202 and len(data) == 0):
+                        self.send_header("Content-Type", resp.content_type)
+                if "content-length" not in custom_headers:
+                    self.send_header("Content-Length", str(len(data)))
+            if "cache-control" not in custom_headers and resp.cache_control:
+                self.send_header("Cache-Control", resp.cache_control)
+            if "x-content-type-options" not in custom_headers:
+                self.send_header("X-Content-Type-Options", "nosniff")
+            for low_k, (orig_k, orig_v) in custom_headers.items():
+                if low_k == "connection":
+                    continue
+                if no_entity_status and low_k in ("content-type", "content-length"):
+                    continue
+                self.send_header(orig_k, orig_v)
+            if want_close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
-            if resp.status != 204 and data:
+            if not self._suppress_body(resp.status) and data:
                 self.wfile.write(data)
+            self.wfile.flush()
+
+        def _read_exact(self, size: int) -> bytes:
+            """Read exactly `size` bytes from rfile; raise _BadFramingError on short read / EOF."""
+            chunks: list[bytes] = []
+            remaining = size
+            while remaining > 0:
+                piece = self.rfile.read(remaining)
+                if not piece:
+                    self.close_connection = True
+                    raise _BadFramingError("Incomplete request body")
+                chunks.append(piece)
+                remaining -= len(piece)
+            return b"".join(chunks)
+
+        def _drain_unread_body_or_close(self) -> None:
+            """Drain small unread request bodies (restoring timeout) or force Connection: close."""
+            if getattr(self, "_body_consumed", False):
+                return
+            if self.headers.get_all("Transfer-Encoding"):
+                self.close_connection = True
+                return
+            cl_list = self.headers.get_all("Content-Length") or []
+            if not cl_list:
+                self._body_consumed = True
+                return
+            if len(cl_list) > 1:
+                self.close_connection = True
+                return
+            cl_raw = cl_list[0].strip()
+            if not _CONTENT_LENGTH_RE.fullmatch(cl_raw):
+                self.close_connection = True
+                return
+            size = int(cl_raw)
+            if size == 0:
+                self._body_consumed = True
+                return
+            if size > 65536:
+                self.close_connection = True
+                return
+            orig_timeout = None
+            try:
+                orig_timeout = self.connection.gettimeout()
+                self.connection.settimeout(1.0)
+                data = self._read_exact(size)
+                if len(data) == size:
+                    self._body_consumed = True
+                else:
+                    self.close_connection = True
+            except (OSError, _BadFramingError):
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(orig_timeout if orig_timeout is not None else self.timeout)
+                except OSError:
+                    pass
+
+        def _validate_singleton_headers(self) -> None:
+            """Reject duplicate security/framing headers or conflicting CL+TE with 400 Connection: close."""
+            for hdr in _SINGLETON_SECURITY_HEADERS:
+                vals = self.headers.get_all(hdr)
+                if vals and len(vals) > 1:
+                    self.close_connection = True
+                    raise _BadFramingError(f"Duplicate {hdr} header is forbidden")
+            cl_vals = self.headers.get_all("Content-Length") or []
+            te_vals = self.headers.get_all("Transfer-Encoding") or []
+            if cl_vals and te_vals:
+                self.close_connection = True
+                raise _BadFramingError("Conflicting Transfer-Encoding and Content-Length")
+            if cl_vals:
+                cl_text = cl_vals[0].strip()
+                if not _CONTENT_LENGTH_RE.fullmatch(cl_text):
+                    self.close_connection = True
+                    raise _BadFramingError("Invalid Content-Length header")
+            if te_vals:
+                te_tokens = [t.strip().lower() for t in te_vals[0].split(",") if t.strip()]
+                if te_tokens != ["chunked"]:
+                    self.close_connection = True
+                    raise _BadFramingError("Unsupported Transfer-Encoding")
+
+        def _remote_addr(self) -> str | None:
+            addr = getattr(self, "client_address", None)
+            if isinstance(addr, (tuple, list)) and addr:
+                return str(addr[0])
+            return None
+
+        def _is_trusted_proxy_peer(self) -> bool:
+            fa_cfg = hub_kernel.registry.get_plugin_config("auth", "forward-auth") or {}
+            trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
+            return _is_peer_trusted(self._remote_addr(), trusted_nets)
+
+        def _effective_scheme(self) -> str:
+            if self._is_trusted_proxy_peer():
+                raw_proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+                if raw_proto in ("http", "https"):
+                    return raw_proto
+            return "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+
+        def _check_host_allowlist(self) -> tuple[str, int | None]:
+            parsed_host = _parse_host_header(self.headers.get("Host"))
+            if parsed_host is None:
+                raise RouteError(403, "Invalid or missing Host header", code="FORBIDDEN")
+            allowed = _collect_allowed_hosts(
+                bind_host,
+                hub_kernel.registry.get_allowed_hosts_raw(),
+                allowed_hosts,
+            )
+            if not _is_host_allowed(parsed_host, allowed):
+                raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
+            return parsed_host
+
+        def _check_kernel_security(self) -> None:
+            """Enforce Host allowlist (DNS rebinding) + CSRF Origin/Sec-Fetch-Site/Content-Type."""
+            parsed_host = self._check_host_allowlist()
+            if self.command in _SAFE_HTTP_METHODS:
+                return
+
+            sec_fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site not in ("", "same-origin", "none"):
+                raise RouteError(403, "Cross-site requests are forbidden", code="FORBIDDEN")
+
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is not None:
+                if not str(raw_origin).strip() or not _origin_matches_host(
+                    raw_origin,
+                    parsed_host,
+                    effective_scheme=self._effective_scheme(),
+                ):
+                    raise RouteError(403, "Cross-origin requests are forbidden", code="FORBIDDEN")
+
+            te_vals = self.headers.get_all("Transfer-Encoding") or []
+            cl_vals = self.headers.get_all("Content-Length") or []
+            has_body = bool(te_vals)
+            if not has_body and cl_vals:
+                has_body = int(cl_vals[0].strip()) > 0
+            if has_body:
+                ct_raw = (self.headers.get("Content-Type") or "").strip()
+                media_type = ct_raw.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    raise RouteError(
+                        415,
+                        "Unsupported Media Type: expected application/json",
+                        code="UNSUPPORTED_MEDIA_TYPE",
+                    )
+
+        def _read_raw_body(self, max_size: int = 1024 * 1024) -> bytes:
+            te_vals = self.headers.get_all("Transfer-Encoding") or []
+            if te_vals:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line:
+                        self.close_connection = True
+                        raise _BadFramingError("Incomplete chunked body")
+                    if not line.endswith(b"\r\n"):
+                        self.close_connection = True
+                        raise _BadFramingError("Invalid chunked framing")
+                    size_token = line[:-2].split(b";", 1)[0].strip()
+                    if not _CHUNK_SIZE_RE.fullmatch(size_token):
+                        self.close_connection = True
+                        raise _BadFramingError("Invalid chunk size")
+                    chunk_len = int(size_token, 16)
+                    if chunk_len == 0:
+                        trailer_lines = 0
+                        trailer_bytes = 0
+                        while True:
+                            trailer = self.rfile.readline(4096)
+                            if not trailer:
+                                self.close_connection = True
+                                raise _BadFramingError("Incomplete chunked trailer")
+                            if trailer == b"\r\n":
+                                break
+                            if not trailer.endswith(b"\r\n"):
+                                self.close_connection = True
+                                raise _BadFramingError("Invalid chunked trailer")
+                            trailer_lines += 1
+                            trailer_bytes += len(trailer)
+                            if trailer_lines > _MAX_CHUNKED_TRAILER_LINES or trailer_bytes > _MAX_CHUNKED_TRAILER_BYTES:
+                                self.close_connection = True
+                                raise _BadFramingError("Chunked trailers exceed safety limits")
+                        break
+                    if total + chunk_len > max_size:
+                        self.close_connection = True
+                        raise _BadFramingError("Invalid request size")
+                    data = self._read_exact(chunk_len)
+                    crlf = self._read_exact(2)
+                    if crlf != b"\r\n":
+                        self.close_connection = True
+                        raise _BadFramingError("Invalid chunk terminator")
+                    chunks.append(data)
+                    total += chunk_len
+                self._body_consumed = True
+                return b"".join(chunks)
+
+            cl_vals = self.headers.get_all("Content-Length") or []
+            if not cl_vals:
+                self._body_consumed = True
+                return b""
+            size = int(cl_vals[0].strip())
+            if not 0 <= size <= max_size:
+                self.close_connection = True
+                raise _BadFramingError("Invalid request size")
+            if size == 0:
+                self._body_consumed = True
+                return b""
+            data = self._read_exact(size)
+            self._body_consumed = True
+            return data
+
+        def _read_json_body(self, clean_path: str) -> dict:
+            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+                self._drain_unread_body_or_close()
+                return {}
+            max_size = _MAX_SUBMIT_BODY_BYTES if clean_path.endswith("/submit") else 1024 * 1024
+            raw = self._read_raw_body(max_size=max_size)
+            if not raw:
+                return {}
+            body = json.loads(raw, parse_constant=_reject_json_constant)
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            return body
 
         def _handle_sse_stream(self) -> None:
-            auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
+            self._drain_unread_body_or_close()
+            auth_ctx = hub_kernel.plugin_host.authenticate(self.headers, remote_addr=self._remote_addr())
             if auth_ctx is None:
-                self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401), close_connection=True)
                 return
             self.send_response(200)
             for hdr_k, hdr_v in SSE_RESPONSE_HEADERS:
                 self.send_header(hdr_k, hdr_v)
             self.end_headers()
+            self.wfile.flush()
             self.close_connection = True
-            # Finite write timeout prevents slow/stalled clients from pinning server threads forever
+            if self.command == "HEAD":
+                return
             try:
                 self.connection.settimeout(15.0)
             except OSError:
                 pass
-            with sse_sock_lock:
-                active_sse_sockets.add(self.connection)
             client = hub_kernel.sse_hub.subscribe()
             heartbeat_s = hub_kernel.sse_hub.heartbeat_s
             poll_s = min(0.2, heartbeat_s)
             last_sent = time.monotonic()
             is_tls = isinstance(self.connection, ssl.SSLSocket)
+            sel = selectors.DefaultSelector()
+            try:
+                sel.register(self.connection, selectors.EVENT_READ)
+            except (OSError, ValueError):
+                sel.close()
+                sel = None  # type: ignore[assignment]
 
             def _peer_closed() -> bool:
-                # SSLSocket does not support MSG_PEEK reliably (raises ValueError on some Python/OpenSSL builds)
-                if is_tls:
+                if sel is None:
                     return False
                 try:
-                    rlist, _, xlist = select.select([self.connection], [], [self.connection], 0)
-                    if xlist:
-                        return True
-                    if rlist:
+                    events = sel.select(timeout=0)
+                    if not events:
+                        return False
+                    if not is_tls:
                         peek = self.connection.recv(1, socket.MSG_PEEK)
-                        if not peek:
+                        return not peek
+                    # On TLS, if socket became readable during server-push SSE, peer likely sent close_notify
+                    orig_to = self.connection.gettimeout()
+                    try:
+                        self.connection.settimeout(0.0)
+                        try:
+                            chunk = self.connection.recv(1)
+                            if not chunk:
+                                return True
+                        except ssl.SSLWantReadError:
+                            return False
+                        except (ssl.SSLError, OSError):
                             return True
+                    finally:
+                        try:
+                            self.connection.settimeout(orig_to)
+                        except OSError:
+                            pass
                 except (OSError, ValueError):
                     return True
                 return False
@@ -639,147 +1025,23 @@ def make_hub_server(
                     if _peer_closed():
                         break
                     if (time.monotonic() - last_sent) >= heartbeat_s:
-                        self.wfile.write(b": ping\n\n")
+                        self.wfile.write(format_sse_ping())
                         self.wfile.flush()
                         last_sent = time.monotonic()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
                 pass
             finally:
-                with sse_sock_lock:
-                    active_sse_sockets.discard(self.connection)
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except Exception:
+                        pass
                 hub_kernel.sse_hub.unsubscribe(client)
-
-        def _effective_scheme(self) -> str:
-            raw_proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
-            if raw_proto in ("http", "https"):
-                return raw_proto
-            return "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
-
-        def _check_host_allowlist(self) -> tuple[str, int | None]:
-            parsed_host = _parse_host_header(self.headers.get("Host"))
-            if parsed_host is None:
-                raise RouteError(403, "Invalid or missing Host header", code="FORBIDDEN")
-            allowed = _collect_allowed_hosts(
-                host,
-                hub_kernel.registry.get_manifest(),
-                allowed_hosts,
-            )
-            if not _is_host_allowed(parsed_host, allowed):
-                raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
-            return parsed_host
-
-        def _check_kernel_security(self) -> None:
-            """Enforce Host allowlist (DNS rebinding) + CSRF Origin/Sec-Fetch-Site/Content-Type."""
-            parsed_host = self._check_host_allowlist()
-            if self.command in _SAFE_HTTP_METHODS:
-                return
-
-            sec_fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_fetch_site == "cross-site":
-                raise RouteError(403, "Cross-site requests are forbidden", code="FORBIDDEN")
-
-            raw_origin = self.headers.get("Origin")
-            if raw_origin is not None and str(raw_origin).strip():
-                if not _origin_matches_host(
-                    raw_origin,
-                    parsed_host,
-                    effective_scheme=self._effective_scheme(),
-                ):
-                    raise RouteError(403, "Cross-origin requests are forbidden", code="FORBIDDEN")
-
-            te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
-            cl_raw = (self.headers.get("Content-Length") or "").strip()
-            has_body = "chunked" in te
-            if not has_body and cl_raw:
-                try:
-                    has_body = int(cl_raw) > 0
-                except ValueError:
-                    has_body = True
-            if has_body:
-                ct_raw = (self.headers.get("Content-Type") or "").strip()
-                media_type = ct_raw.split(";", 1)[0].strip().lower()
-                if media_type != "application/json":
-                    raise RouteError(
-                        415,
-                        "Unsupported Media Type: expected application/json",
-                        code="UNSUPPORTED_MEDIA_TYPE",
-                    )
-
-        def _read_raw_body(self, max_size: int = 1024 * 1024) -> bytes:
-            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
-                return b""
-            te_raw = (self.headers.get("Transfer-Encoding") or "").strip().lower()
-            te_tokens = [t.strip() for t in te_raw.split(",") if t.strip()]
-            if te_tokens:
-                if te_tokens != ["chunked"]:
-                    raise ValueError("Unsupported Transfer-Encoding")
-                if self.headers.get("Content-Length") is not None:
-                    raise ValueError("Conflicting Transfer-Encoding and Content-Length")
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    line = self.rfile.readline(65536)
-                    if not line:
-                        raise ValueError("Incomplete chunked body")
-                    if not line.endswith(b"\r\n"):
-                        raise ValueError("Invalid chunked framing")
-                    size_token = line[:-2].split(b";", 1)[0].strip()
-                    if not _CHUNK_SIZE_RE.fullmatch(size_token):
-                        raise ValueError("Invalid chunk size")
-                    chunk_len = int(size_token, 16)
-                    if chunk_len == 0:
-                        while True:
-                            trailer = self.rfile.readline(65536)
-                            if not trailer:
-                                raise ValueError("Incomplete chunked trailer")
-                            if trailer == b"\r\n":
-                                break
-                            if not trailer.endswith(b"\r\n"):
-                                raise ValueError("Invalid chunked trailer")
-                        break
-                    if total + chunk_len > max_size:
-                        raise ValueError("Invalid request size")
-                    data = self.rfile.read(chunk_len)
-                    if len(data) != chunk_len:
-                        raise ValueError("Incomplete chunked body")
-                    crlf = self.rfile.read(2)
-                    if crlf != b"\r\n":
-                        raise ValueError("Invalid chunk terminator")
-                    chunks.append(data)
-                    total += chunk_len
-                self._body_consumed = True
-                return b"".join(chunks)
-            size = int(self.headers.get("Content-Length", "0") or "0")
-            if not 0 <= size <= max_size:
-                raise ValueError("Invalid request size")
-            if size == 0:
-                self._body_consumed = True
-                return b""
-            data = self.rfile.read(size)
-            self._body_consumed = True
-            return data
-
-        def _read_json_body(self, clean_path: str) -> dict:
-            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
-                self._body_consumed = True
-                return {}
-            size = int(self.headers.get("Content-Length", "0") or "0")
-            max_size = 80 * 1024 * 1024 if clean_path.endswith("/submit") else 1024 * 1024
-            if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
-                raise ValueError("Invalid request size")
-            if size == 0:
-                self._body_consumed = True
-                return {}
-            raw = self.rfile.read(size) or b"{}"
-            self._body_consumed = True
-            body = json.loads(raw, parse_constant=_reject_json_constant)
-            if not isinstance(body, dict):
-                raise ValueError("Request body must be a JSON object")
-            return body
 
         def try_serve_web(self, raw_path: str, clean_path: str) -> bool:
             if (
-                self.command != "GET"
+                self.command not in ("GET", "HEAD")
+                or clean_path == "/api"
                 or clean_path.startswith("/api/")
                 or clean_path == "/mcp"
                 or clean_path.startswith("/mcp/")
@@ -796,46 +1058,70 @@ def make_hub_server(
             rel = clean_path.lstrip("/") or "index.html"
             if _WIN_DRIVE_RE.match(rel) or PureWindowsPath(rel).drive:
                 raise RouteError(400, "Invalid static asset path", code="INVALID_PATH")
+            self._drain_unread_body_or_close()
             web_root = resolve_web_root()
+            has_ext = "." in (Path(rel).name if rel else "")
             if web_root is None:
-                if clean_path in ("/", "/index.html"):
+                if not has_ext or clean_path in ("/", "/index.html"):
                     self.respond_bytes(200, _FALLBACK_HTML, "text/html; charset=utf-8", "no-store")
                     return True
-                return False
-            candidate = (web_root / rel).resolve()
+                self.respond(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
+                return True
+            try:
+                candidate = (web_root / rel).resolve()
+            except OSError as exc:
+                raise RouteError(400, "Invalid static asset path", code="INVALID_PATH") from exc
             if candidate.is_relative_to(web_root) and candidate.is_file():
                 is_hashed_asset = clean_path.startswith("/assets/")
                 cache = "public, max-age=31536000, immutable" if is_hashed_asset else "no-store"
                 self.respond_bytes(200, candidate.read_bytes(), _content_type_for(candidate), cache)
                 return True
-            if clean_path in ("/", "/index.html"):
+            if not has_ext or clean_path in ("/", "/index.html"):
                 index_file = web_root / "index.html"
                 self.respond_bytes(200, index_file.read_bytes(), "text/html; charset=utf-8", "no-store")
                 return True
-            return False
+            self.respond(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
+            return True
 
         def handle_request(self):
-            self.connection.settimeout(30)
+            self._headers_sent = False
             self._body_consumed = False
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
             raw_path = self.path.split("?", 1)[0].split("#", 1)[0]
             parsed = urlsplit(self.path)
-            clean_path = unquote(raw_path if raw_path.startswith("//") else parsed.path)
-
-            if self.command == "OPTIONS" and (clean_path.startswith("/api/") or clean_path == "/mcp"):
-                self.send_response(204)
-                self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization,Mcp-Session-Id")
-                self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
-                self.end_headers()
-                return
-
-            if clean_path == "/api/healthz" and self.command == "GET":
-                self.respond(200, hub_kernel.healthz())
-                return
+            raw_pathname = raw_path if raw_path.startswith("//") else parsed.path
+            clean_path = unquote(raw_pathname)
+            norm_path = clean_path.rstrip("/") or "/"
+            raw_norm_path = raw_pathname.rstrip("/") or "/"
 
             try:
-                if clean_path == "/api/stream" and self.command == "GET":
-                    self._check_host_allowlist()
+                self._validate_singleton_headers()
+                self._check_host_allowlist()
+
+                if self.command == "OPTIONS" and (norm_path.startswith("/api/") or norm_path == "/mcp"):
+                    self._drain_unread_body_or_close()
+                    self.send_response(204)
+                    self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+                    self.send_header(
+                        "Access-Control-Allow-Headers",
+                        "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version",
+                    )
+                    self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
+                    return
+
+                if norm_path == "/api/healthz" and self.command in ("GET", "HEAD"):
+                    self._drain_unread_body_or_close()
+                    self.respond(200, hub_kernel.healthz())
+                    return
+
+                if norm_path == "/api/stream" and self.command in ("GET", "HEAD"):
                     self._handle_sse_stream()
                     return
 
@@ -848,32 +1134,42 @@ def make_hub_server(
                 query = {k: v[0] for k, v in values.items()}
 
                 is_kernel_route = (
-                    clean_path in ("/api/me", "/api/plugins", "/mcp")
-                    or clean_path.startswith("/api/plugins/")
-                    or clean_path.startswith("/api/ai/")
+                    norm_path in ("/api/me", "/api/plugins", "/mcp")
+                    or norm_path.startswith("/api/plugins/")
+                    or norm_path.startswith("/api/ai/")
                 )
 
                 # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/mcp`)
                 if is_kernel_route:
                     self._check_kernel_security()
-                    auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
+                    auth_ctx = hub_kernel.plugin_host.authenticate(self.headers, remote_addr=self._remote_addr())
                     if auth_ctx is None:
-                        self._drain_small_unread_body()
-                        self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401), close_connection=not self._body_consumed)
+                        self._drain_unread_body_or_close()
+                        self.respond(
+                            401,
+                            err_envelope("UNAUTHORIZED", "Unauthorized", status=401),
+                            close_connection=self.close_connection,
+                        )
                         return
-                    if clean_path == "/mcp":
-                        raw_body = self._read_raw_body() if self.command == "POST" else None
+                    if norm_path == "/mcp":
+                        if self.command == "POST":
+                            raw_body = self._read_raw_body()
+                        else:
+                            self._drain_unread_body_or_close()
+                            raw_body = None
                         body = {}
                     else:
                         raw_body = None
-                        body = self._read_json_body(clean_path)
+                        body = self._read_json_body(norm_path)
+                    dispatch_method = "GET" if self.command == "HEAD" else self.command
                     req_meta = {
-                        "scheme": "https" if isinstance(self.connection, ssl.SSLSocket) else "http",
+                        "scheme": self._effective_scheme(),
                         "port": getattr(self.server, "server_port", None),
+                        "remoteAddr": self._remote_addr(),
                     }
                     handled, payload = hub_kernel.router.dispatch(
-                        self.command,
-                        clean_path,
+                        dispatch_method,
+                        raw_norm_path,
                         query=query,
                         body=body,
                         raw_body=raw_body,
@@ -882,7 +1178,7 @@ def make_hub_server(
                         meta=req_meta,
                     )
                     if not handled:
-                        self.respond(404, err_envelope("NOT_FOUND", f"Not found: {self.command} {clean_path}", status=404))
+                        self.respond(404, err_envelope("NOT_FOUND", f"Not found: {self.command} {norm_path}", status=404))
                         return
                     if isinstance(payload, HttpResponse):
                         self.respond_http_response(payload)
@@ -890,42 +1186,70 @@ def make_hub_server(
                     self.respond(200, payload if isinstance(payload, dict) else {"data": payload})
                     return
 
-                body = self._read_json_body(clean_path)
                 # Legacy `/api/v1/hub/*` routes preserved for backward compatibility
+                if not norm_path.startswith("/api/v1/hub/"):
+                    self._drain_unread_body_or_close()
+                    self.respond(
+                        404,
+                        err_envelope("NOT_FOUND", f"Not found: {self.command} {norm_path}", status=404),
+                        close_connection=self.close_connection,
+                    )
+                    return
+
+                self._check_kernel_security()
+                body = self._read_json_body(norm_path)
                 auth = self.headers.get("Authorization", "")
                 token = auth[7:] if auth.startswith("Bearer ") else ""
+                dispatch_method = "GET" if self.command == "HEAD" else self.command
                 result = app.dispatch(
-                    self.command,
-                    clean_path,
+                    dispatch_method,
+                    norm_path,
                     query,
                     body,
                     token=token,
                 )
                 self.respond(200, result)
+            except _BadFramingError as exc:
+                self.close_connection = True
+                if not self._headers_sent:
+                    self.respond(400, err_envelope("BAD_REQUEST", str(exc), status=400), close_connection=True)
             except RouteError as exc:
-                self._drain_small_unread_body()
-                self.respond(
-                    exc.status,
-                    err_envelope(exc.code, exc.message, status=exc.status, details=exc.details),
-                    close_connection=not self._body_consumed,
-                )
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(
+                        exc.status,
+                        err_envelope(exc.code, exc.message, status=exc.status, details=exc.details),
+                        close_connection=self.close_connection,
+                    )
             except HubError as exc:
-                self._drain_small_unread_body()
-                self.respond(exc.status, {"error": exc.message}, close_connection=not self._body_consumed)
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(exc.status, {"error": exc.message}, close_connection=self.close_connection)
             except PermissionError as exc:
-                self._drain_small_unread_body()
-                self.respond(403, {"error": str(exc) or "Operation not permitted"}, close_connection=not self._body_consumed)
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(403, {"error": str(exc) or "Operation not permitted"}, close_connection=self.close_connection)
             except FileNotFoundError as exc:
-                self._drain_small_unread_body()
-                self.respond(404, {"error": str(exc) or "Resource not found"}, close_connection=not self._body_consumed)
-            except (ValueError, KeyError, TypeError) as exc:
-                self._drain_small_unread_body()
-                self.respond(400, {"error": str(exc)}, close_connection=not self._body_consumed)
-            except Exception:
-                self._drain_small_unread_body()
-                self.respond(500, {"error": "Hub internal error; inspect service logs"}, close_connection=not self._body_consumed)
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(404, {"error": str(exc) or "Resource not found"}, close_connection=self.close_connection)
+            except ValueError as exc:
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(400, {"error": str(exc)}, close_connection=self.close_connection)
+            except Exception as exc:
+                safe_msg = _SECRET_TRACE_RE.sub(r"\1<REDACTED>", f"{type(exc).__name__}: {exc}")
+                _LOG.exception("Unhandled Hub HTTP error on %s %s: %s", self.command, norm_path, safe_msg)
+                self._drain_unread_body_or_close()
+                if not self._headers_sent:
+                    self.respond(
+                        500,
+                        {"error": "Hub internal error; inspect service logs"},
+                        close_connection=True,
+                    )
 
         do_GET = handle_request
+        do_HEAD = handle_request
         do_POST = handle_request
         do_PUT = handle_request
         do_PATCH = handle_request
@@ -935,15 +1259,55 @@ def make_hub_server(
     class HubHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        request_queue_size = 128
+        address_family = socket.AF_INET6 if use_ipv6 else socket.AF_INET
+
+        def process_request(self, request, client_address) -> None:
+            if not conn_sem.acquire(blocking=False):
+                try:
+                    msg = b'{"ok":false,"error":"Too many connections"}'
+                    request.settimeout(1.0)
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Type: application/json; charset=utf-8\r\n"
+                        b"Connection: close\r\n"
+                        + f"Content-Length: {len(msg)}\r\n\r\n".encode("ascii")
+                        + msg
+                    )
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        request.close()
+                    except OSError:
+                        pass
+                return
+            with sock_lock:
+                active_sockets.add(request)
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                with sock_lock:
+                    active_sockets.discard(request)
+                conn_sem.release()
+                raise
+
+        def process_request_thread(self, request, client_address) -> None:
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                with sock_lock:
+                    active_sockets.discard(request)
+                conn_sem.release()
 
         def server_close(self) -> None:
             try:
                 hub_kernel.stop()
             except Exception:
                 pass
-            with sse_sock_lock:
-                open_socks = list(active_sse_sockets)
-                active_sse_sockets.clear()
+            with sock_lock:
+                open_socks = list(active_sockets)
+                active_sockets.clear()
             for sock in open_socks:
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -957,9 +1321,13 @@ def make_hub_server(
                 service.stop_poller()
             except Exception:
                 pass
+            try:
+                store.close()
+            except Exception:
+                pass
             super().server_close()
 
-    server = HubHTTPServer((host, port), Handler)
+    server = HubHTTPServer((bind_host, port), Handler)
     server._hub_store = store  # type: ignore[attr-defined]
     server._hub_service = service  # type: ignore[attr-defined]
     server._hub_kernel = hub_kernel  # type: ignore[attr-defined]
@@ -978,16 +1346,18 @@ def serve_hub(
     config_path: str | None = None,
     plugins_config_path: str | None = None,
     mock_mode: bool = False,
-    monitoring_mode: str = "on-demand",
-    standby_grace_s: float = 15.0,
+    monitoring_mode: str | None = None,
+    standby_grace_s: float | None = None,
+    allowed_hosts: list[str] | tuple[str, ...] | None = None,
 ) -> None:
-    if host not in ("localhost", "127.0.0.1", "::1") and not cert and not allow_http:
+    clean_host = _normalize_bind_host(host)
+    if clean_host not in ("localhost", "127.0.0.1", "::1") and not cert and not allow_http:
         raise ValueError("Non-loopback binding requires TLS or --allow-http for an explicitly trusted private network")
     if bool(cert) != bool(key):
         raise ValueError("Provide both --tls-cert and --tls-key")
     server = make_hub_server(
         hub_dir,
-        host,
+        clean_host,
         port,
         verify_tls=verify_tls,
         config_path=config_path,
@@ -995,25 +1365,32 @@ def serve_hub(
         mock_mode=mock_mode,
         monitoring_mode=monitoring_mode,
         standby_grace_s=standby_grace_s,
+        allowed_hosts=allowed_hosts,
     )
-    if cert:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(
-            server.socket,
-            server_side=True,
-            do_handshake_on_connect=False,
-        )
-    _warn_if_insecure_exposure(host, server.server_port, server._hub_kernel)
-    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-        def _handle_term(*_):
-            threading.Thread(target=server.shutdown, daemon=True).start()
-        signal.signal(signal.SIGTERM, _handle_term)
-    server._hub_service.start_poller()
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if cert:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            server.socket = context.wrap_socket(
+                server.socket,
+                server_side=True,
+                do_handshake_on_connect=False,
+            )
+        _warn_if_insecure_exposure(clean_host, server.server_port, server._hub_kernel)
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+            shutdown_once = threading.Event()
+
+            def _handle_term(*_):
+                if not shutdown_once.is_set():
+                    shutdown_once.set()
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+
+            signal.signal(signal.SIGTERM, _handle_term)
+        server._hub_service.start_poller()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
     finally:
         server._hub_service.stop_poller()
         server.server_close()

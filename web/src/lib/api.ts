@@ -2,17 +2,18 @@ import type {
   AiConfig,
   AiSkill,
   AuthUser,
-  CloudInstance,
   CloudInstancesResponse,
   CloudPowerAction,
   CloudPowerResult,
   CloudProviderStatus,
+  CloudSshInfo,
   CloudWallet,
   FutureProviderBlueprint,
   GpuActionDetails,
   HealthReport,
   HistoryPoint,
   JobCapabilities,
+  JobLogResponse,
   JobReport,
   MonitoringState,
   MonitorSnapshot,
@@ -41,6 +42,38 @@ export class ApiError extends Error {
   }
 }
 
+const GATEWAY_HINT: Record<number, string> = {
+  502: "网关无法连接 Hub（Bad Gateway）",
+  503: "服务暂不可用",
+  504: "网关等待 Hub 超时（Gateway Timeout）",
+};
+
+const MAX_ERROR_CHARS = 180;
+
+function clip(s: string, n = MAX_ERROR_CHARS): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/**
+ * A reverse proxy in front of the Hub (nginx / Caddy / a corporate gateway) answers 502 / 504 with
+ * a whole HTML page. Never paste that markup into the UI: keep `<title>` / `<h1>` as a short line.
+ */
+export function sanitizeErrorBody(text: string, status: number): string {
+  const raw = text.trim();
+  if (!raw) return GATEWAY_HINT[status] ?? `HTTP ${status}`;
+  const looksHtml = /^<(?:!doctype|html|head|body|\?xml)/i.test(raw) || /<\/(?:html|body|head|title|h1)>/i.test(raw);
+  if (!looksHtml) return clip(raw);
+  const pick = (re: RegExp) => {
+    const m = re.exec(raw);
+    return m ? m[1].replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").trim() : "";
+  };
+  const heading = pick(/<title[^>]*>([\s\S]*?)<\/title>/i) || pick(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const hint = GATEWAY_HINT[status];
+  const base = heading ? clip(heading, 80) : `HTTP ${status}`;
+  return hint && !base.includes(hint) ? `${base} · ${hint}` : base;
+}
+
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: "include",
@@ -52,20 +85,24 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const text = await res.text();
   let data: unknown = {};
+  let parsed = true;
   try {
     data = text ? JSON.parse(text) : {};
   } catch {
-    data = { error: text };
+    parsed = false;
   }
   if (!res.ok) {
+    if (!parsed) throw new ApiError(sanitizeErrorBody(text, res.status), res.status);
     const body = data as { error?: unknown; errorDetail?: { code?: string; message?: string } };
     const raw = body?.error;
     const msg =
       typeof raw === "string" && raw
         ? raw
         : body?.errorDetail?.message || (raw && typeof raw === "object" && "message" in raw ? String((raw as { message: unknown }).message) : "") || `HTTP ${res.status}`;
-    throw new ApiError(msg, res.status, body?.errorDetail?.code);
+    throw new ApiError(clip(msg, 400), res.status, body?.errorDetail?.code);
   }
+  // A 200 that is not JSON (an SPA fallback page, a captive portal) is a failure, not data.
+  if (!parsed) throw new ApiError(`接口返回了非 JSON 内容：${sanitizeErrorBody(text, res.status)}`, res.status, "NON_JSON");
   return data as T;
 }
 
@@ -111,6 +148,14 @@ export const api = {
   createInteractive: (payload: Omit<SubmitJobPayload, "jobKind">) =>
     apiJson<OkEnvelope<SubmitJobDetails>>("/api/plugins/jobs/interactive", post({ ...payload, jobKind: "interactive" })),
   cancelJob: (jobId: string) => apiJson<OkEnvelope>(`/api/plugins/jobs/${enc(jobId)}/cancel`, post()),
+  /** Bounded tail of a job's stdout / stderr (`lines` clamped 1..2000 by the hub, default 200). */
+  getJobLogs: (jobId: string, opts: { lines?: number; stream?: "stdout" | "stderr" } = {}) => {
+    const qs = new URLSearchParams();
+    if (opts.lines !== undefined) qs.set("lines", String(Math.max(1, Math.min(2000, Math.round(opts.lines)))));
+    if (opts.stream) qs.set("stream", opts.stream);
+    const q = qs.toString();
+    return apiJson<JobLogResponse>(`/api/plugins/jobs/${enc(jobId)}/logs${q ? `?${q}` : ""}`);
+  },
   reportJob: (jobId: string, report: JobReport) => apiJson<OkEnvelope>(`/api/plugins/jobs/${enc(jobId)}/report`, post(report)),
   /** Single-GPU Drain. `node` is the Slurm node name; index space defaults to physical. */
   drainGpu: (
@@ -137,13 +182,25 @@ export const api = {
     );
   },
   getCloudSsh: (provider: string, instanceId: string, clusterId?: string) =>
-    apiJson<{ configured: boolean; provider: string; instanceId: string; ssh: CloudInstanceSsh | null }>(
+    apiJson<{ configured: boolean; provider: string; instanceId: string; clusterId?: string; message?: string; ssh: CloudSshInfo | null }>(
       `/api/plugins/cloud/${enc(provider)}/instances/${enc(instanceId)}/ssh${clusterId ? `?clusterId=${enc(clusterId)}` : ""}`
     ),
-  cloudPower: (provider: string, instanceId: string, action: CloudPowerAction, clusterId?: string) =>
+  /** `release` is irreversible: the hub refuses it unless `confirm: true` is sent explicitly. */
+  cloudPower: (
+    provider: string,
+    instanceId: string,
+    action: CloudPowerAction,
+    opts: { clusterId?: string; tier?: string; confirm?: boolean } = {}
+  ) =>
     apiJson<CloudPowerResult>(
       `/api/plugins/cloud/${enc(provider)}/instances/${enc(instanceId)}/power`,
-      post(clusterId ? { action, clusterId } : { action })
+      post({
+        action,
+        ...(opts.clusterId ? { clusterId: opts.clusterId } : {}),
+        // AutoDL routes Standard vs Pro instances by tier.
+        ...(opts.tier ? { tier: opts.tier } : {}),
+        ...(opts.confirm ? { confirm: true } : {}),
+      })
     ),
 
   // ── AI integration (Streamable HTTP MCP at /mcp) ──────────────────────────
@@ -168,8 +225,6 @@ export const api = {
       post({ excludedGpus, reasons })
     ),
 };
-
-type CloudInstanceSsh = NonNullable<CloudInstance["ssh"]>;
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { Ban, Fan, Flame, Gauge, Ghost, Hourglass, Layers, Terminal, Thermometer, UserX, Wrench, Zap } from "lucide-react";
@@ -9,10 +9,12 @@ import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { NodeSnapshot } from "../../types";
 import { GpuTank } from "./GpuMatrix";
-import { gpuStateWord, gpuView, VRAM_CRIT_PCT, VRAM_FULL_PCT, type GpuView } from "./node-state";
+import { gpuStateWord, gpuView, sortedGpus, VRAM_CRIT_PCT, VRAM_FULL_PCT, type GpuView } from "./node-state";
 import { peekStore } from "./peek-store";
 
 const PEEK_W = 268;
+/** Viewport margin the peek never crosses. */
+const EDGE = 8;
 
 /**
  * Hover peek for a GPU cell — where the fine detail lives (who holds it, clocks, fan, power cap,
@@ -21,6 +23,8 @@ const PEEK_W = 268;
  */
 export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) {
   const target = useSyncExternalStore(peekStore.subscribe, peekStore.get, peekStore.get);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [boxH, setBoxH] = useState(0);
 
   // Anchors are viewport coordinates: any scroll invalidates them.
   useEffect(() => {
@@ -35,23 +39,42 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
   }, [target]);
 
   const node = target ? nodes.find((n) => n.id === target.nodeId) : undefined;
-  const gpu = node && target ? node.gpus.find((g) => g.index === target.index) : undefined;
-
-  let x = 0;
-  let y = 0;
-  let below = false;
-  if (target) {
-    const vw = window.innerWidth;
-    x = Math.max(PEEK_W / 2 + 8, Math.min(vw - PEEK_W / 2 - 8, target.rect.left + target.rect.width / 2));
-    below = target.rect.top < 290;
-    y = below ? target.rect.bottom + 8 : target.rect.top - 8;
-  }
+  // sortedGpus: a shielded placeholder cell (masked card the hub left out) has a peek too.
+  const gpu = node && target ? sortedGpus(node).find((g) => g.index === target.index) : undefined;
 
   const v = gpu ? gpuView(gpu) : null;
   const role = gpu ? gpuRole(gpu) : null;
   const procs = gpu?.processes ?? [];
   const idleMs = gpu?.idleSince ? Math.max(0, now - gpu.idleSince) : 0;
   const faulty = v?.mask === "fault";
+
+  // Measure the real height after each render (content varies: fault card vs process list) so
+  // the placement below can clamp it inside the viewport. Converges in one extra pass at most.
+  useLayoutEffect(() => {
+    const h = boxRef.current?.offsetHeight ?? 0;
+    if (h > 0 && Math.abs(h - boxH) > 1) setBoxH(h);
+  });
+
+  let x = 0;
+  let y = 0;
+  let below = false;
+  if (target) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const h = boxH || (faulty ? 170 : 330);
+    x = Math.max(PEEK_W / 2 + EDGE, Math.min(vw - PEEK_W / 2 - EDGE, target.rect.left + target.rect.width / 2));
+    const spaceAbove = target.rect.top - EDGE * 2;
+    const spaceBelow = vh - target.rect.bottom - EDGE * 2;
+    // Prefer above (the pointer comes from below the matrix header); flip only when it does not fit.
+    below = spaceAbove < h && spaceBelow > spaceAbove;
+    if (below) {
+      // y = top edge: never past the bottom of the viewport, never above its top.
+      y = Math.max(EDGE, Math.min(target.rect.bottom + EDGE, vh - EDGE - h));
+    } else {
+      // y = bottom edge (the box is shifted up by its own height): keep the top edge on screen.
+      y = Math.min(vh - EDGE, Math.max(target.rect.top - EDGE, h + EDGE));
+    }
+  }
 
   return createPortal(
     <AnimatePresence>
@@ -65,7 +88,9 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
           transition={{ x: spring.peek, y: spring.peek, scale: spring.pop, opacity: { duration: 0.12 } }}
         >
           <div
+            ref={boxRef}
             role="tooltip"
+            data-testid="gpu-peek"
             className={cn(
               "-translate-x-1/2 rounded-xl border border-line-strong bg-raised p-3 text-[11.5px] shadow-pop",
               !below && "-translate-y-full"

@@ -12,7 +12,12 @@ class NoneAuthPlugin:
     version = "0.2.0"
     description = "第一版默认免认证模式，放行请求并返回匿名管理员上下文；未来可无缝切换外部 OAuth/ForwardAuth。"
 
-    def authenticate(self, headers: Mapping[str, str]) -> AuthContext:
+    def authenticate(
+        self,
+        headers: Mapping[str, str],
+        *,
+        remote_addr: str | None = None,
+    ) -> AuthContext:
         return AuthContext(
             user_id="local-admin",
             name="Local Admin",

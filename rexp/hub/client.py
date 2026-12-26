@@ -1,13 +1,15 @@
 """Remote HTTP client and local session config for talking to a Central Hub."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
 import ssl
+import tempfile
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from rexp.core.machine import machine_dir
 
@@ -33,12 +35,61 @@ def load_hub_client_config() -> dict:
 def save_hub_client_config(data: dict) -> Path:
     path = hub_client_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(data, stream, ensure_ascii=False, indent=2)
-    tmp.replace(path)
+    serialized = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            tf.write(serialized)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return path
+
+
+def _should_bypass_proxy(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _seg(value: object) -> str:
+    return quote(str(value), safe="")
 
 
 class HubClientError(RuntimeError):
@@ -55,16 +106,52 @@ class HubClient:
         token: str | None = None,
         *,
         verify_tls: bool | None = None,
+        ca_cert: str | None = None,
         timeout: float = 20.0,
+        extra_headers: dict[str, str] | None = None,
     ):
         cfg = load_hub_client_config()
-        resolved_url = base_url or os.environ.get("REXP_HUB_URL") or cfg.get("url")
+        cfg_url = str(cfg.get("url") or "").rstrip("/")
+        resolved_url = base_url or os.environ.get("REXP_HUB_URL") or cfg_url
         if not resolved_url:
             raise ValueError("Hub URL is not configured. Run `rexp hub login --url http://<hub>:8800 ...` first.")
         self.base_url = str(resolved_url).rstrip("/")
-        self.token = token if token is not None else (os.environ.get("REXP_HUB_TOKEN") or cfg.get("token") or "")
-        self.verify_tls = cfg.get("verify_tls", True) if verify_tls is None else verify_tls
-        self.timeout = timeout
+        same_as_saved = bool(cfg_url) and (self.base_url == cfg_url)
+
+        if token is not None:
+            self.token = token
+        elif os.environ.get("REXP_HUB_TOKEN"):
+            self.token = os.environ.get("REXP_HUB_TOKEN", "")
+        elif same_as_saved:
+            self.token = str(cfg.get("token") or "")
+        else:
+            # Never leak saved token to an explicitly different Hub URL
+            self.token = ""
+
+        if verify_tls is not None:
+            self.verify_tls = bool(verify_tls)
+        elif same_as_saved:
+            self.verify_tls = bool(cfg.get("verify_tls", True))
+        else:
+            # Never leak verify_tls=False across different Hub URLs
+            self.verify_tls = True
+
+        self.ca_cert = str(Path(str(ca_cert).strip()).expanduser()) if ca_cert and str(ca_cert).strip() else None
+        self.timeout = float(timeout)
+        self.extra_headers = {str(k): str(v) for k, v in (extra_headers or {}).items()}
+
+    def _build_opener(self, url: str):
+        handlers: list[object] = []
+        if _should_bypass_proxy(url):
+            handlers.append(ProxyHandler({}))
+        if url.lower().startswith("https://"):
+            if not self.verify_tls:
+                ctx = ssl._create_unverified_context()
+                handlers.append(HTTPSHandler(context=ctx))
+            elif self.ca_cert:
+                ctx = ssl.create_default_context(cafile=str(Path(self.ca_cert).expanduser()))
+                handlers.append(HTTPSHandler(context=ctx))
+        return build_opener(*handlers)
 
     def request(
         self,
@@ -74,24 +161,32 @@ class HubClient:
         query: dict | None = None,
         body: dict | None = None,
         auth: bool = True,
+        timeout: float | None = None,
     ) -> dict:
         url = f"{self.base_url}{path}"
         if query:
             filtered = {k: str(v) for k, v in query.items() if v is not None}
             if filtered:
                 url = f"{url}?{urlencode(filtered)}"
-        headers = {}
+        headers = dict(self.extra_headers)
         if auth and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        m_upper = method.upper()
         data = None
-        if method.upper() == "POST":
+        if m_upper == "POST" or (m_upper in ("PUT", "PATCH", "DELETE") and body is not None):
             headers["Content-Type"] = "application/json; charset=utf-8"
-            data = json.dumps(body or {}, ensure_ascii=False).encode("utf-8")
-        req = Request(url, data=data, headers=headers, method=method.upper())
-        ctx = ssl._create_unverified_context() if (url.startswith("https://") and not self.verify_tls) else None
+            data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+        req = Request(url, data=data, headers=headers, method=m_upper)
+        eff_timeout = self.timeout if timeout is None else float(timeout)
         try:
-            with urlopen(req, timeout=self.timeout, context=ctx) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            opener = self._build_opener(url)
+            with opener.open(req, timeout=eff_timeout) as resp:
+                raw = resp.read()
+                if resp.status in (202, 204) and not raw.strip():
+                    return {"ok": True, "status": resp.status}
+                if not raw.strip():
+                    return {"ok": True, "status": resp.status}
+                return json.loads(raw.decode("utf-8"))
         except HTTPError as exc:
             message = f"Hub returned HTTP {exc.code}"
             try:
@@ -139,10 +234,13 @@ class HubClient:
         *,
         role: str = "member",
         server_username: str | None = None,
+        server_uid: int | None = None,
     ) -> dict:
         body: dict = {"username": username, "password": password, "role": role}
         if server_username:
             body["server_username"] = server_username
+        if server_uid is not None:
+            body["server_uid"] = int(server_uid)
         return self.request("POST", "/api/v1/hub/users", body=body)
 
     def list_users(self) -> dict:
@@ -170,43 +268,43 @@ class HubClient:
         query: dict = {"page": page, "page_size": page_size, "status": status, "search": search}
         if mine:
             query["mine"] = "1"
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs", query=query)
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/runs", query=query)
 
     def node_queue(self, node_id: str, *, page: int = 1, page_size: int = 30, mine: bool = False) -> dict:
         query: dict = {"page": page, "page_size": page_size}
         if mine:
             query["mine"] = "1"
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/queue", query=query)
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/queue", query=query)
 
     def node_resources(self, node_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/resources")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/resources")
 
     def node_assets(self, node_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/assets")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/assets")
 
     def node_run(self, node_id: str, run_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}")
 
     def node_logs(self, node_id: str, run_id: str, *, lines: int = 100) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/logs", query={"lines": lines})
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/logs", query={"lines": lines})
 
     def node_run_results(self, node_id: str, run_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/results")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/results")
 
     def node_read_file(self, node_id: str, run_id: str, rel_path: str, *, max_bytes: int = 262144) -> dict:
         return self.request(
             "GET",
-            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/file",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/file",
             query={"path": rel_path, "max_bytes": max_bytes},
         )
 
     def node_evaluate(self, node_id: str, run_id: str, *, script: str | None = None) -> dict:
         body = {"script": script} if script else {}
-        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/evaluate", body=body)
+        return self.request("POST", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/actions/evaluate", body=body)
 
     def node_analyze(self, node_id: str, run_id: str, *, script: str | None = None) -> dict:
         body = {"script": script} if script else {}
-        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/analyze", body=body)
+        return self.request("POST", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/actions/analyze", body=body)
 
     def cluster_tune(self, *, owner: str = "", mine: bool = False) -> dict:
         query: dict = {}
@@ -218,10 +316,10 @@ class HubClient:
 
     def node_tune_list(self, node_id: str, *, mine: bool = False) -> dict:
         query = {"mine": "1"} if mine else {}
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune", query=query)
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/tune", query=query)
 
     def node_tune_summary(self, node_id: str, run_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/tune/{_seg(run_id)}")
 
     def node_tune_trials(
         self,
@@ -237,7 +335,7 @@ class HubClient:
     ) -> dict:
         return self.request(
             "GET",
-            f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/trials",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/tune/{_seg(run_id)}/trials",
             query={
                 "page": page,
                 "page_size": page_size,
@@ -249,21 +347,25 @@ class HubClient:
         )
 
     def node_tune_charts(self, node_id: str, run_id: str, metric: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/charts", query={"metric": metric})
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/tune/{_seg(run_id)}/charts", query={"metric": metric})
 
     def node_tune_trial(self, node_id: str, run_id: str, trial_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/trial/{trial_id}")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/tune/{_seg(run_id)}/trial/{_seg(trial_id)}")
 
     def node_tune_policy(self, node_id: str, run_id: str, yield_to_normal: bool) -> dict:
         return self.request(
             "POST",
-            f"/api/v1/hub/nodes/{node_id}/tune/{run_id}/policy",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/tune/{_seg(run_id)}/policy",
             body={"yield_to_normal": bool(yield_to_normal)},
         )
 
     def node_run_action(self, node_id: str, run_id: str, action: str, *, confirm: bool = False) -> dict:
         body = {"confirmRunId": run_id} if (action in ("cancel", "clean") and confirm) else {}
-        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/{action}", body=body)
+        return self.request(
+            "POST",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/actions/{_seg(action)}",
+            body=body,
+        )
 
     def preview_placement(
         self,
@@ -296,34 +398,35 @@ class HubClient:
         from rexp.server.lab_client import pack_project_sources
 
         payload = pack_project_sources(project_dir, config_file, version=version)
+        submit_timeout = max(self.timeout, 120.0)
         if not node_id or node_id == "auto":
-            return self.request("POST", "/api/v1/hub/submit", body=payload)
-        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/submit", body=payload)
+            return self.request("POST", "/api/v1/hub/submit", body=payload, timeout=submit_timeout)
+        return self.request("POST", f"/api/v1/hub/nodes/{_seg(node_id)}/submit", body=payload, timeout=submit_timeout)
 
     def set_priority(self, node_id: str, run_id: str, priority: int) -> dict:
         return self.request(
             "POST",
-            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/priority",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/actions/priority",
             body={"priority": priority},
         )
 
     def priority_plan(self, node_id: str, run_id: str) -> dict:
-        return self.request("GET", f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/priority-plan")
+        return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/priority-plan")
 
     def expedite(self, node_id: str, run_id: str, confirmation: dict) -> dict:
         return self.request(
             "POST",
-            f"/api/v1/hub/nodes/{node_id}/runs/{run_id}/actions/expedite",
+            f"/api/v1/hub/nodes/{_seg(node_id)}/runs/{_seg(run_id)}/actions/expedite",
             body={"confirmation": confirmation},
         )
 
     def scheduler(self, node_id: str, action: str | None = None, *, confirm_node_id: str | None = None) -> dict:
         if not action:
-            return self.request("GET", f"/api/v1/hub/nodes/{node_id}/scheduler")
+            return self.request("GET", f"/api/v1/hub/nodes/{_seg(node_id)}/scheduler")
         body: dict = {"action": action}
         if confirm_node_id:
             body["confirmNodeId"] = confirm_node_id
-        return self.request("POST", f"/api/v1/hub/nodes/{node_id}/scheduler", body=body)
+        return self.request("POST", f"/api/v1/hub/nodes/{_seg(node_id)}/scheduler", body=body)
 
     # ---------------- Unified Open Micro-Kernel API helpers ----------------
     def monitor_snapshot(self) -> dict:
@@ -333,10 +436,15 @@ class HubClient:
         return self.request("GET", "/api/plugins/monitor/status")
 
     def node_health_report(self, node_id: str) -> dict:
-        return self.request("GET", f"/api/plugins/health/report/{node_id}")
+        return self.request("GET", f"/api/plugins/health/report/{_seg(node_id)}")
 
     def node_health_check(self, node_id: str) -> dict:
-        return self.request("POST", f"/api/plugins/health/check/{node_id}", body={})
+        return self.request(
+            "POST",
+            f"/api/plugins/health/check/{_seg(node_id)}",
+            body={},
+            timeout=max(self.timeout, 60.0),
+        )
 
     def slurm_status(self) -> dict:
         return self.request("GET", "/api/plugins/jobs/status")
@@ -353,6 +461,13 @@ class HubClient:
     def slurm_history(self, *, limit: int = 50) -> dict:
         return self.request("GET", "/api/plugins/jobs/history", query={"limit": limit})
 
+    def slurm_job_logs(self, job_id: str, *, lines: int = 200, stream: str = "stdout") -> dict:
+        return self.request(
+            "GET",
+            f"/api/plugins/jobs/{_seg(job_id)}/logs",
+            query={"lines": lines, "stream": stream},
+        )
+
     def slurm_submit(self, spec: dict) -> dict:
         return self.request("POST", "/api/plugins/jobs/submit", body=spec)
 
@@ -360,20 +475,35 @@ class HubClient:
         return self.request("POST", "/api/plugins/jobs/interactive", body=spec)
 
     def slurm_cancel(self, job_id: str) -> dict:
-        return self.request("POST", f"/api/plugins/jobs/{job_id}/cancel", body={})
+        return self.request("POST", f"/api/plugins/jobs/{_seg(job_id)}/cancel", body={})
 
-    def slurm_drain_gpu(self, node: str, gpu_index: int, reason: str, *, kind: str = "manual") -> dict:
+    def slurm_drain_gpu(
+        self,
+        node: str,
+        gpu_index: int,
+        reason: str,
+        *,
+        kind: str = "manual",
+        index_space: str = "physical",
+    ) -> dict:
         return self.request(
             "POST",
-            f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/drain",
-            body={"reason": reason, "kind": kind},
+            f"/api/plugins/jobs/nodes/{_seg(node)}/gpus/{_seg(gpu_index)}/drain",
+            body={"reason": reason, "kind": kind, "indexSpace": index_space},
         )
 
-    def slurm_resume_gpu(self, node: str, gpu_index: int, *, force: bool = False) -> dict:
+    def slurm_resume_gpu(
+        self,
+        node: str,
+        gpu_index: int,
+        *,
+        force: bool = False,
+        index_space: str = "physical",
+    ) -> dict:
         return self.request(
             "POST",
-            f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/resume",
-            body={"force": bool(force)},
+            f"/api/plugins/jobs/nodes/{_seg(node)}/gpus/{_seg(gpu_index)}/resume",
+            body={"force": bool(force), "indexSpace": index_space},
         )
 
     def slurm_report_job(
@@ -394,7 +524,7 @@ class HubClient:
             body["message"] = message
         if metrics is not None:
             body["metrics"] = metrics
-        return self.request("POST", f"/api/plugins/jobs/{job_id}/report", body=body)
+        return self.request("POST", f"/api/plugins/jobs/{_seg(job_id)}/report", body=body)
 
     def cloud_providers(self) -> dict:
         return self.request("GET", "/api/plugins/cloud/providers")
@@ -403,8 +533,12 @@ class HubClient:
         return self.request("GET", "/api/plugins/cloud/instances")
 
     def cloud_wallet(self, provider: str) -> dict:
-        return self.request("GET", f"/api/plugins/cloud/{provider}/wallet")
+        return self.request("GET", f"/api/plugins/cloud/{_seg(provider)}/wallet")
 
     def cloud_ssh(self, provider: str, instance_id: str, *, cluster_id: str | None = None) -> dict:
         query = {"clusterId": cluster_id} if cluster_id else None
-        return self.request("GET", f"/api/plugins/cloud/{provider}/instances/{instance_id}/ssh", query=query)
+        return self.request(
+            "GET",
+            f"/api/plugins/cloud/{_seg(provider)}/instances/{_seg(instance_id)}/ssh",
+            query=query,
+        )

@@ -5,10 +5,12 @@
 //   NODE_PATH=/tmp/pw-runner/node_modules node tools/ui_smoke.cjs
 //
 // Captures the review screenshots (desktop 1440 + phone 390, incl. the 插件与节点 page with the AI
-// integration card), asserts the layout / picker fixes, the REXP Lab Hub header, the zero-idle-GPU
-// red lines (no backdrop-filter / fixed background / infinite animation) and physical GPU numbers on
-// job cards, and fails on ANY console.error, page error or 4xx/5xx. Never run a frontend build
-// locally — this script consumes the CI-built web/dist.
+// integration card, the Job Logs dialog, the node drawer and the cloud page), asserts the layout /
+// picker fixes, the REXP Lab Hub header, a live SSE stream, the zero-idle-GPU red lines (no
+// backdrop-filter / fixed background / infinite animation), physical GPU numbers on job cards, the
+// Job Logs dialog against the hub's real logs route, and zero horizontal overflow at 390px. Fails on
+// ANY console.error, page error or 4xx/5xx. Only the hub's own --mock data is used (no request
+// interception). Never run a frontend build locally — this script consumes the CI-built web/dist.
 "use strict";
 
 const fs = require("fs");
@@ -96,7 +98,7 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 7 && cells.write === 3 && cells.admin === 2, `${tag}: 12 tools as 7 read / 3 write / 2 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 8 && cells.write === 3 && cells.admin === 2, `${tag}: 13 tools as 8 read / 3 write / 2 admin cells (${JSON.stringify(cells)})`);
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
@@ -150,35 +152,42 @@ async function zeroIdleGpu(page, tag) {
   check(r.loops.length === 0, `${tag}: no infinite animation (${list(r.loops)})`);
 }
 
-/** A GPU job on node-kss (phys 0 = masked V100, phys 1 = 4080S = Slurm #0); appended to the sacct answer. */
-const KSS_JOB_ID = "9105";
-function kssHistoryJob() {
-  const now = Math.floor(Date.now() / 1000);
-  return {
-    jobId: KSS_JOB_ID,
-    name: "bench-4080s",
-    user: "carol",
-    account: "lab",
-    partition: "zone-a",
-    qos: "normal",
-    state: "completed",
-    slurmStates: ["COMPLETED"],
-    stateReason: "",
-    nodes: "node-kss",
-    features: "bf16",
-    cpus: 4,
-    memoryMb: 8192,
-    timeLimitMin: 60,
-    gpuCount: 1,
-    gpuType: "rtx4080s",
-    allocatedGpuIndices: [0],
-    submitTime: now - 5400,
-    eligibleTime: now - 5400,
-    startTime: now - 5390,
-    endTime: now - 3600,
-    elapsedSec: 1790,
-    exitCode: 0,
-  };
+/** Waits until the element's text contains `needle`; resolves to whether it did (never throws). */
+/** Waits until `selector`'s text contains `needle` (a string) or matches it (a RegExp). */
+async function waitText(page, selector, needle, timeout = 10_000) {
+  const isRe = needle instanceof RegExp;
+  try {
+    await page.waitForFunction(
+      ({ sel, txt, re, flags }) => {
+        const text = (document.querySelector(sel) || {}).textContent || "";
+        return re ? new RegExp(txt, flags).test(text) : text.includes(txt);
+      },
+      { sel: selector, txt: isRe ? needle.source : needle, re: isRe, flags: isRe ? needle.flags : "" },
+      { timeout }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** After an overlay closes, the shared ref-counted body scroll lock must be fully released. */
+async function scrollUnlocked(page, label) {
+  const ok = await page
+    .waitForFunction(() => document.body.style.overflow !== "hidden", null, { timeout: 5_000 })
+    .then(() => true, () => false);
+  check(ok, `${label}: <body> scroll lock released (overflow=${await page.evaluate(() => document.body.style.overflow || "''")})`);
+}
+
+/** The fixed overlay that hosts a dialog / drawer must not scroll sideways either. */
+async function overlayFits(page, selector, label) {
+  const over = await page.locator(selector).evaluateAll((els) =>
+    els
+      .flatMap((el) => [el, el.parentElement].filter(Boolean))
+      .filter((el) => el.scrollWidth > el.clientWidth + 1)
+      .map((el) => `${el.tagName.toLowerCase()} ${el.scrollWidth}>${el.clientWidth}`)
+  );
+  check(over.length === 0, `${label}: overlay fits the viewport (${over.join(", ") || "all fit"})`);
 }
 
 async function noTruncatedRadios(page, groupLabel) {
@@ -204,6 +213,20 @@ async function noTruncatedRadios(page, groupLabel) {
   await brandHeader(page, "desktop");
   await zeroIdleGpu(page, "desktop monitor");
 
+  // Live SSE: the stream opens after the boot delay and keeps pushing snapshots (the hub also sends
+  // `event: ping` keepalives, which the client watchdog relies on).
+  const live = await page
+    .waitForSelector('[data-stream-status="live"]', { timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+  check(live, `SSE stream live (data-stream-status=${await page.locator("[data-stream-status]").first().getAttribute("data-stream-status")})`);
+  check((await page.locator('[data-testid="monitoring-control"]').getAttribute("data-status")) === "live", "monitoring control reports the live stream");
+  const syncLabel = page.locator('header [title="最近一次同步时间"]');
+  const syncA = (await syncLabel.count()) ? await syncLabel.innerText() : "";
+  await page.waitForTimeout(3_500);
+  const syncB = (await syncLabel.count()) ? await syncLabel.innerText() : "";
+  check(Boolean(syncA) && syncA !== syncB, `SSE snapshots keep arriving (sync ${syncA || "?"} → ${syncB || "?"})`);
+
   // Fix #1: the power readout never wraps; no footer overflows its card.
   const power = await page.locator('[data-testid="card-power"]').evaluateAll((els) =>
     els.map((el) => Math.round(el.getBoundingClientRect().height))
@@ -223,7 +246,7 @@ async function noTruncatedRadios(page, groupLabel) {
   check((await page.locator('[data-testid="matrix-legend"]').count()) === 1, "matrix legend present");
 
   // Drawer on the host with the masked V100 + the P8 4080S.
-  await page.locator('[data-testid="node-card"][data-node-id="node-kss"] header button').first().click();
+  await page.locator('[data-testid="node-card"][data-node-id="node-mixed-a"] header button').first().click();
   await page.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
   await page.waitForTimeout(700);
   check((await page.locator('[data-testid="drawer-tags"]').count()) === 1, "drawer capability tags present");
@@ -243,31 +266,62 @@ async function noTruncatedRadios(page, groupLabel) {
   await shot(page, "desktop-drawer.png");
   await page.keyboard.press("Escape");
   await page.waitForTimeout(500);
-
-  // B3: job cards name the physical GPU. The mock sacct history has no GPU job on node-kss, so
-  // append one (Slurm #0 there is physical #1 — the masked V100 is physical #0).
-  await page.route("**/api/plugins/jobs/history**", async (route) => {
-    const response = await route.fetch();
-    const json = await response.json();
-    json.jobs = [...(json.jobs || []).filter((j) => j.jobId !== KSS_JOB_ID), kssHistoryJob()];
-    await route.fulfill({ response, json });
-  });
+  await scrollUnlocked(page, "desktop drawer closed");
 
   // Jobs & picker: require NVLink, ask for 2 cards → the 8×3090 NVLink host is the only hit.
   await nav(page, 1);
   await page.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await page.waitForTimeout(600);
-  const kssCard = page.locator(`[data-testid="job-card"][data-job-id="${KSS_JOB_ID}"]`);
-  await kssCard.waitFor({ timeout: 15_000 });
-  const kssText = (await kssCard.innerText()).replace(/\s+/g, " ");
-  const kssGpuTitle = (await kssCard.locator('[title*="物理序号"]').first().getAttribute("title")) || "";
-  check(
-    /node-kss\s*·\s*GPU 1(?!\d)/.test(kssText) && !/GPU 0(?!\d)/.test(kssText),
-    `node-kss job shows physical GPU 1, never the masked GPU 0 (${kssText})`
-  );
-  check(/Slurm 序号 0 → 物理序号 1/.test(kssGpuTitle), `node-kss job maps Slurm #0 → physical #1 (${kssGpuTitle || "no title"})`);
+  check((await page.evaluate(() => location.hash)) === "#/jobs", `hash route follows the page (${await page.evaluate(() => location.hash)})`);
+  check((await page.title()).startsWith("REXP Lab Hub · 作业"), `document title names the page (${await page.title()})`);
+
+  // Job cards name the physical GPUs (Slurm → physical remapping itself is unit-tested in
+  // web/test/job-lanes.test.ts). Only the hub's own mock queue is used — no request interception.
+  const card101 = page.locator('[data-testid="job-card"][data-job-id="101"]');
+  await card101.waitFor({ timeout: 15_000 });
+  const text101 = (await card101.innerText()).replace(/\s+/g, " ");
+  check(/node-main\s*·\s*GPU 0,1,2,3(?![\d,])/.test(text101), `job 101 shows node-main · GPU 0,1,2,3 (${text101})`);
+  const title101 = (await card101.locator('[title*="物理"]').first().getAttribute("title")) || "";
+  check(title101.includes("node-main"), `job 101 placement tooltip names the node (${title101 || "no title"})`);
+  const text103 = (await page.locator('[data-testid="job-card"][data-job-id="103"]').innerText()).replace(/\s+/g, " ");
+  check(/Resources/.test(text103) && /node-mixed-a/.test(text103), `queued job 103 shows Slurm's reason (${text103})`);
   check((await page.locator('[data-testid="history-warning"]').count()) === 0, "sacct history healthy: no history warning");
+  check((await page.locator('[data-testid="jobs-list-error"]').count()) === 0, "job list loaded without error");
+  check((await page.locator('[data-testid="job-logs-button"]').count()) === (await page.locator('[data-testid="job-card"]').count()), "every job card offers 日志");
   await zeroIdleGpu(page, "desktop jobs");
+
+  // Job Logs & details (job 101): hub logs route, stream switch, line count, submission details.
+  await card101.locator('[data-testid="job-logs-button"]').click();
+  const dlg = page.locator('[data-testid="job-logs-dialog"][data-job-id="101"]');
+  await dlg.waitFor({ timeout: 10_000 });
+  check(await waitText(page, '[data-testid="job-log-content"]', "loss="), "job 101 log tail rendered (loss=…)");
+  const meta101 = (await dlg.locator('[data-testid="job-log-meta"]').innerText()).replace(/\s+/g, " ");
+  check(meta101.includes("/scratch/rexp-slurm-101.out") && meta101.includes("node-main"), `log meta shows path and node (${meta101})`);
+  const dlgText = (await dlg.innerText()).replace(/\s+/g, " ");
+  check(
+    dlgText.includes("torchrun --nproc_per_node=4 train.py") &&
+      dlgText.includes("sbatch --partition=zone-a --gres=gpu:rtx3090:4") &&
+      dlgText.includes("/srv/rexp/projects/qwen3"),
+    "logs dialog shows command, submit line and workdir"
+  );
+  check(dlgText.includes("node-main: GPU 0,1,2,3"), "logs dialog shows the physical placement");
+  await radio(page, "日志流", 1);
+  check(await waitText(page, '[data-testid="job-log-content"]', "stderr 暂无输出"), "stderr toggle fetches the other stream");
+  await radio(page, "日志流", 0);
+  await radio(page, "日志行数", 2);
+  check(await waitText(page, '[data-testid="job-log-content"]', "loss="), "stdout restored after the toggle");
+  check(await waitText(page, '[data-testid="job-log-meta"]', /最后 \d+ 行/), "line-count switch re-reads the tail");
+  await dlg.locator('[data-testid="job-log-refresh"]').click();
+  check(await waitText(page, '[data-testid="job-log-content"]', "loss="), "manual refresh keeps the tail");
+  check((await page.locator('[data-testid="job-log-error"]').count()) === 0, "no log read error");
+  await page.waitForTimeout(400);
+  await zeroIdleGpu(page, "desktop logs dialog");
+  await shot(page, "desktop-job-logs.png");
+  await page.keyboard.press("Escape");
+  await dlg.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+  check((await dlg.count()) === 0, "Esc closes the logs dialog");
+  await scrollUnlocked(page, "logs dialog closed");
+  await page.waitForTimeout(300);
   // Any type: the flagship's 4090 #1 really holds a rogue process the Slurm count misses → −1 is right.
   const flagAny = page.locator('[data-testid="candidate-row"][data-node="node-flagship"]');
   check((await flagAny.getAttribute("data-rogue")) === "1", `any type: flagship rogue deduction is the real one (data-rogue=${await flagAny.getAttribute("data-rogue")})`);
@@ -308,6 +362,11 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.waitForTimeout(500);
   check((await page.locator('[data-testid="provider-card"]').count()) === 3, "3 cloud provider cards");
   check(!/(^|\s)hatch(\s|$)/.test((await page.locator('[data-lane="off"] header').getAttribute("class")) || ""), "stopped lane: no hatch pattern under the header text");
+  const burnText = (await page.locator('[data-testid="cloud-burn"]').innerText()).replace(/\s+/g, " ");
+  check(burnText.includes("¥2.38") && !/NaN/.test(burnText), `burn line sums the billing instances per currency (${burnText})`);
+  check((await page.locator('[data-testid="provider-card"]').getByText(/账单/).count()) === 0, "provider cards make no bill-viewer claim");
+  check((await page.locator('[data-testid="provider-issue"]').count()) === 0, "mock providers report no list / region / wallet errors");
+  await zeroIdleGpu(page, "desktop cloud");
   await shot(page, "desktop-cloud.png", true);
 
   // 插件与节点 + AI CLI integration (4th nav item)
@@ -324,10 +383,14 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (12)"), "live SKILL.md preview rendered");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (13)"), "live SKILL.md preview rendered");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   check((await page.locator('[data-testid="plugin-group"] [data-status-raw]').evaluateAll((els) => els.filter((el) => /[A-Za-z]/.test(el.textContent || "")).length)) === 0, "plugin status badges are all localised");
+  const badAccel = await page.locator("[data-accelerator]").evaluateAll((els) =>
+    els.filter((el) => !(el.textContent || "").trim() || (el.textContent || "").includes("未知")).map((el) => el.getAttribute("data-accelerator"))
+  );
+  check(badAccel.length === 0, `every host row names its accelerator clearly (${badAccel.join(",") || "ok"})`);
   // Masonry plugin columns: no group is stretched to a taller neighbour (no big empty card body).
   const slack = await page.locator('[data-testid="plugin-group"]').evaluateAll((els) =>
     els.map((el) => {
@@ -358,12 +421,50 @@ async function noTruncatedRadios(page, groupLabel) {
   await noHorizontalOverflow(m, "mobile monitor");
   await shot(m, "mobile-390.png", true);
 
+  // Node drawer at 390: full-width sheet, nothing scrolls sideways.
+  await m.locator('[data-testid="node-card"][data-node-id="node-mixed-a"] header button').first().click();
+  await m.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
+  await m.waitForTimeout(700);
+  await noHorizontalOverflow(m, "mobile drawer");
+  await noInnerOverflow(m, 'aside[role="dialog"] > div.overflow-y-auto', "mobile drawer body");
+  await noInnerOverflow(m, '[data-testid="drawer-gpu-list"]', "mobile drawer GPU list");
+  await zeroIdleGpu(m, "mobile drawer");
+  await shot(m, "mobile-drawer-390.png");
+  await m.keyboard.press("Escape");
+  await m.waitForTimeout(500);
+  await scrollUnlocked(m, "mobile drawer closed");
+
   await nav(m, 1);
   await m.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await m.waitForTimeout(800);
   await noHorizontalOverflow(m, "mobile jobs");
   await noTruncatedRadios(m, "作业类型");
+  await noInnerOverflow(m, '[data-testid="job-card"]', "mobile job cards");
   await shot(m, "mobile-jobs-390.png", true);
+
+  // Job Logs dialog at 390: controls wrap, the tail wraps, nothing scrolls sideways.
+  await m.locator('[data-testid="job-card"][data-job-id="101"] [data-testid="job-logs-button"]').click();
+  await m.waitForSelector('[data-testid="job-logs-dialog"][data-job-id="101"]', { timeout: 10_000 });
+  check(await waitText(m, '[data-testid="job-log-content"]', "loss="), "mobile: job 101 log tail rendered");
+  await m.waitForTimeout(400);
+  await noHorizontalOverflow(m, "mobile logs dialog");
+  await overlayFits(m, '[role="dialog"]', "mobile logs dialog");
+  await insideViewport(m, '[role="dialog"]', 390, "mobile logs dialog panel");
+  await insideViewport(m, '[data-testid="job-log-refresh"]', 390, "mobile log refresh button");
+  await noInnerOverflow(m, '[data-testid="job-log-content"]', "mobile log tail");
+  await zeroIdleGpu(m, "mobile logs dialog");
+  await shot(m, "mobile-job-logs-390.png");
+  await m.keyboard.press("Escape");
+  await m.waitForTimeout(400);
+
+  await nav(m, 2);
+  await m.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
+  await m.waitForTimeout(500);
+  await noHorizontalOverflow(m, "mobile cloud");
+  await noInnerOverflow(m, '[data-testid="cloud-burn"]', "mobile cloud burn line");
+  await noInnerOverflow(m, '[data-testid="cloud-instance"]', "mobile cloud instance rows");
+  await toTop(m);
+  await shot(m, "mobile-cloud-390.png", true);
 
   await nav(m, 3);
   await m.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });

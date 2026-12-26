@@ -4,8 +4,10 @@ import { Blocks, Cloud, CloudOff, LayoutGrid, Rows3, Search, SearchX, TriangleAl
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { nodeZone, ZONES } from "../../lib/fleet";
+import { serverNow } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
+import { useCoarseClock } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import type { ZoneId } from "../../types";
 import { FleetSummary } from "./FleetSummary";
@@ -14,7 +16,15 @@ import { GpuPeek } from "./GpuPeek";
 import { NodeCard } from "./NodeCard";
 import { NodeDrawer } from "./NodeDrawer";
 import { NodeListHeader, NodeRow } from "./NodeRow";
-import { deriveNodeStatus, isOffline, isStreamFrozen, nodeAgg, type NodeStatus } from "./node-state";
+import {
+  attentionReasons,
+  deriveNodeStatus,
+  isOffline,
+  isStreamFrozen,
+  nodeAgg,
+  sortedGpus,
+  type NodeStatus,
+} from "./node-state";
 import { peekStore } from "./peek-store";
 
 type StatusFilter = "all" | "idle" | "full" | "alert";
@@ -33,13 +43,15 @@ interface NodeFacts {
   zombie: number;
   faulty: number;
   offline: boolean;
+  /** Why the node needs a human (collector, Slurm DOWN / DRAIN, critical health, heat, rogue, zombie). */
+  attention: string[];
 }
 
 /** Status filter rules — the same facts drive the counts, the filter and the card colours. */
 function matches(f: NodeFacts, filter: StatusFilter): boolean {
   if (filter === "idle") return !f.offline && f.idle > 0;
   if (filter === "full") return !f.offline && f.usable > 0 && f.idle === 0;
-  if (filter === "alert") return f.status.alert || f.hot > 0 || f.rogue > 0 || f.zombie > 0;
+  if (filter === "alert") return f.attention.length > 0;
   return true;
 }
 
@@ -67,7 +79,10 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [viewMode, setViewModeState] = useState<ViewMode>(readViewMode);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  // Coarse clock for "stale" detection and idle durations — not a render loop; it stops while the
+  // tab is hidden. Mapped onto the hub clock: every `updatedAt` / `idleSince` is a hub timestamp.
+  const browserNow = useCoarseClock(5000);
+  const now = serverNow(ctx.serverOffsetMs, browserNow);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const setViewMode = useCallback((v: ViewMode) => {
@@ -77,12 +92,6 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     } catch {
       /* ignore */
     }
-  }, []);
-
-  // Coarse clock for "stale" detection and idle durations — not a render loop.
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 5000);
-    return () => window.clearInterval(t);
   }, []);
 
   // "/" focuses search (unless already typing somewhere)
@@ -108,7 +117,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     const map = new Map<string, NodeFacts>();
     for (const n of nodes) {
       const status = deriveNodeStatus(n, now, frozen);
-      const agg = nodeAgg(n.gpus);
+      const agg = nodeAgg(sortedGpus(n));
       map.set(n.id, {
         status,
         zone: nodeZone(n),
@@ -119,6 +128,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         zombie: agg.zombie,
         faulty: agg.faulty,
         offline: isOffline(status),
+        attention: attentionReasons(n, status, agg),
       });
     }
     return map;
@@ -163,11 +173,11 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         n.ssh?.alias ?? "",
         n.ssh?.host ?? "",
         n.ssh?.local ? "local 本机" : "",
-        ...n.tags,
+        ...(n.tags ?? []),
         ...(n.features ?? []),
-        ...n.gpus.map((g) => g.name),
-        ...n.gpus.flatMap((g) => (g.processes ?? []).map((p) => `${p.name} ${p.user ?? ""}`)),
-        ...n.gpus.map((g) => (g.owner ? `${g.owner.jobName ?? ""} ${g.owner.user ?? ""}` : "")),
+        ...(n.gpus ?? []).map((g) => g.name),
+        ...(n.gpus ?? []).flatMap((g) => (g.processes ?? []).map((p) => `${p.name} ${p.user ?? ""}`)),
+        ...(n.gpus ?? []).map((g) => (g.owner ? `${g.owner.jobName ?? ""} ${g.owner.user ?? ""}` : "")),
       ]
         .join(" ")
         .toLowerCase();
@@ -175,8 +185,15 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     });
   }, [inZone, facts, statusFilter, search]);
 
-  const gpuCount = useMemo(() => nodes.reduce((s, n) => s + n.gpus.length, 0), [nodes]);
+  // Same population everywhere (summary band, cards, drawer, picker): usable = not fault-masked.
+  const usableCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.usable, 0), [facts]);
   const faultyCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.faulty, 0), [facts]);
+  const gpuCount = usableCount + faultyCount;
+
+  // Slot renderers (health badge, card actions) read user / plugins / stream / routing, never the
+  // snapshot — a context that only changes with those lets the memoised cards skip clock ticks.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by the fields slots actually read
+  const slotCtx = useMemo(() => ctx, [ctx.user, ctx.plugins, ctx.stream, ctx.sseState, ctx.activeRoute, ctx.setActiveRoute, ctx.refreshSnapshot]);
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? (nodes.find((n) => n.id === selectedNodeId) ?? null) : null),
@@ -219,7 +236,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         label: "需关注",
         mark: <TriangleAlert aria-hidden="true" className={cn("size-3.5 shrink-0", counts.alert > 0 ? "text-crit" : "text-ink-4")} />,
         count: counts.alert,
-        title: "采集异常 / 重连 / 数据过期，GPU ≥ 82°C，或存在野进程、僵尸卡",
+        title: "采集异常 / 重连 / 数据过期，Slurm 整机 DOWN / DRAIN / 无响应，硬件体检异常，GPU ≥ 82°C，或存在野进程、僵尸卡",
       },
     ],
     [counts.all, counts.idle, counts.full, counts.alert]
@@ -357,7 +374,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             {filtered.length === nodes.length ? (
               <>
                 <span className="tabular-nums text-ink-2">{nodes.length}</span> 台主机 ·{" "}
-                <span className="tabular-nums text-ink-2">{gpuCount}</span> 张 GPU
+                <span className="tabular-nums text-ink-2">{usableCount}</span> 张可用 GPU
                 {faultyCount > 0 && <span className="tabular-nums"> · {faultyCount} 张故障屏蔽</span>}
                 <span className="hidden 2xl:inline"> · 悬停 GPU 看归属，点击主机排除 / 恢复单卡</span>
               </>
@@ -421,7 +438,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                   key={node.id}
                   node={node}
                   status={f.status}
-                  ctx={ctx}
+                  ctx={slotCtx}
                   onSelect={openNode}
                   className="rise-in"
                   style={stagger(i)}
@@ -441,7 +458,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                     key={node.id}
                     node={node}
                     status={f.status}
-                    ctx={ctx}
+                    ctx={slotCtx}
                     onSelect={openNode}
                     className="rise-in"
                     style={stagger(i)}
@@ -457,7 +474,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
       {/* ── Detail slide-over ───────────────────────────────── */}
       <AnimatePresence>
-        {selectedNode && <NodeDrawer key="node-drawer" node={selectedNode} ctx={ctx} onClose={closeDrawer} />}
+        {selectedNode && <NodeDrawer key={selectedNode.id} node={selectedNode} ctx={ctx} onClose={closeDrawer} />}
       </AnimatePresence>
     </div>
   );

@@ -18,8 +18,9 @@ DEFAULT_TOTAL_SHARDS = 8
 def discover_test_files(tests_dir: Path = DEFAULT_TESTS_DIR) -> list[Path]:
     """Return all ``test*.py`` files under ``tests_dir`` matching ``unittest discover``.
 
-    Recurses only into subpackages that contain an ``__init__.py`` file (skipping
-    ``__pycache__``), matching ``unittest.TestLoader.discover`` traversal semantics.
+    Recurses into subpackages that contain an ``__init__.py`` file (skipping
+    ``__pycache__`` and hidden directories), matching ``unittest.TestLoader.discover``
+    traversal semantics.
     """
     base = Path(tests_dir).resolve()
     if not base.is_dir():
@@ -33,7 +34,7 @@ def discover_test_files(tests_dir: Path = DEFAULT_TESTS_DIR) -> list[Path]:
                 if fnmatch.fnmatch(entry.name, "test*.py"):
                     files.append(entry)
             elif entry.is_dir():
-                if entry.name == "__pycache__":
+                if entry.name == "__pycache__" or entry.name.startswith("."):
                     continue
                 if (entry / "__init__.py").is_file():
                     _walk(entry)
@@ -49,13 +50,7 @@ def partition_shards(
     *,
     base_dir: Path | None = None,
 ) -> list[list[Path]]:
-    """Partition ``files`` into ``total`` shards using deterministic LPT greedy balancing.
-
-    Files are ordered by descending byte size with relative POSIX path tie-breaking,
-    then assigned greedily to the shard with the smallest accumulated byte load
-    (tie-breaking by file count, then shard index). Each shard's files are sorted
-    by relative path for deterministic execution order.
-    """
+    """Partition ``files`` into ``total`` shards using deterministic LPT greedy balancing."""
     if total < 1:
         raise ValueError(f"total shards must be >= 1, got {total}")
 
@@ -101,17 +96,29 @@ def select_shard(
     return partition_shards(files, total, base_dir=base_dir)[shard - 1]
 
 
-def load_shard_suite(files: Sequence[Path], tests_dir: Path = DEFAULT_TESTS_DIR) -> unittest.TestSuite:
-    """Load all unittest cases from the given test files by dotted module name.
+def _make_import_error_case(module_name: str, exc: BaseException) -> unittest.TestCase:
+    class _LoadFailure(unittest.TestCase):
+        def test_import(self) -> None:
+            raise AssertionError(f"Failed to import test module {module_name!r}: {type(exc).__name__}: {exc}") from exc
 
-    Temporarily adds ``tests_dir`` and its parent directory to ``sys.path`` during
-    module loading and restores ``sys.path`` afterward.
+    _LoadFailure.__name__ = f"ImportError_{module_name.replace('.', '_')}"
+    return _LoadFailure("test_import")
+
+
+def load_shard_suite(files: Sequence[Path], tests_dir: Path = DEFAULT_TESTS_DIR) -> unittest.TestSuite:
+    """Load all unittest cases from the given test files by dotted package name (`tests.<mod>`).
+
+    Temporarily adds the package parent directory to ``sys.path`` during module loading
+    and ALWAYS restores ``sys.path`` afterward. Per-file import errors are isolated into
+    failing test cases so the remaining files in the shard still execute and report.
     """
     base = Path(tests_dir).resolve()
-    repo_root = base.parent
+    is_package = (base / "__init__.py").is_file() and base.name.isidentifier()
+    import_root = base.parent if is_package else base
+
     orig_sys_path = list(sys.path)
     try:
-        for entry in (str(repo_root), str(base)):
+        for entry in (str(REPO_ROOT), str(import_root)):
             if entry not in sys.path:
                 sys.path.insert(0, entry)
 
@@ -120,8 +127,12 @@ def load_shard_suite(files: Sequence[Path], tests_dir: Path = DEFAULT_TESTS_DIR)
         for path in files:
             resolved = Path(path).resolve()
             rel = resolved.relative_to(base)
-            module_name = ".".join((*rel.parts[:-1], rel.stem))
-            suite.addTests(loader.loadTestsFromName(module_name))
+            mod_parts = (*rel.parts[:-1], rel.stem)
+            module_name = ".".join((base.name, *mod_parts)) if is_package else ".".join(mod_parts)
+            try:
+                suite.addTests(loader.loadTestsFromName(module_name))
+            except Exception as exc:
+                suite.addTest(_make_import_error_case(module_name, exc))
         return suite
     finally:
         sys.path[:] = orig_sys_path
@@ -178,15 +189,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.list_only:
         return 0
 
-    for entry in (str(tests_dir.parent), str(tests_dir)):
-        if entry not in sys.path:
-            sys.path.insert(0, entry)
-
-    started = time.monotonic()
-    suite = load_shard_suite(assigned, tests_dir=tests_dir)
-    runner = unittest.TextTestRunner(verbosity=args.verbosity)
-    result = runner.run(suite)
-    elapsed = time.monotonic() - started
+    orig_sys_path = list(sys.path)
+    try:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        started = time.monotonic()
+        suite = load_shard_suite(assigned, tests_dir=tests_dir)
+        runner = unittest.TextTestRunner(verbosity=args.verbosity)
+        result = runner.run(suite)
+        elapsed = time.monotonic() - started
+    finally:
+        sys.path[:] = orig_sys_path
 
     print(
         f"[shard {args.shard}/{args.total}] summary: files={len(assigned)} "
@@ -195,6 +208,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"duration={elapsed:.2f}s",
         flush=True,
     )
+    if assigned and result.testsRun == 0:
+        print(
+            f"[shard {args.shard}/{args.total}] ERROR: {len(assigned)} file(s) assigned but 0 tests ran!",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     return 0 if result.wasSuccessful() else 1
 
 

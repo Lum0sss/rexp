@@ -1,8 +1,10 @@
 """Module 5: Unified Cloud Compute API (AutoDL, SCNet, MornAI + Mock fallback)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
 from rexp.hub.kernel.host import RouteError
 
 CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai")
@@ -48,20 +50,33 @@ class CloudModulePlugin:
             provider_states: dict[str, dict[str, Any]] = {}
             any_configured = False
 
-            for pid in CLOUD_PROVIDER_IDS:
+            def _fetch_one(pid: str) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
                 prov = ctx.get_provider(pid)
                 if prov is None:
-                    provider_states[pid] = {"configured": False, "enabled": False}
-                    continue
+                    return pid, {"configured": False, "enabled": False}, [], False
+                was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
                 try:
                     res = prov.list_instances()
                     is_cfg = bool(res.get("configured"))
+                    state: dict[str, Any] = {
+                        "configured": is_cfg,
+                        "enabled": True,
+                        "message": res.get("message", ""),
+                    }
+                    if res.get("error"):
+                        state["error"] = str(res["error"])
+                    if res.get("regionErrors"):
+                        state["regionErrors"] = dict(res["regionErrors"])
+                    return pid, state, list(res.get("instances") or []), is_cfg
+                except Exception as exc:
+                    return pid, {"configured": was_cfg, "enabled": True, "error": str(exc)}, [], was_cfg
+
+            with ThreadPoolExecutor(max_workers=len(CLOUD_PROVIDER_IDS), thread_name_prefix="rexp-cloud") as pool:
+                for pid, state, insts, is_cfg in pool.map(_fetch_one, CLOUD_PROVIDER_IDS):
+                    provider_states[pid] = state
                     if is_cfg:
                         any_configured = True
-                    provider_states[pid] = {"configured": is_cfg, "enabled": True, "message": res.get("message", "")}
-                    all_instances.extend(res.get("instances") or [])
-                except Exception as exc:
-                    provider_states[pid] = {"configured": True, "enabled": True, "error": str(exc)}
+                    all_instances.extend(insts)
 
             # In mock mode when no live cloud credentials are set, surface mock cloud instances
             mock_prov = ctx.get_provider("mock")
@@ -87,11 +102,19 @@ class CloudModulePlugin:
                 return {"configured": prov.is_configured(), "provider": pid, "bills": [], "message": "Billing API not supported by provider"}
             q = req.get("query") or {}
             try:
+                page_index = parse_strict_int(q.get("pageIndex") or 1, "pageIndex")
+                page_size = parse_strict_int(q.get("pageSize") or 20, "pageSize")
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PAGINATION") from exc
+            if page_index < 1 or page_index > 10000:
+                raise RouteError(400, "pageIndex must be between 1 and 10000", code="INVALID_PAGINATION")
+            page_size = max(1, min(200, page_size))
+            try:
                 return prov.list_bills(
                     date_from=str(q.get("dateFrom") or q.get("date_from") or ""),
                     date_to=str(q.get("dateTo") or q.get("date_to") or ""),
-                    page_index=int(q.get("pageIndex") or 1),
-                    page_size=int(q.get("pageSize") or 20),
+                    page_index=page_index,
+                    page_size=page_size,
                 )
             except Exception as exc:
                 raise RouteError(502, str(exc)) from exc
@@ -119,14 +142,39 @@ class CloudModulePlugin:
             action = str(body.get("action") or "").strip().lower()
             if not action:
                 raise RouteError(400, "action is required (on | off | non_gpu | release)")
+            if action == "release":
+                if body.get("confirm") is not True:
+                    raise RouteError(
+                        400,
+                        "Releasing a cloud instance permanently destroys it; pass confirm=true explicitly",
+                        code="CONFIRMATION_REQUIRED",
+                    )
             try:
                 if pid == "scnet":
-                    return prov.power_action(inst_id, action, cluster_id=body.get("clusterId") or body.get("cluster_id"))
-                return prov.power_action(inst_id, action)
+                    save_env = parse_strict_bool(body.get("saveEnv"), "saveEnv", default=False)
+                    result = prov.power_action(
+                        inst_id,
+                        action,
+                        cluster_id=body.get("clusterId") or body.get("cluster_id"),
+                        save_env=save_env,
+                    )
+                elif pid == "autodl":
+                    result = prov.power_action(inst_id, action, tier=body.get("tier"))
+                else:
+                    result = prov.power_action(inst_id, action)
             except ValueError as exc:
                 raise RouteError(400, str(exc)) from exc
             except Exception as exc:
                 raise RouteError(502, str(exc)) from exc
+
+            actor = getattr(req.get("user"), "user_id", "admin")
+            ctx.store.record_event(
+                level="warn" if action == "release" else "info",
+                source=f"module:cloud:{pid}",
+                message=f"Cloud power action '{action}' on {pid}/{inst_id} by {actor}",
+                meta={"provider": pid, "instanceId": inst_id, "action": action, "actor": actor},
+            )
+            return result
 
         router.get("/api/plugins/cloud/providers", list_providers)
         router.get("/api/plugins/cloud/instances", list_instances)
