@@ -38,6 +38,56 @@ EXTERNAL_PROCESS_PREFIX = "external_process:"
 MANUAL_EXCLUDE_PREFIX = "manual_exclude:"
 HARDWARE_FAULT_PREFIX = "hardware_fault:"
 PROTECTED_DRAIN_PREFIXES = (MANUAL_EXCLUDE_PREFIX, HARDWARE_FAULT_PREFIX)
+
+# Windows WDDM desktop/browser processes that always appear in nvidia-smi with [N/A] VRAM
+_WIN_WDDM_DESKTOP_BASE_NAMES = frozenset({
+    "dwm.exe",
+    "csrss.exe",
+    "logonui.exe",
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "shellhost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "tabtip.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+    "crossdeviceresume.exe",
+    "systemsettings.exe",
+    "windowsterminal.exe",
+    "chrome.exe",
+    "brave.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "code.exe",
+    "awesun.exe",
+    "twinkle tray.exe",
+    "trafficmonitor.exe",
+    "translucenttb.exe",
+    "wiztree64.exe",
+    "chatgpt.exe",
+    "copilotapp.exe",
+    "copilotapphost.exe",
+    "[insufficient permissions]",
+})
+_WIN_WDDM_BUSY_MEM_MIB = 4096.0
+_WIN_WDDM_BUSY_UTIL = 15.0
+
+
+def _is_windows_wddm_gui_proc(proc: Mapping[str, Any]) -> bool:
+    """Return True if a Windows WDDM process entry is benign desktop/GUI noise."""
+    mem = proc.get("memMiB")
+    if isinstance(mem, (int, float)) and not isinstance(mem, bool) and float(mem) > 500.0:
+        return False
+    raw_name = str(proc.get("name") or "").strip()
+    base = raw_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not base or base in _WIN_WDDM_DESKTOP_BASE_NAMES:
+        return True
+    low = raw_name.lower()
+    if low.startswith("c:\\windows\\") or "\\windowsapps\\" in low:
+        return True
+    return False
 _STANDBY_CHANNEL_STATES = frozenset({"", "idle", "standby", "stopped", "paused", "missing"})
 
 _SAFE_USER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -226,11 +276,12 @@ class SingleGpuDrainGuard:
         gpus: Sequence[Mapping[str, Any]],
         slurm_nodes: Sequence[Mapping[str, Any]],
         slurm_jobs: Sequence[Mapping[str, Any]],
+        node_os: str = "linux",
     ) -> dict[str, Any]:
         """Reconcile one node's live GPUs against Slurm node/job state."""
         with self._state_lock:
             return self._reconcile_node_locked(
-                node_name, gpus=gpus, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs
+                node_name, gpus=gpus, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs, node_os=node_os
             )
 
     def _reconcile_node_locked(
@@ -240,6 +291,7 @@ class SingleGpuDrainGuard:
         gpus: Sequence[Mapping[str, Any]],
         slurm_nodes: Sequence[Mapping[str, Any]],
         slurm_jobs: Sequence[Mapping[str, Any]],
+        node_os: str = "linux",
     ) -> dict[str, Any]:
         slurm_node = next((n for n in slurm_nodes if n.get("name") == node_name), None)
         actions: list[dict[str, Any]] = []
@@ -319,11 +371,20 @@ class SingleGpuDrainGuard:
                     gpu_owners[str(phys_idx)] = {"source": "slurm", "jobId": "", "user": ""}
                 continue
 
-            procs = list(gpu.get("processes") or [])
+            raw_procs = list(gpu.get("processes") or [])
+            is_windows_node = str(node_os or "").strip().lower() == "windows"
+            if is_windows_node:
+                procs = [p for p in raw_procs if not _is_windows_wddm_gui_proc(p)]
+                eff_busy_mem = max(self.busy_mem_mib, _WIN_WDDM_BUSY_MEM_MIB)
+                eff_busy_util = max(self.busy_util, _WIN_WDDM_BUSY_UTIL)
+            else:
+                procs = raw_procs
+                eff_busy_mem = self.busy_mem_mib
+                eff_busy_util = self.busy_util
             # OR (never AND!): high VRAM at 0% util MUST NOT be resumed into OOM!
             has_external = bool(procs) or (
-                float(gpu.get("memUsedMiB") or 0) > self.busy_mem_mib
-                or float(gpu.get("util") or 0) > self.busy_util
+                float(gpu.get("memUsedMiB") or 0) > eff_busy_mem
+                or float(gpu.get("util") or 0) > eff_busy_util
             )
 
             if has_external:
@@ -509,6 +570,7 @@ class SingleGpuDrainGuard:
                     gpus=live_gpus,
                     slurm_nodes=slurm_nodes,
                     slurm_jobs=slurm_jobs,
+                    node_os=str(node.get("os") or "linux"),
                 )
                 if matched_snode:
                     updated_drained = res.get("drainedGpus") if res.get("actions") else (matched_snode.get("drainedGpus") or [])

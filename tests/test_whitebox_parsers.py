@@ -765,11 +765,52 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
             for i in range(270):
                 h_mod._node_lock(f"stale-{i}", store=h_store)
             h_mod._node_lock("live-1", store=h_store)
-            self.assertLessEqual(len(h_mod._node_locks), 20)
+            self.assertEqual(len(h_mod._node_locks) <= 20, True)
             self.assertNotIn("stale-0", h_mod._node_locks)
             self.assertIn("live-1", h_mod._node_locks)
         finally:
             h_store.close()
+
+        # 6. Windows WDDM desktop noise (dwm.exe/chrome.exe with [N/A] mem & 2.1 GiB baseline) MUST NOT false-drain,
+        # while a real >4 GiB Windows CUDA workload or python.exe DOES trigger Drain Guard!
+        drained_calls: list[tuple[str, int, str]] = []
+        resumed_calls: list[tuple[str, int]] = []
+
+        class _RecSched:
+            def drain_gpu(self, node: str, idx: int, reason: str) -> dict:
+                drained_calls.append((node, idx, reason))
+                return {"ok": True}
+
+            def resume_gpu(self, node: str, idx: int) -> dict:
+                resumed_calls.append((node, idx))
+                return {"ok": True}
+
+        w_guard = SingleGpuDrainGuard(_RecSched())
+        win_snode = [{"name": "win-ws", "gpusTotal": 1, "drainedGpus": [], "allocatedGpuIndices": []}]
+        win_idle_gpu = [{
+            "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 2166, "memTotalMiB": 24576,
+            "processes": [
+                {"pid": 2080, "name": r"C:\Windows\System32\dwm.exe", "memMiB": None},
+                {"pid": 8836, "name": r"C:\Program Files\Google\Chrome\Application\chrome.exe", "memMiB": None},
+                {"pid": 4, "name": "[Insufficient Permissions]", "memMiB": None},
+            ],
+        }]
+        res_idle = w_guard.reconcile_node("win-ws", gpus=win_idle_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
+        self.assertEqual(drained_calls, [], f"Windows desktop GUI noise should not drain: {res_idle}")
+
+        # Same GPU with a real 6000 MiB compute job MUST drain!
+        win_busy_gpu = [{
+            "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 6200, "memTotalMiB": 24576,
+            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None}],
+        }]
+        w_guard.reconcile_node("win-ws", gpus=win_busy_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
+        self.assertEqual(len(drained_calls), 1)
+        self.assertEqual(drained_calls[0][:2], ("win-ws", 0))
+
+        # Auto-resumes cleanly when back to idle Windows desktop!
+        win_snode_drained = [{"name": "win-ws", "gpusTotal": 1, "drainedGpus": [{"index": 0, "reason": drained_calls[0][2], "uuid": "GPU-WIN-0"}], "allocatedGpuIndices": []}]
+        w_guard.reconcile_node("win-ws", gpus=win_idle_gpu, slurm_nodes=win_snode_drained, slurm_jobs=[], node_os="windows")
+        self.assertEqual(resumed_calls, [("win-ws", 0)])
 
     def test_repo_hygiene_no_private_ips(self) -> None:
         private_re = re.compile(
