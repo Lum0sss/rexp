@@ -101,7 +101,11 @@ export const api = {
   /** Partitions, GPU types, feature tags and per-node availability for the visual GPU picker. */
   getJobCapabilities: () => apiJson<JobCapabilities>("/api/plugins/jobs/capabilities"),
   listJobs: () => apiJson<{ available: boolean; jobs: SlurmJob[] }>("/api/plugins/jobs/list"),
-  getJobHistory: (limit = 50) => apiJson<{ available: boolean; jobs: SlurmJob[] }>(`/api/plugins/jobs/history?limit=${limit}`),
+  /** `historyAvailable: false` + `warning` when sacct is down (the hub degrades instead of failing). */
+  getJobHistory: (limit = 50) =>
+    apiJson<{ available: boolean; historyAvailable?: boolean; warning?: string; jobs: SlurmJob[] }>(
+      `/api/plugins/jobs/history?limit=${limit}`
+    ),
   submitJob: (payload: SubmitJobPayload) => apiJson<OkEnvelope<SubmitJobDetails>>("/api/plugins/jobs/submit", post(payload)),
   /** One-click `gpu-dev` interactive allocation; details.interactive carries SSH / VS Code commands. */
   createInteractive: (payload: Omit<SubmitJobPayload, "jobKind">) =>

@@ -121,28 +121,43 @@ type LoadState =
  * are deliberately out of reach), and how to wire up each client (one snippet per client, copy
  * button always visible). The live SKILL.md is a collapsed preview — fetched only when opened.
  */
-export const AiIntegrationCard = memo(function AiIntegrationCard({ user }: { user: AuthUser | null }) {
+export const AiIntegrationCard = memo(function AiIntegrationCard({
+  user,
+  reloadKey = "",
+}: {
+  user: AuthUser | null;
+  /** Changes when the ai-mcp plugin is toggled / restarted / hot-reloaded → refetch `/api/ai/config`. */
+  reloadKey?: string;
+}) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [client, setClient] = useState<ClientId>("claude");
   const [selected, setSelected] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const seqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
-    api
-      .getAiConfig()
-      .then((config) => {
-        if (mountedRef.current) setState({ kind: "ready", config });
-      })
-      .catch((err: unknown) => {
-        if (!mountedRef.current) return;
-        if (err instanceof ApiError && err.status === 404) setState({ kind: "disabled" });
-        else setState({ kind: "error", message: errorText(err) });
-      });
     return () => {
       mountedRef.current = false;
     };
   }, []);
+
+  // Refetches keep the current content on screen until the answer lands (no loading flash);
+  // only the newest request may write.
+  useEffect(() => {
+    const seq = ++seqRef.current;
+    const current = () => mountedRef.current && seq === seqRef.current;
+    api
+      .getAiConfig()
+      .then((config) => {
+        if (current()) setState({ kind: "ready", config });
+      })
+      .catch((err: unknown) => {
+        if (!current()) return;
+        if (err instanceof ApiError && err.status === 404) setState({ kind: "disabled" });
+        else setState({ kind: "error", message: errorText(err) });
+      });
+  }, [reloadKey]);
 
   const config = state.kind === "ready" ? state.config : null;
   const role = user?.role;
@@ -210,7 +225,7 @@ export const AiIntegrationCard = memo(function AiIntegrationCard({ user }: { use
           </div>
           <div className="min-w-0 space-y-5 p-4">
             <ClientSnippets config={config} client={client} onClient={setClient} />
-            <SkillPreview />
+            <SkillPreview reloadKey={reloadKey} />
           </div>
         </div>
       )}
@@ -403,12 +418,13 @@ function ClientSnippets({ config, client, onClient }: { config: AiConfig; client
 
 type SkillState = { kind: "idle" } | { kind: "loading" } | { kind: "ready"; skill: AiSkill } | { kind: "error"; message: string };
 
-function SkillPreview() {
+function SkillPreview({ reloadKey }: { reloadKey: string }) {
   const [open, setOpen] = useState(false);
   const [state, setState] = useState<SkillState>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
+  const keyRef = useRef(reloadKey);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -435,6 +451,20 @@ function SkillPreview() {
         if (current()) setBusy(false);
       });
   }, []);
+
+  // After a plugin hot reload the tool list may differ: regenerate an open preview, and drop a
+  // collapsed one so the next expand fetches fresh text.
+  useEffect(() => {
+    if (keyRef.current === reloadKey) return;
+    keyRef.current = reloadKey;
+    if (open) {
+      load();
+    } else {
+      seqRef.current += 1;
+      setBusy(false);
+      setState({ kind: "idle" });
+    }
+  }, [reloadKey, open, load]);
 
   const toggle = () => {
     const next = !open;

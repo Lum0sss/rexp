@@ -455,6 +455,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
+  const [pluginReloads, setPluginReloads] = useState(0);
   const dialogTitleId = useId();
 
   const isAdmin = ctx.user?.role === "admin";
@@ -555,6 +556,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         text: m.valid ? "插件清单已热重载" : `插件清单有 ${m.errors.length} 处错误，已保留上一次的有效配置`,
         detail: m.loadedFromFile ? `来自 ${basename(m.configPath)}` : "未找到清单文件，使用内置默认",
       });
+      setPluginReloads((n) => n + 1);
       await ctx.refreshSnapshot();
     } catch (e) {
       toast.push({ tone: "crit", text: "热重载插件失败", detail: errorText(e) });
@@ -565,11 +567,15 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const nodeById = new Map((ctx.snapshot?.nodes ?? []).map((n) => [n.id, n] as const));
   const graceSec = Math.round((monitoring?.standbyGraceMs ?? 15000) / 1000);
+  // The AI card refetches its config when ai-mcp is toggled / restarted (also by another admin,
+  // via the SSE plugins frame) or after a reload from this page — no full-page refresh needed.
+  const aiMcp = ctx.plugins?.modules?.find((p) => p.id === "ai-mcp");
+  const aiReloadKey = `${aiMcp ? `${aiMcp.enabled}:${aiMcp.status}:${aiMcp.version}:${aiMcp.startedAt ?? ""}` : "-"}#${pluginReloads}`;
 
   return (
     <div className="space-y-6" data-testid="system-page">
       {/* ── AI CLI integration: MCP endpoint, tool tiers, client snippets, live SKILL.md ── */}
-      <AiIntegrationCard user={ctx.user} />
+      <AiIntegrationCard user={ctx.user} reloadKey={aiReloadKey} />
 
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (

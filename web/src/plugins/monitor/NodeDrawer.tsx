@@ -833,7 +833,7 @@ function ScheduleAction({
         title={
           role.staticMask
             ? "主机配置中已屏蔽此卡（excludedGpus），需在「插件与节点」中修改后才会重新纳管"
-            : "hardware_fault 屏蔽不会被自动恢复；确认硬件修复后由管理员通过 CLI --force 恢复"
+            : "hardware_fault 屏蔽不会被自动恢复；修复硬件后在「插件与节点」中取消屏蔽"
         }
       >
         不可自动恢复

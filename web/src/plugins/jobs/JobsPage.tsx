@@ -21,6 +21,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [caps, setCaps] = useState<JobCapabilities | null>(null);
   const [active, setActive] = useState<SlurmJob[]>([]);
   const [history, setHistory] = useState<SlurmJob[]>([]);
+  const [historyWarning, setHistoryWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -42,10 +43,17 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const loadJobs = useCallback(async () => {
     if (!availableRef.current) return;
     const seq = ++jobsSeqRef.current;
-    const [list, hist] = await Promise.all([api.listJobs(), api.getJobHistory(30)]);
+    // sacct history is best-effort: its failure must never hide the running / queued jobs.
+    const [list, hist] = await Promise.allSettled([api.listJobs(), api.getJobHistory(30)]);
     if (!mountedRef.current || seq !== jobsSeqRef.current || !availableRef.current) return;
-    setActive(list.jobs ?? []);
-    setHistory(hist.jobs ?? []);
+    if (list.status === "rejected") throw list.reason;
+    setActive(list.value.jobs ?? []);
+    if (hist.status === "fulfilled") {
+      setHistory(hist.value.jobs ?? []);
+      setHistoryWarning(hist.value.historyAvailable === false ? hist.value.warning || "sacct 历史暂不可用" : null);
+    } else {
+      setHistoryWarning(errorText(hist.reason));
+    }
   }, []);
 
   const reload = useCallback(async () => {
@@ -68,6 +76,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         setCaps(null);
         setActive([]);
         setHistory([]);
+        setHistoryWarning(null);
       }
       setError(null);
     } catch (err) {
@@ -184,6 +193,15 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             </section>
             <LaunchPanel pick={pick} result={result} isAdmin={isAdmin} schedulerReady={ready} onSubmitted={afterChange} />
           </div>
+          {historyWarning && (
+            <div
+              data-testid="history-warning"
+              className="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn/[0.05] px-3.5 py-2 text-[12px] text-ink-2"
+            >
+              <TriangleAlert className="mt-px size-4 shrink-0 text-warn" />
+              <span className="min-w-0 break-words">历史作业暂不可读（{historyWarning}），运行中与排队中作业不受影响。</span>
+            </div>
+          )}
           <JobBoard active={active} history={history} nodes={nodes} isAdmin={isAdmin} onChanged={afterChange} />
         </>
       )}

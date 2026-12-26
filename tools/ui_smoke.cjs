@@ -5,8 +5,10 @@
 //   NODE_PATH=/tmp/pw-runner/node_modules node tools/ui_smoke.cjs
 //
 // Captures the review screenshots (desktop 1440 + phone 390, incl. the 插件与节点 page with the AI
-// integration card), asserts the layout / picker fixes, and fails on ANY console.error, page error
-// or 4xx/5xx. Never run a frontend build locally — this script consumes the CI-built web/dist.
+// integration card), asserts the layout / picker fixes, the REXP Lab Hub header, the zero-idle-GPU
+// red lines (no backdrop-filter / fixed background / infinite animation) and physical GPU numbers on
+// job cards, and fails on ANY console.error, page error or 4xx/5xx. Never run a frontend build
+// locally — this script consumes the CI-built web/dist.
 "use strict";
 
 const fs = require("fs");
@@ -104,6 +106,81 @@ async function toTop(page) {
   await page.waitForTimeout(250);
 }
 
+/** The product header is the REXP Lab Hub top bar (title and visible brand agree). */
+async function brandHeader(page, tag) {
+  const title = await page.title();
+  const brand = page.locator("header").getByText("REXP Lab Hub", { exact: true }).first();
+  const visible = (await brand.count()) > 0 && (await brand.isVisible());
+  check(title.startsWith("REXP Lab Hub") && visible, `${tag}: REXP Lab Hub page header (title "${title}", brand visible ${visible})`);
+}
+
+/**
+ * ui-design zero-idle-GPU red lines on the live DOM: no backdrop-filter, no fixed background
+ * attachment, no infinite animation (CSS or WAAPI) — elements and their ::before / ::after.
+ */
+async function zeroIdleGpu(page, tag) {
+  const r = await page.evaluate(() => {
+    const blur = [];
+    const fixed = [];
+    const loops = [];
+    const label = (el, pseudo) => {
+      const cls = typeof el.className === "string" ? el.className.trim().split(/\s+/).slice(0, 3).join(".") : "";
+      return `${el.tagName.toLowerCase()}${el.dataset && el.dataset.testid ? `[${el.dataset.testid}]` : ""}${cls ? `.${cls}` : ""}${pseudo || ""}`;
+    };
+    for (const el of document.querySelectorAll("*")) {
+      for (const pseudo of [null, "::before", "::after"]) {
+        const cs = getComputedStyle(el, pseudo);
+        const bf = cs.backdropFilter || cs.webkitBackdropFilter || "none";
+        if (bf !== "none") blur.push(label(el, pseudo));
+        if ((cs.backgroundAttachment || "").split(",").some((v) => v.trim() === "fixed")) fixed.push(label(el, pseudo));
+        if (cs.animationName !== "none" && (cs.animationIterationCount || "").split(",").some((v) => v.trim() === "infinite")) {
+          loops.push(label(el, pseudo));
+        }
+      }
+    }
+    for (const a of document.getAnimations()) {
+      const t = a.effect && a.effect.getTiming ? a.effect.getTiming() : null;
+      if (t && t.iterations === Infinity) loops.push(`animation:${a.animationName || a.id || "waapi"}`);
+    }
+    return { blur, fixed, loops };
+  });
+  const list = (xs) => xs.slice(0, 4).join(", ") || "none";
+  check(r.blur.length === 0, `${tag}: no backdrop-filter (${list(r.blur)})`);
+  check(r.fixed.length === 0, `${tag}: no background-attachment: fixed (${list(r.fixed)})`);
+  check(r.loops.length === 0, `${tag}: no infinite animation (${list(r.loops)})`);
+}
+
+/** A GPU job on node-kss (phys 0 = masked V100, phys 1 = 4080S = Slurm #0); appended to the sacct answer. */
+const KSS_JOB_ID = "9105";
+function kssHistoryJob() {
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    jobId: KSS_JOB_ID,
+    name: "bench-4080s",
+    user: "carol",
+    account: "lab",
+    partition: "zone-a",
+    qos: "normal",
+    state: "completed",
+    slurmStates: ["COMPLETED"],
+    stateReason: "",
+    nodes: "node-kss",
+    features: "bf16",
+    cpus: 4,
+    memoryMb: 8192,
+    timeLimitMin: 60,
+    gpuCount: 1,
+    gpuType: "rtx4080s",
+    allocatedGpuIndices: [0],
+    submitTime: now - 5400,
+    eligibleTime: now - 5400,
+    startTime: now - 5390,
+    endTime: now - 3600,
+    elapsedSec: 1790,
+    exitCode: 0,
+  };
+}
+
 async function noTruncatedRadios(page, groupLabel) {
   const group = page.locator(`[role="radiogroup"][aria-label="${groupLabel}"]`).first();
   const truncated = await group.locator('[role="radio"] .truncate').evaluateAll((els) =>
@@ -124,6 +201,8 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.waitForSelector('[data-testid="node-card"]', { timeout: 30_000 });
   await page.waitForTimeout(SETTLE_MS + 1200); // a few SSE ticks so live values settle
   await shot(page, "desktop-1440.png", true);
+  await brandHeader(page, "desktop");
+  await zeroIdleGpu(page, "desktop monitor");
 
   // Fix #1: the power readout never wraps; no footer overflows its card.
   const power = await page.locator('[data-testid="card-power"]').evaluateAll((els) =>
@@ -150,6 +229,7 @@ async function noTruncatedRadios(page, groupLabel) {
   check((await page.locator('[data-testid="drawer-tags"]').count()) === 1, "drawer capability tags present");
   check((await page.getByText("不可自动恢复").count()) >= 1, "fault card shows 不可自动恢复");
   check((await page.getByText("物理 #1 · Slurm #0").count()) >= 1, "physical → Slurm index mapping shown");
+  await zeroIdleGpu(page, "desktop drawer");
   await shot(page, "desktop-drawer-overview.png");
 
   await page.getByRole("tab", { name: "硬件体检" }).click();
@@ -164,10 +244,30 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.keyboard.press("Escape");
   await page.waitForTimeout(500);
 
+  // B3: job cards name the physical GPU. The mock sacct history has no GPU job on node-kss, so
+  // append one (Slurm #0 there is physical #1 — the masked V100 is physical #0).
+  await page.route("**/api/plugins/jobs/history**", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.jobs = [...(json.jobs || []).filter((j) => j.jobId !== KSS_JOB_ID), kssHistoryJob()];
+    await route.fulfill({ response, json });
+  });
+
   // Jobs & picker: require NVLink, ask for 2 cards → the 8×3090 NVLink host is the only hit.
   await nav(page, 1);
   await page.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await page.waitForTimeout(600);
+  const kssCard = page.locator(`[data-testid="job-card"][data-job-id="${KSS_JOB_ID}"]`);
+  await kssCard.waitFor({ timeout: 15_000 });
+  const kssText = (await kssCard.innerText()).replace(/\s+/g, " ");
+  const kssGpuTitle = (await kssCard.locator('[title*="物理序号"]').first().getAttribute("title")) || "";
+  check(
+    /node-kss\s*·\s*GPU 1(?!\d)/.test(kssText) && !/GPU 0(?!\d)/.test(kssText),
+    `node-kss job shows physical GPU 1, never the masked GPU 0 (${kssText})`
+  );
+  check(/Slurm 序号 0 → 物理序号 1/.test(kssGpuTitle), `node-kss job maps Slurm #0 → physical #1 (${kssGpuTitle || "no title"})`);
+  check((await page.locator('[data-testid="history-warning"]').count()) === 0, "sacct history healthy: no history warning");
+  await zeroIdleGpu(page, "desktop jobs");
   // Any type: the flagship's 4090 #1 really holds a rogue process the Slurm count misses → −1 is right.
   const flagAny = page.locator('[data-testid="candidate-row"][data-node="node-flagship"]');
   check((await flagAny.getAttribute("data-rogue")) === "1", `any type: flagship rogue deduction is the real one (data-rogue=${await flagAny.getAttribute("data-rogue")})`);
@@ -236,6 +336,7 @@ async function noTruncatedRadios(page, groupLabel) {
     })
   );
   check(slack.length >= 5 && slack.every((d) => d <= 4), `plugin groups hug their content (bottom slack ${slack.join(",")} px)`);
+  await zeroIdleGpu(page, "desktop system");
   await page.waitForTimeout(400);
   await page.mouse.move(5, 5);
   await toTop(page);
@@ -249,6 +350,8 @@ async function noTruncatedRadios(page, groupLabel) {
   await m.goto(BASE, { waitUntil: "load" });
   await m.waitForSelector('[data-testid="node-card"]', { timeout: 30_000 });
   await m.waitForTimeout(SETTLE_MS);
+  await brandHeader(m, "mobile");
+  await zeroIdleGpu(m, "mobile monitor");
   // Fix #2: the filter bar never clips its last option.
   await lastRadioVisible(m, "按状态筛选", 390);
   await lastRadioVisible(m, "按区域筛选", 390);

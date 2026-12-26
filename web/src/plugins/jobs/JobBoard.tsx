@@ -96,11 +96,19 @@ export function JobBoard({ active, history, nodes, isAdmin, onChanged }: JobBoar
   }, [active, history]);
 
   // Slurm GRES index → physical index, per node (a fault-masked card shifts the numbering).
+  // The per-GPU `slurmIndex` is the hub's resolved mapping — it covers hosts that only set
+  // `excludedGpus` (map auto-derived, `physicalToSlurmIndex` left empty). The configured map is
+  // only a fallback for nodes without telemetry yet (or a hub too old to send `slurmIndex`).
   const physOf = useMemo(() => {
     const m = new Map<string, Map<number, number>>();
     for (const n of nodes) {
       const inv = new Map<number, number>();
-      for (const [phys, slurm] of Object.entries(n.physicalToSlurmIndex ?? {})) inv.set(Number(slurm), Number(phys));
+      for (const g of n.gpus ?? []) {
+        if (typeof g.slurmIndex === "number") inv.set(g.slurmIndex, g.index);
+      }
+      if (inv.size === 0) {
+        for (const [phys, slurm] of Object.entries(n.physicalToSlurmIndex ?? {})) inv.set(Number(slurm), Number(phys));
+      }
       m.set(slurmNodeName(n), inv);
     }
     return m;
@@ -127,7 +135,11 @@ export function JobBoard({ active, history, nodes, isAdmin, onChanged }: JobBoar
     <section aria-label="作业队列" data-testid="job-board" className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-[13px] font-semibold text-ink">作业队列</h2>
-        <span className="text-[11px] text-ink-4">每 6 秒刷新 · 进度来自作业内 rexp report 自报</span>
+        <span className="min-w-0 text-[11px] text-ink-4">
+          每 6 秒刷新 · 进度由作业自报：
+          <code className="font-mono text-[10.5px]">scontrol update JobId=$SLURM_JOB_ID Extra=…</code> 或{" "}
+          <code className="font-mono text-[10.5px]">POST /api/plugins/jobs/&lt;id&gt;/report</code>
+        </span>
       </div>
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {LANES.map((lane) => {
