@@ -66,6 +66,14 @@ async function lastRadioVisible(page, groupLabel, viewport) {
   check(!clipped, `${groupLabel}: last option label not truncated`);
 }
 
+async function noTruncatedRadios(page, groupLabel) {
+  const group = page.locator(`[role="radiogroup"][aria-label="${groupLabel}"]`).first();
+  const truncated = await group.locator('[role="radio"] .truncate').evaluateAll((els) =>
+    els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent)
+  );
+  check(truncated.length === 0, `${groupLabel}: every option label fits (${truncated.join(", ") || "none truncated"})`);
+}
+
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
   const browser = await chromium.launch();
@@ -158,6 +166,7 @@ async function lastRadioVisible(page, groupLabel, viewport) {
   await m.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await m.waitForTimeout(800);
   await noHorizontalOverflow(m, "mobile jobs");
+  await noTruncatedRadios(m, "作业类型");
   await shot(m, "mobile-jobs-390.png", true);
   await mob.close();
 

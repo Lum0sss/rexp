@@ -76,7 +76,8 @@ function SegmentedInner<T extends string>({
               "relative inline-flex min-w-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium transition-colors duration-150",
               size === "sm" ? "h-7 px-2.5 text-[12px]" : "h-8 px-3 text-[12.5px]",
               mobileFill && "flex-1 px-1.5 sm:flex-none sm:px-2.5",
-              stretch === true && "flex-1",
+              // Full-width forms on a phone: trim side padding so 3 icon + label segments fit 390 px untruncated.
+              stretch === true && "flex-1 max-sm:px-2",
               active ? "text-ink" : "text-ink-3 hover:text-ink-2"
             )}
           >
@@ -87,7 +88,7 @@ function SegmentedInner<T extends string>({
                 className="absolute inset-0 rounded-md bg-raised shadow-card ring-1 ring-line-strong"
               />
             )}
-            <span className={cn("relative z-10 inline-flex min-w-0 items-center", mobileFill ? "gap-1 sm:gap-1.5" : "gap-1.5")}>
+            <span className={cn("relative z-10 inline-flex min-w-0 items-center", mobileFill ? "gap-1 sm:gap-1.5" : stretch ? "gap-1.5 max-sm:gap-1" : "gap-1.5")}>
               {opt.mark}
               {Icon && <Icon className={cn("size-3.5 shrink-0", active ? "text-ink-2" : "text-ink-4")} />}
               <span className={cn("truncate", opt.iconOnlyOnMobile && "sr-only sm:not-sr-only")}>{opt.label}</span>
