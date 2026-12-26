@@ -157,7 +157,7 @@ export interface NodeSnapshot {
   region: string;
   status: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "" | "rocm" | "none";
+  accelerator: "nvidia" | "dcu" | "rocm" | "none";
   noGpu: boolean;
   protected: boolean;
   ssh: {
@@ -285,7 +285,7 @@ export interface StaticHostConfig {
   user: string;
   jumpHost: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "" | "rocm" | "none";
+  accelerator: "nvidia" | "dcu" | "rocm" | "none";
   gpuFilter: string;
   tags: string[];
   note: string;
