@@ -189,6 +189,7 @@ class TelemetryStore:
                     "slurmGpusTotal": None,
                     "drainedGpus": [],
                     "gpuOwners": {},
+                    "gpuPreemption": {},
                     "updatedAt": 0,
                     "gpuUpdatedAt": 0,
                     "processesUpdatedAt": 0,
@@ -393,6 +394,7 @@ class TelemetryStore:
             except (KeyError, TypeError, ValueError):
                 continue
         owners_by_idx = rt.get("gpuOwners") or {}
+        preempt_by_idx = rt.get("gpuPreemption") or {}
 
         decorated: list[dict[str, Any]] = []
         for g in raw_gpus:
@@ -414,6 +416,7 @@ class TelemetryStore:
                         drain_info = cand
 
             owner_info = owners_by_idx.get(str(idx))
+            preempt_info = preempt_by_idx.get(str(idx))
             stall_entry = None if is_excluded else self.stall_tracker.get((node_id, idx))
             if stall_entry is not None:
                 elapsed = self._elapsed_ms(stall_entry, explicit_now_ms=now_ms, now_wall_ms=now, now_mono_s=now_mono)
@@ -428,21 +431,22 @@ class TelemetryStore:
             idle_entry = None if is_excluded else self.idle_tracker.get((node_id, idx))
             idle_since = idle_entry[0] if idle_entry is not None else None
 
-            decorated.append(
-                {
-                    **g,
-                    "slurmIndex": slurm_idx,
-                    "excluded": is_excluded,
-                    "excludedReason": excl_reason,
-                    "drained": bool(drain_info),
-                    "drainReason": drain_info.get("reason") if drain_info else None,
-                    "owner": copy.deepcopy(owner_info) if owner_info else None,
-                    "idleSince": idle_since,
-                    "stalled": is_stalled,
-                    "stalledSince": stalled_since,
-                    "stalledMinutes": stalled_minutes,
-                }
-            )
+            gpu_doc: dict[str, Any] = {
+                **g,
+                "slurmIndex": slurm_idx,
+                "excluded": is_excluded,
+                "excludedReason": excl_reason,
+                "drained": bool(drain_info),
+                "drainReason": drain_info.get("reason") if drain_info else None,
+                "owner": copy.deepcopy(owner_info) if owner_info else None,
+                "idleSince": idle_since,
+                "stalled": is_stalled,
+                "stalledSince": stalled_since,
+                "stalledMinutes": stalled_minutes,
+            }
+            if preempt_info is not None:
+                gpu_doc["preemption"] = copy.deepcopy(preempt_info)
+            decorated.append(gpu_doc)
         rt["gpus"] = decorated
 
     def update_gpus(
@@ -623,6 +627,25 @@ class TelemetryStore:
             self._redecorate_gpus_locked(node_id)
         if self.event_bus:
             self.event_bus.emit("slurm:update", {"nodeId": node_id})
+
+    def update_preemption_state(
+        self,
+        node_id: str,
+        gpu_preemption: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Attach additive per-GPU preemption overlays (`GpuMetric.preemption`) to a node."""
+        changed = False
+        with self._lock:
+            rt = self.runtime.get(node_id)
+            if rt is None:
+                return
+            normalized = {str(k): dict(v) for k, v in (gpu_preemption or {}).items()}
+            if rt.get("gpuPreemption") != normalized:
+                rt["gpuPreemption"] = normalized
+                self._redecorate_gpus_locked(node_id)
+                changed = True
+        if changed and self.event_bus:
+            self.event_bus.emit("preemption:update", {"nodeId": node_id})
 
     # ------------------------------------------------------------------
     # History & SQLite Rollup
@@ -1039,6 +1062,7 @@ class TelemetryStore:
                     "slurmFeatures": [],
                     "drainedGpus": [],
                     "gpuOwners": {},
+                    "gpuPreemption": {},
                     "updatedAt": 0,
                     "gpuUpdatedAt": 0,
                     "processesUpdatedAt": 0,

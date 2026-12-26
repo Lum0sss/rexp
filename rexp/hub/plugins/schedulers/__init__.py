@@ -8,6 +8,10 @@ from rexp.hub.plugins.schedulers.drain_guard import (
     is_external_managed_reason,
     is_protected_reason,
 )
+from rexp.hub.plugins.schedulers.preemption import (
+    CudaCheckpointPreemptionPlugin,
+    MockPreemptionPlugin,
+)
 from rexp.hub.plugins.schedulers.slurm import (
     MockSlurmSchedulerPlugin,
     SLURM_NO_VAL,
@@ -26,9 +30,11 @@ from rexp.hub.plugins.schedulers.slurm import (
 )
 
 __all__ = [
+    "CudaCheckpointPreemptionPlugin",
     "EXTERNAL_PROCESS_PREFIX",
     "HARDWARE_FAULT_PREFIX",
     "MANUAL_EXCLUDE_PREFIX",
+    "MockPreemptionPlugin",
     "MockSlurmSchedulerPlugin",
     "PROTECTED_DRAIN_PREFIXES",
     "SLURM_NO_VAL",

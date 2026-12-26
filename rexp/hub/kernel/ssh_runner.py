@@ -327,17 +327,21 @@ class SshRunner:
         remote_command: str,
         *,
         timeout_s: float = 20.0,
+        stdin_data: str | None = None,
     ) -> dict[str, Any]:
         """Run a bounded one-shot command locally or over SSH (`shell=False`) with process-group kill on timeout."""
         argv = self._build_command_argv(target, remote_command)
         managed: _ManagedProc | None = None
         try:
-            proc = subprocess.Popen(argv, **self._popen_kwargs(line_buffered=False, local=bool(target.get("local"))))
+            popen_kw = self._popen_kwargs(line_buffered=False, local=bool(target.get("local")))
+            if stdin_data is not None:
+                popen_kw["stdin"] = subprocess.PIPE
+            proc = subprocess.Popen(argv, **popen_kw)
             managed = _ManagedProc(proc)
             with self._lock:
                 self._active_procs.add(managed)
             try:
-                stdout, stderr = proc.communicate(timeout=timeout_s)
+                stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_s)
                 with managed.lock:
                     managed.reaped = True
                 return {

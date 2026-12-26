@@ -2,7 +2,7 @@
 
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
-- 13 unified in-process MCP tools (including `slurm_job_logs`) with strict viewer/writer/admin
+- 16 unified in-process MCP tools (including `slurm_job_logs` and `preemption_*`) with strict viewer/writer/admin
   role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
@@ -223,6 +223,24 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "preemption_status",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查询事件触发无感借卡状态（各节点 GPU 借还状态、活动/冻结借卡任务与近期回收事件）。",
+        "description": (
+            "Query cluster-wide event-driven transparent GPU borrowing status, including per-GPU "
+            "states (IDLE_FREE/OWNER_ACTIVE/BORROWED_FROM_FREE/BORROWED_FROM_OWNER/RECLAIMING/DISABLED), "
+            "borrowable jobs, and recent event-driven reclaim history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
     # ---- Write tools (non-viewer) ----
     {
         "name": "slurm_submit_job",
@@ -329,6 +347,60 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "metrics": {"type": "object", "additionalProperties": True},
             },
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preemption_submit_borrow",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "summary": "提交单卡可冻结借卡任务（无感借用空闲或空载 GPU，Owner 用卡时事件触发自动冻结归还）。",
+        "description": (
+            "Submit a single-GPU transparent borrowable job that runs on idle/lent GPUs and is "
+            "automatically frozen into host RAM (cuda-checkpoint) upon Owner CUDA activity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Borrow job name."},
+                "command": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "Single-GPU command to run."},
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional target node ID."},
+                "gpu_index": {"type": "integer", "minimum": 0, "maximum": 128, "description": "Optional pinned GPU index."},
+                "workdir": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional absolute POSIX working directory."},
+                "auto_requeue": {"type": "boolean", "default": True, "description": "Auto-requeue if host RAM freeze falls back to eviction."},
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional non-privileged environment variables.",
+                },
+            },
+            "required": ["name", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preemption_cancel_borrow",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        "summary": "安全取消指定借卡任务（强制 suspend-before-kill，且须 confirm=true 二次确认）。",
+        "description": (
+            "Safely cancel a borrowable job by borrow_id (enforcing NVIDIA #53 suspend-before-kill). "
+            "SAFETY GUARD: MUST pass confirm=true after explicit user confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "borrow_id": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Borrow job ID to cancel."},
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional node ID hint."},
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Must be explicitly set to true after user confirmation.",
+                },
+            },
+            "required": ["borrow_id"],
             "additionalProperties": False,
         },
     },
@@ -631,15 +703,21 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
         "",
         "## Mandatory Safety Redlines",
         "",
-        "- **NO unconfirmed cancellation**: `slurm_cancel_job` strictly enforces `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
+        "- **NO unconfirmed cancellation**: `slurm_cancel_job` and `preemption_cancel_borrow` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
         "- **NO destructive cloud actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances` and `cloud_wallet` are read-only).",
         "- **Role boundaries**: Under `forward-auth`, `viewer` accounts may only invoke read-only tools; write tools require non-viewer roles; single-GPU Drain/Resume require `admin`.",
         "- **Zero secret / private-IP leakage**: Never write RFC1918 private IPs, SSH keys, or cloud API tokens into code, logs, or prompts.",
         "",
+        "## Transparent GPU Borrowing (Event-Driven Preemption)",
+        "",
+        "- Use `preemption_status()` to inspect preemption-enabled nodes, per-GPU lending state, host `MemAvailable`, and active/frozen borrow jobs.",
+        "- Use `preemption_submit_borrow(name, command, ...)` for single-GPU workloads that can transparently pause via `cuda-checkpoint` when a Slurm Owner invokes CUDA (strictly event-driven return, never proactive eviction).",
+        "- Use `preemption_cancel_borrow(borrow_id, confirm=True)` to safely terminate a borrow job with NVIDIA `#53` suspend-before-kill protection.",
+        "",
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
-        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`",
-        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`",
+        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`",
+        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required)",
         "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`",
         "",
     ])
@@ -876,6 +954,43 @@ class AiMcpModulePlugin:
                         user=user,
                         body=body,
                     )
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_status":
+                    data = _dispatch_internal("GET", "/api/preemption/status", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_submit_borrow":
+                    body = {
+                        "name": arguments["name"],
+                        "command": arguments["command"],
+                        "node": arguments.get("node"),
+                        "gpuIndex": arguments.get("gpu_index"),
+                        "workdir": arguments.get("workdir"),
+                        "autoRequeue": arguments.get("auto_requeue", True),
+                        "env": arguments.get("env") or {},
+                    }
+                    data = _dispatch_internal("POST", "/api/preemption/borrow", user=user, body=body)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_cancel_borrow":
+                    if arguments.get("confirm") is not True:
+                        return _tool_result(
+                            {
+                                "ok": False,
+                                "code": "CONFIRMATION_REQUIRED",
+                                "error": "Refusing to cancel borrow job without explicit confirm=true",
+                            },
+                            is_error=True,
+                        )
+                    bid = str(arguments["borrow_id"]).strip()
+                    if not bid or "/" in bid or ".." in bid:
+                        return _tool_result(
+                            {"ok": False, "code": "INVALID_BORROW_ID", "error": f"Invalid borrow_id: {bid!r}"},
+                            is_error=True,
+                        )
+                    body = {"node": arguments["node"]} if arguments.get("node") else {}
+                    data = _dispatch_internal("POST", f"/api/preemption/borrow/{bid}/cancel", user=user, body=body)
                     return _tool_result(data, is_error=False)
 
                 return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)

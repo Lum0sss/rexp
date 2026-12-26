@@ -18,15 +18,27 @@ import type {
   MonitoringState,
   MonitorSnapshot,
   OkEnvelope,
+  CancelBorrowResult,
   PluginManifestStatus,
   PluginStatuses,
+  PreemptionClusterStatus,
+  ReclaimGpuResult,
   SchedulerStatus,
   SlurmCapNode,
   SlurmJob,
   StaticHostConfig,
+  SubmitBorrowPayload,
+  SubmitBorrowResult,
   SubmitJobDetails,
   SubmitJobPayload,
 } from "../types";
+import {
+  normalizeBorrowLog,
+  normalizeCancelBorrow,
+  normalizePreemptionStatus,
+  normalizeReclaim,
+  normalizeSubmitBorrow,
+} from "../plugins/jobs/preemption-model";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, "") ?? "";
 
@@ -167,6 +179,13 @@ export const api = {
     apiJson<OkEnvelope<GpuActionDetails>>(`/api/plugins/jobs/nodes/${enc(node)}/gpus/${gpuIndex}/resume`, post(body)),
   reconcileDrainGuard: () => apiJson<OkEnvelope>("/api/plugins/jobs/drain-guard/reconcile", post()),
 
+  // ── Event-driven GPU borrowing (`/api/preemption/*`, see the named exports below) ──
+  fetchPreemptionStatus,
+  submitBorrowJob,
+  cancelBorrowJob,
+  fetchBorrowLogs,
+  reclaimPreemptGpu,
+
   // ── Cloud ─────────────────────────────────────────────────────────────────
   getCloudProviders: () => apiJson<{ providers: CloudProviderStatus[] }>("/api/plugins/cloud/providers"),
   getCloudInstances: () => apiJson<CloudInstancesResponse>("/api/plugins/cloud/instances"),
@@ -228,4 +247,75 @@ export const api = {
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Event-driven transparent GPU borrowing (additive `/api/preemption/*`). Function declarations
+// (hoisted) so the `api` object above can expose them too. Every answer goes through the
+// normalisers in plugins/jobs/preemption-model.ts: missing / null fields get safe defaults.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** HTTP statuses meaning "this Hub predates the preemption routes", not "something broke". */
+const PREEMPTION_ABSENT = new Set([404, 405, 501]);
+
+/** A 200 envelope that still says `ok: false` is a refusal, not data. */
+function assertOk(raw: unknown, fallback: string): void {
+  if (raw && typeof raw === "object" && (raw as { ok?: unknown }).ok === false) {
+    const msg = (raw as { message?: unknown; error?: unknown }).message ?? (raw as { error?: unknown }).error;
+    throw new ApiError(typeof msg === "string" && msg ? clip(msg, 400) : fallback, 200);
+  }
+}
+
+/**
+ * `GET /api/preemption/status`. Resolves `null` when the Hub has no preemption routes at all
+ * (older Hub: 404 / 405 / 501) so callers can hide the feature and stop polling; any other
+ * failure still rejects (keep the last good status, the network may be blipping).
+ */
+export async function fetchPreemptionStatus(): Promise<PreemptionClusterStatus | null> {
+  try {
+    const raw = await apiJson<unknown>("/api/preemption/status");
+    assertOk(raw, "借卡状态读取失败");
+    return normalizePreemptionStatus(raw);
+  } catch (err) {
+    if (err instanceof ApiError && PREEMPTION_ABSENT.has(err.status)) return null;
+    throw err;
+  }
+}
+
+/** `POST /api/preemption/borrow` — single-GPU, low-priority, freezable job (writer). */
+export async function submitBorrowJob(payload: SubmitBorrowPayload): Promise<SubmitBorrowResult> {
+  const raw = await apiJson<unknown>("/api/preemption/borrow", post(payload));
+  assertOk(raw, "借卡提交失败");
+  return normalizeSubmitBorrow(raw);
+}
+
+/** `POST /api/preemption/borrow/{id}/cancel` (writer). The daemon freezes before killing a CUDA borrower. */
+export async function cancelBorrowJob(borrowId: string, opts: { node?: string | null } = {}): Promise<CancelBorrowResult> {
+  const raw = await apiJson<unknown>(
+    `/api/preemption/borrow/${enc(borrowId)}/cancel`,
+    post(opts.node ? { node: opts.node } : {})
+  );
+  assertOk(raw, "取消借卡任务失败");
+  return normalizeCancelBorrow(raw, borrowId);
+}
+
+/** `GET /api/preemption/borrow/{id}/logs` — bounded tail (1..2000 lines) in the shared `JobLogResponse` shape. */
+export async function fetchBorrowLogs(
+  borrowId: string,
+  opts: { lines?: number; node?: string | null } = {}
+): Promise<JobLogResponse> {
+  const qs = new URLSearchParams();
+  if (opts.lines !== undefined) qs.set("lines", String(Math.max(1, Math.min(2000, Math.round(opts.lines)))));
+  if (opts.node) qs.set("node", opts.node);
+  const q = qs.toString();
+  const raw = await apiJson<unknown>(`/api/preemption/borrow/${enc(borrowId)}/logs${q ? `?${q}` : ""}`);
+  assertOk(raw, "借卡日志读取失败");
+  return normalizeBorrowLog(raw, borrowId, opts.node);
+}
+
+/** `POST /api/preemption/reclaim` (admin) — return a borrowed card to its owner now. */
+export async function reclaimPreemptGpu(node: string, gpuIndex: number, reason?: string): Promise<ReclaimGpuResult> {
+  const raw = await apiJson<unknown>("/api/preemption/reclaim", post({ node, gpuIndex, ...(reason ? { reason } : {}) }));
+  assertOk(raw, "归还 GPU 失败");
+  return normalizeReclaim(raw, node, gpuIndex);
 }

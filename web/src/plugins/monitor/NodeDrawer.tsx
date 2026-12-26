@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
+  ArrowRightLeft,
   Ban,
   Cpu,
   Ghost,
@@ -18,6 +19,7 @@ import {
   Server,
   Terminal,
   TriangleAlert,
+  Undo2,
   UserX,
   Users,
   Workflow,
@@ -74,6 +76,7 @@ import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../li
 import { useCoarseClock, usePageVisible } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
+import { canManualReclaim, describeGpuBorrow, formatReclaimMs } from "../jobs/preemption-model";
 import { GpuTank } from "./GpuMatrix";
 import { IdleChip, TempReadout, TONE_TEXT } from "./NodeCard";
 import {
@@ -651,6 +654,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
           mask={v.mask}
           rogue={v.rogue}
           zombie={v.zombie}
+          borrow={v.borrow}
           marks
           className="h-9 w-6 shrink-0"
         />
@@ -725,7 +729,165 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
       <div className="col-span-2 flex justify-end sm:col-span-1">
         <ScheduleAction g={g} role={role} node={node} ctx={ctx} isAdmin={isAdmin} />
       </div>
+
+      {/* A fault-masked card never shows a (stale) borrow overlay — same rule as the tank mark. */}
+      {v.borrow && <BorrowStrip g={g} node={node} ctx={ctx} isAdmin={isAdmin} />}
     </li>
+  );
+}
+
+/**
+ * Borrowed / returning card: the hover peek's borrow details as one full-width static line, so
+ * touch users see them too (borrower · original owner job + idle streak · last return latency).
+ * Admins get a confirm-guarded "手动归还" while the card is borrowed (not while it is returning).
+ */
+function BorrowStrip({ g, node, ctx, isAdmin }: { g: GpuMetric; node: NodeSnapshot; ctx: AppRuntimeContext; isAdmin: boolean }) {
+  const b = describeGpuBorrow(g.preemption);
+  if (!b) return null;
+  const returning = b.badge.kind === "reclaiming";
+  const Icon = returning ? Undo2 : ArrowRightLeft;
+  return (
+    <div
+      data-testid="drawer-borrow"
+      data-preemption-state={b.badge.state}
+      className="col-span-full flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-accent/[0.05] px-2.5 py-1.5 text-[11.5px] text-ink-2 ring-1 ring-inset ring-accent/20"
+    >
+      <Icon className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+        <b className="shrink-0 whitespace-nowrap font-medium text-accent">{returning ? "归还中" : "借卡中"}</b>
+        <span className="min-w-0 break-all font-medium text-ink">{b.borrower}</span>
+        {b.borrowerId && b.borrowerId !== b.borrower ? (
+          <span className="font-mono text-[10.5px] text-ink-3">{b.borrowerId}</span>
+        ) : null}
+        {b.ownerJobId ? (
+          <span className="whitespace-nowrap text-ink-3">
+            · 原作业 <span className="font-mono text-ink-2">#{b.ownerJobId}</span>
+            {b.idle ? (
+              <>
+                {" "}
+                已空载 <span className="tabular-nums text-ink-2">{b.idle}</span>
+              </>
+            ) : null}
+          </span>
+        ) : (
+          <>
+            <span className="whitespace-nowrap text-ink-3">· 借用空闲卡</span>
+            <span className="whitespace-nowrap text-ink-4">· Slurm 作业到达即归还</span>
+          </>
+        )}
+        {b.lastReclaim ? (
+          <span className="whitespace-nowrap text-ink-3">
+            · 上次归还 <span className="tabular-nums text-ink-2">{b.lastReclaim}</span>
+          </span>
+        ) : null}
+      </span>
+      {isAdmin && canManualReclaim(g.preemption) && (
+        <ReclaimAction g={g} node={node} ctx={ctx} borrower={b.borrower} ownerJobId={b.ownerJobId} />
+      )}
+    </div>
+  );
+}
+
+/** Admin "手动归还": freeze the borrower now and hand the card back (`POST /api/preemption/reclaim`). */
+function ReclaimAction({
+  g,
+  node,
+  ctx,
+  borrower,
+  ownerJobId,
+}: {
+  g: GpuMetric;
+  node: NodeSnapshot;
+  ctx: AppRuntimeContext;
+  borrower: string;
+  ownerJobId: string | null;
+}) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  // The drawer may close while the daemon is still freezing the borrower.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const where = `${node.name} · GPU ${g.index}`;
+  const refreshSnapshot = ctx.refreshSnapshot;
+
+  const run = async () => {
+    setBusy(true);
+    try {
+      const res = await api.reclaimPreemptGpu(node.id, g.index, "web_ui");
+      const took = formatReclaimMs(res.durationMs);
+      toast.push(
+        res.reclaimed
+          ? {
+              tone: "ok",
+              text: `已归还 ${where}`,
+              detail: `${took ? `用时 ${took} · ` : ""}借卡任务已冻结到主机内存，卡再次空闲时自动恢复`,
+            }
+          : res.error
+            ? {
+                tone: "crit",
+                text: `手动归还失败：${res.error === "owner_restore_failed" ? "原任务显存恢复失败，已保持安全拦截" : res.error}`,
+                detail: where,
+              }
+            : { tone: "info", text: `${where} 无需归还`, detail: "这张卡当前没有借卡任务（可能刚结束或已被归还）" }
+      );
+      if (mountedRef.current) setConfirm(false);
+      await refreshSnapshot();
+    } catch (err) {
+      const isRestoreFail = err instanceof ApiError && err.code === "OWNER_RESTORE_FAILED";
+      toast.push({
+        tone: "crit",
+        text: isRestoreFail
+          ? "手动归还失败：原任务显存恢复失败，已保持安全拦截"
+          : `归还 ${where} 失败`,
+        detail: isRestoreFail ? where : errorText(err),
+      });
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <Button
+        size="xs"
+        variant="secondary"
+        icon={Undo2}
+        iconClassName={busy ? "opacity-40" : undefined}
+        disabled={busy}
+        onClick={() => setConfirm(true)}
+        title="立即冻结借卡任务并把这张卡还给原任务 / Slurm"
+        data-testid="drawer-reclaim-button"
+        className="ml-auto"
+      >
+        手动归还
+      </Button>
+      <ConfirmDialog
+        open={confirm}
+        title={`手动归还 ${where}？`}
+        consequence={
+          <>
+            借卡任务 <b className="font-medium text-ink">{borrower}</b> 会被立即冻结（显存转存到主机内存），这张卡随即还给
+            {ownerJobId ? (
+              <>
+                原作业 <span className="font-mono">#{ownerJobId}</span>
+              </>
+            ) : (
+              " Slurm"
+            )}
+            。任务不会被结束，卡再次空闲时自动恢复运行。
+          </>
+        }
+        confirmLabel="手动归还"
+        busy={busy}
+        onConfirm={() => void run()}
+        onClose={() => setConfirm(false)}
+      />
+    </>
   );
 }
 
@@ -783,6 +945,17 @@ function OwnerLine({
         <span className="truncate">
           野进程 · {role.rogueUser ?? "未知用户"}
           {role.roguePids.length > 0 && ` · PID ${role.roguePids.join(", ")}`}
+        </span>
+      </div>
+    );
+  } else if (g.owner?.source === "preempt_borrower") {
+    // Drain guard exempted a managed borrower on a Slurm-free card: not a rogue, still schedulable.
+    const pids = g.owner.pids ?? [];
+    primary = (
+      <div className={cn(line, "text-ink-2")} title="rexp-preemptd 管理的借卡进程；Slurm 仍视此卡为空闲，作业到达即归还">
+        <ArrowRightLeft className="size-3 shrink-0 text-accent" />
+        <span className="truncate">
+          借卡任务临时占用 · Slurm 可调度{pids.length > 0 && ` · PID ${pids.join(", ")}`}
         </span>
       </div>
     );

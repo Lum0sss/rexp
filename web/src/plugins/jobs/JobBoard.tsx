@@ -21,7 +21,9 @@ import { gpuTypeLabel } from "../../lib/fleet";
 import { formatDuration, serverNow } from "../../lib/format";
 import { useCoarseClock } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
-import type { NodeSnapshot, SlurmJob } from "../../types";
+import type { NodeSnapshot, PreemptionClusterStatus, SlurmJob } from "../../types";
+import { BorrowLane } from "./BorrowLane";
+import { shouldShowBorrowLane } from "./preemption-model";
 import {
   buildGpuMappers,
   cleanReason,
@@ -72,11 +74,13 @@ interface JobBoardProps {
   canWrite: boolean;
   /** `snapshot.ts − Date.now()`: Slurm times are hub-clock seconds. */
   clockOffsetMs?: number;
+  /** Event-driven GPU borrowing; the borrow lane shows when enabled or borrow jobs exist (older Hub: absent). */
+  preemption?: PreemptionClusterStatus | null;
   onChanged: () => void;
 }
 
 /** Kanban lanes for the queue — state is the column; each card carries allocation, progress and time. */
-export function JobBoard({ active, history, nodes, canWrite, clockOffsetMs, onChanged }: JobBoardProps) {
+export function JobBoard({ active, history, nodes, canWrite, clockOffsetMs, preemption = null, onChanged }: JobBoardProps) {
   const browserNow = useCoarseClock(30_000);
   const nowSec = serverNow(clockOffsetMs, browserNow) / 1000;
   const [showAllEnded, setShowAllEnded] = useState(false);
@@ -141,6 +145,9 @@ export function JobBoard({ active, history, nodes, canWrite, clockOffsetMs, onCh
           <code className="font-mono text-[10.5px]">POST /api/plugins/jobs/&lt;id&gt;/report</code>
         </span>
       </div>
+      {preemption && shouldShowBorrowLane(preemption) && (
+        <BorrowLane status={preemption} canWrite={canWrite} nowMs={nowSec * 1000} onChanged={onChanged} />
+      )}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
         {LANES.map((lane) => {
           const jobs = lane.id === "ended" && !showAllEnded ? lanes.ended.slice(0, ENDED_PREVIEW) : lanes[lane.id];

@@ -417,7 +417,7 @@ class LiveClusterRunner:
         return "chunked JSON, partial-body 400, duplicate headers 400, CSRF/Host 403/415, SPA/404 verified"
 
     # ------------------------------------------------------------------
-    # 2. Streamable HTTP `/mcp` Full Lifecycle (13 tools)
+    # 2. Streamable HTTP `/mcp` Full Lifecycle (16 tools)
     # ------------------------------------------------------------------
 
     def check_mcp_full_lifecycle(self) -> str:
@@ -476,7 +476,7 @@ class LiveClusterRunner:
             if st != 400 or data.get("error", {}).get("code") != -32600:
                 raise BlackBoxFailure(f"MCP id:null expected 400/-32600, got {st} {data!r}")
 
-            # 5) Trailing slash `/mcp/` -> tools/list with 13 tools + annotations
+            # 5) Trailing slash `/mcp/` -> tools/list with 16 tools + annotations
             st, _, data, _ = _json_req(
                 conn,
                 "POST",
@@ -488,8 +488,8 @@ class LiveClusterRunner:
                 raise BlackBoxFailure(f"POST /mcp/ tools/list returned {st}: {data!r}")
             tools = data.get("result", {}).get("tools") or []
             tool_names = {t["name"] for t in tools}
-            if len(tools) != 13 or "slurm_job_logs" not in tool_names:
-                raise BlackBoxFailure(f"Expected 13 MCP tools including slurm_job_logs, got {len(tools)}: {sorted(tool_names)}")
+            if len(tools) != 16 or "slurm_job_logs" not in tool_names or "preemption_status" not in tool_names:
+                raise BlackBoxFailure(f"Expected 16 MCP tools including slurm_job_logs and preemption_status, got {len(tools)}: {sorted(tool_names)}")
             if not all(isinstance(t.get("annotations"), dict) for t in tools):
                 raise BlackBoxFailure("Every MCP tool must include annotations")
 
@@ -590,7 +590,7 @@ class LiveClusterRunner:
             if st != 404:
                 raise BlackBoxFailure(f"Deleted MCP session returned {st}, expected 404")
 
-            return f"13 MCP tools + slurm_job_logs(job {job_id}) + 202/204/404 session lifecycle verified"
+            return f"16 MCP tools + slurm_job_logs(job {job_id}) + 202/204/404 session lifecycle verified"
         finally:
             conn.close()
 
@@ -782,7 +782,7 @@ class LiveClusterRunner:
                 body={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                 base_headers=self.base_headers,
             )
-            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 13:
+            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 16:
                 raise BlackBoxFailure(f"TLS POST /mcp tools/list failed: {st} {data!r}")
         finally:
             conn.close()
@@ -921,7 +921,7 @@ class LiveClusterRunner:
         checks: list[tuple[str, Callable[[], str | None]]] = [
             ("http11_keepalive_head_options", self.check_http11_keepalive),
             ("http_framing_and_security", self.check_http_framing_and_security),
-            ("mcp_13_tools_lifecycle", self.check_mcp_full_lifecycle),
+            ("mcp_16_tools_lifecycle", self.check_mcp_full_lifecycle),
             ("jobs_capabilities_interactive_logs", self.check_jobs_and_capabilities),
             ("sse_stream_ping_and_standby", self.check_sse_and_standby),
             ("hub_client_blackbox", self.check_hub_client),

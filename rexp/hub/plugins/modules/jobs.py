@@ -323,6 +323,7 @@ def run_drain_guard_reconcile(
     require_fresh: bool = True,
     max_stale_ms: int = 30_000,
     now_ms: int | None = None,
+    exempt_pids_by_node: Mapping[str, set[int]] | None = None,
 ) -> dict[str, Any]:
     """Run one SingleGpuDrainGuard sweep with persistent per-store debounce state."""
     guard = get_or_create_drain_guard(store, sched, ssh_runner=ssh_runner)
@@ -331,6 +332,7 @@ def run_drain_guard_reconcile(
         require_fresh=require_fresh,
         max_stale_ms=max_stale_ms,
         now_ms=now_ms,
+        exempt_pids_by_node=exempt_pids_by_node,
     )
 
 
@@ -979,12 +981,20 @@ class JobsModulePlugin:
             sched = _require_scheduler(ctx)
             if not sched.is_available():
                 raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
+            exempt_pids: dict[str, set[int]] | None = None
+            preempt = ctx.get_preemption() if hasattr(ctx, "get_preemption") else None
+            if preempt is not None and hasattr(preempt, "get_active_borrower_pids_by_node"):
+                try:
+                    exempt_pids = preempt.get_active_borrower_pids_by_node(ctx)
+                except Exception:
+                    exempt_pids = None
             res = run_drain_guard_reconcile(
                 ctx.store,
                 sched,
                 ssh_runner=ctx.ssh_runner,
                 require_fresh=True,
                 max_stale_ms=30_000,
+                exempt_pids_by_node=exempt_pids,
             )
             if res.get("ok") is False:
                 raise RouteError(

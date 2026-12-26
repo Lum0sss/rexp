@@ -1,13 +1,29 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
-import { Ban, Fan, Flame, Gauge, Ghost, Hourglass, Layers, Terminal, Thermometer, UserX, Wrench, Zap } from "lucide-react";
+import {
+  ArrowRightLeft,
+  Ban,
+  Fan,
+  Flame,
+  Gauge,
+  Ghost,
+  Hourglass,
+  Layers,
+  Terminal,
+  Thermometer,
+  Undo2,
+  UserX,
+  Wrench,
+  Zap,
+} from "lucide-react";
 import { MetricBar } from "../../components/MetricBar";
 import { gpuRole, slurmIndexText, type GpuRole } from "../../lib/fleet";
 import { formatDuration, formatMiB } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { NodeSnapshot } from "../../types";
+import type { GpuPreemptionOverlay, NodeSnapshot } from "../../types";
+import { describeGpuBorrow } from "../jobs/preemption-model";
 import { GpuTank } from "./GpuMatrix";
 import { gpuStateWord, gpuView, sortedGpus, VRAM_CRIT_PCT, VRAM_FULL_PCT, type GpuView } from "./node-state";
 import { peekStore } from "./peek-store";
@@ -108,6 +124,7 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
                 mask={v.mask}
                 rogue={v.rogue}
                 zombie={v.zombie}
+                borrow={v.borrow}
                 marks
                 className="h-10 w-7 shrink-0"
               />
@@ -127,7 +144,7 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
               </div>
             </div>
 
-            <OwnerBlock role={role} v={v} />
+            <OwnerBlock role={role} v={v} preemption={gpu.preemption} />
 
             {!faulty && (
               <>
@@ -207,13 +224,16 @@ function stateTone(v: GpuView): string {
   if (v.mask === "fault") return "text-crit";
   if (v.mask === "manual") return "text-ink-2";
   if (v.zombie || v.rogue) return "text-warn";
+  if (v.borrow) return "text-accent";
   if (v.idle) return "text-ok";
   return "text-ink-2";
 }
 
 /** Ownership / scheduling line: the answer to "who holds this card and can I get it?". */
-function OwnerBlock({ role, v }: { role: GpuRole; v: GpuView }) {
+function OwnerBlock({ role, v, preemption }: { role: GpuRole; v: GpuView; preemption?: GpuPreemptionOverlay | null }) {
   const rows: Array<{ key: string; icon: ComponentType<{ className?: string }>; tone: string; text: ReactNode }> = [];
+  // A fault-masked card never shows a (stale) borrow overlay — same rule as the tank mark.
+  const borrow = v.borrow ? describeGpuBorrow(preemption) : null;
   if (role.mask === "fault") {
     rows.push({
       key: "fault",
@@ -273,6 +293,40 @@ function OwnerBlock({ role, v }: { role: GpuRole; v: GpuView }) {
         <>
           僵尸卡 · 算力 0% 已 <span className="tabular-nums">{v.stalledMinutes}</span> 分钟，显存仍被占用
         </>
+      ),
+    });
+  }
+  if (borrow) {
+    const returning = borrow.badge.kind === "reclaiming";
+    rows.push({
+      key: "borrow",
+      icon: returning ? Undo2 : ArrowRightLeft,
+      tone: "text-accent",
+      text: (
+        <span data-testid="peek-borrow">
+          {returning ? "正在归还 · 冻结借卡任务 " : "借卡运行 · "}
+          <span className="font-medium text-ink">{borrow.borrower}</span>
+          {borrow.borrowerId && borrow.borrowerId !== borrow.borrower ? (
+            <span className="font-mono text-ink-3"> {borrow.borrowerId}</span>
+          ) : null}
+          <span className="block text-ink-3">
+            {borrow.ownerJobId ? (
+              <>
+                原作业 <span className="font-mono text-ink-2">#{borrow.ownerJobId}</span>
+                {borrow.idle ? <> 已空载 <span className="tabular-nums text-ink-2">{borrow.idle}</span></> : null}
+              </>
+            ) : (
+              "借用空闲卡"
+            )}
+            {borrow.lastReclaim ? (
+              <>
+                {" · 上次归还 "}
+                <span className="tabular-nums text-ink-2">{borrow.lastReclaim}</span>
+              </>
+            ) : null}
+          </span>
+          <span className="block text-ink-4">原任务调用 CUDA 或新 Slurm 作业到达时自动冻结归还</span>
+        </span>
       ),
     });
   }

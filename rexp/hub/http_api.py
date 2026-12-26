@@ -1137,9 +1137,10 @@ def make_hub_server(
                     norm_path in ("/api/me", "/api/plugins", "/mcp")
                     or norm_path.startswith("/api/plugins/")
                     or norm_path.startswith("/api/ai/")
+                    or norm_path.startswith("/api/preemption/")
                 )
 
-                # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/mcp`)
+                # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/api/preemption/*`, `/mcp`)
                 if is_kernel_route:
                     self._check_kernel_security()
                     auth_ctx = hub_kernel.plugin_host.authenticate(self.headers, remote_addr=self._remote_addr())

@@ -223,6 +223,10 @@ _FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
     "LD_DEBUG",
     "LD_ORIGIN_PATH",
     "LD_CONFIG",
+    "LD_PROFILE",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "GCONV_PATH",
+    "LOCPATH",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "BASH_ENV",
@@ -1152,6 +1156,7 @@ def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
         "excludedGpuReasons": excluded_reasons,
         "physicalToSlurmIndex": phys_to_slurm,
         "capabilities": normalize_capabilities(raw.get("capabilities")),
+        "preemption": dict(raw["preemption"]) if isinstance(raw.get("preemption"), Mapping) else None,
         "meta": dict(raw.get("meta") or {}) if isinstance(raw.get("meta"), Mapping) else {},
     }
 

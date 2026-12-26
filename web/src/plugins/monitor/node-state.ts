@@ -5,6 +5,7 @@ import { gpuRole, normalizeSlurmStates, SLURM_ALERT_STATES, SLURM_DOWN_STATES, t
 import { formatDuration, isNodeStale, percentOf, TEMP_HOT_C, TEMP_WARM_C } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import type { GpuMetric, NodeSnapshot } from "../../types";
+import { gpuPreemptionBadge, type GpuBorrowKind } from "../jobs/preemption-model";
 
 /** True while this browser is not receiving live pushes (manual pause or auto-standby). */
 export function isStreamFrozen(ctx: Pick<AppRuntimeContext, "stream">): boolean {
@@ -229,6 +230,10 @@ export interface GpuView {
   rogue: boolean;
   zombie: boolean;
   stalledMinutes: number;
+  /** Event-driven borrowing mark (`GpuMetric.preemption`): borrowed by a low-priority job / being returned. */
+  borrow: GpuBorrowKind | null;
+  /** `BORROWED_FROM_OWNER` / `BORROWED_FROM_FREE` / `RECLAIMING` while `borrow` is set, else null. */
+  preemptState: string | null;
 }
 
 export function gpuView(g: GpuMetric): GpuView {
@@ -237,6 +242,8 @@ export function gpuView(g: GpuMetric): GpuView {
   const tempC = g.tempC === null || g.tempC === undefined ? null : Math.round(g.tempC);
   const role = gpuRole(g);
   const faulty = role.mask === "fault";
+  // A broken card is never "borrowed", whatever a stale overlay says.
+  const borrow = faulty ? null : gpuPreemptionBadge(g.preemption);
   return {
     index: g.index,
     model: shortGpuName(g.name) || (g.excluded ? "已屏蔽 GPU" : `GPU ${g.index}`),
@@ -255,6 +262,8 @@ export function gpuView(g: GpuMetric): GpuView {
     rogue: role.rogue,
     zombie: role.zombie,
     stalledMinutes: role.stalledMinutes,
+    borrow: borrow?.kind ?? null,
+    preemptState: borrow?.state ?? null,
   };
 }
 
@@ -269,6 +278,8 @@ export function gpuStateWord(v: GpuView): string {
   if (v.mask === "manual") return "已排除";
   if (v.zombie) return "僵尸卡";
   if (v.rogue) return "野进程";
+  if (v.borrow === "reclaiming") return "归还中";
+  if (v.borrow === "borrowed") return "借卡";
   if (v.idle) return "空闲";
   return LEVEL_LABEL[v.level];
 }

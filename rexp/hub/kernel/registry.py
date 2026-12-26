@@ -47,6 +47,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
         },
         "schedulers": {
             "slurm": {"enabled": True},
+            "cuda-checkpoint": {"enabled": True},
         },
         "providers": {
             "static-ssh": {"enabled": True, "hosts": []},
@@ -69,6 +70,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "nodes-admin": {"enabled": True},
             "cloud": {"enabled": True},
             "ai-mcp": {"enabled": True},
+            "preemption": {"enabled": True},
         },
     },
 }

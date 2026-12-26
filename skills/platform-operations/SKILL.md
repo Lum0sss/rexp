@@ -629,7 +629,7 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
   - 可选自定义声明式插件清单：`--plugins-config ~/.config/rexp/plugins.yaml`（支持热重载 `POST /api/plugins/reload` 与 `enabled: false` 禁用内置插件；显式清单缺失或启动加载出错时强制 Fail-Closed 返回 401，热重载坏清单保留上次合法配置不降级）。
   - 外部反代认证（`forward-auth`）：在 `plugins.yaml` 设置 `auth.strategy: forward-auth` 并配置 `plugins.auth.forward-auth.enabled: true`、`trustProxyHeaders: true` 与 `trustedProxies` CIDR（可选 `sharedSecretHeader`/`sharedSecret`、`userHeader`/`groupsHeader`/`adminGroups`）。
 - 原生 Streamable HTTP MCP 与动态集群 Skill（Stage 2c）：
-  - `POST /mcp`（`HTTP/1.1` 持久连接、MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0，`Mcp-Session-Id` 空闲 TTL 3600s，未知/已删会话返回 404，批量上限 64；`notifications/initialized` 与响应对象返回无 `Content-Type` 的 `202`；`GET /mcp` 返回 405、`DELETE /mcp` 返回 204），进程内暴露 **13 个工具**（只读 8 项含 `slurm_job_logs` / 写入 3 项 / 管理员 2 项；`slurm_cancel_job` 强制 `confirm: true`；严禁暴露云实例释放/电源操作）；
+  - `POST /mcp`（`HTTP/1.1` 持久连接、MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0，`Mcp-Session-Id` 空闲 TTL 3600s，未知/已删会话返回 404，批量上限 64；`notifications/initialized` 与响应对象返回无 `Content-Type` 的 `202`；`GET /mcp` 返回 405、`DELETE /mcp` 返回 204），进程内暴露 **16 个工具**（只读 9 项含 `slurm_job_logs`/`preemption_status` / 写入 5 项含 `preemption_submit_borrow`/`preemption_cancel_borrow` / 管理员 2 项；`slurm_cancel_job` 与 `preemption_cancel_borrow` 强制 `confirm: true`；严禁暴露云实例释放/电源操作）；
   - `GET /api/ai/skill`（支持 `Accept: text/markdown` 与 `?format=json`）按实时集群能力动态渲染脱敏 `rexp-cluster` `SKILL.md`；
   - `GET /api/ai/config` 返回 Claude Code / Codex CLI / Antigravity / 动态 Skill 的接入片段（受 Host 白名单与 CSRF 规则保护）。
 - Slurm 26.11 选卡、日志与单卡隔离：
@@ -639,6 +639,9 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
   - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复（对未上线 `UNKNOWN`/`NOT_RESPONDING` 节点明确返回 `409 SLURM_NODE_UNAVAILABLE`）；周期对账默认每 30s 运行一次（`drainGuardIntervalSec`，`0` 禁用），支持待机单次安全探针、2-tick 释放防抖与 `mem > 500 MiB OR util > 5%` 占用判定；含坏卡的节点可通过 `physicalToSlurmIndex`（或结合 Slurm `gpusTotal` 自动判定恒等/压缩映射）精确对齐物理 GPU 与 Slurm GRES 索引；
   - 运行中 Slurm 作业可通过 `POST /api/plugins/jobs/<job_id>/report` 或 `scontrol update JobId=$SLURM_JOB_ID Extra='{"progress":42.5,"stage":"epoch-2","metrics":{"loss":0.37}}'` 汇报 `progress`/`stage`/`metrics`；`sacct` 不可用时 `/api/plugins/jobs/history` 优雅降级返回 `historyAvailable: false` 与告警信息。
 - 云算力 Provider（AutoDL / SCNet / MornAI）：仅通过环境变量或本地配置提供凭据，未配置时静默返回 `configured: false`；`release` 强制后端 `confirm: true`；严禁将凭据或私网 IP 写入代码仓库。
+- 事件触发透明单卡借还（`rexp preempt` 与 `/api/preemption/*`）：
+  - 节点端通过 `tools/slurm-preempt/install-preempt-node.sh [--borrow-user <user>]` 或 `rexp preempt daemon --config /etc/rexp/preempt.yaml` 运行 `rexp-preemptd`（支持 `rexp preempt status|reclaim|release|register-owner|submit-borrow [--json-stdin]|cancel-borrow|borrow-logs|build-gate`，`--json-stdin` 经 stdin 传递借卡 JSON 避免密钥出现在远端 `ps` argv）；零 Slurm 源码改动，仅对单卡任务启用，强制 `MemAvailable` 安全裕量、WSL2 熔断、NVIDIA `#53` suspend-before-kill 与 `#66` `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`。
+  - Hub 侧通过 `GET /api/preemption/status`、`POST /api/preemption/borrow`、`POST /api/preemption/borrow/<id>/cancel`、`GET /api/preemption/borrow/<id>/logs`、`POST /api/preemption/reclaim` 及 MCP `preemption_status`/`preemption_submit_borrow`/`preemption_cancel_borrow` 统一编排；`SingleGpuDrainGuard` 自动豁免受管借卡 PID 避免误 Drain。
 
 ### 统一 Web 界面（Stage 2b）
 

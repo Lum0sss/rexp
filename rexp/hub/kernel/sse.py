@@ -144,6 +144,7 @@ class SseHub:
             event_bus.on("health:update", lambda _: self._schedule_snapshot()),
             event_bus.on("monitoring:changed", lambda _: self._schedule_snapshot()),
             event_bus.on("slurm:update", lambda _: self._schedule_snapshot()),
+            event_bus.on("preemption:update", lambda _: self._schedule_snapshot()),
             event_bus.on("plugin:status", lambda statuses: self.broadcast("plugins", statuses)),
             event_bus.on("event:logged", lambda entry: self.broadcast("event", entry)),
         ]

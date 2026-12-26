@@ -1,0 +1,625 @@
+"""Real Black-Box HTTP/1.1, Streamable MCP, DrainGuard Exemption & Security Tests for GPU Borrowing."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import yaml
+
+from rexp.hub.http_api import make_hub_server
+from rexp.hub.kernel.store import TelemetryStore
+from rexp.hub.plugins.schedulers.drain_guard import SingleGpuDrainGuard
+from rexp.hub.plugins.schedulers.slurm import SlurmSchedulerPlugin
+from rexp.preempt.daemon import PreemptDaemon
+from rexp.preempt.models import BorrowJobState, GpuPreemptState, PreemptConfig
+
+_SLURM_SHIM_CODE = r"""
+import json, os, pathlib, sys, time
+
+STATE_FILE = pathlib.Path(os.environ["REXP_PREEMPT_BB_SLURM_STATE"])
+
+def load():
+    if STATE_FILE.is_file():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    now = int(time.time())
+    return {
+        "nodes": [
+            {
+                "name": "node-borrow-a",
+                "hostname": "node-borrow-a",
+                "state": ["IDLE"],
+                "partitions": ["zone-a"],
+                "features": ["fp16", "zone-a"],
+                "active_features": ["fp16", "zone-a"],
+                "cpus": 32,
+                "real_memory": 128000,
+                "gres": "gpu:v100:2(S:0)",
+                "gres_used": "gpu:v100:0(IDX:N/A)",
+                "drained_tres": [],
+                "boot_time": {"set": True, "infinite": False, "number": now - 1000},
+                "slurmd_start_time": {"set": True, "infinite": False, "number": now - 900},
+                "version": "26.11.1",
+            }
+        ],
+        "jobs": [],
+    }
+
+def save(st):
+    STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+
+cmd = sys.argv[1]
+args = sys.argv[2:]
+st = load()
+
+if cmd == "scontrol":
+    if args[:2] == ["show", "node"] and "--json" in args:
+        print(json.dumps({"nodes": st["nodes"], "errors": []}))
+        sys.exit(0)
+    if args[:1] == ["update"]:
+        kv = dict(a.split("=", 1) for a in args[1:] if "=" in a)
+        node = next(n for n in st["nodes"] if n["name"] == kv.get("NodeName"))
+        if kv.get("State") == "DRAIN_TRES":
+            idx = int(kv.get("TresIndex", "0"))
+            node["drained_tres"] = [d for d in node["drained_tres"] if int(d["index"]) != idx]
+            node["drained_tres"].append({
+                "tres_name": "gres/gpu:v100",
+                "index": idx,
+                "reason": kv.get("Reason", "external_process:unknown"),
+                "uuid": f"GPU-BORR-{idx}",
+            })
+        elif kv.get("State") == "RESUME_TRES":
+            idx = int(kv.get("TresIndex", "0"))
+            node["drained_tres"] = [d for d in node["drained_tres"] if int(d["index"]) != idx]
+        save(st)
+        sys.exit(0)
+if cmd == "squeue" and "--json" in args:
+    print(json.dumps({"jobs": st["jobs"], "errors": []}))
+    sys.exit(0)
+if cmd == "sinfo":
+    print("zone-a")
+    sys.exit(0)
+sys.exit(0)
+"""
+
+
+def _write_slurm_shims(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim_py = bin_dir / "slurm_shim.py"
+    shim_py.write_text(_SLURM_SHIM_CODE, encoding="utf-8")
+    for name in ("scontrol", "squeue", "sinfo", "sbatch", "scancel", "sacct"):
+        if sys.platform == "win32":
+            p = bin_dir / f"{name}.cmd"
+            p.write_text(f'@echo off\r\n"{sys.executable}" "{shim_py}" {name} %*\r\n', encoding="utf-8")
+        else:
+            p = bin_dir / name
+            p.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{shim_py}" {name} "$@"\n', encoding="utf-8")
+            os.chmod(p, 0o755)
+
+
+def _http_json(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, str], dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        hdrs = {"Host": f"127.0.0.1:{port}"}
+        if headers:
+            hdrs.update(headers)
+        raw = None
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data_raw = resp.read()
+        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        parsed = json.loads(data_raw.decode("utf-8")) if data_raw else {}
+        return resp.status, resp_hdrs, parsed
+    finally:
+        conn.close()
+
+
+class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
+    def test_mock_hub_rest_snapshot_and_streamable_mcp_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = make_hub_server(
+                str(Path(tmp) / "hub"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="always",
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. GET /api/preemption/status returns exact contract + seeded mock state
+                st, _, body = _http_json(port, "GET", "/api/preemption/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(body["ok"])
+                data = body["data"]
+                self.assertTrue(data["enabled"])
+                self.assertGreaterEqual(len(data["nodes"]), 2)
+                flagship = next(n for n in data["nodes"] if n["nodeId"] == "node-flagship")
+                self.assertEqual(flagship["gpus"][0]["state"], GpuPreemptState.BORROWED_FROM_OWNER.value)
+                self.assertEqual(flagship["gpus"][0]["borrowerJobId"], "brw-mock-001")
+                self.assertTrue(any(j["state"] == BorrowJobState.FROZEN.value for j in data["borrowJobs"]))
+                self.assertTrue(any(e["event"] == "RECLAIM" for e in data["recentEvents"]))
+
+                # 2. MonitorSnapshot carries additive `preemption` overlay on GPU 0
+                st, _, snap = _http_json(port, "GET", "/api/plugins/monitor/snapshot")
+                self.assertEqual(st, 200)
+                snap_flagship = next(n for n in snap["nodes"] if n["id"] == "node-flagship")
+                self.assertIn("preemption", snap_flagship["gpus"][0])
+                self.assertEqual(snap_flagship["gpus"][0]["preemption"]["state"], "BORROWED_FROM_OWNER")
+
+                # 3. POST /api/preemption/borrow -> logs -> reclaim -> cancel
+                st, _, sub = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "bb-borrow-test",
+                        "command": "python run_eval.py",
+                        "node": "node-flagship",
+                        "gpuIndex": 3,
+                    },
+                )
+                self.assertEqual(st, 200)
+                bid = sub["data"]["borrowId"]
+                self.assertEqual(sub["data"]["state"], "RUNNING")
+
+                st, _, logs = _http_json(port, "GET", f"/api/preemption/borrow/{bid}/logs?lines=50")
+                self.assertEqual(st, 200)
+                self.assertIn("bb-borrow-test", logs["data"]["content"])
+
+                st, _, rec = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/reclaim",
+                    body={"node": "node-flagship", "gpuIndex": 3, "reason": "bb_reclaim"},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(rec["data"]["reclaimed"])
+
+                st, _, can = _http_json(port, "POST", f"/api/preemption/borrow/{bid}/cancel", body={})
+                self.assertEqual(st, 200)
+                self.assertEqual(can["data"]["state"], "CANCELLED")
+                self.assertTrue(can["data"]["suspendBeforeKill"])
+
+                # 4. Streamable HTTP MCP: initialize, tools/list, preemption_status, submit, cancel guard + confirm
+                st, hdrs, init = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "bb", "version": "1"}},
+                    },
+                )
+                self.assertEqual(st, 200)
+                sid = hdrs["mcp-session-id"]
+                m_hdrs = {"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-03-26"}
+
+                st, _, tl = _http_json(
+                    port, "POST", "/mcp", body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=m_hdrs
+                )
+                self.assertEqual(st, 200)
+                names = {tool["name"] for tool in tl["result"]["tools"]}
+                self.assertTrue({"preemption_status", "preemption_submit_borrow", "preemption_cancel_borrow"} <= names)
+
+                st, _, p_stat = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "preemption_status", "arguments": {}}},
+                    headers=m_hdrs,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(p_stat["result"]["isError"])
+                p_stat_obj = json.loads(p_stat["result"]["content"][0]["text"])
+                self.assertTrue(p_stat_obj["data"]["enabled"])
+
+                st, _, p_sub = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "preemption_submit_borrow",
+                            "arguments": {"name": "mcp-borrow", "command": "echo hi", "node": "node-flagship", "gpu_index": 3},
+                        },
+                    },
+                    headers=m_hdrs,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(p_sub["result"]["isError"])
+                mcp_bid = json.loads(p_sub["result"]["content"][0]["text"])["data"]["borrowId"]
+
+                # Cancel without confirm=true MUST fail
+                st, _, p_can_no = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {"name": "preemption_cancel_borrow", "arguments": {"borrow_id": mcp_bid}},
+                    },
+                    headers=m_hdrs,
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(p_can_no["result"]["isError"])
+                self.assertIn("CONFIRMATION_REQUIRED", p_can_no["result"]["content"][0]["text"])
+
+                # Cancel with confirm=true succeeds
+                st, _, p_can_yes = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 6,
+                        "method": "tools/call",
+                        "params": {"name": "preemption_cancel_borrow", "arguments": {"borrow_id": mcp_bid, "confirm": True}},
+                    },
+                    headers=m_hdrs,
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(p_can_yes["result"]["isError"])
+
+                # /api/ai/skill?format=json includes preemption section
+                st, _, skill = _http_json(port, "GET", "/api/ai/skill?format=json")
+                self.assertEqual(st, 200)
+                self.assertIn("preemption_submit_borrow", skill["markdown"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
+    def test_forward_auth_role_enforcement_on_preemption_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins_yaml = Path(tmp) / "plugins.yaml"
+            plugins_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {
+                            "auth": {
+                                "forward-auth": {
+                                    "enabled": True,
+                                    "trustProxyHeaders": True,
+                                    "trustedProxies": ["127.0.0.1"],
+                                    "adminGroups": ["admin"],
+                                    "writerGroups": ["researcher"],
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            srv = make_hub_server(
+                str(Path(tmp) / "hub-fa"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                plugins_config_path=plugins_yaml,
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                viewer_h = {"X-Auth-Request-User": "alice", "X-Auth-Request-Groups": "viewer"}
+                writer_h = {"X-Auth-Request-User": "bob", "X-Auth-Request-Groups": "researcher"}
+                admin_h = {"X-Auth-Request-User": "root", "X-Auth-Request-Groups": "admin"}
+
+                # Unauthenticated -> 401
+                st, _, _ = _http_json(port, "GET", "/api/preemption/status")
+                self.assertEqual(st, 401)
+
+                # Viewer can read status & logs, forbidden on submit/cancel/reclaim
+                st, _, _ = _http_json(port, "GET", "/api/preemption/status", headers=viewer_h)
+                self.assertEqual(st, 200)
+                st, _, _ = _http_json(port, "GET", "/api/preemption/borrow/brw-mock-001/logs", headers=viewer_h)
+                self.assertEqual(st, 200)
+                st, _, _ = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={"name": "denied", "command": "echo x"},
+                    headers=viewer_h,
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = _http_json(
+                    port, "POST", "/api/preemption/borrow/brw-mock-001/cancel", body={}, headers=viewer_h
+                )
+                self.assertEqual(st, 403)
+                st, _, _ = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/reclaim",
+                    body={"node": "node-flagship", "gpuIndex": 0},
+                    headers=viewer_h,
+                )
+                self.assertEqual(st, 403)
+
+                # Writer can submit & cancel, forbidden on admin-only reclaim
+                st, _, sub = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={"name": "writer-job", "command": "echo ok", "node": "node-flagship", "gpuIndex": 3},
+                    headers=writer_h,
+                )
+                self.assertEqual(st, 200)
+                # Verify AuthContext.user_id attribution (NOT fallback "rexp"!)
+                self.assertEqual(sub["data"]["job"]["user"], "bob")
+                bid = sub["data"]["borrowId"]
+
+                # GET /api/plugins exposes running preemption_hooks
+                st_pl, _, pl = _http_json(port, "GET", "/api/plugins", headers=viewer_h)
+                self.assertEqual(st_pl, 200)
+                self.assertIn("preemption_hooks", pl)
+                self.assertTrue(any(p["status"] == "running" for p in pl["preemption_hooks"]))
+                st, _, _ = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/reclaim",
+                    body={"node": "node-flagship", "gpuIndex": 3},
+                    headers=writer_h,
+                )
+                self.assertEqual(st, 403)
+
+                # Admin succeeds on reclaim; writer can cancel
+                st, _, _ = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/reclaim",
+                    body={"node": "node-flagship", "gpuIndex": 3},
+                    headers=admin_h,
+                )
+                self.assertEqual(st, 200)
+                st, _, _ = _http_json(port, "POST", f"/api/preemption/borrow/{bid}/cancel", body={}, headers=writer_h)
+                self.assertEqual(st, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
+    def test_drain_guard_exempts_borrower_pids_but_drains_wild_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            bin_dir = tmp / "bin"
+            _write_slurm_shims(bin_dir)
+            state_file = tmp / "slurm_state.json"
+
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
+            os.environ["REXP_PREEMPT_BB_SLURM_STATE"] = str(state_file)
+            try:
+                sched = SlurmSchedulerPlugin(log_dir=str(tmp / "logs"))
+                store = TelemetryStore(sqlite_path=":memory:")
+                try:
+                    store.upsert_node(
+                        {
+                            "id": "node-borrow-a",
+                            "provider": "static-ssh",
+                            "slurmNode": "node-borrow-a",
+                            "os": "linux",
+                        }
+                    )
+                    now_ms = int(time.time() * 1000)
+                    store.set_channel_status("node-borrow-a", "gpu", {"state": "connected", "error": "", "at": now_ms})
+                    store.update_gpus(
+                        "node-borrow-a",
+                        [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-BORR-0",
+                                "name": "Tesla V100",
+                                "util": 88,
+                                "memUsedMiB": 12000,
+                                "memTotalMiB": 32768,
+                            },
+                            {
+                                "index": 1,
+                                "uuid": "GPU-BORR-1",
+                                "name": "Tesla V100",
+                                "util": 75,
+                                "memUsedMiB": 8000,
+                                "memTotalMiB": 32768,
+                            },
+                        ],
+                        now_ms=now_ms,
+                    )
+                    store.update_processes(
+                        "node-borrow-a",
+                        [
+                            {"gpuUuid": "GPU-BORR-0", "pid": 42424, "name": "python", "usedMemoryMiB": 12000, "user": "borrower"},
+                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser"},
+                        ],
+                        now_ms=now_ms,
+                    )
+
+                    guard = SingleGpuDrainGuard(sched)
+                    res = guard.reconcile_all(
+                        store,
+                        require_fresh=True,
+                        max_stale_ms=30_000,
+                        now_ms=now_ms + 1000,
+                        exempt_pids_by_node={"node-borrow-a": {42424}},
+                    )
+                    self.assertTrue(res["ok"])
+                    node_res = res["results"][0]
+                    drained_indices = [a["slurmIndex"] for a in node_res["actions"] if a["action"] == "drain"]
+                    # GPU 0 (managed borrower PID 42424) MUST NOT be drained!
+                    self.assertNotIn(0, drained_indices)
+                    self.assertEqual(node_res["gpuOwners"]["0"]["source"], "preempt_borrower")
+                    # GPU 1 (wild PID 99999) MUST be drained!
+                    self.assertIn(1, drained_indices)
+                finally:
+                    store.close()
+            finally:
+                os.environ["PATH"] = old_path
+
+    @unittest.skipUnless(sys.platform == "linux", "Real Unix-socket rexp-preemptd Hub E2E runs on Linux")
+    def test_real_hub_with_real_preemptd_and_symlink_log_escape_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            meminfo = tmp / "meminfo"
+            meminfo.write_text("MemTotal: 131072000 kB\nMemAvailable: 98304000 kB\n", encoding="utf-8")
+            import shutil as _shutil
+            from rexp.preempt.gate_build import compile_gate_library
+            if _shutil.which("gcc"):
+                dummy_gate = compile_gate_library(tmp / "librexp_gpu_gate.so")
+            else:
+                dummy_gate = tmp / "dummy_gate.so"
+                dummy_gate.write_bytes(b"")
+            fake_probe = tmp / "fake_gpu_probe.sh"
+            fake_probe.write_text(
+                "#!/usr/bin/env sh\n"
+                "case \"$*\" in\n"
+                "  *--query-gpu*) echo '0, 0, 0, 32768, GPU-CI-0' ;;\n"
+                "  *--query-compute-apps*) : ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_probe, 0o755)
+            cfg = PreemptConfig(
+                node_id="local-ci",
+                slurm_node="local-ci",
+                enabled_gpus=[0],
+                poll_interval_s=0.2,
+                runtime_dir=str(tmp / "run"),
+                state_db_path=str(tmp / "preempt.db"),
+                borrow_log_dir=str(tmp / "borrow_logs"),
+                use_systemd_scope=False,
+                meminfo_path=str(meminfo),
+                cuda_checkpoint_bin="/bin/true",
+                gate_lib_path=str(dummy_gate),
+                gpu_probe_bin=str(fake_probe),
+            )
+            daemon = PreemptDaemon(cfg)
+            daemon.start()
+
+            hub_cfg = {
+                "plugins": {
+                    "providers": {
+                        "static-ssh": {
+                            "enabled": True,
+                            "hosts": [
+                                {
+                                    "id": "local-ci",
+                                    "name": "Local CI Preempt Node",
+                                    "local": True,
+                                    "slurmNode": "local-ci",
+                                    "os": "linux",
+                                    "preemption": {
+                                        "enabled": True,
+                                        "local": True,
+                                        "controlSocket": str(cfg.control_socket_path),
+                                    },
+                                }
+                            ],
+                        },
+                        "slurm-nodes": {"enabled": False},
+                    }
+                }
+            }
+            srv = make_hub_server(
+                str(tmp / "hub-real"),
+                "127.0.0.1",
+                0,
+                kernel_config=hub_cfg,
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                st, _, status = _http_json(port, "GET", "/api/preemption/status")
+                self.assertEqual(st, 200)
+                self.assertTrue(status["data"]["enabled"])
+                self.assertEqual(status["data"]["nodes"][0]["nodeId"], "local-ci")
+
+                # Submit real shell job via Hub REST -> real rexp-preemptd -> real log output
+                st, _, sub = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "real-daemon-job",
+                        "command": "echo REAL_PREEMPT_HELLO; sleep 0.2",
+                        "node": "local-ci",
+                        "gpuIndex": 0,
+                    },
+                )
+                self.assertEqual(st, 200)
+                bid = sub["data"]["borrowId"]
+
+                # Bounded poll loop (no fragile fixed sleep!)
+                logs = {}
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    st, _, logs = _http_json(port, "GET", f"/api/preemption/borrow/{bid}/logs?lines=50")
+                    self.assertEqual(st, 200)
+                    if "REAL_PREEMPT_HELLO" in (logs.get("data") or {}).get("content", ""):
+                        break
+                    time.sleep(0.05)
+                self.assertIn("REAL_PREEMPT_HELLO", (logs.get("data") or {}).get("content", ""))
+
+                # Security: symlink escape inside borrow_log_dir pointing to /etc/passwd MUST be rejected (403)!
+                secret_file = tmp / "outside_secret.txt"
+                secret_file.write_text("TOP_SECRET_DATA\n", encoding="utf-8")
+                evil_link = Path(cfg.borrow_log_dir) / "evil_escape.log"
+                os.symlink(str(secret_file), str(evil_link))
+
+                st, _, evil_sub = _http_json(
+                    port,
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "evil-log-job",
+                        "command": "echo nope",
+                        "node": "local-ci",
+                        "logPath": str(evil_link),
+                    },
+                )
+                self.assertEqual(st, 403, f"Expected 403 blocking symlink logPath, got {st} {evil_sub}")
+
+                # Also verify direct read tampering (replace existing job's log with symlink) returns 403
+                job_log = Path(sub["data"]["logPath"])
+                job_log.unlink()
+                os.symlink(str(secret_file), str(job_log))
+                st, _, evil_read = _http_json(port, "GET", f"/api/preemption/borrow/{bid}/logs?lines=50")
+                self.assertEqual(st, 403, f"Expected 403 on symlink leaf log read, got {st} {evil_read}")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+                daemon.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

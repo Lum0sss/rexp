@@ -62,6 +62,7 @@ rexp = [
   "skills/**/*.md",
   "docs/*.md",
   "hub/web/**/*",
+  "preempt/c/*.c",
 ]
 
 [tool.pytest.ini_options]

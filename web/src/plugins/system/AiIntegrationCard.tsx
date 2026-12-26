@@ -117,7 +117,7 @@ type LoadState =
 
 /**
  * "AI CLI 集成": where AI clients connect (the MCP endpoint, copy-ready), what they may do (every
- * tool the hub reports — 13 today: 8 read incl. slurm_job_logs / 3 write / 2 admin — as one cell each, grouped into the hub's three permission tiers, plus the actions that
+ * tool the hub reports — 16 today: 9 read / 5 write / 2 admin — as one cell each, grouped into the hub's three permission tiers, plus the actions that
  * are deliberately out of reach), and how to wire up each client (one snippet per client, copy
  * button always visible). The live SKILL.md is a collapsed preview — fetched only when opened.
  */

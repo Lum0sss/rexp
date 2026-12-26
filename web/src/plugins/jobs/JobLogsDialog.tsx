@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { FileText, RefreshCw, Server, SquareTerminal, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CopyButton, CopyField } from "../../components/ui/CopyButton";
@@ -19,8 +19,14 @@ import {
   type LiveInteractiveSession,
 } from "./job-lanes";
 
-type Stream = "stdout" | "stderr";
+export type LogStream = "stdout" | "stderr";
+type Stream = LogStream;
 type LineCount = "100" | "200" | "500";
+
+/** Alternative log source (e.g. a borrow job's single log file) in the Slurm logs response shape. */
+export type JobLogFetcher = (opts: { lines: number; stream: LogStream }) => Promise<JobLogResponse>;
+
+const ALL_STREAMS: ReadonlyArray<LogStream> = ["stdout", "stderr"];
 
 const STREAM_OPTIONS: ReadonlyArray<SegmentedOption<Stream>> = [
   { value: "stdout", label: "stdout", title: "标准输出（--output）" },
@@ -41,17 +47,32 @@ export interface JobLogsDialogProps {
   placement: GpuPlacement[];
   stateLabel: string;
   onClose: () => void;
+  /** Custom log source; absent = the Slurm job logs route (`GET /api/plugins/jobs/:id/logs`). */
+  fetchLog?: JobLogFetcher;
+  /** Streams the source offers (default stdout + stderr); a single stream hides the switch. */
+  streams?: ReadonlyArray<LogStream>;
 }
 
 /**
  * Job logs & details — a bounded tail of stdout / stderr (manual refresh, no polling) next to the
  * exact submission (command, sbatch line, workdir) and Slurm's own verdict for failed jobs.
  */
-export function JobLogsDialog({ job, open, placement, stateLabel, onClose }: JobLogsDialogProps) {
+export function JobLogsDialog({ job, open, placement, stateLabel, onClose, fetchLog, streams = ALL_STREAMS }: JobLogsDialogProps) {
   const titleId = useId();
   return (
     <Dialog open={open && job !== null} onClose={onClose} labelledBy={titleId} className="max-w-[880px] max-sm:p-4">
-      {job && <LogsBody key={job.jobId} job={job} titleId={titleId} placement={placement} stateLabel={stateLabel} onClose={onClose} />}
+      {job && (
+        <LogsBody
+          key={job.jobId}
+          job={job}
+          titleId={titleId}
+          placement={placement}
+          stateLabel={stateLabel}
+          onClose={onClose}
+          fetchLog={fetchLog}
+          streams={streams}
+        />
+      )}
     </Dialog>
   );
 }
@@ -62,21 +83,33 @@ function LogsBody({
   placement,
   stateLabel,
   onClose,
+  fetchLog,
+  streams,
 }: {
   job: SlurmJob;
   titleId: string;
   placement: GpuPlacement[];
   stateLabel: string;
   onClose: () => void;
+  fetchLog?: JobLogFetcher;
+  streams: ReadonlyArray<LogStream>;
 }) {
-  const [stream, setStream] = useState<Stream>("stdout");
+  const [stream, setStream] = useState<Stream>(streams[0] ?? "stdout");
   const [lines, setLines] = useState<LineCount>("200");
   const [log, setLog] = useState<JobLogResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const seqRef = useRef(0);
   const mountedRef = useRef(true);
+  // Latest custom fetcher without making it a `load` dependency: a parent re-render (queue poll,
+  // clock tick) passing a fresh closure must never re-read the log by itself.
+  const fetchRef = useRef(fetchLog);
   const jobId = job.jobId;
+  const streamOptions = useMemo(() => STREAM_OPTIONS.filter((o) => streams.includes(o.value)), [streams]);
+
+  useEffect(() => {
+    fetchRef.current = fetchLog;
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -90,7 +123,10 @@ function LogsBody({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getJobLogs(jobId, { lines: Number(lines), stream });
+      const custom = fetchRef.current;
+      const res = custom
+        ? await custom({ lines: Number(lines), stream })
+        : await api.getJobLogs(jobId, { lines: Number(lines), stream });
       if (!mountedRef.current || seq !== seqRef.current) return;
       setLog(res);
     } catch (err) {
@@ -212,7 +248,9 @@ function LogsBody({
 
       <section aria-label="作业日志" className="mt-4 min-w-0 border-t border-line pt-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Segmented id={`logs-stream-${job.jobId}`} value={stream} onChange={setStream} options={STREAM_OPTIONS} ariaLabel="日志流" />
+          {streamOptions.length > 1 && (
+            <Segmented id={`logs-stream-${job.jobId}`} value={stream} onChange={setStream} options={streamOptions} ariaLabel="日志流" />
+          )}
           <Segmented id={`logs-lines-${job.jobId}`} value={lines} onChange={setLines} options={LINE_OPTIONS} ariaLabel="日志行数" />
           <span className="ml-auto flex items-center gap-1.5">
             <Button
@@ -259,7 +297,7 @@ function LogsBody({
             loading && "opacity-60"
           )}
         >
-          {content || (loading ? "读取中…" : error ? "" : `（${stream} 暂无输出）`)}
+          {content || (loading ? "读取中…" : error ? "" : streamOptions.length > 1 ? `（${stream} 暂无输出）` : "（暂无输出）")}
         </pre>
       </section>
     </div>

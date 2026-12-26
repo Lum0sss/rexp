@@ -1,8 +1,9 @@
 import React, { memo } from "react";
-import { Ban, Flame, Ghost, UserX, Wrench } from "lucide-react";
+import { ArrowRightLeft, Ban, Flame, Ghost, Undo2, UserX, Wrench } from "lucide-react";
 import type { GpuMask } from "../../lib/fleet";
 import { formatMiB } from "../../lib/format";
 import { cn } from "../../lib/utils";
+import type { GpuBorrowKind } from "../jobs/preemption-model";
 import { peekStore } from "./peek-store";
 import type { GpuView, WaterLevel } from "./node-state";
 
@@ -13,6 +14,7 @@ import type { GpuView, WaterLevel } from "./node-state";
 //   plain outline + water         = Slurm job (job name + user in the peek / drawer)
 //   amber outline + 👤✕ badge      = 野进程 (process started outside Slurm)
 //   amber outline + ghost badge   = 僵尸卡 (VRAM held, ~0 % compute ≥ 30 min)
+//   accent outline + ⇄ / ↶ badge  = 借卡 / 归还中 (low-priority borrower on an idle card; static mark)
 //   ink stripes + ⊘               = 已排除 (operator took it out of scheduling)
 //   red cross-hatch + wrench, dry = 故障屏蔽 (broken card — never looks like an idle tank)
 //   amber outline = VRAM ≥ 90 % · flame / red outline = ≥ 82 °C
@@ -44,21 +46,33 @@ interface GpuTankProps {
   mask?: GpuMask;
   rogue?: boolean;
   zombie?: boolean;
+  /** Borrowed by a low-priority job / being returned to its owner (event-driven GPU borrowing). */
+  borrow?: GpuBorrowKind | null;
   /** Draw the state glyphs inside the tank (needs ≥ ~20 px width). */
   marks?: boolean;
   className?: string;
 }
 
-function TankBadge({ icon: Icon, className }: { icon: React.ComponentType<{ className?: string }>; className?: string }) {
+function TankBadge({
+  icon: Icon,
+  tone = "warn",
+  className,
+}: {
+  icon: React.ComponentType<{ className?: string }>;
+  /** warn = needs attention (rogue / zombie); accent = informational (borrowed). */
+  tone?: "warn" | "accent";
+  className?: string;
+}) {
   return (
     <span
       aria-hidden="true"
       className={cn(
-        "absolute top-[2px] z-[1] grid size-3.5 place-items-center rounded-[3px] bg-surface ring-1 ring-inset ring-warn/55",
+        "absolute top-[2px] z-[1] grid size-3.5 place-items-center rounded-[3px] bg-surface ring-1 ring-inset",
+        tone === "accent" ? "ring-accent/55" : "ring-warn/55",
         className
       )}
     >
-      <Icon className="size-2.5 text-warn" />
+      <Icon className={cn("size-2.5", tone === "accent" ? "text-accent" : "text-warn")} />
     </span>
   );
 }
@@ -74,6 +88,7 @@ export const GpuTank = memo(function GpuTank({
   mask = null,
   rogue = false,
   zombie = false,
+  borrow = null,
   marks = false,
   className,
 }: GpuTankProps) {
@@ -89,11 +104,13 @@ export const GpuTank = memo(function GpuTank({
           ? "border-warn/85"
           : vramFull
             ? "border-warn/80"
-            : manual
-              ? "border-ink-3/70"
-              : idle
-                ? "border-dashed border-ok/65"
-                : "border-line-strong";
+            : borrow
+              ? "border-accent/70"
+              : manual
+                ? "border-ink-3/70"
+                : idle
+                  ? "border-dashed border-ok/65"
+                  : "border-line-strong";
   const surfaceLine = vramFull ? "border-t-warn" : level === 0 ? "border-t-ink-3/60" : "border-t-load";
   return (
     <span
@@ -135,6 +152,14 @@ export const GpuTank = memo(function GpuTank({
           )}
           {rogue && <TankBadge icon={UserX} className="right-[2px]" />}
           {zombie && <TankBadge icon={Ghost} className={rogue ? "left-[2px]" : "right-[2px]"} />}
+          {borrow && !faulty && (
+            <TankBadge
+              icon={borrow === "reclaiming" ? Undo2 : ArrowRightLeft}
+              tone="accent"
+              // Top-left, unless rogue + zombie already hold both top corners.
+              className={rogue && zombie ? "bottom-[2px] left-[2px] top-auto" : "left-[2px]"}
+            />
+          )}
         </>
       )}
     </span>
@@ -166,9 +191,13 @@ function cellAria(v: CellProps): string {
           ? `僵尸卡，已 ${v.stalledMinutes} 分钟无算力`
           : v.rogue
             ? `野进程占用，算力 ${v.util}%`
-            : v.idle
-              ? "空闲"
-              : `算力 ${v.util}%`;
+            : v.borrow === "reclaiming"
+              ? "正在归还原任务"
+              : v.borrow === "borrowed"
+                ? `借卡运行中，算力 ${v.util}%`
+                : v.idle
+                  ? "空闲"
+                  : `算力 ${v.util}%`;
   return `GPU ${v.index} ${v.model}：${state}，显存 ${Math.round(v.memPct)}%${v.vramFull ? "（将满）" : ""}${
     v.tempC !== null ? `，${v.tempC}°C${v.hot ? " 过热" : ""}` : ""
   }`;
@@ -192,6 +221,8 @@ interface CellProps {
   rogue: boolean;
   zombie: boolean;
   stalledMinutes: number;
+  borrow: GpuBorrowKind | null;
+  preemptState: string | null;
   offline: boolean;
   /** > 8 GPUs: two rows of tanks, labels move to the hover peek. */
   compact: boolean;
@@ -224,6 +255,13 @@ function CellState({ p }: { p: CellProps }) {
         野进程<span className="hidden tabular-nums text-ink-2 @min-[150px]/cell:inline"> {p.util}%</span>
       </span>
     );
+  if (p.borrow === "reclaiming") return <span className="whitespace-nowrap font-medium text-accent">归还中</span>;
+  if (p.borrow === "borrowed")
+    return (
+      <span className="whitespace-nowrap font-medium text-accent">
+        借卡<span className="hidden tabular-nums text-ink-2 @min-[150px]/cell:inline"> {p.util}%</span>
+      </span>
+    );
   if (p.idle) return <span className="font-medium text-ok">空闲</span>;
   return (
     <span className="tabular-nums text-ink-2">
@@ -248,6 +286,7 @@ const GpuCell = memo(function GpuCell(props: CellProps) {
       role="img"
       aria-label={cellAria(props)}
       data-gpu-state={faulty ? "fault" : mask === "manual" ? "excluded" : props.zombie ? "zombie" : props.rogue ? "rogue" : props.idle ? "idle" : "busy"}
+      data-preemption-state={props.preemptState ?? undefined}
       className="group/cell @container/cell flex min-h-0 min-w-0 flex-col gap-[3px]"
       {...peekHandlers(nodeId, index)}
     >
@@ -275,6 +314,7 @@ const GpuCell = memo(function GpuCell(props: CellProps) {
         mask={mask}
         rogue={props.rogue}
         zombie={props.zombie}
+        borrow={props.borrow}
         marks={!compact}
         className="min-h-0 flex-1 outline outline-1 outline-offset-2 outline-transparent transition-[outline-color,border-color] duration-150 group-hover/cell:outline-line-bright"
       />
@@ -319,6 +359,8 @@ function cellProps(nodeId: string, g: GpuView, offline: boolean, compact: boolea
     rogue: g.rogue,
     zombie: g.zombie,
     stalledMinutes: g.stalledMinutes,
+    borrow: g.borrow,
+    preemptState: g.preemptState,
     offline,
     compact,
   };
@@ -355,7 +397,13 @@ export function GpuMatrix({
 
 const StripCell = memo(function StripCell(props: CellProps) {
   return (
-    <span role="img" aria-label={cellAria(props)} className="group/cell flex" {...peekHandlers(props.nodeId, props.index)}>
+    <span
+      role="img"
+      aria-label={cellAria(props)}
+      data-preemption-state={props.preemptState ?? undefined}
+      className="group/cell flex"
+      {...peekHandlers(props.nodeId, props.index)}
+    >
       <GpuTank
         memPct={props.memPct}
         level={props.level}
@@ -366,6 +414,7 @@ const StripCell = memo(function StripCell(props: CellProps) {
         mask={props.mask}
         rogue={props.rogue}
         zombie={props.zombie}
+        borrow={props.borrow}
         className="h-full w-3.5 outline outline-1 outline-offset-1 outline-transparent transition-[outline-color] duration-150 group-hover/cell:outline-line-bright"
       />
     </span>
@@ -403,8 +452,11 @@ function LegendItem({ title, children }: { title: string; children: React.ReactN
 
 const MINI = "h-4 w-3";
 
-/** Legend: every mark used by the matrix, drawn with the same shapes (never colour alone). */
-export function MatrixLegend({ className }: { className?: string }) {
+/**
+ * Legend: every mark used by the matrix, drawn with the same shapes (never colour alone).
+ * `showBorrow`: the cluster runs event-driven GPU borrowing — explain the 借卡 / 归还中 mark.
+ */
+export function MatrixLegend({ className, showBorrow = false }: { className?: string; showBorrow?: boolean }) {
   return (
     <ul
       data-testid="matrix-legend"
@@ -441,6 +493,13 @@ export function MatrixLegend({ className }: { className?: string }) {
         <Ghost aria-hidden="true" className="-ml-1 size-3 text-warn" />
         僵尸卡
       </LegendItem>
+      {showBorrow && (
+        <LegendItem title="空闲或原作业空载时被低优先级任务借用；原任务调用 CUDA 或新 Slurm 作业到达时，借用者显存被冻结到内存并归还（短暂显示“归还中”）">
+          <GpuTank memPct={45} level={2} idle={false} vramFull={false} hot={false} borrow="borrowed" className={MINI} />
+          <ArrowRightLeft aria-hidden="true" className="-ml-1 size-3 text-accent" />
+          借卡
+        </LegendItem>
+      )}
       <LegendItem title="管理员手动排除：Slurm 不再向它分配新作业，直到在主机详情中恢复调度">
         <GpuTank memPct={0} level={0} idle={false} vramFull={false} hot={false} mask="manual" className={MINI} />
         <Ban aria-hidden="true" className="-ml-1 size-3 text-ink-2" />

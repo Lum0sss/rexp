@@ -8,9 +8,14 @@
 // integration card, the Job Logs dialog, the node drawer and the cloud page), asserts the layout /
 // picker fixes, the REXP Lab Hub header, a live SSE stream, the zero-idle-GPU red lines (no
 // backdrop-filter / fixed background / infinite animation), physical GPU numbers on job cards, the
-// Job Logs dialog against the hub's real logs route, and zero horizontal overflow at 390px. Fails on
-// ANY console.error, page error or 4xx/5xx. Only the hub's own --mock data is used (no request
-// interception). Never run a frontend build locally — this script consumes the CI-built web/dist.
+// Job Logs dialog against the hub's real logs route, and zero horizontal overflow at 390px. Also
+// covers event-driven GPU borrowing (无感借卡) against the hub's MockPreemptionPlugin: the static
+// borrow mark + peek on the Monitor, the borrow lane (cards, logs through the shared dialog, a
+// typed-confirm cancel), and the launch panel's borrow toggle (submit → card → cancel, so the run
+// leaves the mock state as it found it). Fails on ANY console.error, page error or 4xx/5xx. Only the
+// hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
+// front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
+// build locally — this script consumes the CI-built web/dist.
 "use strict";
 
 const fs = require("fs");
@@ -98,7 +103,7 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 8 && cells.write === 3 && cells.admin === 2, `${tag}: 13 tools as 8 read / 3 write / 2 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 9 && cells.write === 5 && cells.admin === 2, `${tag}: 16 tools as 9 read / 5 write / 2 admin cells (${JSON.stringify(cells)})`);
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
@@ -201,6 +206,62 @@ async function noTruncatedRadios(page, groupLabel) {
   check(truncated.length === 0, `${groupLabel}: every option label fits (${truncated.join(", ") || "none truncated"})`);
 }
 
+/** Element-only review shot (e.g. the launch panel with the borrow toggle on). */
+async function elementShot(page, selector, name) {
+  await page.locator(selector).first().screenshot({ path: path.join(OUT, name) });
+  notes.push(`shot · ${name}`);
+}
+
+// ── Event-driven GPU borrowing (无感借卡) ──────────────────────────────────────
+const BORROWED_STATES = new Set(["BORROWED_FROM_OWNER", "BORROWED_FROM_FREE", "RECLAIMING"]);
+const BORROW_LABEL = { RUNNING: "借卡运行", FROZEN: "显存已冻结", QUEUED: "排队等空闲", COMPLETED: "已完成", CANCELLED: "已取消", FAILED: "失败" };
+const BORROW_ACTIVE = new Set(["RUNNING", "FROZEN", "QUEUED"]);
+
+/**
+ * Reads `/api/preemption/status` the way the Jobs page does (`ok_envelope` → `data`). In --mock mode
+ * this read also syncs the plugin's per-GPU overlay into the snapshot store (`GpuMetric.preemption`).
+ */
+async function preemptionStatus(page, tag) {
+  const r = await page.request.get(`${BASE}/api/preemption/status`);
+  const body = r.ok() ? await r.json().catch(() => null) : null;
+  const data = body && typeof body === "object" ? { ...body, ...(body.details || {}), ...(body.data || {}) } : {};
+  check(r.status() === 200 && data.enabled === true, `${tag}: /api/preemption/status reports borrowing enabled (HTTP ${r.status()})`);
+  const nodes = Array.isArray(data.nodes) ? data.nodes : [];
+  return {
+    jobs: Array.isArray(data.borrowJobs) ? data.borrowJobs : [],
+    borrowed: nodes.flatMap((n) => (n.gpus || []).filter((g) => BORROWED_STATES.has(g.state)).map((g) => ({ ...g, node: n.nodeId }))),
+  };
+}
+
+/** Borrow cards as rendered: id, state, Pill label and flattened text. */
+async function borrowCards(page) {
+  return page.locator('[data-testid="borrow-job-card"]').evaluateAll((els) =>
+    els.map((el) => {
+      const header = el.querySelector("header");
+      return {
+        id: el.getAttribute("data-borrow-id") || "",
+        state: el.getAttribute("data-borrow-state") || "",
+        pill: ((header && header.firstElementChild && header.firstElementChild.textContent) || "").trim(),
+        text: (el.textContent || "").replace(/\s+/g, " "),
+      };
+    })
+  );
+}
+
+/** Waits until the borrow card `id` reports `state` (polled via the Jobs page refresh). */
+async function waitBorrowState(page, id, state, timeout = 15_000) {
+  return page
+    .waitForFunction(
+      ({ id: bid, state: want }) => {
+        const el = [...document.querySelectorAll('[data-testid="borrow-job-card"]')].find((c) => c.getAttribute("data-borrow-id") === bid);
+        return Boolean(el) && el.getAttribute("data-borrow-state") === want;
+      },
+      { id, state },
+      { timeout }
+    )
+    .then(() => true, () => false);
+}
+
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
   const browser = await chromium.launch();
@@ -209,6 +270,8 @@ async function noTruncatedRadios(page, groupLabel) {
   const desk = await browser.newContext({ viewport: { width: 1440, height: 960 }, colorScheme: "dark" });
   const page = await desk.newPage();
   track(page, "desktop");
+  // Borrowing overlay first, so the very first Monitor snapshot already carries it.
+  const preempt = await preemptionStatus(page, "desktop");
   await page.goto(BASE, { waitUntil: "load" });
   await page.waitForSelector('[data-testid="node-card"]', { timeout: 30_000 });
   await page.waitForTimeout(SETTLE_MS + 1200); // a few SSE ticks so live values settle
@@ -247,6 +310,72 @@ async function noTruncatedRadios(page, groupLabel) {
   const faultCells = await page.locator('[data-gpu-state="fault"]').count();
   check(faultCells >= 1, `fault-masked GPU rendered with the fault mask (${faultCells})`);
   check((await page.locator('[data-testid="matrix-legend"]').count()) === 1, "matrix legend present");
+
+  // 无感借卡 on the Monitor: a borrowed / reclaiming card carries a static accent mark, a 借卡 word and
+  // `data-preemption-state`; the peek names the borrower, the owner job and the last reclaim latency.
+  await preemptionStatus(page, "desktop monitor"); // node runtimes exist by now → re-sync the overlay
+  check(preempt.borrowed.length >= 1, `mock status lists a borrowed GPU (${preempt.borrowed.map((g) => `${g.node}#${g.index}`).join(",") || "none"})`);
+  const borrowCells = page.locator("[data-preemption-state]");
+  const borrowSeen = await borrowCells.first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
+  const cellStates = await borrowCells.evaluateAll((els) => els.map((el) => el.getAttribute("data-preemption-state") || ""));
+  check(borrowSeen && cellStates.every((s) => BORROWED_STATES.has(s)), `borrowed GPU cells marked on the Monitor (${cellStates.join(",") || "none"})`);
+  const firstBorrowed = preempt.borrowed[0];
+  const peekCell = firstBorrowed
+    ? page.locator(`[data-testid="node-card"][data-node-id="${firstBorrowed.node}"] [data-preemption-state]`).first()
+    : borrowCells.first();
+  check((await peekCell.count()) === 1, `borrow mark sits on the right host (${firstBorrowed ? firstBorrowed.node : "?"})`);
+  const cellWords = await borrowCells.evaluateAll((els) => els.map((el) => (el.textContent || "").trim()));
+  check(cellWords.some((t) => /借卡|归还中/.test(t)), `borrowed cell states 借卡 / 归还中 (${cellWords.join(" | ") || "none"})`);
+  check((await page.locator('[data-testid="matrix-legend"]').innerText()).includes("借卡"), "matrix legend explains the 借卡 mark");
+  if ((await peekCell.count()) === 1) {
+    await peekCell.hover();
+    const peekBorrow = page.locator('[data-testid="gpu-peek"] [data-testid="peek-borrow"]');
+    const peekShown = await peekBorrow.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    const peekText = peekShown ? (await peekBorrow.innerText()).replace(/\s+/g, " ") : "";
+    const fb = firstBorrowed || {};
+    check(
+      peekShown &&
+        /借卡运行|正在归还/.test(peekText) &&
+        (!fb.borrowerName || peekText.includes(fb.borrowerName)) &&
+        (fb.ownerJobId ? peekText.includes(`原作业 #${fb.ownerJobId}`) : peekText.includes("借用空闲卡")) &&
+        (fb.lastReclaimMs == null || /上次归还 \d/.test(peekText)),
+      `GPU peek explains the borrow (${peekText || "no peek"})`
+    );
+    await zeroIdleGpu(page, "desktop borrow peek");
+    await shot(page, "desktop-borrow-peek.png");
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(300);
+  }
+
+  // Touch users have no hover peek: the drawer row repeats the borrow in one static line, and an
+  // admin gets a confirm-guarded 手动归还 while the card is borrowed. Not clicked here — the Jobs
+  // checks below rely on the mock borrower's state.
+  if (firstBorrowed) {
+    await page.locator(`[data-testid="node-card"][data-node-id="${firstBorrowed.node}"] header button`).first().click();
+    await page.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
+    const row = page.locator(`[data-testid="drawer-gpu-list"] li[data-gpu-index="${firstBorrowed.index}"]`);
+    const drawerBorrow = row.locator('[data-testid="drawer-borrow"]');
+    const dbShown = await drawerBorrow.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    const dbText = dbShown ? (await drawerBorrow.innerText()).replace(/\s+/g, " ") : "";
+    check(
+      dbShown &&
+        /借卡中|归还中/.test(dbText) &&
+        (!firstBorrowed.borrowerName || dbText.includes(firstBorrowed.borrowerName)) &&
+        (firstBorrowed.ownerJobId ? dbText.includes(`原作业 #${firstBorrowed.ownerJobId}`) : dbText.includes("借用空闲卡")) &&
+        (firstBorrowed.lastReclaimMs == null || /上次归还 \d/.test(dbText)),
+      `drawer GPU row summarises the borrow (${dbText || "none"})`
+    );
+    const adminDrawer = (await page.locator('[data-testid="drawer-gpu-list"]').getByText("只读", { exact: true }).count()) === 0;
+    if (adminDrawer && firstBorrowed.state !== "RECLAIMING") {
+      check((await row.locator('[data-testid="drawer-reclaim-button"]').count()) === 1, "admin sees 手动归还 on the borrowed GPU row");
+    }
+    check((await page.locator('[data-testid="drawer-reclaim-button"]').count()) <= preempt.borrowed.length, "手动归还 only on borrowed GPU rows");
+    await zeroIdleGpu(page, "desktop borrow drawer");
+    await shot(page, "desktop-drawer-borrow.png");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(500);
+    await scrollUnlocked(page, "desktop borrow drawer closed");
+  }
 
   // Drawer on the host with the masked V100 + the P8 4080S.
   await page.locator('[data-testid="node-card"][data-node-id="node-mixed-a"] header button').first().click();
@@ -329,6 +458,126 @@ async function noTruncatedRadios(page, groupLabel) {
   check((await dlg.count()) === 0, "Esc closes the logs dialog");
   await scrollUnlocked(page, "logs dialog closed");
   await page.waitForTimeout(300);
+
+  // ── 无感借卡 lane: the mock plugin's RUNNING + FROZEN borrowers ──────────────────
+  const lane = page.locator('[data-testid="borrow-lane"]');
+  check(await lane.waitFor({ timeout: 15_000 }).then(() => true, () => false), "jobs page shows the 无感借卡 lane");
+  await page.locator('[data-testid="borrow-job-card"]').first().waitFor({ timeout: 15_000 }).catch(() => {});
+  const cards0 = await borrowCards(page);
+  const activeIds = preempt.jobs.filter((j) => BORROW_ACTIVE.has(String(j.state).toUpperCase())).map((j) => j.borrowId);
+  check(
+    cards0.length >= 1 && activeIds.length >= 1 && activeIds.every((id) => cards0.some((c) => c.id === id)),
+    `every active borrow job has a card (${cards0.map((c) => `${c.id}:${c.state}`).join(", ") || "none"})`
+  );
+  check(cards0.every((c) => BORROW_LABEL[c.state] && c.pill === BORROW_LABEL[c.state]), `borrow cards carry localised state pills (${cards0.map((c) => c.pill).join(", ")})`);
+  check(cards0.every((c) => /· GPU \d+|待分配 GPU/.test(c.text) && /冻结 \d+ 次/.test(c.text)), "borrow cards show node · GPU and the freeze count");
+  const frozenCard = cards0.find((c) => c.state === "FROZEN");
+  check(Boolean(frozenCard) && /冻结 [1-9]\d* 次/.test(frozenCard.text) && /归还 \d+(\.\d)?s/.test(frozenCard.text), `frozen borrower shows its freezes and reclaim latency (${frozenCard ? frozenCard.text : "none"})`);
+  check(/空闲可借 \d+ 张/.test(await page.locator('[data-testid="borrow-free"]').innerText()), "lane header counts the borrowable GPUs");
+  const lastReclaim = page.locator('[data-testid="borrow-last-reclaim"]');
+  const lastReclaimText = (await lastReclaim.count()) ? (await lastReclaim.innerText()).replace(/\s+/g, " ") : "";
+  check(/最近归还 · .+ · GPU \d+ · 用时 \d+(\.\d)?s/.test(lastReclaimText), `lane shows the latest reclaim (${lastReclaimText || "none"})`);
+  await noInnerOverflow(page, '[data-testid="borrow-job-card"]', "desktop borrow cards");
+  await noInnerOverflow(page, '[data-testid="borrow-lane"]', "desktop borrow lane");
+
+  // Borrow logs reuse the Job Logs dialog through its custom fetcher (stdout only: no stream switch).
+  const runCard = page.locator('[data-testid="borrow-job-card"][data-borrow-state="RUNNING"]').first();
+  const runId = (await runCard.count()) ? await runCard.getAttribute("data-borrow-id") : null;
+  const runJob = preempt.jobs.find((j) => j.borrowId === runId) || {};
+  check(Boolean(runId), `a RUNNING borrower is listed (${runId || "none"})`);
+  if (runId) {
+    await runCard.locator('[data-testid="borrow-logs-button"]').click();
+    const bdlg = page.locator(`[data-testid="job-logs-dialog"][data-job-id="${runId}"]`);
+    await bdlg.waitFor({ timeout: 10_000 });
+    check(await waitText(page, '[data-testid="job-log-content"]', "[rexp-preempt]"), `borrow log tail rendered for ${runId}`);
+    const bmeta = (await bdlg.locator('[data-testid="job-log-meta"]').innerText()).replace(/\s+/g, " ");
+    check(bmeta.includes(runId), `borrow log meta names the daemon log (${bmeta})`);
+    const bnode = (await bdlg.locator('[data-testid="job-log-node"]').innerText()).replace(/\s+/g, " ").trim();
+    check(bnode.includes(String(runJob.node || "?")) && bnode.includes(`GPU ${runJob.gpuIndex}`), `borrow logs dialog shows its physical GPU (${bnode})`);
+    check(!runJob.command || (await bdlg.innerText()).includes(runJob.command), "borrow logs dialog shows the command");
+    check((await page.locator('[role="dialog"] [role="radiogroup"][aria-label="日志流"]').count()) === 0, "borrow logs offer no stderr switch (daemon writes one log)");
+    await radio(page, "日志行数", 2);
+    check(await waitText(page, '[data-testid="job-log-content"]', "[rexp-preempt]"), "borrow log line-count switch re-reads the tail");
+    check((await page.locator('[data-testid="job-log-error"]').count()) === 0, "no borrow log read error");
+    await page.waitForTimeout(300);
+    await zeroIdleGpu(page, "desktop borrow logs");
+    await shot(page, "desktop-borrow-logs.png");
+    await page.keyboard.press("Escape");
+    await bdlg.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+    check((await bdlg.count()) === 0, "Esc closes the borrow logs dialog");
+    await scrollUnlocked(page, "borrow logs dialog closed");
+  }
+
+  // Cancelling a frozen borrower is guarded: the confirm stays disabled until its ID is typed.
+  const frozenLoc = page.locator('[data-testid="borrow-job-card"][data-borrow-state="FROZEN"]').first();
+  if (await frozenLoc.count()) {
+    await frozenLoc.locator('[data-testid="borrow-cancel-button"]').click();
+    const confirmFrozen = page.locator('[role="dialog"]').getByRole("button", { name: "取消借卡任务", exact: true });
+    await confirmFrozen.waitFor({ timeout: 5_000 });
+    check(await confirmFrozen.isDisabled(), "cancelling a frozen borrower needs its ID typed first");
+    check((await page.locator('[role="dialog"]').last().innerText()).includes("主机内存"), "cancel dialog explains the frozen state");
+    await page.keyboard.press("Escape");
+    await confirmFrozen.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+    await scrollUnlocked(page, "borrow cancel dialog dismissed");
+  }
+
+  // Launch panel: 1 GPU + command → the borrow toggle; on → Slurm resources give way to the hint.
+  const borrowToggle = page.locator('[data-testid="borrow-mode-toggle"]');
+  check(await borrowToggle.waitFor({ timeout: 15_000 }).then(() => true, () => false), "launch panel offers 无感借卡 for a 1-GPU command job");
+  check((await borrowToggle.getAttribute("aria-checked")) === "false", "borrow toggle is off by default");
+  check((await borrowToggle.innerText()).includes("无感借卡（空闲借用 · 遇需冻结）"), "borrow toggle names the mode");
+  await borrowToggle.click();
+  await page.waitForTimeout(300);
+  check((await borrowToggle.getAttribute("aria-checked")) === "true", "borrow toggle switches on");
+  check((await page.locator('[data-testid="borrow-mode-hint"]').innerText()).includes("单卡低优先级"), "borrow hint explains freeze-and-return");
+  const borrowSubmit = page.locator('[data-testid="launch-submit"]');
+  check(
+    (await borrowSubmit.getAttribute("data-borrow")) === "true" && (await borrowSubmit.innerText()).includes("提交借卡") && (await borrowSubmit.isEnabled()),
+    `submit becomes 提交借卡 (${(await borrowSubmit.innerText()).trim()})`
+  );
+  check((await page.locator('[data-testid="borrow-target"]').innerText()).includes("借卡目标"), "summary names the borrow target");
+  for (const g of RESOURCE_GROUPS) {
+    check((await page.locator(`[data-testid="launch-panel"] [role="radiogroup"][aria-label="${g}"]`).count()) === 0, `borrow mode hides the ${g} presets`);
+  }
+  await noTruncatedRadios(page, "作业类型");
+  await noInnerOverflow(page, '[data-testid="borrow-mode-toggle"], [data-testid="borrow-mode-hint"], [data-testid="borrow-target"], [data-testid="launch-submit"]', "desktop borrow controls");
+  await noInnerOverflow(page, '[data-testid="launch-panel"]', "desktop launch panel (borrow mode)");
+  await zeroIdleGpu(page, "desktop launch borrow");
+  await elementShot(page, '[data-testid="launch-panel"]', "desktop-launch-borrow.png");
+
+  // Submit → a new borrow card → cancel it (typed confirm) so later checks see the original mock state.
+  await borrowSubmit.click();
+  const newCard = page.locator('[data-testid="borrow-job-card"]', { hasText: "train-job" }).first();
+  const submitted = await newCard.waitFor({ timeout: 15_000 }).then(() => true, () => false);
+  const newId = submitted ? await newCard.getAttribute("data-borrow-id") : null;
+  const newState = submitted ? await newCard.getAttribute("data-borrow-state") : null;
+  check(Boolean(newId) && (newState === "RUNNING" || newState === "QUEUED"), `borrow submit adds a card (${newId || "none"}: ${newState || "?"})`);
+  if (newId) {
+    await page.locator(`[data-testid="borrow-job-card"][data-borrow-id="${newId}"] [data-testid="borrow-cancel-button"]`).click();
+    const confirmNew = page.locator('[role="dialog"]').getByRole("button", { name: "取消借卡任务", exact: true });
+    await confirmNew.waitFor({ timeout: 5_000 });
+    const typeBox = page.locator('[role="dialog"] input');
+    if (await typeBox.count()) {
+      check(await confirmNew.isDisabled(), "cancel confirm disabled before the ID is typed");
+      await typeBox.fill(newId);
+    }
+    check(await confirmNew.isEnabled(), "cancel confirm enabled once confirmed");
+    await confirmNew.click();
+    check(await waitBorrowState(page, newId, "CANCELLED"), `cancelled borrower shows 已取消 (${newId})`);
+    await scrollUnlocked(page, "borrow cancel confirmed");
+    const cancelledPill = await page.locator(`[data-testid="borrow-job-card"][data-borrow-id="${newId}"] header > :first-child`).innerText().catch(() => "");
+    check(cancelledPill.trim() === BORROW_LABEL.CANCELLED, `cancelled card pill reads 已取消 (${cancelledPill.trim() || "?"})`);
+  }
+
+  // Off again → the Slurm resource presets come back untruncated.
+  await borrowToggle.click();
+  await page.waitForTimeout(300);
+  check((await borrowToggle.getAttribute("aria-checked")) === "false", "borrow toggle switches back off");
+  for (const g of RESOURCE_GROUPS) {
+    check((await page.locator(`[data-testid="launch-panel"] [role="radiogroup"][aria-label="${g}"]`).count()) >= 1, `resource presets return after borrow mode (${g})`);
+  }
+  check((await page.locator('[data-testid="launch-submit"]').getAttribute("data-borrow")) === null, "submit returns to the Slurm path");
+
   // Any type: the flagship's 4090 #1 really holds a rogue process the Slurm count misses → −1 is right.
   const flagAny = page.locator('[data-testid="candidate-row"][data-node="node-flagship"]');
   check((await flagAny.getAttribute("data-rogue")) === "1", `any type: flagship rogue deduction is the real one (data-rogue=${await flagAny.getAttribute("data-rogue")})`);
@@ -395,7 +644,7 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (13)"), "live SKILL.md preview rendered");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (16)"), "live SKILL.md preview rendered");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   check((await page.locator('[data-testid="plugin-group"] [data-status-raw]').evaluateAll((els) => els.filter((el) => /[A-Za-z]/.test(el.textContent || "")).length)) === 0, "plugin status badges are all localised");
@@ -431,6 +680,10 @@ async function noTruncatedRadios(page, groupLabel) {
   await lastRadioVisible(m, "按状态筛选", 390);
   await lastRadioVisible(m, "按区域筛选", 390);
   await noHorizontalOverflow(m, "mobile monitor");
+  // The borrow mark at 390: still on the cell, legend wraps instead of scrolling sideways.
+  const mBorrowSeen = await m.locator("[data-preemption-state]").first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
+  check(mBorrowSeen, `mobile: borrowed GPU cell marked (${await m.locator("[data-preemption-state]").count()})`);
+  await noInnerOverflow(m, '[data-testid="matrix-legend"]', "mobile matrix legend (with 借卡)");
   await shot(m, "mobile-390.png", true);
 
   // Node drawer at 390: full-width sheet, nothing scrolls sideways.
@@ -456,6 +709,32 @@ async function noTruncatedRadios(page, groupLabel) {
     await noTruncatedRadios(m, g);
   }
   await noInnerOverflow(m, '[data-testid="job-card"]', "mobile job cards");
+
+  // 无感借卡 at 390: cards stack in one column; the toggle wraps its text; borrow mode never overflows.
+  await m.locator('[data-testid="borrow-job-card"]').first().waitFor({ timeout: 15_000 }).catch(() => {});
+  const mCards = await borrowCards(m);
+  check(mCards.length >= 1 && mCards.every((c) => BORROW_LABEL[c.state] && c.pill === BORROW_LABEL[c.state]), `mobile: borrow cards render (${mCards.map((c) => c.pill).join(", ") || "none"})`);
+  await noInnerOverflow(m, '[data-testid="borrow-job-card"]', "mobile borrow cards");
+  await noInnerOverflow(m, '[data-testid="borrow-lane"]', "mobile borrow lane");
+  await insideViewport(m, '[data-testid="borrow-lane"]', 390, "mobile borrow lane");
+  const mToggle = m.locator('[data-testid="borrow-mode-toggle"]');
+  check(await mToggle.waitFor({ timeout: 15_000 }).then(() => true, () => false), "mobile: borrow toggle offered");
+  await insideViewport(m, '[data-testid="borrow-mode-toggle"]', 390, "mobile borrow toggle");
+  await mToggle.click();
+  await m.waitForTimeout(300);
+  check((await mToggle.getAttribute("aria-checked")) === "true", "mobile: borrow toggle switches on");
+  await noHorizontalOverflow(m, "mobile jobs (borrow mode)");
+  await noInnerOverflow(m, '[data-testid="borrow-mode-toggle"], [data-testid="borrow-mode-hint"], [data-testid="borrow-target"], [data-testid="launch-submit"]', "mobile borrow controls");
+  await insideViewport(m, '[data-testid="borrow-mode-hint"]', 390, "mobile borrow hint");
+  await insideViewport(m, '[data-testid="launch-submit"]', 390, "mobile borrow submit");
+  await noTruncatedRadios(m, "作业类型");
+  await zeroIdleGpu(m, "mobile launch borrow");
+  await elementShot(m, '[data-testid="launch-panel"]', "mobile-launch-borrow-390.png");
+  await mToggle.click();
+  await m.waitForTimeout(300);
+  check((await mToggle.getAttribute("aria-checked")) === "false", "mobile: borrow toggle switches back off");
+  await noHorizontalOverflow(m, "mobile jobs (borrow off)");
+
   await toTop(m);
   await shot(m, "mobile-jobs-390.png", true);
 

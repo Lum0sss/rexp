@@ -31,9 +31,13 @@ export interface GpuProcess {
   usedMiB: number;
 }
 
-/** Who holds a GPU: a Slurm job, or a process started outside Slurm ("野进程"). */
+/**
+ * Who holds a GPU: a Slurm job, a process started outside Slurm ("野进程"), or a managed
+ * `rexp-preemptd` borrower on a card Slurm has not allocated (`preempt_borrower`, drain guard —
+ * Slurm still sees that card as free and its Prolog takes it back the moment a job lands).
+ */
 export interface GpuOwner {
-  source: "slurm" | "external";
+  source: "slurm" | "external" | "preempt_borrower";
   jobId?: string;
   jobName?: string;
   user?: string;
@@ -71,6 +75,21 @@ export interface GpuMetric {
   stalled?: boolean;
   stalledSince?: number | null;
   stalledMinutes?: number;
+  /** Event-driven GPU borrowing overlay (`rexp-preemptd`); absent on hubs / nodes without it. */
+  preemption?: GpuPreemptionOverlay | null;
+}
+
+/** Additive `GpuMetric.preemption` block: who borrows this card right now and how the last return went. */
+export interface GpuPreemptionOverlay {
+  state: PreemptionGpuState | (string & {});
+  borrowerJobId?: string;
+  borrowerName?: string;
+  borrowerState?: string;
+  ownerJobId?: string;
+  /** Owner job's current continuous idle streak (seconds). */
+  idleStreakSec?: number;
+  /** Duration of the last event-driven return (freeze borrower + restore owner), ms. */
+  lastReclaimMs?: number;
 }
 
 export interface CpuMetric {
@@ -530,6 +549,139 @@ export interface GpuActionDetails {
   reason?: string;
   slurmIndex?: number;
   physicalIndex?: number | null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Event-driven transparent GPU borrowing (`/api/preemption/*`, per-node rexp-preemptd)
+// Every field may be missing or null on an older Hub / daemon: read through
+// `normalizePreemptionStatus` (plugins/jobs/preemption-model.ts), never directly.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type PreemptionGpuState =
+  | "IDLE_FREE"
+  | "OWNER_ACTIVE"
+  | "BORROWED_FROM_FREE"
+  | "BORROWED_FROM_OWNER"
+  | "RECLAIMING"
+  | "DISABLED";
+
+export type BorrowJobState = "QUEUED" | "RUNNING" | "FROZEN" | "COMPLETED" | "FAILED" | "CANCELLED";
+
+export interface PreemptionGpuStatus {
+  index: number;
+  state: PreemptionGpuState | (string & {});
+  eligible: boolean;
+  disabledReason?: string | null;
+  ownerJobId?: string | null;
+  ownerPid?: number | null;
+  ownerVramMiB?: number | null;
+  ownerIdleStreakSec?: number | null;
+  effectiveMinIdleSec?: number | null;
+  predictedIdleSec?: number | null;
+  borrowerJobId?: string | null;
+  borrowerName?: string | null;
+  borrowerPid?: number | null;
+  borrowerState?: BorrowJobState | (string & {}) | null;
+  lastReclaimMs?: number | null;
+  lastReclaimTrigger?: string | null;
+}
+
+export interface PreemptionNodeStatus {
+  nodeId: string;
+  slurmNode?: string | null;
+  available: boolean;
+  isolationMode?: "systemd-cgroup" | "env-pgid" | (string & {}) | null;
+  memAvailableMiB?: number | null;
+  memReserveMiB?: number | null;
+  cudaCheckpointAvailable?: boolean;
+  gateLibAvailable?: boolean;
+  error?: string | null;
+  gpus: PreemptionGpuStatus[];
+}
+
+export interface PreemptionBorrowJob {
+  borrowId: string;
+  name: string;
+  node: string;
+  /** null while queued without a target card. */
+  gpuIndex?: number | null;
+  state: BorrowJobState | (string & {});
+  command: string;
+  workdir?: string | null;
+  logPath?: string | null;
+  user?: string | null;
+  autoRequeue: boolean;
+  pid?: number | null;
+  freezeCount: number;
+  everRestored: boolean;
+  /** Duration of the last return of this job's card to its owner, ms. */
+  lastReclaimMs?: number | null;
+  lastError?: string | null;
+  /** Hub-clock epoch milliseconds. */
+  createdAt: number;
+  startedAt?: number | null;
+  updatedAt?: number | null;
+  finishedAt?: number | null;
+}
+
+export interface PreemptionEvent {
+  ts: number;
+  node: string;
+  gpuIndex?: number | null;
+  event: string;
+  trigger?: string | null;
+  durationMs?: number | null;
+  borrowId?: string | null;
+  ownerJobId?: string | null;
+  detail?: string | null;
+}
+
+/** `GET /api/preemption/status`. */
+export interface PreemptionClusterStatus {
+  enabled: boolean;
+  nodes: PreemptionNodeStatus[];
+  borrowJobs: PreemptionBorrowJob[];
+  recentEvents: PreemptionEvent[];
+}
+
+/** `POST /api/preemption/borrow` body. */
+export interface SubmitBorrowPayload {
+  name: string;
+  command: string;
+  node?: string;
+  gpuIndex?: number;
+  workdir?: string;
+  logPath?: string;
+  autoRequeue?: boolean;
+  env?: Record<string, string>;
+}
+
+export interface SubmitBorrowResult {
+  borrowId: string;
+  name: string;
+  node: string;
+  gpuIndex?: number | null;
+  state: BorrowJobState | (string & {});
+  logPath?: string | null;
+  job?: PreemptionBorrowJob | null;
+}
+
+export interface CancelBorrowResult {
+  borrowId: string;
+  node: string;
+  state: BorrowJobState | (string & {});
+  /** The daemon froze the CUDA context before SIGKILL (NVIDIA #53 invariant). */
+  suspendBeforeKill?: boolean;
+}
+
+export interface ReclaimGpuResult {
+  node: string;
+  gpuIndex: number;
+  reclaimed: boolean;
+  durationMs?: number | null;
+  state?: PreemptionGpuState | (string & {}) | null;
+  /** Daemon failure token when `reclaimed` is false, e.g. `owner_restore_failed` (card stays guarded). */
+  error?: string | null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

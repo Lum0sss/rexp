@@ -5,6 +5,7 @@ from rexp.hub.plugins.modules.health import HealthModulePlugin
 from rexp.hub.plugins.modules.jobs import JobsModulePlugin
 from rexp.hub.plugins.modules.monitor import MonitorModulePlugin
 from rexp.hub.plugins.modules.nodes_admin import NodesAdminModulePlugin
+from rexp.hub.plugins.modules.preemption import PreemptionModulePlugin
 
 __all__ = [
     "AiMcpModulePlugin",
@@ -13,4 +14,5 @@ __all__ = [
     "JobsModulePlugin",
     "MonitorModulePlugin",
     "NodesAdminModulePlugin",
+    "PreemptionModulePlugin",
 ]

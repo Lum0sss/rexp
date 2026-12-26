@@ -42,9 +42,11 @@ app = typer.Typer(add_completion=False, no_args_is_help=True, help="Research Exp
 console = Console()
 from rexp.cli.lab import api_app, configured_socket, lab_app, output as _lab_output, register_top_level_member_commands
 from rexp.cli.hub import hub_app
+from rexp.cli.preempt import preempt_app
 app.add_typer(api_app, name="api")
 app.add_typer(lab_app, name="lab", hidden=True)
 app.add_typer(hub_app, name="hub")
+app.add_typer(preempt_app, name="preempt")
 register_top_level_member_commands(app)
 
 node_app = typer.Typer(help="Node hardware, experiment environments, daily cutoff and accelerator limits.", no_args_is_help=True)

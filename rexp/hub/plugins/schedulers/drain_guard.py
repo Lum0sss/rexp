@@ -277,11 +277,17 @@ class SingleGpuDrainGuard:
         slurm_nodes: Sequence[Mapping[str, Any]],
         slurm_jobs: Sequence[Mapping[str, Any]],
         node_os: str = "linux",
+        exempt_pids: set[int] | None = None,
     ) -> dict[str, Any]:
         """Reconcile one node's live GPUs against Slurm node/job state."""
         with self._state_lock:
             return self._reconcile_node_locked(
-                node_name, gpus=gpus, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs, node_os=node_os
+                node_name,
+                gpus=gpus,
+                slurm_nodes=slurm_nodes,
+                slurm_jobs=slurm_jobs,
+                node_os=node_os,
+                exempt_pids=exempt_pids,
             )
 
     def _reconcile_node_locked(
@@ -292,6 +298,7 @@ class SingleGpuDrainGuard:
         slurm_nodes: Sequence[Mapping[str, Any]],
         slurm_jobs: Sequence[Mapping[str, Any]],
         node_os: str = "linux",
+        exempt_pids: set[int] | None = None,
     ) -> dict[str, Any]:
         slurm_node = next((n for n in slurm_nodes if n.get("name") == node_name), None)
         actions: list[dict[str, Any]] = []
@@ -381,11 +388,35 @@ class SingleGpuDrainGuard:
                 procs = raw_procs
                 eff_busy_mem = self.busy_mem_mib
                 eff_busy_util = self.busy_util
-            # OR (never AND!): high VRAM at 0% util MUST NOT be resumed into OOM!
-            has_external = bool(procs) or (
-                float(gpu.get("memUsedMiB") or 0) > eff_busy_mem
-                or float(gpu.get("util") or 0) > eff_busy_util
-            )
+
+            # Exempt active `rexp-preemptd` borrower PIDs on free GPUs so Slurm does not
+            # mistakenly treat managed borrow workloads as wild external processes.
+            exempt_set = {int(pid) for pid in (exempt_pids or ()) if pid}
+            if exempt_set:
+                exempt_procs = [
+                    p for p in procs if p.get("pid") is not None and int(p["pid"]) in exempt_set
+                ]
+                non_exempt_procs = [
+                    p for p in procs if not (p.get("pid") is not None and int(p["pid"]) in exempt_set)
+                ]
+            else:
+                exempt_procs = []
+                non_exempt_procs = procs
+
+            if exempt_procs and not non_exempt_procs:
+                gpu_owners[str(phys_idx)] = {
+                    "source": "preempt_borrower",
+                    "pids": [int(p["pid"]) for p in exempt_procs if p.get("pid") is not None],
+                }
+                has_external = False
+                procs = []
+            else:
+                procs = non_exempt_procs
+                # OR (never AND!): high VRAM at 0% util MUST NOT be resumed into OOM!
+                has_external = bool(procs) or (
+                    float(gpu.get("memUsedMiB") or 0) > eff_busy_mem
+                    or float(gpu.get("util") or 0) > eff_busy_util
+                )
 
             if has_external:
                 # 2-tick debounce right after Slurm job exits so stale process snapshots settle
@@ -484,6 +515,7 @@ class SingleGpuDrainGuard:
         require_fresh: bool = True,
         max_stale_ms: int = 30_000,
         now_ms: int | None = None,
+        exempt_pids_by_node: Mapping[str, set[int]] | None = None,
     ) -> dict[str, Any]:
         """Run one reconciliation sweep across all nodes in TelemetryStore."""
         if not self.scheduler or not self.scheduler.is_available():
@@ -565,12 +597,18 @@ class SingleGpuDrainGuard:
                         )
                         continue
 
+                node_exempt: set[int] = set()
+                if exempt_pids_by_node:
+                    node_exempt |= set(exempt_pids_by_node.get(slurm_name) or ())
+                    node_exempt |= set(exempt_pids_by_node.get(str(node["id"])) or ())
+
                 res = self.reconcile_node(
                     slurm_name,
                     gpus=live_gpus,
                     slurm_nodes=slurm_nodes,
                     slurm_jobs=slurm_jobs,
                     node_os=str(node.get("os") or "linux"),
+                    exempt_pids=node_exempt or None,
                 )
                 if matched_snode:
                     updated_drained = res.get("drainedGpus") if res.get("actions") else (matched_snode.get("drainedGpus") or [])

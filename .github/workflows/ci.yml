@@ -107,10 +107,14 @@ jobs:
         run: |
           .venv-310/bin/python -m unittest \
             tests/test_whitebox_parsers.py \
+            tests/test_whitebox_preempt.py \
             tests/test_integration_kernel_io.py \
             tests/test_integration_cloud_http.py \
+            tests/test_integration_preempt_gate_and_daemon.py \
             tests/test_graybox_state_and_os.py \
-            tests/test_blackbox_http_mcp_slurm.py -v
+            tests/test_blackbox_http_mcp_slurm.py \
+            tests/test_blackbox_preempt_hub_mcp.py \
+            tests/test_preempt_complex_scenarios.py -v
 
   frontend-build:
     name: Frontend Unit Tests, Typecheck & Vite Build (Multi-Layer Cached)
@@ -642,10 +646,15 @@ jobs:
           name: web-dist-${{ github.sha }}
           path: rexp/hub/web
 
-      - name: Build & verify wheel + sdist + clean install smoke test
+      - name: Build & verify wheel + sdist + librexp_gpu_gate.so + clean install smoke test
         run: |
           pip install --quiet build
           python -m build --outdir dist-release
+          gcc -shared -fPIC -O2 -Wall -Wextra -Werror \
+            rexp/preempt/c/librexp_gpu_gate.c \
+            -o dist-release/librexp_gpu_gate-linux-x86_64.so \
+            -ldl -lpthread
+          (cd dist-release && sha256sum librexp_gpu_gate-linux-x86_64.so > librexp_gpu_gate-linux-x86_64.so.sha256)
           python - <<'PY'
           import glob
           import tarfile
@@ -659,18 +668,21 @@ jobs:
               names = z.namelist()
               assert "rexp/hub/web/index.html" in names, "Missing embedded index.html in wheel"
               assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded assets/ in wheel"
+              assert "rexp/preempt/c/librexp_gpu_gate.c" in names, "Missing librexp_gpu_gate.c in wheel"
               print("Wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
           with tarfile.open(sdists[0], "r:gz") as t:
               tnames = t.getnames()
               assert any(n.endswith("/pyproject.toml") for n in tnames), "Missing pyproject.toml in sdist"
               assert any("/rexp/hub/web/index.html" in n for n in tnames), "Missing embedded index.html in sdist"
+              assert any("/rexp/preempt/c/librexp_gpu_gate.c" in n for n in tnames), "Missing librexp_gpu_gate.c in sdist"
               print("Sdist verified:", sdists[0], "with", len(tnames), "entries")
           PY
           python -m venv /tmp/pkg-smoke
           /tmp/pkg-smoke/bin/pip install --quiet dist-release/*.whl
           /tmp/pkg-smoke/bin/rexp version
+          /tmp/pkg-smoke/bin/rexp preempt --help >/dev/null
           /tmp/pkg-smoke/bin/python -c "from rexp.hub.http_api import resolve_web_root; r = resolve_web_root(); assert r and (r / 'index.html').is_file(), f'Missing packaged web root: {r}'"
-          (cd dist-release && sha256sum *.whl *.tar.gz > SHA256SUMS)
+          (cd dist-release && sha256sum *.whl *.tar.gz librexp_gpu_gate-linux-x86_64.so > SHA256SUMS)
           cat dist-release/SHA256SUMS
 
       - name: Upload verifiable release bundle

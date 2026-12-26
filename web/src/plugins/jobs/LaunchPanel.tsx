@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowRightLeft,
   BellRing,
   CircleAlert,
   Code2,
@@ -10,6 +11,7 @@ import {
   PenLine,
   Rocket,
   RotateCcw,
+  Snowflake,
   Terminal,
   X,
 } from "lucide-react";
@@ -21,9 +23,10 @@ import { api, errorText } from "../../lib/api";
 import { featureLabel, gpuTypeLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { InteractiveSession, JobKind, SlurmJob, SubmitJobPayload } from "../../types";
+import type { InteractiveSession, JobKind, PreemptionClusterStatus, SlurmJob, SubmitJobPayload } from "../../types";
 import type { PickResult } from "./CandidateChart";
 import { resolveInteractiveSession } from "./job-lanes";
+import { borrowableGpuCount, borrowPlacementText, buildBorrowPayload, findPreemptNode } from "./preemption-model";
 import {
   effectiveGpuCount,
   IDENT_RE,
@@ -96,15 +99,22 @@ interface LaunchPanelProps {
   schedulerReady: boolean;
   /** Live squeue jobs — an interactive session's node is resolved from here once Slurm places it. */
   active: SlurmJob[];
+  /** Event-driven GPU borrowing status; null / absent (older Hub) hides the borrow toggle. */
+  preemption?: PreemptionClusterStatus | null;
   onSubmitted: () => void;
 }
+
+const BORROW_HINT =
+  "单卡低优先级：利用空闲/空载 GPU 自动运行，原任务调 CUDA 或新 Slurm 任务到达时自动将显存冻结至内存并秒级归还";
 
 /**
  * Launch: mode (segmented) → a few fields → one explicit submit. Resources are preset segments
  * with a custom escape hatch; the selection summary repeats exactly what the picker will request.
  */
-export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, onSubmitted }: LaunchPanelProps) {
+export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, preemption = null, onSubmitted }: LaunchPanelProps) {
   const [mode, setMode] = useState<JobKind>("command");
+  /** User's borrow choice; it only applies while borrowing is offered (command mode, exactly 1 GPU). */
+  const [borrow, setBorrow] = useState(false);
   const [name, setName] = useState("train-job");
   const [command, setCommand] = useState("python train.py --config configs/base.yaml");
   const [workdir, setWorkdir] = useState("");
@@ -130,6 +140,15 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
   const need = effectiveGpuCount(pick);
   const flags = slurmFlags(pick);
   const eligible = result.hits.length + result.waiting.length;
+
+  // Borrowing bypasses Slurm: one card, picked by the node daemon among free / idle-phase GPUs.
+  const borrowOffered = mode === "command" && need === 1 && Boolean(preemption?.enabled);
+  const borrowing = borrowOffered && borrow;
+  const pinnedPreempt = pick.pin ? findPreemptNode(preemption, pick.pin) : null;
+  const borrowTarget = pinnedPreempt?.nodeId ?? null;
+  const borrowFree = borrowableGpuCount(preemption, borrowTarget);
+  const borrowNodesOnline = Boolean(preemption?.nodes.some((n) => n.available));
+  const borrowIgnores = Boolean(pick.gpuType) || pick.features.length > 0 || pick.excludeFeatures.length > 0;
 
   const autoExpCommand = `rexp exec ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
   const expCommand = expCmdOverride ?? autoExpCommand;
@@ -159,7 +178,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
       if (!command.trim()) e.command = "请填写要运行的命令";
       const w = validateWorkdir(workdir);
       if (w) e.workdir = w;
-      res(cpus, mem, time);
+      // A borrow job carries no Slurm CPU / memory / time limit: those presets are hidden, not checked.
+      if (!borrowing) res(cpus, mem, time);
     } else if (mode === "interactive") {
       const n = validateName(devName);
       if (n) e.name = n;
@@ -180,21 +200,58 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
       res(cpus, mem, time);
     }
     return e;
-  }, [mode, name, command, workdir, devName, devWorkdir, project, version, config, expCommand, expWorkdir, expName, cpus, mem, time, devCpus, devMem, devTime]);
+  }, [mode, borrowing, name, command, workdir, devName, devWorkdir, project, version, config, expCommand, expWorkdir, expName, cpus, mem, time, devCpus, devMem, devTime]);
+
+  const borrowBlocker = !borrowing
+    ? null
+    : pick.pin && !pinnedPreempt
+      ? "所选节点未启用无感借卡，取消固定节点即可自动选卡"
+      : pinnedPreempt && !pinnedPreempt.available
+        ? "所选节点的借卡守护进程离线"
+        : !borrowNodesOnline
+          ? "没有在线的借卡节点"
+          : null;
 
   const blocker = !schedulerReady
     ? "调度器未就绪"
     : !canWrite
       ? "当前账号为只读（viewer），不能提交作业"
-      : eligible === 0
-        ? "没有任何机器满足选卡条件，提交后永远不会开始"
-        : (Object.values(errors)[0] ?? null);
+      : borrowing
+        ? (borrowBlocker ?? Object.values(errors)[0] ?? null)
+        : eligible === 0
+          ? "没有任何机器满足选卡条件，提交后永远不会开始"
+          : (Object.values(errors)[0] ?? null);
+
+  const submitBorrow = async () => {
+    const res = await api.submitBorrowJob(
+      buildBorrowPayload({ name, command, workdir, node: borrowTarget, autoRequeue: true })
+    );
+    const queued = res.state === "QUEUED";
+    toast.push({
+      tone: "ok",
+      text: `已提交借卡任务 ${res.name || name.trim()}`,
+      detail: queued
+        ? "暂无空闲卡，已排队；有卡空出后自动开始"
+        : `在 ${borrowPlacementText({ node: res.node, gpuIndex: res.gpuIndex })} 上借卡运行，原任务要用卡时自动冻结归还`,
+    });
+  };
 
   const submit = async () => {
     if (blocker) return;
     setBusy(true);
     setSession(null);
     setSessionSeen(false);
+    if (borrowing) {
+      try {
+        await submitBorrow();
+        onSubmitted();
+      } catch (err) {
+        toast.push({ tone: "crit", text: "借卡提交失败", detail: errorText(err) });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     const base: Omit<SubmitJobPayload, "jobKind" | "name"> = {
       partition: pick.partition,
       nodelist: pick.pin ? [pick.pin] : [],
@@ -283,24 +340,47 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
 
       {/* What the picker will request — repeated here so the submit is never a surprise. */}
       <div className="rounded-lg bg-surface-2 px-3 py-2.5 ring-1 ring-inset ring-line">
-        <div className="flex items-center justify-between gap-2 text-[12px]">
-          <span className="min-w-0 text-ink-2">
-            <b className="font-semibold text-ink">{need}</b> 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : " GPU"}
-            {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.map(featureLabel).join(" + ")}</span>}
-          </span>
-          <span
-            className={cn(
-              "shrink-0 text-[11.5px] tabular-nums",
-              result.hits.length ? "text-ok" : eligible ? "text-warn" : "text-crit"
-            )}
-          >
-            {result.hits.length ? `${result.hits.length} 台可立即开始` : eligible ? `${eligible} 台需排队` : "无机器满足"}
-          </span>
-        </div>
-        <div className="mt-1 truncate font-mono text-[10.5px] text-ink-3" title={flags.join(" ")}>
-          {flags.length ? flags.join(" ") : "无调度约束"}
-        </div>
-        {best && (
+        {borrowing ? (
+          <>
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="min-w-0 text-ink-2">
+                <b className="font-semibold text-ink">1</b> 张 GPU<span className="text-ink-3"> · 无感借卡</span>
+              </span>
+              <span className={cn("shrink-0 text-[11.5px] tabular-nums", borrowFree ? "text-ok" : "text-warn")}>
+                {borrowFree ? `${borrowFree} 张空闲可借` : "需排队等空闲"}
+              </span>
+            </div>
+            <div
+              data-testid="borrow-target"
+              className="mt-1 min-w-0 break-words text-[10.5px] text-ink-3"
+              title={borrowIgnores ? "借卡由节点守护进程在空闲 / 空载的卡中挑选，型号与特性条件不参与" : undefined}
+            >
+              借卡目标：{pinnedPreempt?.nodeId ?? "自动选择可借节点"}
+              {borrowIgnores ? " · 不按型号 / 特性筛选" : ""}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="min-w-0 text-ink-2">
+                <b className="font-semibold text-ink">{need}</b> 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : " GPU"}
+                {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.map(featureLabel).join(" + ")}</span>}
+              </span>
+              <span
+                className={cn(
+                  "shrink-0 text-[11.5px] tabular-nums",
+                  result.hits.length ? "text-ok" : eligible ? "text-warn" : "text-crit"
+                )}
+              >
+                {result.hits.length ? `${result.hits.length} 台可立即开始` : eligible ? `${eligible} 台需排队` : "无机器满足"}
+              </span>
+            </div>
+            <div className="mt-1 truncate font-mono text-[10.5px] text-ink-3" title={flags.join(" ")}>
+              {flags.length ? flags.join(" ") : "无调度约束"}
+            </div>
+          </>
+        )}
+        {best && !borrowing && (
           <div className="mt-1 text-[11px] text-ink-3">
             空闲最多：<span className="text-ink-2">{best.displayName}</span>（{best.available} 张）· 最终由 Slurm 决定落点
           </div>
@@ -321,24 +401,47 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
               <Field label="作业名" error={errors.name}>
                 <TextInput value={name} onChange={setName} placeholder="train-job" invalid={!!errors.name} />
               </Field>
-              <Field label="命令" error={errors.command} hint="sbatch --wrap 执行；产物请写到 PLATFORM_ROOT/runs">
+              <Field
+                label="命令"
+                error={errors.command}
+                hint={borrowing ? "节点借卡守护进程直接执行；产物请写到 PLATFORM_ROOT/runs" : "sbatch --wrap 执行；产物请写到 PLATFORM_ROOT/runs"}
+              >
                 <CommandArea value={command} onChange={setCommand} invalid={!!errors.command} />
               </Field>
-              <Resources
-                cpus={cpus}
-                setCpus={setCpus}
-                mem={mem}
-                setMem={setMem}
-                time={time}
-                setTime={setTime}
-                cpuOptions={CPU_OPTIONS}
-                memOptions={MEM_OPTIONS}
-                timeOptions={TIME_OPTIONS}
-                defaults={{ cpus: "8", mem: "32", time: "12:00:00" }}
-                errors={errors}
-                idPrefix="cmd"
-              />
-              <SignalToggle on={signal} onToggle={() => setSignal((v) => !v)} />
+              {borrowOffered && (
+                <ToggleRow
+                  on={borrow}
+                  onToggle={() => setBorrow((v) => !v)}
+                  icon={ArrowRightLeft}
+                  title="无感借卡（空闲借用 · 遇需冻结）"
+                  subtitle="不进 Slurm 队列 · 无需 CPU / 内存 / 时限"
+                  testId="borrow-mode-toggle"
+                />
+              )}
+              {borrowing ? (
+                <p data-testid="borrow-mode-hint" className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-ink-3">
+                  <Snowflake className="mt-0.5 size-3.5 shrink-0 text-accent" />
+                  <span className="min-w-0">{BORROW_HINT}</span>
+                </p>
+              ) : (
+                <>
+                  <Resources
+                    cpus={cpus}
+                    setCpus={setCpus}
+                    mem={mem}
+                    setMem={setMem}
+                    time={time}
+                    setTime={setTime}
+                    cpuOptions={CPU_OPTIONS}
+                    memOptions={MEM_OPTIONS}
+                    timeOptions={TIME_OPTIONS}
+                    defaults={{ cpus: "8", mem: "32", time: "12:00:00" }}
+                    errors={errors}
+                    idPrefix="cmd"
+                  />
+                  <SignalToggle on={signal} onToggle={() => setSignal((v) => !v)} />
+                </>
+              )}
               <Field label="工作目录" hint="可选 · 绝对路径" error={errors.workdir}>
                 <TextInput value={workdir} onChange={setWorkdir} placeholder="/srv/rexp/projects/demo" mono invalid={!!errors.workdir} />
               </Field>
@@ -439,14 +542,15 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
         <Button
           variant="primary"
           size="md"
-          icon={mode === "interactive" ? Code2 : Rocket}
+          icon={mode === "interactive" ? Code2 : borrowing ? ArrowRightLeft : Rocket}
           iconClassName={busy ? "opacity-40" : undefined}
           className="w-full"
           disabled={busy || blocker !== null}
           onClick={() => void submit()}
           data-testid="launch-submit"
+          data-borrow={borrowing ? "true" : undefined}
         >
-          {busy ? "提交中…" : SUBMIT_LABEL[mode]}
+          {busy ? "提交中…" : borrowing ? "提交借卡" : SUBMIT_LABEL[mode]}
         </Button>
         {blocker ? (
           <p className="flex items-center justify-center gap-1 text-center text-[11.5px] text-ink-3">
@@ -455,7 +559,13 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, on
           </p>
         ) : (
           <p className="text-center text-[11px] text-ink-4">
-            {result.hits.length ? "满足条件的空闲卡充足，提交后会立即开始" : "当前没有足够空闲卡，提交后排队等待"}
+            {borrowing
+              ? borrowFree
+                ? "有空闲卡可借，提交后立即开始"
+                : "暂无空闲卡可借，提交后排队，有卡空出自动开始"
+              : result.hits.length
+                ? "满足条件的空闲卡充足，提交后会立即开始"
+                : "当前没有足够空闲卡，提交后排队等待"}
           </p>
         )}
       </div>
@@ -745,20 +855,52 @@ function ResourceRow({
 
 function SignalToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
   return (
+    <ToggleRow
+      on={on}
+      onToggle={onToggle}
+      icon={BellRing}
+      title="到时前 2 分钟发 USR1"
+      subtitle={
+        <>
+          程序收到信号后保存 checkpoint · <span className="whitespace-nowrap">--signal={SIGNAL}</span>
+        </>
+      }
+    />
+  );
+}
+
+/** One named on/off option of the launch form: icon · title + what it does · switch (one-shot transitions only). */
+function ToggleRow({
+  on,
+  onToggle,
+  icon: Icon,
+  title,
+  subtitle,
+  testId,
+}: {
+  on: boolean;
+  onToggle: () => void;
+  icon: React.ComponentType<{ className?: string }>;
+  title: string;
+  subtitle: React.ReactNode;
+  testId?: string;
+}) {
+  return (
     <button
       type="button"
       role="switch"
       aria-checked={on}
       onClick={onToggle}
+      data-testid={testId}
       className={cn(
         "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left ring-1 ring-inset transition-colors",
         on ? "bg-accent/[0.06] ring-accent/30" : "ring-line hover:ring-line-strong"
       )}
     >
-      <BellRing className={cn("size-3.5 shrink-0", on ? "text-accent" : "text-ink-4")} />
+      <Icon className={cn("size-3.5 shrink-0", on ? "text-accent" : "text-ink-4")} />
       <span className="min-w-0 flex-1">
-        <span className="block text-[12px] font-medium text-ink-2">到时前 2 分钟发 USR1</span>
-        <span className="block text-[10.5px] text-ink-4">程序收到信号后保存 checkpoint · <span className="whitespace-nowrap">--signal={SIGNAL}</span></span>
+        <span className="block text-[12px] font-medium text-ink-2">{title}</span>
+        <span className="block text-[10.5px] text-ink-4">{subtitle}</span>
       </span>
       <span
         aria-hidden="true"

@@ -29,6 +29,7 @@ from rexp.hub.plugins.modules import (
     JobsModulePlugin,
     MonitorModulePlugin,
     NodesAdminModulePlugin,
+    PreemptionModulePlugin,
 )
 from rexp.hub.plugins.modules.jobs import run_drain_guard_reconcile
 from rexp.hub.plugins.providers import (
@@ -39,7 +40,12 @@ from rexp.hub.plugins.providers import (
     SlurmNodesProvider,
     StaticSshProvider,
 )
-from rexp.hub.plugins.schedulers import MockSlurmSchedulerPlugin, SlurmSchedulerPlugin
+from rexp.hub.plugins.schedulers import (
+    CudaCheckpointPreemptionPlugin,
+    MockPreemptionPlugin,
+    MockSlurmSchedulerPlugin,
+    SlurmSchedulerPlugin,
+)
 
 _LOG = logging.getLogger("rexp.hub.kernel.app")
 
@@ -144,6 +150,16 @@ class HubKernel:
             return {"ok": False, "reason": "scheduler_unavailable", "results": []}
 
         # Single scontrol + squeue pass inside run_drain_guard_reconcile updates store overlay too
+        exempt_pids: dict[str, set[int]] | None = None
+        preempt = self.plugin_host.get_active_preemption()
+        if preempt is not None and hasattr(preempt, "get_active_borrower_pids_by_node"):
+            try:
+                exempt_pids = preempt.get_active_borrower_pids_by_node(
+                    PluginContext(self.plugin_host, "schedulers", getattr(preempt, "id", "cuda-checkpoint"))
+                )
+            except Exception as exc:
+                _LOG.warning("preemption borrower PID query failed: %s", exc)
+
         res = run_drain_guard_reconcile(
             self.store,
             sched,
@@ -151,6 +167,7 @@ class HubKernel:
             require_fresh=True,
             max_stale_ms=max_stale_ms,
             now_ms=now_ms,
+            exempt_pids_by_node=exempt_pids,
         )
         # Only re-sync slurm-nodes provider if actions mutated Slurm state or new nodes need discovery
         if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
@@ -285,9 +302,12 @@ def create_hub_kernel(
             ForwardAuthPlugin(config_getter=lambda: registry.get_plugin_config("auth", "forward-auth"))
         )
 
-        # 2. Built-in Scheduler plugin (real Slurm 26.11 or in-memory mock in --mock mode)
+        # 2. Built-in Scheduler & PreemptionHook plugins (real Slurm 26.11 or in-memory mock in --mock mode)
+        preempt_plugin: Any
         if mock_mode:
             plugin_host.register_scheduler(MockSlurmSchedulerPlugin(), enabled=True)
+            preempt_plugin = MockPreemptionPlugin()
+            plugin_host.register_preemption(preempt_plugin, enabled=True)
         else:
             slurm_cfg = registry.get_plugin_config("schedulers", "slurm")
             plugin_host.register_scheduler(
@@ -297,6 +317,10 @@ def create_hub_kernel(
                     extra_log_roots=slurm_cfg.get("extraLogRoots"),
                 )
             )
+            preempt_plugin = CudaCheckpointPreemptionPlugin(
+                ctx_provider=lambda: PluginContext(plugin_host, "schedulers", "cuda-checkpoint")
+            )
+            plugin_host.register_preemption(preempt_plugin)
 
         # 3. Built-in Provider plugins
         plugin_host.register_provider(StaticSshProvider())
@@ -319,6 +343,7 @@ def create_hub_kernel(
         plugin_host.register_module(NodesAdminModulePlugin())
         plugin_host.register_module(CloudModulePlugin())
         plugin_host.register_module(AiMcpModulePlugin())
+        plugin_host.register_module(PreemptionModulePlugin())
 
         if discover_entry_points:
             plugin_host.load_external_entry_points()
@@ -357,6 +382,8 @@ def create_hub_kernel(
 
         plugin_host.mount_module_routes(router)
         plugin_host.start_all()
+        if mock_mode and hasattr(preempt_plugin, "sync_store_overlay"):
+            preempt_plugin.sync_store_overlay(store)
 
         eff_drain_guard_s = _resolve_drain_guard_interval_s(
             drain_guard_interval_s,

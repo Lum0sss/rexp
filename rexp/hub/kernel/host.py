@@ -371,6 +371,9 @@ class PluginContext:
     def get_scheduler(self) -> Any:
         return self.host.get_active_scheduler()
 
+    def get_preemption(self) -> Any:
+        return self.host.get_active_preemption()
+
     def get_provider(self, provider_id: str) -> Any:
         with self.host._lock:
             entry = self.host.providers.get(provider_id)
@@ -418,6 +421,7 @@ class PluginHost:
 
         self.auth_plugins: dict[str, dict[str, Any]] = {}
         self.schedulers: dict[str, dict[str, Any]] = {}
+        self.preemption_hooks: dict[str, dict[str, Any]] = {}
         self.providers: dict[str, dict[str, Any]] = {}
         self.collectors: dict[str, dict[str, Any]] = {}
         self.modules: dict[str, dict[str, Any]] = {}
@@ -536,6 +540,11 @@ class PluginHost:
         with self._lock:
             self.schedulers[plugin.id] = self._make_entry("scheduler", plugin, enabled=is_en)
 
+    def register_preemption(self, plugin: Any, *, enabled: bool | None = None) -> None:
+        is_en = self.registry.is_enabled("schedulers", plugin.id, default=True) if enabled is None else enabled
+        with self._lock:
+            self.preemption_hooks[plugin.id] = self._make_entry("preemption", plugin, enabled=is_en)
+
     def register_provider(self, plugin: Any, *, enabled: bool | None = None) -> None:
         is_en = self.registry.is_enabled("providers", plugin.id, default=True) if enabled is None else enabled
         with self._lock:
@@ -560,6 +569,7 @@ class PluginHost:
             "auth": self.register_auth,
             "scheduler": self.register_scheduler,
             "schedulers": self.register_scheduler,
+            "preemption": self.register_preemption,
             "provider": self.register_provider,
             "providers": self.register_provider,
             "collector": self.register_collector,
@@ -672,6 +682,12 @@ class PluginHost:
                     entry["startedAt"] = now
                 else:
                     entry["status"] = "disabled"
+            for entry in self.preemption_hooks.values():
+                if entry["enabled"]:
+                    entry["status"] = "running"
+                    entry["startedAt"] = now
+                else:
+                    entry["status"] = "disabled"
             prov_snapshot = [(pid, entry["plugin"], entry["enabled"]) for pid, entry in self.providers.items()]
 
         for pid, plugin, enabled in prov_snapshot:
@@ -724,6 +740,7 @@ class PluginHost:
                 for category, store_map in (
                     ("auth", self.auth_plugins),
                     ("schedulers", self.schedulers),
+                    ("schedulers", self.preemption_hooks),
                     ("providers", self.providers),
                     ("collectors", self.collectors),
                     ("modules", self.modules),
@@ -869,6 +886,13 @@ class PluginHost:
                 if entry["enabled"]:
                     return entry["plugin"]
             for entry in self.schedulers.values():
+                if entry["enabled"]:
+                    return entry["plugin"]
+            return None
+
+    def get_active_preemption(self) -> Any:
+        with self._lock:
+            for entry in self.preemption_hooks.values():
                 if entry["enabled"]:
                     return entry["plugin"]
             return None
@@ -1020,6 +1044,7 @@ class PluginHost:
             return {
                 "auth": _serialize(self.auth_plugins),
                 "schedulers": _serialize(self.schedulers),
+                "preemption_hooks": _serialize(self.preemption_hooks),
                 "providers": _serialize(self.providers),
                 "collectors": _serialize(self.collectors),
                 "modules": _serialize(self.modules),

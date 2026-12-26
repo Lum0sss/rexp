@@ -115,6 +115,7 @@ class StaticSshProvider:
                     "excludedGpuReasons": dict(h.get("excludedGpuReasons") or h.get("excluded_gpu_reasons") or {}),
                     "physicalToSlurmIndex": dict(h.get("physicalToSlurmIndex") or h.get("physical_to_slurm_index") or {}),
                     "capabilities": self.capabilities,
+                    "preemption": dict(h["preemption"]) if isinstance(h.get("preemption"), Mapping) else None,
                     "meta": {"note": str(h.get("note") or "")},
                 }
             )

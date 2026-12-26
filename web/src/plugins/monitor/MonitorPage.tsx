@@ -189,6 +189,8 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const usableCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.usable, 0), [facts]);
   const faultyCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.faulty, 0), [facts]);
   const gpuCount = usableCount + faultyCount;
+  // Hubs with event-driven borrowing decorate GPUs with `preemption`: only then explain its mark.
+  const borrowLegend = useMemo(() => nodes.some((n) => (n.gpus ?? []).some((g) => Boolean(g.preemption?.state))), [nodes]);
 
   // Slot renderers (health badge, card actions) read user / plugins / stream / routing, never the
   // snapshot — a context that only changes with those lets the memoised cards skip clock ticks.
@@ -387,7 +389,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               </>
             )}
           </p>
-          {gpuCount > 0 && <MatrixLegend />}
+          {gpuCount > 0 && <MatrixLegend showBorrow={borrowLegend} />}
         </div>
 
         {/* ── Nodes ───────────────────────────────────────────── */}

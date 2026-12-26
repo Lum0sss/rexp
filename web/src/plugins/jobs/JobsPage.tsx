@@ -6,7 +6,7 @@ import { api, errorText } from "../../lib/api";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { usePageVisible } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
-import type { JobCapabilities, SchedulerStatus, SlurmJob } from "../../types";
+import type { JobCapabilities, PreemptionClusterStatus, SchedulerStatus, SlurmJob } from "../../types";
 import { CandidateChart } from "./CandidateChart";
 import { ConditionPanel } from "./ConditionPanel";
 import { JobBoard } from "./JobBoard";
@@ -17,6 +17,17 @@ import { EMPTY_PICK, evaluate, featureMachineCounts, type PickerState } from "./
 const POLL_MS = 6000;
 /** Capabilities (features / partitions / per-node availability) change slower than the queue. */
 const CAPS_EVERY = 3;
+/**
+ * Borrow status has its own poll: it fans out to every node's daemon (SSH), so it can be slow or
+ * fail without ever touching the Slurm queue poll above.
+ */
+const PREEMPT_POLL_MS = 9000;
+/** Older Hub without `/api/preemption/*`: probe again only this rarely (no 404 every poll). */
+const PREEMPT_ABSENT_RETRY_MS = 5 * 60_000;
+/** Preemption read failed (daemon / SSH hiccup): skip a few polls before asking again. */
+const PREEMPT_ERROR_RETRY_MS = 30_000;
+/** A borrow-status read still pending after this long no longer blocks the next poll. */
+const PREEMPT_STUCK_MS = 60_000;
 
 export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [status, setStatus] = useState<SchedulerStatus | null>(null);
@@ -29,13 +40,21 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [loaded, setLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [pick, setPick] = useState<PickerState>(EMPTY_PICK);
+  /** Event-driven GPU borrowing; null = unknown or not offered by this Hub (feature hidden). */
+  const [preemption, setPreemption] = useState<PreemptionClusterStatus | null>(null);
   const visible = usePageVisible();
   const availableRef = useRef(false);
+  /** Hub-independent client clock: earliest time the preemption status may be requested again. */
+  const preemptRetryAtRef = useRef(0);
   // Race guards: polling, manual refresh and post-write refreshes overlap. Every request takes a
   // ticket; only the newest one may write state, and nothing writes after unmount.
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
   const jobsSeqRef = useRef(0);
+  // The borrow status keeps its own ticket and in-flight marker: it never shares (and so can never
+  // supersede or delay) the Slurm queue's ticket.
+  const preemptSeqRef = useRef(0);
+  const preemptPendingRef = useRef<{ seq: number; at: number } | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -65,6 +84,37 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   }, []);
 
+  /**
+   * Borrow status, fully independent of the Slurm poll (own ticket, own interval). Never throws.
+   * One read at a time (a slow daemon / SSH call must not stack requests); `force` — after a write
+   * or a manual refresh — skips both the back-off and the in-flight wait.
+   */
+  const loadPreemption = useCallback(async (force = false) => {
+    if (!availableRef.current) return;
+    const now = Date.now();
+    if (!force) {
+      if (now < preemptRetryAtRef.current) return;
+      const pending = preemptPendingRef.current;
+      if (pending && now - pending.at < PREEMPT_STUCK_MS) return;
+    }
+    const seq = ++preemptSeqRef.current;
+    preemptPendingRef.current = { seq, at: now };
+    try {
+      const pre = await api.fetchPreemptionStatus();
+      // Back-off first, before any staleness check: even a superseded 404 must stop the probing.
+      if (pre === null) preemptRetryAtRef.current = Date.now() + PREEMPT_ABSENT_RETRY_MS;
+      if (!mountedRef.current || seq !== preemptSeqRef.current || !availableRef.current) return;
+      // A good answer (e.g. a manual refresh) ends any old back-off: the periodic poll resumes at once.
+      if (pre !== null) preemptRetryAtRef.current = 0;
+      setPreemption(pre); // null = Hub without the routes → feature hidden
+    } catch {
+      // Keep the last good status (a daemon / SSH hiccup), but stop asking on every poll.
+      preemptRetryAtRef.current = Date.now() + PREEMPT_ERROR_RETRY_MS;
+    } finally {
+      if (preemptPendingRef.current?.seq === seq) preemptPendingRef.current = null;
+    }
+  }, []);
+
   const reload = useCallback(async () => {
     const seq = ++reqSeqRef.current;
     const current = () => mountedRef.current && seq === reqSeqRef.current;
@@ -82,11 +132,14 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       } else {
         // The scheduler went away: drop everything it told us, so the band never shows stale jobs.
         jobsSeqRef.current += 1;
+        preemptSeqRef.current += 1;
+        preemptPendingRef.current = null;
         setCaps(null);
         setActive([]);
         setHistory([]);
         setHistoryWarning(null);
         setJobsError(null);
+        setPreemption(null);
       }
       setError(null);
     } catch (err) {
@@ -98,6 +151,8 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       }
     }
   }, [loadJobs]);
+
+  const ready = Boolean(status?.available);
 
   // Poll only while the tab is visible; coming back refreshes at once.
   useEffect(() => {
@@ -112,18 +167,32 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     return () => window.clearInterval(t);
   }, [reload, loadJobs, visible]);
 
+  // Borrow status: its own interval, only while the scheduler is up and the tab is visible.
+  useEffect(() => {
+    if (!visible || !ready) return;
+    void loadPreemption();
+    const t = window.setInterval(() => void loadPreemption(), PREEMPT_POLL_MS);
+    return () => window.clearInterval(t);
+  }, [loadPreemption, visible, ready]);
+
   const nodes = useMemo(() => ctx.snapshot?.nodes ?? [], [ctx.snapshot]);
   const result = useMemo(() => evaluate(caps, nodes, pick), [caps, nodes, pick]);
   const featureCounts = useMemo(() => featureMachineCounts(caps), [caps]);
   // Writes (submit / interactive / cancel) need any non-viewer role — the hub's `_require_writer`.
   const canWrite = Boolean(ctx.user && ctx.user.role !== "viewer");
-  const ready = Boolean(status?.available);
   const refreshSnapshot = ctx.refreshSnapshot;
 
-  const afterChange = useCallback(() => {
+  const refreshNow = useCallback(() => {
     void reload();
+    void loadPreemption(true);
+  }, [reload, loadPreemption]);
+
+  const afterChange = useCallback(() => {
+    // A write (submit / cancel, borrow included) must show its effect at once, back-off or not.
+    preemptRetryAtRef.current = 0;
+    refreshNow();
     void refreshSnapshot();
-  }, [reload, refreshSnapshot]);
+  }, [refreshNow, refreshSnapshot]);
 
   const counts = useMemo(() => queueCounts(active), [active]);
   const freeNow = [...result.hits, ...result.waiting].reduce((s, c) => s + c.available, 0);
@@ -168,7 +237,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               variant="ghost"
               icon={RefreshCw}
               iconClassName={refreshing ? "opacity-40" : undefined}
-              onClick={() => void reload()}
+              onClick={refreshNow}
               disabled={refreshing}
               title="立即刷新调度器状态与队列"
               className="-my-1 -mr-1.5"
@@ -220,6 +289,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               canWrite={canWrite}
               schedulerReady={ready}
               active={active}
+              preemption={preemption}
               onSubmitted={afterChange}
             />
           </div>
@@ -234,6 +304,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             nodes={nodes}
             canWrite={canWrite}
             clockOffsetMs={ctx.serverOffsetMs}
+            preemption={preemption}
             onChanged={afterChange}
           />
         </>
