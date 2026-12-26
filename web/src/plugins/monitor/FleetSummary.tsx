@@ -57,9 +57,11 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
     for (const n of nodes) {
       for (const g of n.gpus) {
         const role = gpuRole(g);
-        if (role.mask === "fault") {
+        // Same population as summary.totalGpus / the jobs picker: every statically masked card
+        // (whatever its reason) and every hardware_fault card is out of capacity and alarms.
+        if (role.mask === "fault" || role.staticMask) {
           faulty += 1;
-          continue; // a broken card is neither capacity nor a temperature alarm
+          continue;
         }
         if (role.rogue) rogue += 1;
         if (role.zombie) zombie += 1;

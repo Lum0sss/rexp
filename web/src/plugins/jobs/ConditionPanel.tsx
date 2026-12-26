@@ -47,7 +47,15 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
       features: pick.features.filter((x) => x !== f),
     });
   };
-  const setCount = (n: number) => onChange({ ...pick, gpuCount: Math.max(0, Math.min(MAX_PICK_GPUS, n)) });
+  // 0 cards = a CPU-only job: drop the model too, otherwise the backend rule "a type with 0 cards
+  // means one card" would quietly turn the request back into a 1-GPU job.
+  const setCount = (n: number) => {
+    const count = Math.max(0, Math.min(MAX_PICK_GPUS, n));
+    onChange({ ...pick, gpuCount: count, gpuType: count === 0 ? null : pick.gpuType });
+  };
+  // Picking a model on a CPU-only request asks for one card of it.
+  const setType = (t: string | null) =>
+    onChange({ ...pick, gpuType: t, gpuCount: t !== null && pick.gpuCount === 0 ? 1 : pick.gpuCount });
   const dirty = !samePick(pick, EMPTY_PICK);
 
   return (
@@ -95,15 +103,16 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
       )}
 
       <Row label="卡型">
-        <ChoiceChip active={pick.gpuType === null} onClick={() => onChange({ ...pick, gpuType: null })}>
+        <ChoiceChip active={pick.gpuType === null} onClick={() => setType(null)}>
           不限
         </ChoiceChip>
         {gpuTypes.map((t) => (
           <ChoiceChip
             key={t.name}
             active={pick.gpuType === t.name}
-            onClick={() => onChange({ ...pick, gpuType: pick.gpuType === t.name ? null : t.name })}
-            title={`集群共 ${t.total} 张 ${gpuTypeLabel(t.name)}（Slurm 纳管）`}
+            onClick={() => setType(pick.gpuType === t.name ? null : t.name)}
+            title={`集群共 ${t.total} 张 ${gpuTypeLabel(t.name)}（Slurm 纳管）${typeof t.available === "number" ? ` · 当前 ${t.available} 张未分配` : ""}`}
+            dataAttr={t.name}
           >
             {gpuTypeLabel(t.name)}
             <span className="tabular-nums text-ink-4">×{t.total}</span>
@@ -174,11 +183,14 @@ function ChoiceChip({
   active,
   onClick,
   title,
+  dataAttr,
   children,
 }: {
   active: boolean;
   onClick: () => void;
   title?: string;
+  /** GPU model key, exposed as `data-gpu-type` for the UI smoke test. */
+  dataAttr?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -187,6 +199,7 @@ function ChoiceChip({
       aria-pressed={active}
       onClick={onClick}
       title={title}
+      data-gpu-type={dataAttr}
       className={cn(
         "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[12px] font-medium ring-1 ring-inset transition-colors duration-150",
         active ? "bg-raised text-ink shadow-card ring-line-bright" : "text-ink-3 ring-line hover:text-ink-2 hover:ring-line-strong"

@@ -104,9 +104,12 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
       case "gpuType":
         onChange({ ...pick, gpuType: null });
         break;
-      case "capacity":
-        onChange({ ...pick, gpuCount: Math.max(1, c.total) });
+      case "capacity": {
+        // A host with no cards of this kind relaxes to a CPU-only request (no type, 0 cards).
+        const n = Math.max(0, c.total);
+        onChange({ ...pick, gpuCount: n, gpuType: n === 0 ? null : pick.gpuType });
         break;
+      }
       case "down":
         break;
     }
@@ -134,7 +137,10 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               <button
                 key={i}
                 type="button"
-                onClick={() => onChange({ ...pick, gpuCount: Math.min(i, MAX_PICK_GPUS) })}
+                onClick={() => {
+                  const n = Math.min(i, MAX_PICK_GPUS);
+                  onChange({ ...pick, gpuCount: n, gpuType: n === 0 ? null : pick.gpuType });
+                }}
                 disabled={i > MAX_PICK_GPUS}
                 title={i > MAX_PICK_GPUS ? undefined : `需要 ${i} 张 GPU`}
                 className="group absolute bottom-0 flex h-4 w-5 -translate-x-1/2 flex-col items-center justify-end disabled:pointer-events-none"
@@ -274,16 +280,27 @@ function CandidateRow({
 }) {
   const cells = [...c.cells].sort((a, b) => CELL_ORDER[a.state] - CELL_ORDER[b.state] || a.physical - b.physical);
   const takeIdx = new Set(c.fits ? cells.filter((x) => x.state === "idle").slice(0, need).map((x) => x.physical) : []);
-  const overstated = c.slurmAvailable > c.available;
+  // Slurm can over-state "free" only where telemetry really sees a rogue process on a card of the
+  // requested type; any other gap (a process just starting, a busy-but-unowned card) is no rogue.
+  const gap = Math.max(0, c.slurmAvailable - c.available);
+  const rogueShort = Math.min(c.rogue, gap);
   const types = Object.entries(c.gpuTypes)
     .map(([t, n]) => `${n}× ${gpuTypeLabel(t)}`)
     .join(" · ");
+  const readoutTitle =
+    rogueShort > 0
+      ? `Slurm 认为 ${c.slurmAvailable} 张未分配，其中 ${rogueShort} 张被野进程占用`
+      : gap > 0
+        ? `Slurm 认为 ${c.slurmAvailable} 张未分配，遥测显示其中 ${gap} 张正在使用`
+        : `${c.available} 张空闲且可调度 / 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}${c.telemetry ? "" : " · 无逐卡遥测，按 Slurm 计数"}`;
 
   return (
     <li
       data-testid="candidate-row"
       data-node={c.name}
       data-fits={c.fits ? "true" : "false"}
+      data-available={c.available}
+      data-rogue={rogueShort}
       className={cn(
         "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem]",
         !c.fits && "opacity-75"
@@ -297,6 +314,7 @@ function CandidateRow({
         </div>
         <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types} · ${c.partitions.join(", ")}`}>
           {zoneLabel(c.zone)} · {types || "无 GPU"}
+          {!c.telemetry && c.total > 0 && " · 按 Slurm 计数"}
         </div>
       </div>
 
@@ -307,7 +325,11 @@ function CandidateRow({
             <span
               key={cell.physical}
               data-cell-state={cell.state}
-              title={`物理 #${cell.physical}${cell.slurm !== null ? ` · Slurm #${cell.slurm}` : ""} · ${gpuTypeLabel(cell.type)} · ${cell.note}`}
+              title={
+                cell.synthetic
+                  ? `${gpuTypeLabel(cell.type)} · ${cell.note}`
+                  : `物理 #${cell.physical}${cell.slurm !== null ? ` · Slurm #${cell.slurm}` : ""} · ${gpuTypeLabel(cell.type)} · ${cell.note}`
+              }
               className={cn(
                 "rounded-[3px] transition-colors duration-200",
                 takeIdx.has(cell.physical) ? "border border-ok bg-ok/45" : CELL_CLASS[cell.state]
@@ -320,17 +342,14 @@ function CandidateRow({
       </div>
 
       <div className="flex items-center justify-end gap-2 sm:contents">
-        <div
-          className="text-right tabular-nums"
-          title={
-            overstated
-              ? `Slurm 认为 ${c.slurmAvailable} 张未分配，其中 ${c.slurmAvailable - c.available} 张被野进程占用`
-              : `${c.available} 张空闲且可调度 / 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}`
-          }
-        >
+        <div className="text-right tabular-nums" title={readoutTitle}>
           <span className={cn("text-[15px] font-semibold leading-none", c.fits ? "text-ok" : "text-ink-3")}>{c.available}</span>
           <span className="text-[11px] text-ink-4"> / {c.total}</span>
-          {overstated && <div className="text-[10px] leading-tight text-warn">野进程 −{c.slurmAvailable - c.available}</div>}
+          {rogueShort > 0 && (
+            <div className="whitespace-nowrap text-[10px] leading-tight text-warn" data-testid="rogue-deduction">
+              野进程 −{rogueShort}
+            </div>
+          )}
         </div>
         <div className="flex items-center justify-end gap-0.5">
           <button

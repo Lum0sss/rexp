@@ -1,10 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CircleDashed,
   CloudCog,
   Cpu,
   FlaskConical,
-  LoaderCircle,
   MapPin,
   Play,
   Power,
@@ -52,6 +51,11 @@ function money(v: number | null | undefined, currency = "CNY"): string {
 const ACTION_TEXT: Record<CloudPowerAction, string> = { on: "开机", off: "关机", non_gpu: "无卡开机", release: "释放" };
 const UNDO_OF: Partial<Record<CloudPowerAction, CloudPowerAction>> = { on: "off", off: "on", non_gpu: "off" };
 
+/** Instance ids are only unique per provider: every busy flag / list key uses provider + id. */
+function instKey(inst: Pick<CloudInstance, "provider" | "id">): string {
+  return `${inst.provider}:${inst.id}`;
+}
+
 export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [providers, setProviders] = useState<CloudProviderStatus[]>([]);
   const [instances, setInstances] = useState<CloudInstance[]>([]);
@@ -62,11 +66,26 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [releaseTarget, setReleaseTarget] = useState<CloudInstance | null>(null);
   const isAdmin = ctx.user?.role === "admin";
+  // Race guards: the 20 s poll, manual refresh and post-action refreshes overlap; only the newest
+  // request may write state, and nothing (including a toast's 撤销) writes after unmount.
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const seq = ++reqSeqRef.current;
+    const current = () => mountedRef.current && seq === reqSeqRef.current;
     setRefreshing(true);
     try {
       const [p, inst] = await Promise.all([api.getCloudProviders(), api.getCloudInstances()]);
+      if (!current()) return;
       setProviders(p.providers ?? []);
       setInstances(inst.instances ?? []);
       // Wallets only for configured accounts — an unconfigured provider has nothing to ask.
@@ -79,13 +98,16 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             .catch(() => null)
         )
       );
+      if (!current()) return;
       setWallets(Object.fromEntries(entries.filter((e): e is readonly [string, CloudWallet] => e !== null)));
       setError(null);
     } catch (err) {
-      setError(errorText(err));
+      if (current()) setError(errorText(err));
     } finally {
-      setLoaded(true);
-      setRefreshing(false);
+      if (current()) {
+        setLoaded(true);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -99,7 +121,8 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const power = useCallback(
     async (inst: CloudInstance, action: CloudPowerAction, undo = false) => {
-      setBusyId(inst.id);
+      const key = instKey(inst);
+      if (mountedRef.current) setBusyId(key);
       try {
         const res = await api.cloudPower(String(inst.provider), inst.id, action, inst.clusterId);
         if (res.ok === false) throw new Error(res.message || `${ACTION_TEXT[action]}失败`);
@@ -110,11 +133,13 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           detail: undo || !inverse ? undefined : action === "off" ? "关机后停止 GPU 计费；数据盘仍保留" : "开始计费，几秒后可 SSH 连接",
           action: !undo && inverse ? { label: "撤销", run: () => void power(inst, inverse, true) } : undefined,
         });
-        await load();
+        // A 撤销 clicked after leaving the page still reverts the instance, but must not refresh
+        // (or touch) a component that no longer exists.
+        if (mountedRef.current) await load();
       } catch (err) {
         toast.push({ tone: "crit", text: `${inst.name} ${ACTION_TEXT[action]}失败`, detail: errorText(err) });
       } finally {
-        setBusyId(null);
+        if (mountedRef.current) setBusyId((cur) => (cur === key ? null : cur));
       }
     },
     [load]
@@ -123,17 +148,19 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const confirmRelease = async () => {
     const inst = releaseTarget;
     if (!inst) return;
-    setBusyId(inst.id);
+    const key = instKey(inst);
+    setBusyId(key);
     try {
       const res = await api.cloudPower(String(inst.provider), inst.id, "release", inst.clusterId);
       if (res.ok === false) throw new Error(res.message || "释放失败");
       toast.push({ tone: "ok", text: `已释放 ${inst.name}`, detail: "实例与数据盘已销毁，停止一切计费" });
+      if (!mountedRef.current) return;
       setReleaseTarget(null);
       await load();
     } catch (err) {
       toast.push({ tone: "crit", text: `释放 ${inst.name} 失败`, detail: errorText(err) });
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) setBusyId((cur) => (cur === key ? null : cur));
     }
   };
 
@@ -219,7 +246,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         }
         confirmLabel="永久释放"
         requireText={releaseTarget?.name}
-        busy={busyId !== null && busyId === releaseTarget?.id}
+        busy={releaseTarget !== null && busyId === instKey(releaseTarget)}
         onConfirm={() => void confirmRelease()}
         onClose={() => setReleaseTarget(null)}
       />
@@ -334,9 +361,9 @@ function InstanceLane({
         <ul className="divide-y divide-line">
           {items.map((inst) => (
             <InstanceRow
-              key={`${inst.provider}:${inst.id}`}
+              key={instKey(inst)}
               inst={inst}
-              busy={busyId === inst.id}
+              busy={busyId === instKey(inst)}
               isAdmin={isAdmin}
               onPower={onPower}
               onRelease={onRelease}
@@ -443,11 +470,18 @@ function InstanceRow({
       </div>
 
       {isAdmin ? (
-        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end">
-          {busy && <LoaderCircle className="size-3.5 animate-spin text-ink-3" aria-label="处理中" />}
+        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end" aria-busy={busy || undefined}>
           {phase === "off" ? (
             <>
-              <Button size="xs" variant="secondary" icon={Play} disabled={locked || busy} onClick={() => onPower(inst, "on")} title={locked ? "模拟实例不可操作" : "开机（开始计费）"}>
+              <Button
+                size="xs"
+                variant="secondary"
+                icon={Play}
+                iconClassName={busy ? "opacity-40" : undefined}
+                disabled={locked || busy}
+                onClick={() => onPower(inst, "on")}
+                title={locked ? "模拟实例不可操作" : busy ? "处理中…" : "开机（开始计费）"}
+              >
                 开机
               </Button>
               {provider === "autodl" && (
@@ -455,6 +489,7 @@ function InstanceRow({
                   size="xs"
                   variant="ghost"
                   icon={Cpu}
+                  iconClassName={busy ? "opacity-40" : undefined}
                   disabled={locked || busy}
                   onClick={() => onPower(inst, "non_gpu")}
                   title={locked ? "模拟实例不可操作" : "无卡模式开机：只开 CPU，用于拷数据 / 装环境，几乎不计费"}
@@ -469,6 +504,7 @@ function InstanceRow({
               size="xs"
               variant="secondary"
               icon={Power}
+              iconClassName={busy ? "opacity-40" : undefined}
               disabled={locked || busy}
               onClick={() => onPower(inst, "off")}
               title={locked ? "模拟实例不可操作" : "关机（停止 GPU 计费，可撤销）"}
@@ -480,6 +516,7 @@ function InstanceRow({
             size="xs"
             variant="danger"
             icon={Trash2}
+            iconClassName={busy ? "opacity-40" : undefined}
             disabled={locked || busy}
             onClick={() => onRelease(inst)}
             title={locked ? "模拟实例不可操作" : "释放实例（需二次确认，不可恢复）"}

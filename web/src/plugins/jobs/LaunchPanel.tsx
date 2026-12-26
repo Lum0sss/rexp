@@ -7,7 +7,6 @@ import {
   FlaskConical,
   Hourglass,
   Laptop,
-  LoaderCircle,
   Rocket,
   Terminal,
   X,
@@ -348,8 +347,8 @@ export function LaunchPanel({ pick, result, isAdmin, schedulerReady, onSubmitted
         <Button
           variant="primary"
           size="md"
-          icon={busy ? LoaderCircle : mode === "interactive" ? Code2 : Rocket}
-          iconClassName={busy ? "animate-spin" : undefined}
+          icon={mode === "interactive" ? Code2 : Rocket}
+          iconClassName={busy ? "opacity-40" : undefined}
           className="w-full"
           disabled={busy || blocker !== null}
           onClick={() => void submit()}

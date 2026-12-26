@@ -311,7 +311,8 @@ export interface OkEnvelope<D = Record<string, unknown>> {
   message: string;
   jobId?: string;
   state?: string;
-  nextAction?: string;
+  /** Suggested follow-up (`ok_envelope(next_action=…)` serialises it as `next`). */
+  next?: string;
   details?: D;
   data?: unknown;
 }
@@ -337,6 +338,11 @@ export interface SlurmCapNode {
   state: string[];
   features: string[];
   gpuTypes: Record<string, number>;
+  /**
+   * Free cards per GRES type (`total − allocated ∪ drained`, Slurm index space). Exact on
+   * heterogeneous hosts (e.g. 2× rtx4090 + 2× rtx5090); absent on hubs older than stage 2c.
+   */
+  availableGpuTypes?: Record<string, number>;
   gpusTotal: number;
   availableGpus: number;
   drainedGpus: SlurmDrainedGpu[];
@@ -345,7 +351,7 @@ export interface SlurmCapNode {
 export interface JobCapabilities {
   available: boolean;
   partitions: string[];
-  gpuTypes: Array<{ name: string; total: number }>;
+  gpuTypes: Array<{ name: string; total: number; available?: number }>;
   features: {
     all: string[];
     precision: string[];
@@ -503,6 +509,58 @@ export interface CloudWallet {
 }
 
 export type CloudPowerAction = "on" | "off" | "non_gpu" | "release";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AI integration (rexp/hub/plugins/modules/ai_mcp.py)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** `read` = viewer+, `write` = any non-viewer role, `admin` = admin only. */
+export type AiToolAccess = "read" | "write" | "admin";
+
+export interface AiToolInfo {
+  name: string;
+  access: AiToolAccess | string;
+  requiredRole?: string;
+  /** Short Chinese summary of what the tool does. */
+  description: string;
+}
+
+export interface AiClientSnippets {
+  /** `claude mcp add --transport http rexp <mcpUrl>` */
+  claude: string;
+  /** `codex mcp add rexp --url <mcpUrl>` */
+  codex: string;
+  /** Antigravity `mcpServers` JSON fragment (pretty-printed). */
+  agy: string;
+  /** Shell one-liner that installs the live `rexp-cluster` SKILL.md for Claude Code. */
+  skillInstall: string;
+}
+
+export interface AiConfig {
+  protocolVersion: string;
+  serverName?: string;
+  serverVersion?: string;
+  baseUrl?: string;
+  mcpUrl: string;
+  skillUrl: string;
+  toolsCount: number;
+  tools: AiToolInfo[];
+  clients: AiClientSnippets;
+}
+
+export interface AiSkill {
+  markdown: string;
+  version: string;
+  generatedAt: string;
+  capabilitiesSummary?: {
+    schedulerAvailable?: boolean;
+    partitions?: string[];
+    nodeCount?: number;
+    totalGpus?: number;
+    availableGpus?: number;
+    toolsCount?: number;
+  };
+}
 
 export interface CloudPowerResult {
   ok?: boolean;

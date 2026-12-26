@@ -26,31 +26,57 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [refreshing, setRefreshing] = useState(false);
   const [pick, setPick] = useState<PickerState>(EMPTY_PICK);
   const availableRef = useRef(false);
+  // Race guards: polling, manual refresh and post-write refreshes overlap. Every request takes a
+  // ticket; only the newest one may write state, and nothing writes after unmount.
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+  const jobsSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadJobs = useCallback(async () => {
     if (!availableRef.current) return;
+    const seq = ++jobsSeqRef.current;
     const [list, hist] = await Promise.all([api.listJobs(), api.getJobHistory(30)]);
+    if (!mountedRef.current || seq !== jobsSeqRef.current || !availableRef.current) return;
     setActive(list.jobs ?? []);
     setHistory(hist.jobs ?? []);
   }, []);
 
   const reload = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    const current = () => mountedRef.current && seq === reqSeqRef.current;
     setRefreshing(true);
     try {
       // Status first: an unavailable scheduler must not trigger a burst of failing requests.
       const st = await api.getJobsStatus();
+      if (!current()) return;
       setStatus(st);
       availableRef.current = Boolean(st.available);
       if (st.available) {
         const [cp] = await Promise.all([api.getJobCapabilities(), loadJobs()]);
+        if (!current()) return;
         setCaps(cp);
+      } else {
+        // The scheduler went away: drop everything it told us, so the band never shows stale jobs.
+        jobsSeqRef.current += 1;
+        setCaps(null);
+        setActive([]);
+        setHistory([]);
       }
       setError(null);
     } catch (err) {
-      setError(errorText(err));
+      if (current()) setError(errorText(err));
     } finally {
-      setLoaded(true);
-      setRefreshing(false);
+      if (current()) {
+        setLoaded(true);
+        setRefreshing(false);
+      }
     }
   }, [loadJobs]);
 

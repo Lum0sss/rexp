@@ -252,12 +252,15 @@ export function modelSummary(gpus: GpuMetric[]): string {
 
 export interface NodeAgg {
   total: number;
-  /** GPUs not masked as broken (what "N/M 空闲" counts against). */
+  /**
+   * GPUs that are neither fault-masked nor statically masked in the host config — the same
+   * population as the hub's `summary.totalGpus` and the jobs picker (what "N/M 空闲" counts against).
+   */
   usable: number;
   idle: number;
   busy: number;
   hot: number;
-  /** Fault-masked cards (static mask or hardware_fault drain). */
+  /** Masked cards: any static host-config mask (fault or manual reason) or a hardware_fault drain. */
   faulty: number;
   /** Operator-excluded cards (manual_exclude drain). */
   excluded: number;
@@ -288,9 +291,9 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
   let hasPower = false;
   for (const g of gpus) {
     const role = gpuRole(g);
-    if (role.mask === "fault") {
+    if (role.mask === "fault" || role.staticMask) {
       faulty += 1;
-      continue; // a broken card never counts as idle, busy or hot
+      continue; // a masked card never counts as capacity, idle, busy or hot
     }
     if (role.mask === "manual") excluded += 1;
     if (role.rogue) rogue += 1;

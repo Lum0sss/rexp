@@ -4,8 +4,9 @@
 //   REXP_WEB_DIST=$PWD/web/dist .venv/bin/python -m rexp hub serve --host 127.0.0.1 --port 3800 --mock --monitoring-mode always &
 //   NODE_PATH=/tmp/pw-runner/node_modules node tools/ui_smoke.cjs
 //
-// Captures the six review screenshots, asserts the v2 layout fixes, and fails on ANY console.error
-// or page error. Never run a frontend build locally — this script consumes the CI-built web/dist.
+// Captures the review screenshots (desktop 1440 + phone 390, incl. the 插件与节点 page with the AI
+// integration card), asserts the layout / picker fixes, and fails on ANY console.error, page error
+// or 4xx/5xx. Never run a frontend build locally — this script consumes the CI-built web/dist.
 "use strict";
 
 const fs = require("fs");
@@ -64,6 +65,37 @@ async function lastRadioVisible(page, groupLabel, viewport) {
   });
   check(Boolean(box) && box.x >= 0 && box.x + box.width <= viewport + 0.5, `${groupLabel}: last option inside ${viewport}px (right=${box ? Math.round(box.x + box.width) : "?"})`);
   check(!clipped, `${groupLabel}: last option label not truncated`);
+}
+
+async function radio(page, groupLabel, index) {
+  await page.locator(`[role="radiogroup"][aria-label="${groupLabel}"] [role="radio"]`).nth(index).click();
+}
+
+/** Every element matching `selector` keeps its content inside its own box (no inner overflow). */
+async function noInnerOverflow(page, selector, label) {
+  const over = await page.locator(selector).evaluateAll((els) =>
+    els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => `${el.scrollWidth}>${el.clientWidth}`)
+  );
+  check(over.length === 0, `${label}: content fits without horizontal scroll (${over.join(", ") || "all fit"})`);
+}
+
+/** The element's box lies fully inside the viewport width. */
+async function insideViewport(page, selector, viewport, label) {
+  const box = await page.locator(selector).first().boundingBox();
+  check(Boolean(box) && box.x >= 0 && box.x + box.width <= viewport + 0.5, `${label}: inside ${viewport}px (right=${box ? Math.round(box.x + box.width) : "?"})`);
+}
+
+const RFC1918 = /(?<![0-9.])(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})(?![0-9.])/;
+
+async function checkAiCard(page, tag) {
+  await page.waitForSelector('[data-testid="ai-integration"] [data-testid="ai-mcp-url"]', { timeout: 15_000 });
+  const url = (await page.locator('[data-testid="ai-mcp-url"]').innerText()).trim();
+  check(/^https?:\/\/[^\s]+\/mcp$/.test(url), `${tag}: MCP endpoint shown (${url})`);
+  const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
+    els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
+  );
+  check(cells.read === 7 && cells.write === 3 && cells.admin === 2, `${tag}: 12 tools as 7 read / 3 write / 2 admin cells (${JSON.stringify(cells)})`);
+  check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
 async function noTruncatedRadios(page, groupLabel) {
@@ -129,6 +161,10 @@ async function noTruncatedRadios(page, groupLabel) {
   // Jobs & picker: require NVLink, ask for 2 cards → the 8×3090 NVLink host is the only hit.
   await nav(page, 1);
   await page.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
+  await page.waitForTimeout(600);
+  // Any type: the flagship's 4090 #1 really holds a rogue process the Slurm count misses → −1 is right.
+  const flagAny = page.locator('[data-testid="candidate-row"][data-node="node-flagship"]');
+  check((await flagAny.getAttribute("data-rogue")) === "1", `any type: flagship rogue deduction is the real one (data-rogue=${await flagAny.getAttribute("data-rogue")})`);
   await page.locator('[data-feature="nvlink"] button').first().click();
   await page.getByRole("button", { name: "增加一张" }).click();
   await page.waitForTimeout(600);
@@ -138,6 +174,23 @@ async function noTruncatedRadios(page, groupLabel) {
   const stash = await page.locator('[data-testid="stash-item"]').count();
   check(hits === 1 && stash === 3, `NVLink ×2 → 1 hit + 3 stashed (${hits} / ${stash})`);
   check((await page.locator('[data-testid="job-card"]').count()) >= 3, "job board lists queue + history");
+
+  // Heterogeneous host (2× 4090 + 2× 5090): filtering by rtx5090 must use the per-type Slurm count —
+  // the rogue process sits on a 4090, so the 5090 row may never show a 野进程 deduction.
+  await page.getByRole("button", { name: "重置" }).click();
+  await page.locator('[data-gpu-type="rtx5090"]').click();
+  await page.waitForTimeout(600);
+  const flags5090 = (await page.locator('[data-testid="slurm-flags"] code').innerText()).replace(/\s+/g, " ");
+  check(/--gres=gpu:rtx5090:1/.test(flags5090), `rtx5090 flags (${flags5090})`);
+  const flag5090 = page.locator('[data-testid="candidate-row"][data-node="node-flagship"]');
+  check((await flag5090.getAttribute("data-fits")) === "true", "rtx5090: flagship can start now");
+  check((await flag5090.getAttribute("data-available")) === "1", `rtx5090: flagship offers exactly its 1 idle 5090 (${await flag5090.getAttribute("data-available")})`);
+  check((await flag5090.getAttribute("data-rogue")) === "0", "rtx5090: flagship carries no rogue deduction");
+  check((await page.locator('[data-testid="candidate-chart"] [data-testid="rogue-deduction"]').count()) === 0, "rtx5090: no 野进程 label anywhere in the candidate chart");
+  check((await page.locator('[data-testid="candidate-chart"]').getByText("野进程 −").count()) === 0, "rtx5090: no 野进程 − text rendered");
+  const hits5090 = await page.locator('[data-testid="candidate-row"][data-fits="true"]').count();
+  const stash5090 = await page.locator('[data-testid="stash-item"]').count();
+  check(hits5090 === 1 && stash5090 === 3, `rtx5090 → 1 hit + 3 stashed (${hits5090} / ${stash5090})`);
   await page.mouse.move(5, 5);
   await shot(page, "desktop-jobs.png", true);
 
@@ -147,6 +200,28 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.waitForTimeout(500);
   check((await page.locator('[data-testid="provider-card"]').count()) === 3, "3 cloud provider cards");
   await shot(page, "desktop-cloud.png", true);
+
+  // 插件与节点 + AI CLI integration (4th nav item)
+  await nav(page, 3);
+  await page.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
+  await checkAiCard(page, "desktop system");
+  await page.locator('[data-testid="ai-tool-tiers"] button', { hasText: "slurm_cancel_job" }).click();
+  check((await page.getByText(/confirm=true 二次确认）/).count()) >= 1, "tool chip reveals its purpose (slurm_cancel_job)");
+  check((await page.locator('[data-testid="ai-snippet"] pre').innerText()).startsWith("claude mcp add --transport http rexp "), "Claude Code snippet is the real command");
+  await radio(page, "AI 客户端", 2);
+  await page.waitForTimeout(300);
+  check((await page.locator('[data-testid="ai-snippet"] pre').innerText()).includes('"mcpServers"'), "Antigravity snippet is the mcpServers JSON");
+  await radio(page, "AI 客户端", 0);
+  await page.locator('[data-testid="ai-skill-toggle"]').click();
+  await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
+  const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (12)"), "live SKILL.md preview rendered");
+  check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
+  await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
+  check((await page.locator('[data-testid="plugin-group"] [data-status-raw]').evaluateAll((els) => els.filter((el) => /[A-Za-z]/.test(el.textContent || "")).length)) === 0, "plugin status badges are all localised");
+  await page.waitForTimeout(400);
+  await page.mouse.move(5, 5);
+  await shot(page, "desktop-system.png", true);
   await desk.close();
 
   // ── Mobile 390 ─────────────────────────────────────────────────────────────
@@ -168,6 +243,23 @@ async function noTruncatedRadios(page, groupLabel) {
   await noHorizontalOverflow(m, "mobile jobs");
   await noTruncatedRadios(m, "作业类型");
   await shot(m, "mobile-jobs-390.png", true);
+
+  await nav(m, 3);
+  await m.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
+  await checkAiCard(m, "mobile system");
+  await noTruncatedRadios(m, "AI 客户端");
+  await lastRadioVisible(m, "AI 客户端", 390);
+  await radio(m, "AI 客户端", 2); // the multi-line JSON is the widest snippet
+  await m.waitForTimeout(300);
+  await m.locator('[data-testid="ai-skill-toggle"]').click();
+  await m.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
+  await m.waitForTimeout(400);
+  await noInnerOverflow(m, '[data-testid="ai-integration"] pre', "mobile AI code boxes");
+  await noInnerOverflow(m, '[data-testid="ai-mcp-url"]', "mobile MCP url");
+  await insideViewport(m, '[data-testid="ai-snippet"] button', 390, "mobile snippet copy button");
+  await insideViewport(m, '[data-testid="ai-integration"] [data-testid="ai-mcp-url"] + button', 390, "mobile MCP url copy button");
+  await noHorizontalOverflow(m, "mobile system");
+  await shot(m, "mobile-system-390.png", true);
   await mob.close();
 
   await browser.close();

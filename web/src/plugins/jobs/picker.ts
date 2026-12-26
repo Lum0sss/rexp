@@ -1,7 +1,7 @@
 // Visual GPU picker — pure logic shared by the candidate chart, the stash and the launch panel.
 // Mirrors the backend contract (rexp/hub/kernel/contracts.py SubmitJobSpec + schedulers/slurm.py
 // build_sbatch_argv / build_constraint_expr) so the live flag preview is exactly what gets sent.
-import { gpuRole, gpuTypeKey, nodeZone, slurmNodeName } from "../../lib/fleet";
+import { gpuRole, gpuTypeKey, gpuTypeLabel, nodeZone, slurmNodeName } from "../../lib/fleet";
 import type { GpuMetric, JobCapabilities, NodeSnapshot, SlurmCapNode, ZoneId } from "../../types";
 
 export const MAX_PICK_GPUS = 8;
@@ -32,12 +32,15 @@ export const EMPTY_PICK: PickerState = {
 export type CellState = "idle" | "busy" | "rogue" | "drained";
 
 export interface CandidateCell {
+  /** Physical index, or a negative placeholder key for cells synthesised from Slurm counts. */
   physical: number;
   slurm: number | null;
   type: string;
   state: CellState;
   /** Owner / reason line for the cell tooltip. */
   note: string;
+  /** No per-card telemetry: drawn from Slurm's own counters (standby / Slurm-only host). */
+  synthetic?: boolean;
 }
 
 export type StashKind =
@@ -70,19 +73,76 @@ export interface Candidate {
   available: number;
   /** Slurm's own count (can over-state when a rogue process sits on an "unallocated" card). */
   slurmAvailable: number;
+  /** Cards of the requested type held by a process started outside Slurm (野进程). */
+  rogue: number;
   /** Fault-masked cards on this host (never offered). */
   masked: number;
+  /** Per-card telemetry took part; false = Slurm counters only (no GPUs reported / standby / type names differ). */
+  telemetry: boolean;
   cells: CandidateCell[];
   pinned: boolean;
   fits: boolean;
   reasons: StashReason[];
 }
 
-const BAD_NODE_STATES = new Set(["DOWN", "FAIL", "FAILING", "NOT_RESPONDING", "POWERED_DOWN", "INVALID"]);
+/**
+ * Whole-node states that can never start a job right now. A node-level DRAIN / DRAINING /
+ * DRAINED takes the entire machine out of the pool; a single-GPU drain only marks the node
+ * DEGRADED, which stays schedulable (its drained card is simply not offered).
+ */
+const BAD_NODE_STATES = new Set([
+  "DOWN",
+  "FAIL",
+  "FAILING",
+  "NOT_RESPONDING",
+  "POWERED_DOWN",
+  "INVALID",
+  "DRAIN",
+  "DRAINING",
+  "DRAINED",
+]);
+const DRAIN_NODE_STATES = new Set(["DRAIN", "DRAINING", "DRAINED"]);
 
-function typeMatches(key: string, type: string): boolean {
-  const t = type.toLowerCase();
-  return key === t || (key.length > 2 && t.length > 2 && (key.startsWith(t) || t.startsWith(key)));
+/**
+ * Canonical GPU model key: lower-case alphanumerics, vendor / series prefix dropped and a
+ * trailing "super" folded to "s" — so "RTX 4090", "rtx4090" and "4090" agree, while
+ * "rtx4090d" stays a different model from "rtx4090".
+ */
+export function normalizeGpuType(t: string): string {
+  return t
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .replace(/^(nvidia|geforce|tesla)+/, "")
+    .replace(/^(rtx|gtx)/, "")
+    .replace(/super$/, "s");
+}
+
+/** Exact model match after normalisation (never a prefix match). */
+export function typeMatches(key: string, type: string): boolean {
+  const a = normalizeGpuType(key);
+  return a !== "" && a === normalizeGpuType(type);
+}
+
+/** Drained GRES entries of the requested type (all types when none is chosen). */
+function drainedOfType(cn: SlurmCapNode, gpuType: string | null): number {
+  const list = cn.drainedGpus ?? [];
+  if (!gpuType) return list.length;
+  const single = Object.keys(cn.gpuTypes).length <= 1;
+  return list.filter((d) => (d.gpuType ? typeMatches(d.gpuType, gpuType) : single)).length;
+}
+
+/**
+ * Cells drawn from Slurm counters when there is no per-card telemetry to look at: free cards
+ * first, then drained, then allocated — the same packing the telemetry bar uses.
+ */
+function syntheticCells(total: number, available: number, drained: number, type: string): CandidateCell[] {
+  const free = Math.max(0, Math.min(available, total));
+  const out = Math.max(0, Math.min(drained, total - free));
+  return Array.from({ length: Math.max(0, total) }, (_, i) => {
+    const state: CellState = i < free ? "idle" : i < free + out ? "drained" : "busy";
+    const note = state === "idle" ? "Slurm 未分配（无逐卡遥测）" : state === "drained" ? "Slurm 已撤下" : "Slurm 已分配";
+    return { physical: -(i + 1), slurm: null, type, state, note, synthetic: true };
+  });
 }
 
 function cellFor(g: GpuMetric): CandidateCell | null {
@@ -125,17 +185,42 @@ export function evaluate(
     let cells = gpus.map(cellFor).filter((c): c is CandidateCell => c !== null);
     if (pick.gpuType) cells = cells.filter((c) => typeMatches(c.type, pick.gpuType as string));
 
-    const typeTotal = pick.gpuType ? (cn.gpuTypes[pick.gpuType] ?? 0) : cn.gpusTotal;
-    const total = snap ? cells.length : typeTotal;
+    const typeTotal = Math.max(0, pick.gpuType ? (cn.gpuTypes[pick.gpuType] ?? 0) : cn.gpusTotal);
     const singleType = Object.keys(cn.gpuTypes).length <= 1;
-    const slurmAvailable = pick.gpuType && !singleType ? Math.min(cn.availableGpus, typeTotal) : pick.gpuType && !typeTotal ? 0 : cn.availableGpus;
+    // Slurm's free count for the requested type: the hub's exact per-type figure when present,
+    // otherwise (older hub) the node figure clamped to the type's size.
+    const perType = pick.gpuType ? cn.availableGpuTypes?.[pick.gpuType] : undefined;
+    const rawSlurmAvailable = !pick.gpuType
+      ? cn.availableGpus
+      : typeof perType === "number"
+        ? perType
+        : !typeTotal
+          ? 0
+          : singleType
+            ? cn.availableGpus
+            : Math.min(cn.availableGpus, typeTotal);
+    const slurmAvailable = Math.max(0, Math.min(rawSlurmAvailable, typeTotal));
+
+    // Telemetry only narrows Slurm's figure when this host really reports cards of the requested
+    // type. No GPUs at all (standby, Slurm-only host) or a model name that does not line up with
+    // the GRES type must fall back to Slurm's counters instead of collapsing to zero cards.
+    const hasTelemetry = Boolean(snap && gpus.length > 0);
+    const typeNamesDiffer = Boolean(pick.gpuType) && typeTotal > 0 && cells.length === 0;
+    const telemetry = hasTelemetry && !typeNamesDiffer;
+    if (!telemetry) cells = syntheticCells(typeTotal, slurmAvailable, drainedOfType(cn, pick.gpuType), pick.gpuType ?? "gpu");
+
+    const total = telemetry ? cells.length : typeTotal;
     const telemetryIdle = cells.filter((c) => c.state === "idle").length;
+    const rogue = telemetry ? cells.filter((c) => c.state === "rogue").length : 0;
     // Both must agree: Slurm thinks it is unallocated AND telemetry sees it idle (no rogue process).
-    const available = snap ? Math.min(telemetryIdle, Math.max(slurmAvailable, 0)) : Math.max(slurmAvailable, 0);
+    const available = telemetry ? Math.min(telemetryIdle, slurmAvailable) : slurmAvailable;
 
     const reasons: StashReason[] = [];
     const state = cn.state.map((s) => s.toUpperCase());
-    if (state.some((s) => BAD_NODE_STATES.has(s))) reasons.push({ kind: "down", text: `节点 ${state.join("+")}` });
+    if (state.some((s) => BAD_NODE_STATES.has(s))) {
+      const drainedNode = state.some((s) => DRAIN_NODE_STATES.has(s)) && !state.some((s) => s === "DOWN" || s.startsWith("FAIL"));
+      reasons.push({ kind: "down", text: drainedNode ? `整机排空 ${state.join("+")}` : `节点 ${state.join("+")}` });
+    }
     if (pick.excludeNodes.includes(cn.name)) reasons.push({ kind: "excludedNode", text: "已手动排除这台机器" });
     if (pick.pin && pick.pin !== cn.name) reasons.push({ kind: "notPinned", text: `已固定到 ${pick.pin}` });
     if (pick.partition && !cn.partitions.includes(pick.partition)) {
@@ -145,8 +230,8 @@ export function evaluate(
     if (missing.length) reasons.push({ kind: "missingFeature", text: `缺少 ${missing.map(featureShort).join(" / ")}` });
     const forbidden = pick.excludeFeatures.filter((f) => cn.features.includes(f));
     if (forbidden.length) reasons.push({ kind: "forbiddenFeature", text: `带有已排除的 ${forbidden.map(featureShort).join(" / ")}` });
-    if (pick.gpuType && !(cn.gpuTypes[pick.gpuType] > 0)) reasons.push({ kind: "gpuType", text: `没有 ${pick.gpuType.toUpperCase()}` });
-    else if (need > 0 && total < need) reasons.push({ kind: "capacity", text: `最多 ${total} 张${pick.gpuType ? ` ${pick.gpuType.toUpperCase()}` : ""}` });
+    if (pick.gpuType && !(cn.gpuTypes[pick.gpuType] > 0)) reasons.push({ kind: "gpuType", text: `没有 ${gpuTypeLabel(pick.gpuType)}` });
+    else if (need > 0 && total < need) reasons.push({ kind: "capacity", text: `最多 ${total} 张${pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}` });
 
     return {
       name: cn.name,
@@ -160,7 +245,9 @@ export function evaluate(
       total,
       available,
       slurmAvailable,
+      rogue,
       masked,
+      telemetry,
       cells,
       pinned: pick.pin === cn.name,
       fits: reasons.length === 0 && available >= need,

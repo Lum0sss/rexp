@@ -1,4 +1,6 @@
 import type {
+  AiConfig,
+  AiSkill,
   AuthUser,
   CloudInstance,
   CloudInstancesResponse,
@@ -139,6 +141,12 @@ export const api = {
       `/api/plugins/cloud/${enc(provider)}/instances/${enc(instanceId)}/power`,
       post(clusterId ? { action, clusterId } : { action })
     ),
+
+  // ── AI integration (Streamable HTTP MCP at /mcp) ──────────────────────────
+  /** MCP endpoint, tool permission tiers and ready-to-paste client snippets for this Hub's origin. */
+  getAiConfig: () => apiJson<AiConfig>("/api/ai/config"),
+  /** Live, sanitised `rexp-cluster` SKILL.md rendered from the current Slurm capabilities. */
+  getAiSkill: () => apiJson<AiSkill>("/api/ai/skill?format=json"),
 
   // ── Nodes admin ───────────────────────────────────────────────────────────
   getStaticHosts: () =>

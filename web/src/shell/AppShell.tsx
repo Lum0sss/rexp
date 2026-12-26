@@ -30,6 +30,17 @@ const STREAM_BOOT_DELAY_MS = 700;
 
 type SseState = AppRuntimeContext["sseState"];
 
+/** Product name, identical to the document <title>. */
+const BRAND = "REXP Lab Hub";
+
+/**
+ * Keep the newest snapshot: a slow GET (or a stale SSE frame) that lands after a fresher one
+ * must never roll the dashboard back in time.
+ */
+function newerSnapshot(prev: MonitorSnapshot | null, next: MonitorSnapshot): MonitorSnapshot {
+  return prev && Number.isFinite(prev.ts) && Number.isFinite(next.ts) && next.ts < prev.ts ? prev : next;
+}
+
 /** 2×2 matrix glyph: the same tank vocabulary as the dashboard (filled · held · held · idle). */
 function BrandMark() {
   return (
@@ -138,7 +149,7 @@ export const AppShell: React.FC = () => {
     setRefreshing(true);
     try {
       const [snap, plg] = await Promise.all([api.getSnapshot(), api.getPlugins()]);
-      setSnapshot(snap);
+      setSnapshot((prev) => newerSnapshot(prev, snap));
       setPlugins(plg);
       setAuthError(null);
     } catch (err) {
@@ -229,7 +240,8 @@ export const AppShell: React.FC = () => {
     es.addEventListener("snapshot", (ev) => {
       if (!alive) return;
       try {
-        setSnapshot(JSON.parse((ev as MessageEvent<string>).data) as MonitorSnapshot);
+        const next = JSON.parse((ev as MessageEvent<string>).data) as MonitorSnapshot;
+        setSnapshot((prev) => newerSnapshot(prev, next));
         setSseState("live");
         setAuthError(null);
       } catch {
@@ -288,14 +300,16 @@ export const AppShell: React.FC = () => {
 
   return (
     <div className="flex min-h-dvh flex-col">
-      <h1 className="sr-only">GPU-Hub · {currentNav?.label ?? "算力大盘"}</h1>
+      <h1 className="sr-only">
+        {BRAND} · {currentNav?.label ?? "算力大盘"}
+      </h1>
 
       {/* ── Top bar: opaque surface, hairline bottom — no blur, no glow ── */}
       <header className="sticky top-0 z-30 border-b border-line bg-canvas">
         <div className="mx-auto flex w-full max-w-[1680px] flex-wrap items-center gap-x-4 gap-y-2.5 px-4 py-2.5 sm:px-6">
           <div className="flex items-center gap-2.5">
             <BrandMark />
-            <span className="text-[14px] font-semibold tracking-[-0.015em] text-ink">GPU-Hub</span>
+            <span className="whitespace-nowrap text-[14px] font-semibold tracking-[-0.015em] text-ink">{BRAND}</span>
           </div>
 
           <TopNav items={navItems} activeId={currentNav?.id} onSelect={setActiveRoute} badges={badges} />

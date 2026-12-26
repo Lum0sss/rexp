@@ -5,6 +5,7 @@ import {
   CircleMinus,
   CircleX,
   FileCog,
+  Moon,
   Info,
   Laptop,
   MapPin,
@@ -42,6 +43,7 @@ import type {
   PluginStatuses,
   StaticHostConfig,
 } from "../../types";
+import { AiIntegrationCard } from "./AiIntegrationCard";
 import { HostEditor } from "./HostEditor";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,11 +67,23 @@ function capabilityLabel(key: string): string {
   return (CAPABILITY_LABEL as Record<string, string>)[key] ?? key;
 }
 
+/** Running in either vocabulary the hub uses: `running` (providers / modules) or `active` (auth). */
+function isPluginRunning(p: PluginEntry): boolean {
+  return p.enabled && (p.status === "running" || p.status === "active");
+}
+
 function pluginStatusMeta(p: PluginEntry): { tone: PillTone; icon: React.ComponentType<{ className?: string }>; label: string } {
   if (!p.enabled || p.status === "disabled") return { tone: "standby", icon: CircleMinus, label: "未启用" };
   switch (p.status) {
     case "running":
+    case "active":
       return { tone: "ok", icon: CircleCheck, label: "运行中" };
+    case "standby":
+      return { tone: "standby", icon: Moon, label: "待机节能" };
+    case "registered":
+      return { tone: "neutral", icon: Info, label: "已注册" };
+    case "unavailable":
+      return { tone: "warn", icon: TriangleAlert, label: "不可用" };
     case "degraded":
       return { tone: "warn", icon: TriangleAlert, label: "降级" };
     case "error":
@@ -78,7 +92,7 @@ function pluginStatusMeta(p: PluginEntry): { tone: PillTone; icon: React.Compone
     case "stopped":
       return { tone: "standby", icon: CircleMinus, label: "已停止" };
     default:
-      return { tone: "neutral", icon: Info, label: p.status };
+      return { tone: "neutral", icon: Info, label: "未知状态" };
   }
 }
 
@@ -137,7 +151,15 @@ function HostRow({
   const live = hostLive(host, node);
   const OsIcon = host.os === "windows" ? Monitor : Server;
   const accel =
-    host.accelerator === "nvidia" ? "NVIDIA" : host.accelerator === "none" ? "无卡" : host.accelerator === "rocm" ? "ROCm" : "未指定";
+    host.accelerator === "nvidia"
+      ? "NVIDIA"
+      : host.accelerator === "none"
+        ? "无卡"
+        : host.accelerator === "rocm"
+          ? "ROCm"
+          : host.accelerator === "dcu"
+            ? "DCU"
+            : "未指定";
   return (
     <motion.li
       initial={{ opacity: 0, y: 6 }}
@@ -159,7 +181,7 @@ function HostRow({
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-3">
             {host.local ? (
-              <span className="inline-flex items-center gap-1" title="由 GPU-Hub 所在主机直接采集，无需 SSH">
+              <span className="inline-flex items-center gap-1" title="由 Hub 所在主机直接采集，无需 SSH">
                 <Laptop className="size-3.5 text-ink-4" />
                 本机直采
               </span>
@@ -274,7 +296,7 @@ function ManifestCard({
   const all = plugins
     ? [...plugins.auth, ...plugins.providers, ...plugins.collectors, ...plugins.modules, ...(plugins.schedulers ?? [])]
     : [];
-  const running = all.filter((p) => p.enabled && (p.status === "running" || p.status === "active")).length;
+  const running = all.filter(isPluginRunning).length;
   const enabled = all.filter((p) => p.enabled).length;
   const ok = Boolean(m?.valid) && epErrors.length === 0 && !failClosed;
 
@@ -360,16 +382,16 @@ function ManifestCard({
 }
 
 function PluginGroup({ title, sub, items }: { title: string; sub: string; items: PluginEntry[] }) {
-  const running = items.filter((p) => p.enabled && p.status === "running").length;
+  const running = items.filter(isPluginRunning).length;
   return (
-    <section className="rounded-xl border border-line bg-surface shadow-card">
+    <section data-testid="plugin-group" className="rounded-xl border border-line bg-surface shadow-card">
       <header className="flex items-baseline justify-between gap-2 border-b border-line px-4 py-3">
         <div>
           <h3 className="text-[13px] font-semibold text-ink">{title}</h3>
           <div className="text-[11px] text-ink-4">{sub}</div>
         </div>
         <span className="text-[11.5px] tabular-nums text-ink-3">
-          <span className="text-ink">{running}</span>/{items.length} 运行
+          <span className="text-ink">{running}</span>/{items.length} 运行中
         </span>
       </header>
       {items.length === 0 ? (
@@ -388,9 +410,11 @@ function PluginGroup({ title, sub, items }: { title: string; sub: string; items:
                       {p.id}@{p.version}
                     </span>
                   </div>
-                  <Pill tone={st.tone} icon={st.icon}>
-                    {st.label}
-                  </Pill>
+                  <span data-status-raw={p.status} className="inline-flex shrink-0">
+                    <Pill tone={st.tone} icon={st.icon} title={`状态：${p.status}`}>
+                      {st.label}
+                    </Pill>
+                  </span>
                 </div>
                 {p.description && <p className="mt-1 text-[12px] leading-relaxed text-ink-3">{p.description}</p>}
                 {p.error && (
@@ -544,6 +568,9 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   return (
     <div className="space-y-6" data-testid="system-page">
+      {/* ── AI CLI integration: MCP endpoint, tool tiers, client snippets, live SKILL.md ── */}
+      <AiIntegrationCard user={ctx.user} />
+
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (
         <section className="flex flex-col gap-3 rounded-xl border border-line bg-surface px-4 py-3.5 shadow-card sm:flex-row sm:items-center">
@@ -580,7 +607,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               <span className="font-mono text-[11px] font-normal text-ink-4">static-ssh</span>
               {hostsLoaded && <span className="text-[12px] font-normal tabular-nums text-ink-3">{hosts.length} 台</span>}
             </h2>
-            <p className="mt-0.5 text-[12px] text-ink-3">保存即写入 config.json 并热重载采集连接，无需重启服务。</p>
+            <p className="mt-0.5 text-[12px] text-ink-3">保存后当前会话立即热重载生效，采集连接即时重建；Hub 重启后以配置文件为准。</p>
           </div>
           {isAdmin && (
             <div className="flex items-center gap-2">
@@ -591,7 +618,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                 iconClassName={reloading ? "opacity-40" : undefined}
                 onClick={handleReload}
                 disabled={reloading}
-                title="按 config.json 重新加载主机并重建采集连接"
+                title="重新加载 static-ssh 主机并重建采集连接（当前会话立即生效）"
               >
                 {reloading ? "重载中…" : "热重载"}
               </Button>

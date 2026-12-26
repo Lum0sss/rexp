@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   CircleCheck,
@@ -189,6 +189,24 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [localReport, setLocalReport] = useState<HealthReport | null>(null);
+  // The drawer can switch to another node while a check is in flight (or close entirely):
+  // a result may only land on the node it was requested for, and never after unmount.
+  const nodeIdRef = useRef(node.id);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    nodeIdRef.current = node.id;
+    setLocalReport(null);
+    setError(null);
+    setRunning(false);
+  }, [node.id]);
 
   const report = localReport ?? node.health;
   // Mock nodes have no SSH channel but the hub synthesises a read-only report for them.
@@ -197,15 +215,17 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
   const idleLinks = report ? report.gpus.filter((g) => !g.excluded && isPowerSaving(g)).length : 0;
 
   const runCheck = async () => {
+    const requestedFor = node.id;
+    const current = () => mountedRef.current && nodeIdRef.current === requestedFor;
     setRunning(true);
     setError(null);
     try {
-      const res = await api.runHealthCheck(node.id);
-      setLocalReport(res.report);
+      const res = await api.runHealthCheck(requestedFor);
+      if (current()) setLocalReport(res.report);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (current()) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunning(false);
+      if (current()) setRunning(false);
     }
   };
 

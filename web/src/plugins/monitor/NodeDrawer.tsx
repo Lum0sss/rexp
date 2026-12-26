@@ -3,14 +3,11 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
   Ban,
-  Check,
-  Copy,
   Cpu,
   Ghost,
   Grid2x2,
   History,
   Laptop,
-  LoaderCircle,
   Lock,
   MapPin,
   Monitor,
@@ -30,11 +27,12 @@ import {
 import { HistoryChart, type ChartSeries } from "../../components/HistoryChart";
 import { MetricBar } from "../../components/MetricBar";
 import { Button } from "../../components/ui/Button";
+import { CopyButton } from "../../components/ui/CopyButton";
 import { Pill } from "../../components/ui/Pill";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { StatusDot } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
-import { api, errorText } from "../../lib/api";
+import { api, ApiError, errorText } from "../../lib/api";
 import {
   featureKind,
   featureLabel,
@@ -60,8 +58,8 @@ import {
 import { press, spring } from "../../lib/motion";
 import { gpuColor, MEASURE } from "../../lib/palette";
 import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
-import { cn, copyText } from "../../lib/utils";
-import type { GpuMetric, HistoryPoint, NodeSnapshot, SlurmJob } from "../../types";
+import { cn } from "../../lib/utils";
+import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
 import { GpuTank } from "./GpuMatrix";
 import { IdleChip, TempReadout, TONE_TEXT } from "./NodeCard";
 import {
@@ -246,7 +244,6 @@ function DrawerHeader({
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
   const target = nodeTarget(node);
   const gpus = sortedGpus(node);
   const OsIcon = node.os === "windows" ? Monitor : Server;
@@ -254,7 +251,7 @@ function DrawerHeader({
   const meta: Array<{ key: string; icon: React.ComponentType<{ className?: string }>; text: string; mono?: boolean; title?: string }> =
     [
       target.local
-        ? { key: "target", icon: Laptop, text: "本机直采", title: "由 GPU-Hub 所在主机直接执行采集命令，无需 SSH" }
+        ? { key: "target", icon: Laptop, text: "本机直采", title: "由 Hub 所在主机直接执行采集命令，无需 SSH" }
         : { key: "target", icon: Server, text: target.label, mono: true },
       { key: "os", icon: OsIcon, text: node.os === "windows" ? "Windows" : "Linux" },
     ];
@@ -267,15 +264,6 @@ function DrawerHeader({
     });
   }
   if (node.group) meta.push({ key: "group", icon: Users, text: node.group });
-
-  const handleCopy = async () => {
-    const cmd = node.ssh?.commandHint;
-    if (!cmd) return;
-    if (await copyText(cmd)) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    }
-  };
 
   return (
     <header className="flex shrink-0 items-start gap-3 border-b border-line px-4 pb-3.5 pt-4 sm:px-5">
@@ -303,15 +291,7 @@ function DrawerHeader({
             <code className="min-w-0 truncate rounded-md bg-surface-2 px-2 py-1 font-mono text-[11px] text-ink-2 ring-1 ring-inset ring-line">
               {node.ssh?.commandHint}
             </code>
-            <Button
-              size="xs"
-              variant="secondary"
-              icon={copied ? Check : Copy}
-              iconClassName={copied ? "text-ok" : undefined}
-              onClick={handleCopy}
-            >
-              {copied ? "已复制" : "复制 SSH"}
-            </Button>
+            <CopyButton value={node.ssh?.commandHint ?? ""} label="复制 SSH" title="复制 SSH 连接命令" />
           </div>
         )}
         <NodeTags node={node} />
@@ -380,27 +360,50 @@ function NodeTags({ node }: { node: NodeSnapshot }) {
 const DETAIL_GRID =
   "grid-cols-2 sm:grid-cols-[minmax(12rem,1.7fr)_minmax(4.5rem,0.7fr)_minmax(7rem,1fr)_3.75rem_minmax(5.5rem,0.8fr)_6.75rem]";
 
+/**
+ * A scheduler is registered and running. Unknown (plugin list not loaded yet) counts as "maybe":
+ * the first request then settles it — a 404 / 503 stops the polling for good.
+ */
+function schedulerRunning(plugins: PluginStatuses | null): boolean {
+  if (!plugins) return true;
+  return (plugins.schedulers ?? []).some((p) => p.enabled && (p.status === "running" || p.status === "active"));
+}
+
 /** Live Slurm queue, fetched while the drawer is open (job report progress for the owner line). */
-function useJobIndex(): Map<string, SlurmJob> {
+function useJobIndex(enabled: boolean): Map<string, SlurmJob> {
   const [jobs, setJobs] = useState<Map<string, SlurmJob>>(() => new Map());
   useEffect(() => {
+    if (!enabled) {
+      setJobs((prev) => (prev.size ? new Map() : prev));
+      return;
+    }
     let alive = true;
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = undefined;
+    };
     const load = () => {
       if (document.visibilityState === "hidden") return;
       api
         .listJobs()
         .then((res) => {
-          if (alive) setJobs(new Map((res.jobs ?? []).map((j) => [String(j.jobId), j])));
+          if (!alive) return;
+          setJobs(new Map((res.jobs ?? []).map((j) => [String(j.jobId), j])));
+          if (res.available === false) stop(); // scheduler registered but down — nothing to poll
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          // No scheduler plugin (404) or unavailable (503): stop instead of logging every 10 s.
+          if (err instanceof ApiError && (err.status === 404 || err.status === 503)) stop();
+        });
     };
     load();
-    const t = window.setInterval(load, 10_000);
+    timer = window.setInterval(load, 10_000);
     return () => {
       alive = false;
-      window.clearInterval(t);
+      stop();
     };
-  }, []);
+  }, [enabled]);
   return jobs;
 }
 
@@ -435,7 +438,7 @@ function OverviewPanel({
 }) {
   const gpus = sortedGpus(node);
   const agg = nodeAgg(gpus);
-  const jobs = useJobIndex();
+  const jobs = useJobIndex(schedulerRunning(ctx.plugins));
   const isAdmin = ctx.user?.role === "admin";
   const allProcesses = gpus.flatMap((g, pos) =>
     (g.processes ?? []).map((p) => ({ ...p, gpuIndex: g.index, slot: pos, gpuTotalMiB: g.memTotalMiB }))
@@ -660,9 +663,11 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
       {faulty ? (
         <div className="col-span-2 flex min-w-0 items-center gap-2 rounded-md bg-crit/[0.05] px-2.5 py-1.5 text-[11.5px] text-ink-2 ring-1 ring-inset ring-crit/20 sm:col-span-4">
           <Wrench className="size-3.5 shrink-0 text-crit" />
-          <span className="min-w-0">
-            <b className="font-medium text-crit">故障屏蔽</b>
-            <span className="text-ink-3"> · 不参与调度、告警与空闲统计，读数不再展示</span>
+          <span className="flex min-w-0 items-baseline gap-1">
+            <b className="shrink-0 whitespace-nowrap font-medium text-crit">故障屏蔽</b>
+            <span className="min-w-0 truncate text-ink-3" title="不参与调度、告警与空闲统计，读数不再展示">
+              · 不参与调度、告警与空闲统计，读数不再展示
+            </span>
           </span>
         </div>
       ) : (
@@ -877,8 +882,8 @@ function ScheduleAction({
     <Button
       size="xs"
       variant="secondary"
-      icon={busy ? LoaderCircle : RotateCcw}
-      iconClassName={busy ? "animate-spin" : undefined}
+      icon={RotateCcw}
+      iconClassName={busy ? "opacity-40" : undefined}
       disabled={busy}
       onClick={() => void run("resume", false)}
       title={
@@ -893,8 +898,8 @@ function ScheduleAction({
     <Button
       size="xs"
       variant="ghost"
-      icon={busy ? LoaderCircle : Ban}
-      iconClassName={busy ? "animate-spin" : undefined}
+      icon={Ban}
+      iconClassName={busy ? "opacity-40" : undefined}
       disabled={busy}
       onClick={() => void run("drain", false)}
       title="立即从 Slurm 撤下这张卡（运行中的作业不受影响），可随时恢复"
@@ -921,6 +926,7 @@ const MODE_OPTIONS: SegmentedOption<ViewMode>[] = [
 const RANGE_OPTIONS: SegmentedOption<HistoryRange>[] = HISTORY_RANGES.map((r) => ({ value: r, label: r }));
 
 interface HistoryWindow {
+  nodeId: string;
   range: HistoryRange;
   points: HistoryPoint[];
   fetchedAt: number;
@@ -965,10 +971,13 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
     let alive = true;
     setHistoryLoading(true);
     setHistoryError(null);
+    // A different range / node must never keep showing the previous window (e.g. 1h data under
+    // a "24h" label when the new request fails). "刷新窗口" on the same range keeps it until replaced.
+    setHistoryWin((prev) => (prev && prev.range === range && prev.nodeId === node.id ? prev : null));
     api
       .getNodeHistory(node.id, range)
       .then((res) => {
-        if (alive) setHistoryWin({ range, points: downsample(res.points, MAX_CHART_POINTS), fetchedAt: Date.now() });
+        if (alive) setHistoryWin({ nodeId: node.id, range, points: downsample(res.points, MAX_CHART_POINTS), fetchedAt: Date.now() });
       })
       .catch((err: unknown) => {
         if (alive) setHistoryError(err instanceof Error ? err.message : String(err));

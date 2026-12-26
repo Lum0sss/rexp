@@ -97,10 +97,13 @@ export function toPayload(f: FormState): Partial<StaticHostConfig> {
   };
 }
 
+/** Same rule as the hub (`nodes_admin._HOST_ID_RE`). */
+const HOST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
 function validate(f: FormState): string | null {
   const id = f.id.trim();
   if (!id) return "请填写节点 ID";
-  if (!/^[a-zA-Z0-9._-]+$/.test(id)) return "节点 ID 仅允许字母、数字、点、横线和下划线";
+  if (!HOST_ID_RE.test(id)) return "节点 ID 须以字母或数字开头，仅允许字母、数字、点、横线和下划线，最长 80 个字符";
   if (!f.local && !f.alias.trim() && !f.host.trim()) return "SSH 别名或主机地址至少填写一项（或改用本机直采）";
   if (f.slurmNode.trim() && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(f.slurmNode.trim())) {
     return "Slurm 节点名仅允许字母、数字、点、横线和下划线，且以字母或数字开头";
@@ -246,7 +249,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
               "新增主机"
             )}
           </h3>
-          <p className="mt-0.5 text-[12px] text-ink-3">保存后写入 config.json 并热重载，采集连接立即生效。</p>
+          <p className="mt-0.5 text-[12px] text-ink-3">保存后当前会话立即热重载生效，采集连接即时重建。</p>
         </div>
         <Button size="icon-sm" variant="ghost" icon={X} onClick={onCancel} aria-label="关闭（Esc）" title="关闭（Esc）" />
       </div>
@@ -256,7 +259,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
         label="采集方式"
         hint={
           form.local
-            ? "本机直采，免 SSH：由 GPU-Hub 所在主机直接执行 nvidia-smi 等采集命令。"
+            ? "本机直采，免 SSH：由 Hub 所在主机直接执行 nvidia-smi 等采集命令。"
             : "通过 ~/.ssh/config 中的别名，或 用户@地址 连接；支持跳板机。"
         }
       >
@@ -281,7 +284,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             ) : overwrites ? (
               <span className="text-warn">该 ID 已存在，保存将覆盖原配置</span>
             ) : (
-              "字母、数字、点、横线、下划线"
+              "字母或数字开头 · 字母、数字、点、横线、下划线 · ≤ 80 字符"
             )
           }
         >
