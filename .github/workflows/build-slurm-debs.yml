@@ -1,6 +1,9 @@
 name: Build Slurm + Pyxis Debian Packages (Cached)
 
 on:
+  push:
+    branches: ["refact"]
+    paths: [".github/workflows/build-slurm-debs.yml"]
   workflow_dispatch:
     inputs:
       slurm_version:
@@ -20,7 +23,7 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.slurm_version }}-${{ inputs.pyxis_version }}-${{ github.sha }}
+  group: ${{ github.workflow }}-${{ inputs.slurm_version || '26.11.1' }}-${{ inputs.pyxis_version || 'v0.24.0' }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -36,7 +39,8 @@ jobs:
           python3 -c '
             import json, os
             allowed = {"22.04", "24.04", "26.04"}
-            raw = [v.strip() for v in os.environ.get("UBUNTU_VERSIONS", "22.04,24.04,26.04").split(",") if v.strip()]
+            raw_env = os.environ.get("UBUNTU_VERSIONS") or "22.04,24.04,26.04"
+            raw = [v.strip() for v in raw_env.split(",") if v.strip()]
             picked = [v for v in raw if v in allowed]
             if not picked:
               raise SystemExit(f"No valid Ubuntu versions in {raw!r}; allowed={sorted(allowed)}")
@@ -44,12 +48,15 @@ jobs:
               f.write("matrix=" + json.dumps({"ubuntu": picked}) + "\n")
           '
         env:
-          UBUNTU_VERSIONS: ${{ inputs.ubuntu_versions }}
+          UBUNTU_VERSIONS: ${{ inputs.ubuntu_versions || '22.04,24.04,26.04' }}
 
   build-deb:
-    name: Build Slurm ${{ inputs.slurm_version }} + Pyxis ${{ inputs.pyxis_version }} (Ubuntu ${{ matrix.ubuntu }})
+    name: Build Slurm ${{ inputs.slurm_version || '26.11.1' }} + Pyxis ${{ inputs.pyxis_version || 'v0.24.0' }} (Ubuntu ${{ matrix.ubuntu }})
     needs: [prepare-matrix]
     runs-on: ubuntu-24.04
+    env:
+      SLURM_VERSION: ${{ inputs.slurm_version || '26.11.1' }}
+      PYXIS_VERSION: ${{ inputs.pyxis_version || 'v0.24.0' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
@@ -59,24 +66,24 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/slurm-src-cache
-          key: slurm-src-${{ inputs.slurm_version }}-pyxis-${{ inputs.pyxis_version }}
+          key: slurm-src-${{ inputs.slurm_version || '26.11.1' }}-pyxis-${{ inputs.pyxis_version || 'v0.24.0' }}
 
       - name: Download Slurm & Pyxis source tarballs (on cache miss)
         if: steps.src-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/slurm-src-cache
-          curl -fSL "https://download.schedmd.com/slurm/slurm-${{ inputs.slurm_version }}.tar.bz2" \
-            -o "/tmp/slurm-src-cache/slurm-${{ inputs.slurm_version }}.tar.bz2"
-          curl -fSL "https://github.com/NVIDIA/pyxis/archive/refs/tags/${{ inputs.pyxis_version }}.tar.gz" \
-            -o "/tmp/slurm-src-cache/pyxis-${{ inputs.pyxis_version }}.tar.gz"
+          curl -fSL "https://download.schedmd.com/slurm/slurm-${SLURM_VERSION}.tar.bz2" \
+            -o "/tmp/slurm-src-cache/slurm-${SLURM_VERSION}.tar.bz2"
+          curl -fSL "https://github.com/NVIDIA/pyxis/archive/refs/tags/${PYXIS_VERSION}.tar.gz" \
+            -o "/tmp/slurm-src-cache/pyxis-${PYXIS_VERSION}.tar.gz"
 
       - name: Restore ccache for Ubuntu ${{ matrix.ubuntu }}
         uses: actions/cache@v4
         with:
           path: /tmp/ccache-${{ matrix.ubuntu }}
-          key: slurm-ccache-ubuntu${{ matrix.ubuntu }}-${{ inputs.slurm_version }}-${{ github.sha }}
+          key: slurm-ccache-ubuntu${{ matrix.ubuntu }}-${{ inputs.slurm_version || '26.11.1' }}-${{ github.sha }}
           restore-keys: |
-            slurm-ccache-ubuntu${{ matrix.ubuntu }}-${{ inputs.slurm_version }}-
+            slurm-ccache-ubuntu${{ matrix.ubuntu }}-${{ inputs.slurm_version || '26.11.1' }}-
             slurm-ccache-ubuntu${{ matrix.ubuntu }}-
 
       - name: Build Slurm & Pyxis .deb packages inside Ubuntu ${{ matrix.ubuntu }} container
@@ -87,17 +94,29 @@ jobs:
             -v "/tmp/ccache-${{ matrix.ubuntu }}:/ccache" \
             -v "/tmp/out-${{ matrix.ubuntu }}:/out" \
             -e DEBIAN_FRONTEND=noninteractive \
-            -e SLURM_VER="${{ inputs.slurm_version }}" \
-            -e PYXIS_VER="${{ inputs.pyxis_version }}" \
+            -e SLURM_VER="${SLURM_VERSION}" \
+            -e PYXIS_TAG="${PYXIS_VERSION}" \
             "ubuntu:${{ matrix.ubuntu }}" \
             bash -euxo pipefail -c '
               apt-get update
               apt-get install -y --no-install-recommends \
                 build-essential devscripts equivs debhelper fakeroot ccache \
-                bzip2 ca-certificates pkg-config libdbus-1-dev libpam0g-dev \
-                libssl-dev libhwloc-dev libjson-c-dev libhttp-parser-dev \
-                libyaml-dev libjwt-dev libmariadb-dev liblz4-dev libnuma-dev \
-                libreadline-dev liblua5.3-dev python3
+                bzip2 xz-utils ca-certificates git pkg-config python3
+
+              opt_pkgs=()
+              for pkg in \
+                libdbus-1-dev libpam0g-dev libssl-dev libhwloc-dev \
+                libjson-c-dev libhttp-parser-dev libyaml-dev libjwt-dev \
+                libmariadb-dev liblz4-dev libnuma-dev libreadline-dev \
+                liblua5.3-dev; do
+                if apt-cache show "$pkg" >/dev/null 2>&1; then
+                  opt_pkgs+=("$pkg")
+                fi
+              done
+              if [ "${#opt_pkgs[@]}" -gt 0 ]; then
+                apt-get install -y --no-install-recommends "${opt_pkgs[@]}"
+              fi
+
               export PATH="/usr/lib/ccache:$PATH"
               export CCACHE_DIR=/ccache
               export DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)"
@@ -106,26 +125,30 @@ jobs:
               tar -xjf "/src/slurm-${SLURM_VER}.tar.bz2"
               cd "slurm-${SLURM_VER}"
               mk-build-deps -i -t "apt-get -y --no-install-recommends" debian/control
-              debuild -b -uc -us -j"$(nproc)"
+              debuild --prepend-path=/usr/lib/ccache --preserve-envvar=CCACHE_DIR -b -uc -us -j"$(nproc)"
               cp /work/slurm-smd*.deb /out/
 
-              # Install dev headers so Pyxis links cleanly against exact Slurm 26.11 ABI
-              dpkg -i /work/slurm-smd_${SLURM_VER}*.deb /work/slurm-smd-dev_${SLURM_VER}*.deb || apt-get -f install -y
+              # Install dev headers so Pyxis links cleanly against exact Slurm ABI
+              apt-get install -y --no-install-recommends \
+                /work/slurm-smd_${SLURM_VER}*.deb \
+                /work/slurm-smd-dev_${SLURM_VER}*.deb
 
               cd /work
-              tar -xzf "/src/pyxis-${PYXIS_VER}.tar.gz"
+              tar -xzf "/src/pyxis-${PYXIS_TAG}.tar.gz"
               cd pyxis-*
-              make orig && make deb
+              PYXIS_VER="${PYXIS_TAG#v}" make orig
+              PYXIS_VER="${PYXIS_TAG#v}" make deb
               cp ../*pyxis*.deb /out/
 
               cd /out
               sha256sum *.deb > SHA256SUMS
+              chmod -R a+rX /ccache /out
               ls -lh /out
             '
 
       - name: Upload Ubuntu ${{ matrix.ubuntu }} Slurm + Pyxis .deb bundle
         uses: actions/upload-artifact@v4
         with:
-          name: slurm-${{ inputs.slurm_version }}-pyxis-${{ inputs.pyxis_version }}-ubuntu-${{ matrix.ubuntu }}
+          name: slurm-${{ inputs.slurm_version || '26.11.1' }}-pyxis-${{ inputs.pyxis_version || 'v0.24.0' }}-ubuntu-${{ matrix.ubuntu }}
           path: /tmp/out-${{ matrix.ubuntu }}
           retention-days: 14

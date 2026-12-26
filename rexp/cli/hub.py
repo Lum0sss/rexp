@@ -184,7 +184,7 @@ def overview(
 
 @hub_app.command("login")
 def login(
-    url: str = typer.Option(..., "--url", help="Central Hub URL (e.g. http://10.100.100.68:8800)."),
+    url: str = typer.Option(..., "--url", help="Central Hub URL (e.g. http://<HUB_IP>:8800)."),
     username: str = typer.Option(..., "--username"),
     password: str = typer.Option(..., "--password", prompt=True, hide_input=True),
     insecure_tls: bool = typer.Option(False, "--insecure-tls"),
