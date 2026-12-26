@@ -24,14 +24,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare-matrix:
+    name: Resolve Ubuntu Build Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Build JSON matrix from ubuntu_versions input
+        id: set-matrix
+        run: |
+          python3 -c '
+            import json, os
+            allowed = {"22.04", "24.04", "26.04"}
+            raw = [v.strip() for v in os.environ.get("UBUNTU_VERSIONS", "22.04,24.04,26.04").split(",") if v.strip()]
+            picked = [v for v in raw if v in allowed]
+            if not picked:
+              raise SystemExit(f"No valid Ubuntu versions in {raw!r}; allowed={sorted(allowed)}")
+            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"ubuntu": picked}) + "\n")
+          '
+        env:
+          UBUNTU_VERSIONS: ${{ inputs.ubuntu_versions }}
+
   build-deb:
     name: Build Slurm ${{ inputs.slurm_version }} + Pyxis ${{ inputs.pyxis_version }} (Ubuntu ${{ matrix.ubuntu }})
-    if: contains(inputs.ubuntu_versions, matrix.ubuntu)
+    needs: [prepare-matrix]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
-      matrix:
-        ubuntu: ["22.04", "24.04", "26.04"]
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     steps:
       - name: Cache upstream source tarballs
         id: src-cache
