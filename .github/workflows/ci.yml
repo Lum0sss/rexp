@@ -654,6 +654,14 @@ jobs:
             rexp/preempt/c/librexp_gpu_gate.c \
             -o dist-release/librexp_gpu_gate-linux-x86_64.so \
             -ldl -lpthread
+          python - <<'PY'
+          import pathlib, re
+          data = pathlib.Path("dist-release/librexp_gpu_gate-linux-x86_64.so").read_bytes()
+          vers = sorted({tuple(int(x) for x in m.decode().split("_")[1].split(".")) for m in re.findall(rb"GLIBC_[0-9.]+", data)})
+          print("librexp_gpu_gate.so GLIBC symbols:", [".".join(map(str, v)) for v in vers])
+          too_new = [v for v in vers if v > (2, 34)]
+          assert not too_new, f"librexp_gpu_gate.so requires GLIBC > 2.34 (breaks Ubuntu 22.04): {too_new}"
+          PY
           (cd dist-release && sha256sum librexp_gpu_gate-linux-x86_64.so > librexp_gpu_gate-linux-x86_64.so.sha256)
           python - <<'PY'
           import glob

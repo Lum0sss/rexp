@@ -307,7 +307,7 @@ function OwnerBlock({ role, v, preemption }: { role: GpuRole; v: GpuView; preemp
           {returning ? "正在归还 · 冻结借卡任务 " : "借卡运行 · "}
           <span className="font-medium text-ink">{borrow.borrower}</span>
           {borrow.borrowerId && borrow.borrowerId !== borrow.borrower ? (
-            <span className="font-mono text-ink-3"> {borrow.borrowerId}</span>
+            <span className="whitespace-nowrap font-mono text-ink-3"> {borrow.borrowerId}</span>
           ) : null}
           <span className="block text-ink-3">
             {borrow.ownerJobId ? (

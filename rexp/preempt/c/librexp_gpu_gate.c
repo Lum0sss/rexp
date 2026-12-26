@@ -237,6 +237,25 @@ static long monotonic_ms(void) {
     return (long)(ts.tv_sec * 1000L + ts.tv_nsec / 1000000L);
 }
 
+static int rexp_parse_positive_long(const char *s, long *out) {
+    if (!s || s[0] == '\0' || !out) {
+        return 0;
+    }
+    long val = 0;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        int d = *p - '0';
+        if (val > (600000L - d) / 10L) {
+            return 0;
+        }
+        val = val * 10L + d;
+    }
+    *out = val;
+    return 1;
+}
+
 static void rexp_gate_init_impl(void) {
     pthread_once(&g_atfork_once, init_atfork_once);
 
@@ -247,9 +266,8 @@ static void rexp_gate_init_impl(void) {
 
     const char *timeout_env = getenv("REXP_GATE_TIMEOUT_MS");
     if (timeout_env && timeout_env[0] != '\0') {
-        char *endptr = NULL;
-        long val = strtol(timeout_env, &endptr, 10);
-        if (endptr && *endptr == '\0' && val >= 100L && val <= 600000L) {
+        long val = 0;
+        if (rexp_parse_positive_long(timeout_env, &val) && val >= 100L && val <= 600000L) {
             g_rexp_timeout_ms = val;
         }
     }

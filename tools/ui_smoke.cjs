@@ -331,6 +331,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     await peekCell.hover();
     const peekBorrow = page.locator('[data-testid="gpu-peek"] [data-testid="peek-borrow"]');
     const peekShown = await peekBorrow.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    if (peekShown) await page.waitForTimeout(450);
     const peekText = peekShown ? (await peekBorrow.innerText()).replace(/\s+/g, " ") : "";
     const fb = firstBorrowed || {};
     check(
@@ -353,7 +354,9 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   if (firstBorrowed) {
     await page.locator(`[data-testid="node-card"][data-node-id="${firstBorrowed.node}"] header button`).first().click();
     await page.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
+    await page.waitForTimeout(700);
     const row = page.locator(`[data-testid="drawer-gpu-list"] li[data-gpu-index="${firstBorrowed.index}"]`);
+    await row.scrollIntoViewIfNeeded().catch(() => {});
     const drawerBorrow = row.locator('[data-testid="drawer-borrow"]');
     const dbShown = await drawerBorrow.waitFor({ timeout: 5_000 }).then(() => true, () => false);
     const dbText = dbShown ? (await drawerBorrow.innerText()).replace(/\s+/g, " ") : "";
@@ -367,9 +370,13 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     );
     const adminDrawer = (await page.locator('[data-testid="drawer-gpu-list"]').getByText("只读", { exact: true }).count()) === 0;
     if (adminDrawer && firstBorrowed.state !== "RECLAIMING") {
-      check((await row.locator('[data-testid="drawer-reclaim-button"]').count()) === 1, "admin sees 手动归还 on the borrowed GPU row");
+      const reclaimBtn = row.locator('[data-testid="drawer-reclaim-button"]');
+      check((await reclaimBtn.count()) === 1, "admin sees 手动归还 on the borrowed GPU row");
+      await reclaimBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await insideViewport(page, `[data-testid="drawer-gpu-list"] li[data-gpu-index="${firstBorrowed.index}"] [data-testid="drawer-reclaim-button"]`, 1440, "desktop borrow drawer 手动归还");
     }
     check((await page.locator('[data-testid="drawer-reclaim-button"]').count()) <= preempt.borrowed.length, "手动归还 only on borrowed GPU rows");
+    await page.waitForTimeout(200);
     await zeroIdleGpu(page, "desktop borrow drawer");
     await shot(page, "desktop-drawer-borrow.png");
     await page.keyboard.press("Escape");
@@ -614,6 +621,13 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     await noTruncatedRadios(page, g);
   }
   await page.mouse.move(5, 5);
+  // Dismiss transient submit/cancel toasts before capturing clean full-page desktop-jobs & desktop-cloud shots.
+  const toastClose = page.locator('[role="status"] button, [aria-label="关闭通知"]');
+  for (let i = 0; i < 4; i++) {
+    if ((await toastClose.count()) === 0) break;
+    await toastClose.first().click().catch(() => {});
+    await page.waitForTimeout(150);
+  }
   await toTop(page);
   await shot(page, "desktop-jobs.png", true);
 
@@ -698,6 +712,27 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await m.keyboard.press("Escape");
   await m.waitForTimeout(500);
   await scrollUnlocked(m, "mobile drawer closed");
+
+  // Mobile borrow drawer on the flagship host showing borrow details + admin 手动归还 at 390px.
+  if (firstBorrowed) {
+    await m.locator(`[data-testid="node-card"][data-node-id="${firstBorrowed.node}"] header button`).first().click();
+    await m.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
+    await m.waitForTimeout(700);
+    const mRow = m.locator(`[data-testid="drawer-gpu-list"] li[data-gpu-index="${firstBorrowed.index}"]`);
+    await mRow.scrollIntoViewIfNeeded().catch(() => {});
+    check((await mRow.locator('[data-testid="drawer-borrow"]').count()) === 1, "mobile drawer shows borrow summary");
+    const mReclaim = mRow.locator('[data-testid="drawer-reclaim-button"]');
+    if ((await mReclaim.count()) === 1) {
+      await mReclaim.scrollIntoViewIfNeeded().catch(() => {});
+      await insideViewport(m, `[data-testid="drawer-gpu-list"] li[data-gpu-index="${firstBorrowed.index}"] [data-testid="drawer-reclaim-button"]`, 390, "mobile borrow drawer 手动归还");
+    }
+    await noHorizontalOverflow(m, "mobile borrow drawer");
+    await zeroIdleGpu(m, "mobile borrow drawer");
+    await shot(m, "mobile-drawer-borrow-390.png");
+    await m.keyboard.press("Escape");
+    await m.waitForTimeout(500);
+    await scrollUnlocked(m, "mobile borrow drawer closed");
+  }
 
   await nav(m, 1);
   await m.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
