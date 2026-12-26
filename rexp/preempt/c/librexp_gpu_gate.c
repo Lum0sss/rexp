@@ -127,6 +127,31 @@ static dlsym_fn_t g_real_dlsym = NULL;
 static cu_get_proc_addr_v1_fn g_real_cuGetProcAddress = NULL;
 static cu_get_proc_addr_v2_fn g_real_cuGetProcAddress_v2 = NULL;
 
+#define REXP_MAX_DL_HANDLES 8
+static void *g_dl_handles[REXP_MAX_DL_HANDLES];
+
+static void rexp_remember_dl_handle(void *handle) {
+    if (!handle || handle == RTLD_DEFAULT || handle == RTLD_NEXT) {
+        return;
+    }
+    for (int i = 0; i < REXP_MAX_DL_HANDLES; ++i) {
+        void *cur = __atomic_load_n(&g_dl_handles[i], __ATOMIC_ACQUIRE);
+        if (cur == handle) {
+            return;
+        }
+        if (cur == NULL) {
+            void *expected = NULL;
+            if (__atomic_compare_exchange_n(
+                    &g_dl_handles[i], &expected, handle, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                return;
+            }
+            if (expected == handle) {
+                return;
+            }
+        }
+    }
+}
+
 static __thread int tls_in_dlsym = 0;
 
 /* Forward declarations of direct PLT exports & hooks. */
@@ -822,6 +847,17 @@ static void *resolve_next_sym(const char *name) {
     if (fn && !is_self_pointer(fn)) {
         return fn;
     }
+    /* Search RTLD_LOCAL driver/NCCL handles previously seen via dlsym(). */
+    for (int i = 0; i < REXP_MAX_DL_HANDLES; ++i) {
+        void *dh = __atomic_load_n(&g_dl_handles[i], __ATOMIC_ACQUIRE);
+        if (!dh) {
+            break;
+        }
+        fn = rdlsym(dh, name);
+        if (fn && !is_self_pointer(fn)) {
+            return fn;
+        }
+    }
     /* Fallback for RTLD_LOCAL-loaded libcuda.so.1 (invisible to RTLD_NEXT). */
     void *h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (h) {
@@ -900,23 +936,27 @@ void *dlsym(void *handle, const char *symbol) {
     }
 
     if (strcmp(sym, "cuGetProcAddress_v2") == 0) {
+        rexp_remember_dl_handle(handle);
         __atomic_store_n(&g_real_cuGetProcAddress_v2, (cu_get_proc_addr_v2_fn)(uintptr_t)res, __ATOMIC_RELEASE);
         tls_in_dlsym = 0;
         return (void *)(uintptr_t)cuGetProcAddress_v2;
     }
     if (strcmp(sym, "cuGetProcAddress") == 0) {
+        rexp_remember_dl_handle(handle);
         __atomic_store_n(&g_real_cuGetProcAddress, (cu_get_proc_addr_v1_fn)(uintptr_t)res, __ATOMIC_RELEASE);
         tls_in_dlsym = 0;
         return (void *)(uintptr_t)cuGetProcAddress;
     }
 
     if (rexp_unsup_flag_for_sym(sym) != NULL) {
+        rexp_remember_dl_handle(handle);
         void *wrapped = rexp_wrap_unsup_ptr(sym, res);
         tls_in_dlsym = 0;
         return wrapped;
     }
 
     if (rexp_should_wrap_cuda_sym(sym)) {
+        rexp_remember_dl_handle(handle);
         void *wrapped = rexp_wrap_ptr(sym, res);
         tls_in_dlsym = 0;
         return wrapped;
