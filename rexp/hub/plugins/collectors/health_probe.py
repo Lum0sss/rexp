@@ -83,8 +83,9 @@ def parse_gpu_health_output(
 
         is_excluded = idx in excluded_set
         excl_reason = excl_reasons.get(str(idx), "hardware_fault") if is_excluded else None
-        if is_excluded and c[3]:
-            excluded_buses.add(c[3])
+        bus_upper = c[3].upper()
+        if is_excluded and bus_upper:
+            excluded_buses.add(bus_upper)
 
         is_idle_power_saving = (pstate == "P8") or (
             util is not None and util <= 5 and power_w is not None and power_w <= 25
@@ -172,7 +173,7 @@ def parse_gpu_health_output(
         line = raw.strip()
         hdr = re.match(r"^GPU\s+(\S+)", line)
         if hdr:
-            cur_gpu = hdr.group(1)
+            cur_gpu = hdr.group(1).upper()
             continue
 
         ecc_cur = re.match(r"^Current\s*:\s*(Enabled|Disabled)", line, re.IGNORECASE)
@@ -201,7 +202,7 @@ def parse_gpu_health_output(
             findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"显存不可纠正 ECC {dram_uncorr.group(1)}"})
 
     for g in gpus:
-        bus = g.get("pciBusId")
+        bus = str(g.get("pciBusId") or "").upper()
         if bus in ecc_by_bus:
             g["eccMode"] = ecc_by_bus[bus]
 
@@ -242,12 +243,37 @@ class HealthProbeCollector:
         csv_cmd = f"nvidia-smi --query-gpu={HEALTH_CSV_FIELDS} --format=csv,noheader,nounits"
         detail_cmd = "nvidia-smi -q -d ROW_REMAPPER,PAGE_RETIREMENT,ECC"
         csv_res = ssh_runner.exec(ssh, csv_cmd, timeout_s=20.0)
+        if not csv_res.get("ok"):
+            err_msg = (csv_res.get("stderr") or csv_res.get("stdout") or f"exit code {csv_res.get('returncode')}").strip()
+            return {
+                "checkedAt": int(time.time() * 1000),
+                "status": "critical",
+                "gpus": [],
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "gpu": "ALL",
+                        "message": f"GPU 健康采集失败 (rc={csv_res.get('returncode')}): {err_msg}",
+                    }
+                ],
+            }
+
         detail_res = ssh_runner.exec(ssh, detail_cmd, timeout_s=20.0)
-        csv_text = csv_res.get("stdout") or csv_res.get("stderr") or ""
-        detail_text = detail_res.get("stdout") or ""
-        return parse_gpu_health_output(
+        csv_text = csv_res.get("stdout") or ""
+        detail_text = detail_res.get("stdout") or "" if detail_res.get("ok") else ""
+        report = parse_gpu_health_output(
             csv_text,
             detail_text,
             excluded_gpus=node.get("excludedGpus") or [],
             excluded_gpu_reasons=node.get("excludedGpuReasons") or {},
         )
+        if not report["gpus"] and not node.get("noGpu"):
+            report["status"] = "critical"
+            report["findings"].append(
+                {
+                    "severity": "critical",
+                    "gpu": "ALL",
+                    "message": "未采集到任何有效 GPU 数据（nvidia-smi 返回空输出）",
+                }
+            )
+        return report

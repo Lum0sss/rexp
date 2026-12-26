@@ -13,7 +13,11 @@ import threading
 import time
 from typing import Any, Mapping, Sequence
 
-from rexp.hub.kernel.contracts import normalize_node, sanitize_node_for_client
+from rexp.hub.kernel.contracts import (
+    compute_physical_to_slurm_index,
+    normalize_node,
+    sanitize_node_for_client,
+)
 from rexp.hub.kernel.event_bus import EventBus
 
 DEFAULT_STALL_THRESHOLD_MS = 30 * 60 * 1000  # 30 minutes of occupied VRAM at ~0% util
@@ -229,6 +233,31 @@ class TelemetryStore:
         if self.event_bus:
             self.event_bus.emit("telemetry:channel", {"nodeId": node_id, "channel": channel, "status": status_copy})
 
+    def get_node_gpu_mapping(self, node_or_slurm_name: str) -> dict[str, Any]:
+        """Return `{nodeId, excludedGpus, physicalToSlurm, slurmToPhysical}` for a node."""
+        with self._lock:
+            node = self.nodes.get(node_or_slurm_name)
+            if node is None:
+                node = next(
+                    (n for n in self.nodes.values() if n.get("slurmNode") == node_or_slurm_name),
+                    None,
+                )
+            if node is None:
+                return {"nodeId": None, "excludedGpus": [], "physicalToSlurm": {}, "slurmToPhysical": {}}
+            node_id = node["id"]
+            rt = self.runtime.get(node_id) or {}
+            phys_indices = [int(g["index"]) for g in (rt.get("gpus") or []) if "index" in g]
+            excluded = list(node.get("excludedGpus") or [])
+            explicit = node.get("physicalToSlurmIndex") or {}
+            phys_to_slurm = compute_physical_to_slurm_index(phys_indices, excluded, explicit)
+            slurm_to_phys = {s: p for p, s in phys_to_slurm.items()}
+            return {
+                "nodeId": node_id,
+                "excludedGpus": excluded,
+                "physicalToSlurm": phys_to_slurm,
+                "slurmToPhysical": slurm_to_phys,
+            }
+
     def _redecorate_gpus_locked(self, node_id: str, *, now_ms: int | None = None) -> None:
         node = self.nodes.get(node_id)
         rt = self.runtime.get(node_id)
@@ -237,20 +266,42 @@ class TelemetryStore:
         now = now_ms if now_ms is not None else _now_ms()
         excluded_set = set(node.get("excludedGpus") or [])
         excluded_reasons = node.get("excludedGpuReasons") or {}
-        drained_by_idx: dict[int, dict[str, Any]] = {}
+        raw_gpus = rt.get("gpus") or []
+        phys_indices = [int(g["index"]) for g in raw_gpus if "index" in g]
+        phys_to_slurm = compute_physical_to_slurm_index(
+            phys_indices,
+            excluded_set,
+            node.get("physicalToSlurmIndex") or {},
+        )
+
+        drained_by_uuid: dict[str, dict[str, Any]] = {}
+        drained_by_slurm_idx: dict[int, dict[str, Any]] = {}
         for item in rt.get("drainedGpus") or []:
+            item_uuid = str(item.get("uuid") or "").strip()
+            if item_uuid:
+                drained_by_uuid[item_uuid] = dict(item)
             try:
-                drained_by_idx[int(item["index"])] = dict(item)
+                drained_by_slurm_idx[int(item["index"])] = dict(item)
             except (KeyError, TypeError, ValueError):
                 continue
         owners_by_idx = rt.get("gpuOwners") or {}
 
         decorated: list[dict[str, Any]] = []
-        for g in rt.get("gpus") or []:
+        for g in raw_gpus:
             idx = int(g["index"])
             is_excluded = idx in excluded_set
             excl_reason = excluded_reasons.get(str(idx), "hardware_fault") if is_excluded else None
-            drain_info = drained_by_idx.get(idx)
+            slurm_idx: int | None = None if is_excluded else phys_to_slurm.get(idx)
+
+            # Match drained_tres strictly by GPU UUID first, then by mapped Slurm GRES index!
+            drain_info = None
+            if not is_excluded:
+                gpu_uuid = str(g.get("uuid") or "").strip()
+                if gpu_uuid and gpu_uuid in drained_by_uuid:
+                    drain_info = drained_by_uuid[gpu_uuid]
+                elif slurm_idx is not None and slurm_idx in drained_by_slurm_idx:
+                    drain_info = drained_by_slurm_idx[slurm_idx]
+
             owner_info = owners_by_idx.get(str(idx)) or g.get("owner")
             stalled_since = self.stall_tracker.get((node_id, idx))
             is_stalled = bool(stalled_since is not None and (now - stalled_since) >= self.stall_threshold_ms)
@@ -259,6 +310,7 @@ class TelemetryStore:
             decorated.append(
                 {
                     **g,
+                    "slurmIndex": slurm_idx,
                     "excluded": is_excluded,
                     "excludedReason": excl_reason,
                     "drained": bool(drain_info),
@@ -621,6 +673,29 @@ class TelemetryStore:
                 (plugin_id, key, json.dumps(value), _now_ms()),
             )
             self._conn.commit()
+
+    def save_job_report(self, job_id: str, report: Mapping[str, Any]) -> dict[str, Any]:
+        payload = {**dict(report), "updatedAt": _now_ms()}
+        self.set_plugin_kv("job_reports", str(job_id), payload)
+        if self.event_bus:
+            self.event_bus.emit("slurm:update", {"jobId": str(job_id), "report": payload})
+        return payload
+
+    def get_job_reports(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value_json FROM plugin_kv WHERE plugin_id = ?",
+                ("job_reports",),
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                val = json.loads(r["value_json"]) if r["value_json"] else None
+                if isinstance(val, dict):
+                    out[str(r["key"])] = val
+            except Exception:
+                continue
+        return out
 
     def set_monitoring_state(self, state: Mapping[str, Any]) -> None:
         with self._lock:

@@ -5,8 +5,9 @@ import re
 from typing import Any
 
 from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.ssh_runner import validate_ssh_token
 
-_HOST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 CLOUD_PROVIDER_BLUEPRINTS = [
     {
@@ -83,6 +84,7 @@ class NodesAdminModulePlugin:
                         "slurmNode": h.get("slurmNode", ""),
                         "features": list(h.get("features") or []),
                         "excludedGpus": list(h.get("excludedGpus") or []),
+                        "physicalToSlurmIndex": dict(h.get("physicalToSlurmIndex") or {}),
                         "tags": list(h.get("tags") or []),
                         "note": h.get("note", ""),
                         "enabled": h.get("enabled", True) is not False,
@@ -102,9 +104,28 @@ class NodesAdminModulePlugin:
             local = bool(body.get("local", False))
 
             if not node_id or not _HOST_ID_RE.fullmatch(node_id):
-                raise RouteError(400, "节点 ID 必填，仅允许字母、数字、点、横线和下划线")
+                raise RouteError(400, "节点 ID 必填，必须以字母或数字开头，仅允许字母、数字、点、横线和下划线")
             if not local and not alias and not host:
                 raise RouteError(400, "SSH alias、host 或 local 至少填写一项")
+
+            gpu_filter = str(body.get("gpuFilter") or "").strip()
+            if gpu_filter:
+                try:
+                    re.compile(gpu_filter)
+                except re.error as exc:
+                    raise RouteError(400, f"gpuFilter 正则表达式非法: {exc}") from exc
+
+            raw_phys_map = body.get("physicalToSlurmIndex")
+            phys_map: dict[str, int] = {}
+            if isinstance(raw_phys_map, dict):
+                for pk, pv in raw_phys_map.items():
+                    try:
+                        p_int, s_int = int(pk), int(pv)
+                    except (TypeError, ValueError) as exc:
+                        raise RouteError(400, f"physicalToSlurmIndex 键值必须为非负整数: {pk}={pv}") from exc
+                    if p_int < 0 or s_int < 0:
+                        raise RouteError(400, "physicalToSlurmIndex 键值必须为非负整数")
+                    phys_map[str(p_int)] = s_int
 
             entry: dict[str, Any] = {
                 "id": node_id,
@@ -113,24 +134,34 @@ class NodesAdminModulePlugin:
                 "zone": str(body.get("zone") or "zone-a").strip() or "zone-a",
                 "os": "windows" if str(body.get("os") or "linux").lower() == "windows" else "linux",
                 "accelerator": str(body.get("accelerator") or "nvidia"),
-                "gpuFilter": str(body.get("gpuFilter") or "").strip(),
+                "gpuFilter": gpu_filter,
                 "slurmNode": str(body.get("slurmNode") or node_id).strip(),
                 "features": [str(f).strip() for f in (body.get("features") or []) if str(f).strip()],
                 "excludedGpus": [int(i) for i in (body.get("excludedGpus") or []) if str(i).isdigit()],
+                "physicalToSlurmIndex": phys_map,
                 "tags": [str(t).strip() for t in (body.get("tags") or []) if str(t).strip()],
                 "note": str(body.get("note") or ""),
                 "enabled": body.get("enabled", True) is not False,
             }
-            if local:
-                entry["local"] = True
-            elif alias:
-                entry["alias"] = alias
-            else:
-                entry["host"] = host
-                entry["port"] = int(body.get("port") or 22)
-                entry["user"] = str(body.get("user") or "root").strip() or "root"
-            if body.get("jumpHost"):
-                entry["jumpHost"] = str(body["jumpHost"]).strip()
+            try:
+                if local:
+                    entry["local"] = True
+                elif alias:
+                    entry["alias"] = validate_ssh_token(alias, "alias")
+                else:
+                    entry["host"] = validate_ssh_token(host, "host")
+                    raw_port = body.get("port", 22)
+                    if isinstance(raw_port, bool):
+                        raise ValueError("port must be an integer")
+                    port_int = int(raw_port if raw_port not in (None, "") else 22)
+                    if not 1 <= port_int <= 65535:
+                        raise ValueError(f"SSH port out of range (1..65535): {port_int}")
+                    entry["port"] = port_int
+                    entry["user"] = validate_ssh_token(str(body.get("user") or "root").strip() or "root", "user")
+                if body.get("jumpHost"):
+                    entry["jumpHost"] = validate_ssh_token(str(body["jumpHost"]).strip(), "jumpHost")
+            except ValueError as exc:
+                raise RouteError(400, str(exc)) from exc
 
             cfg = ctx.registry.get_plugin_config("providers", "static-ssh") or {}
             hosts = [h for h in (cfg.get("hosts") or []) if h.get("id") != node_id]

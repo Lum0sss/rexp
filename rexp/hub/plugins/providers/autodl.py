@@ -135,6 +135,7 @@ class AutoDLProvider:
             return {"configured": False, "provider": self.id, "instances": [], "message": "AutoDL credentials not configured"}
 
         instances: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         if web_tok:
             data = self._call(
                 AUTODL_WWW,
@@ -148,20 +149,25 @@ class AutoDLProvider:
             for r in rows or []:
                 if not isinstance(r, Mapping):
                     continue
+                inst_id = str(r.get("uuid") or r.get("instance_uuid") or "")
+                if not inst_id or inst_id in seen_ids:
+                    continue
+                seen_ids.add(inst_id)
                 host = str(r.get("proxy_host") or r.get("ssh_host") or "")
                 port = int(r.get("ssh_port") or 22)
                 price_milli = float(r.get("payg_price") or 0)
                 instances.append(
                     {
-                        "id": str(r.get("uuid") or r.get("instance_uuid") or ""),
+                        "id": inst_id,
                         "provider": self.id,
                         "tier": "standard",
-                        "name": str(r.get("machine_alias") or r.get("uuid") or ""),
+                        "name": str(r.get("machine_alias") or inst_id),
                         "region": str(r.get("region_name") or r.get("region_sign") or ""),
                         "status": str(r.get("status") or "unknown"),
                         "gpuName": str(r.get("gpu_name") or ""),
                         "gpuCount": int(r.get("req_gpu_amount") or r.get("gpu_count") or 0),
-                        "hourlyPrice": round(price_milli / 1000.0, 3) if price_milli > 100 else round(price_milli, 3),
+                        # AutoDL payg_price is consistently in milli-CNY (yuan * 1000)
+                        "hourlyPrice": round(price_milli / 1000.0, 3),
                         "currency": "CNY",
                         "startMode": str(r.get("start_mode") or ""),
                         "machineId": str(r.get("machine_id") or ""),
@@ -174,7 +180,7 @@ class AutoDLProvider:
                         },
                     }
                 )
-        elif dev_tok:
+        if dev_tok:
             data = self._call(
                 AUTODL_DEV,
                 "/api/v1/dev/instance/pro/list",
@@ -186,12 +192,16 @@ class AutoDLProvider:
             for r in rows or []:
                 if not isinstance(r, Mapping):
                     continue
+                inst_id = str(r.get("instance_uuid") or r.get("uuid") or "")
+                if not inst_id or inst_id in seen_ids:
+                    continue
+                seen_ids.add(inst_id)
                 instances.append(
                     {
-                        "id": str(r.get("instance_uuid") or r.get("uuid") or ""),
+                        "id": inst_id,
                         "provider": self.id,
                         "tier": "pro",
-                        "name": str(r.get("name") or r.get("instance_uuid") or ""),
+                        "name": str(r.get("name") or inst_id),
                         "region": str(r.get("data_center") or ""),
                         "status": str(r.get("status") or "unknown"),
                         "gpuName": str(r.get("gpu_name") or ""),

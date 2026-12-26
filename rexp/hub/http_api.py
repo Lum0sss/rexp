@@ -274,6 +274,7 @@ def make_hub_server(
     sse_coalesce_ms: int = 1500,
     sse_heartbeat_ms: int = 20000,
     stall_threshold_ms: int | None = None,
+    sqlite_path: str | Path | None = None,
     kernel: HubKernel | None = None,
 ):
     store = HubStore(hub_dir)
@@ -282,6 +283,7 @@ def make_hub_server(
         kwargs["admin_ttl_seconds"] = admin_ttl_seconds
     service = HubService(store, **kwargs)
     app = HubApi(service)
+    default_telemetry_db = sqlite_path if sqlite_path is not None else (Path(hub_dir) / "telemetry.db")
     hub_kernel = kernel or create_hub_kernel(
         config_path=config_path,
         config_dict=kernel_config,
@@ -289,10 +291,13 @@ def make_hub_server(
         mock_mode=mock_mode,
         monitoring_mode=monitoring_mode,
         standby_grace_s=standby_grace_s,
+        sqlite_path=default_telemetry_db,
         coalesce_ms=sse_coalesce_ms,
         heartbeat_ms=sse_heartbeat_ms,
         stall_threshold_ms=stall_threshold_ms,
     )
+    sse_sock_lock = threading.Lock()
+    active_sse_sockets: set[socket.socket] = set()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "REXP-Hub/2"
@@ -329,16 +334,23 @@ def make_hub_server(
                 self.send_header(hdr_k, hdr_v)
             self.end_headers()
             self.close_connection = True
+            # Finite write timeout prevents slow/stalled clients from pinning server threads forever
             try:
-                self.connection.settimeout(None)
+                self.connection.settimeout(15.0)
             except OSError:
                 pass
+            with sse_sock_lock:
+                active_sse_sockets.add(self.connection)
             client = hub_kernel.sse_hub.subscribe()
             heartbeat_s = hub_kernel.sse_hub.heartbeat_s
             poll_s = min(0.2, heartbeat_s)
             last_sent = time.monotonic()
+            is_tls = isinstance(self.connection, ssl.SSLSocket)
 
             def _peer_closed() -> bool:
+                # SSLSocket does not support MSG_PEEK reliably (raises ValueError on some Python/OpenSSL builds)
+                if is_tls:
+                    return False
                 try:
                     rlist, _, xlist = select.select([self.connection], [], [self.connection], 0)
                     if xlist:
@@ -367,9 +379,11 @@ def make_hub_server(
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
                         last_sent = time.monotonic()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
                 pass
             finally:
+                with sse_sock_lock:
+                    active_sse_sockets.discard(self.connection)
                 hub_kernel.sse_hub.unsubscribe(client)
 
         def _read_json_body(self, clean_path: str) -> dict:
@@ -498,6 +512,18 @@ def make_hub_server(
                 hub_kernel.stop()
             except Exception:
                 pass
+            with sse_sock_lock:
+                open_socks = list(active_sse_sockets)
+                active_sse_sockets.clear()
+            for sock in open_socks:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             try:
                 service.stop_poller()
             except Exception:

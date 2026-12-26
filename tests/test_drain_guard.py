@@ -141,6 +141,44 @@ class TestDrainGuard(unittest.TestCase):
         self.assertEqual(res["skipped"][0]["gpuIndex"], 0)
         self.assertEqual(res["skipped"][0]["reason"], "hardware_fault_static_exclusion")
 
+    def test_auto_compressed_mapping_and_multinode_job_per_node_gpu_isolation(self):
+        """Auto-compression works without explicit map, and multi-node jobs never leak GPU indices across nodes."""
+        sched = _RecordingScheduler()
+        guard = SingleGpuDrainGuard(sched, hardware_fault_gpus={"node-02": [0]})
+        slurm_nodes = [
+            {"name": "node-01", "allocatedGpuIndices": [], "drainedGpus": []},
+            {"name": "node-02", "allocatedGpuIndices": [], "drainedGpus": []},
+        ]
+        # Multi-node job uses GPU [0] on node-01 and GPU [2] on node-02 (compressed hostlist!)
+        slurm_jobs = [
+            {
+                "jobId": "501",
+                "name": "ddp-multi",
+                "user": "bob",
+                "state": "running",
+                "nodes": "node-[01-02]",
+                "allocatedGpuIndices": [0, 2],
+                "allocatedGpuIndicesByNode": {"node-01": [0], "node-02": [2]},
+            }
+        ]
+        # On node-01: GPU 0 is Slurm-owned; GPU 2 has an EXTERNAL process (must be drained, NOT misattributed to job 501!)
+        gpus_n1 = [
+            {"index": 0, "util": 90, "memUsedMiB": 20000, "processes": [{"pid": 100, "user": "bob", "name": "python"}]},
+            {"index": 2, "util": 85, "memUsedMiB": 18000, "processes": [{"pid": 200, "user": "carol", "name": "python"}]},
+        ]
+        res1 = guard.reconcile_node("node-01", gpus=gpus_n1, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs)
+        self.assertEqual(res1["gpuOwners"]["0"]["source"], "slurm")
+        self.assertEqual(sched.drained, [("node-01", 2, "external_process:carol_pid200")])
+
+        # On node-02: physical GPU 0 is hardware_fault -> auto-compressed physical GPU 1 maps to Slurm IDX 0!
+        gpus_n2 = [
+            {"index": 0, "util": 0, "memUsedMiB": 0, "processes": [], "excluded": True},
+            {"index": 1, "util": 80, "memUsedMiB": 15000, "processes": [{"pid": 300, "user": "dave", "name": "python"}]},
+        ]
+        sched.drained.clear()
+        guard.reconcile_node("node-02", gpus=gpus_n2, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs)
+        self.assertEqual(sched.drained, [("node-02", 0, "external_process:dave_pid300")])
+
 
 if __name__ == "__main__":
     unittest.main()

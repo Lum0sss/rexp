@@ -88,6 +88,7 @@ class MockProvider:
                 "features": ["fp16", "bf16", "fp8", "vram32g", "rtx4080s", "zone-a"],
                 "excludedGpus": [0],
                 "excludedGpuReasons": {"0": "hardware_fault"},
+                "physicalToSlurmIndex": {"1": 0},
                 "tags": ["Mock", "Zone-A", "4080S", "FaultExcluded"],
                 "capabilities": self.capabilities,
             },
@@ -243,10 +244,11 @@ class MockProvider:
             {"usedCores": 6.4, "cores": 32, "memUsedBytes": 92 * 1024**3, "memTotalBytes": 503 * 1024**3, "load1": "5.20", "isContainer": False},
             now_ms=now,
         )
+        # In Slurm gres.conf, physical GPU 0 (broken V100) is excluded so physical GPU 1 (4080S) is Slurm IDX 0
         ctx.store.update_slurm_node_state(
             "node-kss",
             slurm_state=["IDLE", "DEGRADED"],
-            drained_gpus=[{"index": 1, "tresName": "gres/gpu:rtx4080s", "gpuType": "rtx4080s", "reason": "external_process:researcher_pid13138"}],
+            drained_gpus=[{"index": 0, "tresName": "gres/gpu:rtx4080s", "gpuType": "rtx4080s", "reason": "external_process:researcher_pid13138"}],
             gpu_owners={"1": {"source": "external", "user": "researcher", "pids": [13138], "processName": "python3"}},
         )
 

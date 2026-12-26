@@ -185,7 +185,31 @@ _SLURM_REASON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@ -]{0,119}$")
 _SLURM_SIGNAL_RE = re.compile(r"^(?:[BR]:)?(?:SIG)?[A-Z0-9]{1,12}@\d{1,6}$")
 _SAFE_WORKDIR_RE = re.compile(r"^/[A-Za-z0-9_./+-]{1,256}$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+})
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
+_SECRET_KEY_TOKENS: frozenset[str] = frozenset({
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "private_key",
+    "apikey",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "sk",
+    "ak",
+})
+_KEY_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 
 VALID_JOB_KINDS = ("command", "interactive", "experiment")
 
@@ -354,6 +378,8 @@ class SubmitJobSpec:
 
         self.time_limit = validate_time_limit(self.time_limit)
         self.enforce_nvlink = bool(self.enforce_nvlink)
+        if self.enforce_nvlink and "nvlink" in self.exclude_features:
+            raise ValueError("Cannot both enforce_nvlink=True and exclude feature 'nvlink'")
         self.workdir = validate_workdir(self.workdir)
         self.signal_before_end = validate_signal(self.signal_before_end)
 
@@ -374,9 +400,11 @@ class SubmitJobSpec:
             key = str(k).strip()
             if not _SAFE_ENV_KEY_RE.fullmatch(key):
                 raise ValueError(f"Invalid environment variable name: {k!r}")
+            if key.upper() in _FORBIDDEN_ENV_KEYS:
+                raise ValueError(f"Forbidden environment variable name: {key!r}")
             val_str = str(v)
-            if "\x00" in val_str or "\n" in val_str or "\r" in val_str:
-                raise ValueError(f"Invalid environment value for {key!r}")
+            if "\x00" in val_str or "\n" in val_str or "\r" in val_str or "," in val_str:
+                raise ValueError(f"Invalid environment value for {key!r} (commas and control characters are forbidden)")
             clean_env[key] = val_str
         self.extra_env = clean_env
         return self
@@ -521,6 +549,61 @@ def _normalize_excluded_gpus(raw_list: Any) -> list[int]:
     return out
 
 
+def _normalize_physical_to_slurm_map(raw_map: Any, excluded_gpus: Sequence[int]) -> dict[str, int]:
+    if not isinstance(raw_map, Mapping):
+        return {}
+    excluded_set = set(excluded_gpus)
+    out: dict[str, int] = {}
+    for k, v in raw_map.items():
+        try:
+            phys = int(k)
+            slurm_idx = int(v)
+        except (TypeError, ValueError):
+            continue
+        if phys < 0 or slurm_idx < 0 or phys in excluded_set:
+            continue
+        out[str(phys)] = slurm_idx
+    return out
+
+
+def compute_physical_to_slurm_index(
+    physical_indices: Sequence[int],
+    excluded_gpus: Sequence[int] = (),
+    explicit_map: Mapping[Any, Any] | None = None,
+) -> dict[int, int]:
+    """Compute physical GPU index -> Slurm GRES index mapping.
+
+    Uses explicit mapping when provided; otherwise compresses non-excluded physical
+    indices in ascending order to `0..N-1` (e.g. physical `[0, 1]` with
+    `excluded=[0]` maps physical `1 -> slurm 0`).
+    """
+    excluded_set = {int(i) for i in excluded_gpus if int(i) >= 0}
+    if explicit_map:
+        resolved: dict[int, int] = {}
+        for k, v in explicit_map.items():
+            try:
+                p, s = int(k), int(v)
+            except (TypeError, ValueError):
+                continue
+            if p >= 0 and s >= 0 and p not in excluded_set:
+                resolved[p] = s
+        if resolved:
+            return resolved
+
+    usable = sorted({int(i) for i in physical_indices if int(i) >= 0 and int(i) not in excluded_set})
+    if not excluded_set:
+        return {phys: phys for phys in usable}
+    return {phys: slurm_idx for slurm_idx, phys in enumerate(usable)}
+
+
+def _is_secret_key_name(key: str) -> bool:
+    low = str(key).strip().lower()
+    if low in _SECRET_KEY_TOKENS:
+        return True
+    tokens = {tok.lower() for tok in _KEY_WORD_RE.findall(str(key))}
+    return bool(tokens & _SECRET_KEY_TOKENS)
+
+
 def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize a NodeDescriptor registered by any ProviderPlugin."""
     node_id = str(raw.get("id") or "").strip()
@@ -534,6 +617,10 @@ def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
     excluded_reasons = {str(k): str(v) for k, v in raw_reasons.items()} if isinstance(raw_reasons, Mapping) else {}
     for idx in excluded_gpus:
         excluded_reasons.setdefault(str(idx), "hardware_fault")
+    phys_to_slurm = _normalize_physical_to_slurm_map(
+        raw.get("physicalToSlurmIndex") or raw.get("physical_to_slurm_index"),
+        excluded_gpus,
+    )
 
     features_raw = raw.get("features") or []
     features = [str(f).strip() for f in features_raw if str(f).strip()]
@@ -579,6 +666,7 @@ def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
         "slurmNode": str(raw.get("slurmNode") or raw.get("slurm_node") or "") or None,
         "excludedGpus": excluded_gpus,
         "excludedGpuReasons": excluded_reasons,
+        "physicalToSlurmIndex": phys_to_slurm,
         "capabilities": normalize_capabilities(raw.get("capabilities")),
         "meta": dict(raw.get("meta") or {}) if isinstance(raw.get("meta"), Mapping) else {},
     }
@@ -613,13 +701,12 @@ def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
 
     result = dict(node)
     result["ssh"] = ssh_out
-    # Scrub any accidental secret-like keys in meta
     raw_meta = node.get("meta")
     if isinstance(raw_meta, Mapping):
         clean_meta = {
             k: v
             for k, v in raw_meta.items()
-            if not any(tok in str(k).lower() for tok in ("password", "secret", "token", "private_key", "sk"))
+            if not _is_secret_key_name(str(k))
         }
         result["meta"] = clean_meta
     return result

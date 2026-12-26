@@ -7,9 +7,12 @@ standby / shutdown.
 """
 from __future__ import annotations
 
+from collections import deque
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -17,6 +20,24 @@ import time
 from typing import Any, Callable, Mapping
 
 _GIT_SSH_WIN = r"C:\Program Files\Git\usr\bin\ssh.exe"
+_SSH_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/,+-]{0,127}$")
+
+
+def validate_ssh_token(value: Any, label: str) -> str:
+    """Reject leading `-`, whitespace, and control chars to block SSH option injection."""
+    text = str(value or "").strip()
+    if not text or text.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+        raise ValueError(f"Invalid SSH {label}: {value!r}")
+    if not _SSH_TOKEN_RE.fullmatch(text):
+        raise ValueError(f"Invalid SSH {label}: {value!r}")
+    return text
+
+
+def validate_ssh_path(value: Any, label: str) -> str:
+    text = str(value or "").strip()
+    if not text or text.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"Invalid SSH {label}: {value!r}")
+    return text
 
 
 def detect_ssh_binary(configured: str | None = None) -> str:
@@ -83,7 +104,7 @@ class SshRunner:
             return len(alive)
 
     def build_ssh_argv(self, target: Mapping[str, Any], remote_command: str) -> list[str]:
-        """Build a safe argv list for `ssh` (never `shell=True`)."""
+        """Build a safe argv list for `ssh` (`shell=False`, option-injection hardened)."""
         args = [
             self.binary,
             "-o", "BatchMode=yes",
@@ -93,25 +114,29 @@ class SshRunner:
             "-o", f"ServerAliveCountMax={self.server_alive_count_max}",
         ]
         if target.get("configFile"):
-            args.extend(["-F", str(target["configFile"])])
+            args.extend(["-F", validate_ssh_path(target["configFile"], "configFile")])
         if target.get("keyFile"):
-            args.extend(["-i", str(target["keyFile"])])
+            args.extend(["-i", validate_ssh_path(target["keyFile"], "keyFile")])
         if target.get("jumpHost"):
-            args.extend(["-J", str(target["jumpHost"])])
+            args.extend(["-J", validate_ssh_token(target["jumpHost"], "jumpHost")])
 
         if target.get("alias"):
-            args.append(str(target["alias"]))
+            destination = validate_ssh_token(target["alias"], "alias")
         else:
-            port = int(target.get("port") or 22)
+            raw_port = target.get("port", 22)
+            if isinstance(raw_port, bool):
+                raise ValueError(f"Invalid SSH port: {raw_port!r}")
+            port = int(raw_port if raw_port is not None else 22)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"SSH port out of range (1..65535): {port}")
             if port != 22:
                 args.extend(["-p", str(port)])
-            user = str(target.get("user") or "root")
-            host = str(target.get("host") or "")
-            if not host:
-                raise ValueError("SSH target requires either `alias`, `host`, or `local=True`")
-            args.append(f"{user}@{host}")
+            user = validate_ssh_token(target.get("user") or "root", "user")
+            host = validate_ssh_token(target.get("host"), "host")
+            destination = f"{user}@{host}"
 
-        args.append(remote_command)
+        # Explicit `--` prevents any target string from being interpreted as an ssh flag
+        args.extend(["--", destination, remote_command])
         return args
 
     def _build_command_argv(self, target: Mapping[str, Any], remote_command: str) -> list[str]:
@@ -193,18 +218,21 @@ class SshRunner:
                     on_state("connecting" if attempt == 1 else "reconnecting", {"attempt": attempt})
                 try:
                     argv = self._build_command_argv(target, remote_command)
-                    proc = subprocess.Popen(
-                        argv,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        bufsize=1,
-                        shell=False,
-                        creationflags=creationflags,
-                    )
+                    popen_kwargs: dict[str, Any] = {
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.PIPE,
+                        "text": True,
+                        "encoding": "utf-8",
+                        "errors": "replace",
+                        "bufsize": 1,
+                        "shell": False,
+                    }
+                    if sys.platform == "win32":
+                        popen_kwargs["creationflags"] = creationflags
+                    else:
+                        popen_kwargs["start_new_session"] = True
+                    proc = subprocess.Popen(argv, **popen_kwargs)
                 except Exception as exc:
                     if on_error:
                         on_error(str(exc))
@@ -225,6 +253,25 @@ class SshRunner:
 
                 opened_at = time.monotonic()
                 got_line = False
+                stderr_buf: deque[str] = deque(maxlen=64)
+
+                def _drain_stderr(stream_err: Any) -> None:
+                    try:
+                        for err_line in stream_err:
+                            stderr_buf.append(err_line.rstrip("\r\n"))
+                    except Exception:
+                        pass
+
+                stderr_thread: threading.Thread | None = None
+                if proc.stderr is not None:
+                    stderr_thread = threading.Thread(
+                        target=_drain_stderr,
+                        args=(proc.stderr,),
+                        name="rexp-ssh-stderr",
+                        daemon=True,
+                    )
+                    stderr_thread.start()
+
                 try:
                     if proc.stdout is not None:
                         for raw_line in proc.stdout:
@@ -242,13 +289,11 @@ class SshRunner:
                                 except Exception:
                                     pass
                 finally:
-                    stderr_tail = ""
-                    try:
-                        if proc.stderr is not None:
-                            stderr_tail = proc.stderr.read().strip()[-300:]
-                    except Exception:
-                        pass
+                    # Terminate child FIRST so stderr pipe reaches EOF without deadlock or stop hang
                     self._terminate_proc(proc)
+                    if stderr_thread is not None:
+                        stderr_thread.join(timeout=1.0)
+                    stderr_tail = "\n".join(stderr_buf).strip()[-300:]
                     with proc_lock:
                         if current_proc[0] is proc:
                             current_proc[0] = None
@@ -283,12 +328,41 @@ class SshRunner:
     def _terminate_proc(self, proc: subprocess.Popen[str]) -> None:
         try:
             if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1.5)
+                if sys.platform == "win32":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3.0,
+                            shell=False,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError, OSError):
+                            proc.kill()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            pass
         except Exception:
             pass
         for stream in (proc.stdout, proc.stderr, proc.stdin):

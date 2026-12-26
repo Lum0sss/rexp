@@ -32,6 +32,124 @@ _GRES_ITEM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MAX_EXPANDED_HOSTS = 1024
+
+
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in expr:
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            token = "".join(buf).strip()
+            if token:
+                parts.append(token)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _expand_single_host_pattern(pattern: str, limit: int = _MAX_EXPANDED_HOSTS) -> list[str]:
+    lb = pattern.find("[")
+    if lb == -1:
+        return [pattern]
+    rb = pattern.find("]", lb + 1)
+    if rb == -1:
+        return [pattern]
+    prefix = pattern[:lb]
+    bracket = pattern[lb + 1 : rb]
+    suffix = pattern[rb + 1 :]
+
+    variants: list[str] = []
+    for item in bracket.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                width = len(lo_s) if (len(lo_s) > 1 and lo_s.startswith("0")) else 0
+                if lo <= hi:
+                    for n in range(lo, min(hi + 1, lo + limit)):
+                        variants.append(str(n).zfill(width) if width else str(n))
+                    continue
+        variants.append(tok)
+
+    out: list[str] = []
+    for v in variants:
+        for tail in _expand_single_host_pattern(suffix, limit=max(1, limit - len(out))):
+            out.append(f"{prefix}{v}{tail}")
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def expand_slurm_hostlist(expr: str | None) -> list[str]:
+    """Expand Slurm compressed hostlist expressions (e.g. `node-[01-02,04],kss,z235`)."""
+    raw = str(expr or "").strip()
+    if not raw or raw.lower() == "none assigned":
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in _split_top_level_commas(raw):
+        for host in _expand_single_host_pattern(token):
+            if host and host not in seen:
+                seen.add(host)
+                out.append(host)
+                if len(out) >= _MAX_EXPANDED_HOSTS:
+                    return out
+    return out
+
+
+def _parse_job_report_payload(comment: Any, extra: Any) -> dict[str, Any] | None:
+    """Extract optional JSON self-reported progress/stage/metrics from Slurm `extra` or `comment`."""
+    candidates: list[Any] = [extra]
+    if isinstance(comment, Mapping):
+        candidates.extend([comment.get("job"), comment.get("administrator"), comment.get("system")])
+    else:
+        candidates.append(comment)
+
+    for cand in candidates:
+        if isinstance(cand, Mapping):
+            parsed = dict(cand)
+        elif isinstance(cand, str):
+            text = cand.strip()
+            if not text.startswith("{"):
+                continue
+            try:
+                loaded = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            parsed = loaded
+        else:
+            continue
+
+        report: dict[str, Any] = {}
+        if "progress" in parsed:
+            report["progress"] = parsed["progress"]
+        if "stage" in parsed:
+            report["stage"] = str(parsed["stage"])
+        if "message" in parsed:
+            report["message"] = str(parsed["message"])
+        if isinstance(parsed.get("metrics"), Mapping):
+            report["metrics"] = dict(parsed["metrics"])
+        if report:
+            return report
+    return None
+
 
 def unwrap_slurm_number(val: Any, *, zero_is_none: bool = False) -> int | float | None:
     """Safely unwrap Slurm 26.11 `{set, infinite, number}` objects and `NO_VAL` sentinels."""
@@ -232,10 +350,29 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             if parsed_tpn["byType"]:
                 req_gpu_type = next(iter(parsed_tpn["byType"].keys()))
 
+        nodes_raw = str(raw.get("nodes") or "")
+        node_list = expand_slurm_hostlist(nodes_raw)
+        raw_gres_detail = [str(gd) for gd in (raw.get("gres_detail") or [])]
+
+        alloc_by_node: dict[str, list[int]] = {}
         alloc_gpu_indices: list[int] = []
-        for gd in raw.get("gres_detail") or []:
-            alloc_gpu_indices.extend(parse_gres_spec(str(gd))["indices"])
-        alloc_gpu_indices = sorted(set(alloc_gpu_indices))
+        if node_list and raw_gres_detail:
+            if len(node_list) == 1:
+                merged_idxs: set[int] = set()
+                for gd in raw_gres_detail:
+                    merged_idxs.update(parse_gres_spec(gd)["indices"])
+                alloc_by_node[node_list[0]] = sorted(merged_idxs)
+                alloc_gpu_indices = sorted(merged_idxs)
+            else:
+                for nname, gd in zip(node_list, raw_gres_detail):
+                    idxs = sorted(set(parse_gres_spec(gd)["indices"]))
+                    alloc_by_node[nname] = idxs
+                    alloc_gpu_indices.extend(idxs)
+                alloc_gpu_indices = sorted(set(alloc_gpu_indices))
+        else:
+            for gd in raw_gres_detail:
+                alloc_gpu_indices.extend(parse_gres_spec(gd)["indices"])
+            alloc_gpu_indices = sorted(set(alloc_gpu_indices))
 
         exit_rc = None
         exit_obj = raw.get("exit_code")
@@ -244,6 +381,9 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 
         features_str = str(raw.get("features") or "").strip()
         features_list = [tok.lstrip("!") for tok in re.split(r"[&|,]", features_str) if tok.strip()] if features_str else []
+        comment_str = str(raw.get("comment") or "")
+        extra_str = str(raw.get("extra") or "")
+        parsed_report = _parse_job_report_payload(comment_str, extra_str)
 
         jobs_out.append(
             {
@@ -257,7 +397,8 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "slurmStates": raw_states,
                 "stateReason": str(raw.get("state_reason") or ""),
                 "stateDescription": str(raw.get("state_description") or ""),
-                "nodes": str(raw.get("nodes") or ""),
+                "nodes": nodes_raw,
+                "nodeList": node_list,
                 "requiredNodes": str(raw.get("required_nodes") or ""),
                 "excludedNodes": str(raw.get("excluded_nodes") or ""),
                 "batchHost": str(raw.get("batch_host") or ""),
@@ -269,6 +410,7 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "gpuCount": alloc_gpus or req_gpus,
                 "gpuType": alloc_gpu_type or req_gpu_type,
                 "allocatedGpuIndices": alloc_gpu_indices,
+                "allocatedGpuIndicesByNode": alloc_by_node,
                 "submitTime": unwrap_slurm_number(raw.get("submit_time"), zero_is_none=True),
                 "eligibleTime": unwrap_slurm_number(raw.get("eligible_time"), zero_is_none=True),
                 "startTime": unwrap_slurm_number(raw.get("start_time"), zero_is_none=True),
@@ -278,6 +420,9 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "workdir": str(raw.get("current_working_directory") or "").replace("\\/", "/"),
                 "stdout": str(raw.get("stdout_expanded") or raw.get("standard_output") or "").replace("\\/", "/"),
                 "stderr": str(raw.get("stderr_expanded") or raw.get("standard_error") or "").replace("\\/", "/"),
+                "comment": comment_str,
+                "extra": extra_str,
+                "report": parsed_report,
                 "exitCode": exit_rc,
             }
         )
@@ -328,6 +473,10 @@ def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         if isinstance(exit_obj, Mapping):
             exit_rc = unwrap_slurm_number(exit_obj.get("return_code"))
 
+        raw_comment = raw.get("comment")
+        extra_str = str(raw.get("extra") or "")
+        parsed_report = _parse_job_report_payload(raw_comment, extra_str)
+
         jobs_out.append(
             {
                 "jobId": str(job_id),
@@ -340,6 +489,7 @@ def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "slurmStates": raw_states,
                 "stateReason": state_reason,
                 "nodes": nodes_str,
+                "nodeList": expand_slurm_hostlist(nodes_str),
                 "features": str(raw.get("constraints") or ""),
                 "cpus": int(req_obj.get("CPUs") or 0),
                 "memoryMb": unwrap_slurm_number(req_obj.get("memory_per_node")),
@@ -353,6 +503,9 @@ def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "elapsedSec": int(unwrap_slurm_number(time_obj.get("elapsed")) or 0),
                 "submitLine": str(raw.get("submit_line") or ""),
                 "workdir": str(raw.get("working_directory") or "").replace("\\/", "/"),
+                "comment": raw_comment if isinstance(raw_comment, dict) else str(raw_comment or ""),
+                "extra": extra_str,
+                "report": parsed_report,
                 "exitCode": exit_rc,
             }
         )

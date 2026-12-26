@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 DEFAULT_MORNAI_BASE = "https://api.mornai.cn"
+_MORNAI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _default_http_json(
@@ -155,11 +158,15 @@ class MornAIProvider:
     def power_action(self, instance_id: str, action: str) -> dict[str, Any]:
         if not self.is_configured():
             return {"configured": False, "ok": False, "provider": self.id, "message": "MornAI credentials not configured"}
+        clean_id = str(instance_id or "").strip()
+        if not _MORNAI_ID_RE.fullmatch(clean_id):
+            raise ValueError(f"Invalid MornAI instance_id: {instance_id!r}")
         act = str(action).strip().lower()
         if act not in ("on", "off", "release"):
             raise ValueError(f"Unsupported MornAI power action: {action!r}")
-        data = self._call(f"/api/v1/instances/{instance_id}/{act}", method="POST", body={})
-        return {"configured": True, "ok": True, "provider": self.id, "instanceId": instance_id, "action": act, "data": data}
+        encoded_id = quote(clean_id, safe="")
+        data = self._call(f"/api/v1/instances/{encoded_id}/{act}", method="POST", body={})
+        return {"configured": True, "ok": True, "provider": self.id, "instanceId": clean_id, "action": act, "data": data}
 
     def start(self, ctx: Any) -> None:
         self._cfg = ctx.get_plugin_config() or {}

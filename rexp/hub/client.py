@@ -376,6 +376,26 @@ class HubClient:
             body={"force": bool(force)},
         )
 
+    def slurm_report_job(
+        self,
+        job_id: str,
+        *,
+        progress: float | None = None,
+        stage: str | None = None,
+        message: str | None = None,
+        metrics: dict | None = None,
+    ) -> dict:
+        body: dict = {}
+        if progress is not None:
+            body["progress"] = progress
+        if stage is not None:
+            body["stage"] = stage
+        if message is not None:
+            body["message"] = message
+        if metrics is not None:
+            body["metrics"] = metrics
+        return self.request("POST", f"/api/plugins/jobs/{job_id}/report", body=body)
+
     def cloud_providers(self) -> dict:
         return self.request("GET", "/api/plugins/cloud/providers")
 

@@ -260,10 +260,182 @@ class TestHubUnifiedApi(unittest.TestCase):
             "slurm_cancel_job",
             "slurm_drain_gpu",
             "slurm_resume_gpu",
+            "slurm_report_job",
             "cloud_instances",
             "cloud_wallet",
         ):
             self.assertIn(expected, tool_names)
+
+        # Persistent telemetry SQLite DB defaults to <hub_dir>/telemetry.db
+        self.assertTrue((self.hub_dir / "telemetry.db").is_file())
+
+    def test_node_kss_physical_to_slurm_mapping_drain_reconcile_and_job_report(self):
+        # Verify node-kss physical GPU 0 (excluded V100) has slurmIndex=None,
+        # and physical GPU 1 (4080S) maps to slurmIndex=0 and shows drained from Slurm IDX:0!
+        code, snap = self._req("GET", "/api/plugins/monitor/snapshot")
+        self.assertEqual(code, 200)
+        kss = next(n for n in snap["nodes"] if n["id"] == "node-kss")
+        g0, g1 = kss["gpus"]
+        self.assertEqual(g0["index"], 0)
+        self.assertIsNone(g0["slurmIndex"])
+        self.assertTrue(g0["excluded"])
+        self.assertFalse(g0["drained"])
+
+        self.assertEqual(g1["index"], 1)
+        self.assertEqual(g1["slurmIndex"], 0)
+        self.assertFalse(g1["excluded"])
+        self.assertTrue(g1["drained"])
+        self.assertIn("external_process:", g1["drainReason"])
+
+        # Attempting to drain statically excluded physical GPU 0 returns 409!
+        code, excl_err = self._req("POST", "/api/plugins/jobs/nodes/node-kss/gpus/0/drain", {"reason": "test"})
+        self.assertEqual(code, 409)
+        self.assertFalse(excl_err["ok"])
+
+        # Draining physical GPU 1 maps transparently to Slurm IDX 0 (and case-insensitive HARDWARE_FAULT: blocks resume!)
+        code, dr = self._req(
+            "POST",
+            "/api/plugins/jobs/nodes/node-kss/gpus/1/drain",
+            {"reason": "HARDWARE_FAULT:ecc_test"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(dr["details"]["physicalIndex"], 1)
+        self.assertEqual(dr["details"]["slurmIndex"], 0)
+
+        code, blocked = self._req("POST", "/api/plugins/jobs/nodes/node-kss/gpus/1/resume", {})
+        self.assertEqual(code, 409)
+        code, forced = self._req("POST", "/api/plugins/jobs/nodes/node-kss/gpus/1/resume", {"force": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(forced["details"]["slurmIndex"], 0)
+
+        # Drain Guard reconcile maps node-kss physical GPU 1 -> Slurm IDX 0 cleanly
+        code, rec = self._req("POST", "/api/plugins/jobs/drain-guard/reconcile", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(rec["ok"])
+
+        # Lightweight job self-report endpoint merges into /api/plugins/jobs/list
+        code, rep = self._req(
+            "POST",
+            "/api/plugins/jobs/101/report",
+            {"progress": 42.5, "stage": "epoch-2", "metrics": {"loss": 0.37}},
+        )
+        self.assertEqual(code, 200)
+        code, jobs_res = self._req("GET", "/api/plugins/jobs/list")
+        self.assertEqual(code, 200)
+        j101 = next(j for j in jobs_res["jobs"] if j["jobId"] == "101")
+        self.assertEqual(j101["report"]["progress"], 42.5)
+        self.assertEqual(j101["report"]["stage"], "epoch-2")
+        self.assertEqual(j101["report"]["metrics"]["loss"], 0.37)
+
+    def test_nodes_admin_input_hardening_and_viewer_write_forbid_under_forward_auth(self):
+        # SSH option injection & invalid regex/port MUST be rejected with HTTP 400
+        for bad_host in (
+            {"id": "-leading-dash", "alias": "ok"},
+            {"id": "good-id", "alias": "-oProxyCommand=evil"},
+            {"id": "good-id", "host": "example.invalid", "port": 99999},
+            {"id": "good-id", "alias": "ok", "gpuFilter": "[unclosed-regex"},
+        ):
+            with self.subTest(bad_host=bad_host):
+                code, res = self._req("POST", "/api/plugins/nodes-admin/hosts", bad_host)
+                self.assertEqual(code, 400)
+                self.assertFalse(res["ok"])
+
+        # Spin up a forward-auth server and verify `viewer` gets 403 on all job write endpoints
+        with tempfile.TemporaryDirectory() as tmp2:
+            srv2 = make_hub_server(
+                str(Path(tmp2) / "hub"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                kernel_config={
+                    "auth": {"strategy": "forward-auth"},
+                    "plugins": {"auth": {"forward-auth": {"enabled": True, "trustProxyHeaders": True}}},
+                },
+            )
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                base2 = f"http://127.0.0.1:{srv2.server_port}"
+
+                def _req2(method, path, body=None, headers=None):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    hdrs = {"Content-Type": "application/json", **(headers or {})}
+                    r = Request(f"{base2}{path}", data=data, headers=hdrs, method=method)
+                    try:
+                        with urlopen(r, timeout=5) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except HTTPError as exc:
+                        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+                viewer_hdrs = {"X-Auth-Request-User": "student1", "X-Auth-Request-Groups": "students"}
+                # Unauthenticated -> 401
+                self.assertEqual(_req2("GET", "/api/plugins/jobs/list")[0], 401)
+                # Viewer can read jobs -> 200
+                self.assertEqual(_req2("GET", "/api/plugins/jobs/list", headers=viewer_hdrs)[0], 200)
+                # Viewer CANNOT submit, interactive, cancel, drain, resume, or report -> 403!
+                self.assertEqual(
+                    _req2("POST", "/api/plugins/jobs/submit", {"name": "j", "command": "echo 1"}, headers=viewer_hdrs)[0],
+                    403,
+                )
+                self.assertEqual(
+                    _req2("POST", "/api/plugins/jobs/interactive", {"name": "j"}, headers=viewer_hdrs)[0],
+                    403,
+                )
+                self.assertEqual(
+                    _req2("POST", "/api/plugins/jobs/101/cancel", {}, headers=viewer_hdrs)[0],
+                    403,
+                )
+                self.assertEqual(
+                    _req2("POST", "/api/plugins/jobs/101/report", {"progress": 10}, headers=viewer_hdrs)[0],
+                    403,
+                )
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                srv2._hub_store.close()
+                t2.join(timeout=3)
+
+    def test_active_sse_socket_unblocks_and_closes_cleanly_on_server_shutdown_and_tls_check(self):
+        import ssl as _ssl
+
+        # Verify server_close() actively unblocks an open SSE connection without hanging
+        with tempfile.TemporaryDirectory() as tmp3:
+            srv3 = make_hub_server(
+                str(Path(tmp3) / "hub"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="on-demand",
+                sse_heartbeat_ms=20000,
+            )
+            t3 = threading.Thread(target=srv3.serve_forever, daemon=True)
+            t3.start()
+            conn = http.client.HTTPConnection("127.0.0.1", srv3.server_port, timeout=5)
+            conn.request("GET", "/api/stream")
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            # Read one line to confirm stream is live
+            line = resp.readline()
+            self.assertTrue(line)
+
+            t0 = time.monotonic()
+            srv3.shutdown()
+            srv3.server_close()
+            srv3._hub_store.close()
+            t3.join(timeout=3)
+            elapsed = time.monotonic() - t0
+            resp.close()
+            conn.close()
+            self.assertLess(elapsed, 3.0)
+            self.assertEqual(srv3._hub_kernel.sse_hub.client_count, 0)
+
+        # Verify ssl.SSLSocket guard is present in http_api module
+        import inspect
+        import rexp.hub.http_api as _http_api
+        src = inspect.getsource(_http_api.make_hub_server)
+        self.assertIn("isinstance(self.connection, ssl.SSLSocket)", src)
+        self.assertIn("self.connection.settimeout(15.0)", src)
+        self.assertTrue(hasattr(_ssl, "SSLSocket"))
 
 
 if __name__ == "__main__":

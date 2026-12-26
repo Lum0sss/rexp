@@ -11,15 +11,19 @@ from rexp.hub.kernel.contracts import (
     JOB_STATES,
     SubmitJobSpec,
     assert_valid_transition,
+    compute_physical_to_slurm_index,
     err_envelope,
     is_terminal_state,
     is_valid_transition,
     map_slurm_state,
+    normalize_node,
     ok_envelope,
+    sanitize_node_for_client,
 )
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.host import OnDemandController, PluginHost
 from rexp.hub.kernel.registry import PluginRegistry
+from rexp.hub.kernel.sse import SseHub
 from rexp.hub.kernel.ssh_runner import SshRunner
 from rexp.hub.kernel.store import TelemetryStore
 from rexp.hub.plugins.auth import ForwardAuthPlugin, NoneAuthPlugin
@@ -304,6 +308,159 @@ class TestHubKernel(unittest.TestCase):
         self.assertEqual(spec.gpu_type, "rtx3090")
         self.assertEqual(spec.exclude_nodes, ["node-kss"])
         self.assertTrue(spec.enforce_nvlink)
+
+    def test_extra_env_injection_and_nvlink_conflict_rejected(self):
+        with self.assertRaises(ValueError):
+            SubmitJobSpec.from_dict({"name": "bad-comma", "command": "echo 1", "extra_env": {"FOO": "a,BAR=evil"}})
+        with self.assertRaises(ValueError):
+            SubmitJobSpec.from_dict({"name": "bad-ld", "command": "echo 1", "extra_env": {"LD_PRELOAD": "/tmp/x.so"}})
+        with self.assertRaises(ValueError):
+            SubmitJobSpec.from_dict({"name": "bad-nvlink", "command": "echo 1", "enforce_nvlink": True, "exclude_features": ["nvlink"]})
+
+    def test_physical_to_slurm_mapping_drain_matching_and_meta_redaction(self):
+        # Auto-compression: physical [0, 1] with excluded=[0] -> {1: 0}
+        self.assertEqual(compute_physical_to_slurm_index([0, 1], excluded_gpus=[0]), {1: 0})
+        self.assertEqual(compute_physical_to_slurm_index([0, 1, 2], excluded_gpus=[1]), {0: 0, 2: 1})
+
+        # Meta redaction must NOT drop disk/task/mask, while still stripping sk/password/apiToken
+        node = normalize_node(
+            {
+                "id": "n-meta",
+                "provider": "static-ssh",
+                "meta": {
+                    "disk": "nvme",
+                    "task": "sft",
+                    "mask": "0xff",
+                    "sk": "secret-sk",
+                    "root_password": "pw",
+                    "apiToken": "tok",
+                },
+            }
+        )
+        sanitized = sanitize_node_for_client(node)
+        self.assertEqual(sanitized["meta"], {"disk": "nvme", "task": "sft", "mask": "0xff"})
+
+        # Store matches drainedGpus by UUID first, then mapped slurmIndex (never raw physical index!)
+        store = TelemetryStore(sqlite_path=":memory:")
+        self.addCleanup(store.close)
+        store.upsert_node({"id": "kss-map", "provider": "static-ssh", "excludedGpus": [0]})
+        store.update_gpus(
+            "kss-map",
+            [
+                {"index": 0, "uuid": "GPU-V100-BAD", "name": "V100", "util": 0, "memUsedMiB": 0, "memTotalMiB": 16384},
+                {"index": 1, "uuid": "GPU-4080S-OK", "name": "RTX 4080 SUPER", "util": 80, "memUsedMiB": 20000, "memTotalMiB": 32760},
+            ],
+        )
+        # Slurm reports IDX:0 drained -> MUST decorate physical GPU 1 (slurmIndex=0), NOT physical GPU 0!
+        store.update_slurm_node_state(
+            "kss-map",
+            drained_gpus=[{"index": 0, "reason": "external_process:alice_pid99", "uuid": ""}],
+        )
+        snap = store.build_snapshot()
+        g0, g1 = snap["nodes"][0]["gpus"]
+        self.assertIsNone(g0["slurmIndex"])
+        self.assertTrue(g0["excluded"])
+        self.assertFalse(g0["drained"])
+        self.assertEqual(g1["slurmIndex"], 0)
+        self.assertTrue(g1["drained"])
+        self.assertEqual(g1["drainReason"], "external_process:alice_pid99")
+
+    def test_auth_fail_closed_when_non_none_strategy_missing_or_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "plugins.yaml"
+            cfg.write_text(
+                "schemaVersion: 1\n"
+                "auth:\n"
+                "  strategy: forward-auth\n"
+                "plugins:\n"
+                "  auth:\n"
+                "    forward-auth:\n"
+                "      enabled: false\n",
+                encoding="utf-8",
+            )
+            reg = PluginRegistry(config_path=cfg)
+            bus = EventBus()
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
+            self.addCleanup(store.close)
+            host = PluginHost(registry=reg, event_bus=bus, store=store, ssh_runner=SshRunner())
+            host.register_auth(NoneAuthPlugin())
+            host.register_auth(ForwardAuthPlugin(trust_proxy_headers=True))
+            host.start_all()
+
+            # MUST fail closed (None -> HTTP 401), NEVER fall back to `none` anonymous admin!
+            self.assertIsNone(host.authenticate({"x-auth-request-user": "alice", "x-auth-request-groups": "admin"}))
+            self.assertIsNotNone(host.get_plugin_statuses()["authFailClosed"])
+
+            # Reloading with unknown strategy also fails closed
+            cfg.write_text("schemaVersion: 1\nauth:\n  strategy: nonexistent-oidc\n", encoding="utf-8")
+            host.reload_manifest()
+            self.assertIsNone(host.authenticate({}))
+
+    def test_ssh_runner_option_injection_blocked_and_stderr_drains_without_deadlock(self):
+        runner = SshRunner(binary="ssh")
+        argv = runner.build_ssh_argv({"alias": "gpu-box"}, "nvidia-smi")
+        self.assertIn("--", argv)
+        self.assertEqual(argv[argv.index("--") + 1], "gpu-box")
+
+        for bad_target in (
+            {"alias": "-oProxyCommand=evil"},
+            {"alias": "box with space"},
+            {"host": "-evil.host", "user": "root"},
+            {"host": "example.invalid", "user": "-oBad"},
+            {"host": "example.invalid", "user": "root", "port": 70000},
+            {"alias": "ok-box", "jumpHost": "-Jbad"},
+        ):
+            with self.subTest(bad_target=bad_target):
+                with self.assertRaises(ValueError):
+                    runner.build_ssh_argv(bad_target, "echo hi")
+
+        # Streaming command that writes >100KB to stderr must NOT deadlock and must stop promptly
+        import sys as _sys
+        with tempfile.TemporaryDirectory() as tmp_script_dir:
+            script_file = Path(tmp_script_dir) / "stderr_flood.py"
+            script_file.write_text(
+                "import sys, time\n"
+                "sys.stderr.write('E' * 120000 + '\\n')\n"
+                "sys.stderr.flush()\n"
+                "print('READY', flush=True)\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            py_cmd = f'"{_sys.executable}" "{script_file}"' if " " in str(_sys.executable) or " " in str(script_file) else f"{_sys.executable} {script_file}"
+            got_ready = []
+            handle = runner.stream({"local": True}, py_cmd, on_line=lambda line: got_ready.append(line))
+            deadline = time.monotonic() + 5.0
+            while not got_ready and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(got_ready, ["READY"])
+            t_stop = time.monotonic()
+            handle.stop()
+            runner.stop_all()
+            self.assertLess(time.monotonic() - t_stop, 3.0)
+
+    def test_sse_subscribe_rollback_on_snapshot_error_and_registry_disk_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "plugins.yaml"
+            cfg.write_text("schemaVersion: 1\nplugins:\n  providers:\n    mock:\n      enabled: false\n", encoding="utf-8")
+            reg = PluginRegistry(config_path=cfg)
+            reg.set_plugin_config("providers", "mock", {"enabled": True})
+            self.assertTrue(reg.is_enabled("providers", "mock"))
+            # Reload from disk must supersede transient runtime patch
+            reg.reload()
+            self.assertFalse(reg.is_enabled("providers", "mock"))
+
+            bus = EventBus()
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
+            self.addCleanup(store.close)
+            host = PluginHost(registry=reg, event_bus=bus, store=store, ssh_runner=SshRunner(), standby_grace_s=0.0)
+            sse = SseHub(event_bus=bus, store=store, plugin_host=host)
+            self.addCleanup(sse.close)
+
+            with mock.patch.object(store, "build_snapshot", side_effect=RuntimeError("snapshot boom")):
+                with self.assertRaises(RuntimeError):
+                    sse.subscribe()
+            self.assertEqual(sse.client_count, 0)
+            self.assertEqual(host.get_monitoring_state()["viewers"], 0)
 
 
 if __name__ == "__main__":

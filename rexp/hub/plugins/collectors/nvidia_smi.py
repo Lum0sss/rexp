@@ -93,6 +93,36 @@ def parse_compute_apps_output(stdout: str, *, pid_users: Mapping[int, str] | Non
     return procs
 
 
+_PS_MARKER = "---REXP-PS---"
+
+
+def parse_ps_users_output(stdout: str) -> dict[int, str]:
+    """Parse `ps -eo pid=,user=` output into `{pid: username}`."""
+    mapping: dict[int, str] = {}
+    for raw in str(stdout or "").splitlines():
+        parts = raw.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        user = parts[1].strip()
+        if user:
+            mapping[pid] = user
+    return mapping
+
+
+def parse_combined_compute_apps_output(stdout: str) -> list[dict[str, Any]]:
+    """Parse combined `nvidia-smi --query-compute-apps ... && echo ---REXP-PS--- && ps -eo pid=,user=`."""
+    text = str(stdout or "")
+    if _PS_MARKER in text:
+        apps_part, ps_part = text.split(_PS_MARKER, 1)
+        pid_users = parse_ps_users_output(ps_part)
+        return parse_compute_apps_output(apps_part, pid_users=pid_users)
+    return parse_compute_apps_output(text)
+
+
 class _CollectorHandle:
     def __init__(self, stop_fn: Any) -> None:
         self._stop_fn = stop_fn
@@ -180,9 +210,15 @@ class NvidiaSmiCollector:
             on_error=_on_error,
         )
 
-        proc_cmd = (
+        base_proc_cmd = (
             "nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
             "--format=csv,noheader,nounits"
+        )
+        is_windows = str(node.get("os") or "linux").lower() == "windows"
+        proc_cmd = (
+            base_proc_cmd
+            if is_windows
+            else f"{base_proc_cmd} && echo '{_PS_MARKER}' && ps -eo pid=,user="
         )
 
         def _poll_processes() -> None:
@@ -191,7 +227,7 @@ class NvidiaSmiCollector:
                     continue
                 res = ctx.ssh_runner.exec(ssh_target, proc_cmd, timeout_s=10.0)
                 if res.get("ok"):
-                    procs = parse_compute_apps_output(res.get("stdout", ""))
+                    procs = parse_combined_compute_apps_output(res.get("stdout", ""))
                     ctx.store.update_processes(
                         node_id,
                         procs,

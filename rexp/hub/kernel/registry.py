@@ -106,6 +106,7 @@ class PluginRegistry:
         self.config_path = resolve_plugins_config_path(config_path)
         self._explicit_path = config_path is not None
         self._inline_overrides = copy.deepcopy(dict(inline_overrides)) if inline_overrides else {}
+        self._runtime_patches: dict[str, Any] = {}
         self.entry_point_group = entry_point_group
         self._manifest: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
         self._errors: list[dict[str, Any]] = []
@@ -113,7 +114,11 @@ class PluginRegistry:
         self.reload()
 
     def reload(self) -> dict[str, Any]:
-        """Reread user YAML manifest (if present) and merge onto built-in defaults."""
+        """Reread user YAML manifest (if present) and merge onto built-in defaults.
+
+        Disk reloads supersede transient runtime patches so editing `plugins.yaml`
+        on disk takes effect cleanly on hot-reload.
+        """
         with self._lock:
             merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
             errors: list[dict[str, Any]] = []
@@ -140,7 +145,6 @@ class PluginRegistry:
                                 "message": f"Unsupported schemaVersion={schema_ver!r}; expected 1",
                             })
                         else:
-                            # Validate optional plugins section shape
                             plugins_sec = parsed.get("plugins")
                             if plugins_sec is not None and not isinstance(plugins_sec, Mapping):
                                 errors.append({
@@ -158,11 +162,14 @@ class PluginRegistry:
                         "message": str(exc),
                     })
             elif self._explicit_path:
-                # Explicitly provided path that does not exist yet is non-fatal, record notice only if unreadable
                 pass
 
             if self._inline_overrides:
                 merged = _deep_merge(merged, self._inline_overrides)
+            if loaded_file:
+                self._runtime_patches.clear()
+            elif self._runtime_patches:
+                merged = _deep_merge(merged, self._runtime_patches)
 
             self._manifest = merged
             self._errors = errors
@@ -195,10 +202,10 @@ class PluginRegistry:
             existing = dict(cat.get(plugin_id, {})) if isinstance(cat.get(plugin_id), Mapping) else {}
             updated = _deep_merge(existing, patch)
             cat[plugin_id] = updated
-            # Keep inline overrides synchronized so reload() does not drop runtime updates unless overwritten on disk
-            ov_plugins = self._inline_overrides.setdefault("plugins", {})
-            ov_cat = ov_plugins.setdefault(category, {})
-            ov_cat[plugin_id] = copy.deepcopy(updated)
+            # Keep runtime patches separate from startup overrides so reload() from disk wins
+            rt_plugins = self._runtime_patches.setdefault("plugins", {})
+            rt_cat = rt_plugins.setdefault(category, {})
+            rt_cat[plugin_id] = copy.deepcopy(updated)
             if persist:
                 self.save()
             return copy.deepcopy(updated)

@@ -12,8 +12,10 @@ from rexp.hub.plugins.collectors.linux_cpu import (
 from rexp.hub.plugins.collectors.nvidia_smi import (
     GPU_FIELDS,
     NvidiaSmiCollector,
+    parse_combined_compute_apps_output,
     parse_compute_apps_output,
     parse_nvidia_smi_line,
+    parse_ps_users_output,
 )
 from rexp.hub.plugins.collectors.win_cpu import WinCpuCollector, build_win_cpu_command
 
@@ -26,8 +28,10 @@ __all__ = [
     "WinCpuCollector",
     "build_linux_cpu_script",
     "build_win_cpu_command",
+    "parse_combined_compute_apps_output",
     "parse_compute_apps_output",
     "parse_cpu_stat_line",
     "parse_gpu_health_output",
     "parse_nvidia_smi_line",
+    "parse_ps_users_output",
 ]

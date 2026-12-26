@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from rexp.hub.kernel.contracts import SubmitJobSpec, ok_envelope, validate_gpu_index, validate_job_id, validate_slurm_ident
+from rexp.hub.kernel.contracts import (
+    SubmitJobSpec,
+    ok_envelope,
+    validate_gpu_index,
+    validate_job_id,
+    validate_slurm_ident,
+)
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.schedulers.drain_guard import (
     HARDWARE_FAULT_PREFIX,
@@ -21,8 +27,64 @@ def _require_scheduler(ctx: Any) -> Any:
 
 def _require_admin(req: dict[str, Any]) -> None:
     user = req.get("user")
-    if user is None or getattr(user, "role", None) != "admin":
-        raise RouteError(403, "Admin role required")
+    if user is None:
+        raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+    if getattr(user, "role", None) != "admin":
+        raise RouteError(403, "Admin role required", code="FORBIDDEN")
+
+
+def _require_writer(req: dict[str, Any]) -> None:
+    """Allow write actions for non-viewer authenticated callers (default `none` is admin)."""
+    user = req.get("user")
+    if user is None:
+        raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+    if getattr(user, "role", None) == "viewer":
+        raise RouteError(403, "Write access denied for viewer role", code="FORBIDDEN")
+
+
+def _resolve_target_slurm_gpu(
+    ctx: Any,
+    node: str,
+    requested_idx: int,
+    *,
+    index_space: str = "physical",
+) -> tuple[int, int | None]:
+    """Translate requested GPU index into `(slurm_idx, physical_idx)` using store mapping."""
+    mapping = ctx.store.get_node_gpu_mapping(node)
+    if index_space == "slurm":
+        return requested_idx, mapping["slurmToPhysical"].get(requested_idx)
+    if mapping["nodeId"] is not None:
+        if requested_idx in mapping["excludedGpus"]:
+            raise RouteError(
+                409,
+                f"Physical GPU {requested_idx} on {node} is statically excluded (hardware_fault) and not managed by Slurm",
+                code="EXCLUDED_GPU",
+            )
+        if mapping["physicalToSlurm"]:
+            if requested_idx not in mapping["physicalToSlurm"]:
+                raise RouteError(
+                    400,
+                    f"Physical GPU {requested_idx} on {node} has no mapped Slurm GRES index",
+                    code="UNMAPPED_GPU_INDEX",
+                )
+            return mapping["physicalToSlurm"][requested_idx], requested_idx
+    return requested_idx, requested_idx
+
+
+def _merge_job_reports(jobs: list[dict[str, Any]], reports: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    if not reports:
+        return jobs
+    out: list[dict[str, Any]] = []
+    for j in jobs:
+        jid = str(j.get("jobId") or "")
+        stored = reports.get(jid)
+        if stored:
+            base_rep = dict(j.get("report") or {}) if isinstance(j.get("report"), dict) else {}
+            merged = {**base_rep, **stored}
+            out.append({**j, "report": merged})
+        else:
+            out.append(j)
+    return out
 
 
 def _sync_slurm_overlay(ctx: Any) -> None:
@@ -102,7 +164,8 @@ class JobsModulePlugin:
             sched = _require_scheduler(ctx)
             if not sched.is_available():
                 return {"available": False, "jobs": [], "status": sched.status()}
-            return {"available": True, "jobs": sched.list_jobs()}
+            reports = ctx.store.get_job_reports()
+            return {"available": True, "jobs": _merge_job_reports(sched.list_jobs(), reports)}
 
         def list_history(req: dict[str, Any]) -> dict[str, Any]:
             sched = _require_scheduler(ctx)
@@ -112,9 +175,11 @@ class JobsModulePlugin:
                 limit = max(1, min(200, int(req["query"].get("limit", "50"))))
             except ValueError:
                 limit = 50
-            return {"available": True, "jobs": sched.job_history(limit=limit)}
+            reports = ctx.store.get_job_reports()
+            return {"available": True, "jobs": _merge_job_reports(sched.job_history(limit=limit), reports)}
 
         def submit_job(req: dict[str, Any]) -> dict[str, Any]:
+            _require_writer(req)
             sched = _require_scheduler(ctx)
             if not sched.is_available():
                 raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
@@ -138,12 +203,14 @@ class JobsModulePlugin:
             return result
 
         def create_interactive(req: dict[str, Any]) -> dict[str, Any]:
+            _require_writer(req)
             body = dict(req.get("body") or {})
             body["job_kind"] = "interactive"
             req_copy = {**req, "body": body}
             return submit_job(req_copy)
 
         def cancel_job(req: dict[str, Any]) -> dict[str, Any]:
+            _require_writer(req)
             sched = _require_scheduler(ctx)
             if not sched.is_available():
                 raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
@@ -160,6 +227,41 @@ class JobsModulePlugin:
             _sync_slurm_overlay(ctx)
             return result
 
+        def report_job_progress(req: dict[str, Any]) -> dict[str, Any]:
+            """Lightweight self-report endpoint for Slurm jobs (`progress`, `stage`, `metrics`)."""
+            _require_writer(req)
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            try:
+                job_id = validate_job_id(req["params"]["jobId"])
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
+
+            payload: dict[str, Any] = {}
+            if "progress" in body and body["progress"] is not None:
+                try:
+                    prog = float(body["progress"])
+                except (TypeError, ValueError) as exc:
+                    raise RouteError(400, "progress must be numeric", code="INVALID_REPORT") from exc
+                if not (0.0 <= prog <= 100.0):
+                    raise RouteError(400, "progress must be between 0 and 100", code="INVALID_REPORT")
+                payload["progress"] = prog
+            if "stage" in body and body["stage"] is not None:
+                payload["stage"] = str(body["stage"]).strip()[:80]
+            if "message" in body and body["message"] is not None:
+                payload["message"] = str(body["message"]).strip()[:300]
+            if "metrics" in body and body["metrics"] is not None:
+                if not isinstance(body["metrics"], dict):
+                    raise RouteError(400, "metrics must be a JSON object", code="INVALID_REPORT")
+                if len(body["metrics"]) > 64:
+                    raise RouteError(400, "metrics cannot exceed 64 keys", code="INVALID_REPORT")
+                payload["metrics"] = dict(body["metrics"])
+
+            if not payload:
+                raise RouteError(400, "Provide at least one of: progress, stage, message, metrics", code="INVALID_REPORT")
+
+            saved = ctx.store.save_job_report(job_id, payload)
+            return ok_envelope(job_id=job_id, message=f"Recorded progress report for job {job_id}", data=saved)
+
         def drain_gpu(req: dict[str, Any]) -> dict[str, Any]:
             _require_admin(req)
             sched = _require_scheduler(ctx)
@@ -168,27 +270,37 @@ class JobsModulePlugin:
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             try:
                 node = validate_slurm_ident(req["params"]["node"], label="node")
-                gpu_idx = validate_gpu_index(int(req["params"]["gpuIndex"]))
+                req_idx = validate_gpu_index(int(req["params"]["gpuIndex"]))
+                index_space = str(body.get("indexSpace") or "physical").strip().lower()
+                if index_space not in ("physical", "slurm"):
+                    raise ValueError("indexSpace must be 'physical' or 'slurm'")
+                slurm_idx, phys_idx = _resolve_target_slurm_gpu(ctx, node, req_idx, index_space=index_space)
                 raw_reason = str(body.get("reason") or "operator_excluded").strip()
                 kind = str(body.get("kind") or "manual").strip().lower()
-                if raw_reason.startswith((MANUAL_EXCLUDE_PREFIX, HARDWARE_FAULT_PREFIX)):
+                low_reason = raw_reason.lower()
+                if low_reason.startswith((MANUAL_EXCLUDE_PREFIX, HARDWARE_FAULT_PREFIX)):
                     reason = raw_reason
                 elif kind == "hardware_fault":
                     reason = f"{HARDWARE_FAULT_PREFIX}{raw_reason}"
                 else:
                     reason = f"{MANUAL_EXCLUDE_PREFIX}{raw_reason}"
-                result = sched.drain_gpu(node, gpu_idx, reason)
+                result = sched.drain_gpu(node, slurm_idx, reason)
+            except RouteError:
+                raise
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_DRAIN_ARGS") from exc
             except KeyError as exc:
                 raise RouteError(404, str(exc), code="NODE_NOT_FOUND") from exc
             except Exception as exc:
                 raise RouteError(500, str(exc), code="DRAIN_FAILED") from exc
+            if isinstance(result.get("details"), dict):
+                result["details"]["slurmIndex"] = slurm_idx
+                result["details"]["physicalIndex"] = phys_idx
             ctx.store.record_event(
                 level="warn",
                 source="module:jobs",
                 node_id=node,
-                message=f"Manually drained {node} GPU {gpu_idx}: {reason}",
+                message=f"Manually drained {node} Slurm GPU {slurm_idx} (physical={phys_idx}): {reason}",
             )
             _sync_slurm_overlay(ctx)
             return result
@@ -202,33 +314,42 @@ class JobsModulePlugin:
             force = bool(body.get("force", False))
             try:
                 node = validate_slurm_ident(req["params"]["node"], label="node")
-                gpu_idx = validate_gpu_index(int(req["params"]["gpuIndex"]))
+                req_idx = validate_gpu_index(int(req["params"]["gpuIndex"]))
+                index_space = str(body.get("indexSpace") or "physical").strip().lower()
+                if index_space not in ("physical", "slurm"):
+                    raise ValueError("indexSpace must be 'physical' or 'slurm'")
+                slurm_idx, phys_idx = _resolve_target_slurm_gpu(ctx, node, req_idx, index_space=index_space)
+            except RouteError:
+                raise
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_RESUME_ARGS") from exc
 
-            # Refuse resuming hardware_fault GPUs unless explicitly forced
+            # Refuse resuming hardware_fault GPUs (case-insensitive) unless explicitly forced
             nodes = sched.list_nodes()
             matched = next((n for n in nodes if n.get("name") == node), None)
             if matched:
                 for d in matched.get("drainedGpus") or []:
-                    if int(d.get("index", -1)) == gpu_idx and str(d.get("reason") or "").startswith(HARDWARE_FAULT_PREFIX):
+                    if int(d.get("index", -1)) == slurm_idx and str(d.get("reason") or "").strip().lower().startswith(HARDWARE_FAULT_PREFIX):
                         if not force:
                             raise RouteError(
                                 409,
-                                f"GPU {gpu_idx} on {node} is marked hardware_fault; pass force=true to override",
+                                f"GPU {slurm_idx} on {node} is marked hardware_fault; pass force=true to override",
                                 code="HARDWARE_FAULT_PROTECTED",
                             )
             try:
-                result = sched.resume_gpu(node, gpu_idx)
+                result = sched.resume_gpu(node, slurm_idx)
             except KeyError as exc:
                 raise RouteError(404, str(exc), code="NODE_NOT_FOUND") from exc
             except Exception as exc:
                 raise RouteError(500, str(exc), code="RESUME_FAILED") from exc
+            if isinstance(result.get("details"), dict):
+                result["details"]["slurmIndex"] = slurm_idx
+                result["details"]["physicalIndex"] = phys_idx
             ctx.store.record_event(
                 level="info",
                 source="module:jobs",
                 node_id=node,
-                message=f"Resumed {node} GPU {gpu_idx}",
+                message=f"Resumed {node} Slurm GPU {slurm_idx} (physical={phys_idx})",
             )
             _sync_slurm_overlay(ctx)
             return result
@@ -237,12 +358,19 @@ class JobsModulePlugin:
             _require_admin(req)
             sched = _require_scheduler(ctx)
             hw_faults: dict[str, list[int]] = {}
+            phys_maps: dict[str, dict[int, int]] = {}
             for node in ctx.store.list_nodes():
-                sname = node.get("slurmNode") or node["id"]
-                excl = node.get("excludedGpus") or []
-                if excl:
-                    hw_faults[str(sname)] = list(excl)
-            guard = SingleGpuDrainGuard(sched, hardware_fault_gpus=hw_faults)
+                sname = str(node.get("slurmNode") or node["id"])
+                mapping = ctx.store.get_node_gpu_mapping(node["id"])
+                if mapping["excludedGpus"]:
+                    hw_faults[sname] = list(mapping["excludedGpus"])
+                if mapping["physicalToSlurm"]:
+                    phys_maps[sname] = dict(mapping["physicalToSlurm"])
+            guard = SingleGpuDrainGuard(
+                sched,
+                hardware_fault_gpus=hw_faults,
+                physical_to_slurm_index=phys_maps,
+            )
             res = guard.reconcile_all(ctx.store)
             return ok_envelope(data=res, message="Drain guard reconciliation completed")
 
@@ -255,6 +383,7 @@ class JobsModulePlugin:
         router.post("/api/plugins/jobs/interactive", create_interactive)
         router.post("/api/plugins/jobs/:jobId/cancel", cancel_job)
         router.delete("/api/plugins/jobs/:jobId", cancel_job)
+        router.post("/api/plugins/jobs/:jobId/report", report_job_progress)
         router.post("/api/plugins/jobs/nodes/:node/gpus/:gpuIndex/drain", drain_gpu)
         router.post("/api/plugins/jobs/nodes/:node/gpus/:gpuIndex/resume", resume_gpu)
         router.post("/api/plugins/jobs/drain-guard/reconcile", reconcile_drain_guard)

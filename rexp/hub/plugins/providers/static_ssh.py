@@ -97,6 +97,7 @@ class StaticSshProvider:
                     "slurmNode": h.get("slurmNode") or h.get("slurm_node") or node_id,
                     "excludedGpus": list(h.get("excludedGpus") or h.get("excluded_gpus") or []),
                     "excludedGpuReasons": dict(h.get("excludedGpuReasons") or h.get("excluded_gpu_reasons") or {}),
+                    "physicalToSlurmIndex": dict(h.get("physicalToSlurmIndex") or h.get("physical_to_slurm_index") or {}),
                     "capabilities": self.capabilities,
                     "meta": {"note": str(h.get("note") or "")},
                 }

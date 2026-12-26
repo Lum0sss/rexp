@@ -11,6 +11,8 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import threading
 import time
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
@@ -98,6 +100,7 @@ class SCNetProvider:
         self._explicit_sk = secret_key
         self.timeout_s = timeout_s
         self._http = http_client or _default_http_json
+        self._lock = threading.RLock()
         self._cfg: dict[str, Any] = {}
         self._tokens_cache: list[dict[str, Any]] = []
         self._centers_cache: dict[str, dict[str, Any]] = {}
@@ -135,11 +138,12 @@ class SCNetProvider:
 
     def _get_tokens(self) -> list[dict[str, Any]]:
         now_ms = int(time.time() * 1000)
-        if self._tokens_cache and all(
-            (not c.get("token")) or (_jwt_expire_ms(str(c["token"])) - now_ms > 600_000)
-            for c in self._tokens_cache
-        ):
-            return self._tokens_cache
+        with self._lock:
+            if self._tokens_cache and all(
+                (not c.get("token")) or (_jwt_expire_ms(str(c["token"])) - now_ms > 600_000)
+                for c in self._tokens_cache
+            ):
+                return list(self._tokens_cache)
         user, ak, sk = self._creds()
         if not (user and ak and sk):
             return []
@@ -150,8 +154,10 @@ class SCNetProvider:
             method="POST",
             headers={"user": user, "accessKey": ak, "signature": sig, "timestamp": ts},
         )
-        self._tokens_cache = list(data or [])
-        return self._tokens_cache
+        fresh = list(data or [])
+        with self._lock:
+            self._tokens_cache = fresh
+            return list(self._tokens_cache)
 
     def _region_token(self, cluster_id: str) -> str:
         for item in self._get_tokens():
@@ -161,9 +167,10 @@ class SCNetProvider:
 
     def _get_center(self, cluster_id: str) -> dict[str, Any]:
         cid = str(cluster_id)
-        cached = self._centers_cache.get(cid)
-        if cached and (time.time() - cached.get("_at", 0)) < 3600:
-            return cached
+        with self._lock:
+            cached = self._centers_cache.get(cid)
+            if cached and (time.time() - cached.get("_at", 0)) < 3600:
+                return dict(cached)
         data = self._call(f"{SCNET_WWW}/ac/openapi/v2/center", token=self._region_token(cid)) or {}
 
         def _pick(items: Any) -> str:
@@ -183,11 +190,14 @@ class SCNetProvider:
             "efileUrl": _pick(data.get("efileUrls")),
             "user": data.get("clusterUserInfo") or {},
         }
-        self._centers_cache[cid] = center
-        return center
+        with self._lock:
+            self._centers_cache[cid] = center
+        return dict(center)
 
     def _ai_base(self, cluster_id: str) -> str:
         raw = self._get_center(cluster_id).get("aiUrl", "").rstrip("/")
+        if not raw:
+            raise RuntimeError(f"SCNet region {cluster_id} does not expose an aiUrl")
         if raw.endswith("/ai"):
             raw = raw[:-3]
         return f"{raw}/ai/openapi/v2"
@@ -197,40 +207,48 @@ class SCNetProvider:
             return {"configured": False, "provider": self.id, "instances": [], "message": "SCNet credentials not configured"}
         regions = [t for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")]
         instances: list[dict[str, Any]] = []
+        region_errors: dict[str, str] = {}
         for r in regions:
             cid = str(r["clusterId"])
-            base = self._ai_base(cid)
-            token = str(r["token"])
-            page = 1
-            seen: set[str] = set()
-            while True:
-                data = self._call(f"{base}/notebook/list?size=100&page={page}", token=token) or {}
-                records = data.get("records") or []
-                total = int(data.get("total") or len(records))
-                before = len(seen)
-                for row in records:
-                    nid = str(row.get("id") or "")
-                    if not nid or nid in seen:
-                        continue
-                    seen.add(nid)
-                    instances.append(
-                        {
-                            "id": nid,
-                            "provider": self.id,
-                            "clusterId": cid,
-                            "name": str(row.get("notebookName") or nid),
-                            "region": str(r.get("clusterName") or cid),
-                            "status": str(row.get("notebookStatus") or "unknown"),
-                            "gpuName": str(row.get("acceleratorMode") or row.get("acceleratorType") or "DCU"),
-                            "gpuCount": int(row.get("acceleratorNumber") or 0),
-                            "resourceGroupCode": str(row.get("resourceGroupCode") or ""),
-                            "currency": "CNY",
-                        }
-                    )
-                if len(seen) >= total or len(seen) == before:
-                    break
-                page += 1
-        return {"configured": True, "provider": self.id, "instances": instances}
+            try:
+                base = self._ai_base(cid)
+                token = str(r["token"])
+                page = 1
+                seen: set[str] = set()
+                while True:
+                    data = self._call(f"{base}/notebook/list?size=100&page={page}", token=token) or {}
+                    records = data.get("records") or []
+                    total = int(data.get("total") or len(records))
+                    before = len(seen)
+                    for row in records:
+                        nid = str(row.get("id") or "")
+                        if not nid or nid in seen:
+                            continue
+                        seen.add(nid)
+                        instances.append(
+                            {
+                                "id": nid,
+                                "provider": self.id,
+                                "clusterId": cid,
+                                "name": str(row.get("notebookName") or nid),
+                                "region": str(r.get("clusterName") or cid),
+                                "status": str(row.get("notebookStatus") or "unknown"),
+                                "gpuName": str(row.get("acceleratorMode") or row.get("acceleratorType") or "DCU"),
+                                "gpuCount": int(row.get("acceleratorNumber") or 0),
+                                "resourceGroupCode": str(row.get("resourceGroupCode") or ""),
+                                "currency": "CNY",
+                            }
+                        )
+                    if len(seen) >= total or len(seen) == before:
+                        break
+                    page += 1
+            except Exception as exc:
+                region_errors[cid] = str(exc)
+                continue
+        result: dict[str, Any] = {"configured": True, "provider": self.id, "instances": instances}
+        if region_errors:
+            result["regionErrors"] = region_errors
+        return result
 
     def get_ssh_info(self, notebook_id: str, *, cluster_id: str | None = None) -> dict[str, Any]:
         if not self.is_configured():
@@ -263,12 +281,24 @@ class SCNetProvider:
     def power_action(self, notebook_id: str, action: str, *, cluster_id: str | None = None) -> dict[str, Any]:
         if not self.is_configured():
             return {"configured": False, "ok": False, "provider": self.id, "message": "SCNet credentials not configured"}
-        cid = str(cluster_id) if cluster_id else next(
-            (str(t["clusterId"]) for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")),
-            "",
-        )
-        if not cid:
-            raise RuntimeError("No authorized SCNet region cluster available")
+        if cluster_id is not None and str(cluster_id).strip() != "":
+            cid = str(cluster_id).strip()
+            if not re.fullmatch(r"\d+", cid):
+                raise ValueError(f"Invalid SCNet cluster_id: {cluster_id!r}")
+        else:
+            # Resolve owning region cluster explicitly via notebook listing when cluster_id is omitted
+            listed = self.list_instances()
+            matched = next((i for i in listed.get("instances") or [] if i.get("id") == str(notebook_id)), None)
+            if matched and matched.get("clusterId"):
+                cid = str(matched["clusterId"])
+            else:
+                regions = [str(t["clusterId"]) for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")]
+                if len(regions) == 1:
+                    cid = regions[0]
+                elif not regions:
+                    raise RuntimeError("No authorized SCNet region cluster available")
+                else:
+                    raise ValueError("cluster_id is required when multiple SCNet regions are authorized")
         act = str(action).strip().lower()
         token = self._region_token(cid)
         if act == "on":

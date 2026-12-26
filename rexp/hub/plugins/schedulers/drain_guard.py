@@ -13,6 +13,9 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
+from rexp.hub.kernel.contracts import compute_physical_to_slurm_index
+from rexp.hub.plugins.schedulers.slurm import expand_slurm_hostlist
+
 EXTERNAL_PROCESS_PREFIX = "external_process:"
 MANUAL_EXCLUDE_PREFIX = "manual_exclude:"
 HARDWARE_FAULT_PREFIX = "hardware_fault:"
@@ -62,13 +65,17 @@ class SingleGpuDrainGuard:
         self.busy_mem_mib = float(busy_mem_mib)
         self.busy_util = float(busy_util)
 
-    def _map_to_slurm_index(self, node_name: str, physical_idx: int) -> int | None:
-        if physical_idx in self.hardware_fault_gpus.get(node_name, set()):
-            return None
+    def _resolve_node_mapping(
+        self,
+        node_name: str,
+        gpus: Sequence[Mapping[str, Any]],
+    ) -> dict[int, int]:
+        excluded = self.hardware_fault_gpus.get(node_name, set()) | {
+            int(g["index"]) for g in gpus if g.get("excluded")
+        }
         explicit = self.physical_to_slurm_index.get(node_name)
-        if explicit is not None:
-            return explicit.get(physical_idx)
-        return physical_idx
+        phys_indices = [int(g["index"]) for g in gpus if "index" in g]
+        return compute_physical_to_slurm_index(phys_indices, excluded, explicit)
 
     def _collect_slurm_allocated_indices(
         self,
@@ -85,10 +92,18 @@ class SingleGpuDrainGuard:
         for job in slurm_jobs:
             if job.get("state") not in ("running", "preparing", "verifying"):
                 continue
-            job_nodes = [n.strip() for n in str(job.get("nodes") or "").split(",") if n.strip()]
+            job_nodes = job.get("nodeList") if isinstance(job.get("nodeList"), list) else expand_slurm_hostlist(job.get("nodes"))
             if node_name not in job_nodes:
                 continue
-            for idx in job.get("allocatedGpuIndices") or []:
+            by_node = job.get("allocatedGpuIndicesByNode")
+            if isinstance(by_node, Mapping):
+                node_indices = by_node.get(node_name) or []
+            elif len(job_nodes) == 1:
+                node_indices = job.get("allocatedGpuIndices") or []
+            else:
+                # Multi-node job without per-node gres_detail mapping: do not guess cross-node GPU indices
+                node_indices = []
+            for idx in node_indices:
                 i = int(idx)
                 allocated.add(i)
                 owners[i] = {
@@ -116,6 +131,7 @@ class SingleGpuDrainGuard:
         if slurm_node is None:
             return {"node": node_name, "actions": actions, "skipped": skipped, "gpuOwners": gpu_owners}
 
+        phys_to_slurm = self._resolve_node_mapping(node_name, gpus)
         slurm_alloc, slurm_owners = self._collect_slurm_allocated_indices(node_name, slurm_node, slurm_jobs)
         drained_map: dict[int, str] = {
             int(d["index"]): str(d.get("reason") or "")
@@ -129,7 +145,7 @@ class SingleGpuDrainGuard:
                 skipped.append({"gpuIndex": phys_idx, "reason": "hardware_fault_static_exclusion"})
                 continue
 
-            slurm_idx = self._map_to_slurm_index(node_name, phys_idx)
+            slurm_idx = phys_to_slurm.get(phys_idx)
             if slurm_idx is None:
                 skipped.append({"gpuIndex": phys_idx, "reason": "not_managed_by_slurm"})
                 continue
@@ -211,7 +227,13 @@ class SingleGpuDrainGuard:
         results: list[dict[str, Any]] = []
         snapshot = store.build_snapshot()
         for node in snapshot.get("nodes") or []:
-            slurm_name = node.get("slurmNode") or node["id"]
+            slurm_name = str(node.get("slurmNode") or node["id"])
+            if hasattr(store, "get_node_gpu_mapping"):
+                mapping = store.get_node_gpu_mapping(node["id"])
+                if mapping.get("excludedGpus"):
+                    self.hardware_fault_gpus.setdefault(slurm_name, set()).update(mapping["excludedGpus"])
+                if mapping.get("physicalToSlurm") and slurm_name not in self.physical_to_slurm_index:
+                    self.physical_to_slurm_index[slurm_name] = dict(mapping["physicalToSlurm"])
             res = self.reconcile_node(
                 slurm_name,
                 gpus=node.get("gpus") or [],

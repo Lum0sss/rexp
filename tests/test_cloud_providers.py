@@ -55,12 +55,28 @@ class TestCloudProviders(unittest.TestCase):
                                 "status": "running",
                                 "gpu_name": "RTX 4090",
                                 "req_gpu_amount": 1,
-                                "payg_price": 2380,
+                                "payg_price": 80,  # 0.08 CNY/hr in milli-CNY (verifies no >100 bug!)
                                 "proxy_host": "connect.example.invalid",
                                 "ssh_port": 27395,
                                 "root_password": "TOP_SECRET_PASSWORD_DO_NOT_LEAK",
                                 "start_mode": "normal",
                                 "machine_id": "m-9",
+                            }
+                        ]
+                    },
+                }
+            if url.endswith("/api/v1/dev/instance/pro/list"):
+                return {
+                    "code": "Success",
+                    "data": {
+                        "list": [
+                            {
+                                "instance_uuid": "pro-1",
+                                "name": "pro-5090",
+                                "data_center": "beijingDC2",
+                                "status": "running",
+                                "gpu_name": "RTX 5090",
+                                "gpu_count": 1,
                             }
                         ]
                     },
@@ -76,9 +92,10 @@ class TestCloudProviders(unittest.TestCase):
 
         inst_res = prov.list_instances()
         self.assertTrue(inst_res["configured"])
-        self.assertEqual(len(inst_res["instances"]), 1)
+        # Both web standard + dev pro instances must be merged!
+        self.assertEqual([i["id"] for i in inst_res["instances"]], ["inst-1", "pro-1"])
         item = inst_res["instances"][0]
-        self.assertEqual(item["hourlyPrice"], 2.38)
+        self.assertEqual(item["hourlyPrice"], 0.08)
         self.assertTrue(item["ssh"]["hasPassword"])
         # Raw root_password must NEVER appear in serialized response!
         self.assertNotIn("TOP_SECRET_PASSWORD_DO_NOT_LEAK", json.dumps(inst_res))
@@ -207,6 +224,38 @@ class TestCloudProviders(unittest.TestCase):
         self.assertEqual(res["instances"][0]["hourlyPrice"], 2.0)  # 48 / 24
         self.assertEqual(prov.get_wallet()["balance"], 88.5)
         self.assertTrue(prov.power_action("m-1", "off")["ok"])
+        with self.assertRaises(ValueError):
+            prov.power_action("../admin/delete", "off")
+
+    def test_scnet_partial_region_failure_tolerance_and_cluster_validation(self):
+        future_ms = int((time.time() + 7200) * 1000)
+        tok_ok = _make_fake_jwt(future_ms)
+        tok_bad = _make_fake_jwt(future_ms + 1000)
+
+        def fake_http(url, *, method="GET", headers=None, body=None, timeout_s=20.0):
+            if url.endswith("/api/user/v3/tokens"):
+                return {
+                    "code": "0",
+                    "data": [
+                        {"clusterId": "11", "clusterName": "East", "token": tok_ok},
+                        {"clusterId": "22", "clusterName": "BrokenRegion", "token": tok_bad},
+                    ],
+                }
+            if url.endswith("/ac/openapi/v2/center"):
+                if (headers or {}).get("token") == tok_bad:
+                    # Region 22 has no aiUrls -> must be skipped gracefully without failing region 11
+                    return {"code": "0", "data": {"name": "BrokenRegion", "aiUrls": []}}
+                return {"code": "0", "data": {"name": "East", "aiUrls": [{"enable": "true", "url": "https://east.scnet.cn"}]}}
+            if "/notebook/list" in url:
+                return {"code": "0", "data": {"total": 1, "records": [{"id": "nb-ok", "notebookName": "ok", "notebookStatus": "Running"}]}}
+            return {"code": "0", "data": True}
+
+        prov = SCNetProvider(user="alice", access_key="ak", secret_key="sk", http_client=fake_http)
+        res = prov.list_instances()
+        self.assertEqual([i["id"] for i in res["instances"]], ["nb-ok"])
+        self.assertIn("22", res.get("regionErrors", {}))
+        with self.assertRaises(ValueError):
+            prov.power_action("nb-ok", "off", cluster_id="bad;cluster")
 
 
 if __name__ == "__main__":

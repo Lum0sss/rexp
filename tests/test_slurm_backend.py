@@ -19,6 +19,7 @@ from rexp.hub.plugins.schedulers.slurm import (
     build_drain_gpu_argv,
     build_resume_gpu_argv,
     build_sbatch_argv,
+    expand_slurm_hostlist,
     parse_gres_spec,
     parse_idx_spec,
     parse_sacct_json,
@@ -371,6 +372,58 @@ class TestSlurmBackend(unittest.TestCase):
         self.assertEqual(res["details"]["assignedNode"], "node-flagship")
         cancel = ms.cancel_job(res["jobId"])
         self.assertEqual(cancel["state"], "cancelled")
+
+    def test_expand_slurm_hostlist_multinode_gres_detail_and_json_report(self):
+        self.assertEqual(
+            expand_slurm_hostlist("node-[01-02,04],kss,z235"),
+            ["node-01", "node-02", "node-04", "kss", "z235"],
+        )
+        self.assertEqual(expand_slurm_hostlist("gpu[1-3]"), ["gpu1", "gpu2", "gpu3"])
+        self.assertEqual(expand_slurm_hostlist("None assigned"), [])
+
+        multi_squeue = {
+            "jobs": [
+                {
+                    "job_id": 99,
+                    "name": "ddp-2node",
+                    "user_name": "alice",
+                    "job_state": ["RUNNING"],
+                    "nodes": "node-[01-02]",
+                    "gres_detail": ["gpu:rtx3090:2(IDX:0,1)", "gpu:rtx3090:2(IDX:4,5)"],
+                    "extra": '{"progress": 62.5, "stage": "epoch-3", "metrics": {"loss": 0.41}}',
+                    "comment": "rexp:experiment",
+                }
+            ]
+        }
+        parsed = parse_squeue_json(multi_squeue)
+        self.assertEqual(parsed[0]["nodeList"], ["node-01", "node-02"])
+        self.assertEqual(
+            parsed[0]["allocatedGpuIndicesByNode"],
+            {"node-01": [0, 1], "node-02": [4, 5]},
+        )
+        self.assertEqual(parsed[0]["report"]["progress"], 62.5)
+        self.assertEqual(parsed[0]["report"]["stage"], "epoch-3")
+        self.assertEqual(parsed[0]["report"]["metrics"]["loss"], 0.41)
+
+        sacct_with_report = {
+            "jobs": [
+                {
+                    "job_id": 98,
+                    "name": "eval-done",
+                    "user": "bob",
+                    "nodes": "node-[01-02]",
+                    "state": {"current": ["COMPLETED"], "reason": "None"},
+                    "time": {"elapsed": 30, "start": 1798278600, "end": 1798278630, "submission": 1798278590},
+                    "comment": {"job": '{"progress": 100, "stage": "done", "metrics": {"acc": 0.94}}'},
+                    "required": {"CPUs": 4},
+                    "tres": {"allocated": [], "requested": []},
+                }
+            ]
+        }
+        hist = parse_sacct_json(sacct_with_report)
+        self.assertEqual(hist[0]["nodeList"], ["node-01", "node-02"])
+        self.assertEqual(hist[0]["report"]["progress"], 100)
+        self.assertEqual(hist[0]["report"]["metrics"]["acc"], 0.94)
 
 
 if __name__ == "__main__":

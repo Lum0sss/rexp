@@ -265,6 +265,17 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         return _client().slurm_resume_gpu(node, gpu_index, force=force)
 
     @mcp.tool()
+    def slurm_report_job(
+        job_id: str,
+        progress: Optional[float] = None,
+        stage: Optional[str] = None,
+        message: Optional[str] = None,
+        metrics: Optional[dict] = None,
+    ) -> dict:
+        """Report lightweight progress, stage, or scalar metrics for a running Slurm job."""
+        return _client().slurm_report_job(job_id, progress=progress, stage=stage, message=message, metrics=metrics)
+
+    @mcp.tool()
     def cloud_instances() -> dict:
         """List read-only cloud compute instances across configured AutoDL, SCNet, and MornAI providers."""
         return _client().cloud_instances()

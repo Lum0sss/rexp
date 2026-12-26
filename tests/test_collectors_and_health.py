@@ -4,9 +4,13 @@ from __future__ import annotations
 import unittest
 
 from rexp.hub.kernel.store import TelemetryStore
-from rexp.hub.plugins.collectors.health_probe import parse_gpu_health_output
+from rexp.hub.plugins.collectors.health_probe import HealthProbeCollector, parse_gpu_health_output
 from rexp.hub.plugins.collectors.linux_cpu import build_linux_cpu_script, parse_cpu_stat_line
-from rexp.hub.plugins.collectors.nvidia_smi import parse_compute_apps_output, parse_nvidia_smi_line
+from rexp.hub.plugins.collectors.nvidia_smi import (
+    parse_combined_compute_apps_output,
+    parse_compute_apps_output,
+    parse_nvidia_smi_line,
+)
 from rexp.hub.plugins.collectors.win_cpu import build_win_cpu_command
 
 
@@ -146,6 +150,52 @@ class TestCollectorsAndHealth(unittest.TestCase):
         self.assertTrue(g0["excluded"])
         self.assertEqual(g0["excludedReason"], "hardware_fault")
         self.assertFalse(g1["excluded"])
+
+    def test_health_probe_command_failure_empty_output_and_case_insensitive_bus_id(self):
+        probe = HealthProbeCollector()
+
+        class _FakeRunner:
+            def __init__(self, responses):
+                self._res = list(responses)
+
+            def exec(self, _ssh, _cmd, timeout_s=20.0):
+                return self._res.pop(0)
+
+        # Failed SSH / nvidia-smi command MUST return critical, NEVER healthy!
+        rep_fail = probe.probe_node(
+            {"id": "n1", "ssh": {"alias": "n1"}, "noGpu": False},
+            _FakeRunner([{"ok": False, "returncode": 255, "stdout": "", "stderr": "ssh: connection refused"}]),
+        )
+        self.assertEqual(rep_fail["status"], "critical")
+        self.assertIn("connection refused", rep_fail["findings"][0]["message"])
+
+        # Empty GPU output on a GPU node MUST return critical!
+        rep_empty = probe.probe_node(
+            {"id": "n1", "ssh": {"alias": "n1"}, "noGpu": False},
+            _FakeRunner([
+                {"ok": True, "returncode": 0, "stdout": "", "stderr": ""},
+                {"ok": True, "returncode": 0, "stdout": "", "stderr": ""},
+            ]),
+        )
+        self.assertEqual(rep_empty["status"], "critical")
+
+        # Case-insensitive PCI Bus ID matching (lowercase hex in CSV vs uppercase in -q output)
+        csv_low = "0, GPU-A, RTX 4080 SUPER, 00000000:86:00.a, 4, 4, 16, 16, 40, 20.0, 0, 0x0, P8"
+        det_up = "GPU 00000000:86:00.A\n  Current : Enabled\n"
+        rep_case = parse_gpu_health_output(csv_low, det_up)
+        self.assertEqual(rep_case["gpus"][0]["eccMode"], "Enabled")
+
+    def test_combined_compute_apps_with_ps_users_and_linux_cpu_inactive_fallback(self):
+        combined = (
+            "GPU-4080S-UUID, 13138, /usr/bin/python3, 24100\n"
+            "---REXP-PS---\n"
+            "  13138 researcher\n"
+            "      1 root\n"
+        )
+        procs = parse_combined_compute_apps_output(combined)
+        self.assertEqual(len(procs), 1)
+        self.assertEqual(procs[0]["user"], "researcher")
+        self.assertIn("i=${i:-0}", build_linux_cpu_script(2))
 
 
 if __name__ == "__main__":

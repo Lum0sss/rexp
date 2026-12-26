@@ -122,6 +122,7 @@ class SseHub:
         self.heartbeat_s = max(0.2, heartbeat_ms / 1000.0)
 
         self._lock = threading.RLock()
+        self._viewer_lock = threading.Lock()
         self._clients: set[SseClient] = set()
         self._dirty = False
         self._flush_timer: threading.Timer | None = None
@@ -146,6 +147,17 @@ class SseHub:
         with self._lock:
             return len(self._clients)
 
+    def _sync_viewer_count(self) -> None:
+        """Serialize viewer count notifications using live client count to prevent race reversals."""
+        if self.plugin_host is None:
+            return
+        with self._viewer_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                live_count = len(self._clients)
+            self.plugin_host.set_viewer_count(live_count)
+
     def subscribe(self) -> SseClient:
         client = SseClient(self)
         with self._lock:
@@ -153,13 +165,14 @@ class SseHub:
                 client.close()
                 return client
             self._clients.add(client)
-            count = len(self._clients)
-        # Notify OnDemandController before initial snapshot so snapshot reflects active/viewers
-        if self.plugin_host is not None:
-            self.plugin_host.set_viewer_count(count)
-        client.push(format_sse_frame("snapshot", self.store.build_snapshot()))
-        if self.plugin_host is not None:
-            client.push(format_sse_frame("plugins", self.plugin_host.get_plugin_statuses()))
+        try:
+            self._sync_viewer_count()
+            client.push(format_sse_frame("snapshot", self.store.build_snapshot()))
+            if self.plugin_host is not None:
+                client.push(format_sse_frame("plugins", self.plugin_host.get_plugin_statuses()))
+        except Exception:
+            self.unsubscribe(client)
+            raise
         return client
 
     def unsubscribe(self, client: SseClient) -> None:
@@ -168,10 +181,9 @@ class SseHub:
             if client in self._clients:
                 self._clients.discard(client)
                 removed = True
-                count = len(self._clients)
         client.close()
-        if removed and self.plugin_host is not None and not self._closed:
-            self.plugin_host.set_viewer_count(count)
+        if removed:
+            self._sync_viewer_count()
 
     def _schedule_snapshot(self) -> None:
         with self._lock:
