@@ -101,7 +101,7 @@ export interface HealthGpuInfo {
   pciBusId: string;
   pcieGenCur: number | null;
   pcieGenMax: number | null;
-  pcieWidtr: number | null;
+  pcieWidthCur: number | null;
   pcieWidthMax: number | null;
   tempC: number | null;
   powerW: number | null;
