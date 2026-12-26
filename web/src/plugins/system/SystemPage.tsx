@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useId, useState } from "react";
-import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
   CircleCheck,
   CircleMinus,
   CircleX,
+  FileCog,
   Info,
   Laptop,
+  MapPin,
   Monitor,
   Network,
   Pencil,
@@ -14,17 +15,21 @@ import {
   Radio,
   RefreshCw,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Telescope,
   Trash2,
   TriangleAlert,
-  Undo2,
-  X,
+  Workflow,
+  Wrench,
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
 import { Pill, type PillTone } from "../../components/ui/Pill";
 import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
-import { api } from "../../lib/api";
+import { toast } from "../../components/ui/Toast";
+import { api, errorText } from "../../lib/api";
+import { featureKind, featureLabel, sortFeatures, zoneLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
@@ -33,6 +38,7 @@ import type {
   FutureProviderBlueprint,
   NodeSnapshot,
   PluginEntry,
+  PluginManifestStatus,
   PluginStatuses,
   StaticHostConfig,
 } from "../../types";
@@ -86,137 +92,6 @@ function hostLive(host: StaticHostConfig, node: NodeSnapshot | undefined): { ton
   if (states.some((s) => s === "connected")) return { tone: "ok", label: "采集中" };
   if (states.length > 0 && states.every((s) => s === "idle")) return { tone: "standby", label: "待机节能" };
   return { tone: "off", label: "连接中" };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Toasts (feedback + undo) — solid surface, no blur; portaled so nothing can trap them
-// ─────────────────────────────────────────────────────────────────────────────
-
-interface Toast {
-  id: number;
-  tone: "ok" | "crit";
-  text: string;
-  action?: { label: string; run: () => void };
-}
-
-function ToastViewport({ toasts, onDismiss }: { toasts: Toast[]; onDismiss: (id: number) => void }) {
-  return createPortal(
-    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-[70] flex flex-col items-center gap-2 px-3">
-      <AnimatePresence initial={false}>
-        {toasts.map((t) => (
-          <motion.div
-            key={t.id}
-            initial={{ opacity: 0, y: 16, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.96 }}
-            transition={spring.pop}
-            role={t.tone === "crit" ? "alert" : "status"}
-            className="pointer-events-auto flex w-full max-w-md items-center gap-2.5 rounded-xl border border-line-strong bg-raised px-3.5 py-2.5 text-[12.5px] text-ink shadow-pop"
-          >
-            {t.tone === "crit" ? (
-              <TriangleAlert className="size-4 shrink-0 text-crit" />
-            ) : (
-              <CircleCheck className="size-4 shrink-0 text-ok" />
-            )}
-            <span className="min-w-0 flex-1 break-words">{t.text}</span>
-            {t.action && (
-              <Button
-                size="xs"
-                variant="secondary"
-                icon={Undo2}
-                onClick={() => {
-                  t.action?.run();
-                  onDismiss(t.id);
-                }}
-              >
-                {t.action.label}
-              </Button>
-            )}
-            <button
-              type="button"
-              onClick={() => onDismiss(t.id)}
-              aria-label="关闭提示"
-              className="grid size-6 place-items-center rounded-md text-ink-3 hover:bg-surface-3 hover:text-ink"
-            >
-              <X className="size-3.5" />
-            </button>
-          </motion.div>
-        ))}
-      </AnimatePresence>
-    </div>,
-    document.body
-  );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Dialog — spring scale/fade in, solid overlay (no backdrop blur)
-// ─────────────────────────────────────────────────────────────────────────────
-
-function Dialog({
-  open,
-  onClose,
-  labelledBy,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  labelledBy: string;
-  children: React.ReactNode;
-}) {
-  useEffect(() => {
-    if (!open) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open, onClose]);
-
-  return createPortal(
-    <AnimatePresence>
-      {open && (
-        <motion.div key="dialog-root" className="fixed inset-0 z-[60]">
-          <motion.div
-            className="absolute inset-0"
-            style={{ backgroundColor: "var(--gh-overlay)" }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }}
-            aria-hidden="true"
-          />
-          <div
-            className="absolute inset-0 flex items-start justify-center overflow-y-auto overscroll-contain px-3 py-6 sm:items-center sm:py-10"
-            onMouseDown={(e) => {
-              if (e.target === e.currentTarget) onClose();
-            }}
-          >
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby={labelledBy}
-              className="relative w-full max-w-[640px] rounded-2xl border border-line-strong bg-surface p-5 shadow-pop"
-              initial={{ opacity: 0, y: 14, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.98, transition: { duration: 0.14 } }}
-              transition={spring.modal}
-            >
-              {children}
-            </motion.div>
-          </div>
-        </motion.div>
-      )}
-    </AnimatePresence>,
-    document.body
-  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -309,6 +184,7 @@ function HostRow({
               </span>
             ))}
           </div>
+          <HostScheduling host={host} />
           {(host.note || host.id !== host.name) && (
             <div className="mt-1 truncate font-mono text-[10.5px] text-ink-4">
               {host.id}
@@ -329,16 +205,159 @@ function HostRow({
   );
 }
 
+/** Scheduling identity of a host: zone, Slurm node name, capability tags and masked cards. */
+function HostScheduling({ host }: { host: StaticHostConfig }) {
+  const features = sortFeatures((host.features ?? []).filter((f) => featureKind(f) !== "zone"));
+  const masked = host.excludedGpus ?? [];
+  if (!host.zone && !host.slurmNode && features.length === 0 && masked.length === 0) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+      {host.zone && (
+        <Pill icon={MapPin} title="调度区域">
+          {zoneLabel(host.zone)}
+        </Pill>
+      )}
+      {host.slurmNode && (
+        <Pill icon={Workflow} mono title="对应的 Slurm 节点名">
+          {host.slurmNode}
+        </Pill>
+      )}
+      {features.map((f) => (
+        <Pill key={f} tone={featureKind(f) === "capability" ? "accent" : "neutral"}>
+          {featureLabel(f)}
+        </Pill>
+      ))}
+      {masked.length > 0 && (
+        <Pill tone="crit" icon={Wrench} title="故障屏蔽：不参与调度、空闲统计与告警，不会被自动恢复">
+          屏蔽 GPU {masked.join(", ")}
+        </Pill>
+      )}
+    </div>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Plugin matrix
 // ─────────────────────────────────────────────────────────────────────────────
 
-const PLUGIN_GROUPS: Array<{ key: keyof PluginStatuses; title: string; sub: string }> = [
+type PluginGroupKey = "providers" | "schedulers" | "collectors" | "modules" | "auth";
+
+const PLUGIN_GROUPS: Array<{ key: PluginGroupKey; title: string; sub: string }> = [
   { key: "providers", title: "算力来源", sub: "Providers · 发现节点" },
+  { key: "schedulers", title: "调度器", sub: "Schedulers · Slurm 作业与单卡 Drain" },
   { key: "collectors", title: "指标采集", sub: "Collectors · 采集探针" },
   { key: "modules", title: "功能模块", sub: "Modules · 业务接口" },
   { key: "auth", title: "认证策略", sub: "Auth · 登录与权限" },
 ];
+
+function basename(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/** Declarative plugin manifest (plugins.yaml): validation state + one-click hot reload. */
+function ManifestCard({
+  plugins,
+  isAdmin,
+  reloading,
+  onReload,
+}: {
+  plugins: PluginStatuses | null;
+  isAdmin: boolean;
+  reloading: boolean;
+  onReload: () => void;
+}) {
+  const m: PluginManifestStatus | undefined = plugins?.manifest;
+  const epErrors = plugins?.entryPointErrors ?? [];
+  const failClosed = plugins?.authFailClosed ?? null;
+  const errors = m?.errors ?? [];
+  const all = plugins
+    ? [...plugins.auth, ...plugins.providers, ...plugins.collectors, ...plugins.modules, ...(plugins.schedulers ?? [])]
+    : [];
+  const running = all.filter((p) => p.enabled && (p.status === "running" || p.status === "active")).length;
+  const enabled = all.filter((p) => p.enabled).length;
+  const ok = Boolean(m?.valid) && epErrors.length === 0 && !failClosed;
+
+  return (
+    <section data-testid="manifest-card" className="rounded-xl border border-line bg-surface shadow-card">
+      <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-2 ring-1 ring-inset ring-line">
+            <FileCog className="size-4 text-ink-3" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-semibold text-ink">插件清单</span>
+              {m ? (
+                <Pill tone={ok ? "ok" : m.valid ? "warn" : "crit"} icon={ok ? CircleCheck : m.valid ? TriangleAlert : CircleX}>
+                  {m.valid ? (ok ? "校验通过" : "部分插件加载失败") : `${errors.length} 处错误`}
+                </Pill>
+              ) : (
+                <Pill tone="standby">读取中</Pill>
+              )}
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11.5px] text-ink-3">
+              {m && (
+                <>
+                  <span className="font-mono text-[11px]">{basename(m.configPath)}</span>
+                  <span>· schema v{m.schemaVersion}</span>
+                  <span>· {m.loadedFromFile ? "来自清单文件" : "未找到清单，使用内置默认"}</span>
+                </>
+              )}
+              <span>
+                · <span className="tabular-nums text-ink-2">{running}</span>/{enabled} 个已启用插件运行中
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 sm:ml-auto">
+          <span className="hidden text-[11.5px] text-ink-4 md:inline">改完 plugins.yaml 后热重载，启停即时生效，无需重启 Hub</span>
+          {isAdmin && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={RefreshCw}
+              iconClassName={reloading ? "opacity-40" : undefined}
+              onClick={onReload}
+              disabled={reloading}
+              data-testid="reload-plugins"
+            >
+              {reloading ? "重载中…" : "热重载插件"}
+            </Button>
+          )}
+        </div>
+      </div>
+      {(errors.length > 0 || epErrors.length > 0 || failClosed) && (
+        <ul className="space-y-1 border-t border-line px-4 py-2.5 text-[11.5px]">
+          {failClosed && (
+            <li className="flex items-start gap-1.5 text-crit">
+              <ShieldAlert className="mt-px size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">认证已失败关闭（fail-closed）：{failClosed}</span>
+            </li>
+          )}
+          {errors.map((e, i) => (
+            <li key={`m${i}`} className="flex items-start gap-1.5 text-ink-2">
+              <CircleX className="mt-px size-3.5 shrink-0 text-crit" />
+              <span className="min-w-0 break-words">
+                {e.path && <span className="mr-1.5 font-mono text-[11px] text-ink-3">{e.path}</span>}
+                {e.message ?? e.code ?? "清单校验失败"}
+              </span>
+            </li>
+          ))}
+          {epErrors.map((e, i) => (
+            <li key={`e${i}`} className="flex items-start gap-1.5 text-ink-2">
+              <TriangleAlert className="mt-px size-3.5 shrink-0 text-warn" />
+              <span className="min-w-0 break-words">
+                <span className="mr-1.5 font-mono text-[11px] text-ink-3">{e.entryPoint ?? "entry-point"}</span>
+                {e.error ?? "加载失败"}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 function PluginGroup({ title, sub, items }: { title: string; sub: string; items: PluginEntry[] }) {
   const running = items.filter((p) => p.enabled && p.status === "running").length;
@@ -411,21 +430,15 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [editorKey, setEditorKey] = useState(0);
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
-  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const dialogTitleId = useId();
 
   const isAdmin = ctx.user?.role === "admin";
   const monitoring = ctx.snapshot?.monitoring;
 
-  const dismissToast = useCallback((id: number) => setToasts((ts) => ts.filter((t) => t.id !== id)), []);
-  const pushToast = useCallback(
-    (t: Omit<Toast, "id">) => {
-      const id = Date.now() + Math.random();
-      setToasts((ts) => [...ts.slice(-2), { ...t, id }]);
-      window.setTimeout(() => dismissToast(id), t.tone === "crit" ? 8000 : 6000);
-    },
-    [dismissToast]
-  );
+  const pushToast = useCallback((t: { tone: "ok" | "crit"; text: string; action?: { label: string; run: () => void } }) => {
+    toast.push(t);
+  }, []);
 
   const loadHosts = useCallback(async () => {
     try {
@@ -508,11 +521,29 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   };
 
+  const handleReloadPlugins = async () => {
+    setReloadingPlugins(true);
+    try {
+      const res = await api.reloadPlugins();
+      const m = res.manifest;
+      toast.push({
+        tone: m.valid ? "ok" : "crit",
+        text: m.valid ? "插件清单已热重载" : `插件清单有 ${m.errors.length} 处错误，已保留上一次的有效配置`,
+        detail: m.loadedFromFile ? `来自 ${basename(m.configPath)}` : "未找到清单文件，使用内置默认",
+      });
+      await ctx.refreshSnapshot();
+    } catch (e) {
+      toast.push({ tone: "crit", text: "热重载插件失败", detail: errorText(e) });
+    } finally {
+      setReloadingPlugins(false);
+    }
+  };
+
   const nodeById = new Map((ctx.snapshot?.nodes ?? []).map((n) => [n.id, n] as const));
   const graceSec = Math.round((monitoring?.standbyGraceMs ?? 15000) / 1000);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="system-page">
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (
         <section className="flex flex-col gap-3 rounded-xl border border-line bg-surface px-4 py-3.5 shadow-card sm:flex-row sm:items-center">
@@ -611,6 +642,14 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           插件运行状态
           <span className="text-[12px] font-normal text-ink-3">单个插件故障不影响其余功能</span>
         </h2>
+        <div className="mb-3">
+          <ManifestCard
+            plugins={ctx.plugins}
+            isAdmin={isAdmin}
+            reloading={reloadingPlugins}
+            onReload={() => void handleReloadPlugins()}
+          />
+        </div>
         {ctx.plugins ? (
           <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
             {PLUGIN_GROUPS.map((g) => (
@@ -663,7 +702,6 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         </Dialog>
       )}
 
-      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 };

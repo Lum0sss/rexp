@@ -1,3 +1,7 @@
+// Wire types for the unified Python Hub `/api/*` contract (rexp/hub/plugins/modules/*.py).
+// Every field added after v2 is optional: the `/api/v1` rule is "only add, never remove, default
+// on absence", so an older Hub that does not send a field must still render.
+
 export interface Capabilities {
   listInstances: boolean;
   telemetryGpu: boolean;
@@ -11,15 +15,34 @@ export interface Capabilities {
   nonGpu: boolean;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Monitor snapshot
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Physical location / network tier of a node. */
+export type ZoneId = "zone-a" | "zone-b" | "cloud";
+
 export interface GpuProcess {
   gpuUuid: string;
   pid: number;
   name: string;
   fullName?: string;
+  user?: string;
   usedMiB: number;
 }
 
+/** Who holds a GPU: a Slurm job, or a process started outside Slurm ("野进程"). */
+export interface GpuOwner {
+  source: "slurm" | "external";
+  jobId?: string;
+  jobName?: string;
+  user?: string;
+  pids?: number[];
+  processName?: string;
+}
+
 export interface GpuMetric {
+  /** Physical index as reported by nvidia-smi. */
   index: number;
   uuid: string;
   name: string;
@@ -33,6 +56,21 @@ export interface GpuMetric {
   clockGrMHz: number | null;
   processes?: GpuProcess[];
   idleSince: number | null;
+  /** NVIDIA performance state, e.g. "P0" / "P8". */
+  pstate?: string | null;
+  /** Slurm GRES index (null for statically masked GPUs that Slurm does not manage). */
+  slurmIndex?: number | null;
+  /** Statically masked in the host config (broken card). */
+  excluded?: boolean;
+  excludedReason?: string | null;
+  /** Drained in Slurm: `manual_exclude:` / `hardware_fault:` / `external_process:` prefixes. */
+  drained?: boolean;
+  drainReason?: string | null;
+  owner?: GpuOwner | null;
+  /** Zombie: VRAM / process held but ~0 % compute for ≥ 30 min. */
+  stalled?: boolean;
+  stalledSince?: number | null;
+  stalledMinutes?: number;
 }
 
 export interface CpuMetric {
@@ -63,13 +101,19 @@ export interface HealthGpuInfo {
   pciBusId: string;
   pcieGenCur: number | null;
   pcieGenMax: number | null;
-  pcieWidthCur: number | null;
+  pcieWidtr: number | null;
   pcieWidthMax: number | null;
   tempC: number | null;
   powerW: number | null;
   util: number | null;
   throttleHex: string;
   eccMode: string;
+  pstate?: string | null;
+  /** Link trained down because the card idles in P8 — expected, not a fault. */
+  pciePowerSaving?: boolean;
+  pcieStatus?: "optimal" | "idle_power_saving" | "degraded";
+  excluded?: boolean;
+  excludedReason?: string | null;
 }
 
 export interface HealthReport {
@@ -96,6 +140,15 @@ export interface HistoryPoint {
   }>;
 }
 
+/** One drained GRES entry, indexed in Slurm index space. */
+export interface SlurmDrainedGpu {
+  index: number;
+  tresName?: string;
+  gpuType?: string;
+  reason?: string;
+  uuid?: string;
+}
+
 export interface NodeSnapshot {
   id: string;
   provider: string;
@@ -104,7 +157,7 @@ export interface NodeSnapshot {
   region: string;
   status: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "dcu" | "rocm" | "none";
+  accelerator: "nvidia" | "" | "rocm" | "none";
   noGpu: boolean;
   protected: boolean;
   ssh: {
@@ -127,11 +180,22 @@ export interface NodeSnapshot {
   health: HealthReport | null;
   updatedAt: number;
   sparkline: HistoryPoint[];
+  zone?: ZoneId | string;
+  /** Hardware capability tags shared with Slurm `--constraint` (fp16, bf16, fp8, nvlink, vram32g…). */
+  features?: string[];
+  slurmNode?: string;
+  slurmState?: string[];
+  drainedGpus?: SlurmDrainedGpu[];
+  excludedGpus?: number[];
+  excludedGpuReasons?: Record<string, string>;
+  physicalToSlurmIndex?: Record<string, number>;
+  gpuOwners?: Record<string, GpuOwner>;
 }
 
 export interface ClusterSummary {
   totalNodes: number;
   onlineNodes: number;
+  /** Usable GPUs (statically masked cards are not counted). */
   totalGpus: number;
   activeGpus: number;
   idleGpus: number;
@@ -145,6 +209,9 @@ export interface ClusterSummary {
   usedMemBytes: number;
   totalMemBytes: number;
   hourlyCost: number;
+  excludedGpus?: number;
+  drainedGpus?: number;
+  stalledGpus?: number;
 }
 
 export interface MonitoringState {
@@ -162,9 +229,13 @@ export interface MonitorSnapshot {
   monitoring?: MonitoringState;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Plugins & identity
+// ─────────────────────────────────────────────────────────────────────────────
+
 export interface PluginEntry {
   id: string;
-  kind: "auth" | "provider" | "collector" | "module";
+  kind: "auth" | "provider" | "collector" | "module" | "scheduler";
   name: string;
   version: string;
   description: string;
@@ -175,11 +246,23 @@ export interface PluginEntry {
   capabilities: Capabilities;
 }
 
+export interface PluginManifestStatus {
+  schemaVersion: number;
+  configPath: string;
+  loadedFromFile: boolean;
+  valid: boolean;
+  errors: Array<{ code?: string; path?: string; message?: string }>;
+}
+
 export interface PluginStatuses {
   auth: PluginEntry[];
   providers: PluginEntry[];
   collectors: PluginEntry[];
   modules: PluginEntry[];
+  schedulers?: PluginEntry[];
+  manifest?: PluginManifestStatus;
+  authFailClosed?: string | null;
+  entryPointErrors?: Array<{ entryPoint?: string; error?: string }>;
 }
 
 export interface AuthUser {
@@ -202,11 +285,17 @@ export interface StaticHostConfig {
   user: string;
   jumpHost: string;
   os: "linux" | "windows";
-  accelerator: "nvidia" | "dcu" | "rocm" | "none";
+  accelerator: "nvidia" | "" | "rocm" | "none";
   gpuFilter: string;
   tags: string[];
   note: string;
   enabled: boolean;
+  zone?: ZoneId | string;
+  features?: string[];
+  /** Physical GPU indices masked as broken (never scheduled, never auto-resumed). */
+  excludedGpus?: number[];
+  slurmNode?: string;
+  physicalToSlurmIndex?: Record<string, number>;
 }
 
 export interface FutureProviderBlueprint {
@@ -214,4 +303,212 @@ export interface FutureProviderBlueprint {
   name: string;
   description: string;
   plannedCapabilities: Partial<Capabilities>;
+}
+
+/** Standard success envelope (`ok_envelope`). */
+export interface OkEnvelope<D = Record<string, unknown>> {
+  ok: boolean;
+  message: string;
+  jobId?: string;
+  state?: string;
+  nextAction?: string;
+  details?: D;
+  data?: unknown;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Jobs (Slurm 26.11)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SchedulerStatus {
+  available: boolean;
+  backend: string | null;
+  release?: string;
+  cluster?: string;
+  nodeCount?: number;
+  activeJobs?: number;
+  reason?: string;
+}
+
+/** Node as exposed by `/api/plugins/jobs/capabilities` (Slurm index space). */
+export interface SlurmCapNode {
+  name: string;
+  partitions: string[];
+  state: string[];
+  features: string[];
+  gpuTypes: Record<string, number>;
+  gpusTotal: number;
+  availableGpus: number;
+  drainedGpus: SlurmDrainedGpu[];
+}
+
+export interface JobCapabilities {
+  available: boolean;
+  partitions: string[];
+  gpuTypes: Array<{ name: string; total: number }>;
+  features: {
+    all: string[];
+    precision: string[];
+    interconnect: string[];
+    vram: string[];
+    zones: string[];
+  };
+  nodes: SlurmCapNode[];
+}
+
+export interface JobReport {
+  progress?: number | null;
+  stage?: string | null;
+  message?: string | null;
+  metrics?: Record<string, unknown> | null;
+  updatedAt?: number | null;
+}
+
+/** Canonical job state (generic 10-state FSM, see `map_slurm_state`). */
+export type JobState =
+  | "queued"
+  | "preparing"
+  | "running"
+  | "verifying"
+  | "completed"
+  | "cancelling"
+  | "cancelled"
+  | "failed"
+  | "recovering"
+  | "orphaned";
+
+export interface SlurmJob {
+  jobId: string;
+  name: string;
+  user: string;
+  account?: string;
+  partition?: string;
+  qos?: string;
+  state: JobState | string;
+  slurmStates?: string[];
+  stateReason?: string;
+  stateDescription?: string;
+  /** Compressed Slurm hostlist, e.g. "node-[1-3]". */
+  nodes?: string;
+  nodeList?: string[];
+  requiredNodes?: string;
+  excludedNodes?: string;
+  features?: string;
+  featureList?: string[];
+  cpus?: number;
+  memoryMb?: number | null;
+  timeLimitMin?: number | null;
+  gpuCount?: number;
+  gpuType?: string | null;
+  allocatedGpuIndices?: number[];
+  allocatedGpuIndicesByNode?: Record<string, number[]>;
+  /** Unix seconds. */
+  submitTime?: number | null;
+  startTime?: number | null;
+  endTime?: number | null;
+  elapsedSec?: number;
+  command?: string;
+  submitLine?: string;
+  workdir?: string;
+  exitCode?: number | null;
+  report?: JobReport | null;
+}
+
+export type JobKind = "command" | "interactive" | "experiment";
+
+export interface SubmitJobPayload {
+  jobKind: JobKind;
+  name: string;
+  command?: string;
+  partition?: string | null;
+  nodelist?: string[];
+  excludeNodes?: string[];
+  gpuType?: string | null;
+  gpuCount?: number;
+  features?: string[];
+  excludeFeatures?: string[];
+  cpus?: number;
+  memMb?: number;
+  timeLimit?: string | null;
+  enforceNvlink?: boolean;
+  workdir?: string | null;
+  signalBeforeEnd?: string | null;
+}
+
+export interface InteractiveSession {
+  jobId: string;
+  node: string | null;
+  workdir: string;
+  sshCommand: string;
+  srunAttachCommand: string;
+  vscodeUri: string;
+}
+
+export interface SubmitJobDetails {
+  argv?: string[];
+  assignedNode?: string | null;
+  interactive?: InteractiveSession;
+}
+
+export interface GpuActionDetails {
+  node?: string;
+  gpuIndex?: number;
+  reason?: string;
+  slurmIndex?: number;
+  physicalIndex?: number | null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cloud compute providers
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type CloudProviderId = "autodl" | "scnet" | "mornai";
+
+export interface CloudProviderStatus {
+  id: CloudProviderId | string;
+  name?: string;
+  configured: boolean;
+  enabled: boolean;
+  message?: string;
+  capabilities?: Partial<Capabilities>;
+}
+
+export interface CloudInstance {
+  id: string;
+  provider: CloudProviderId | string;
+  name: string;
+  region?: string;
+  status: string;
+  gpuName?: string;
+  gpuCount?: number;
+  hourlyPrice?: number | null;
+  currency?: string;
+  tier?: string;
+  clusterId?: string;
+  ssh?: { host?: string; port?: number; user?: string; commandHint?: string } | null;
+  mock?: boolean;
+}
+
+export interface CloudInstancesResponse {
+  instances: CloudInstance[];
+  providers: Record<string, { configured: boolean; enabled: boolean; message?: string; error?: string }>;
+}
+
+export interface CloudWallet {
+  configured: boolean;
+  provider: string;
+  balance: number | null;
+  currency?: string;
+  message?: string;
+}
+
+export type CloudPowerAction = "on" | "off" | "non_gpu" | "release";
+
+export interface CloudPowerResult {
+  ok?: boolean;
+  configured?: boolean;
+  provider?: string;
+  instanceId?: string;
+  action?: string;
+  message?: string;
 }

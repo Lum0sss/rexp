@@ -391,3 +391,15 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
   - `collectors/{nvidia_smi,linux_cpu,win_cpu,health_probe}`：零代理采集与只读体检；`health_probe` 同步查询 `pstate`，空载 `P8`（或低功耗 `util<=5` 且 `powerW<=25`）的 PCIe Gen1 节能降速标记为正常节能不误报黄标，满载降速才告警；节点 `excludedGpus` 静态屏蔽坏卡并从可用总量中剔除。
   - `providers/{static_ssh,slurm_nodes,mock,autodl,scnet,mornai}`：支持本地/SSH 静态节点、Slurm 叠加层、4 节点异构 Mock 与标准库轻封装云算力（无凭据静默降级，绝不泄露密钥/密码）。
   - `modules/{monitor,health,jobs,nodes_admin,cloud}`：统一挂载 `/api/me`、`/api/plugins`、`/api/stream` 与 `/api/plugins/*` 路由至 `rexp/hub/http_api.py`，并同步在 `rexp/hub/mcp.py` 暴露对应 MCP 工具。
+
+### 统一 Web 前端（Stage 2b：`web/` 插件化页面，移除过渡期 Node `monitor/`）
+
+`web/`（React 19 + Tailwind v4 + motion/react）是唯一前端，由 `rexp hub serve` 直接托管（`REXP_WEB_DIST` → 包内 `rexp/hub/web` → 仓库 `web/dist` 依次查找）。过渡期的 Node.js `monitor/` 服务端与其 `node --test` 用例已整体删除，全部接口由 Python 微内核提供（`/api/me`、`/api/plugins`、`/api/stream`、`/api/plugins/*`）。
+
+- **前端插件注册表**（`web/src/lib/plugin-registry.tsx`）：每个页面是一个 `UiPlugin`，注册顶层导航（`NavItemDef`，可带手机端短标签 `shortLabel`）或插槽（`node-card-badges` / `node-card-actions` / `node-detail-tabs`），壳层（`web/src/shell/AppShell.tsx`）不感知具体业务。内置：`monitor`（算力大盘）、`health`（节点抽屉「硬件体检」页签）、`jobs`（作业与选卡）、`cloud`（云算力）、`system`（插件与节点）。
+- **共享词汇**（`web/src/lib/fleet.ts`）：区域（Zone A 万兆主力 / Zone B 边缘 / 云端）、能力标签（FP16/BF16/FP8/FP4/NVLink/P2P、显存档位）与每卡调度角色 `gpuRole()`（空闲 / Slurm 作业 / 野进程 / 僵尸卡 / 已排除 / 故障屏蔽），大盘、悬停卡片、抽屉与选卡器对同一张卡给出同一结论，规则与 `store.py` / `drain_guard.py` 一致；故障屏蔽卡永不计为空闲或容量。
+- **算力大盘**：区域 × 状态（全部 / 有空闲 / 满载 / 需关注）组合筛选；GPU 水箱叠加野进程、僵尸卡、已排除（斜纹 + 禁止图标）与故障屏蔽（红色交叉斜纹 + 扳手、无水位）；节点抽屉展示能力标签、每卡「物理 # / Slurm #」编号与归属作业进度，并可就地「手动排除 / 恢复调度」（调用 `POST /api/plugins/jobs/nodes/:node/gpus/:idx/drain|resume`，`indexSpace=physical`，toast 撤销）；故障屏蔽卡不可从界面恢复。
+- **作业与选卡**：候选机器按共享 GPU 轴对齐成条，需求卡数为分界线；硬条件不满足的机器进入带原因的收纳区（一键放宽）；实时显示与后端 `build_sbatch_argv` 同序的 `--partition/--nodelist/--exclude/--gres/--constraint`；三种模式（任意命令 / 交互开发卡 / 规范实验）显式提交；队列按 运行中 / 排队中 / 已结束 分栏，展示 `rexp report` 自报进度与指标，取消需二次确认。
+- **云算力**：AutoDL / SCNet / MornAI 状态与余额（仅对已配置账户请求钱包）、按计费状态分栏的实例、SSH 复制；开机 / 无卡开机 / 关机立即生效带撤销，释放需输入实例名确认。
+- **零空闲 GPU 红线**：无常驻 `backdrop-filter`、无 `background-attachment: fixed`、无无限动画（状态点静态）；实时数值只用 CSS `transform` + `React.memo`，弹簧动效只在交互瞬间。
+- **CI**：`frontend-build` 产出 `web/dist`；`ui-smoke` 复用 `python-tests` 的 `.venv` 缓存，以 `python -m rexp hub serve --mock --monitoring-mode always` 托管该产物，运行 `tools/ui_smoke.cjs`（Playwright）采集 `desktop-1440 / desktop-drawer / desktop-jobs / desktop-cloud / mobile-390 / mobile-jobs-390` 截图并断言 0 console error、0 page error、0 个 4xx/5xx 请求及 v2 排版修复项。

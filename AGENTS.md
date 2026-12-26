@@ -27,7 +27,7 @@
 - CLI 命令/参数/行为变化 → 更新 [skills/platform-operations/SKILL.md](skills/platform-operations/SKILL.md) 与 [docs/使用说明书.md](docs/使用说明书.md)
 - 实验编写约定（Experiment API / 目录规范 / config schema）变化 → 更新 [skills/experiment-authoring/SKILL.md](skills/experiment-authoring/SKILL.md)
 - 架构/Schema 变化 → 更新 [docs/architecture.md](docs/architecture.md) 与 [docs/schemas.md](docs/schemas.md)
-- 新增/修改功能 → 补充或修改 [tests/](tests/) / [monitor/tests/](monitor/tests/) 用例，并确保 GitHub Actions CI 全绿
+- 新增/修改功能 → 补充或修改 [tests/](tests/) 用例（前端改动同步更新 `tools/ui_smoke.cjs` 截图回归断言），并确保 GitHub Actions CI 全绿
 
 ## 基本约束
 

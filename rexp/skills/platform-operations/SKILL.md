@@ -632,4 +632,10 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
   - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复；含坏卡的节点可通过 `physicalToSlurmIndex`（或按非屏蔽卡升序自动压缩映射）精确对齐物理 GPU 与 Slurm GRES 索引；
   - 运行中 Slurm 作业可通过 `POST /api/plugins/jobs/<job_id>/report`（或 Slurm `comment`/`extra` JSON）汇报 `progress`/`stage`/`metrics`。
 - 云算力 Provider（AutoDL / SCNet / MornAI）：仅通过环境变量或本地配置提供凭据，未配置时静默返回 `configured: false`；严禁将凭据或私网 IP 写入代码仓库。
+
+### 统一 Web 界面（Stage 2b）
+
+- `rexp hub serve` 直接托管统一前端（`REXP_WEB_DIST` → 包内 `rexp/hub/web` → 仓库 `web/dist`）；Node.js `monitor/` 已删除，不要再尝试 `node monitor/server/index.mjs`。离线演示：`rexp hub serve --host 127.0.0.1 --port 8800 --mock --monitoring-mode always`。
+- 页面：算力大盘（区域 × 状态筛选；抽屉内单卡「手动排除 / 恢复调度」走 `POST /api/plugins/jobs/nodes/<slurmNode>/gpus/<物理序号>/drain|resume` 且 `indexSpace=physical`，带撤销；故障屏蔽卡不可从界面恢复）、作业与选卡（可视化选卡 + 实时 Slurm 参数 + 任意命令 / 交互开发卡 / 规范实验三种显式提交 + 队列取消二次确认）、云算力（余额、实例、SSH 复制、开机 / 无卡开机 / 关机可撤销，释放需输入实例名）、插件与节点（`plugins.yaml` 状态与热重载、主机区域 / 能力标签 / 坏卡屏蔽编辑）。
+- 界面只是同一套 `/api/plugins/*` 接口的前端；Agent 自动化仍优先使用 CLI / MCP（`slurm_capabilities` 等），不要模拟点击。
 中央控制面（内嵌轻量化 Web UI `GET /` 与 HTTP API 共用服务）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / user-list / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口；管理员可通过 `user-add --server-user` 或 Web UI 按服务器 UID 关联成员账号，并通过 `rexp api env-add / env-promote` 登记或提升全组共享环境。看板默认采用“全员只读透明 + 本人可管理 + 管理员全权”模式（每条记录含 `is_owner`/`can_manage`，支持 `--mine` 与按提交者筛选）。Web UI、CLI（`rexp hub tune`）与 Hub MCP（`tune_searches` / `tune_summary` / `tune_trials` / `tune_trial_detail` / `tune_policy`）完整支持跨节点 Ray Tune 搜索查看、收敛/分布/Pareto 图表与本人或管理员 `yield_to_normal` 让位切换。支持 `rexp hub placement-preview` 与 `rexp hub submit auto` 按显卡型号/显存/环境跨节点智能选机，同时保留显式指定节点。AI Agent 可只配置一个 `rexp hub mcp` 管理全集群实验（含 `run_results`、`run_read_file`、`run_evaluate`、`run_analyze` 直读与触发结果分析，以及失败自动附带 `runner.err` 尾部排障摘要），新机接入 Hub 后按 `node_id` 或 `auto` 立即可用；通用 Linux 排错继续配合 SSH-MCP 使用。新节点可通过 `rexp hub join-token` 签发一次性接入码与复制即用命令，配合 `install-lab-node.sh --join ... --join-token ...` 自动回调注册。

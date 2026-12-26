@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       jobs:
-        description: "Selective jobs to run (comma-separated: all,python,monitor,frontend,ui-smoke,package)"
+        description: "Selective jobs to run (comma-separated: all,python,frontend,ui-smoke,package)"
         required: false
         default: "all"
         type: string
@@ -68,23 +68,6 @@ jobs:
       - name: Run Python unittest shard ${{ matrix.shard }}/8
         run: .venv/bin/python tools/run_test_shard.py --shard ${{ matrix.shard }} --total 8
 
-  monitor-tests:
-    name: Monitor Backend Unit Tests (Node 22)
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.jobs == '' ||
-      inputs.jobs == 'all' ||
-      contains(inputs.jobs, 'monitor') ||
-      contains(inputs.jobs, 'package')
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Run zero-dependency monitor backend tests
-        run: node --test monitor/tests/*.test.mjs
-
   frontend-build:
     name: Frontend Typecheck & Vite Build (Multi-Layer Cached)
     if: >-
@@ -137,7 +120,7 @@ jobs:
           retention-days: 7
 
   ui-smoke:
-    name: UI Smoke & Visual Screenshots (Desktop + Mobile, Cached Playwright)
+    name: UI Smoke & Visual Screenshots (Python Hub --mock, Desktop + Mobile)
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
@@ -147,6 +130,33 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Restore Python virtualenv cache (shared with python-tests)
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-py${{ steps.setup-py.outputs.python-version }}-venv-v2-
+
+      - name: Install the Hub into the cached venv
+        run: |
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m venv --clear .venv
+            .venv/bin/pip install --upgrade pip setuptools wheel
+            .venv/bin/pip install --no-build-isolation -e .
+          else
+            .venv/bin/python -c "import setuptools" 2>/dev/null || .venv/bin/pip install --quiet setuptools wheel
+            .venv/bin/pip install --no-deps --no-build-isolation -e .
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -178,60 +188,28 @@ jobs:
             /tmp/pw-runner/node_modules/.bin/playwright install-deps chromium
           fi
 
-      - name: Start monitor server in mock mode and capture desktop + mobile screenshots
+      - name: Start Python Hub (--mock) and capture desktop + mobile screenshots
+        env:
+          REXP_HUB_DIR: /tmp/rexp-hub-ci
+          XDG_CONFIG_HOME: /tmp/rexp-xdg
         run: |
-          node -e '
-            const fs = require("fs");
-            const cfg = JSON.parse(fs.readFileSync("monitor/config.example.json", "utf8"));
-            cfg.storage.sqlitePath = ":memory:";
-            cfg.monitoring = { mode: "on-demand", standbyGraceMs: 15000 };
-            cfg.plugins.providers["static-ssh"].enabled = false;
-            cfg.plugins.providers.mock.enabled = true;
-            cfg.plugins.providers.mock.intervalMs = 800;
-            fs.writeFileSync("/tmp/ci-config.json", JSON.stringify(cfg, null, 2));
-          '
-          GPU_HUB_CONFIG=/tmp/ci-config.json GPU_HUB_HOST=127.0.0.1 GPU_HUB_PORT=3800 node monitor/server/index.mjs &
-          SRV_PID=$!
-          trap "kill $SRV_PID 2>/dev/null || true" EXIT
-          for i in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:3800/api/healthz && break
+          mkdir -p "$REXP_HUB_DIR" "$XDG_CONFIG_HOME" /tmp/shots
+          REXP_WEB_DIST="$PWD/web/dist" .venv/bin/python -m rexp hub serve --host 127.0.0.1 --port 3800 --mock --monitoring-mode always > /tmp/hub.log 2>&1 &
+          HUB_PID=$!
+          trap "kill $HUB_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:3800/api/healthz >/dev/null 2>&1 && break
             sleep 0.5
           done
-          mkdir -p /tmp/shots
-          NODE_PATH=/tmp/pw-runner/node_modules node -e '
-            const { chromium } = require("playwright");
-            (async () => {
-              const browser = await chromium.launch();
-              const errors = [];
-              const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-              page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
-              page.on("console", (m) => { if (m.type() === "error") errors.push("console.error: " + m.text()); });
-              await page.goto("http://127.0.0.1:3800", { waitUntil: "networkidle" });
-              await page.waitForTimeout(1800);
-              await page.screenshot({ path: "/tmp/shots/desktop-1440.png", fullPage: true });
-              const firstCard = page.locator("[data-testid=\"node-card\"], article").first();
-              if (await firstCard.count()) {
-                await firstCard.click();
-                await page.waitForTimeout(800);
-                await page.screenshot({ path: "/tmp/shots/desktop-drawer.png" });
-                await page.keyboard.press("Escape");
-                await page.waitForTimeout(400);
-              }
-              const mob = await browser.newPage({ viewport: { width: 390, height: 844 } });
-              mob.on("pageerror", (e) => errors.push("mobile pageerror: " + e.message));
-              await mob.goto("http://127.0.0.1:3800", { waitUntil: "networkidle" });
-              await mob.waitForTimeout(1500);
-              await mob.screenshot({ path: "/tmp/shots/mobile-390.png", fullPage: true });
-              await browser.close();
-              if (errors.length) {
-                console.error("UI runtime errors:\n" + errors.join("\n"));
-                process.exit(1);
-              }
-              console.log("UI smoke & screenshots captured cleanly!");
-            })();
-          '
+          curl -fsS http://127.0.0.1:3800/api/healthz
+          echo
+          if ! NODE_PATH=/tmp/pw-runner/node_modules SHOT_DIR=/tmp/shots node tools/ui_smoke.cjs; then
+            echo "::group::Hub log"; tail -n 120 /tmp/hub.log; echo "::endgroup::"
+            exit 1
+          fi
 
       - name: Upload UI screenshots artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ui-screenshots-${{ github.sha }}
@@ -245,7 +223,7 @@ jobs:
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'package')
-    needs: [python-tests, monitor-tests, frontend-build]
+    needs: [python-tests, frontend-build]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

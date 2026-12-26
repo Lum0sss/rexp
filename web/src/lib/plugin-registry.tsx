@@ -43,6 +43,8 @@ export interface AppRuntimeContext {
 export interface NavItemDef {
   id: string;
   label: string;
+  /** Compact label for the phone navigation bar (falls back to `label`). */
+  shortLabel?: string;
   icon: React.ComponentType<{ className?: string }>;
   order: number;
   badge?: (ctx: AppRuntimeContext) => string | number | null;

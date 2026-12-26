@@ -1,11 +1,12 @@
 import React, { useId, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Cpu, Laptop, Monitor, Network, Save, Server, TriangleAlert, X } from "lucide-react";
+import { Check, Cpu, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
+import { CAPABILITY_FEATURES, featureLabel, featureTitle, sortFeatures, ZONES } from "../../lib/fleet";
 import { collapse, spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { StaticHostConfig } from "../../types";
+import type { StaticHostConfig, ZoneId } from "../../types";
 
 /** Matches the backend default group for static-ssh hosts. */
 export const DEFAULT_GROUP = "局域网 / ET";
@@ -26,6 +27,20 @@ interface FormState {
   tags: string;
   note: string;
   enabled: boolean;
+  zone: ZoneId;
+  slurmNode: string;
+  features: string[];
+  excludedGpus: number[];
+  /** Preserved as-is: the backend derives it from excludedGpus when empty. */
+  physicalToSlurmIndex: Record<string, number>;
+}
+
+const FEATURE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$/;
+const SUGGESTED_FEATURES = [...CAPABILITY_FEATURES, "vram16g", "vram24g", "vram32g", "vram48g", "vram80g"];
+const GPU_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7];
+
+function asZone(z: string | undefined): ZoneId {
+  return z === "zone-b" || z === "cloud" ? z : "zone-a";
 }
 
 function toForm(h: StaticHostConfig | null): FormState {
@@ -45,6 +60,11 @@ function toForm(h: StaticHostConfig | null): FormState {
     tags: (h?.tags ?? []).join(", "),
     note: h?.note ?? "",
     enabled: h?.enabled ?? true,
+    zone: asZone(h?.zone),
+    slurmNode: h?.slurmNode && h.slurmNode !== h.id ? h.slurmNode : "",
+    features: (h?.features ?? []).filter((f) => !f.startsWith("zone-")),
+    excludedGpus: [...(h?.excludedGpus ?? [])].sort((a, b) => a - b),
+    physicalToSlurmIndex: { ...(h?.physicalToSlurmIndex ?? {}) },
   };
 }
 
@@ -69,6 +89,11 @@ export function toPayload(f: FormState): Partial<StaticHostConfig> {
       .filter(Boolean),
     note: f.note.trim(),
     enabled: f.enabled,
+    zone: f.zone,
+    slurmNode: f.slurmNode.trim() || id,
+    features: sortFeatures(f.features),
+    excludedGpus: [...f.excludedGpus].sort((a, b) => a - b),
+    physicalToSlurmIndex: f.physicalToSlurmIndex,
   };
 }
 
@@ -77,6 +102,9 @@ function validate(f: FormState): string | null {
   if (!id) return "请填写节点 ID";
   if (!/^[a-zA-Z0-9._-]+$/.test(id)) return "节点 ID 仅允许字母、数字、点、横线和下划线";
   if (!f.local && !f.alias.trim() && !f.host.trim()) return "SSH 别名或主机地址至少填写一项（或改用本机直采）";
+  if (f.slurmNode.trim() && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(f.slurmNode.trim())) {
+    return "Slurm 节点名仅允许字母、数字、点、横线和下划线，且以字母或数字开头";
+  }
   if (f.gpuFilter.trim()) {
     try {
       new RegExp(f.gpuFilter.trim());
@@ -156,6 +184,8 @@ const MODE_OPTIONS: SegmentedOption<"ssh" | "local">[] = [
   { value: "ssh", label: "SSH 远程", icon: Network },
   { value: "local", label: "本机直采", icon: Laptop },
 ];
+
+const ZONE_OPTIONS: SegmentedOption<ZoneId>[] = ZONES.map((z) => ({ value: z.id, label: `${z.label} · ${z.tier}`, title: z.title }));
 
 const OS_OPTIONS: SegmentedOption<StaticHostConfig["os"]>[] = [
   { value: "linux", label: "Linux", icon: Server },
@@ -381,6 +411,8 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
         </Field>
       </div>
 
+      <SchedulingSection form={form} set={set} />
+
       <div className="flex items-center gap-3 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
         <Switch checked={form.enabled} onChange={(v) => set({ enabled: v })} label="启用采集" />
         <div className="min-w-0 text-[12px]">
@@ -419,3 +451,130 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
     </form>
   );
 };
+
+/**
+ * Zone, Slurm node name, capability tags (`--constraint` features) and fault-masked GPUs. Tags and
+ * masks are chips — the same vocabulary as the dashboard and the jobs picker.
+ */
+function SchedulingSection({ form, set }: { form: FormState; set: (patch: Partial<FormState>) => void }) {
+  const [extra, setExtra] = useState("");
+  const extraClean = extra.trim().toLowerCase();
+  const extraInvalid = extraClean !== "" && !FEATURE_RE.test(extraClean);
+  const options = sortFeatures([...SUGGESTED_FEATURES, ...form.features]);
+  const slots = [...new Set([...GPU_SLOTS, ...form.excludedGpus])].sort((a, b) => a - b);
+
+  const toggleFeature = (f: string) =>
+    set({ features: form.features.includes(f) ? form.features.filter((x) => x !== f) : [...form.features, f] });
+  const toggleGpu = (i: number) =>
+    set({ excludedGpus: form.excludedGpus.includes(i) ? form.excludedGpus.filter((x) => x !== i) : [...form.excludedGpus, i] });
+  const addExtra = () => {
+    if (!extraClean || extraInvalid) return;
+    if (!form.features.includes(extraClean)) set({ features: [...form.features, extraClean] });
+    setExtra("");
+  };
+
+  return (
+    <div className="space-y-3 rounded-xl border border-line p-3" data-testid="host-scheduling">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[12.5px] font-semibold text-ink">调度与区域</span>
+        <span className="text-[11px] text-ink-4">与 Slurm 节点特征一致，作业页按这些条件选卡</span>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+        <ChoiceField label="区域">
+          <Segmented<ZoneId> id="host-zone" ariaLabel="调度区域" value={form.zone} onChange={(v) => set({ zone: v })} stretch options={ZONE_OPTIONS} />
+        </ChoiceField>
+        <Field label="Slurm 节点名" hint="留空 = 与节点 ID 相同">
+          <input
+            value={form.slurmNode}
+            onChange={(e) => set({ slurmNode: e.target.value })}
+            placeholder={form.id.trim() || "gpu-node-01"}
+            autoComplete="off"
+            spellCheck={false}
+            className={cn(INPUT, "font-mono")}
+          />
+        </Field>
+      </div>
+
+      <ChoiceField label="能力标签" hint="精度 / 互联 / 显存档位，写入 Slurm Features 供 --constraint 使用">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {options.map((f) => {
+            const on = form.features.includes(f);
+            return (
+              <button
+                key={f}
+                type="button"
+                aria-pressed={on}
+                onClick={() => toggleFeature(f)}
+                title={featureTitle(f) ?? f}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium ring-1 ring-inset transition-colors",
+                  on ? "bg-accent/10 text-accent ring-accent/45" : "text-ink-3 ring-line hover:text-ink-2 hover:ring-line-strong"
+                )}
+              >
+                {on && <Check className="size-3.5" />}
+                {featureLabel(f)}
+              </button>
+            );
+          })}
+          <span className="inline-flex h-7 items-center rounded-md ring-1 ring-inset ring-line focus-within:ring-accent/50">
+            <input
+              value={extra}
+              onChange={(e) => setExtra(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addExtra();
+                }
+              }}
+              placeholder="自定义标签"
+              aria-label="自定义能力标签"
+              spellCheck={false}
+              className={cn("h-full w-24 bg-transparent px-2 font-mono text-[11.5px] text-ink outline-none placeholder:text-ink-4", extraInvalid && "text-crit")}
+            />
+            <button
+              type="button"
+              onClick={addExtra}
+              disabled={!extraClean || extraInvalid}
+              aria-label="添加标签"
+              className="grid h-full w-6 place-items-center border-l border-line text-ink-3 hover:text-ink disabled:text-ink-4"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          </span>
+        </div>
+      </ChoiceField>
+
+      <ChoiceField
+        label="故障屏蔽的 GPU"
+        hint={
+          form.excludedGpus.length
+            ? `物理序号 ${form.excludedGpus.join(", ")} 不参与调度、空闲统计与告警，不会被自动恢复`
+            : "按 nvidia-smi 物理序号点选坏卡；被屏蔽的卡在看板上显示为红色斜纹"
+        }
+      >
+        <div className="flex flex-wrap gap-1.5">
+          {slots.map((i) => {
+            const on = form.excludedGpus.includes(i);
+            return (
+              <button
+                key={i}
+                type="button"
+                aria-pressed={on}
+                onClick={() => toggleGpu(i)}
+                title={on ? `取消屏蔽 GPU ${i}` : `把 GPU ${i} 标记为故障屏蔽`}
+                className={cn(
+                  "relative grid h-9 w-8 place-items-center overflow-hidden rounded-md text-[11.5px] font-medium tabular-nums ring-1 ring-inset transition-colors",
+                  on ? "hatch-crit text-crit ring-crit/50" : "bg-surface-2 text-ink-3 ring-line hover:text-ink-2 hover:ring-line-strong"
+                )}
+              >
+                {on ? <Wrench className="size-3.5" /> : i}
+                {on && <span className="absolute bottom-0.5 text-[9px] leading-none">{i}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </ChoiceField>
+    </div>
+  );
+}

@@ -1,7 +1,8 @@
 """Canonical domain contracts, envelopes, job FSM, and security validators.
 
 Design draws on:
-- `monitor/server/core/types.mjs` & `web/src/types.ts` for frontend-compatible snapshots
+- `web/src/types.ts` (the unified web UI) for frontend-compatible snapshots; the transitional
+  Node `monitor/` server was removed in Stage 2b and its snapshot shape lives on here
 - `handfree-ssh-mcp` (`src/contracts/envelope.ts` & `src/contracts/job.ts`) for unified
   response envelopes and a single generic job finite state machine
 """

@@ -85,6 +85,7 @@ export function NodeRow({
   return (
     <li
       data-testid="node-row"
+      data-node-id={node.id}
       data-state={status.state}
       onClick={() => onSelect(node.id)}
       style={style}
@@ -148,7 +149,7 @@ export function NodeRow({
       </div>
 
       <div className="justify-self-end md:justify-self-start">
-        {!offline && <IdleChip idle={agg.idle} total={agg.total} />}
+        {!offline && <IdleChip idle={agg.idle} total={agg.usable} faulty={agg.faulty} />}
       </div>
       <div className="hidden md:block">
         {agg.total > 0 ? <TempReadout tempC={agg.maxTempC} /> : <span className="text-ink-4">-</span>}

@@ -9,6 +9,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { DotTone } from "../../components/ui/StatusDot";
+import { gpuRole, type GpuMask } from "../../lib/fleet";
 import { formatDuration, isNodeStale, percentOf, TEMP_HOT_C, TEMP_WARM_C } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import type { GpuMetric, NodeSnapshot } from "../../types";
@@ -173,12 +174,19 @@ export interface GpuView {
   vramFull: boolean;
   hot: boolean;
   warm: boolean;
+  /** Scheduling overlay (see lib/fleet.ts): fault / manual exclusion, rogue process, zombie. */
+  mask: GpuMask;
+  rogue: boolean;
+  zombie: boolean;
+  stalledMinutes: number;
 }
 
 export function gpuView(g: GpuMetric): GpuView {
   const util = Math.max(0, Math.min(100, Math.round(g.util ?? 0)));
   const memPct = Math.round(percentOf(g.memUsedMiB, g.memTotalMiB) * 10) / 10;
   const tempC = g.tempC === null || g.tempC === undefined ? null : Math.round(g.tempC);
+  const role = gpuRole(g);
+  const faulty = role.mask === "fault";
   return {
     index: g.index,
     model: shortGpuName(g.name),
@@ -188,17 +196,31 @@ export function gpuView(g: GpuMetric): GpuView {
     memTotalMiB: g.memTotalMiB,
     tempC,
     level: utilLevel(util),
-    idle: g.idleSince !== null,
-    busy: isGpuBusy(g),
-    vramFull: memPct >= VRAM_FULL_PCT,
-    hot: tempC !== null && tempC >= TEMP_HOT_C,
-    warm: tempC !== null && tempC >= TEMP_WARM_C && tempC < TEMP_HOT_C,
+    idle: role.idle,
+    busy: !faulty && isGpuBusy(g),
+    vramFull: !faulty && memPct >= VRAM_FULL_PCT,
+    hot: !faulty && tempC !== null && tempC >= TEMP_HOT_C,
+    warm: !faulty && tempC !== null && tempC >= TEMP_WARM_C && tempC < TEMP_HOT_C,
+    mask: role.mask,
+    rogue: role.rogue,
+    zombie: role.zombie,
+    stalledMinutes: role.stalledMinutes,
   };
 }
 
 /** Same rule as the backend summary: busy = util ≥ 30 % or has compute processes. */
 export function isGpuBusy(g: GpuMetric): boolean {
   return (g.util ?? 0) >= 30 || (g.processes?.length ?? 0) > 0;
+}
+
+/** Short state word for a GPU, used by the peek header and the drawer sub-line. */
+export function gpuStateWord(v: GpuView): string {
+  if (v.mask === "fault") return "故障屏蔽";
+  if (v.mask === "manual") return "已排除";
+  if (v.zombie) return "僵尸卡";
+  if (v.rogue) return "野进程";
+  if (v.idle) return "空闲";
+  return LEVEL_LABEL[v.level];
 }
 
 /** GPUs sorted by index; identity colour slot = position in this list. */
@@ -230,9 +252,17 @@ export function modelSummary(gpus: GpuMetric[]): string {
 
 export interface NodeAgg {
   total: number;
+  /** GPUs not masked as broken (what "N/M 空闲" counts against). */
+  usable: number;
   idle: number;
   busy: number;
   hot: number;
+  /** Fault-masked cards (static mask or hardware_fault drain). */
+  faulty: number;
+  /** Operator-excluded cards (manual_exclude drain). */
+  excluded: number;
+  rogue: number;
+  zombie: number;
   avgUtil: number;
   maxTempC: number | null;
   hottestIndex: number | null;
@@ -245,16 +275,30 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
   let idle = 0;
   let busy = 0;
   let hot = 0;
+  let faulty = 0;
+  let excluded = 0;
+  let rogue = 0;
+  let zombie = 0;
   let utilSum = 0;
+  let utilCount = 0;
   let maxTempC: number | null = null;
   let hottestIndex: number | null = null;
   let powerW = 0;
   let powerLimitW = 0;
   let hasPower = false;
   for (const g of gpus) {
-    if (g.idleSince !== null) idle += 1;
+    const role = gpuRole(g);
+    if (role.mask === "fault") {
+      faulty += 1;
+      continue; // a broken card never counts as idle, busy or hot
+    }
+    if (role.mask === "manual") excluded += 1;
+    if (role.rogue) rogue += 1;
+    if (role.zombie) zombie += 1;
+    if (role.idle) idle += 1;
     if (isGpuBusy(g)) busy += 1;
     utilSum += g.util ?? 0;
+    utilCount += 1;
     if (g.tempC !== null && g.tempC !== undefined) {
       if (g.tempC >= TEMP_HOT_C) hot += 1;
       if (maxTempC === null || g.tempC > maxTempC) {
@@ -270,10 +314,15 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
   }
   return {
     total: gpus.length,
+    usable: gpus.length - faulty,
     idle,
     busy,
     hot,
-    avgUtil: gpus.length ? utilSum / gpus.length : 0,
+    faulty,
+    excluded,
+    rogue,
+    zombie,
+    avgUtil: utilCount ? utilSum / utilCount : 0,
     maxTempC,
     hottestIndex,
     powerW,

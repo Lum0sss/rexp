@@ -209,6 +209,23 @@
   );
 }
 
+/* Denser 45° ink stripes — "已排除" (an operator took the card out of scheduling). */
+@utility hatch-strong {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--gh-ink-3) 70%, transparent) 0 1.5px,
+    transparent 1.5px 4.5px
+  );
+}
+
+/* Red cross-hatch on a dark well — "故障屏蔽" (broken card, never scheduled, never auto-resumed). */
+@utility hatch-crit {
+  background-color: color-mix(in oklab, var(--gh-crit) 7%, var(--gh-surface-2));
+  background-image:
+    repeating-linear-gradient(135deg, color-mix(in oklab, var(--gh-crit) 45%, transparent) 0 1px, transparent 1px 6px),
+    repeating-linear-gradient(45deg, color-mix(in oklab, var(--gh-crit) 45%, transparent) 0 1px, transparent 1px 6px);
+}
+
 @utility scrollbar-none {
   scrollbar-width: none;
   &::-webkit-scrollbar {

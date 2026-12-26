@@ -3,6 +3,7 @@ import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Button } from "../components/ui/Button";
 import { ThemeToggle } from "../components/ui/ThemeToggle";
+import { ToastViewport } from "../components/ui/Toast";
 import { api } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { press, spring } from "../lib/motion";
@@ -75,7 +76,7 @@ const TopNav = memo(
                 onClick={() => onSelect(item.id)}
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "relative flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md px-3 text-[12.5px] font-medium transition-colors md:flex-none",
+                  "relative flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[12.5px] font-medium transition-colors sm:px-3 md:flex-none",
                   active ? "text-ink" : "text-ink-3 hover:text-ink-2"
                 )}
               >
@@ -88,7 +89,14 @@ const TopNav = memo(
                 )}
                 <span className="relative z-10 flex items-center gap-1.5">
                   <Icon className={cn("size-3.5", active ? "text-ink-2" : "text-ink-4")} />
-                  {item.label}
+                  {item.shortLabel ? (
+                    <>
+                      <span className="md:hidden">{item.shortLabel}</span>
+                      <span className="hidden md:inline">{item.label}</span>
+                    </>
+                  ) : (
+                    item.label
+                  )}
                   {badge !== null && badge !== undefined && (
                     <span className="text-[11px] tabular-nums text-ink-3">{badge}</span>
                   )}
@@ -280,7 +288,7 @@ export const AppShell: React.FC = () => {
 
   return (
     <div className="flex min-h-dvh flex-col">
-      <h1 className="sr-only">GPU-Hub · {currentNav?.label ?? "算力资源看板"}</h1>
+      <h1 className="sr-only">GPU-Hub · {currentNav?.label ?? "算力大盘"}</h1>
 
       {/* ── Top bar: opaque surface, hairline bottom — no blur, no glow ── */}
       <header className="sticky top-0 z-30 border-b border-line bg-canvas">
@@ -383,6 +391,9 @@ export const AppShell: React.FC = () => {
           </motion.div>
         </AnimatePresence>
       </main>
+
+      {/* App-wide "已应用 · 撤销" feedback (portaled above drawers and dialogs). */}
+      <ToastViewport />
     </div>
   );
 };

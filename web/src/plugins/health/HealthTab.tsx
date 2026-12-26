@@ -7,8 +7,10 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShieldX,
+  Moon,
   Stethoscope,
   TriangleAlert,
+  Wrench,
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Pill } from "../../components/ui/Pill";
@@ -57,16 +59,28 @@ const FINDING_META: Record<
 const BENIGN_THROTTLE = new Set(["", "-", "0x0", "0x0000000000000000", "0x0000000000000001", "0x1"]);
 
 /** PCIe link drawn as filled / total segments: degradation is visible without reading numbers. */
-function LinkGauge({ label, cur, max }: { label: string; cur: number | null; max: number | null }) {
+function LinkGauge({
+  label,
+  cur,
+  max,
+  powerSaving = false,
+}: {
+  label: "gen" | "x";
+  cur: number | null;
+  max: number | null;
+  /** Link trained down because the card idles (P8) — expected; drawn neutral, never as a warning. */
+  powerSaving?: boolean;
+}) {
   const total = Math.max(1, Math.min(16, max ?? cur ?? 1));
   const filled = Math.max(0, Math.min(total, cur ?? 0));
-  const degraded = cur !== null && max !== null && cur < max;
+  const lower = cur !== null && max !== null && cur < max;
+  const degraded = lower && !powerSaving;
   const segments = label === "x" ? Math.min(total, 8) : total;
   const filledSegs = label === "x" ? Math.round((filled / total) * segments) : filled;
   return (
-    <div className="min-w-0">
+    <div className="min-w-0" data-pcie-state={degraded ? "degraded" : lower ? "power-saving" : "optimal"}>
       <div className="flex items-baseline gap-1 text-[12px] tabular-nums">
-        <span className={cn("font-medium", degraded ? "text-warn" : "text-ink")}>
+        <span className={cn("font-medium", degraded ? "text-warn" : lower ? "text-ink-2" : "text-ink")}>
           {label === "x" ? "x" : "Gen"}
           {cur ?? "?"}
         </span>
@@ -77,7 +91,10 @@ function LinkGauge({ label, cur, max }: { label: string; cur: number | null; max
         {Array.from({ length: segments }, (_, i) => (
           <span
             key={i}
-            className={cn("h-1.5 flex-1 rounded-[2px]", i < filledSegs ? (degraded ? "bg-warn" : "bg-load") : "bg-surface-4")}
+            className={cn(
+              "h-1.5 flex-1 rounded-[2px]",
+              i < filledSegs ? (degraded ? "bg-warn" : lower ? "bg-ink-3" : "bg-load") : "bg-surface-4"
+            )}
           />
         ))}
       </div>
@@ -85,42 +102,85 @@ function LinkGauge({ label, cur, max }: { label: string; cur: number | null; max
   );
 }
 
+function isPowerSaving(g: HealthGpuInfo): boolean {
+  return Boolean(g.pciePowerSaving) || g.pcieStatus === "idle_power_saving";
+}
+
 function GpuHealthRow({ g }: { g: HealthGpuInfo }) {
   const throttle = (g.throttleHex || "").toLowerCase();
   const throttled = !BENIGN_THROTTLE.has(throttle);
   const ecc = Boolean(g.eccMode && /enabled/i.test(g.eccMode));
+  const powerSaving = isPowerSaving(g);
+  const reason = g.excludedReason || "hardware_fault";
   return (
-    <li className="grid grid-cols-2 gap-x-4 gap-y-3 py-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)] sm:items-center">
-      <div className="col-span-2 min-w-0 sm:col-span-1">
+    <li
+      data-gpu-index={g.index}
+      data-excluded={g.excluded ? "true" : undefined}
+      className="grid grid-cols-2 gap-x-4 gap-y-3 py-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)] sm:items-center"
+    >
+      <div className={cn("col-span-2 min-w-0 sm:col-span-1", g.excluded && "opacity-60")}>
         <div className="flex items-center gap-2">
           <span className="shrink-0 text-[12.5px] font-medium text-ink">GPU {g.index}</span>
           <span className="truncate text-[12px] text-ink-3" title={g.name}>
             {g.name}
           </span>
         </div>
-        <div className="mt-1 truncate font-mono text-[10.5px] text-ink-4">{g.pciBusId}</div>
+        <div className="mt-1 flex min-w-0 items-center gap-2 font-mono text-[10.5px] text-ink-4">
+          <span className="truncate">{g.pciBusId}</span>
+          {g.pstate && <span className="shrink-0">{g.pstate}</span>}
+        </div>
       </div>
-      <div className="min-w-0">
-        <div className="mb-1 text-[11px] text-ink-3">PCIe 代数</div>
-        <LinkGauge label="gen" cur={g.pcieGenCur} max={g.pcieGenMax} />
-      </div>
-      <div className="min-w-0">
-        <div className="mb-1 text-[11px] text-ink-3">链路宽度</div>
-        <LinkGauge label="x" cur={g.pcieWidthCur} max={g.pcieWidthMax} />
-      </div>
-      <div className="col-span-2 flex flex-wrap items-center gap-1.5 sm:col-span-1 sm:flex-col sm:items-start">
-        <Pill tone={ecc ? "ok" : "neutral"} icon={ecc ? CircleCheck : Info}>
-          ECC {g.eccMode || "-"}
-        </Pill>
-        <Pill
-          tone={throttled ? "warn" : "neutral"}
-          icon={throttled ? TriangleAlert : CircleCheck}
-          mono
-          title={throttled ? "存在降频原因标记" : "无降频"}
-        >
-          {g.throttleHex || "-"}
-        </Pill>
-      </div>
+
+      {g.excluded ? (
+        <div className="col-span-2 flex min-w-0 items-start gap-2.5 rounded-lg bg-crit/[0.04] px-3 py-2 ring-1 ring-inset ring-crit/20 sm:col-span-3">
+          <Wrench className="mt-px size-3.5 shrink-0 text-crit" />
+          <div className="min-w-0 text-[12px]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-medium text-crit">故障屏蔽</span>
+              <span className="font-mono text-[11px] text-ink-3">{reason}</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-3">
+              已在主机配置中屏蔽：不参与 Slurm 调度、空闲统计与健康告警，链路与 ECC 读数不作判定；修复后在「插件与节点」中取消屏蔽。
+            </p>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="min-w-0">
+            <div className="mb-1 flex items-center gap-1.5 text-[11px] text-ink-3">
+              PCIe 代数
+              {powerSaving && (
+                <Pill
+                  tone="standby"
+                  icon={Moon}
+                  className="h-[18px]"
+                  title="空载时 GPU 进入 P8 节能，PCIe 自动降到低速代数；一有负载就会回到最高速率，属正常现象"
+                >
+                  {g.pstate || "P8"} 空载节能
+                </Pill>
+              )}
+            </div>
+            <LinkGauge label="gen" cur={g.pcieGenCur} max={g.pcieGenMax} powerSaving={powerSaving} />
+          </div>
+          <div className="min-w-0">
+            <div className="mb-1 text-[11px] text-ink-3">链路宽度</div>
+            <LinkGauge label="x" cur={g.pcieWidtr} max={g.pcieWidthMax} />
+          </div>
+          <div className="col-span-2 flex flex-wrap items-center gap-1.5 sm:col-span-1 sm:flex-col sm:items-start">
+            <Pill tone={ecc ? "ok" : "neutral"} icon={ecc ? CircleCheck : Info}>
+              ECC {g.eccMode || "-"}
+            </Pill>
+            <Pill
+              tone={throttled ? "warn" : "neutral"}
+              icon={throttled ? TriangleAlert : CircleCheck}
+              mono
+              title={throttled ? "存在降频原因标记" : "无降频"}
+            >
+              {g.throttleHex || "-"}
+            </Pill>
+          </div>
+        </>
+      )}
     </li>
   );
 }
@@ -131,7 +191,10 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
   const [localReport, setLocalReport] = useState<HealthReport | null>(null);
 
   const report = localReport ?? node.health;
-  const supported = Boolean(node.ssh && !node.noGpu && node.accelerator === "nvidia");
+  // Mock nodes have no SSH channel but the hub synthesises a read-only report for them.
+  const supported = Boolean((node.ssh || node.provider === "mock") && !node.noGpu && node.accelerator === "nvidia");
+  const masked = report ? report.gpus.filter((g) => g.excluded).length : 0;
+  const idleLinks = report ? report.gpus.filter((g) => !g.excluded && isPowerSaving(g)).length : 0;
 
   const runCheck = async () => {
     setRunning(true);
@@ -149,7 +212,7 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
   const meta = report ? STATUS_META[report.status] : null;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-testid="health-tab">
       {/* What it does + the one action */}
       <section className="flex flex-col gap-3 rounded-xl border border-line p-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
@@ -207,7 +270,17 @@ export const HealthTab: React.FC<{ node: NodeSnapshot }> = ({ node }) => {
         >
           <div className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-3.5 py-3 text-[12.5px] text-ink", meta.box)}>
             <meta.icon className={cn("size-[18px] shrink-0", meta.iconCls)} />
-            <span className="min-w-0 flex-1 font-medium">{meta.label(report.findings.length)}</span>
+            <span className="min-w-0 flex-1">
+              <span className="font-medium">{meta.label(report.findings.filter((f) => f.severity !== "info").length)}</span>
+              {(masked > 0 || idleLinks > 0) && (
+                <span className="block text-[11.5px] text-ink-3 sm:inline">
+                  {masked > 0 && <span className="sm:ml-2">{masked} 张故障屏蔽卡不参与判定</span>}
+                  {idleLinks > 0 && (
+                    <span className={masked > 0 ? "ml-2" : "sm:ml-2"}>{idleLinks} 张 P8 空载节能（PCIe 降速属正常）</span>
+                  )}
+                </span>
+              )}
+            </span>
             <span className="text-[11.5px] tabular-nums text-ink-3">检测于 {formatTime(report.checkedAt)}</span>
           </div>
 

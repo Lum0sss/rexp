@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import { Activity, Flame, HardDrive, Server, Thermometer, Zap } from "lucide-react";
+import { gpuRole } from "../../lib/fleet";
 import { formatMiB, percentOf, TEMP_HOT_C, TEMP_WARM_C, tempLevel } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import type { ClusterSummary, NodeSnapshot } from "../../types";
@@ -49,9 +50,19 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
   const derived = useMemo(() => {
     let utilSum = 0;
     let count = 0;
+    let faulty = 0;
+    let rogue = 0;
+    let zombie = 0;
     let hottest: { node: string; index: number; temp: number } | null = null;
     for (const n of nodes) {
       for (const g of n.gpus) {
+        const role = gpuRole(g);
+        if (role.mask === "fault") {
+          faulty += 1;
+          continue; // a broken card is neither capacity nor a temperature alarm
+        }
+        if (role.rogue) rogue += 1;
+        if (role.zombie) zombie += 1;
         utilSum += g.util ?? 0;
         count += 1;
         if (g.tempC !== null && g.tempC !== undefined && (hottest === null || g.tempC > hottest.temp)) {
@@ -59,9 +70,10 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
         }
       }
     }
-    return { avgUtil: count ? utilSum / count : 0, hottest };
+    return { avgUtil: count ? utilSum / count : 0, hottest, faulty, rogue, zombie };
   }, [nodes]);
 
+  const excludedCount = summary?.excludedGpus ?? derived.faulty;
   const total = summary?.totalGpus ?? 0;
   const idle = summary?.idleGpus ?? 0;
   const active = summary?.activeGpus ?? 0;
@@ -79,23 +91,32 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
   return (
     <section
       aria-label="集群概览"
-      className="grid grid-cols-3 gap-px overflow-hidden rounded-xl border border-line bg-line shadow-card xl:grid-cols-6"
+      className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line shadow-card sm:grid-cols-3 xl:grid-cols-6"
     >
       <Stat
         icon={IdleGlyph}
         label="空闲 GPU"
         value={<span className={idle > 0 ? "text-ok" : undefined}>{idle}</span>}
         unit={`/ ${total} 张`}
-        caption={total === 0 ? "暂无 GPU" : idle > 0 ? "可立即分配使用" : "全部 GPU 均已占用"}
-        title="无进程、算力 ≤ 5%、显存 ≤ 500 MiB 的 GPU"
+        caption={
+          total === 0
+            ? "暂无 GPU"
+            : `${idle > 0 ? "可立即分配" : "可用卡均已占用"}${excludedCount > 0 ? ` · ${excludedCount} 张故障屏蔽` : ""}`
+        }
+        title="无进程、算力 ≤ 5%、显存 ≤ 500 MiB 且未被排除的 GPU；故障屏蔽卡不计入总数"
       />
       <Stat
         icon={Activity}
         label="平均算力"
         value={Math.round(derived.avgUtil)}
         unit="%"
-        caption={`${active} / ${total} 张忙碌`}
-        title="全部 GPU 的平均利用率；忙碌 = 利用率 ≥ 30% 或有计算进程"
+        caption={
+          derived.zombie + derived.rogue > 0
+            ? `${active}/${total} 忙碌${derived.zombie ? ` · ${derived.zombie} 僵尸` : ""}${derived.rogue ? ` · ${derived.rogue} 野进程` : ""}`
+            : `${active} / ${total} 张忙碌`
+        }
+        captionClass={derived.zombie + derived.rogue > 0 ? "text-warn" : undefined}
+        title="可用 GPU 的平均利用率；忙碌 = 利用率 ≥ 30% 或有计算进程；僵尸 = 占显存但 30 分钟无算力；野进程 = 未经 Slurm 占卡"
       />
       <Stat
         icon={HardDrive}

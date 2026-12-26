@@ -23,7 +23,7 @@ SKIP_SUFFIXES = {
     ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".ico",
     ".woff", ".woff2", ".ttf", ".eot", ".webp", ".pdf",
 }
-SCAN_DIRS = ("rexp", "web/src", "monitor/server")
+SCAN_DIRS = ("rexp", "web/src", "tools")
 
 
 def _clean_cli_env() -> dict[str, str]:

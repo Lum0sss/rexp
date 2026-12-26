@@ -24,8 +24,11 @@ interface SegmentedProps<T extends string> {
   options: ReadonlyArray<SegmentedOption<T>>;
   ariaLabel: string;
   size?: "sm" | "md";
-  /** Stretch segments to fill the container width (mobile rows / forms). */
-  stretch?: boolean;
+  /**
+   * Stretch segments to fill the container width (forms). `"mobile"` stretches only below `sm`
+   * with tighter padding, so a 4-option filter fits a 390 px phone without clipping the last item.
+   */
+  stretch?: boolean | "mobile";
   className?: string;
 }
 
@@ -50,7 +53,7 @@ function SegmentedInner<T extends string>({
       aria-label={ariaLabel}
       className={cn(
         "relative items-center gap-0.5 rounded-lg border border-line bg-surface-2 p-[3px]",
-        stretch ? "flex w-full" : "inline-flex",
+        stretch === "mobile" ? "flex w-full sm:inline-flex sm:w-auto" : stretch ? "flex w-full" : "inline-flex",
         className
       )}
     >
@@ -58,6 +61,7 @@ function SegmentedInner<T extends string>({
         const active = opt.value === value;
         const Icon = opt.icon;
         const labelText = typeof opt.label === "string" ? opt.label : undefined;
+        const mobileFill = stretch === "mobile";
         return (
           <motion.button
             key={opt.value}
@@ -71,7 +75,8 @@ function SegmentedInner<T extends string>({
             className={cn(
               "relative inline-flex min-w-0 select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium transition-colors duration-150",
               size === "sm" ? "h-7 px-2.5 text-[12px]" : "h-8 px-3 text-[12.5px]",
-              stretch && "flex-1",
+              mobileFill && "flex-1 px-1.5 sm:flex-none sm:px-2.5",
+              stretch === true && "flex-1",
               active ? "text-ink" : "text-ink-3 hover:text-ink-2"
             )}
           >
@@ -82,7 +87,7 @@ function SegmentedInner<T extends string>({
                 className="absolute inset-0 rounded-md bg-raised shadow-card ring-1 ring-line-strong"
               />
             )}
-            <span className="relative z-10 inline-flex min-w-0 items-center gap-1.5">
+            <span className={cn("relative z-10 inline-flex min-w-0 items-center", mobileFill ? "gap-1 sm:gap-1.5" : "gap-1.5")}>
               {opt.mark}
               {Icon && <Icon className={cn("size-3.5 shrink-0", active ? "text-ink-2" : "text-ink-4")} />}
               <span className={cn("truncate", opt.iconOnlyOnMobile && "sr-only sm:not-sr-only")}>{opt.label}</span>

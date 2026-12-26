@@ -56,6 +56,7 @@ export function NodeCard({ node, status, ctx, onSelect, className, style }: Node
   return (
     <article
       data-testid="node-card"
+      data-node-id={node.id}
       data-state={status.state}
       onClick={() => onSelect(node.id)}
       style={style}
@@ -100,7 +101,7 @@ export function NodeCard({ node, status, ctx, onSelect, className, style }: Node
           >
             <PluginSlot<NodeSlotProps> name="node-card-actions" ctx={ctx} props={{ node }} />
           </span>
-          {!offline && <IdleChip idle={agg.idle} total={agg.total} />}
+          {!offline && <IdleChip idle={agg.idle} total={agg.usable} faulty={agg.faulty} />}
         </div>
       </header>
 
@@ -136,18 +137,25 @@ export function NodeCard({ node, status, ctx, onSelect, className, style }: Node
   );
 }
 
-/** "2/8 空闲" — the answer to "can I start a job here?". Hollow green square mirrors the idle tank. */
-export function IdleChip({ idle, total }: { idle: number; total: number }) {
-  if (total === 0) return null;
+/**
+ * "2/8 空闲" — the answer to "can I start a job here?". Hollow green square mirrors the idle tank.
+ * `total` counts usable cards only: a fault-masked GPU is never offered as capacity.
+ */
+export function IdleChip({ idle, total, faulty = 0 }: { idle: number; total: number; faulty?: number }) {
+  if (total === 0 && faulty === 0) return null;
+  const maskNote = faulty > 0 ? `（另有 ${faulty} 张故障屏蔽，不计入）` : "";
   if (idle === 0) {
     return (
-      <span className="text-[11px] text-ink-3" title="所有 GPU 均有进程或显存占用">
+      <span className="whitespace-nowrap text-[11px] text-ink-3" title={`所有可用 GPU 均被占用或已排除${maskNote}`}>
         无空闲
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 text-[11px]" title="无进程、低负载、显存几乎未用的 GPU 数量">
+    <span
+      className="inline-flex items-center gap-1 whitespace-nowrap text-[11px]"
+      title={`无进程、低负载、显存几乎未用且未被排除的 GPU 数量${maskNote}`}
+    >
       <span aria-hidden="true" className="size-2 rounded-[2px] border border-dashed border-ok/80 bg-ok/10" />
       <span className="font-semibold tabular-nums text-ok">{idle}</span>
       <span className="tabular-nums text-ink-3">/{total} 空闲</span>
@@ -187,9 +195,10 @@ const HostMeter = memo(function HostMeter({
 }) {
   const rounded = Math.round(pct);
   return (
-    <span className="inline-flex items-center gap-1.5" title={title}>
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap" title={title}>
       <span className="text-ink-4">{label}</span>
-      <MetricBar percent={pct} tone="auto" muted={muted} label={label} className="hidden w-7 @min-[296px]/card:block" />
+      {/* Meter only when the footer has room for every number on one line (≥ 340 px content). */}
+      <MetricBar percent={pct} tone="auto" muted={muted} label={label} className="hidden w-7 @min-[340px]/card:block" />
       <span
         className={cn(
           "w-7 text-right tabular-nums",
@@ -214,19 +223,21 @@ function CardVitals({ node, agg, muted }: { node: NodeSnapshot; agg: NodeAgg; mu
       {agg.total > 0 && (
         <TempReadout
           tempC={agg.maxTempC}
+          className="shrink-0 whitespace-nowrap"
           title={agg.hottestIndex !== null ? `GPU 最高温度（GPU ${agg.hottestIndex}）` : "GPU 最高温度"}
         />
       )}
       {agg.hasPower && (
         <span
-          className="inline-flex items-center gap-1 tabular-nums text-ink-2"
+          data-testid="card-power"
+          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap tabular-nums text-ink-2"
           title={`GPU 总功耗 ${Math.round(agg.powerW)} W${agg.powerLimitW ? ` / 上限 ${Math.round(agg.powerLimitW)} W` : ""}`}
         >
           <Zap className="size-3.5 shrink-0 text-ink-4" />
           {formatWatts(agg.powerW)}
         </span>
       )}
-      <span className="ml-auto flex shrink-0 items-center gap-3">
+      <span className="ml-auto flex min-w-0 shrink items-center gap-3">
         {cpu ? (
           <>
             <HostMeter

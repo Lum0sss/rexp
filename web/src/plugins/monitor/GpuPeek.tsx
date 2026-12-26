@@ -1,22 +1,23 @@
 import { useEffect, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
-import { Fan, Flame, Gauge, Hourglass, Terminal, Thermometer, Zap } from "lucide-react";
+import { Ban, Fan, Flame, Gauge, Ghost, Hourglass, Layers, Terminal, Thermometer, UserX, Wrench, Zap } from "lucide-react";
 import { MetricBar } from "../../components/MetricBar";
+import { gpuRole, slurmIndexText, type GpuRole } from "../../lib/fleet";
 import { formatDuration, formatMiB } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { NodeSnapshot } from "../../types";
 import { GpuTank } from "./GpuMatrix";
-import { gpuView, LEVEL_LABEL, VRAM_CRIT_PCT, VRAM_FULL_PCT } from "./node-state";
+import { gpuStateWord, gpuView, VRAM_CRIT_PCT, VRAM_FULL_PCT, type GpuView } from "./node-state";
 import { peekStore } from "./peek-store";
 
-const PEEK_W = 256;
+const PEEK_W = 268;
 
 /**
- * Hover peek for a GPU cell — where the fine detail lives (clocks, fan, power cap, processes,
- * idle duration). One overlay for the whole page; it glides between cells on a spring only
- * while the pointer is moving across the matrix. Touch devices use the drawer instead.
+ * Hover peek for a GPU cell — where the fine detail lives (who holds it, clocks, fan, power cap,
+ * processes, idle duration). One overlay for the whole page; it glides between cells on a spring
+ * only while the pointer is moving across the matrix. Touch devices use the drawer instead.
  */
 export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) {
   const target = useSyncExternalStore(peekStore.subscribe, peekStore.get, peekStore.get);
@@ -42,18 +43,19 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
   if (target) {
     const vw = window.innerWidth;
     x = Math.max(PEEK_W / 2 + 8, Math.min(vw - PEEK_W / 2 - 8, target.rect.left + target.rect.width / 2));
-    below = target.rect.top < 250;
+    below = target.rect.top < 290;
     y = below ? target.rect.bottom + 8 : target.rect.top - 8;
   }
 
   const v = gpu ? gpuView(gpu) : null;
+  const role = gpu ? gpuRole(gpu) : null;
   const procs = gpu?.processes ?? [];
   const idleMs = gpu?.idleSince ? Math.max(0, now - gpu.idleSince) : 0;
-  const stateText = v ? (v.idle ? "空闲" : LEVEL_LABEL[v.level]) : "";
+  const faulty = v?.mask === "fault";
 
   return createPortal(
     <AnimatePresence>
-      {target && node && gpu && v && (
+      {target && node && gpu && v && role && (
         <motion.div
           key="gpu-peek"
           className="pointer-events-none fixed left-0 top-0 z-[35]"
@@ -78,82 +80,187 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
                 idle={v.idle}
                 vramFull={v.vramFull}
                 hot={v.hot}
-                className="h-9 w-6 shrink-0"
+                mask={v.mask}
+                rogue={v.rogue}
+                zombie={v.zombie}
+                marks
+                className="h-10 w-7 shrink-0"
               />
               <div className="min-w-0 flex-1">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="truncate text-[12.5px] font-semibold text-ink">
                     GPU {gpu.index} · {v.model}
                   </span>
-                  <span className={cn("shrink-0 text-[11px] font-medium", v.idle ? "text-ok" : "text-ink-2")}>{stateText}</span>
+                  <span className={cn("shrink-0 text-[11px] font-medium", stateTone(v))}>{gpuStateWord(v)}</span>
                 </div>
-                <div className="mt-0.5 truncate text-[11px] text-ink-3">{node.name}</div>
-              </div>
-            </div>
-
-            {/* Load + memory */}
-            <div className="mt-3 space-y-2">
-              <div>
-                <div className="mb-1 flex items-baseline justify-between">
-                  <span className="text-ink-3">算力</span>
-                  <span className="font-medium tabular-nums text-ink">{v.util}%</span>
-                </div>
-                <MetricBar percent={v.util} tone="load" label="算力利用率" />
-              </div>
-              <div>
-                <div className="mb-1 flex items-baseline justify-between">
-                  <span className="text-ink-3">显存</span>
-                  <span className={cn("tabular-nums", v.vramFull ? "text-warn" : "text-ink")}>
-                    {formatMiB(gpu.memUsedMiB)} / {formatMiB(gpu.memTotalMiB, 0)} GiB
-                    <span className="ml-1 text-ink-3">{Math.round(v.memPct)}%</span>
+                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-ink-3">
+                  <span className="truncate">{node.name}</span>
+                  <span className="shrink-0 tabular-nums text-ink-4" title="物理序号 / Slurm GRES 序号">
+                    物理 #{gpu.index} · Slurm {slurmIndexText(gpu)}
                   </span>
                 </div>
-                <MetricBar percent={v.memPct} tone="auto" warnAt={VRAM_FULL_PCT} critAt={VRAM_CRIT_PCT} label="显存占用" />
               </div>
             </div>
 
-            {/* Vitals grid */}
-            <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 border-t border-line pt-2.5">
-              <Vital icon={v.hot ? Flame : Thermometer} label="温度" tone={v.hot ? "crit" : v.warm ? "warn" : undefined}>
-                {v.tempC !== null ? `${v.tempC}°C` : "-"}
-              </Vital>
-              <Vital icon={Zap} label="功耗">
-                {gpu.powerW !== null ? Math.round(gpu.powerW) : "-"}
-                {gpu.powerLimitW ? <span className="text-ink-4">/{Math.round(gpu.powerLimitW)}W</span> : "W"}
-              </Vital>
-              <Vital icon={Gauge} label="核心频率">
-                {gpu.clockGrMHz !== null ? `${Math.round(gpu.clockGrMHz)} MHz` : "-"}
-              </Vital>
-              <Vital icon={Fan} label="风扇">
-                {gpu.fanPct !== null ? `${Math.round(gpu.fanPct)}%` : "-"}
-              </Vital>
-            </dl>
+            <OwnerBlock role={role} v={v} />
 
-            {/* Who is using it */}
-            {procs.length > 0 ? (
-              <ul className="mt-2.5 space-y-1 border-t border-line pt-2.5">
-                {procs.slice(0, 3).map((p) => (
-                  <li key={`${p.pid}-${p.name}`} className="flex items-center gap-1.5">
-                    <Terminal className="size-3 shrink-0 text-ink-4" />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">{p.name}</span>
-                    <span className="shrink-0 tabular-nums text-ink-3">{formatMiB(p.usedMiB)} GiB</span>
-                  </li>
-                ))}
-                {procs.length > 3 && <li className="text-ink-4">另有 {procs.length - 3} 个进程 · 点击卡片查看</li>}
-              </ul>
-            ) : v.idle ? (
-              <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-ok">
-                <Hourglass className="size-3 shrink-0" />
-                已空闲 <span className="tabular-nums">{formatDuration(idleMs)}</span> · 可直接使用
-              </div>
-            ) : (
-              <div className="mt-2.5 border-t border-line pt-2.5 text-ink-4">未检测到计算进程</div>
+            {!faulty && (
+              <>
+                {/* Load + memory */}
+                <div className="mt-3 space-y-2">
+                  <div>
+                    <div className="mb-1 flex items-baseline justify-between">
+                      <span className="text-ink-3">算力</span>
+                      <span className="font-medium tabular-nums text-ink">{v.util}%</span>
+                    </div>
+                    <MetricBar percent={v.util} tone="load" label="算力利用率" />
+                  </div>
+                  <div>
+                    <div className="mb-1 flex items-baseline justify-between">
+                      <span className="text-ink-3">显存</span>
+                      <span className={cn("tabular-nums", v.vramFull ? "text-warn" : "text-ink")}>
+                        {formatMiB(gpu.memUsedMiB)} / {formatMiB(gpu.memTotalMiB, 0)} GiB
+                        <span className="ml-1 text-ink-3">{Math.round(v.memPct)}%</span>
+                      </span>
+                    </div>
+                    <MetricBar percent={v.memPct} tone="auto" warnAt={VRAM_FULL_PCT} critAt={VRAM_CRIT_PCT} label="显存占用" />
+                  </div>
+                </div>
+
+                {/* Vitals grid */}
+                <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5 border-t border-line pt-2.5">
+                  <Vital icon={v.hot ? Flame : Thermometer} label="温度" tone={v.hot ? "crit" : v.warm ? "warn" : undefined}>
+                    {v.tempC !== null ? `${v.tempC}°C` : "-"}
+                  </Vital>
+                  <Vital icon={Zap} label="功耗">
+                    {gpu.powerW !== null ? Math.round(gpu.powerW) : "-"}
+                    {gpu.powerLimitW ? <span className="text-ink-4">/{Math.round(gpu.powerLimitW)}W</span> : "W"}
+                  </Vital>
+                  <Vital icon={Gauge} label="核心频率">
+                    {gpu.clockGrMHz !== null ? `${Math.round(gpu.clockGrMHz)} MHz` : "-"}
+                    {gpu.pstate ? <span className="text-ink-4"> · {gpu.pstate}</span> : null}
+                  </Vital>
+                  <Vital icon={Fan} label="风扇">
+                    {gpu.fanPct !== null ? `${Math.round(gpu.fanPct)}%` : "-"}
+                  </Vital>
+                </dl>
+
+                {/* Who is using it */}
+                {procs.length > 0 ? (
+                  <ul className="mt-2.5 space-y-1 border-t border-line pt-2.5">
+                    {procs.slice(0, 3).map((p) => (
+                      <li key={`${p.pid}-${p.name}`} className="flex items-center gap-1.5">
+                        <Terminal className="size-3 shrink-0 text-ink-4" />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
+                          {p.name}
+                          {p.user ? <span className="text-ink-4"> · {p.user}</span> : null}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-ink-3">{formatMiB(p.usedMiB)} GiB</span>
+                      </li>
+                    ))}
+                    {procs.length > 3 && <li className="text-ink-4">另有 {procs.length - 3} 个进程 · 点击卡片查看</li>}
+                  </ul>
+                ) : v.idle ? (
+                  <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-ok">
+                    <Hourglass className="size-3 shrink-0" />
+                    已空闲 <span className="tabular-nums">{formatDuration(idleMs)}</span> · 可直接使用
+                  </div>
+                ) : (
+                  <div className="mt-2.5 border-t border-line pt-2.5 text-ink-4">未检测到计算进程</div>
+                )}
+              </>
             )}
           </div>
         </motion.div>
       )}
     </AnimatePresence>,
     document.body
+  );
+}
+
+function stateTone(v: GpuView): string {
+  if (v.mask === "fault") return "text-crit";
+  if (v.mask === "manual") return "text-ink-2";
+  if (v.zombie || v.rogue) return "text-warn";
+  if (v.idle) return "text-ok";
+  return "text-ink-2";
+}
+
+/** Ownership / scheduling line: the answer to "who holds this card and can I get it?". */
+function OwnerBlock({ role, v }: { role: GpuRole; v: GpuView }) {
+  const rows: Array<{ key: string; icon: ComponentType<{ className?: string }>; tone: string; text: ReactNode }> = [];
+  if (role.mask === "fault") {
+    rows.push({
+      key: "fault",
+      icon: Wrench,
+      tone: "text-crit",
+      text: (
+        <>
+          故障屏蔽 <span className="font-mono text-ink-3">{role.reasonText}</span> · 不参与调度与告警，不会自动恢复
+        </>
+      ),
+    });
+  } else if (role.mask === "manual") {
+    rows.push({
+      key: "manual",
+      icon: Ban,
+      tone: "text-ink-2",
+      text: (
+        <>
+          已手动排除{role.reasonText ? <span className="font-mono text-ink-3"> · {role.reasonText}</span> : null} · 在主机详情中恢复调度
+        </>
+      ),
+    });
+  }
+  if (role.job) {
+    rows.push({
+      key: "job",
+      icon: Layers,
+      tone: "text-ink",
+      text: (
+        <>
+          Slurm 作业 <span className="font-mono">#{role.job.id}</span> <span className="font-medium">{role.job.name}</span>
+          {role.job.user ? <span className="text-ink-3"> · {role.job.user}</span> : null}
+        </>
+      ),
+    });
+  }
+  if (role.rogue) {
+    rows.push({
+      key: "rogue",
+      icon: UserX,
+      tone: "text-warn",
+      text: (
+        <>
+          野进程{role.rogueUser ? <span className="text-ink-2"> · {role.rogueUser}</span> : null}
+          {role.roguePids.length ? <span className="font-mono text-ink-3"> · PID {role.roguePids.join(", ")}</span> : null}
+          <span className="text-ink-3"> · 未经 Slurm 占卡，退出后自动恢复调度</span>
+        </>
+      ),
+    });
+  }
+  if (v.zombie) {
+    rows.push({
+      key: "zombie",
+      icon: Ghost,
+      tone: "text-warn",
+      text: (
+        <>
+          僵尸卡 · 算力 0% 已 <span className="tabular-nums">{v.stalledMinutes}</span> 分钟，显存仍被占用
+        </>
+      ),
+    });
+  }
+  if (!rows.length) return null;
+  return (
+    <ul className="mt-2.5 space-y-1 rounded-lg bg-surface-2 px-2 py-1.5 ring-1 ring-inset ring-line">
+      {rows.map((r) => (
+        <li key={r.key} className="flex items-start gap-1.5 leading-snug">
+          <r.icon className={cn("mt-[2px] size-3 shrink-0", r.tone)} />
+          <span className="min-w-0 text-ink-2">{r.text}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

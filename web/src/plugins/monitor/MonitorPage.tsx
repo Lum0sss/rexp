@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Blocks, LayoutGrid, Rows3, Search, SearchX, TriangleAlert, Users, X } from "lucide-react";
+import { Blocks, Cloud, CloudOff, LayoutGrid, Rows3, Search, SearchX, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
+import { nodeZone, ZONES } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
+import type { ZoneId } from "../../types";
 import { FleetSummary } from "./FleetSummary";
 import { MatrixLegend } from "./GpuMatrix";
 import { GpuPeek } from "./GpuPeek";
@@ -15,24 +17,29 @@ import { NodeListHeader, NodeRow } from "./NodeRow";
 import { deriveNodeStatus, isOffline, isStreamFrozen, nodeAgg, type NodeStatus } from "./node-state";
 import { peekStore } from "./peek-store";
 
-type StatusFilter = "all" | "idle" | "busy" | "alert";
+type StatusFilter = "all" | "idle" | "full" | "alert";
+type ZoneFilter = "all" | ZoneId;
 type ViewMode = "cards" | "list";
 
-const ALL_GROUPS = "__all__";
 const VIEW_STORAGE_KEY = "gpu-hub-view";
 
 interface NodeFacts {
   status: NodeStatus;
+  zone: ZoneId;
   idle: number;
-  busy: number;
+  usable: number;
   hot: number;
+  rogue: number;
+  zombie: number;
+  faulty: number;
   offline: boolean;
 }
 
+/** Status filter rules — the same facts drive the counts, the filter and the card colours. */
 function matches(f: NodeFacts, filter: StatusFilter): boolean {
   if (filter === "idle") return !f.offline && f.idle > 0;
-  if (filter === "busy") return f.busy > 0;
-  if (filter === "alert") return f.status.alert || f.hot > 0;
+  if (filter === "full") return !f.offline && f.usable > 0 && f.idle === 0;
+  if (filter === "alert") return f.status.alert || f.hot > 0 || f.rogue > 0 || f.zombie > 0;
   return true;
 }
 
@@ -42,9 +49,9 @@ const VIEW_OPTIONS: SegmentedOption<ViewMode>[] = [
 ];
 
 const IDLE_MARK = (
-  <span aria-hidden="true" className="size-2.5 rounded-[3px] border border-dashed border-ok/80 bg-ok/10" />
+  <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[3px] border border-dashed border-ok/80 bg-ok/10" />
 );
-const BUSY_MARK = <span aria-hidden="true" className="size-2.5 rounded-[3px] bg-water-4" />;
+const FULL_MARK = <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[3px] bg-water-4" />;
 
 function readViewMode(): ViewMode {
   try {
@@ -56,7 +63,7 @@ function readViewMode(): ViewMode {
 
 export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [search, setSearch] = useState("");
-  const [groupFilter, setGroupFilter] = useState<string>(ALL_GROUPS);
+  const [zoneFilter, setZoneFilter] = useState<ZoneFilter>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [viewMode, setViewModeState] = useState<ViewMode>(readViewMode);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -102,39 +109,47 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     for (const n of nodes) {
       const status = deriveNodeStatus(n, now, frozen);
       const agg = nodeAgg(n.gpus);
-      map.set(n.id, { status, idle: agg.idle, busy: agg.busy, hot: agg.hot, offline: isOffline(status) });
+      map.set(n.id, {
+        status,
+        zone: nodeZone(n),
+        idle: agg.idle,
+        usable: agg.usable,
+        hot: agg.hot,
+        rogue: agg.rogue,
+        zombie: agg.zombie,
+        faulty: agg.faulty,
+        offline: isOffline(status),
+      });
     }
     return map;
   }, [nodes, now, frozen]);
 
-  const groups = useMemo(() => [...new Set(nodes.map((n) => n.group).filter(Boolean))], [nodes]);
-  const groupsKey = groups.join("\u0000");
+  const zoneCounts = useMemo(() => {
+    const c: Record<ZoneFilter, number> = { all: nodes.length, "zone-a": 0, "zone-b": 0, cloud: 0 };
+    for (const f of facts.values()) c[f.zone] += 1;
+    return c;
+  }, [nodes.length, facts]);
 
-  // Keep the group filter valid if groups change underneath it.
-  useEffect(() => {
-    if (groupFilter !== ALL_GROUPS && !groups.includes(groupFilter)) setGroupFilter(ALL_GROUPS);
-  }, [groups, groupFilter]);
-
-  const inGroup = useMemo(
-    () => (groupFilter === ALL_GROUPS ? nodes : nodes.filter((n) => n.group === groupFilter)),
-    [nodes, groupFilter]
+  const inZone = useMemo(
+    () => (zoneFilter === "all" ? nodes : nodes.filter((n) => facts.get(n.id)?.zone === zoneFilter)),
+    [nodes, facts, zoneFilter]
   );
 
   const counts = useMemo(() => {
-    const c: Record<StatusFilter, number> = { all: inGroup.length, idle: 0, busy: 0, alert: 0 };
-    for (const n of inGroup) {
+    const c: Record<StatusFilter, number> = { all: inZone.length, idle: 0, full: 0, alert: 0 };
+    for (const n of inZone) {
       const f = facts.get(n.id);
       if (!f) continue;
       if (matches(f, "idle")) c.idle += 1;
-      if (matches(f, "busy")) c.busy += 1;
+      if (matches(f, "full")) c.full += 1;
       if (matches(f, "alert")) c.alert += 1;
     }
     return c;
-  }, [inGroup, facts]);
+  }, [inZone, facts]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return inGroup.filter((n) => {
+    return inZone.filter((n) => {
       const f = facts.get(n.id);
       if (!f || !matches(f, statusFilter)) return false;
       if (!q) return true;
@@ -144,20 +159,24 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         n.group,
         n.region,
         n.provider,
+        n.zone ?? "",
         n.ssh?.alias ?? "",
         n.ssh?.host ?? "",
         n.ssh?.local ? "local 本机" : "",
         ...n.tags,
+        ...(n.features ?? []),
         ...n.gpus.map((g) => g.name),
-        ...n.gpus.flatMap((g) => (g.processes ?? []).map((p) => p.name)),
+        ...n.gpus.flatMap((g) => (g.processes ?? []).map((p) => `${p.name} ${p.user ?? ""}`)),
+        ...n.gpus.map((g) => (g.owner ? `${g.owner.jobName ?? ""} ${g.owner.user ?? ""}` : "")),
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [inGroup, facts, statusFilter, search]);
+  }, [inZone, facts, statusFilter, search]);
 
   const gpuCount = useMemo(() => nodes.reduce((s, n) => s + n.gpus.length, 0), [nodes]);
+  const faultyCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.faulty, 0), [facts]);
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? (nodes.find((n) => n.id === selectedNodeId) ?? null) : null),
@@ -170,11 +189,11 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   }, []);
   const closeDrawer = useCallback(() => setSelectedNodeId(null), []);
 
-  const hasFilters = search.trim() !== "" || statusFilter !== "all" || groupFilter !== ALL_GROUPS;
+  const hasFilters = search.trim() !== "" || statusFilter !== "all" || zoneFilter !== "all";
   const clearFilters = useCallback(() => {
     setSearch("");
     setStatusFilter("all");
-    setGroupFilter(ALL_GROUPS);
+    setZoneFilter("all");
   }, []);
 
   // Stable option arrays: the memoised Segmented controls skip every SSE tick unless a count changes.
@@ -186,125 +205,150 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         label: "有空闲",
         mark: IDLE_MARK,
         count: counts.idle,
-        title: "至少有一张 GPU 空闲（无进程、低负载、显存几乎未用）",
+        title: "至少有一张 GPU 空闲（无进程、低负载、显存几乎未用、未被排除）",
       },
-      { value: "busy", label: "忙碌", mark: BUSY_MARK, count: counts.busy, title: "有 GPU 利用率 ≥ 30% 或有计算进程" },
+      {
+        value: "full",
+        label: "满载",
+        mark: FULL_MARK,
+        count: counts.full,
+        title: "可用 GPU 全部被占用或已排除，暂时无法再放作业",
+      },
       {
         value: "alert",
         label: "需关注",
-        mark: <TriangleAlert aria-hidden="true" className={cn("size-3.5", counts.alert > 0 ? "text-crit" : "text-ink-4")} />,
+        mark: <TriangleAlert aria-hidden="true" className={cn("size-3.5 shrink-0", counts.alert > 0 ? "text-crit" : "text-ink-4")} />,
         count: counts.alert,
-        title: "采集异常、重连中、数据过期，或有 GPU ≥ 82°C（待机节能不算）",
+        title: "采集异常 / 重连 / 数据过期，GPU ≥ 82°C，或存在野进程、僵尸卡",
       },
     ],
-    [counts.all, counts.idle, counts.busy, counts.alert]
+    [counts.all, counts.idle, counts.full, counts.alert]
   );
 
-  const groupOptions = useMemo<SegmentedOption<string>[]>(
+  const zoneOptions = useMemo<SegmentedOption<ZoneFilter>[]>(
     () => [
-      { value: ALL_GROUPS, label: "全部分组", icon: Users },
-      ...groupsKey
-        .split("\u0000")
-        .filter(Boolean)
-        .map((g) => ({ value: g, label: g })),
+      { value: "all", label: "全部区域", count: zoneCounts.all },
+      ...ZONES.map((z) => ({
+        value: z.id as ZoneFilter,
+        icon: z.id === "cloud" ? Cloud : undefined,
+        label:
+          z.id === "cloud" ? (
+            z.label
+          ) : (
+            <>
+              {z.label}
+              <span className="hidden sm:inline"> · {z.tier}</span>
+            </>
+          ),
+        count: zoneCounts[z.id],
+        title: z.title,
+      })),
     ],
-    [groupsKey]
+    [zoneCounts]
   );
 
-  const animKey = `${viewMode}|${statusFilter}|${groupFilter}`;
+  const animKey = `${viewMode}|${statusFilter}|${zoneFilter}`;
   const stagger = (i: number): React.CSSProperties => ({ animationDelay: `${Math.min(i, 12) * 28}ms` });
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5" data-testid="monitor-page">
       {ctx.snapshot && <FleetSummary nodes={nodes} summary={ctx.snapshot.summary} />}
 
       <section aria-label="节点" className="space-y-3">
-        {/* ── Toolbar: search · status · group · view ─────────── */}
-        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-          <div className="relative w-full lg:w-64 lg:shrink-0">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-4" />
-            <input
-              ref={searchRef}
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setSearch("");
-                  e.currentTarget.blur();
-                }
-              }}
-              placeholder="搜索主机、显卡型号、进程…"
-              aria-label="搜索节点"
-              className="h-9 w-full rounded-lg border border-line bg-surface pl-8 pr-10 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 hover:border-line-strong focus:border-accent/60 [&::-webkit-search-cancel-button]:hidden"
-            />
-            <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center">
-              {search ? (
-                <button
-                  type="button"
-                  onClick={() => {
+        {/* ── Toolbar: search · status · zone · view ─────────────
+            Phone: every filter gets its own full-width row, so the last option is never clipped. */}
+        <div data-testid="monitor-toolbar" className="flex flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center lg:gap-2.5">
+          <div className="flex items-center gap-2 lg:w-64 lg:shrink-0">
+            <div className="relative min-w-0 flex-1">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-4" />
+              <input
+                ref={searchRef}
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
                     setSearch("");
-                    searchRef.current?.focus();
-                  }}
-                  aria-label="清除搜索"
-                  className="grid size-6 place-items-center rounded-md text-ink-3 hover:bg-surface-3 hover:text-ink"
-                >
-                  <X className="size-3.5" />
-                </button>
-              ) : (
-                <kbd className="hidden h-5 items-center rounded border border-line px-1.5 font-mono text-[10px] text-ink-4 sm:inline-flex">
-                  /
-                </kbd>
-              )}
-            </div>
-          </div>
-
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="scrollbar-none flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-              <Segmented<StatusFilter>
-                id="status-filter"
-                ariaLabel="按状态筛选"
-                value={statusFilter}
-                onChange={setStatusFilter}
-                options={statusOptions}
-                className="shrink-0"
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="搜索主机、显卡、作业、进程…"
+                aria-label="搜索节点"
+                className="h-9 w-full rounded-lg border border-line bg-surface pl-8 pr-10 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 hover:border-line-strong focus:border-accent/60 [&::-webkit-search-cancel-button]:hidden"
               />
-              {groups.length > 1 && (
-                <Segmented<string>
-                  id="group-filter"
-                  ariaLabel="按分组筛选"
-                  value={groupFilter}
-                  onChange={setGroupFilter}
-                  options={groupOptions}
-                  className="shrink-0"
-                />
-              )}
+              <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center">
+                {search ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearch("");
+                      searchRef.current?.focus();
+                    }}
+                    aria-label="清除搜索"
+                    className="grid size-6 place-items-center rounded-md text-ink-3 hover:bg-surface-3 hover:text-ink"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                ) : (
+                  <kbd className="hidden h-5 items-center rounded border border-line px-1.5 font-mono text-[10px] text-ink-4 sm:inline-flex">
+                    /
+                  </kbd>
+                )}
+              </div>
             </div>
-            <AnimatePresence initial={false}>
-              {hasFilters && (
-                <motion.div
-                  key="clear-filters"
-                  initial={{ opacity: 0, scale: 0.92 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.92 }}
-                  transition={spring.pop}
-                  className="hidden shrink-0 lg:block"
-                >
-                  <Button size="sm" variant="ghost" icon={X} onClick={clearFilters}>
-                    清除筛选
-                  </Button>
-                </motion.div>
-              )}
-            </AnimatePresence>
             <Segmented<ViewMode>
-              id="view-toggle"
+              id="view-toggle-compact"
               ariaLabel="视图"
               value={viewMode}
               onChange={setViewMode}
               options={VIEW_OPTIONS}
-              className="shrink-0"
+              className="shrink-0 lg:hidden"
             />
           </div>
+
+          <Segmented<StatusFilter>
+            id="status-filter"
+            ariaLabel="按状态筛选"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={statusOptions}
+            stretch="mobile"
+            className="lg:shrink-0"
+          />
+          <Segmented<ZoneFilter>
+            id="zone-filter"
+            ariaLabel="按区域筛选"
+            value={zoneFilter}
+            onChange={setZoneFilter}
+            options={zoneOptions}
+            stretch="mobile"
+            className="lg:shrink-0"
+          />
+
+          <AnimatePresence initial={false}>
+            {hasFilters && (
+              <motion.div
+                key="clear-filters"
+                initial={{ opacity: 0, scale: 0.92 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.92 }}
+                transition={spring.pop}
+                className="hidden shrink-0 lg:block"
+              >
+                <Button size="sm" variant="ghost" icon={X} onClick={clearFilters}>
+                  清除筛选
+                </Button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <Segmented<ViewMode>
+            id="view-toggle"
+            ariaLabel="视图"
+            value={viewMode}
+            onChange={setViewMode}
+            options={VIEW_OPTIONS}
+            className="hidden shrink-0 lg:ml-auto lg:inline-flex"
+          />
         </div>
 
         {/* ── Scope line + legend ──────────────────────────────── */}
@@ -314,7 +358,8 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               <>
                 <span className="tabular-nums text-ink-2">{nodes.length}</span> 台主机 ·{" "}
                 <span className="tabular-nums text-ink-2">{gpuCount}</span> 张 GPU
-                <span className="hidden sm:inline"> · 悬停 GPU 看明细，点击主机看趋势与进程</span>
+                {faultyCount > 0 && <span className="tabular-nums"> · {faultyCount} 张故障屏蔽</span>}
+                <span className="hidden 2xl:inline"> · 悬停 GPU 看归属，点击主机排除 / 恢复单卡</span>
               </>
             ) : (
               <>
@@ -343,16 +388,29 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             }
           />
         ) : filtered.length === 0 ? (
-          <EmptyState
-            icon={SearchX}
-            title="没有符合条件的主机"
-            body="换个关键词，或清除筛选查看全部主机。"
-            action={
-              <Button variant="secondary" size="sm" icon={X} onClick={clearFilters}>
-                清除筛选
-              </Button>
-            }
-          />
+          zoneFilter === "cloud" && zoneCounts.cloud === 0 ? (
+            <EmptyState
+              icon={CloudOff}
+              title="云端实例不在本地大盘中"
+              body="AutoDL / SCNet / MornAI 实例在「云算力」页统一查看与开关机。"
+              action={
+                <Button variant="secondary" size="sm" icon={Cloud} onClick={() => ctx.setActiveRoute("cloud")}>
+                  前往云算力
+                </Button>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={SearchX}
+              title="没有符合条件的主机"
+              body="换个关键词，或清除筛选查看全部主机。"
+              action={
+                <Button variant="secondary" size="sm" icon={X} onClick={clearFilters}>
+                  清除筛选
+                </Button>
+              }
+            />
+          )
         ) : viewMode === "cards" ? (
           <div key={animKey} className="grid grid-cols-1 gap-3 sm:grid-cols-[repeat(auto-fill,minmax(20rem,1fr))]">
             {filtered.map((node, i) => {

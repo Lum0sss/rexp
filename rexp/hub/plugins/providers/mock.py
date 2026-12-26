@@ -130,10 +130,64 @@ class MockProvider:
             ),
         )
 
+        # Seed `rexp report`-style self-reports for the two running mock Slurm jobs (101 / 102), so
+        # the jobs board and the node drawer render real progress / metrics without a workload.
+        existing_reports = ctx.store.get_job_reports()
+        seeds = {
+            "101": {
+                "progress": 62.5,
+                "stage": "epoch 3/5",
+                "message": "loss 1.284 · 2.1 it/s",
+                "metrics": {"loss": 1.284, "lr": 2e-05, "tokens_per_s": 18400},
+            },
+            "102": {
+                "progress": 34.0,
+                "stage": "eval 340/1000",
+                "message": "fp8 accuracy holding within 0.4% of bf16",
+                "metrics": {"acc": 0.712, "fp8_delta": -0.004},
+            },
+        }
+        for job_id, report in seeds.items():
+            if job_id not in existing_reports:
+                ctx.store.save_job_report(job_id, report)
+
+    @staticmethod
+    def _scheduler_overlay(ctx: Any) -> dict[str, dict[str, Any]]:
+        """Snapshot of the active (mock) scheduler's nodes keyed by Slurm node name.
+
+        Drain / Resume issued through `/api/plugins/jobs/nodes/:node/gpus/:idx/*` mutate the
+        scheduler; reading `drainedGpus` / `state` back from it on every tick keeps the simulated
+        telemetry coherent instead of clobbering a manual exclusion with the static seed lists.
+        """
+        getter = getattr(ctx, "get_scheduler", None)
+        if getter is None:
+            return {}
+        try:
+            sched = getter()
+            if sched is None or not sched.is_available():
+                return {}
+            return {str(n.get("name")): n for n in sched.list_nodes() if n.get("name")}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _overlay_state(
+        overlay: dict[str, dict[str, Any]],
+        slurm_name: str,
+        *,
+        state: list[str],
+        drained: list[dict[str, Any]],
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        snode = overlay.get(slurm_name)
+        if not snode:
+            return state, drained
+        return list(snode.get("state") or state), [dict(d) for d in (snode.get("drainedGpus") or [])]
+
     def _emit_tick(self, ctx: Any) -> None:
         self._tick += 1
         tick = self._tick
         now = int(time.time() * 1000)
+        overlay = self._scheduler_overlay(ctx)
 
         def wave(phase: float, base: float, amp: float) -> int:
             return max(0, min(100, round(base + math.sin((tick + phase) * 0.35) * amp)))
@@ -164,10 +218,11 @@ class MockProvider:
             {"usedCores": 18.4, "cores": 64, "memUsedBytes": 124 * 1024**3, "memTotalBytes": 512 * 1024**3, "load1": "17.80", "isContainer": False},
             now_ms=now,
         )
+        fl_state, fl_drained = self._overlay_state(overlay, "node-flagship", state=["MIXED"], drained=[])
         ctx.store.update_slurm_node_state(
             "node-flagship",
-            slurm_state=["MIXED"],
-            drained_gpus=[],
+            slurm_state=fl_state,
+            drained_gpus=fl_drained,
             gpu_owners={
                 "0": {"source": "slurm", "jobId": "102", "jobName": "fp8-eval-5090", "user": "bob"},
                 "1": {"source": "external", "user": "dave", "pids": [20109], "processName": "python3"},
@@ -212,10 +267,16 @@ class MockProvider:
             {"usedCores": 36.2, "cores": 128, "memUsedBytes": 168 * 1024**3, "memTotalBytes": 512 * 1024**3, "load1": "34.12", "isContainer": False},
             now_ms=now,
         )
+        main_state, main_drained = self._overlay_state(
+            overlay,
+            "node-main",
+            state=["MIXED", "DEGRADED"],
+            drained=[{"index": 5, "tresName": "gres/gpu:rtx3090", "gpuType": "rtx3090", "reason": "external_process:alice_pid18204"}],
+        )
         ctx.store.update_slurm_node_state(
             "node-main",
-            slurm_state=["MIXED", "DEGRADED"],
-            drained_gpus=[{"index": 5, "tresName": "gres/gpu:rtx3090", "gpuType": "rtx3090", "reason": "external_process:alice_pid18204"}],
+            slurm_state=main_state,
+            drained_gpus=main_drained,
             gpu_owners={
                 "0": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
                 "1": {"source": "slurm", "jobId": "101", "jobName": "qwen3-sft-bf16", "user": "alice"},
@@ -245,10 +306,16 @@ class MockProvider:
             now_ms=now,
         )
         # In Slurm gres.conf, physical GPU 0 (broken V100) is excluded so physical GPU 1 (4080S) is Slurm IDX 0
+        kss_state, kss_drained = self._overlay_state(
+            overlay,
+            "node-kss",
+            state=["IDLE", "DEGRADED"],
+            drained=[{"index": 0, "tresName": "gres/gpu:rtx4080s", "gpuType": "rtx4080s", "reason": "external_process:researcher_pid13138"}],
+        )
         ctx.store.update_slurm_node_state(
             "node-kss",
-            slurm_state=["IDLE", "DEGRADED"],
-            drained_gpus=[{"index": 0, "tresName": "gres/gpu:rtx4080s", "gpuType": "rtx4080s", "reason": "external_process:researcher_pid13138"}],
+            slurm_state=kss_state,
+            drained_gpus=kss_drained,
             gpu_owners={"1": {"source": "external", "user": "researcher", "pids": [13138], "processName": "python3"}},
         )
 
@@ -266,7 +333,8 @@ class MockProvider:
             {"usedCores": 2.4, "cores": 24, "memUsedBytes": 16 * 1024**3, "memTotalBytes": 64 * 1024**3, "load1": "-", "isContainer": False},
             now_ms=now,
         )
-        ctx.store.update_slurm_node_state("node-win-b", slurm_state=["IDLE"], drained_gpus=[], gpu_owners={})
+        win_state, win_drained = self._overlay_state(overlay, "node-win-b", state=["IDLE"], drained=[])
+        ctx.store.update_slurm_node_state("node-win-b", slurm_state=win_state, drained_gpus=win_drained, gpu_owners={})
 
     def get_mock_cloud_instances(self) -> list[dict[str, Any]]:
         return [
