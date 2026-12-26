@@ -494,4 +494,40 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 - `GET /api/v1/resources` 返回 `gpus[]` 与 `processes[]`（含 `gpuIndex`、`gpuUuid`、`pid`、`username`、`processName`、`usedMemory`）及 `processError`（成功时为 `null`）；成员 `wait_reason` 保留 `externally occupied: ...` 提示，不暴露其他成员的平台 `run_id`。
 - 个人通知与公共 SMTP 接口：`GET/POST /api/v1/hub/notifications/me`（成员读写自己的通知渠道与事件订阅）、`POST /api/v1/hub/notifications/test`（按渠道即时发送测试消息）、`GET/POST /api/v1/hub/settings/smtp`（管理员配置公共 SMTP 发件箱）。Hub 仅向实验提交者本人推送完成、失败与 30 分钟 0% 算力卡死通知。
 - `NodeConfig.shared_roots`（`dict[str, str]`）记录节点挂载的共享存储路径（如 NAS），`NodeConfig.min_free_disk_gb`（默认 `5.0` GiB）设置本地盘低空间暂停派发阈值；`GET /api/v1/info`、`GET /api/v1/assets` 与 `GET /api/v1/resources` 返回 `storage`（含 `local_root`、`disk` 剩余空间统计、`user_usage[]` 按成员统计的实验磁盘占用排行与 `shared_roots[]`）。Hub `GET /api/v1/hub/overview` 的每张 GPU 额外返回 `zeroUtilSeconds` 与 `stalled`（占卡期间连续 30 分钟 `0%` 利用率告警）。
+
+## 开放微内核插件清单与统一 API Schema（v0.3）
+
+### 声明式插件清单（`~/.config/rexp/plugins.yaml`，`schemaVersion: 1`）
+
+```yaml
+schemaVersion: 1
+monitoring:
+  mode: on-demand          # on-demand (0 viewers -> standby) | always
+  standbyGraceSeconds: 15
+auth:
+  strategy: none           # none (default v1) | forward-auth
+plugins:
+  providers:
+    static-ssh:
+      enabled: true
+      hosts:
+        - id: node-a
+          name: Node A
+          zone: zone-a
+          alias: node-a
+          slurmNode: node-a
+          features: [fp16, bf16, fp8, vram32g, zone-a]
+          excludedGpus: [0]
+          excludedGpuReasons:
+            "0": hardware_fault
+```
+
+### 统一快照与 Slurm/云端 API 契约
+
+- `GET /api/healthz`：免认证探针（`ok`、`uptimeSec`、`nodes`、`sseClients`、`activeSshProcesses`、`monitoring`）。
+- `GET /api/me`、`GET /api/plugins`、`POST /api/plugins/reload`、`GET /api/stream`（SSE，`X-Accel-Buffering: no`，推送 `snapshot`/`plugins`/`event` 及 20s `: ping` 心跳）。
+- `GET /api/plugins/monitor/snapshot`：100% 兼容 `web/src/types.ts` `MonitorSnapshot`，每节点新增 `zone`、`features`、`slurmState`、`drainedGpus`、`excludedGpus`、`gpuOwners`；每卡新增 `pstate`、`excluded`、`excludedReason`、`drained`、`drainReason`、`owner`、`stalled`、`stalledSince`、`stalledMinutes`；`summary` 剔除 `excludedGpus` 并新增 `excludedGpus`/`drainedGpus`/`stalledGpus` 计数。
+- `GET /api/plugins/health/report/:nodeId` 与 `POST /api/plugins/health/check/:nodeId`：返回 `HealthReport`，每卡新增 `pstate`、`pciePowerSaving`、`pcieStatus`（`optimal` / `idle_power_saving` / `degraded`）、`excluded`、`excludedReason`。
+- `GET /api/plugins/jobs/{status,nodes,capabilities,list,history}`、`POST /api/plugins/jobs/{submit,interactive}`、`POST /api/plugins/jobs/:jobId/cancel`、`POST /api/plugins/jobs/nodes/:node/gpus/:gpuIndex/{drain,resume}`、`POST /api/plugins/jobs/drain-guard/reconcile`：统一使用 `ok_envelope`/`err_envelope` 与 10 态 `JOB_STATES`；`submit` 接受 `jobKind`/`name`/`command`/`partition`/`nodelist`/`excludeNodes`/`gpuType`/`gpuCount`/`features`/`excludeFeatures`/`cpus`/`memMb`/`timeLimit`/`enforceNvlink`/`workdir`/`signalBeforeEnd`。
+- `GET /api/plugins/cloud/{providers,instances}`、`GET /api/plugins/cloud/:provider/{wallet,bills}`、`GET /api/plugins/cloud/:provider/instances/:instanceId/ssh`、`POST /api/plugins/cloud/:provider/instances/:instanceId/power`：自动脱敏密码与凭据；未配置凭据时返回 `configured: false`。
 - 中央控制面 HTTP API（`rexp hub serve`）：`/api/v1/hub/health`、`POST /api/v1/hub/auth/login|logout|password`、`GET/POST/DELETE /api/v1/hub/auth/mcp-token`（一键签发/轮换/吊销个人长期 MCP Token，固定 `member` 最小权限且不登出 Web 会话）、`GET /api/v1/hub/auth/me`（含关联的 `server_username`/`server_uid`）、`GET /api/v1/hub/overview`（后台 5 秒定时采样，含 `nodes[]`、`activeRun` 逐卡映射与 `totals.by_gpu_model`）、`GET /api/v1/hub/runs`（跨节点汇总实验列表，默认全员透明只读并标注 `is_owner`/`can_manage`，支持 `?mine=1` 与 `?owner=`）、`GET /api/v1/hub/queue`（跨节点汇总等待队列，支持「全部节点」视图及 `?mine=1` / `?owner=` / `?search=`）、`GET /api/v1/hub/tune`（跨节点汇总 Ray Tune 参数搜索列表，支持 `?mine=1` 与 `?owner=`）、`POST /api/v1/hub/placement/preview`（跨节点智能选机预览）、`POST /api/v1/hub/submit`（按显卡型号/显存/环境跨节点自动选机提交）、`/api/v1/hub/nodes`、`POST /api/v1/hub/join-tokens`（签发一次性接入码与可直接复制的安装命令及分步指引）、`POST /api/v1/hub/nodes/join`（新节点安装完成后主动回调注册）、`POST /api/v1/hub/nodes/<node_id>/status`、`GET/POST /api/v1/hub/nodes/<node_id>/deploy`（查询节点已保存的部署配置与一键更新/改配/重启指令，或对 Hub 托管 SSH 隧道节点触发远程拉取更新与重启）、`DELETE /api/v1/hub/nodes/<node_id>`、`POST /api/v1/hub/nodes/<node_id>/submit`（向指定节点远程提交实验，节点对应 `POST /api/v1/submit`，上限 64 MiB）、`/api/v1/hub/users` 与 `POST /api/v1/hub/users/<username>`（管理员创建/编辑账号并关联 `server_uid`/`server_username`）、`GET /api/v1/hub/audit`，以及定向代理 `/api/v1/hub/nodes/<node_id>/*`（含 `/runs/<id>/results` 结构化结果、`/runs/<id>/file?path=` 文本文件只读、`/runs/<id>/actions/evaluate|analyze` 远程触发评测分析、`/tune/<id>/trials|charts|trial/<tid>|policy` 参数搜索查询与本人/管理员让位策略切换；列表/队列默认全员透明只读，管理写操作按归属严格校验）。
