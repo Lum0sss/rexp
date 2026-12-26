@@ -230,6 +230,23 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                     "monitoring": {"mode": "on-demand", "standbyGraceSeconds": 1},
                     "plugins": {
                         "schedulers": {"slurm": {"enabled": True, "logDir": self.log_dir.as_posix()}},
+                        "providers": {
+                            "static-ssh": {
+                                "enabled": True,
+                                "hosts": [
+                                    {
+                                        "id": "node-mixed-a",
+                                        "name": "Local Slurm Mixed Node",
+                                        "local": True,
+                                        "slurmNode": "node-mixed-a",
+                                        "os": "linux",
+                                        "accelerator": "none",
+                                        "noGpu": True,
+                                        "zone": "zone-a",
+                                    }
+                                ],
+                            }
+                        },
                     },
                 },
                 sort_keys=False,

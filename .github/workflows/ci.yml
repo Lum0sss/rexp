@@ -411,6 +411,7 @@ jobs:
                       "id": "ci-local",
                       "name": "CI Local Linux",
                       "local": true,
+                      "slurmNode": "node-mixed-a",
                       "os": "linux",
                       "accelerator": "none",
                       "noGpu": true,
