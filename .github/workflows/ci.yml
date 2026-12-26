@@ -23,13 +23,17 @@ permissions:
 
 jobs:
   python-tests:
-    name: Python Unit Tests (3.12, Cached)
+    name: Python Unit Tests (3.12, Shard ${{ matrix.shard }}/8)
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'python') ||
       contains(inputs.jobs, 'package')
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +49,8 @@ jobs:
         with:
           path: .venv
           key: ${{ runner.os }}-py312-venv-v2-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-py312-venv-v2-
 
       - name: Install dependencies into cached venv
         run: |
@@ -57,8 +63,8 @@ jobs:
             .venv/bin/pip install --no-deps --no-build-isolation -e .
           fi
 
-      - name: Run full Python unittest suite
-        run: .venv/bin/python -m unittest discover -s tests -v
+      - name: Run Python unittest shard ${{ matrix.shard }}/8
+        run: .venv/bin/python tools/run_test_shard.py --shard ${{ matrix.shard }} --total 8
 
   monitor-tests:
     name: Monitor Backend Unit Tests (Node 22)
