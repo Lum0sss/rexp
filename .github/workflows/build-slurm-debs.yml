@@ -36,17 +36,19 @@ jobs:
       - name: Build JSON matrix from ubuntu_versions input
         id: set-matrix
         run: |
-          python3 -c '
-            import json, os
-            allowed = {"22.04", "24.04", "26.04"}
-            raw_env = os.environ.get("UBUNTU_VERSIONS") or "22.04,24.04,26.04"
-            raw = [v.strip() for v in raw_env.split(",") if v.strip()]
-            picked = [v for v in raw if v in allowed]
-            if not picked:
+          python3 - <<'PY'
+          import json
+          import os
+
+          allowed = {"22.04", "24.04", "26.04"}
+          raw_env = os.environ.get("UBUNTU_VERSIONS") or "22.04,24.04,26.04"
+          raw = [v.strip() for v in raw_env.split(",") if v.strip()]
+          picked = [v for v in raw if v in allowed]
+          if not picked:
               raise SystemExit(f"No valid Ubuntu versions in {raw!r}; allowed={sorted(allowed)}")
-            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("matrix=" + json.dumps({"ubuntu": picked}) + "\n")
-          '
+          PY
         env:
           UBUNTU_VERSIONS: ${{ inputs.ubuntu_versions || '22.04,24.04,26.04' }}
 
