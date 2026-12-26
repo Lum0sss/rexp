@@ -886,6 +886,10 @@ class TestRound2And3PreemptFixesWhitebox(unittest.TestCase):
         from rexp.preempt.daemon import _select_verified_slurm_job_id
 
         # 1. Slurm cgroup policy forbids environ fallback when host has Slurm cgroups
+        from rexp.preempt.daemon import _is_cuda_not_initialized_error
+
+        self.assertTrue(_is_cuda_not_initialized_error(RuntimeError('Error getting process state for process ID 1: "initialization error"')))
+        self.assertFalse(_is_cuda_not_initialized_error(RuntimeError("permission denied")))
         self.assertIsNone(_select_verified_slurm_job_id(None, "forged-123", host_has_slurm_cgroup=True))
         self.assertEqual(_select_verified_slurm_job_id("real-456", "forged-123", host_has_slurm_cgroup=True), "real-456")
         self.assertEqual(_select_verified_slurm_job_id(None, "ci-789", host_has_slurm_cgroup=False), "ci-789")

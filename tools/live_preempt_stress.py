@@ -40,6 +40,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+
+def _resolve_slurm_preempt_dir() -> Path:
+    candidates = [
+        REPO_ROOT / "tools" / "slurm-preempt",
+        Path(__file__).parent / "slurm-preempt",
+        Path(__file__).resolve().parent / "slurm-preempt",
+    ]
+    for cand in candidates:
+        if (cand / "prolog.sh").is_file():
+            return cand
+    return candidates[0]
+
 from rexp.preempt.daemon import PreemptDaemon, control_request
 from rexp.preempt.models import BorrowJobState, GpuPreemptState, PreemptConfig
 from rexp.preempt.shm import (
@@ -85,194 +97,199 @@ def build_model(d_model: int = 256, nhead: int = 8) -> nn.Module:
     layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=512, batch_first=True)
     return nn.Sequential(layer, nn.Linear(d_model, 64))
 
-mode = sys.argv[1]
+def _run_main() -> None:
+    mode = sys.argv[1]
 
-if mode == "s1_owner":
-    epochs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    baseline_only = (len(sys.argv) > 3 and sys.argv[3] == "baseline")
-    torch.manual_seed(42)
-    torch.cuda.manual_seed_all(42)
-    torch.backends.cudnn.deterministic = True
-    model = build_model().cuda()
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    scaler = torch.amp.GradScaler("cuda")
-    x = torch.randn(32, 32, 256, device="cuda")
-    target = torch.randn(32, 32, 64, device="cuda")
-    losses = []
-    for ep in range(1, epochs + 1):
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.float16):
-            out = model(x)
-            loss = ((out - target) ** 2).mean()
-        scaler.scale(loss).backward()
-        scaler.step(opt)
-        scaler.update()
+    if mode == "s1_owner":
+        epochs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+        baseline_only = (len(sys.argv) > 3 and sys.argv[3] == "baseline")
+        torch.manual_seed(42)
+        torch.cuda.manual_seed_all(42)
+        torch.backends.cudnn.deterministic = True
+        model = build_model().cuda()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cuda")
+        x = torch.randn(32, 32, 256, device="cuda")
+        target = torch.randn(32, 32, 64, device="cuda")
+        losses = []
+        for ep in range(1, epochs + 1):
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out = model(x)
+                loss = ((out - target) ** 2).mean()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            torch.cuda.synchronize()
+            losses.append(round(float(loss.item()), 6))
+            if not baseline_only:
+                emit(f"OWNER_IDLE {ep} loss={losses[-1]}")
+                # Heavy pure-CPU work while waiting for SIGUSR1 to simulate CPU eval/checkpointing
+                cpu_a = torch.randn(384, 384)
+                cpu_ticks = 0
+                while USR1_COUNT < ep:
+                    _ = cpu_a @ cpu_a
+                    cpu_ticks += 1
+                    time.sleep(0.02)
+                emit(f"OWNER_WAKE {ep} cpu_ticks={cpu_ticks}")
+        w_sum = round(float(sum(p.detach().float().sum().item() for p in model.parameters())), 5)
+        emit(f"OWNER_DONE losses={json.dumps(losses)} w_sum={w_sum}")
+
+    elif mode == "s1_borrower":
+        steps = int(sys.argv[2]) if len(sys.argv) > 2 else 18
+        torch.manual_seed(99)
+        torch.cuda.manual_seed_all(99)
+        mat = torch.randn(1024, 1024, device="cuda", dtype=torch.float32)
+        acc = torch.zeros(1024, 1024, device="cuda", dtype=torch.float32)
+        emit(f"BORR_READY pid={os.getpid()}")
+        for s in range(1, steps + 1):
+            acc = acc * 0.9 + (mat @ mat) * 1e-4
+            torch.cuda.synchronize()
+            emit(f"BORR_STEP {s}")
+            time.sleep(0.25)
+        val = round(float(acc.sum().item()), 4)
+        emit(f"BORR_DONE sum={val}")
+
+    elif mode == "s2_noisy_owner":
+        batches = int(sys.argv[2]) if len(sys.argv) > 2 else 6
+        a = torch.randn(4096, 4096, device="cuda")
+        b = torch.randn(4096, 4096, device="cuda")
+        emit(f"S2_READY pid={os.getpid()}")
+        for i in range(batches):
+            t_busy = time.monotonic()
+            while time.monotonic() - t_busy < 2.2:
+                _ = a @ b
+            torch.cuda.synchronize()
+            time.sleep(3.0 + (i % 3))  # 3-5s DataLoader gap
+        emit("S2_DONE")
+
+    elif mode == "s3_dataloader_owner":
+        mp_ctx = sys.argv[2] if len(sys.argv) > 2 else "fork"
+        ds = TensorDataset(torch.randn(128, 256), torch.randn(128, 64))
+        loader = DataLoader(ds, batch_size=16, num_workers=4, pin_memory=True, multiprocessing_context=mp_ctx)
+        lin = nn.Linear(256, 64).cuda()
+        it = iter(loader)
+        bx, by = next(it)
+        _ = lin(bx.cuda(non_blocking=True))
         torch.cuda.synchronize()
-        losses.append(round(float(loss.item()), 6))
-        if not baseline_only:
-            emit(f"OWNER_IDLE {ep} loss={losses[-1]}")
-            # Heavy pure-CPU work while waiting for SIGUSR1 to simulate CPU eval/checkpointing
-            cpu_a = torch.randn(384, 384)
-            cpu_ticks = 0
-            while USR1_COUNT < ep:
-                _ = cpu_a @ cpu_a
-                cpu_ticks += 1
-                time.sleep(0.02)
-            emit(f"OWNER_WAKE {ep} cpu_ticks={cpu_ticks}")
-    w_sum = round(float(sum(p.detach().float().sum().item() for p in model.parameters())), 5)
-    emit(f"OWNER_DONE losses={json.dumps(losses)} w_sum={w_sum}")
+        emit(f"S3_READY pid={os.getpid()} ctx={mp_ctx}")
+        wait_usr1(1)
+        # Trigger reclaim with pinned async HtoD transfer after lending
+        total = 0.0
+        for bx, _by in it:
+            out = lin(bx.cuda(non_blocking=True))
+            torch.cuda.synchronize()
+            total += float(out.sum().item())
+        emit(f"S3_DONE ctx={mp_ctx} total={round(total, 4)}")
 
-elif mode == "s1_borrower":
-    steps = int(sys.argv[2]) if len(sys.argv) > 2 else 18
-    torch.manual_seed(99)
-    torch.cuda.manual_seed_all(99)
-    mat = torch.randn(1024, 1024, device="cuda", dtype=torch.float32)
-    acc = torch.zeros(1024, 1024, device="cuda", dtype=torch.float32)
-    emit(f"BORR_READY pid={os.getpid()}")
-    for s in range(1, steps + 1):
-        acc = acc * 0.9 + (mat @ mat) * 1e-4
+    elif mode == "s4_multistream_owner":
+        streams = [torch.cuda.Stream() for _ in range(4)]
+        mats = [torch.randn(512, 512, device="cuda") for _ in range(4)]
         torch.cuda.synchronize()
-        emit(f"BORR_STEP {s}")
-        time.sleep(0.25)
-    val = round(float(acc.sum().item()), 4)
-    emit(f"BORR_DONE sum={val}")
+        emit(f"S4_READY pid={os.getpid()}")
+        wait_usr1(1)
+        barrier = threading.Barrier(4)
+        results = [None] * 4
+        errors = []
 
-elif mode == "s2_noisy_owner":
-    batches = int(sys.argv[2]) if len(sys.argv) > 2 else 6
-    a = torch.randn(2048, 2048, device="cuda")
-    b = torch.randn(2048, 2048, device="cuda")
-    emit(f"S2_READY pid={os.getpid()}")
-    for i in range(batches):
-        for _ in range(30):
-            _ = a @ b
+        def _worker(idx: int) -> None:
+            try:
+                barrier.wait()
+                with torch.cuda.stream(streams[idx]):
+                    ev = torch.cuda.Event()
+                    res = mats[idx] @ mats[idx]
+                    ev.record(streams[idx])
+                    ev.synchronize()
+                    results[idx] = float(res.sum().item())
+            except Exception as exc:
+                errors.append(str(exc))
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors or any(r is None for r in results):
+            emit(f"S4_ERR errors={errors}")
+            sys.exit(1)
+        emit(f"S4_DONE sums={[round(r, 2) for r in results]}")
+
+    elif mode == "s5_cpu_owner":
+        # Pure CPU preprocessing: NO CUDA call yet (0 MiB VRAM)
+        cpu_buf = torch.randn(512, 512)
+        _ = cpu_buf @ cpu_buf
+        emit(f"S5_CPU_READY pid={os.getpid()}")
+        wait_usr1(1)
+        # First CUDA call ever! Must trigger reclaim BEFORE allocating VRAM
+        gpu_buf = torch.randn(1024, 1024, device="cuda")
+        res = (gpu_buf @ gpu_buf).sum().item()
         torch.cuda.synchronize()
-        time.sleep(3.0 + (i % 3))  # 3-5s DataLoader gap
-    emit("S2_DONE")
+        emit(f"S5_CUDA_OK val={round(float(res), 2)}")
 
-elif mode == "s3_dataloader_owner":
-    mp_ctx = sys.argv[2] if len(sys.argv) > 2 else "fork"
-    ds = TensorDataset(torch.randn(128, 256), torch.randn(128, 64))
-    loader = DataLoader(ds, batch_size=16, num_workers=4, pin_memory=True, multiprocessing_context=mp_ctx)
-    lin = nn.Linear(256, 64).cuda()
-    it = iter(loader)
-    bx, by = next(it)
-    _ = lin(bx.cuda(non_blocking=True))
-    torch.cuda.synchronize()
-    emit(f"S3_READY pid={os.getpid()} ctx={mp_ctx}")
-    wait_usr1(1)
-    # Trigger reclaim with pinned async HtoD transfer after lending
-    total = 0.0
-    for bx, _by in it:
-        out = lin(bx.cuda(non_blocking=True))
+    elif mode == "s5_borrower_4g":
+        gib = float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
+        elems = int(gib * 1024 * 1024 * 1024 // 4)
+        buf = torch.ones(elems, dtype=torch.float32, device="cuda")
         torch.cuda.synchronize()
-        total += float(out.sum().item())
-    emit(f"S3_DONE ctx={mp_ctx} total={round(total, 4)}")
+        emit(f"BORR_ALLOC_OK pid={os.getpid()} gib={gib}")
+        for i in range(30):
+            buf[0] += 1.0
+            torch.cuda.synchronize()
+            time.sleep(0.4)
+        emit(f"BORR_4G_DONE buf0={float(buf[0].item())}")
 
-elif mode == "s4_multistream_owner":
-    streams = [torch.cuda.Stream() for _ in range(4)]
-    mats = [torch.randn(512, 512, device="cuda") for _ in range(4)]
-    torch.cuda.synchronize()
-    emit(f"S4_READY pid={os.getpid()}")
-    wait_usr1(1)
-    barrier = threading.Barrier(4)
-    results = [None] * 4
-    errors = []
-
-    def _worker(idx: int) -> None:
-        try:
-            barrier.wait()
-            with torch.cuda.stream(streams[idx]):
-                ev = torch.cuda.Event()
-                res = mats[idx] @ mats[idx]
-                ev.record(streams[idx])
-                ev.synchronize()
-                results[idx] = float(res.sum().item())
-        except Exception as exc:
-            errors.append(str(exc))
-
-    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    if errors or any(r is None for r in results):
-        emit(f"S4_ERR errors={errors}")
-        sys.exit(1)
-    emit(f"S4_DONE sums={[round(r, 2) for r in results]}")
-
-elif mode == "s5_cpu_owner":
-    # Pure CPU preprocessing: NO CUDA call yet (0 MiB VRAM)
-    cpu_buf = torch.randn(512, 512)
-    _ = cpu_buf @ cpu_buf
-    emit(f"S5_CPU_READY pid={os.getpid()}")
-    wait_usr1(1)
-    # First CUDA call ever! Must trigger reclaim BEFORE allocating VRAM
-    gpu_buf = torch.randn(1024, 1024, device="cuda")
-    res = (gpu_buf @ gpu_buf).sum().item()
-    torch.cuda.synchronize()
-    emit(f"S5_CUDA_OK val={round(float(res), 2)}")
-
-elif mode == "s5_borrower_4g":
-    gib = float(sys.argv[2]) if len(sys.argv) > 2 else 4.0
-    elems = int(gib * 1024 * 1024 * 1024 // 4)
-    buf = torch.ones(elems, dtype=torch.float32, device="cuda")
-    torch.cuda.synchronize()
-    emit(f"BORR_ALLOC_OK pid={os.getpid()} gib={gib}")
-    for i in range(30):
-        buf[0] += 1.0
+    elif mode == "s7_large_alloc":
+        gib = float(sys.argv[2]) if len(sys.argv) > 2 else 8.0
+        elems = int(gib * 1024 * 1024 * 1024 // 4)
+        buf = torch.full((elems,), 1.5, dtype=torch.float32, device="cuda")
         torch.cuda.synchronize()
-        time.sleep(0.4)
-    emit(f"BORR_4G_DONE buf0={float(buf[0].item())}")
-
-elif mode == "s7_large_alloc":
-    gib = float(sys.argv[2]) if len(sys.argv) > 2 else 8.0
-    elems = int(gib * 1024 * 1024 * 1024 // 4)
-    buf = torch.full((elems,), 1.5, dtype=torch.float32, device="cuda")
-    torch.cuda.synchronize()
-    emit(f"S7_READY pid={os.getpid()} gib={gib}")
-    wait_usr1(1)
-    val = float(buf[0].item() + buf[-1].item())
-    torch.cuda.synchronize()
-    emit(f"S7_OK val={val}")
-
-elif mode == "s8_import_then_uvm":
-    # import torch already resolved driver symbols without calling cuMemAllocManaged!
-    _ = torch.zeros(16, device="cuda")
-    torch.cuda.synchronize()
-    emit(f"S8_IMPORT_OK pid={os.getpid()}")
-    wait_usr1(1)
-    libcuda = ctypes.CDLL("libcuda.so.1")
-    dptr = ctypes.c_uint64(0)
-    rc = libcuda.cuMemAllocManaged(ctypes.byref(dptr), ctypes.c_size_t(4096), ctypes.c_uint(1))
-    emit(f"S8_UVM_CALLED rc={rc}")
-
-elif mode == "s8_external_wild":
-    buf = torch.randn(1024, 1024, device="cuda")
-    torch.cuda.synchronize()
-    emit(f"S8_WILD_READY pid={os.getpid()}")
-    for _ in range(40):
-        _ = buf @ buf
+        emit(f"S7_READY pid={os.getpid()} gib={gib}")
+        wait_usr1(1)
+        val = float(buf[0].item() + buf[-1].item())
         torch.cuda.synchronize()
-        time.sleep(0.25)
-    emit("S8_WILD_DONE")
+        emit(f"S7_OK val={val}")
 
-elif mode == "s9_sleep_cuda":
-    buf = torch.ones(64 * 1024 * 1024, dtype=torch.float32, device="cuda")
-    torch.cuda.synchronize()
-    emit(f"S9_CUDA_READY pid={os.getpid()}")
-    while True:
-        buf[0] += 1.0
+    elif mode == "s8_import_then_uvm":
+        # import torch already resolved driver symbols without calling cuMemAllocManaged!
+        _ = torch.zeros(16, device="cuda")
         torch.cuda.synchronize()
-        time.sleep(0.3)
+        emit(f"S8_IMPORT_OK pid={os.getpid()}")
+        wait_usr1(1)
+        libcuda = ctypes.CDLL("libcuda.so.1")
+        dptr = ctypes.c_uint64(0)
+        rc = libcuda.cuMemAllocManaged(ctypes.byref(dptr), ctypes.c_size_t(4096), ctypes.c_uint(1))
+        emit(f"S8_UVM_CALLED rc={rc}")
 
-elif mode == "s10_quick_job":
-    tag = sys.argv[2] if len(sys.argv) > 2 else "0"
-    a = torch.randn(1024, 1024, device="cuda")
-    for _ in range(5):
-        a = torch.tanh(a @ a * 0.01)
+    elif mode == "s8_external_wild":
+        buf = torch.randn(1024, 1024, device="cuda")
         torch.cuda.synchronize()
-        time.sleep(0.15)
-    emit(f"S10_JOB_DONE tag={tag} sum={round(float(a.sum().item()), 3)}")
+        emit(f"S8_WILD_READY pid={os.getpid()}")
+        for _ in range(40):
+            _ = buf @ buf
+            torch.cuda.synchronize()
+            time.sleep(0.25)
+        emit("S8_WILD_DONE")
+
+    elif mode == "s9_sleep_cuda":
+        buf = torch.ones(64 * 1024 * 1024, dtype=torch.float32, device="cuda")
+        torch.cuda.synchronize()
+        emit(f"S9_CUDA_READY pid={os.getpid()}")
+        while True:
+            buf[0] += 1.0
+            torch.cuda.synchronize()
+            time.sleep(0.3)
+
+    elif mode == "s10_quick_job":
+        tag = sys.argv[2] if len(sys.argv) > 2 else "0"
+        a = torch.randn(1024, 1024, device="cuda")
+        for _ in range(5):
+            a = torch.tanh(a @ a * 0.01)
+            torch.cuda.synchronize()
+            time.sleep(0.15)
+        emit(f"S10_JOB_DONE tag={tag} sum={round(float(a.sum().item()), 3)}")
+
+if __name__ == "__main__":
+    _run_main()
 '''
 
 
@@ -666,8 +683,9 @@ def run_s6(py: str, script: Path, gpu: int, gate_lib: str, ckpt: str, slurm_node
                 "SLURM_JOB_UID": str(os.getuid()),
                 "SLURM_JOB_GPUS": str(gpu),
             }
+            hook_dir = _resolve_slurm_preempt_dir()
             t_pro = time.monotonic()
-            subprocess.run(["bash", str(REPO_ROOT / "tools" / "slurm-preempt" / "prolog.sh")], env=hook_env, check=True, timeout=30)
+            subprocess.run(["bash", str(hook_dir / "prolog.sh")], env=hook_env, check=True, timeout=30)
             prolog_ms = int((time.monotonic() - t_pro) * 1000)
             vram_after_prolog = _gpu_vram_mib(gpu)
             assert vram_after_prolog <= 50, f"VRAM after prolog not 0: {vram_after_prolog} MiB"
@@ -679,7 +697,7 @@ def run_s6(py: str, script: Path, gpu: int, gate_lib: str, ckpt: str, slurm_node
                     timeout=45,
                 )
 
-            subprocess.run(["bash", str(REPO_ROOT / "tools" / "slurm-preempt" / "epilog.sh")], env=hook_env, check=True, timeout=30)
+            subprocess.run(["bash", str(hook_dir / "epilog.sh")], env=hook_env, check=True, timeout=30)
             bj = next(j for j in daemon.get_status()["borrowJobs"] if j["borrowId"] == bid)
             assert bj["state"] == BorrowJobState.RUNNING.value and bj["everRestored"]
             daemon.cancel_borrow(bid)
@@ -852,7 +870,7 @@ def run_s9(py: str, script: Path, gpu: int, gate_lib: str, ckpt: str) -> dict[st
             fail_wrap = tmp / "fail_lock_ckpt.sh"
             fail_wrap.write_text(
                 f"#!/usr/bin/env bash\n"
-                f"if [[ \"$*\" == *\"--action lock\"* && \"$*\" == *\"--pid {ev_pid}\"* ]]; then\n"
+                f"if [[ \"$*\" == *\"--action lock\"* ]]; then\n"
                 f"  echo 'simulated lock timeout' >&2; exit 124\n"
                 f"fi\nexec \"{ckpt}\" \"$@\"\n",
                 encoding="utf-8",
@@ -860,10 +878,10 @@ def run_s9(py: str, script: Path, gpu: int, gate_lib: str, ckpt: str) -> dict[st
             os.chmod(fail_wrap, 0o755)
             daemon.checkpoint.bin_path = str(fail_wrap)
             rec = daemon.reclaim_gpu(gpu, reason="s9_lock_timeout")
-            assert rec["reclaimed"] is True
+            assert rec["reclaimed"] is True, f"reclaim failed: {rec}"
             daemon.checkpoint.bin_path = ckpt
             bj_ev = next(j for j in daemon.get_status()["borrowJobs"] if j["borrowId"] == ev_bid)
-            assert bj_ev["state"] == BorrowJobState.QUEUED.value
+            assert bj_ev["state"] == BorrowJobState.QUEUED.value, f"expected QUEUED after timeout eviction, got {bj_ev}"
             daemon.cancel_borrow(ev_bid)
             time.sleep(0.5)
             assert _gpu_vram_mib(gpu) <= 50

@@ -506,6 +506,12 @@ def sanitize_borrow_env(raw_env: Mapping[str, Any] | None) -> dict[str, str]:
     return clean
 
 
+def _is_cuda_not_initialized_error(exc: BaseException) -> bool:
+    """Return True when real NVIDIA `cuda-checkpoint --get-state` reports CUDA_ERROR_NOT_INITIALIZED."""
+    msg = str(exc).lower()
+    return "initialization error" in msg or "not initialized" in msg
+
+
 class CheckpointExecutor:
     """Thin real-process wrapper around `cuda-checkpoint` (pluggable path for OS CI tests)."""
 
@@ -3274,11 +3280,21 @@ class PreemptDaemon:
     def _try_lend_owner_gpu_locked(self, gpu_index: int, owner: OwnerRecord) -> bool:
         if not self._platform_check["eligible"]:
             return False
+        # Always refresh live nvidia-smi processes before lending so previously frozen borrowers
+        # from an earlier reclaim cycle do not leave stale PIDs in `_live_procs`!
+        self._refresh_probe_now()
         with self._lock:
             sm = self._ensure_gpu_slot_locked(gpu_index)
             if sm.state != GpuPreemptState.OWNER_ACTIVE or owner.lent:
                 return False
             live_gpu_procs = list(self._live_procs.get(gpu_index, []))
+            live_g = self._live_gpus.get(gpu_index) or {}
+            if owner.pid:
+                owner_live = [p for p in live_gpu_procs if int(p.get("pid") or 0) == int(owner.pid)]
+                if owner_live:
+                    owner.vram_mib = sum(int(p.get("usedMemoryMiB") or 0) for p in owner_live)
+                elif not live_gpu_procs:
+                    owner.vram_mib = int(live_g.get("memUsedMiB") or 0)
 
         eligible, _reason = owner.is_lending_eligible()
         if not eligible:
@@ -3345,23 +3361,29 @@ class PreemptDaemon:
             self.db.upsert_owner(owner)
         write_shm_state(owner.shm_path, REXP_STATE_LENT_OWNER, checkpointed=False, generation=next_gen)
         needs_ckpt = True
-        if owner.vram_mib == 0:
-            # Pure-CPU State A owner (0 MiB, no CUDA context initialized yet):
-            # verify via --get-state; FAIL SAFE (abort lending) on any exception!
+        owner_in_live_procs = any(int(p.get("pid") or 0) == int(owner.pid) for p in live_gpu_procs)
+        if owner.vram_mib == 0 and not owner_in_live_procs:
+            # Pure-CPU State A owner (0 MiB, not in nvidia-smi compute apps):
+            # verify via --get-state. Real NVIDIA 580+ `cuda-checkpoint --get-state` exits rc=1 with
+            # `Error getting process state ...: "initialization error"` (CUDA_ERROR_NOT_INITIALIZED)
+            # when the process has not created a CUDA context yet; any other error MUST fail safe!
             try:
                 ck_state = self.checkpoint.get_state(owner.pid)
                 if ck_state in ("", "none", "no_cuda", "not_initialized"):
                     needs_ckpt = False
             except Exception as exc:
-                _LOG.warning(
-                    "Aborting State B lend on GPU %d: cuda-checkpoint --get-state failed for pid=%s: %s",
-                    gpu_index,
-                    owner.pid,
-                    exc,
-                )
-                write_shm_state(owner.shm_path, REXP_STATE_ACTIVE, checkpointed=False)
-                self._trackers[gpu_index].record_reclaim(time.monotonic())
-                return False
+                if _is_cuda_not_initialized_error(exc):
+                    needs_ckpt = False
+                else:
+                    _LOG.warning(
+                        "Aborting State B lend on GPU %d: cuda-checkpoint --get-state failed for pid=%s: %s",
+                        gpu_index,
+                        owner.pid,
+                        exc,
+                    )
+                    write_shm_state(owner.shm_path, REXP_STATE_ACTIVE, checkpointed=False)
+                    self._trackers[gpu_index].record_reclaim(time.monotonic())
+                    return False
 
         if needs_ckpt:
             # Mark checkpointed=1 in shm BEFORE calling cuda-checkpoint so even a crash mid-checkpoint

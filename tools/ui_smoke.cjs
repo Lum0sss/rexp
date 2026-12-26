@@ -621,13 +621,21 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     await noTruncatedRadios(page, g);
   }
   await page.mouse.move(5, 5);
-  // Dismiss transient submit/cancel toasts before capturing clean full-page desktop-jobs & desktop-cloud shots.
-  const toastClose = page.locator('[role="status"] button, [aria-label="关闭通知"]');
-  for (let i = 0; i < 4; i++) {
-    if ((await toastClose.count()) === 0) break;
-    await toastClose.first().click().catch(() => {});
-    await page.waitForTimeout(150);
-  }
+  // Dismiss all transient toasts and wait until the exit animation fully removes them from the DOM.
+  const dismissToasts = async (label) => {
+    const closeBtns = page.locator('button[aria-label="关闭提示"]');
+    for (let i = 0; i < 6; i++) {
+      if ((await closeBtns.count()) === 0) break;
+      await closeBtns.first().click().catch(() => {});
+      await page.waitForTimeout(120);
+    }
+    await page
+      .waitForFunction(() => document.querySelectorAll('[role="status"], [role="alert"]').length === 0, { timeout: 6_000 })
+      .catch(() => {});
+    const left = await page.locator('[role="status"], [role="alert"]').count();
+    check(left === 0, `${label}: zero lingering toasts (${left})`);
+  };
+  await dismissToasts("desktop jobs");
   await toTop(page);
   await shot(page, "desktop-jobs.png", true);
 
@@ -635,6 +643,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await nav(page, 2);
   await page.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
   await page.waitForTimeout(500);
+  await dismissToasts("desktop cloud");
   check((await page.locator('[data-testid="provider-card"]').count()) === 3, "3 cloud provider cards");
   check(!/(^|\s)hatch(\s|$)/.test((await page.locator('[data-lane="off"] header').getAttribute("class")) || ""), "stopped lane: no hatch pattern under the header text");
   const burnText = (await page.locator('[data-testid="cloud-burn"]').innerText()).replace(/\s+/g, " ");
