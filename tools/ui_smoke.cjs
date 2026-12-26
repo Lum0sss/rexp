@@ -98,6 +98,12 @@ async function checkAiCard(page, tag) {
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
+/** Full-page shots: start from the top so the sticky header is not captured mid-page. */
+async function toTop(page) {
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForTimeout(250);
+}
+
 async function noTruncatedRadios(page, groupLabel) {
   const group = page.locator(`[role="radiogroup"][aria-label="${groupLabel}"]`).first();
   const truncated = await group.locator('[role="radio"] .truncate').evaluateAll((els) =>
@@ -191,7 +197,9 @@ async function noTruncatedRadios(page, groupLabel) {
   const hits5090 = await page.locator('[data-testid="candidate-row"][data-fits="true"]').count();
   const stash5090 = await page.locator('[data-testid="stash-item"]').count();
   check(hits5090 === 1 && stash5090 === 3, `rtx5090 → 1 hit + 3 stashed (${hits5090} / ${stash5090})`);
+  await noInnerOverflow(page, '[data-testid="candidate-row"][data-fits="true"] [data-testid="candidate-name"]', "desktop candidate names (1440)");
   await page.mouse.move(5, 5);
+  await toTop(page);
   await shot(page, "desktop-jobs.png", true);
 
   // Cloud
@@ -199,6 +207,7 @@ async function noTruncatedRadios(page, groupLabel) {
   await page.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
   await page.waitForTimeout(500);
   check((await page.locator('[data-testid="provider-card"]').count()) === 3, "3 cloud provider cards");
+  check(!/(^|\s)hatch(\s|$)/.test((await page.locator('[data-lane="off"] header').getAttribute("class")) || ""), "stopped lane: no hatch pattern under the header text");
   await shot(page, "desktop-cloud.png", true);
 
   // 插件与节点 + AI CLI integration (4th nav item)
@@ -219,8 +228,17 @@ async function noTruncatedRadios(page, groupLabel) {
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   check((await page.locator('[data-testid="plugin-group"] [data-status-raw]').evaluateAll((els) => els.filter((el) => /[A-Za-z]/.test(el.textContent || "")).length)) === 0, "plugin status badges are all localised");
+  // Masonry plugin columns: no group is stretched to a taller neighbour (no big empty card body).
+  const slack = await page.locator('[data-testid="plugin-group"]').evaluateAll((els) =>
+    els.map((el) => {
+      const last = el.querySelector("ul > li:last-child") || el.lastElementChild;
+      return Math.round(el.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom);
+    })
+  );
+  check(slack.length >= 5 && slack.every((d) => d <= 4), `plugin groups hug their content (bottom slack ${slack.join(",")} px)`);
   await page.waitForTimeout(400);
   await page.mouse.move(5, 5);
+  await toTop(page);
   await shot(page, "desktop-system.png", true);
   await desk.close();
 
@@ -258,7 +276,9 @@ async function noTruncatedRadios(page, groupLabel) {
   await noInnerOverflow(m, '[data-testid="ai-mcp-url"]', "mobile MCP url");
   await insideViewport(m, '[data-testid="ai-snippet"] button', 390, "mobile snippet copy button");
   await insideViewport(m, '[data-testid="ai-integration"] [data-testid="ai-mcp-url"] + button', 390, "mobile MCP url copy button");
+  await noInnerOverflow(m, '[data-testid="ai-skill"] .truncate', "mobile SKILL.md title");
   await noHorizontalOverflow(m, "mobile system");
+  await toTop(m);
   await shot(m, "mobile-system-390.png", true);
   await mob.close();
 

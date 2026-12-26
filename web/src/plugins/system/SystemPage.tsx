@@ -384,7 +384,7 @@ function ManifestCard({
 function PluginGroup({ title, sub, items }: { title: string; sub: string; items: PluginEntry[] }) {
   const running = items.filter(isPluginRunning).length;
   return (
-    <section data-testid="plugin-group" className="rounded-xl border border-line bg-surface shadow-card">
+    <section data-testid="plugin-group" className="mb-3 break-inside-avoid rounded-xl border border-line bg-surface shadow-card">
       <header className="flex items-baseline justify-between gap-2 border-b border-line px-4 py-3">
         <div>
           <h3 className="text-[13px] font-semibold text-ink">{title}</h3>
@@ -404,8 +404,8 @@ function PluginGroup({ title, sub, items }: { title: string; sub: string; items:
             return (
               <li key={p.id} className="py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-baseline gap-2">
-                    <span className="truncate text-[12.5px] font-medium text-ink">{p.name}</span>
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="min-w-0 break-words text-[12.5px] font-medium text-ink">{p.name}</span>
                     <span className="shrink-0 font-mono text-[10.5px] text-ink-4">
                       {p.id}@{p.version}
                     </span>
@@ -635,7 +635,14 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           <div className="px-4 py-10 text-center">
             <div className="text-[13px] font-medium text-ink">还没有配置主机</div>
             <p className="mt-1 text-[12px] text-ink-3">
-              {isAdmin ? "点击「新增主机」添加一台 SSH 主机，或选择「本机直采」。" : "请联系管理员添加主机。"}
+              {isAdmin ? (
+                <>
+                  <span className="inline-block">点击「新增主机」添加一台 SSH 主机，</span>
+                  <span className="inline-block">或选择「本机直采」。</span>
+                </>
+              ) : (
+                "请联系管理员添加主机。"
+              )}
             </p>
           </div>
         ) : (
@@ -678,7 +685,9 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           />
         </div>
         {ctx.plugins ? (
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          // Masonry columns (not a stretched grid): short groups no longer inherit a tall neighbour's
+          // height as a big empty card; each group stays whole via break-inside-avoid.
+          <div data-testid="plugin-columns" className="-mb-3 columns-1 gap-3 lg:columns-2">
             {PLUGIN_GROUPS.map((g) => (
               <PluginGroup key={g.key} title={g.title} sub={g.sub} items={ctx.plugins?.[g.key] ?? []} />
             ))}
@@ -691,10 +700,12 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       {/* ── Roadmap ───────────────────────────────────────────── */}
       {futureProviders.length > 0 && (
         <section className="rounded-xl border border-dashed border-line-strong p-4">
-          <h3 className="mb-3 flex items-center gap-2 text-[13px] font-semibold text-ink-2">
-            <Telescope className="size-4 text-ink-4" />
-            规划中的算力来源
-            <span className="font-normal text-ink-4">· 以插件形式接入，无需改动看板</span>
+          <h3 className="mb-3 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[13px] font-semibold text-ink-2">
+            <span className="inline-flex items-center gap-2 self-center whitespace-nowrap">
+              <Telescope className="size-4 text-ink-4" />
+              规划中的算力来源
+            </span>
+            <span className="text-[12px] font-normal text-ink-4">以插件形式接入，无需改动看板</span>
           </h3>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             {futureProviders.map((fp) => (

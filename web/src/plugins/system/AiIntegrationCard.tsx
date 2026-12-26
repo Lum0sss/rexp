@@ -30,7 +30,7 @@ const TIERS: TierMeta[] = [
   {
     key: "write",
     label: "写入需确认",
-    rule: "非查看者 · 取消作业须 confirm=true 二次确认",
+    rule: "非查看者 · 取消作业须二次确认",
     icon: PenLine,
     fill: "bg-warn/60",
     iconTone: "text-warn",
@@ -157,13 +157,16 @@ export const AiIntegrationCard = memo(function AiIntegrationCard({ user }: { use
           <h2 id="ai-integration-title" className="text-[14px] font-semibold text-ink">
             AI CLI 集成
           </h2>
-          <div className="truncate text-[11.5px] text-ink-3">
-            Streamable HTTP MCP
+          {/* Wraps between whole phrases on phones instead of ellipsising the protocol version. */}
+          <div className="text-[11.5px] leading-snug text-ink-3">
+            <span className="whitespace-nowrap">Streamable HTTP MCP</span>
             {config && (
               <>
                 {" "}
-                · 协议 <span className="tabular-nums">{config.protocolVersion}</span>
-                {config.serverVersion && <span className="hidden sm:inline"> · Hub v{config.serverVersion}</span>}
+                <span className="whitespace-nowrap">
+                  · 协议 <span className="tabular-nums">{config.protocolVersion}</span>
+                </span>
+                {config.serverVersion && <span className="hidden whitespace-nowrap sm:inline"> · Hub v{config.serverVersion}</span>}
               </>
             )}
           </div>
@@ -460,7 +463,8 @@ function SkillPreview() {
             按当前 Slurm 能力动态生成 · 已脱敏私网地址{facts.length ? ` · ${facts.join(" · ")}` : ""}
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        {/* Phones: actions get their own row under the text so the title and facts never get squeezed. */}
+        <div className="flex basis-full items-center gap-1.5 pl-7 sm:basis-auto sm:pl-0">
           {skill && <CopyButton value={skill.markdown} label="复制全文" title="复制 SKILL.md 全文" />}
           <Button
             size="xs"

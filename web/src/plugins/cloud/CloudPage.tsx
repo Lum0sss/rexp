@@ -349,8 +349,13 @@ function InstanceLane({
       data-lane={tone}
       className="overflow-hidden rounded-xl border border-line bg-surface shadow-card"
     >
-      <header className={cn("flex items-center gap-2 border-b border-line px-4 py-2.5", tone === "off" && "hatch bg-surface-2")}>
-        <StatusDot tone={tone === "billing" ? "ok" : "off"} />
+      {/* "Not billing" = a small hatched swatch beside the title — never a pattern under the hint text. */}
+      <header className={cn("flex items-center gap-2 border-b border-line px-4 py-2.5", tone === "off" && "bg-surface-2/60")}>
+        {tone === "billing" ? (
+          <StatusDot tone="ok" />
+        ) : (
+          <span aria-hidden="true" data-testid="lane-off-swatch" className="hatch size-3 shrink-0 rounded-[3px] bg-surface-2 ring-1 ring-inset ring-line-strong" />
+        )}
         <h2 className="text-[13px] font-semibold text-ink">{title}</h2>
         <span className="text-[11.5px] tabular-nums text-ink-3">{items.length}</span>
         <span className="ml-auto truncate text-[11px] text-ink-4">{hint}</span>

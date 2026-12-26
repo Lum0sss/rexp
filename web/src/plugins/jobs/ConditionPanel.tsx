@@ -74,7 +74,17 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
         </Button>
       </div>
 
-      <Row label="精度 / 互联" hint="点击 = 必须具备，⊘ = 排除">
+      <Row
+        label="精度 / 互联"
+        hint={
+          // Two whole phrases: stacked in the narrow desktop label column, inline on phones.
+          <>
+            <span className="whitespace-nowrap sm:block">点击 = 必须具备</span>
+            <span className="sm:hidden"> · </span>
+            <span className="whitespace-nowrap sm:block">⊘ = 排除</span>
+          </>
+        }
+      >
         {capFeatures.map((f) => (
           <FeatureChip
             key={f}
@@ -167,7 +177,7 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
   );
 });
 
-function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+function Row({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3">
       <div className="flex shrink-0 items-baseline gap-2 sm:w-[5.5rem] sm:flex-col sm:gap-0 sm:pt-1.5">

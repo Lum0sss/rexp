@@ -129,7 +129,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
       </div>
 
       {/* Axis: one tick per GPU; click a tick to set the count (the number's natural position). */}
-      <div className="grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] sm:gap-x-3">
+      <div className="grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] lg:grid-cols-[18rem_minmax(0,1fr)_4.75rem_3.75rem] sm:gap-x-3">
         <span className="hidden text-[10.5px] text-ink-4 sm:block sm:self-end">机器 · 分区</span>
         <div className="relative h-9" aria-label="需求卡数轴">
           <div className="absolute inset-x-0 bottom-0 flex">
@@ -302,14 +302,16 @@ function CandidateRow({
       data-available={c.available}
       data-rogue={rogueShort}
       className={cn(
-        "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem]",
+        "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] lg:grid-cols-[18rem_minmax(0,1fr)_4.75rem_3.75rem]",
         !c.fits && "opacity-75"
       )}
     >
       <div className="min-w-0">
         <div className="flex min-w-0 items-center gap-1.5">
           {c.fits ? <CircleCheck className="size-3.5 shrink-0 text-ok" /> : <Hourglass className="size-3.5 shrink-0 text-ink-4" />}
-          <span className={cn("truncate text-[12.5px]", c.fits ? "font-semibold text-ink" : "font-medium text-ink-2")}>{c.displayName}</span>
+          <span className={cn("truncate text-[12.5px]", c.fits ? "font-semibold text-ink" : "font-medium text-ink-2")} title={c.displayName} data-testid="candidate-name">
+            {c.displayName}
+          </span>
           {c.pinned && <Pin className="size-3 shrink-0 text-accent" aria-label="已固定" />}
         </div>
         <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types} · ${c.partitions.join(", ")}`}>
