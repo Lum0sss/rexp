@@ -375,3 +375,19 @@ shutdown 标记 `resume_on_start=1`；显式 run pause 将其置 0，既有 PAUS
 ### 轻量中央控制面（Central Hub）
 
 `rexp/hub/` 与 `rexp hub` CLI 提供无 UI 的中央控制面（`hub.db` 存放在中央服务器本地盘，不放 NAS）：登记并健康检查多个 Node Agent，每次调用强制校验 `X-REXP-Node` 实例 UUID 且禁止 HTTP 重定向；提供全集群节点/卡型/外部占卡聚合视图（`/api/v1/hub/overview`）；基于一致 Linux 用户名自动向节点核验并缓存 `(username, uid)` 绑定，在定向路由 `/api/v1/hub/nodes/<node_id>/*` 上强制实施成员归属隔离、管理员定时过期会话（轮询不自动续期）与集中审计日志。
+
+### 开放微内核架构（Open Micro-Kernel + Slurm 26.11，v0.3）
+
+为统一 GPU 实时遥测、硬件健康体检、Slurm 26.11 全网调度与云算力 Provider，`rexp/hub/kernel/` 与 `rexp/hub/plugins/` 引入纯标准库 + PyYAML 的开放微内核（零重依赖，不再依赖 `ssh_tunnel.py` 常驻隧道）：
+
+- **微内核核心（`rexp/hub/kernel/`）**：
+  - `contracts.py`：统一响应包络（`ok_envelope`/`err_envelope`）、通用作业 10 态有限状态机（`queued`/`preparing`/`running`/`verifying`/`completed`/`cancelling`/`cancelled`/`failed`/`recovering`/`orphaned` 与 `map_slurm_state`）、`SubmitJobSpec` 及 Slurm 参数白名单安全校验（所有外部命令一律 `shell=False`）。
+  - `protocols.py`：5 类开放 `typing.Protocol`（`AuthPlugin`、`SchedulerPlugin` 含预留 `PreemptionHook` 接口、`ProviderPlugin`、`CollectorPlugin`、`ModulePlugin`）。
+  - `registry.py`：声明式 `schemaVersion: 1` YAML 插件清单加载器（内置默认清单 + `~/.config/rexp/plugins.yaml` / `REXP_PLUGINS_CONFIG` 覆盖、支持热重载与 `enabled: false` 显式禁用、非法清单仅记录结构化错误不拖垮核心）及 `importlib.metadata.entry_points(group="rexp.plugins")` 外部插件自动发现。
+  - `store.py` / `sse.py` / `host.py` / `ssh_runner.py`：2s 环形历史 + 1m SQLite 降采样、30min 僵尸卡识别（`stalled`）、1.5s 合并 SSE 推送 + 20s 心跳（`X-Accel-Buffering: no`）、按需待机控制器 `OnDemandController`（0 访客自动释放全部 SSH 采集子进程，1 访客连入 `/api/stream` 立即唤醒）与直接复用 `~/.ssh/config` 的 `SshRunner`。
+- **官方内置插件（`rexp/hub/plugins/`）**：
+  - `auth/{none,forward_auth}`：第一版默认 `none` 免登录直通；预留外部反代（Traefik + Authelia / Pocket ID）`forward-auth` 身份头插件（带显式信任开关 `trustProxyHeaders`）。
+  - `schedulers/{slurm,drain_guard}`：原生对齐 Slurm `26.11.1`（`data_parser/v0.0.46`）JSON 协议（安全解包 `{set, infinite, number}` 与 `NO_VAL=4294967294`），支持按机器（`-w`）、排除节点（`-x`）、卡型（`--gres=gpu:<type>:<n>`）、精度/互联特征（`--constraint="bf16&fp8&nvlink&!v100"`）、三类作业（`command`/`interactive`/`experiment`）与单卡 `Drain`/`Resume`；`SingleGpuDrainGuard` 自动对非 Slurm 野进程执行 `external_process:` 单卡 Drain 并在退出后自动 Resume，且严格保护 `manual_exclude:` / `hardware_fault:` 绝不自动恢复。
+  - `collectors/{nvidia_smi,linux_cpu,win_cpu,health_probe}`：零代理采集与只读体检；`health_probe` 同步查询 `pstate`，空载 `P8`（或低功耗 `util<=5` 且 `powerW<=25`）的 PCIe Gen1 节能降速标记为正常节能不误报黄标，满载降速才告警；节点 `excludedGpus` 静态屏蔽坏卡并从可用总量中剔除。
+  - `providers/{static_ssh,slurm_nodes,mock,autodl,scnet,mornai}`：支持本地/SSH 静态节点、Slurm 叠加层、4 节点异构 Mock 与标准库轻封装云算力（无凭据静默降级，绝不泄露密钥/密码）。
+  - `modules/{monitor,health,jobs,nodes_admin,cloud}`：统一挂载 `/api/me`、`/api/plugins`、`/api/stream` 与 `/api/plugins/*` 路由至 `rexp/hub/http_api.py`，并同步在 `rexp/hub/mcp.py` 暴露对应 MCP 工具。

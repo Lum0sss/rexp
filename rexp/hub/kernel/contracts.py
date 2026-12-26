@@ -1,0 +1,625 @@
+"""Canonical domain contracts, envelopes, job FSM, and security validators.
+
+Design draws on:
+- `monitor/server/core/types.mjs` & `web/src/types.ts` for frontend-compatible snapshots
+- `handfree-ssh-mcp` (`src/contracts/envelope.ts` & `src/contracts/job.ts`) for unified
+  response envelopes and a single generic job finite state machine
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+from typing import Any, Literal, Mapping, Sequence
+
+# ---------------------------------------------------------------------------
+# Unified response envelopes
+# ---------------------------------------------------------------------------
+
+
+def ok_envelope(
+    data: Any = None,
+    *,
+    message: str = "ok",
+    job_id: str | None = None,
+    state: str | None = None,
+    next_action: str | None = None,
+    details: dict[str, Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a standardized success response envelope."""
+    payload: dict[str, Any] = {"ok": True, "message": str(message)}
+    if job_id is not None:
+        payload["jobId"] = str(job_id)
+    if state is not None:
+        if state not in JOB_STATES:
+            raise ValueError(f"Unknown job state: {state!r}")
+        payload["state"] = state
+    if next_action is not None:
+        payload["next"] = str(next_action)
+    if data is not None:
+        payload["data"] = data
+    if details is not None:
+        payload["details"] = dict(details)
+    elif job_id is not None:
+        payload["details"] = {}
+    for k, v in extra.items():
+        payload[k] = v
+    return payload
+
+
+def err_envelope(
+    code: str,
+    message: str,
+    *,
+    retriable: bool = False,
+    details: dict[str, Any] | None = None,
+    status: int = 400,
+) -> dict[str, Any]:
+    """Build a standardized error response envelope."""
+    err_obj: dict[str, Any] = {
+        "code": str(code),
+        "message": str(message),
+        "retriable": bool(retriable),
+        "status": int(status),
+    }
+    if details:
+        err_obj["details"] = dict(details)
+    return {
+        "ok": False,
+        "error": str(message),
+        "errorDetail": err_obj,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Generic Job Finite State Machine (aligned with handfree-ssh-mcp)
+# ---------------------------------------------------------------------------
+
+JOB_STATES: tuple[str, ...] = (
+    "queued",
+    "preparing",
+    "running",
+    "verifying",
+    "completed",
+    "cancelling",
+    "cancelled",
+    "failed",
+    "recovering",
+    "orphaned",
+)
+
+TERMINAL_JOB_STATES: frozenset[str] = frozenset({"completed", "cancelled", "failed"})
+
+_API_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "queued": ("preparing", "cancelling", "failed"),
+    "preparing": ("running", "cancelling", "failed"),
+    "running": ("verifying", "cancelling", "failed"),
+    "verifying": ("completed", "cancelling", "failed"),
+    "cancelling": ("cancelled", "failed"),
+    "recovering": ("running", "verifying", "completed", "cancelled", "failed", "orphaned"),
+    "orphaned": ("recovering", "failed"),
+    "completed": (),
+    "cancelled": (),
+    "failed": (),
+}
+
+_SYSTEM_ONLY_TRANSITIONS: dict[str, tuple[str, ...]] = {
+    "preparing": ("recovering",),
+    "running": ("recovering",),
+    "verifying": ("recovering",),
+    "cancelling": ("recovering",),
+}
+
+
+def is_terminal_state(state: str) -> bool:
+    return state in TERMINAL_JOB_STATES
+
+
+def allowed_transitions(state: str, actor: Literal["api", "system"] = "api") -> tuple[str, ...]:
+    base = _API_TRANSITIONS.get(state, ())
+    if actor == "system":
+        return base + _SYSTEM_ONLY_TRANSITIONS.get(state, ())
+    return base
+
+
+def is_valid_transition(src: str, dst: str, actor: Literal["api", "system"] = "api") -> bool:
+    return dst in allowed_transitions(src, actor=actor)
+
+
+def assert_valid_transition(src: str, dst: str, actor: Literal["api", "system"] = "api") -> None:
+    if not is_valid_transition(src, dst, actor=actor):
+        raise ValueError(f"INVALID_STATE_TRANSITION: {src} -> {dst} is not a legal {actor} transition")
+
+
+_SLURM_STATE_MAP: dict[str, str] = {
+    "PENDING": "queued",
+    "REQUEUED": "queued",
+    "SUSPENDED": "queued",
+    "RESV_DEL_HOLD": "queued",
+    "REQUEUE_FED": "queued",
+    "REQUEUE_HOLD": "queued",
+    "CONFIGURING": "preparing",
+    "STAGE_OUT": "preparing",
+    "RESIZING": "preparing",
+    "POWER_UP_NODE": "preparing",
+    "RUNNING": "running",
+    "COMPLETING": "verifying",
+    "SIGNALING": "verifying",
+    "COMPLETED": "completed",
+    "CANCELLED": "cancelled",
+    "REVOKED": "cancelled",
+    "STOPPED": "cancelled",
+    "FAILED": "failed",
+    "TIMEOUT": "failed",
+    "NODE_FAIL": "failed",
+    "OUT_OF_MEMORY": "failed",
+    "BOOT_FAIL": "failed",
+    "DEADLINE": "failed",
+    "PREEMPTED": "failed",
+    "SPECIAL_EXIT": "failed",
+}
+
+
+def map_slurm_state(slurm_states: str | Sequence[str] | None) -> str:
+    """Map Slurm 26.11 `job_state` array (or string) onto canonical `JOB_STATES`."""
+    if not slurm_states:
+        return "orphaned"
+    items = [slurm_states] if isinstance(slurm_states, str) else list(slurm_states)
+    for raw in items:
+        token = str(raw).strip().upper().split()[0] if str(raw).strip() else ""
+        if token in _SLURM_STATE_MAP:
+            return _SLURM_STATE_MAP[token]
+    return "orphaned"
+
+
+# ---------------------------------------------------------------------------
+# Strict security validators for Slurm & scheduler arguments (anti-injection)
+# ---------------------------------------------------------------------------
+
+_SLURM_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SLURM_GPU_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SLURM_FEATURE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SLURM_JOB_ID_RE = re.compile(r"^[0-9]{1,12}(?:_[0-9]{1,8})?$")
+_SLURM_TIME_RE = re.compile(r"^(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?$|^\d{1,6}$")
+_SLURM_REASON_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@ -]{0,119}$")
+_SLURM_SIGNAL_RE = re.compile(r"^(?:[BR]:)?(?:SIG)?[A-Z0-9]{1,12}@\d{1,6}$")
+_SAFE_WORKDIR_RE = re.compile(r"^/[A-Za-z0-9_./+-]{1,256}$")
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
+
+VALID_JOB_KINDS = ("command", "interactive", "experiment")
+
+
+def validate_slurm_ident(value: str, label: str = "identifier") -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-") or not _SLURM_IDENT_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm {label}: {value!r}")
+    return clean
+
+
+def validate_job_name(value: str) -> str:
+    clean = str(value or "").strip()
+    if not clean or clean.startswith("-") or not _JOB_NAME_RE.fullmatch(clean):
+        raise ValueError(f"Invalid job name: {value!r}")
+    return clean
+
+
+def validate_node_list(nodes: Sequence[str] | None, label: str = "nodelist") -> list[str]:
+    if not nodes:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in nodes:
+        item = validate_slurm_ident(raw, label=label)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def validate_feature_list(features: Sequence[str] | None, label: str = "feature") -> list[str]:
+    if not features:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in features:
+        clean = str(raw or "").strip()
+        if not clean or clean.startswith("-") or not _SLURM_FEATURE_RE.fullmatch(clean):
+            raise ValueError(f"Invalid Slurm {label}: {raw!r}")
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def validate_gpu_type(gpu_type: str | None) -> str | None:
+    if gpu_type is None or str(gpu_type).strip() == "":
+        return None
+    clean = str(gpu_type).strip()
+    if clean.startswith("-") or not _SLURM_GPU_TYPE_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm gpu_type: {gpu_type!r}")
+    return clean
+
+
+def validate_job_id(job_id: str | int) -> str:
+    clean = str(job_id if job_id is not None else "").strip()
+    if not _SLURM_JOB_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm job_id: {job_id!r}")
+    return clean
+
+
+def validate_time_limit(time_limit: str | None) -> str | None:
+    if time_limit is None or str(time_limit).strip() == "":
+        return None
+    clean = str(time_limit).strip()
+    if not _SLURM_TIME_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm time_limit: {time_limit!r}")
+    return clean
+
+
+def validate_reason(reason: str) -> str:
+    clean = str(reason or "").strip()
+    if not clean or "=" in clean or "\n" in clean or "\r" in clean or not _SLURM_REASON_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm reason: {reason!r}")
+    return clean
+
+
+def validate_signal(signal_spec: str | None) -> str | None:
+    if signal_spec is None or str(signal_spec).strip() == "":
+        return None
+    clean = str(signal_spec).strip().upper()
+    if not _SLURM_SIGNAL_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm signal_before_end: {signal_spec!r}")
+    return clean
+
+
+def validate_workdir(workdir: str | None) -> str | None:
+    if workdir is None or str(workdir).strip() == "":
+        return None
+    clean = str(workdir).strip()
+    if ".." in clean or not _SAFE_WORKDIR_RE.fullmatch(clean):
+        raise ValueError(f"Invalid workdir (must be clean absolute POSIX path): {workdir!r}")
+    return clean
+
+
+def validate_gpu_index(gpu_index: int) -> int:
+    if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0 or gpu_index > 128:
+        raise ValueError(f"Invalid gpu_index: {gpu_index!r}")
+    return gpu_index
+
+
+def _to_str_list(val: Any) -> list[str]:
+    if val is None or val == "":
+        return []
+    if isinstance(val, str):
+        return [s.strip() for s in val.split(",") if s.strip()]
+    if isinstance(val, (list, tuple, set)):
+        return [str(s).strip() for s in val if str(s).strip()]
+    raise ValueError(f"Expected string or list of strings, got {type(val).__name__}")
+
+
+@dataclass
+class SubmitJobSpec:
+    """Validated job submission specification for SchedulerPlugin implementations."""
+
+    job_kind: Literal["command", "interactive", "experiment"] = "command"
+    name: str = "rexp-job"
+    command: str = ""
+    partition: str | None = None
+    nodelist: list[str] = field(default_factory=list)
+    exclude_nodes: list[str] = field(default_factory=list)
+    gpu_type: str | None = None
+    gpu_count: int = 0
+    features: list[str] = field(default_factory=list)
+    exclude_features: list[str] = field(default_factory=list)
+    cpus: int = 2
+    mem_mb: int = 4096
+    time_limit: str | None = None
+    enforce_nvlink: bool = False
+    workdir: str | None = None
+    signal_before_end: str | None = None
+    user: str | None = None
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+    def validate(self) -> "SubmitJobSpec":
+        if self.job_kind not in VALID_JOB_KINDS:
+            raise ValueError(f"job_kind must be one of {VALID_JOB_KINDS}, got {self.job_kind!r}")
+        self.name = validate_job_name(self.name)
+        if self.partition is not None and str(self.partition).strip() != "":
+            self.partition = validate_slurm_ident(self.partition, label="partition")
+        else:
+            self.partition = None
+        self.nodelist = validate_node_list(self.nodelist, label="nodelist")
+        self.exclude_nodes = validate_node_list(self.exclude_nodes, label="exclude_nodes")
+        overlap_nodes = set(self.nodelist) & set(self.exclude_nodes)
+        if overlap_nodes:
+            raise ValueError(f"Nodes cannot be both selected and excluded: {sorted(overlap_nodes)}")
+
+        self.gpu_type = validate_gpu_type(self.gpu_type)
+        if isinstance(self.gpu_count, bool) or not isinstance(self.gpu_count, int) or self.gpu_count < 0 or self.gpu_count > 64:
+            raise ValueError(f"gpu_count must be an integer between 0 and 64, got {self.gpu_count!r}")
+        if self.gpu_type and self.gpu_count == 0:
+            self.gpu_count = 1
+
+        self.features = validate_feature_list(self.features, label="feature")
+        self.exclude_features = validate_feature_list(self.exclude_features, label="exclude_feature")
+        overlap_feats = set(self.features) & set(self.exclude_features)
+        if overlap_feats:
+            raise ValueError(f"Features cannot be both required and excluded: {sorted(overlap_feats)}")
+
+        if isinstance(self.cpus, bool) or not isinstance(self.cpus, int) or self.cpus < 1 or self.cpus > 1024:
+            raise ValueError(f"cpus must be an integer between 1 and 1024, got {self.cpus!r}")
+        if isinstance(self.mem_mb, bool) or not isinstance(self.mem_mb, int) or self.mem_mb < 64 or self.mem_mb > 8 * 1024 * 1024:
+            raise ValueError(f"mem_mb must be an integer between 64 and 8388608, got {self.mem_mb!r}")
+
+        self.time_limit = validate_time_limit(self.time_limit)
+        self.enforce_nvlink = bool(self.enforce_nvlink)
+        self.workdir = validate_workdir(self.workdir)
+        self.signal_before_end = validate_signal(self.signal_before_end)
+
+        if self.user is not None and str(self.user).strip() != "":
+            self.user = validate_slurm_ident(self.user, label="user")
+        else:
+            self.user = None
+
+        cmd = str(self.command or "").strip()
+        if "\x00" in cmd:
+            raise ValueError("command must not contain NUL bytes")
+        if self.job_kind in ("command", "experiment") and not cmd:
+            raise ValueError(f"command is required for job_kind={self.job_kind!r}")
+        self.command = cmd
+
+        clean_env: dict[str, str] = {}
+        for k, v in (self.extra_env or {}).items():
+            key = str(k).strip()
+            if not _SAFE_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable name: {k!r}")
+            val_str = str(v)
+            if "\x00" in val_str or "\n" in val_str or "\r" in val_str:
+                raise ValueError(f"Invalid environment value for {key!r}")
+            clean_env[key] = val_str
+        self.extra_env = clean_env
+        return self
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "SubmitJobSpec":
+        """Construct and validate a SubmitJobSpec accepting snake_case or camelCase keys."""
+        if not isinstance(raw, Mapping):
+            raise ValueError("Job specification payload must be a JSON object")
+
+        def pick(*keys: str, default: Any = None) -> Any:
+            for key in keys:
+                if key in raw and raw[key] is not None:
+                    return raw[key]
+            return default
+
+        spec = cls(
+            job_kind=str(pick("job_kind", "jobKind", default="command")).strip(),  # type: ignore[arg-type]
+            name=str(pick("name", "job_name", "jobName", default="rexp-job")).strip(),
+            command=str(pick("command", "cmd", default="")),
+            partition=pick("partition"),
+            nodelist=_to_str_list(pick("nodelist", "nodeList", "nodes")),
+            exclude_nodes=_to_str_list(pick("exclude_nodes", "excludeNodes")),
+            gpu_type=pick("gpu_type", "gpuType"),
+            gpu_count=int(pick("gpu_count", "gpuCount", default=0)),
+            features=_to_str_list(pick("features", "constraints")),
+            exclude_features=_to_str_list(pick("exclude_features", "excludeFeatures")),
+            cpus=int(pick("cpus", "cpusPerTask", default=2)),
+            mem_mb=int(pick("mem_mb", "memMb", default=4096)),
+            time_limit=pick("time_limit", "timeLimit"),
+            enforce_nvlink=bool(pick("enforce_nvlink", "enforceNvlink", default=False)),
+            workdir=pick("workdir", "workDir"),
+            signal_before_end=pick("signal_before_end", "signalBeforeEnd"),
+            user=pick("user"),
+            extra_env=dict(pick("extra_env", "extraEnv", default={}) or {}),
+        )
+        return spec.validate()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "jobKind": self.job_kind,
+            "name": self.name,
+            "command": self.command,
+            "partition": self.partition,
+            "nodelist": list(self.nodelist),
+            "excludeNodes": list(self.exclude_nodes),
+            "gpuType": self.gpu_type,
+            "gpuCount": self.gpu_count,
+            "features": list(self.features),
+            "excludeFeatures": list(self.exclude_features),
+            "cpus": self.cpus,
+            "memMb": self.mem_mb,
+            "timeLimit": self.time_limit,
+            "enforceNvlink": self.enforce_nvlink,
+            "workdir": self.workdir,
+            "signalBeforeEnd": self.signal_before_end,
+            "user": self.user,
+            "extraEnv": dict(self.extra_env),
+        }
+
+
+# ---------------------------------------------------------------------------
+# AuthContext & Capabilities / Node normalization (web/src/types.ts compatible)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AuthContext:
+    """Authenticated caller identity passed through HTTP/SSE and module plugins."""
+
+    user_id: str
+    name: str
+    email: str = ""
+    groups: tuple[str, ...] = ()
+    role: Literal["admin", "viewer"] = "admin"
+    strategy: str = "none"
+    authenticated: bool = True
+
+    def to_client_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.user_id,
+            "name": self.name,
+            "email": self.email,
+            "groups": list(self.groups),
+            "role": self.role,
+            "strategy": self.strategy,
+        }
+
+
+DEFAULT_CAPABILITIES: dict[str, bool] = {
+    "listInstances": False,
+    "telemetryGpu": False,
+    "telemetryCpu": False,
+    "healthCheck": False,
+    "market": False,
+    "billing": False,
+    "create": False,
+    "power": False,
+    "release": False,
+    "nonGpu": False,
+}
+
+
+def normalize_capabilities(partial: Mapping[str, Any] | None = None) -> dict[str, bool]:
+    merged = dict(DEFAULT_CAPABILITIES)
+    if partial:
+        for k in DEFAULT_CAPABILITIES:
+            if k in partial:
+                merged[k] = bool(partial[k])
+    return merged
+
+
+def num_or_null(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or text in ("[N/A]", "N/A", "Not Supported", "-"):
+        return None
+    try:
+        num = float(text)
+    except ValueError:
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _normalize_excluded_gpus(raw_list: Any) -> list[int]:
+    if not raw_list:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw_list:
+        try:
+            idx = int(item)
+        except (TypeError, ValueError):
+            continue
+        if idx >= 0 and idx not in seen:
+            seen.add(idx)
+            out.append(idx)
+    out.sort()
+    return out
+
+
+def normalize_node(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize a NodeDescriptor registered by any ProviderPlugin."""
+    node_id = str(raw.get("id") or "").strip()
+    provider = str(raw.get("provider") or "").strip()
+    if not node_id or not provider:
+        raise ValueError("Node descriptor requires id and provider")
+
+    accelerator = str(raw.get("accelerator") or "nvidia")
+    excluded_gpus = _normalize_excluded_gpus(raw.get("excludedGpus") or raw.get("excluded_gpus"))
+    raw_reasons = raw.get("excludedGpuReasons") or raw.get("excluded_gpu_reasons") or {}
+    excluded_reasons = {str(k): str(v) for k, v in raw_reasons.items()} if isinstance(raw_reasons, Mapping) else {}
+    for idx in excluded_gpus:
+        excluded_reasons.setdefault(str(idx), "hardware_fault")
+
+    features_raw = raw.get("features") or []
+    features = [str(f).strip() for f in features_raw if str(f).strip()]
+    tags_raw = raw.get("tags") or []
+    tags = [str(t).strip() for t in tags_raw if str(t).strip()]
+
+    zone = str(raw.get("zone") or "").strip()
+    if not zone:
+        for f in features:
+            if f.startswith("zone-"):
+                zone = f
+                break
+        if not zone:
+            zone = "cloud" if provider in ("autodl", "scnet", "mornai") else "zone-a"
+
+    pricing = raw.get("pricing")
+    if not isinstance(pricing, Mapping):
+        pricing = {"amount": 0, "unit": "free", "currency": "CNY"}
+    else:
+        pricing = {
+            "amount": float(pricing.get("amount", 0) or 0),
+            "unit": str(pricing.get("unit") or "free"),
+            "currency": str(pricing.get("currency") or "CNY"),
+        }
+
+    return {
+        "id": node_id,
+        "provider": provider,
+        "name": str(raw.get("name") or node_id),
+        "group": str(raw.get("group") or provider),
+        "region": str(raw.get("region") or ""),
+        "zone": zone,
+        "status": str(raw.get("status") or "running"),
+        "os": "windows" if str(raw.get("os") or "linux").lower() == "windows" else "linux",
+        "accelerator": accelerator,
+        "noGpu": bool(raw.get("noGpu") or raw.get("no_gpu") or accelerator == "none"),
+        "protected": bool(raw.get("protected", False)),
+        "ssh": dict(raw["ssh"]) if isinstance(raw.get("ssh"), Mapping) else None,
+        "gpuFilter": str(raw["gpuFilter"]) if raw.get("gpuFilter") else None,
+        "pricing": pricing,
+        "tags": tags,
+        "features": features,
+        "slurmNode": str(raw.get("slurmNode") or raw.get("slurm_node") or "") or None,
+        "excludedGpus": excluded_gpus,
+        "excludedGpuReasons": excluded_reasons,
+        "capabilities": normalize_capabilities(raw.get("capabilities")),
+        "meta": dict(raw.get("meta") or {}) if isinstance(raw.get("meta"), Mapping) else {},
+    }
+
+
+def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip secrets/credentials before sending node metadata over HTTP/SSE."""
+    raw_ssh = node.get("ssh")
+    ssh_out: dict[str, Any] | None = None
+    if isinstance(raw_ssh, Mapping):
+        hint = raw_ssh.get("commandHint")
+        if not hint:
+            if raw_ssh.get("local"):
+                hint = "local"
+            elif raw_ssh.get("alias"):
+                hint = f"ssh {raw_ssh['alias']}"
+            elif raw_ssh.get("host"):
+                user = raw_ssh.get("user") or "root"
+                port = int(raw_ssh.get("port") or 22)
+                port_part = f" -p {port}" if port != 22 else ""
+                hint = f"ssh {user}@{raw_ssh['host']}{port_part}"
+        ssh_out = {
+            "local": True if raw_ssh.get("local") else None,
+            "alias": raw_ssh.get("alias"),
+            "host": raw_ssh.get("host"),
+            "port": raw_ssh.get("port"),
+            "user": raw_ssh.get("user"),
+            "jumpHost": raw_ssh.get("jumpHost"),
+            "commandHint": hint,
+        }
+        ssh_out = {k: v for k, v in ssh_out.items() if v is not None}
+
+    result = dict(node)
+    result["ssh"] = ssh_out
+    # Scrub any accidental secret-like keys in meta
+    raw_meta = node.get("meta")
+    if isinstance(raw_meta, Mapping):
+        clean_meta = {
+            k: v
+            for k, v in raw_meta.items()
+            if not any(tok in str(k).lower() for tok in ("password", "secret", "token", "private_key", "sk"))
+        }
+        result["meta"] = clean_meta
+    return result

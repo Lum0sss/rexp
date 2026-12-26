@@ -619,4 +619,16 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 
 `rexp api serve` 以单一节点守护进程同时运行 HTTP API、Unix socket broker 和内嵌调度器（`--start-scheduler` 可随守护进程立即开启调度，默认关闭等待管理 API 开启）；控制目录写入受跨进程文件锁保护，实验子进程 `WorkerStore` 在守护进程短暂重启时自动指数退避重试（默认最多 30s）。
 节点可通过 `rexp api storage-add <name> --path <abs_path>` 登记 NAS 共享存储并在 `/api/v1/info`、`/api/v1/assets` 与 `rexp info` / `rexp assets` 中暴露；成员可通过 `rexp queue / resources / assets / tune list` 查询队列、实时占卡人、公共资产和参数搜索，提交支持 `--version`（旧 `rexp lab <cmd>` 仅作为隐藏兼容别名保留）。
+
+## 统一开放微内核 Hub 与 Slurm 26.11 调度（v0.3）
+
+- 启动统一 Hub（默认免认证 `AuthPlugin=none`，按需采集 0 访客自动释放全部 SSH 子进程）：
+  - `rexp hub serve --host 127.0.0.1 --port 8800 --config hub.yaml --monitoring-mode on-demand`
+  - 离线/CI 演示与前端联调：`rexp hub serve --host 127.0.0.1 --port 8800 --mock`
+  - 可选自定义声明式插件清单：`--plugins-config ~/.config/rexp/plugins.yaml`（支持热重载 `POST /api/plugins/reload` 与 `enabled: false` 禁用内置插件）。
+- Slurm 26.11 选卡与单卡隔离：
+  - 通过 `/api/plugins/jobs/capabilities` 或 MCP `slurm_capabilities` 查看可用分区、节点、卡型与硬件特征（`fp16`/`bf16`/`fp8`/`fp4`/`nvlink`/`vram*g`）；
+  - 提交支持按机器（`nodelist`）、排除节点（`exclude_nodes`）、卡型（`gpu_type`）、精度/互联能力（`features`/`exclude_features`/`enforce_nvlink`）与交互开卡（`job_kind="interactive"` 返回 VS Code Remote-SSH URI）；
+  - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复。
+- 云算力 Provider（AutoDL / SCNet / MornAI）：仅通过环境变量或本地配置提供凭据，未配置时静默返回 `configured: false`；严禁将凭据或私网 IP 写入代码仓库。
 中央控制面（内嵌轻量化 Web UI `GET /` 与 HTTP API 共用服务）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / user-list / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口；管理员可通过 `user-add --server-user` 或 Web UI 按服务器 UID 关联成员账号，并通过 `rexp api env-add / env-promote` 登记或提升全组共享环境。看板默认采用“全员只读透明 + 本人可管理 + 管理员全权”模式（每条记录含 `is_owner`/`can_manage`，支持 `--mine` 与按提交者筛选）。Web UI、CLI（`rexp hub tune`）与 Hub MCP（`tune_searches` / `tune_summary` / `tune_trials` / `tune_trial_detail` / `tune_policy`）完整支持跨节点 Ray Tune 搜索查看、收敛/分布/Pareto 图表与本人或管理员 `yield_to_normal` 让位切换。支持 `rexp hub placement-preview` 与 `rexp hub submit auto` 按显卡型号/显存/环境跨节点智能选机，同时保留显式指定节点。AI Agent 可只配置一个 `rexp hub mcp` 管理全集群实验（含 `run_results`、`run_read_file`、`run_evaluate`、`run_analyze` 直读与触发结果分析，以及失败自动附带 `runner.err` 尾部排障摘要），新机接入 Hub 后按 `node_id` 或 `auto` 立即可用；通用 Linux 排错继续配合 SSH-MCP 使用。新节点可通过 `rexp hub join-token` 签发一次性接入码与复制即用命令，配合 `install-lab-node.sh --join ... --join-token ...` 自动回调注册。

@@ -39,13 +39,24 @@ def serve(
     hub_dir: str = typer.Option(None, "--dir"),
     host: str = typer.Option("127.0.0.1", "--host"),
     port: int = typer.Option(8800, "--port"),
+    config: str = typer.Option(None, "--config", help="YAML/JSON Hub & host inventory config file."),
+    plugins_config: str = typer.Option(None, "--plugins-config", help="Declarative plugins.yaml manifest override."),
+    mock: bool = typer.Option(False, "--mock", help="Run with 4-node heterogeneous Mock fleet & Mock Slurm scheduler."),
+    monitoring_mode: str = typer.Option(
+        "on-demand",
+        "--monitoring-mode",
+        help="Telemetry collection mode: on-demand (0 viewers -> standby) | always.",
+    ),
     tls_cert: str = typer.Option(None, "--tls-cert"),
     tls_key: str = typer.Option(None, "--tls-key"),
     allow_http: bool = typer.Option(False, "--allow-http"),
     insecure_node_tls: bool = typer.Option(False, "--insecure-node-tls"),
 ):
-    """Run the Central Hub HTTP API server in the foreground."""
+    """Run the unified Open Micro-Kernel Hub HTTP/SSE server in the foreground."""
     from rexp.hub.http_api import serve_hub
+
+    if monitoring_mode not in ("on-demand", "always"):
+        raise typer.BadParameter("--monitoring-mode must be 'on-demand' or 'always'")
 
     serve_hub(
         _hub_dir(hub_dir),
@@ -55,6 +66,10 @@ def serve(
         key=tls_key,
         allow_http=allow_http,
         verify_tls=not insecure_node_tls,
+        config_path=config,
+        plugins_config_path=plugins_config,
+        mock_mode=mock,
+        monitoring_mode=monitoring_mode,
     )
 
 

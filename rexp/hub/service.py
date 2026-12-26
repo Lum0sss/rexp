@@ -8,7 +8,6 @@ import threading
 import time
 
 from rexp.hub.node_client import NodeClientError, probe_node, request_node
-from rexp.hub.ssh_tunnel import SshTunnelManager, extract_remote_port
 from rexp.hub.store import HubStore, verify_password
 from rexp.server.resource_snapshot import vram_busy_threshold_mb
 
@@ -53,10 +52,8 @@ class HubService:
         self._notified_stalls: set[tuple[str, str]] = set()
         self._poller_stop = threading.Event()
         self._poller_thread: threading.Thread | None = None
-        self.tunnels = SshTunnelManager(store)
 
     def start_poller(self) -> None:
-        self.tunnels.restore_persisted()
         if self._poller_thread and self._poller_thread.is_alive():
             return
         self._poller_stop.clear()
@@ -72,11 +69,10 @@ class HubService:
         self._poller_thread = threading.Thread(target=_run, name="rexp-hub-poller", daemon=True)
         self._poller_thread.start()
 
-    def stop_poller(self, *, detach_tunnels: bool = False) -> None:
+    def stop_poller(self) -> None:
         self._poller_stop.set()
         if self._poller_thread and self._poller_thread.is_alive():
             self._poller_thread.join(timeout=3.0)
-        self.tunnels.stop_all(detach=detach_tunnels)
 
     # ---------------- auth & sessions ----------------------------------
     def login(self, username: str, password: str) -> dict:
@@ -378,66 +374,25 @@ class HubService:
         node_id: str | None = None,
         description: str = "",
         connection_code: str | None = None,
-        ssh_command: str | None = None,
-        ssh_password: str | None = None,
     ) -> dict:
         if session is not None:
             self._require_admin(session)
-        code_api_url = ""
         if connection_code and str(connection_code).strip():
             decoded = self.decode_node_connection_code(str(connection_code))
-            code_api_url = str(decoded.get("api_url", "")).strip()
-            api_url = (api_url or "").strip() or code_api_url
+            api_url = (api_url or "").strip() or str(decoded.get("api_url", "")).strip()
             token = (token or "").strip() or str(decoded.get("token", "")).strip()
             node_id = (node_id or "").strip() or (str(decoded.get("node_id", "")).strip() or None)
             description = (description or "").strip() or str(decoded.get("description", "")).strip()
 
-        clean_ssh = (ssh_command or "").strip()
-        clean_ssh_pass = str(ssh_password or "")
-        staging_key: str | None = None
-        remote_port: int | None = None
-        if clean_ssh:
-            if not token:
-                raise HubError(400, "Connection code (or node token) is required when configuring an SSH tunnel")
-            remote_port = extract_remote_port(code_api_url or api_url or "http://127.0.0.1:8787")
-            existing_tunnel = self.tunnels.tunnel_status(node_id) if node_id else None
-            pref_port = existing_tunnel.get("local_port") if existing_tunnel else None
-            try:
-                staging_key, worker = self.tunnels.open_staging_tunnel(
-                    ssh_command=clean_ssh,
-                    ssh_password=clean_ssh_pass,
-                    remote_port=remote_port,
-                    preferred_local_port=pref_port,
-                )
-            except (ValueError, RuntimeError) as exc:
-                raise HubError(400, f"SSH tunnel error: {exc}") from exc
-            scheme = "https" if (code_api_url or api_url).startswith("https://") else "http"
-            api_url = f"{scheme}://127.0.0.1:{worker.local_port}"
-
         if not api_url or not token:
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(400, "Both api_url and token are required")
         try:
             info = probe_node(api_url, token, verify_tls=self.verify_tls)
         except NodeClientError as exc:
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(exc.status, exc.message) from exc
         resolved_id = node_id or info.get("node_id")
         if not resolved_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", resolved_id):
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(400, "Invalid node_id")
-        tunnel_meta = None
-        if staging_key and remote_port is not None:
-            tunnel_meta = self.tunnels.commit_staging_tunnel(
-                staging_key,
-                resolved_id,
-                ssh_command=clean_ssh,
-                ssh_password=clean_ssh_pass,
-                remote_port=remote_port,
-            )
         record = self.store.upsert_node(
             node_id=resolved_id,
             api_url=api_url,
@@ -455,11 +410,8 @@ class HubService:
                 detail={
                     "api_url": api_url,
                     "node_instance_id": info["node_instance_id"],
-                    "ssh_tunnel": tunnel_meta["target"] if tunnel_meta else None,
                 },
             )
-        if tunnel_meta:
-            record = {**record, "ssh_tunnel": tunnel_meta}
         return record
 
     def set_node_status(self, session: dict | None, node_id: str, status: str) -> dict:
@@ -481,7 +433,6 @@ class HubService:
     def remove_node(self, session: dict | None, node_id: str) -> dict:
         if session is not None:
             self._require_admin(session)
-        self.tunnels.remove_tunnel(node_id)
         self.store.remove_node(node_id)
         with self._cache_lock:
             self._cached_overview = None
@@ -511,8 +462,6 @@ class HubService:
         if not node:
             raise HubError(404, f"Node {node_id!r} not found")
         info = node.get("last_info") if isinstance(node.get("last_info"), dict) else {}
-        tunnel = self.tunnels.tunnel_status(node_id)
-        ssh_edit = self.tunnels.get_tunnel_edit_info(node_id)
 
         # Pull latest cached scheduler auto_start if available in overview cache.
         cached_auto = True
@@ -523,12 +472,8 @@ class HubService:
                     cached_auto = bool(ov_node["scheduler"]["auto_start"])
 
         parsed_url = urlsplit(node["api_url"])
-        if tunnel:
-            bind_host = "127.0.0.1"
-            bind_port = int(tunnel.get("remote_port") or 8787)
-        else:
-            bind_host = parsed_url.hostname or "0.0.0.0"
-            bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
+        bind_host = parsed_url.hostname or "0.0.0.0"
+        bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
 
         current_root = str(info.get("platform_root") or "/srv/rexp-lab")
         current_cloud = bool(info.get("cloud_container"))
@@ -599,12 +544,8 @@ class HubService:
             "port": bind_port,
             "cloud_container": eff_cloud,
             "auto_start": eff_auto,
-            "has_ssh_tunnel": bool(tunnel),
-            "ssh_tunnel": ssh_edit,
             "upgrade_command": upgrade_cmd,
             "restart_command": restart_cmd,
-            "_remote_upgrade_script": remote_upgrade_script,
-            "_remote_restart_script": remote_restart_script,
         }
 
     def get_node_deploy_info(self, session: dict, node_id: str, query: dict | None = None) -> dict:
@@ -628,52 +569,6 @@ class HubService:
                 self._cached_overview = None
 
         remote_action = body.get("remote_action")
-        if remote_action == "reconnect_ssh":
-            node = self.store.get_node(node_id, include_secret=True)
-            if not node:
-                raise HubError(404, f"Node {node_id!r} not found")
-            new_ssh_cmd = str(body.get("ssh_command") or "").strip()
-            raw_pw = body.get("ssh_password")
-            clear_pw = bool(body.get("clear_ssh_password", False))
-            existing_edit = self.tunnels.get_tunnel_edit_info(node_id)
-            default_remote = existing_edit.get("remote_port") or extract_remote_port(node["api_url"])
-            remote_port = int(body.get("remote_port") or default_remote or 8787)
-            try:
-                updated_ssh = self.tunnels.update_node_tunnel(
-                    node_id,
-                    ssh_command=new_ssh_cmd,
-                    ssh_password=str(raw_pw) if raw_pw not in (None, "") else None,
-                    clear_password=clear_pw,
-                    remote_port=remote_port,
-                )
-            except (ValueError, RuntimeError) as exc:
-                raise HubError(400, f"SSH 隧道重连失败: {exc}") from exc
-            if updated_ssh.get("enabled") and updated_ssh.get("local_port"):
-                scheme = "https" if str(node["api_url"]).startswith("https://") else "http"
-                new_api_url = f"{scheme}://127.0.0.1:{updated_ssh['local_port']}"
-                self.store.upsert_node(
-                    node_id=node_id,
-                    api_url=new_api_url,
-                    node_instance_id=node["node_instance_id"],
-                    token=node["token"],
-                    description=node["description"],
-                    info=node.get("last_info"),
-                )
-            with self._cache_lock:
-                self._cached_overview = None
-            self.store.record_audit(
-                actor=session["username"],
-                role=session["role"],
-                action="node.ssh_tunnel.update",
-                target_node=node_id,
-                detail={"enabled": updated_ssh.get("enabled"), "local_port": updated_ssh.get("local_port")},
-            )
-            fresh_spec = self._node_deploy_spec(node_id)
-            return {
-                "ok": True,
-                "spec": {k: v for k, v in fresh_spec.items() if not k.startswith("_")},
-            }
-
         spec = self._node_deploy_spec(
             node_id,
             root_dir=body.get("root_dir"),
@@ -683,27 +578,10 @@ class HubService:
         public_spec = {k: v for k, v in spec.items() if not k.startswith("_")}
         if not remote_action:
             return {"ok": True, "spec": public_spec}
-        if remote_action not in ("upgrade", "restart"):
-            raise HubError(400, "remote_action must be 'upgrade' or 'restart'")
-        raw_script = spec["_remote_upgrade_script"] if remote_action == "upgrade" else spec["_remote_restart_script"]
-        script = "set -e\n" + raw_script + "\n"
-        try:
-            exec_res = self.tunnels.run_remote_script(node_id, script, timeout=120.0)
-        except (ValueError, RuntimeError) as exc:
-            raise HubError(400, str(exc)) from exc
-        with self._cache_lock:
-            self._cached_overview = None
-        self.store.record_audit(
-            actor=session["username"],
-            role=session["role"],
-            action=f"node.remote_{remote_action}",
-            target_node=node_id,
-            detail={"root_dir": spec["root_dir"], "cloud_container": spec["cloud_container"], "ok": exec_res["ok"]},
+        raise HubError(
+            400,
+            "Managed SSH tunnels have been removed in the unified micro-kernel; use Slurm or direct SSH aliases.",
         )
-        if not exec_res["ok"]:
-            err_tail = (exec_res["stderr"] or exec_res["stdout"] or f"exit code {exec_res['returncode']}").strip()[-600:]
-            raise HubError(400, f"远程执行失败: {err_tail}")
-        return {"ok": True, "spec": public_spec, "execution": exec_res}
 
     def create_join_token(
         self,
@@ -822,29 +700,13 @@ class HubService:
 
     # ---------------- cluster overview ---------------------------------
     def _poll_one_node(self, node: dict, *, actor: str, include_resources: bool) -> dict:
-        tunnel_info = self.tunnels.tunnel_status(node["node_id"])
         api_url = node["api_url"]
-        if tunnel_info and tunnel_info.get("local_port"):
-            scheme = "https" if str(api_url).startswith("https://") else "http"
-            expected_url = f"{scheme}://127.0.0.1:{tunnel_info['local_port']}"
-            if api_url != expected_url:
-                api_url = expected_url
-                node = {**node, "api_url": expected_url}
-                self.store.upsert_node(
-                    node_id=node["node_id"],
-                    api_url=expected_url,
-                    node_instance_id=node["node_instance_id"],
-                    token=node["token"],
-                    description=node["description"],
-                    info=node.get("last_info"),
-                )
         base = {
             "node_id": node["node_id"],
             "api_url": api_url,
             "node_instance_id": node["node_instance_id"],
             "status": node["status"],
             "description": node["description"],
-            "ssh_tunnel": tunnel_info,
         }
         if node["status"] == "disabled":
             return {**base, "online": False, "error": "Node is disabled"}

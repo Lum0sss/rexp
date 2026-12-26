@@ -180,6 +180,100 @@ def build_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None
         """Admin-only: mint a one-time onboarding join token and copy-paste command for a new server."""
         return _client().create_join_token(node_id=node_id, description=description, ttl_seconds=ttl_seconds)
 
+    # ---------------- Unified Open Micro-Kernel Tools (Monitor / Health / Slurm / Cloud) ----------------
+
+    @mcp.tool()
+    def monitor_snapshot() -> dict:
+        """Return the unified real-time GPU/CPU/Slurm fleet snapshot, including stalled zombie GPUs, drained GPUs, and excluded faulty GPUs."""
+        return _client().monitor_snapshot()
+
+    @mcp.tool()
+    def node_health_check(node_id: str) -> dict:
+        """Run a zero-load read-only GPU health inspection (NVML, PCIe link with P8 idle power-saving awareness, ECC, row remapper)."""
+        return _client().node_health_check(node_id)
+
+    @mcp.tool()
+    def slurm_capabilities() -> dict:
+        """List available Slurm partitions, nodes, GPU models, and hardware features (fp16/bf16/fp8/fp4/nvlink/vram) for job selection."""
+        return _client().slurm_capabilities()
+
+    @mcp.tool()
+    def slurm_jobs() -> dict:
+        """List active Slurm jobs mapped onto canonical JOB_STATES alongside raw Slurm states."""
+        return _client().slurm_jobs()
+
+    @mcp.tool()
+    def slurm_history(limit: int = 50) -> dict:
+        """Query recent finished Slurm accounting history (sacct)."""
+        return _client().slurm_history(limit=limit)
+
+    @mcp.tool()
+    def slurm_submit_job(
+        name: str,
+        command: str = "",
+        job_kind: str = "command",
+        partition: Optional[str] = None,
+        nodelist: Optional[list[str]] = None,
+        exclude_nodes: Optional[list[str]] = None,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 0,
+        features: Optional[list[str]] = None,
+        exclude_features: Optional[list[str]] = None,
+        cpus: int = 2,
+        mem_mb: int = 4096,
+        time_limit: Optional[str] = None,
+        enforce_nvlink: bool = False,
+        workdir: Optional[str] = None,
+    ) -> dict:
+        """Submit a Slurm command/interactive/experiment job with machine selection, precision features (fp16/bf16/fp8), and node/feature exclusion."""
+        spec = {
+            "job_kind": job_kind,
+            "name": name,
+            "command": command,
+            "partition": partition,
+            "nodelist": nodelist or [],
+            "exclude_nodes": exclude_nodes or [],
+            "gpu_type": gpu_type,
+            "gpu_count": gpu_count,
+            "features": features or [],
+            "exclude_features": exclude_features or [],
+            "cpus": cpus,
+            "mem_mb": mem_mb,
+            "time_limit": time_limit,
+            "enforce_nvlink": enforce_nvlink,
+            "workdir": workdir,
+        }
+        if job_kind == "interactive":
+            return _client().slurm_interactive(spec)
+        return _client().slurm_submit(spec)
+
+    @mcp.tool()
+    def slurm_cancel_job(job_id: str, confirm: bool = False) -> dict:
+        """Cancel an active Slurm job by job_id (requires confirm=True)."""
+        if not confirm:
+            raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id}")
+        return _client().slurm_cancel(job_id)
+
+    @mcp.tool()
+    def slurm_drain_gpu(node: str, gpu_index: int, reason: str = "operator_excluded", kind: str = "manual") -> dict:
+        """Manually exclude a single GPU from Slurm scheduling (protected from Drain Guard auto-resume)."""
+        return _client().slurm_drain_gpu(node, gpu_index, reason, kind=kind)
+
+    @mcp.tool()
+    def slurm_resume_gpu(node: str, gpu_index: int, force: bool = False) -> dict:
+        """Return a drained single GPU to Slurm scheduling (hardware_fault requires force=True)."""
+        return _client().slurm_resume_gpu(node, gpu_index, force=force)
+
+    @mcp.tool()
+    def cloud_instances() -> dict:
+        """List read-only cloud compute instances across configured AutoDL, SCNet, and MornAI providers."""
+        return _client().cloud_instances()
+
+    @mcp.tool()
+    def cloud_wallet(provider: str) -> dict:
+        """Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai)."""
+        return _client().cloud_wallet(provider)
+
     return mcp
 
 

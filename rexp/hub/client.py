@@ -324,3 +324,67 @@ class HubClient:
         if confirm_node_id:
             body["confirmNodeId"] = confirm_node_id
         return self.request("POST", f"/api/v1/hub/nodes/{node_id}/scheduler", body=body)
+
+    # ---------------- Unified Open Micro-Kernel API helpers ----------------
+    def monitor_snapshot(self) -> dict:
+        return self.request("GET", "/api/plugins/monitor/snapshot")
+
+    def monitor_status(self) -> dict:
+        return self.request("GET", "/api/plugins/monitor/status")
+
+    def node_health_report(self, node_id: str) -> dict:
+        return self.request("GET", f"/api/plugins/health/report/{node_id}")
+
+    def node_health_check(self, node_id: str) -> dict:
+        return self.request("POST", f"/api/plugins/health/check/{node_id}", body={})
+
+    def slurm_status(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/status")
+
+    def slurm_nodes(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/nodes")
+
+    def slurm_capabilities(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/capabilities")
+
+    def slurm_jobs(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/list")
+
+    def slurm_history(self, *, limit: int = 50) -> dict:
+        return self.request("GET", "/api/plugins/jobs/history", query={"limit": limit})
+
+    def slurm_submit(self, spec: dict) -> dict:
+        return self.request("POST", "/api/plugins/jobs/submit", body=spec)
+
+    def slurm_interactive(self, spec: dict) -> dict:
+        return self.request("POST", "/api/plugins/jobs/interactive", body=spec)
+
+    def slurm_cancel(self, job_id: str) -> dict:
+        return self.request("POST", f"/api/plugins/jobs/{job_id}/cancel", body={})
+
+    def slurm_drain_gpu(self, node: str, gpu_index: int, reason: str, *, kind: str = "manual") -> dict:
+        return self.request(
+            "POST",
+            f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/drain",
+            body={"reason": reason, "kind": kind},
+        )
+
+    def slurm_resume_gpu(self, node: str, gpu_index: int, *, force: bool = False) -> dict:
+        return self.request(
+            "POST",
+            f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/resume",
+            body={"force": bool(force)},
+        )
+
+    def cloud_providers(self) -> dict:
+        return self.request("GET", "/api/plugins/cloud/providers")
+
+    def cloud_instances(self) -> dict:
+        return self.request("GET", "/api/plugins/cloud/instances")
+
+    def cloud_wallet(self, provider: str) -> dict:
+        return self.request("GET", f"/api/plugins/cloud/{provider}/wallet")
+
+    def cloud_ssh(self, provider: str, instance_id: str, *, cluster_id: str | None = None) -> dict:
+        query = {"clusterId": cluster_id} if cluster_id else None
+        return self.request("GET", f"/api/plugins/cloud/{provider}/instances/{instance_id}/ssh", query=query)

@@ -6,11 +6,18 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import select
 import signal
+import socket
 import ssl
 import threading
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from rexp.hub.kernel.app import HubKernel, create_hub_kernel
+from rexp.hub.kernel.contracts import err_envelope
+from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
 from rexp.version import __version__
@@ -192,8 +199,6 @@ class HubApi:
                     node_id=body.get("node_id"),
                     description=str(body.get("description", "")),
                     connection_code=body.get("connection_code"),
-                    ssh_command=body.get("ssh_command"),
-                    ssh_password=body.get("ssh_password"),
                 )
 
         if pathname == "/api/v1/hub/users":
@@ -260,6 +265,16 @@ def make_hub_server(
     *,
     admin_ttl_seconds: float | None = None,
     verify_tls: bool = True,
+    config_path: str | Path | None = None,
+    kernel_config: dict | None = None,
+    plugins_config_path: str | Path | None = None,
+    mock_mode: bool = False,
+    monitoring_mode: str | None = None,
+    standby_grace_s: float | None = None,
+    sse_coalesce_ms: int = 1500,
+    sse_heartbeat_ms: int = 20000,
+    stall_threshold_ms: int | None = None,
+    kernel: HubKernel | None = None,
 ):
     store = HubStore(hub_dir)
     kwargs = {"verify_tls": verify_tls}
@@ -267,9 +282,20 @@ def make_hub_server(
         kwargs["admin_ttl_seconds"] = admin_ttl_seconds
     service = HubService(store, **kwargs)
     app = HubApi(service)
+    hub_kernel = kernel or create_hub_kernel(
+        config_path=config_path,
+        config_dict=kernel_config,
+        plugins_config_path=plugins_config_path,
+        mock_mode=mock_mode,
+        monitoring_mode=monitoring_mode,
+        standby_grace_s=standby_grace_s,
+        coalesce_ms=sse_coalesce_ms,
+        heartbeat_ms=sse_heartbeat_ms,
+        stall_threshold_ms=stall_threshold_ms,
+    )
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "REXP-Hub/1"
+        server_version = "REXP-Hub/2"
 
         def log_message(self, *_):
             pass  # Never log bearer tokens or credentials.
@@ -292,6 +318,73 @@ def make_hub_server(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
+
+        def _handle_sse_stream(self) -> None:
+            auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
+            if auth_ctx is None:
+                self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                return
+            self.send_response(200)
+            for hdr_k, hdr_v in SSE_RESPONSE_HEADERS:
+                self.send_header(hdr_k, hdr_v)
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
+            client = hub_kernel.sse_hub.subscribe()
+            heartbeat_s = hub_kernel.sse_hub.heartbeat_s
+            poll_s = min(0.2, heartbeat_s)
+            last_sent = time.monotonic()
+
+            def _peer_closed() -> bool:
+                try:
+                    rlist, _, xlist = select.select([self.connection], [], [self.connection], 0)
+                    if xlist:
+                        return True
+                    if rlist:
+                        peek = self.connection.recv(1, socket.MSG_PEEK)
+                        if not peek:
+                            return True
+                except (OSError, ValueError):
+                    return True
+                return False
+
+            try:
+                while True:
+                    alive, frame = client.get_frame(timeout=poll_s)
+                    if not alive:
+                        break
+                    if frame is not None:
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        last_sent = time.monotonic()
+                        continue
+                    if _peer_closed():
+                        break
+                    if (time.monotonic() - last_sent) >= heartbeat_s:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_sent = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                hub_kernel.sse_hub.unsubscribe(client)
+
+        def _read_json_body(self, clean_path: str) -> dict:
+            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+                return {}
+            size = int(self.headers.get("Content-Length", "0") or "0")
+            max_size = 80 * 1024 * 1024 if clean_path.endswith("/submit") else 1024 * 1024
+            if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
+                raise ValueError("Invalid request size")
+            if size == 0:
+                return {}
+            body = json.loads(self.rfile.read(size) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            return body
 
         def try_serve_web(self, clean_path: str) -> bool:
             if self.command != "GET" or clean_path.startswith("/api/"):
@@ -319,31 +412,65 @@ def make_hub_server(
             self.connection.settimeout(30)
             parsed = urlsplit(self.path)
             clean_path = unquote(parsed.path)
+
+            if self.command == "OPTIONS" and clean_path.startswith("/api/"):
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type,Authorization")
+                self.end_headers()
+                return
+
+            if clean_path == "/api/healthz" and self.command == "GET":
+                self.respond(200, hub_kernel.healthz())
+                return
+
+            if clean_path == "/api/stream" and self.command == "GET":
+                self._handle_sse_stream()
+                return
+
             if self.try_serve_web(clean_path):
                 return
-            auth = self.headers.get("Authorization", "")
-            token = auth[7:] if auth.startswith("Bearer ") else ""
+
             try:
                 values = parse_qs(parsed.query, keep_blank_values=True)
                 if any(len(v) != 1 for v in values.values()):
                     raise ValueError("Duplicate query parameters")
-                body = {}
-                if self.command == "POST":
-                    size = int(self.headers.get("Content-Length", "0"))
-                    max_size = 80 * 1024 * 1024 if clean_path.endswith("/submit") else 65536
-                    if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
-                        raise ValueError("Invalid request size")
-                    body = json.loads(self.rfile.read(size) or b"{}")
-                    if not isinstance(body, dict):
-                        raise ValueError("Request body must be a JSON object")
+                query = {k: v[0] for k, v in values.items()}
+                body = self._read_json_body(clean_path)
+
+                # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins`, `/api/plugins/*`)
+                if clean_path in ("/api/me", "/api/plugins") or clean_path.startswith("/api/plugins/"):
+                    auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
+                    if auth_ctx is None:
+                        self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                        return
+                    handled, payload = hub_kernel.router.dispatch(
+                        self.command,
+                        clean_path,
+                        query=query,
+                        body=body,
+                        headers=dict(self.headers.items()),
+                        user=auth_ctx,
+                    )
+                    if not handled:
+                        self.respond(404, err_envelope("NOT_FOUND", f"Not found: {self.command} {clean_path}", status=404))
+                        return
+                    self.respond(200, payload if isinstance(payload, dict) else {"data": payload})
+                    return
+
+                # Legacy `/api/v1/hub/*` routes preserved for backward compatibility
+                auth = self.headers.get("Authorization", "")
+                token = auth[7:] if auth.startswith("Bearer ") else ""
                 result = app.dispatch(
                     self.command,
                     clean_path,
-                    {k: v[0] for k, v in values.items()},
+                    query,
                     body,
                     token=token,
                 )
                 self.respond(200, result)
+            except RouteError as exc:
+                self.respond(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
             except HubError as exc:
                 self.respond(exc.status, {"error": exc.message})
             except PermissionError as exc:
@@ -357,10 +484,20 @@ def make_hub_server(
 
         do_GET = handle_request
         do_POST = handle_request
+        do_PUT = handle_request
+        do_PATCH = handle_request
         do_DELETE = handle_request
+        do_OPTIONS = handle_request
 
     class HubHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
         def server_close(self) -> None:
+            try:
+                hub_kernel.stop()
+            except Exception:
+                pass
             try:
                 service.stop_poller()
             except Exception:
@@ -370,6 +507,7 @@ def make_hub_server(
     server = HubHTTPServer((host, port), Handler)
     server._hub_store = store  # type: ignore[attr-defined]
     server._hub_service = service  # type: ignore[attr-defined]
+    server._hub_kernel = hub_kernel  # type: ignore[attr-defined]
     return server
 
 
@@ -382,12 +520,27 @@ def serve_hub(
     key: str | None = None,
     allow_http: bool = False,
     verify_tls: bool = True,
+    config_path: str | None = None,
+    plugins_config_path: str | None = None,
+    mock_mode: bool = False,
+    monitoring_mode: str = "on-demand",
+    standby_grace_s: float = 15.0,
 ) -> None:
     if host not in ("localhost", "127.0.0.1", "::1") and not cert and not allow_http:
         raise ValueError("Non-loopback binding requires TLS or --allow-http for an explicitly trusted private network")
     if bool(cert) != bool(key):
         raise ValueError("Provide both --tls-cert and --tls-key")
-    server = make_hub_server(hub_dir, host, port, verify_tls=verify_tls)
+    server = make_hub_server(
+        hub_dir,
+        host,
+        port,
+        verify_tls=verify_tls,
+        config_path=config_path,
+        plugins_config_path=plugins_config_path,
+        mock_mode=mock_mode,
+        monitoring_mode=monitoring_mode,
+        standby_grace_s=standby_grace_s,
+    )
     if cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -402,6 +555,6 @@ def serve_hub(
     except KeyboardInterrupt:
         pass
     finally:
-        server._hub_service.stop_poller(detach_tunnels=True)
+        server._hub_service.stop_poller()
         server.server_close()
         server._hub_store.close()
