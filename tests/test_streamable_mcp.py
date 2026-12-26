@@ -5,16 +5,25 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 from rexp.hub.http_api import make_hub_server
 from rexp.hub.kernel.contracts import SubmitJobSpec
 from rexp.hub.kernel.host import RouteError
-from rexp.hub.plugins.modules.ai_mcp import MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, validate_http_host
+from rexp.hub.plugins.modules.ai_mcp import (
+    MCP_PROTOCOL_VERSION,
+    MCP_SERVER_NAME,
+    resolve_public_base_url,
+    validate_http_host,
+)
 from rexp.hub.plugins.modules.cloud import _require_admin as cloud_require_admin
 from rexp.hub.plugins.schedulers.slurm import MockSlurmSchedulerPlugin, parse_scontrol_nodes_json
 from rexp.version import __version__
@@ -463,49 +472,218 @@ class TestStreamableHttpMcp(unittest.TestCase):
         self.assertEqual(summary["availableGpuTypes"]["rtx5090"], 1)
         self.assertIsNone(PRIVATE_IP_RE.search(skill_json["markdown"]))
 
-        # GET /api/ai/config with clean forwarded proto + host
-        status, _, cfg_raw = _raw_http(
-            self.port,
-            "GET",
-            "/api/ai/config",
-            headers={"Host": "hub.lab.example:8443", "X-Forwarded-Proto": "https"},
-        )
-        self.assertEqual(status, 200)
-        cfg = json.loads(cfg_raw.decode("utf-8"))
-        self.assertEqual(cfg["protocolVersion"], MCP_PROTOCOL_VERSION)
-        self.assertEqual(cfg["baseUrl"], "https://hub.lab.example:8443")
-        self.assertEqual(cfg["mcpUrl"], "https://hub.lab.example:8443/mcp")
-        self.assertEqual(cfg["skillUrl"], "https://hub.lab.example:8443/api/ai/skill")
-        self.assertEqual(cfg["toolsCount"], 12)
-        self.assertEqual(len(cfg["tools"]), 12)
-        self.assertEqual(
-            cfg["clients"]["claude"],
-            "claude mcp add --transport http rexp https://hub.lab.example:8443/mcp",
-        )
-        self.assertEqual(
-            cfg["clients"]["codex"],
-            "codex mcp add rexp --url https://hub.lab.example:8443/mcp",
-        )
-        agy_parsed = json.loads(cfg["clients"]["agy"])
-        self.assertEqual(agy_parsed["mcpServers"]["rexp"]["url"], "https://hub.lab.example:8443/mcp")
-        self.assertIn("curl", cfg["clients"]["skillInstall"])
-        self.assertIn("https://hub.lab.example:8443/api/ai/skill", cfg["clients"]["skillInstall"])
+        # GET /api/ai/config with clean forwarded proto + allowlisted public host
+        with mock.patch.dict(os.environ, {"REXP_ALLOWED_HOSTS": "hub.lab.example"}):
+            status, _, cfg_raw = _raw_http(
+                self.port,
+                "GET",
+                "/api/ai/config",
+                headers={"Host": "hub.lab.example:8443", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(status, 200)
+            cfg = json.loads(cfg_raw.decode("utf-8"))
+            self.assertEqual(cfg["protocolVersion"], MCP_PROTOCOL_VERSION)
+            self.assertEqual(cfg["baseUrl"], "https://hub.lab.example:8443")
+            self.assertEqual(cfg["mcpUrl"], "https://hub.lab.example:8443/mcp")
+            self.assertEqual(cfg["skillUrl"], "https://hub.lab.example:8443/api/ai/skill")
+            self.assertEqual(cfg["toolsCount"], 12)
+            self.assertEqual(len(cfg["tools"]), 12)
+            self.assertEqual(
+                cfg["clients"]["claude"],
+                "claude mcp add --transport http rexp https://hub.lab.example:8443/mcp",
+            )
+            self.assertEqual(
+                cfg["clients"]["codex"],
+                "codex mcp add rexp --url https://hub.lab.example:8443/mcp",
+            )
+            agy_parsed = json.loads(cfg["clients"]["agy"])
+            self.assertEqual(agy_parsed["mcpServers"]["rexp"]["url"], "https://hub.lab.example:8443/mcp")
+            self.assertIn("curl", cfg["clients"]["skillInstall"])
+            self.assertIn("https://hub.lab.example:8443/api/ai/skill", cfg["clients"]["skillInstall"])
 
-        # Host header & proto injection MUST fall back safely
-        status, _, bad_cfg_raw = _raw_http(
+        # Host header injection & unallowlisted DNS-rebinding Host MUST return 403
+        status, _, _ = _raw_http(
             self.port,
             "GET",
             "/api/ai/config",
             headers={"Host": "evil.example;rm -rf /", "X-Forwarded-Proto": "javascript"},
         )
-        self.assertEqual(status, 200)
-        bad_cfg = json.loads(bad_cfg_raw.decode("utf-8"))
-        self.assertEqual(bad_cfg["baseUrl"], f"http://127.0.0.1:{self.port}")
-        self.assertNotIn("evil.example", bad_cfg["clients"]["claude"])
+        self.assertEqual(status, 403)
+        status, _, _ = _raw_http(
+            self.port,
+            "GET",
+            "/api/ai/config",
+            headers={"Host": "rebind.evil.example"},
+        )
+        self.assertEqual(status, 403)
+
+        # Defense-in-depth in resolve_public_base_url still falls back safely on bad headers
+        fallback_url = resolve_public_base_url(
+            {"host": "evil.example;rm -rf /", "x-forwarded-proto": "javascript"},
+            {"port": self.port},
+        )
+        self.assertEqual(fallback_url, f"http://127.0.0.1:{self.port}")
         self.assertIsNone(validate_http_host("evil.example;id"))
         self.assertIsNone(validate_http_host("bad..host"))
         self.assertIsNone(validate_http_host("host:99999"))
         self.assertEqual(validate_http_host("[::1]:8800"), "[::1]:8800")
+
+    def test_mcp_csrf_host_chunked_dos_batch_limit_nan_session_ttl_and_skill_fallback(self):
+        ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+
+        # 1. CSRF: text/plain + cross-origin Origin on /mcp -> 403; text/plain alone -> 415
+        st, _, _ = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=ping_bytes,
+            headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(st, 403)
+        st, _, _ = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=ping_bytes,
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(st, 415)
+        st, _, _ = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=ping_bytes,
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(st, 403)
+
+        # 2. DNS rebinding malicious Host on /mcp -> 403
+        st, _, _ = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=ping_bytes,
+            headers={"Content-Type": "application/json", "Host": "attacker.example"},
+        )
+        self.assertEqual(st, 403)
+
+        # 3. Same-origin application/json on /mcp -> 200
+        st, _, raw = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=ping_bytes,
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["result"], {})
+
+        # 4. Negative chunked size DoS MUST be rejected with HTTP 400 (never bypassing max_size)
+        def _send_raw_tcp(payload: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
+                chunks = []
+                while True:
+                    buf = sock.recv(4096)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                return b"".join(chunks)
+
+        neg_chunk_req = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Connection: close\r\n\r\n"
+            f"-1\r\n"
+            f"0\r\n\r\n"
+        ).encode("ascii")
+        resp_neg = _send_raw_tcp(neg_chunk_req)
+        self.assertTrue(resp_neg.startswith(b"HTTP/1.0 400") or resp_neg.startswith(b"HTTP/1.1 400"), resp_neg[:120])
+
+        # Missing CRLF chunk terminator MUST be rejected with 400
+        bad_term_req = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Connection: close\r\n\r\n"
+            f"{len(ping_bytes):x}\r\n"
+        ).encode("ascii") + ping_bytes + b"XX0\r\n\r\n"
+        resp_bad_term = _send_raw_tcp(bad_term_req)
+        self.assertTrue(resp_bad_term.startswith(b"HTTP/1.0 400") or resp_bad_term.startswith(b"HTTP/1.1 400"), resp_bad_term[:120])
+
+        # Valid chunked request succeeds with 200
+        ok_chunk_req = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Connection: close\r\n\r\n"
+            f"{len(ping_bytes):x}\r\n"
+        ).encode("ascii") + ping_bytes + b"\r\n0\r\n\r\n"
+        resp_ok_chunk = _send_raw_tcp(ok_chunk_req)
+        self.assertTrue(resp_ok_chunk.startswith(b"HTTP/1.0 200") or resp_ok_chunk.startswith(b"HTTP/1.1 200"), resp_ok_chunk[:120])
+
+        # 5. JSON-RPC batch > 64 -> 400; NaN / Infinity -> 400
+        big_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(65)]
+        st, _, raw = _raw_http(
+            self.port,
+            "POST",
+            "/mcp",
+            body=json.dumps(big_batch).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["code"], -32600)
+
+        for bad_const in (b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":NaN}}', b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":Infinity}}'):
+            st, _, raw = _raw_http(
+                self.port,
+                "POST",
+                "/mcp",
+                body=bad_const,
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["code"], -32700)
+
+        # 6. Mcp-Session-Id: unknown, deleted, and TTL-expired sessions return HTTP 404
+        st, _, _ = self._rpc({"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers={"Mcp-Session-Id": "nonexistent-sid"})
+        self.assertEqual(st, 404)
+
+        st, init_hdrs, _ = self._rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(st, 200)
+        sid = init_hdrs["mcp-session-id"]
+        st, _, _ = _raw_http(self.port, "DELETE", "/mcp", headers={"Mcp-Session-Id": sid})
+        self.assertEqual(st, 204)
+        # Reusing deleted session -> 404
+        st, _, _ = self._rpc({"jsonrpc": "2.0", "id": 2, "method": "ping"}, headers={"Mcp-Session-Id": sid})
+        self.assertEqual(st, 404)
+
+        # Simulate TTL expiration (3600s idle) -> lazy purge returns 404
+        st, init_hdrs2, _ = self._rpc({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}})
+        sid2 = init_hdrs2["mcp-session-id"]
+        ai_mod = self.server._hub_kernel.plugin_host.modules["ai-mcp"]["plugin"]
+        with ai_mod._sessions_lock:
+            ai_mod._sessions[sid2] = time.time() - 3700.0
+        st, _, _ = self._rpc({"jsonrpc": "2.0", "id": 4, "method": "ping"}, headers={"Mcp-Session-Id": sid2})
+        self.assertEqual(st, 404)
+
+        # 7. GET /api/ai/skill gracefully degrades even when scheduler raises unexpected Exception
+        sched = self.server._hub_kernel.plugin_host.get_active_scheduler()
+        with mock.patch.object(sched, "list_nodes", side_effect=RuntimeError("scontrol crashed")):
+            st, _, raw_json = _raw_http(self.port, "GET", "/api/ai/skill?format=json")
+            self.assertEqual(st, 200)
+            skill_data = json.loads(raw_json.decode("utf-8"))
+            self.assertFalse(skill_data["capabilitiesSummary"]["schedulerAvailable"])
+            self.assertIn("name: rexp-cluster", skill_data["markdown"])
 
     def test_ai_mcp_module_can_be_disabled_via_plugin_manifest(self):
         with tempfile.TemporaryDirectory() as tmp3:

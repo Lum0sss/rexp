@@ -501,12 +501,26 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 
 ```yaml
 schemaVersion: 1
+allowedHosts: []           # 除回环/IP字面量/绑定host外，额外允许的公开域名（亦可用 REXP_ALLOWED_HOSTS 逗号分隔）
 monitoring:
   mode: on-demand          # on-demand (0 viewers -> standby) | always
   standbyGraceSeconds: 15
 auth:
   strategy: none           # none (default v1) | forward-auth
 plugins:
+  auth:
+    forward-auth:
+      enabled: false
+      trustProxyHeaders: false    # 置于可信 TLS 反代（如 Traefik + Authelia）后显式置 true
+      userHeader: x-auth-request-user
+      fallbackUserHeader: x-forwarded-user
+      emailHeader: x-auth-request-email
+      groupsHeader: x-auth-request-groups
+      adminGroups: [admin]
+  modules:
+    jobs:
+      enabled: true
+      drainGuardIntervalSec: 30   # 周期单卡 Drain Guard + Slurm 节点叠加层刷新间隔秒数（0 禁用）
   providers:
     static-ssh:
       enabled: true
@@ -522,16 +536,21 @@ plugins:
             "0": hardware_fault
 ```
 
+- **清单 Fail-Closed 策略**：显式指定 `--plugins-config` / `REXP_PLUGINS_CONFIG` 但文件缺失，或启动加载 YAML / schema 校验失败时，记录 `manifest.valid = false` 与 `errors`，并强制将 `auth.strategy` 置为 `"__invalid_manifest__"`（全路由 Fail-Closed 返回 `401`，绝不静默回退到 `none`）；运行期热重载（`POST /api/plugins/reload`）遇到坏清单时，保留上一次合法清单配置与认证策略不降级，仅更新 `manifest.valid = false` 与 `errors`。
+- **HTTP 安全与 TLS**：
+  - 全部微内核路由（`/api/me`、`/api/plugins`、`/api/plugins/*`、`/api/ai/*`、`/mcp`）统一校验 Host 白名单（仅放行回环 `localhost`/`127.0.0.1`/`[::1]`、IPv4/IPv6 字面量、当前绑定 host 或 `REXP_ALLOWED_HOSTS`/`allowedHosts` 声明的公开主机名，防 DNS Rebinding，非法 Host 返回 `403`）；非 `GET`/`HEAD`/`OPTIONS` 请求额外校验 `Sec-Fetch-Site != cross-site`（否则 `403`）、`Origin` 与 `Host` 同源（否则 `403`）及非空请求体 `Content-Type` 必须为 `application/json`（否则 `415`）。
+  - 非回环绑定强制要求 `--tls-cert` + `--tls-key` 或显式 `--allow-http`；若非回环绑定且 `auth.strategy` 为 `none`，`serve_hub` 启动时向 `stderr` 打印醒目安全告警横幅。TLS 握手在 Handler 线程内带超时执行，防止半开 TCP 连接阻塞主监听循环。
+
 ### 统一快照与 Slurm/云端 API 契约
 
 - `GET /api/healthz`：免认证探针（`ok`、`uptimeSec`、`nodes`、`sseClients`、`activeSshProcesses`、`monitoring`）。
 - `GET /api/me`、`GET /api/plugins`、`POST /api/plugins/reload`、`GET /api/stream`（SSE，`X-Accel-Buffering: no`，推送 `snapshot`/`plugins`/`event` 及 20s `: ping` 心跳）。
 - `GET /api/plugins/monitor/snapshot`：100% 兼容 `web/src/types.ts` `MonitorSnapshot`，每节点新增 `zone`、`features`、`slurmState`、`drainedGpus`、`excludedGpus`、`physicalToSlurmIndex`、`gpuOwners`；每卡新增 `slurmIndex`（屏蔽卡为 `null`）、`pstate`、`excluded`、`excludedReason`、`drained`、`drainReason`、`owner`、`stalled`、`stalledSince`、`stalledMinutes`；`summary` 剔除 `excludedGpus` 并新增 `excludedGpus`/`drainedGpus`/`stalledGpus` 计数。
 - `GET /api/plugins/health/report/:nodeId` 与 `POST /api/plugins/health/check/:nodeId`：返回 `HealthReport`，每卡新增 `pstate`、`pciePowerSaving`、`pcieStatus`（`optimal` / `idle_power_saving` / `degraded`）、`excluded`、`excludedReason`。
-- `GET /api/plugins/jobs/{status,nodes,capabilities,list,history}`、`POST /api/plugins/jobs/{submit,interactive}`、`POST /api/plugins/jobs/:jobId/{cancel,report}`、`POST /api/plugins/jobs/nodes/:node/gpus/:gpuIndex/{drain,resume}`、`POST /api/plugins/jobs/drain-guard/reconcile`：统一使用 `ok_envelope`/`err_envelope` 与 10 态 `JOB_STATES`；`jobs/nodes` 与 `jobs/capabilities` 每节点包含按卡型细分的 `availableGpuTypes: dict[str, int]`（异构多卡节点精确统计各卡型可用数），`gpuTypes[]` 同步补充 `available`；`jobs/list` 返回 `nodeList`、`allocatedGpuIndicesByNode` 与合并后的 `report`（`progress`/`stage`/`message`/`metrics`）；`submit` 接受 `jobKind`/`name`/`command`/`partition`/`nodelist`/`excludeNodes`/`gpuType`/`gpuCount`/`features`/`excludeFeatures`/`cpus`/`memMb`/`timeLimit`/`enforceNvlink`/`workdir`/`signalBeforeEnd`。
-- `POST/GET/DELETE /mcp`、`GET /api/ai/skill`、`GET /api/ai/config`（`ai-mcp` 模块，默认启用，可通过 `plugins.modules.ai-mcp.enabled: false` 关闭，统一走 `PluginHost.authenticate`）：
-  - `POST /mcp` 实现标准 MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0（`initialize` 返回 `protocolVersion`/`capabilities`/`serverInfo` 及 `Mcp-Session-Id` 响应头；`notifications/initialized` 返回 `202` 空体；`ping`、`tools/list`、`tools/call` 进程内调用 12 个工具，`slurm_cancel_job` 强制 `confirm: true`，禁暴露云实例释放/电源操作）；`GET /mcp` 返回 `405`（`Allow: POST, DELETE`）；`DELETE /mcp` 清理会话并返回 `204`。
-  - `GET /api/ai/skill` 默认返回 `text/markdown; charset=utf-8` 脱敏动态 `SKILL.md`（零私网 IP/凭据），`?format=json` 返回 `{ markdown, version, generatedAt, capabilitiesSummary }`。
+- `GET /api/plugins/jobs/{status,nodes,capabilities,list,history}`、`POST /api/plugins/jobs/{submit,interactive}`、`POST /api/plugins/jobs/:jobId/{cancel,report}`、`POST /api/plugins/jobs/nodes/:node/gpus/:gpuIndex/{drain,resume}`、`POST /api/plugins/jobs/drain-guard/reconcile`：统一使用 `ok_envelope`/`err_envelope` 与 10 态 `JOB_STATES`；`jobs/nodes` 与 `jobs/capabilities` 每节点包含按卡型细分的 `availableGpuTypes: dict[str, int]`（异构多卡节点精确统计各卡型可用数，整机 `DOWN`/`DRAIN`/`DRAINING`/`DRAINED`/`FAIL`/`FAILING`/`NOT_RESPONDING` 自动归零而单卡 `DEGRADED` 保留其余可用卡），`gpuTypes[]` 同步补充 `available`；`jobs/history` 在 `sacct` 不可用/超时/非零退出时优雅降级返回 `{"available": true, "historyAvailable": false, "warning": "...", "jobs": []}`（非 500）；`jobs/list` 返回 `nodeList`、`allocatedGpuIndicesByNode` 与合并后的 `report`（通过 `POST /api/plugins/jobs/<job_id>/report` 或 `scontrol update JobId=$SLURM_JOB_ID Extra=...` 上报 `progress`/`stage`/`message`/`metrics`）；`submit` 接受 `jobKind`/`name`/`command`/`partition`/`nodelist`/`excludeNodes`/`gpuType`/`gpuCount`/`features`/`excludeFeatures`/`cpus`/`memMb`/`timeLimit`/`enforceNvlink`/`workdir`/`signalBeforeEnd`。周期 Drain Guard 仅对 `channels.gpu.state == "connected"` 且 `updatedAt` 距今 ≤ 30 秒的鲜活节点执行对账，跳过待机/断连/陈旧读数节点防止误恢复。
+- `POST/GET/DELETE /mcp`、`GET /api/ai/skill`、`GET /api/ai/config`（`ai-mcp` 模块，默认启用，可通过 `plugins.modules.ai-mcp.enabled: false` 关闭，统一走 `PluginHost.authenticate` 与 CSRF/Host 白名单检查）：
+  - `POST /mcp` 实现标准 MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0（`initialize` 返回 `protocolVersion`/`capabilities`/`serverInfo` 及 `Mcp-Session-Id` 响应头，会话空闲 TTL `3600s` 惰性清理，非 `initialize` 请求携带未知/已删除/过期 `Mcp-Session-Id` 返回 HTTP `404`；批量请求数组上限 `64` 条，拒绝非标准 `NaN`/`Infinity`；`notifications/initialized` 返回 `202` 空体；`ping`、`tools/list`、`tools/call` 进程内调用 12 个工具，`slurm_cancel_job` 强制 `confirm: true`，禁暴露云实例释放/电源操作）；`GET /mcp` 返回 `405`（`Allow: POST, DELETE`）；`DELETE /mcp` 清理会话并返回 `204`（未知会话返回 `404`）。
+  - `GET /api/ai/skill` 默认返回 `text/markdown; charset=utf-8` 脱敏动态 `SKILL.md`（零私网 IP/凭据，调度器异常时优雅降级返回基础模板），`?format=json` 返回 `{ markdown, version, generatedAt, capabilitiesSummary }`。
   - `GET /api/ai/config` 白名单校验 `Host` 与 `X-Forwarded-Proto`，返回 `{ protocolVersion, serverName, serverVersion, baseUrl, mcpUrl, skillUrl, toolsCount, tools[], clients: { claude, codex, agy, skillInstall } }`。
 - `GET /api/plugins/cloud/{providers,instances}`、`GET /api/plugins/cloud/:provider/{wallet,bills}`、`GET /api/plugins/cloud/:provider/instances/:instanceId/ssh`、`POST /api/plugins/cloud/:provider/instances/:instanceId/power`：自动脱敏密码与凭据；未配置凭据时返回 `configured: false`。
 - 中央控制面 HTTP API（`rexp hub serve`）：`/api/v1/hub/health`、`POST /api/v1/hub/auth/login|logout|password`、`GET/POST/DELETE /api/v1/hub/auth/mcp-token`（一键签发/轮换/吊销个人长期 MCP Token，固定 `member` 最小权限且不登出 Web 会话）、`GET /api/v1/hub/auth/me`（含关联的 `server_username`/`server_uid`）、`GET /api/v1/hub/overview`（后台 5 秒定时采样，含 `nodes[]`、`activeRun` 逐卡映射与 `totals.by_gpu_model`）、`GET /api/v1/hub/runs`（跨节点汇总实验列表，默认全员透明只读并标注 `is_owner`/`can_manage`，支持 `?mine=1` 与 `?owner=`）、`GET /api/v1/hub/queue`（跨节点汇总等待队列，支持「全部节点」视图及 `?mine=1` / `?owner=` / `?search=`）、`GET /api/v1/hub/tune`（跨节点汇总 Ray Tune 参数搜索列表，支持 `?mine=1` 与 `?owner=`）、`POST /api/v1/hub/placement/preview`（跨节点智能选机预览）、`POST /api/v1/hub/submit`（按显卡型号/显存/环境跨节点自动选机提交）、`/api/v1/hub/nodes`、`POST /api/v1/hub/join-tokens`（签发一次性接入码与可直接复制的安装命令及分步指引）、`POST /api/v1/hub/nodes/join`（新节点安装完成后主动回调注册）、`POST /api/v1/hub/nodes/<node_id>/status`、`GET/POST /api/v1/hub/nodes/<node_id>/deploy`（查询节点已保存的部署配置与一键更新/改配/重启指令，或对 Hub 托管 SSH 隧道节点触发远程拉取更新与重启）、`DELETE /api/v1/hub/nodes/<node_id>`、`POST /api/v1/hub/nodes/<node_id>/submit`（向指定节点远程提交实验，节点对应 `POST /api/v1/submit`，上限 64 MiB）、`/api/v1/hub/users` 与 `POST /api/v1/hub/users/<username>`（管理员创建/编辑账号并关联 `server_uid`/`server_username`）、`GET /api/v1/hub/audit`，以及定向代理 `/api/v1/hub/nodes/<node_id>/*`（含 `/runs/<id>/results` 结构化结果、`/runs/<id>/file?path=` 文本文件只读、`/runs/<id>/actions/evaluate|analyze` 远程触发评测分析、`/tune/<id>/trials|charts|trial/<tid>|policy` 参数搜索查询与本人/管理员让位策略切换；列表/队列默认全员透明只读，管理写操作按归属严格校验）。

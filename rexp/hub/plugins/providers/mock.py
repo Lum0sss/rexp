@@ -130,8 +130,8 @@ class MockProvider:
             ),
         )
 
-        # Seed `rexp report`-style self-reports for the two running mock Slurm jobs (101 / 102), so
-        # the jobs board and the node drawer render real progress / metrics without a workload.
+        # Seed self-reported progress (POST /api/plugins/jobs/<job_id>/report / Slurm Extra) for
+        # running mock Slurm jobs (101 / 102) so the jobs board and drawer render live metrics.
         existing_reports = ctx.store.get_job_reports()
         seeds = {
             "101": {
@@ -224,7 +224,7 @@ class MockProvider:
             slurm_state=fl_state,
             drained_gpus=fl_drained,
             gpu_owners={
-                "0": {"source": "slurm", "jobId": "102", "jobName": "fp8-eval-5090", "user": "bob"},
+                "0": {"source": "slurm", "jobId": "104", "jobName": "sft-eval-4090", "user": "bob"},
                 "1": {"source": "external", "user": "dave", "pids": [20109], "processName": "python3"},
                 "2": {"source": "slurm", "jobId": "102", "jobName": "fp8-eval-5090", "user": "bob"},
             },

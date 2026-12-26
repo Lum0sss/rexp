@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import mimetypes
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import select
 import signal
 import socket
 import ssl
+import sys
 import threading
 import time
+from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
@@ -21,6 +25,195 @@ from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
 from rexp.version import __version__
+
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,8}")
+_IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
+_HOSTNAME_HOST_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[A-Za-z0-9])(?::(\d{1,5}))?$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_TLS_HANDSHAKE_TIMEOUT_S = 10.0
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _parse_host_header(raw_host: str | None) -> tuple[str, int | None] | None:
+    """Strictly parse an HTTP Host header into `(normalized_hostname, port_or_none)`."""
+    if not raw_host:
+        return None
+    candidate = str(raw_host).strip()
+    if not candidate or len(candidate) > 255:
+        return None
+    if any(
+        ord(ch) < 32 or ord(ch) == 127
+        or ch in (" ", "\t", "@", "/", "\\", "?", "#", "'", '"', "`", "$", ";", "|", "&", "<", ">")
+        for ch in candidate
+    ):
+        return None
+
+    m6 = _IPV6_HOST_RE.fullmatch(candidate)
+    if m6:
+        addr_str, port_str = m6.group(1), m6.group(2)
+        try:
+            norm_ip = str(ipaddress.IPv6Address(addr_str))
+        except ValueError:
+            return None
+        if port_str is not None:
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                return None
+            return norm_ip, port
+        return norm_ip, None
+
+    mh = _HOSTNAME_HOST_RE.fullmatch(candidate)
+    if not mh:
+        return None
+    host_part, port_str = mh.group(1).lower(), mh.group(2)
+    labels = host_part.split(".")
+    for lbl in labels:
+        if not lbl or len(lbl) > 63 or lbl.startswith("-") or lbl.endswith("-"):
+            return None
+    port: int | None = None
+    if port_str is not None:
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+    try:
+        norm_ip = str(ipaddress.IPv4Address(host_part))
+        return norm_ip, port
+    except ValueError:
+        return host_part, port
+
+
+def _collect_allowed_hosts(
+    bind_host: str,
+    manifest: Mapping[str, Any] | None = None,
+    extra_allowed: list[str] | tuple[str, ...] | None = None,
+) -> set[tuple[str, int | None]]:
+    """Collect explicit allowed `(hostname, optional_port)` entries from bind host, config, and env."""
+    entries: list[str] = []
+    clean_bind = str(bind_host or "").strip()
+    if clean_bind and clean_bind not in ("0.0.0.0", "::", "[::]"):
+        entries.append(clean_bind)
+    if extra_allowed:
+        entries.extend(str(x).strip() for x in extra_allowed if str(x).strip())
+    if isinstance(manifest, Mapping):
+        for container in (manifest, manifest.get("server")):
+            if isinstance(container, Mapping):
+                raw_cfg = container.get("allowedHosts")
+                if isinstance(raw_cfg, str):
+                    entries.extend(p.strip() for p in raw_cfg.split(",") if p.strip())
+                elif isinstance(raw_cfg, (list, tuple, set)):
+                    entries.extend(str(p).strip() for p in raw_cfg if str(p).strip())
+    env_raw = os.environ.get("REXP_ALLOWED_HOSTS", "").strip()
+    if env_raw:
+        entries.extend(p.strip() for p in env_raw.split(",") if p.strip())
+
+    allowed: set[tuple[str, int | None]] = set()
+    for item in entries:
+        parsed = _parse_host_header(item)
+        if parsed is not None:
+            allowed.add(parsed)
+    return allowed
+
+
+def _is_host_allowed(
+    parsed_host: tuple[str, int | None],
+    allowed_entries: set[tuple[str, int | None]],
+) -> bool:
+    """Return True if Host is loopback, IPv4/IPv6 literal, bind host, or explicitly allowlisted."""
+    hostname, port = parsed_host
+    if hostname in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    if (hostname, None) in allowed_entries:
+        return True
+    if port is not None and (hostname, port) in allowed_entries:
+        return True
+    return False
+
+
+def _origin_matches_host(
+    raw_origin: str,
+    parsed_host: tuple[str, int | None],
+    *,
+    effective_scheme: str,
+) -> bool:
+    """Verify `Origin` header matches the request `Host` (host & port)."""
+    origin = str(raw_origin or "").strip()
+    if not origin or origin.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    if not parsed.hostname:
+        return False
+    try:
+        origin_port = parsed.port
+    except ValueError:
+        return False
+    if origin_port is None:
+        origin_port = 443 if scheme == "https" else 80
+    elif not (1 <= origin_port <= 65535):
+        return False
+
+    raw_origin_host = parsed.hostname.lower()
+    try:
+        origin_host = str(ipaddress.ip_address(raw_origin_host))
+    except ValueError:
+        origin_host = raw_origin_host
+
+    host_name, explicit_host_port = parsed_host
+    if explicit_host_port is not None:
+        host_port = explicit_host_port
+    else:
+        host_port = 443 if effective_scheme == "https" else 80
+    return origin_host == host_name and origin_port == host_port
+
+
+def _warn_if_insecure_exposure(
+    host: str,
+    port: int,
+    hub_kernel: HubKernel,
+    *,
+    stream: Any = None,
+) -> bool:
+    """Emit a prominent stderr warning when binding non-loopback with `auth.strategy: none`."""
+    clean_host = str(host or "").strip().strip("[]").lower()
+    if clean_host in _LOOPBACK_HOSTS:
+        return False
+    plugin_host = getattr(hub_kernel, "plugin_host", None)
+    if plugin_host is None:
+        return False
+    if getattr(plugin_host, "active_auth_id", None) != "none":
+        return False
+    if getattr(plugin_host, "_auth_fail_closed_reason", None) is not None:
+        return False
+    out = stream if stream is not None else sys.stderr
+    banner = (
+        "\n"
+        "========================================================================\n"
+        f"[SECURITY WARNING] REXP Hub is bound to non-loopback '{host}:{port}'\n"
+        "with auth.strategy='none' (unauthenticated admin access to /api/* & /mcp).\n"
+        "Expose ONLY on a trusted private network, or place behind a TLS reverse\n"
+        "proxy with `auth.strategy: forward-auth` and `REXP_ALLOWED_HOSTS`!\n"
+        "========================================================================\n"
+    )
+    out.write(banner)
+    out.flush()
+    return True
 
 
 _EXTRA_MIME_TYPES = {
@@ -276,6 +469,7 @@ def make_hub_server(
     stall_threshold_ms: int | None = None,
     sqlite_path: str | Path | None = None,
     kernel: HubKernel | None = None,
+    allowed_hosts: list[str] | tuple[str, ...] | None = None,
 ):
     store = HubStore(hub_dir)
     kwargs = {"verify_tls": verify_tls}
@@ -302,18 +496,64 @@ def make_hub_server(
     class Handler(BaseHTTPRequestHandler):
         server_version = "REXP-Hub/2"
 
+        def setup(self) -> None:
+            self._tls_handshake_failed = False
+            if isinstance(self.request, ssl.SSLSocket):
+                try:
+                    self.request.settimeout(_TLS_HANDSHAKE_TIMEOUT_S)
+                    self.request.do_handshake()
+                except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                    self._tls_handshake_failed = True
+                    return
+            super().setup()
+
+        def handle(self) -> None:
+            if getattr(self, "_tls_handshake_failed", False):
+                return
+            super().handle()
+
+        def finish(self) -> None:
+            if getattr(self, "_tls_handshake_failed", False):
+                return
+            super().finish()
+
         def log_message(self, *_):
             pass  # Never log bearer tokens or credentials.
 
-        def respond(self, code: int, value: dict):
+        def respond(self, code: int, value: dict, *, close_connection: bool = False):
             data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            if close_connection:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
+
+        def _drain_small_unread_body(self) -> None:
+            """Drain small unread request bodies before sending an early error to avoid TCP RST."""
+            if getattr(self, "_body_consumed", False):
+                return
+            if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+                return
+            if self.headers.get("Transfer-Encoding"):
+                return
+            cl_raw = (self.headers.get("Content-Length") or "").strip()
+            try:
+                size = int(cl_raw) if cl_raw else 0
+            except ValueError:
+                return
+            if 0 < size <= 65536:
+                try:
+                    self.connection.settimeout(1.0)
+                    self.rfile.read(size)
+                    self._body_consumed = True
+                except OSError:
+                    pass
 
         def respond_bytes(self, code: int, payload: bytes, content_type: str, cache_control: str = "no-store"):
             self.send_response(code)
@@ -409,58 +649,135 @@ def make_hub_server(
                     active_sse_sockets.discard(self.connection)
                 hub_kernel.sse_hub.unsubscribe(client)
 
+        def _effective_scheme(self) -> str:
+            raw_proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+            if raw_proto in ("http", "https"):
+                return raw_proto
+            return "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+
+        def _check_host_allowlist(self) -> tuple[str, int | None]:
+            parsed_host = _parse_host_header(self.headers.get("Host"))
+            if parsed_host is None:
+                raise RouteError(403, "Invalid or missing Host header", code="FORBIDDEN")
+            allowed = _collect_allowed_hosts(
+                host,
+                hub_kernel.registry.get_manifest(),
+                allowed_hosts,
+            )
+            if not _is_host_allowed(parsed_host, allowed):
+                raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
+            return parsed_host
+
+        def _check_kernel_security(self) -> None:
+            """Enforce Host allowlist (DNS rebinding) + CSRF Origin/Sec-Fetch-Site/Content-Type."""
+            parsed_host = self._check_host_allowlist()
+            if self.command in _SAFE_HTTP_METHODS:
+                return
+
+            sec_fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                raise RouteError(403, "Cross-site requests are forbidden", code="FORBIDDEN")
+
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is not None and str(raw_origin).strip():
+                if not _origin_matches_host(
+                    raw_origin,
+                    parsed_host,
+                    effective_scheme=self._effective_scheme(),
+                ):
+                    raise RouteError(403, "Cross-origin requests are forbidden", code="FORBIDDEN")
+
+            te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+            cl_raw = (self.headers.get("Content-Length") or "").strip()
+            has_body = "chunked" in te
+            if not has_body and cl_raw:
+                try:
+                    has_body = int(cl_raw) > 0
+                except ValueError:
+                    has_body = True
+            if has_body:
+                ct_raw = (self.headers.get("Content-Type") or "").strip()
+                media_type = ct_raw.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    raise RouteError(
+                        415,
+                        "Unsupported Media Type: expected application/json",
+                        code="UNSUPPORTED_MEDIA_TYPE",
+                    )
+
         def _read_raw_body(self, max_size: int = 1024 * 1024) -> bytes:
             if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
                 return b""
-            te = (self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in te:
+            te_raw = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+            te_tokens = [t.strip() for t in te_raw.split(",") if t.strip()]
+            if te_tokens:
+                if te_tokens != ["chunked"]:
+                    raise ValueError("Unsupported Transfer-Encoding")
+                if self.headers.get("Content-Length") is not None:
+                    raise ValueError("Conflicting Transfer-Encoding and Content-Length")
                 chunks: list[bytes] = []
                 total = 0
                 while True:
                     line = self.rfile.readline(65536)
                     if not line:
-                        break
-                    size_token = line.split(b";", 1)[0].strip()
+                        raise ValueError("Incomplete chunked body")
+                    if not line.endswith(b"\r\n"):
+                        raise ValueError("Invalid chunked framing")
+                    size_token = line[:-2].split(b";", 1)[0].strip()
+                    if not _CHUNK_SIZE_RE.fullmatch(size_token):
+                        raise ValueError("Invalid chunk size")
                     chunk_len = int(size_token, 16)
                     if chunk_len == 0:
                         while True:
                             trailer = self.rfile.readline(65536)
-                            if not trailer or trailer in (b"\r\n", b"\n"):
+                            if not trailer:
+                                raise ValueError("Incomplete chunked trailer")
+                            if trailer == b"\r\n":
                                 break
+                            if not trailer.endswith(b"\r\n"):
+                                raise ValueError("Invalid chunked trailer")
                         break
                     if total + chunk_len > max_size:
                         raise ValueError("Invalid request size")
                     data = self.rfile.read(chunk_len)
                     if len(data) != chunk_len:
                         raise ValueError("Incomplete chunked body")
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        raise ValueError("Invalid chunk terminator")
                     chunks.append(data)
                     total += chunk_len
-                    self.rfile.readline(2)
+                self._body_consumed = True
                 return b"".join(chunks)
-            if te:
-                raise ValueError("Invalid request size")
             size = int(self.headers.get("Content-Length", "0") or "0")
             if not 0 <= size <= max_size:
                 raise ValueError("Invalid request size")
             if size == 0:
+                self._body_consumed = True
                 return b""
-            return self.rfile.read(size)
+            data = self.rfile.read(size)
+            self._body_consumed = True
+            return data
 
         def _read_json_body(self, clean_path: str) -> dict:
             if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
+                self._body_consumed = True
                 return {}
             size = int(self.headers.get("Content-Length", "0") or "0")
             max_size = 80 * 1024 * 1024 if clean_path.endswith("/submit") else 1024 * 1024
             if self.headers.get("Transfer-Encoding") or not 0 <= size <= max_size:
                 raise ValueError("Invalid request size")
             if size == 0:
+                self._body_consumed = True
                 return {}
-            body = json.loads(self.rfile.read(size) or b"{}")
+            raw = self.rfile.read(size) or b"{}"
+            self._body_consumed = True
+            body = json.loads(raw, parse_constant=_reject_json_constant)
             if not isinstance(body, dict):
                 raise ValueError("Request body must be a JSON object")
             return body
 
-        def try_serve_web(self, clean_path: str) -> bool:
+        def try_serve_web(self, raw_path: str, clean_path: str) -> bool:
             if (
                 self.command != "GET"
                 or clean_path.startswith("/api/")
@@ -468,13 +785,23 @@ def make_hub_server(
                 or clean_path.startswith("/mcp/")
             ):
                 return False
+            if (
+                "%00" in raw_path.lower()
+                or "\x00" in clean_path
+                or "\\" in clean_path
+                or raw_path.startswith("//")
+                or clean_path.startswith("//")
+            ):
+                raise RouteError(400, "Invalid static asset path", code="INVALID_PATH")
+            rel = clean_path.lstrip("/") or "index.html"
+            if _WIN_DRIVE_RE.match(rel) or PureWindowsPath(rel).drive:
+                raise RouteError(400, "Invalid static asset path", code="INVALID_PATH")
             web_root = resolve_web_root()
             if web_root is None:
                 if clean_path in ("/", "/index.html"):
                     self.respond_bytes(200, _FALLBACK_HTML, "text/html; charset=utf-8", "no-store")
                     return True
                 return False
-            rel = clean_path.lstrip("/") or "index.html"
             candidate = (web_root / rel).resolve()
             if candidate.is_relative_to(web_root) and candidate.is_file():
                 is_hashed_asset = clean_path.startswith("/assets/")
@@ -489,8 +816,10 @@ def make_hub_server(
 
         def handle_request(self):
             self.connection.settimeout(30)
+            self._body_consumed = False
+            raw_path = self.path.split("?", 1)[0].split("#", 1)[0]
             parsed = urlsplit(self.path)
-            clean_path = unquote(parsed.path)
+            clean_path = unquote(raw_path if raw_path.startswith("//") else parsed.path)
 
             if self.command == "OPTIONS" and (clean_path.startswith("/api/") or clean_path == "/mcp"):
                 self.send_response(204)
@@ -504,14 +833,15 @@ def make_hub_server(
                 self.respond(200, hub_kernel.healthz())
                 return
 
-            if clean_path == "/api/stream" and self.command == "GET":
-                self._handle_sse_stream()
-                return
-
-            if self.try_serve_web(clean_path):
-                return
-
             try:
+                if clean_path == "/api/stream" and self.command == "GET":
+                    self._check_host_allowlist()
+                    self._handle_sse_stream()
+                    return
+
+                if self.try_serve_web(raw_path, clean_path):
+                    return
+
                 values = parse_qs(parsed.query, keep_blank_values=True)
                 if any(len(v) != 1 for v in values.values()):
                     raise ValueError("Duplicate query parameters")
@@ -525,9 +855,11 @@ def make_hub_server(
 
                 # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/mcp`)
                 if is_kernel_route:
+                    self._check_kernel_security()
                     auth_ctx = hub_kernel.plugin_host.authenticate(self.headers)
                     if auth_ctx is None:
-                        self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                        self._drain_small_unread_body()
+                        self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401), close_connection=not self._body_consumed)
                         return
                     if clean_path == "/mcp":
                         raw_body = self._read_raw_body() if self.command == "POST" else None
@@ -571,17 +903,27 @@ def make_hub_server(
                 )
                 self.respond(200, result)
             except RouteError as exc:
-                self.respond(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+                self._drain_small_unread_body()
+                self.respond(
+                    exc.status,
+                    err_envelope(exc.code, exc.message, status=exc.status, details=exc.details),
+                    close_connection=not self._body_consumed,
+                )
             except HubError as exc:
-                self.respond(exc.status, {"error": exc.message})
+                self._drain_small_unread_body()
+                self.respond(exc.status, {"error": exc.message}, close_connection=not self._body_consumed)
             except PermissionError as exc:
-                self.respond(403, {"error": str(exc) or "Operation not permitted"})
+                self._drain_small_unread_body()
+                self.respond(403, {"error": str(exc) or "Operation not permitted"}, close_connection=not self._body_consumed)
             except FileNotFoundError as exc:
-                self.respond(404, {"error": str(exc) or "Resource not found"})
+                self._drain_small_unread_body()
+                self.respond(404, {"error": str(exc) or "Resource not found"}, close_connection=not self._body_consumed)
             except (ValueError, KeyError, TypeError) as exc:
-                self.respond(400, {"error": str(exc)})
+                self._drain_small_unread_body()
+                self.respond(400, {"error": str(exc)}, close_connection=not self._body_consumed)
             except Exception:
-                self.respond(500, {"error": "Hub internal error; inspect service logs"})
+                self._drain_small_unread_body()
+                self.respond(500, {"error": "Hub internal error; inspect service logs"}, close_connection=not self._body_consumed)
 
         do_GET = handle_request
         do_POST = handle_request
@@ -657,7 +999,12 @@ def serve_hub(
     if cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(
+            server.socket,
+            server_side=True,
+            do_handshake_on_connect=False,
+        )
+    _warn_if_insecure_exposure(host, server.server_port, server._hub_kernel)
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
         def _handle_term(*_):
             threading.Thread(target=server.shutdown, daemon=True).start()

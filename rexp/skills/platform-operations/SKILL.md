@@ -625,12 +625,18 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 - 启动统一 Hub（默认免认证 `AuthPlugin=none`，按需采集 0 访客自动释放全部 SSH 子进程）：
   - `rexp hub serve --host 127.0.0.1 --port 8800 --config hub.yaml --monitoring-mode on-demand`
   - 离线/CI 演示与前端联调：`rexp hub serve --host 127.0.0.1 --port 8800 --mock`
-  - 可选自定义声明式插件清单：`--plugins-config ~/.config/rexp/plugins.yaml`（支持热重载 `POST /api/plugins/reload` 与 `enabled: false` 禁用内置插件）。
+  - 非回环暴露与 TLS：`--tls-cert <cert.pem> --tls-key <key.pem>`（或仅在明确受控私网下加 `--allow-http`；非回环 + `auth.strategy: none` 会向 `stderr` 打印安全告警）；跨域名反代请配置 `REXP_ALLOWED_HOSTS`（或 `allowedHosts`）放行公开 `Host`。
+  - 可选自定义声明式插件清单：`--plugins-config ~/.config/rexp/plugins.yaml`（支持热重载 `POST /api/plugins/reload` 与 `enabled: false` 禁用内置插件；显式清单缺失或启动加载出错时强制 Fail-Closed 返回 401，热重载坏清单保留上次合法配置不降级）。
+  - 外部反代认证（`forward-auth`）：在 `plugins.yaml` 设置 `auth.strategy: forward-auth` 并配置 `plugins.auth.forward-auth.enabled: true` 与 `trustProxyHeaders: true`（可自定义 `userHeader`/`groupsHeader`/`adminGroups`）。
+- 原生 Streamable HTTP MCP 与动态集群 Skill（Stage 2c）：
+  - `POST /mcp`（MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0，`Mcp-Session-Id` 空闲 TTL 3600s，未知/已删会话返回 404，批量上限 64；`GET /mcp` 返回 405、`DELETE /mcp` 返回 204），进程内暴露 12 个工具（只读 7 / 写入 3 / 管理员 2；`slurm_cancel_job` 强制 `confirm: true`；严禁暴露云实例释放/电源操作）；
+  - `GET /api/ai/skill`（支持 `Accept: text/markdown` 与 `?format=json`）按实时集群能力动态渲染脱敏 `rexp-cluster` `SKILL.md`；
+  - `GET /api/ai/config` 返回 Claude Code / Codex CLI / Antigravity / 动态 Skill 的接入片段（受 Host 白名单与 CSRF 规则保护）。
 - Slurm 26.11 选卡与单卡隔离：
-  - 通过 `/api/plugins/jobs/capabilities` 或 MCP `slurm_capabilities` 查看可用分区、节点、卡型与硬件特征（`fp16`/`bf16`/`fp8`/`fp4`/`nvlink`/`vram*g`）；
+  - 通过 `/api/plugins/jobs/capabilities` 或 MCP `slurm_capabilities` 查看可用分区、节点、卡型（含异构按卡型 `availableGpuTypes`）与硬件特征（`fp16`/`bf16`/`fp8`/`fp4`/`nvlink`/`vram*g`）；
   - 提交支持按机器（`nodelist`）、排除节点（`exclude_nodes`）、卡型（`gpu_type`）、精度/互联能力（`features`/`exclude_features`/`enforce_nvlink`）与交互开卡（`job_kind="interactive"` 返回 VS Code Remote-SSH URI）；
-  - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复；含坏卡的节点可通过 `physicalToSlurmIndex`（或按非屏蔽卡升序自动压缩映射）精确对齐物理 GPU 与 Slurm GRES 索引；
-  - 运行中 Slurm 作业可通过 `POST /api/plugins/jobs/<job_id>/report`（或 Slurm `comment`/`extra` JSON）汇报 `progress`/`stage`/`metrics`。
+  - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复；周期对账默认每 30s 运行一次（`drainGuardIntervalSec`，`0` 禁用）并同步刷新 `SlurmNodesProvider` 叠加层，且仅对 `gpu` 通道 `connected` 且读数 ≤ 30s 的鲜活节点执行对账；含坏卡的节点可通过 `physicalToSlurmIndex`（或按非屏蔽卡升序自动压缩映射）精确对齐物理 GPU 与 Slurm GRES 索引；
+  - 运行中 Slurm 作业可通过 `POST /api/plugins/jobs/<job_id>/report` 或 `scontrol update JobId=$SLURM_JOB_ID Extra='{"progress":42.5,"stage":"epoch-2","metrics":{"loss":0.37}}'` 汇报 `progress`/`stage`/`metrics`；`sacct` 不可用时 `/api/plugins/jobs/history` 优雅降级返回 `historyAvailable: false` 与告警信息。
 - 云算力 Provider（AutoDL / SCNet / MornAI）：仅通过环境变量或本地配置提供凭据，未配置时静默返回 `configured: false`；严禁将凭据或私网 IP 写入代码仓库。
 
 ### 统一 Web 界面（Stage 2b）

@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import num_or_null
 
@@ -29,14 +29,28 @@ _NVML_ERROR_RE = re.compile(r"NVML|Unknown Error|Failed to initialize|NVIDIA-SMI
 _NO_PROCS_RE = re.compile(r"No running processes", re.IGNORECASE)
 
 
-def parse_nvidia_smi_line(line: str) -> dict[str, Any] | None:
-    """Parse one CSV line from `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`."""
+def parse_nvidia_smi_line(
+    line: str,
+    *,
+    excluded_gpus: Sequence[int] | set[int] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one CSV line from `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`.
+
+    Checks the leading GPU `index` against `excluded_gpus` BEFORE running `_NVML_ERROR_RE`
+    so a statically excluded faulty GPU printing `Unknown Error` never trips a false node-wide
+    NVML error alarm.
+    """
     trimmed = str(line or "").strip()
     if not trimmed:
         return None
+    cols = [s.strip() for s in trimmed.split(",")]
+    excluded_set = {int(i) for i in excluded_gpus} if excluded_gpus else set()
+    if excluded_set and len(cols) >= 2:
+        first_idx = num_or_null(cols[0])
+        if first_idx is not None and int(first_idx) in excluded_set:
+            return None
     if _NVML_ERROR_RE.search(trimmed):
         return {"nvmlError": trimmed}
-    cols = [s.strip() for s in trimmed.split(",")]
     if len(cols) < 9:
         return None
     idx_val = num_or_null(cols[0])
@@ -173,7 +187,13 @@ class NvidiaSmiCollector:
             )
 
         def _on_line(line: str) -> None:
-            parsed = parse_nvidia_smi_line(line)
+            live_node = ctx.store.get_node(node_id) if hasattr(ctx.store, "get_node") else None
+            excluded = (
+                live_node.get("excludedGpus")
+                if isinstance(live_node, Mapping) and live_node.get("excludedGpus") is not None
+                else node.get("excludedGpus")
+            )
+            parsed = parse_nvidia_smi_line(line, excluded_gpus=excluded)
             if not parsed:
                 return
             if "nvmlError" in parsed:

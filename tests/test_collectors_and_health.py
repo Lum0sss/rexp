@@ -28,6 +28,15 @@ class TestCollectorsAndHealth(unittest.TestCase):
         nvml_err = parse_nvidia_smi_line("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.")
         self.assertIn("nvmlError", nvml_err)
 
+        # Excluded faulty GPU printing `Unknown Error` MUST be skipped BEFORE _NVML_ERROR_RE!
+        faulty_excluded_line = (
+            "0, GPU-BAD, Tesla V100-SXM2-16GB, [Unknown Error], [N/A], [N/A], "
+            "[Unknown Error], [N/A], [Unknown Error], [N/A], [N/A], [Unknown Error]"
+        )
+        self.assertIsNone(parse_nvidia_smi_line(faulty_excluded_line, excluded_gpus=[0]))
+        # Same line on a NON-excluded GPU still triggers nvmlError
+        self.assertIn("nvmlError", parse_nvidia_smi_line(faulty_excluded_line, excluded_gpus=[1]))
+
         procs = parse_compute_apps_output(
             "GPU-4080S-UUID, 13138, /usr/bin/python3, 24100\n"
             "No running processes found\n",

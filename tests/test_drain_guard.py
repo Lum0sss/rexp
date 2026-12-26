@@ -1,8 +1,11 @@
 """Unit tests for SingleGpuDrainGuard safety invariants."""
 from __future__ import annotations
 
+import time
 import unittest
 
+from rexp.hub.kernel.app import create_hub_kernel
+from rexp.hub.kernel.store import TelemetryStore
 from rexp.hub.plugins.schedulers.drain_guard import (
     SingleGpuDrainGuard,
     is_external_managed_reason,
@@ -11,18 +14,31 @@ from rexp.hub.plugins.schedulers.drain_guard import (
 
 
 class _RecordingScheduler:
-    def __init__(self) -> None:
+    def __init__(self, *, nodes: list[dict] | None = None, jobs: list[dict] | None = None, fail_nodes: set[str] | None = None) -> None:
         self.drained: list[tuple[str, int, str]] = []
         self.resumed: list[tuple[str, int]] = []
+        self._nodes = list(nodes or [])
+        self._jobs = list(jobs or [])
+        self._fail_nodes = set(fail_nodes or set())
 
     def is_available(self) -> bool:
         return True
 
+    def list_nodes(self) -> list[dict]:
+        return list(self._nodes)
+
+    def list_jobs(self) -> list[dict]:
+        return list(self._jobs)
+
     def drain_gpu(self, node: str, gpu_index: int, reason: str) -> dict:
+        if node in self._fail_nodes:
+            raise RuntimeError(f"boom on {node}")
         self.drained.append((node, gpu_index, reason))
         return {"ok": True}
 
     def resume_gpu(self, node: str, gpu_index: int) -> dict:
+        if node in self._fail_nodes:
+            raise RuntimeError(f"boom on {node}")
         self.resumed.append((node, gpu_index))
         return {"ok": True}
 
@@ -178,6 +194,119 @@ class TestDrainGuard(unittest.TestCase):
         sched.drained.clear()
         guard.reconcile_node("node-02", gpus=gpus_n2, slurm_nodes=slurm_nodes, slurm_jobs=slurm_jobs)
         self.assertEqual(sched.drained, [("node-02", 0, "external_process:dave_pid300")])
+
+    def test_reconcile_all_skips_standby_and_stale_nodes_and_isolates_node_errors(self):
+        """Fresh connected nodes reconcile; idle/disconnected/stale nodes NEVER falsely auto-resume."""
+        now_ms = 1_700_000_100_000
+        slurm_nodes = [
+            {
+                "name": "node-fresh",
+                "state": ["IDLE", "DEGRADED"],
+                "features": ["bf16"],
+                "allocatedGpuIndices": [],
+                "drainedGpus": [{"index": 0, "reason": "external_process:alice_pid10"}],
+            },
+            {
+                "name": "node-standby",
+                "state": ["IDLE", "DEGRADED"],
+                "features": ["bf16"],
+                "allocatedGpuIndices": [],
+                "drainedGpus": [{"index": 0, "reason": "external_process:bob_pid20"}],
+            },
+            {
+                "name": "node-stale",
+                "state": ["IDLE", "DEGRADED"],
+                "features": ["bf16"],
+                "allocatedGpuIndices": [],
+                "drainedGpus": [{"index": 0, "reason": "external_process:carol_pid30"}],
+            },
+            {
+                "name": "node-boom",
+                "state": ["IDLE", "DEGRADED"],
+                "features": ["bf16"],
+                "allocatedGpuIndices": [],
+                "drainedGpus": [{"index": 0, "reason": "external_process:dave_pid40"}],
+            },
+            {
+                "name": "node-after-boom",
+                "state": ["IDLE", "DEGRADED"],
+                "features": ["bf16"],
+                "allocatedGpuIndices": [],
+                "drainedGpus": [{"index": 0, "reason": "external_process:erin_pid50"}],
+            },
+        ]
+        sched = _RecordingScheduler(nodes=slurm_nodes, fail_nodes={"node-boom"})
+        store = TelemetryStore(sqlite_path=":memory:")
+        self.addCleanup(store.close)
+
+        idle_gpu = [{"index": 0, "uuid": "G0", "name": "RTX 4090", "util": 0, "memUsedMiB": 10, "memTotalMiB": 24576, "processes": []}]
+        for nid in ("node-fresh", "node-standby", "node-stale", "node-boom", "node-after-boom"):
+            store.upsert_node({"id": nid, "provider": "static-ssh", "slurmNode": nid})
+
+        # 1. Fresh connected node (5s old) -> MUST reconcile and resume GPU 0
+        store.set_channel_status("node-fresh", "gpu", {"state": "connected", "error": "", "at": now_ms - 5_000})
+        store.update_gpus("node-fresh", idle_gpu, now_ms=now_ms - 5_000)
+
+        # 2. Standby node (gpu channel = idle, even with recent timestamp) -> MUST be skipped
+        store.set_channel_status("node-standby", "gpu", {"state": "idle", "error": "", "at": now_ms - 1_000})
+        store.update_gpus("node-standby", idle_gpu, now_ms=now_ms - 1_000)
+
+        # 3. Stale connected node (45s old > 30s limit) -> MUST be skipped
+        store.set_channel_status("node-stale", "gpu", {"state": "connected", "error": "", "at": now_ms - 45_000})
+        store.update_gpus("node-stale", idle_gpu, now_ms=now_ms - 45_000)
+
+        # 4. Failing node + subsequent healthy fresh node -> error isolated!
+        store.set_channel_status("node-boom", "gpu", {"state": "connected", "error": "", "at": now_ms - 2_000})
+        store.update_gpus("node-boom", idle_gpu, now_ms=now_ms - 2_000)
+        store.set_channel_status("node-after-boom", "gpu", {"state": "connected", "error": "", "at": now_ms - 2_000})
+        store.update_gpus("node-after-boom", idle_gpu, now_ms=now_ms - 2_000)
+
+        guard = SingleGpuDrainGuard(sched)
+        out = guard.reconcile_all(store, require_fresh=True, max_stale_ms=30_000, now_ms=now_ms)
+        self.assertTrue(out["ok"])
+        # ONLY node-fresh and node-after-boom resumed; standby and stale were NEVER touched!
+        self.assertEqual(sched.resumed, [("node-fresh", 0), ("node-after-boom", 0)])
+        by_node = {r["node"]: r for r in out["results"]}
+        self.assertIn("channel_not_connected:idle", by_node["node-standby"]["skipped"][0]["reason"])
+        self.assertIn("stale_telemetry:", by_node["node-stale"]["skipped"][0]["reason"])
+        self.assertIn("boom on node-boom", by_node["node-boom"]["error"])
+
+    def test_periodic_drain_guard_thread_and_slurm_overlay_refresh(self):
+        """HubKernel periodic thread refreshes Slurm overlay & reconciles fresh nodes, stopping cleanly."""
+        kernel = create_hub_kernel(
+            mock_mode=True,
+            sqlite_path=":memory:",
+            drain_guard_interval_s=0.05,
+            discover_entry_points=False,
+        )
+        try:
+            self.assertIsNotNone(kernel._bg_thread)
+            self.assertTrue(kernel._bg_thread.is_alive())
+            # Simulate direct host-side `scontrol` single-GPU drain on node-win-b (bypasses HTTP API!)
+            sched = kernel.plugin_host.get_active_scheduler()
+            sched.drain_gpu("node-win-b", 0, "manual_exclude:direct_scontrol")
+
+            # Wait for periodic loop to refresh SlurmNodesProvider overlay & reconcile fresh node-flagship GPU 1
+            deadline = time.monotonic() + 3.0
+            win_drained = False
+            flagship_rogue_drained = False
+            while time.monotonic() < deadline:
+                snap = kernel.store.build_snapshot()
+                win = next(n for n in snap["nodes"] if n["id"] == "node-win-b")
+                fl = next(n for n in snap["nodes"] if n["id"] == "node-flagship")
+                win_drained = bool(win["gpus"] and win["gpus"][0].get("drained"))
+                fl_g1 = next((g for g in fl["gpus"] if g["index"] == 1), {})
+                flagship_rogue_drained = bool(fl_g1.get("drained"))
+                if win_drained and flagship_rogue_drained:
+                    break
+                time.sleep(0.03)
+
+            self.assertTrue(win_drained, "Direct scontrol drain must appear in store via periodic overlay refresh")
+            self.assertTrue(flagship_rogue_drained, "Fresh connected node rogue GPU must be auto-drained")
+        finally:
+            kernel.stop()
+            if kernel._bg_thread is not None:
+                self.assertFalse(kernel._bg_thread.is_alive())
 
 
 if __name__ == "__main__":

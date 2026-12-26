@@ -92,6 +92,26 @@ class TestRepoHygiene(unittest.TestCase):
                 self.assertIn(expected_placeholder, output)
                 self.assertIsNone(PRIVATE_IP_RE.search(output), f"Private IP leaked in help:\n{output}")
 
+    def test_private_local_notes_are_not_tracked_by_git(self):
+        if not (REPO / ".git").exists():
+            self.skipTest("Not running inside a Git checkout")
+        res = subprocess.run(
+            ["git", "ls-files", "--", "journal.md", "WORKLIST.md", ".local-notes"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        tracked = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        self.assertEqual(
+            tracked,
+            [],
+            f"Private local notes must NEVER be tracked by Git: {tracked}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,16 @@ _GRES_ITEM_RE = re.compile(
 
 _MAX_EXPANDED_HOSTS = 1024
 
+_UNAVAILABLE_NODE_STATES = frozenset({
+    "DOWN",
+    "DRAIN",
+    "DRAINING",
+    "DRAINED",
+    "FAIL",
+    "FAILING",
+    "NOT_RESPONDING",
+})
+
 
 def _split_top_level_commas(expr: str) -> list[str]:
     parts: list[str] = []
@@ -96,7 +106,7 @@ def _expand_single_host_pattern(pattern: str, limit: int = _MAX_EXPANDED_HOSTS) 
 
 
 def expand_slurm_hostlist(expr: str | None) -> list[str]:
-    """Expand Slurm compressed hostlist expressions (e.g. `node-[01-02,04],kss,z235`)."""
+    """Expand Slurm compressed hostlist expressions (e.g. `node-[01-02,04],node-a,node-b`)."""
     raw = str(expr or "").strip()
     if not raw or raw.lower() == "none assigned":
         return []
@@ -257,18 +267,37 @@ def _compute_available_gpu_types(
     gres_used_str: str | None = None,
     allocated_indices: Sequence[int] = (),
     drained_gpus: Sequence[Mapping[str, Any]] = (),
+    available_gpus: int | None = None,
 ) -> dict[str, int]:
-    """Compute per-GPU-type available counts (`total - union(allocated, drained)`)."""
+    """Compute per-GPU-type available counts (`total - union(allocated, drained)`).
+
+    Handles heterogeneous nodes where typeless jobs emit `generic` indices in `gres_used`
+    and conservatively clamps unindexed generic usage so `sum(available.values()) <= available_gpus`.
+    """
     if not gpu_types:
         return {}
 
     used_spec = parse_gres_spec(gres_used_str) if gres_used_str else {"total": 0, "byType": {}, "indices": []}
-    used_indices_by_type = _parse_gres_indices_by_type(gres_used_str) if gres_used_str else {}
+    raw_used_indices_by_type = _parse_gres_indices_by_type(gres_used_str) if gres_used_str else {}
 
-    if not any(used_indices_by_type.values()) and allocated_indices:
-        for idx in allocated_indices:
-            gtype = _gpu_type_for_index(gpu_types, int(idx))
-            used_indices_by_type.setdefault(gtype, set()).add(int(idx))
+    mapped_used_indices: dict[str, set[int]] = {k: set() for k in gpu_types}
+    for raw_type, idxs in raw_used_indices_by_type.items():
+        if raw_type in mapped_used_indices:
+            mapped_used_indices[raw_type].update(int(i) for i in idxs)
+        else:
+            for idx in idxs:
+                gtype = _gpu_type_for_index(gpu_types, int(idx))
+                if gtype in mapped_used_indices:
+                    mapped_used_indices[gtype].add(int(idx))
+
+    already_mapped = set().union(*mapped_used_indices.values()) if mapped_used_indices else set()
+    for idx in allocated_indices:
+        idx_int = int(idx)
+        if idx_int not in already_mapped:
+            gtype = _gpu_type_for_index(gpu_types, idx_int)
+            if gtype in mapped_used_indices:
+                mapped_used_indices[gtype].add(idx_int)
+                already_mapped.add(idx_int)
 
     drained_by_type: dict[str, set[int]] = {k: set() for k in gpu_types}
     for dg in drained_gpus:
@@ -282,7 +311,7 @@ def _compute_available_gpu_types(
         if raw_type in gpu_types:
             gtype = raw_type
         else:
-            matched = next((t for t, idxs in used_indices_by_type.items() if idx in idxs and t in gpu_types), None)
+            matched = next((t for t, idxs in mapped_used_indices.items() if idx in idxs and t in gpu_types), None)
             gtype = matched or _gpu_type_for_index(gpu_types, idx)
         if gtype in drained_by_type:
             drained_by_type[gtype].add(idx)
@@ -290,16 +319,33 @@ def _compute_available_gpu_types(
     available: dict[str, int] = {}
     for gtype, total_raw in gpu_types.items():
         total_cnt = max(0, int(total_raw))
-        alloc_idxs = used_indices_by_type.get(gtype, set())
+        alloc_idxs = mapped_used_indices.get(gtype, set())
         drain_idxs = drained_by_type.get(gtype, set())
         used_cnt = int(used_spec["byType"].get(gtype, 0))
-        if alloc_idxs:
-            unavail = len(alloc_idxs | drain_idxs)
-        elif used_cnt > 0:
-            unavail = min(total_cnt, used_cnt + len(drain_idxs))
-        else:
-            unavail = len(drain_idxs)
+        raw_indexed_cnt = len(raw_used_indices_by_type.get(gtype, set()))
+        unindexed_for_type = max(0, used_cnt - raw_indexed_cnt)
+        unavail = min(total_cnt, len(alloc_idxs | drain_idxs) + unindexed_for_type)
         available[gtype] = max(0, total_cnt - unavail)
+
+    # Account for untyped/unknown `gres_used` counts that had no `IDX:` specification
+    unindexed_unknown = 0
+    for raw_type, raw_cnt in (used_spec.get("byType") or {}).items():
+        if raw_type not in gpu_types:
+            unindexed_unknown += max(0, int(raw_cnt) - len(raw_used_indices_by_type.get(raw_type, set())))
+
+    excess = unindexed_unknown
+    if available_gpus is not None:
+        cap = max(0, int(available_gpus))
+        excess = max(excess, sum(available.values()) - cap)
+
+    while excess > 0:
+        candidates = [t for t, v in available.items() if v > 0]
+        if not candidates:
+            break
+        pick = max(candidates, key=lambda t: available[t])
+        available[pick] -= 1
+        excess -= 1
+
     return available
 
 
@@ -368,17 +414,28 @@ def parse_scontrol_nodes_json(payload: Mapping[str, Any]) -> list[dict[str, Any]
                     }
                 )
 
-        alloc_indices = set(gres_used["indices"])
-        unavailable_count = len(alloc_indices | drained_indices) if (alloc_indices or drained_indices) else gres_used["total"]
-        available_gpus = max(0, gres_total["total"] - unavailable_count)
-        available_gpu_types = _compute_available_gpu_types(
-            gres_total["byType"],
-            gres_used_str=raw.get("gres_used"),
-            allocated_indices=sorted(alloc_indices),
-            drained_gpus=drained_gpus,
-        )
-
         states = [str(s).upper() for s in (raw.get("state") or []) if str(s).strip()]
+        node_unavailable = any(s.rstrip("*+~#") in _UNAVAILABLE_NODE_STATES for s in states)
+
+        alloc_indices = set(gres_used["indices"])
+        unindexed_alloc = max(0, int(gres_used["total"]) - len(alloc_indices))
+        unavailable_count = min(
+            gres_total["total"],
+            len(alloc_indices | drained_indices) + unindexed_alloc,
+        )
+        if node_unavailable:
+            available_gpus = 0
+            available_gpu_types = {k: 0 for k in gres_total["byType"]}
+        else:
+            available_gpus = max(0, gres_total["total"] - unavailable_count)
+            available_gpu_types = _compute_available_gpu_types(
+                gres_total["byType"],
+                gres_used_str=raw.get("gres_used"),
+                allocated_indices=sorted(alloc_indices),
+                drained_gpus=drained_gpus,
+                available_gpus=available_gpus,
+            )
+
         features = [str(f) for f in (raw.get("features") or []) if str(f).strip()]
         active_features = [str(f) for f in (raw.get("active_features") or []) if str(f).strip()]
         partitions = [str(p) for p in (raw.get("partitions") or []) if str(p).strip()]
@@ -738,6 +795,7 @@ class SlurmSchedulerPlugin:
     def __init__(self, *, timeout_s: float = 15.0, runner: Any = None) -> None:
         self.timeout_s = max(1.0, float(timeout_s))
         self._runner = runner
+        self.last_history_warning: str | None = None
 
     def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
         if callable(self._runner):
@@ -805,14 +863,22 @@ class SlurmSchedulerPlugin:
         return parse_squeue_json(json.loads(res.stdout or "{}"))
 
     def job_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        self.last_history_warning = None
         if not self.is_available():
+            self.last_history_warning = "Slurm CLI is not available"
             return []
         if not callable(self._runner) and not shutil.which("sacct"):
+            self.last_history_warning = "sacct command is not installed"
             return []
-        res = self._run(["sacct", "--json"])
-        if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout or f"sacct exited {res.returncode}").strip())
-        jobs = parse_sacct_json(json.loads(res.stdout or "{}"))
+        try:
+            res = self._run(["sacct", "--json"])
+            if res.returncode != 0:
+                self.last_history_warning = (res.stderr or res.stdout or f"sacct exited {res.returncode}").strip()
+                return []
+            jobs = parse_sacct_json(json.loads(res.stdout or "{}"))
+        except Exception as exc:
+            self.last_history_warning = str(exc)
+            return []
         jobs.sort(key=lambda j: j.get("submitTime") or 0, reverse=True)
         return jobs[: max(1, int(limit))]
 
@@ -899,7 +965,8 @@ class MockSlurmSchedulerPlugin:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._next_job_id = 104
+        self._next_job_id = 105
+        self.last_history_warning: str | None = None
         now = int(time.time())
         self._nodes: dict[str, dict[str, Any]] = {
             "node-flagship": {
@@ -1078,17 +1145,51 @@ class MockSlurmSchedulerPlugin:
                 "cpus": 8,
                 "memoryMb": 32768,
                 "timeLimitMin": 180,
-                "gpuCount": 2,
+                "gpuCount": 1,
                 "gpuType": "rtx5090",
-                "allocatedGpuIndices": [0, 2],
+                "allocatedGpuIndices": [2],
                 "submitTime": now - 2400,
                 "eligibleTime": now - 2400,
                 "startTime": now - 2395,
                 "endTime": None,
                 "command": "python eval_fp8.py",
-                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx5090:2 --constraint=bf16&fp8",
+                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx5090:1 --constraint=bf16&fp8",
                 "workdir": "/srv/rexp/projects/fp8-eval",
                 "stdout": "/srv/rexp/runs/fp8/slurm-102.out",
+                "stderr": "",
+                "exitCode": None,
+            },
+            "104": {
+                "jobId": "104",
+                "name": "sft-eval-4090",
+                "user": "bob",
+                "account": "lab",
+                "partition": "zone-a",
+                "qos": "normal",
+                "state": "running",
+                "slurmStates": ["RUNNING"],
+                "stateReason": "",
+                "stateDescription": "",
+                "nodes": "node-flagship",
+                "requiredNodes": "",
+                "excludedNodes": "",
+                "batchHost": "node-flagship",
+                "features": "bf16&fp8",
+                "featureList": ["bf16", "fp8"],
+                "cpus": 8,
+                "memoryMb": 32768,
+                "timeLimitMin": 180,
+                "gpuCount": 1,
+                "gpuType": "rtx4090",
+                "allocatedGpuIndices": [0],
+                "submitTime": now - 2400,
+                "eligibleTime": now - 2400,
+                "startTime": now - 2395,
+                "endTime": None,
+                "command": "python eval_4090.py",
+                "submitLine": "sbatch --partition=zone-a --gres=gpu:rtx4090:1 --constraint=bf16&fp8",
+                "workdir": "/srv/rexp/projects/sft-eval",
+                "stdout": "/srv/rexp/runs/sft/slurm-104.out",
                 "stderr": "",
                 "exitCode": None,
             },
@@ -1304,6 +1405,9 @@ class MockSlurmSchedulerPlugin:
             n = self._nodes.get(node)
             if n is None:
                 raise KeyError(f"Slurm node not found: {node}")
+            gpus_total = int(n.get("gpusTotal") or 0)
+            if not (0 <= gpu_index < gpus_total):
+                raise ValueError(f"GPU index {gpu_index} out of range for {node} (gpusTotal={gpus_total})")
             drained = [d for d in n["drainedGpus"] if int(d["index"]) != gpu_index]
             gpu_type = _gpu_type_for_index(n["gpuTypes"], gpu_index)
             drained.append(
@@ -1318,14 +1422,15 @@ class MockSlurmSchedulerPlugin:
             n["drainedGpus"] = drained
             if "DEGRADED" not in n["state"]:
                 n["state"].append("DEGRADED")
+            unavail = len(set(n["allocatedGpuIndices"]) | {int(d["index"]) for d in drained})
+            n["availableGpus"] = max(0, n["gpusTotal"] - unavail)
             n["availableGpuTypes"] = _compute_available_gpu_types(
                 n["gpuTypes"],
                 gres_used_str=n.get("gresUsed"),
                 allocated_indices=n.get("allocatedGpuIndices") or [],
                 drained_gpus=drained,
+                available_gpus=n["availableGpus"],
             )
-            unavail = len(set(n["allocatedGpuIndices"]) | {int(d["index"]) for d in drained})
-            n["availableGpus"] = max(0, n["gpusTotal"] - unavail)
             return ok_envelope(
                 message=f"Drained GPU {gpu_index} on {node}",
                 details={"node": node, "gpuIndex": gpu_index, "reason": reason, "argv": argv},
@@ -1337,17 +1442,21 @@ class MockSlurmSchedulerPlugin:
             n = self._nodes.get(node)
             if n is None:
                 raise KeyError(f"Slurm node not found: {node}")
+            gpus_total = int(n.get("gpusTotal") or 0)
+            if not (0 <= gpu_index < gpus_total):
+                raise ValueError(f"GPU index {gpu_index} out of range for {node} (gpusTotal={gpus_total})")
             n["drainedGpus"] = [d for d in n["drainedGpus"] if int(d["index"]) != gpu_index]
             if not n["drainedGpus"] and "DEGRADED" in n["state"]:
                 n["state"].remove("DEGRADED")
+            unavail = len(set(n["allocatedGpuIndices"]) | {int(d["index"]) for d in n["drainedGpus"]})
+            n["availableGpus"] = max(0, n["gpusTotal"] - unavail)
             n["availableGpuTypes"] = _compute_available_gpu_types(
                 n["gpuTypes"],
                 gres_used_str=n.get("gresUsed"),
                 allocated_indices=n.get("allocatedGpuIndices") or [],
                 drained_gpus=n["drainedGpus"],
+                available_gpus=n["availableGpus"],
             )
-            unavail = len(set(n["allocatedGpuIndices"]) | {int(d["index"]) for d in n["drainedGpus"]})
-            n["availableGpus"] = max(0, n["gpusTotal"] - unavail)
             return ok_envelope(
                 message=f"Resumed GPU {gpu_index} on {node}",
                 details={"node": node, "gpuIndex": gpu_index, "argv": argv},

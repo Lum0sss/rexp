@@ -47,6 +47,9 @@ class TestMockFleetDrainSync(unittest.TestCase):
         self.assertIsNone(fault["slurmIndex"])
         self.assertFalse(fault["drained"])
         self.assertIsNone(fault["idleSince"], "a fault-masked GPU must never be reported idle")
+        # node-flagship: GPU 0 (4090) -> job 104, GPU 2 (5090) -> job 102 (matches MockSlurmSchedulerPlugin)
+        self.assertEqual(_gpu(snap, "node-flagship", 0)["owner"]["jobId"], "104")
+        self.assertEqual(_gpu(snap, "node-flagship", 2)["owner"]["jobId"], "102")
 
     def test_manual_drain_survives_mock_ticks_and_resume_clears_it(self):
         res = self._post(

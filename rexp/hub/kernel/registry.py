@@ -62,7 +62,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
         "modules": {
             "monitor": {"enabled": True, "idleUtilThreshold": 5, "idleMemMiBThreshold": 500, "stallThresholdMinutes": 30},
             "health": {"enabled": True},
-            "jobs": {"enabled": True},
+            "jobs": {"enabled": True, "drainGuardIntervalSec": 30},
             "nodes-admin": {"enabled": True},
             "cloud": {"enabled": True},
             "ai-mcp": {"enabled": True},
@@ -105,21 +105,18 @@ class PluginRegistry:
     ) -> None:
         self._lock = threading.RLock()
         self.config_path = resolve_plugins_config_path(config_path)
-        self._explicit_path = config_path is not None
+        self._explicit_path = config_path is not None or bool(os.environ.get("REXP_PLUGINS_CONFIG", "").strip())
         self._inline_overrides = copy.deepcopy(dict(inline_overrides)) if inline_overrides else {}
         self._runtime_patches: dict[str, Any] = {}
         self.entry_point_group = entry_point_group
         self._manifest: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
         self._errors: list[dict[str, Any]] = []
         self._loaded_from_file: bool = False
-        self.reload()
+        self._has_valid_manifest: bool = False
+        self.load()
 
-    def reload(self) -> dict[str, Any]:
-        """Reread user YAML manifest (if present) and merge onto built-in defaults.
-
-        Disk reloads supersede transient runtime patches so editing `plugins.yaml`
-        on disk takes effect cleanly on hot-reload.
-        """
+    def _apply_load(self, *, is_reload: bool) -> dict[str, Any]:
+        """Parse and validate manifest with fail-closed startup & non-downgrading hot-reload."""
         with self._lock:
             merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
             errors: list[dict[str, Any]] = []
@@ -139,7 +136,7 @@ class PluginRegistry:
                         })
                     else:
                         schema_ver = parsed.get("schemaVersion", 1)
-                        if schema_ver != 1:
+                        if isinstance(schema_ver, bool) or schema_ver != 1:
                             errors.append({
                                 "code": "UNSUPPORTED_SCHEMA_VERSION",
                                 "path": str(self.config_path),
@@ -147,11 +144,25 @@ class PluginRegistry:
                             })
                         else:
                             plugins_sec = parsed.get("plugins")
+                            auth_sec = parsed.get("auth")
+                            monitoring_sec = parsed.get("monitoring")
                             if plugins_sec is not None and not isinstance(plugins_sec, Mapping):
                                 errors.append({
                                     "code": "INVALID_PLUGINS_SECTION",
                                     "path": str(self.config_path),
                                     "message": "`plugins` section must be a mapping",
+                                })
+                            elif auth_sec is not None and not isinstance(auth_sec, Mapping):
+                                errors.append({
+                                    "code": "INVALID_AUTH_SECTION",
+                                    "path": str(self.config_path),
+                                    "message": "`auth` section must be a mapping",
+                                })
+                            elif monitoring_sec is not None and not isinstance(monitoring_sec, Mapping):
+                                errors.append({
+                                    "code": "INVALID_MONITORING_SECTION",
+                                    "path": str(self.config_path),
+                                    "message": "`monitoring` section must be a mapping",
                                 })
                             else:
                                 merged = _deep_merge(merged, parsed)
@@ -163,7 +174,28 @@ class PluginRegistry:
                         "message": str(exc),
                     })
             elif self._explicit_path:
-                pass
+                errors.append({
+                    "code": "MANIFEST_NOT_FOUND",
+                    "path": str(self.config_path),
+                    "message": f"Explicit plugin manifest file not found: {self.config_path}",
+                })
+
+            if errors:
+                # Hot-reload failure preserves last known valid manifest (never downgrades auth to `none`)
+                if is_reload and self._has_valid_manifest:
+                    self._errors = errors
+                    return self.status()
+                # Startup failure or missing explicit manifest enters strict fail-closed auth strategy
+                if self._inline_overrides:
+                    merged = _deep_merge(merged, self._inline_overrides)
+                auth_map = dict(merged.get("auth")) if isinstance(merged.get("auth"), Mapping) else {}
+                auth_map["strategy"] = "__invalid_manifest__"
+                merged["auth"] = auth_map
+                self._manifest = merged
+                self._errors = errors
+                self._loaded_from_file = False
+                self._has_valid_manifest = False
+                return self.status()
 
             if self._inline_overrides:
                 merged = _deep_merge(merged, self._inline_overrides)
@@ -173,9 +205,18 @@ class PluginRegistry:
                 merged = _deep_merge(merged, self._runtime_patches)
 
             self._manifest = merged
-            self._errors = errors
+            self._errors = []
             self._loaded_from_file = loaded_file
+            self._has_valid_manifest = True
             return self.status()
+
+    def load(self) -> dict[str, Any]:
+        """Initial startup load of user YAML manifest (fail-closed on error or missing explicit path)."""
+        return self._apply_load(is_reload=False)
+
+    def reload(self) -> dict[str, Any]:
+        """Reread user YAML manifest on demand without downgrading a previously valid manifest."""
+        return self._apply_load(is_reload=True)
 
     def get_manifest(self) -> dict[str, Any]:
         with self._lock:

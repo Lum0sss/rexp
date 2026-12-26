@@ -11,6 +11,7 @@ Safety invariants:
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import compute_physical_to_slurm_index
@@ -218,36 +219,88 @@ class SingleGpuDrainGuard:
 
         return {"node": node_name, "actions": actions, "skipped": skipped, "gpuOwners": gpu_owners}
 
-    def reconcile_all(self, store: Any) -> dict[str, Any]:
-        """Run one reconciliation sweep across all nodes in TelemetryStore."""
+    def reconcile_all(
+        self,
+        store: Any,
+        *,
+        require_fresh: bool = True,
+        max_stale_ms: int = 30_000,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Run one reconciliation sweep across all nodes in TelemetryStore.
+
+        When `require_fresh=True` (default), nodes whose `gpu` telemetry channel is not
+        `connected` or whose `updatedAt` is older than `max_stale_ms` are skipped so stale
+        or standby readings NEVER falsely auto-resume a drained GPU.
+        """
         if not self.scheduler or not self.scheduler.is_available():
             return {"ok": False, "reason": "scheduler_unavailable", "results": []}
         slurm_nodes = self.scheduler.list_nodes()
         slurm_jobs = self.scheduler.list_jobs()
         results: list[dict[str, Any]] = []
-        snapshot = store.build_snapshot()
+        snapshot = store.build_snapshot(now_ms=now_ms)
+        snap_ts = int(now_ms if now_ms is not None else (snapshot.get("ts") or int(time.time() * 1000)))
+        stale_limit = max(0, int(max_stale_ms))
+
         for node in snapshot.get("nodes") or []:
             slurm_name = str(node.get("slurmNode") or node["id"])
-            if hasattr(store, "get_node_gpu_mapping"):
-                mapping = store.get_node_gpu_mapping(node["id"])
-                if mapping.get("excludedGpus"):
-                    self.hardware_fault_gpus.setdefault(slurm_name, set()).update(mapping["excludedGpus"])
-                if mapping.get("physicalToSlurm") and slurm_name not in self.physical_to_slurm_index:
-                    self.physical_to_slurm_index[slurm_name] = dict(mapping["physicalToSlurm"])
-            res = self.reconcile_node(
-                slurm_name,
-                gpus=node.get("gpus") or [],
-                slurm_nodes=slurm_nodes,
-                slurm_jobs=slurm_jobs,
-            )
-            matched_snode = next((sn for sn in slurm_nodes if sn.get("name") == slurm_name), None)
-            if matched_snode:
-                store.update_slurm_node_state(
-                    node["id"],
-                    slurm_state=matched_snode.get("state") or [],
-                    features=matched_snode.get("features") or [],
-                    drained_gpus=matched_snode.get("drainedGpus") or [],
-                    gpu_owners=res["gpuOwners"],
+            try:
+                if require_fresh:
+                    gpu_ch = (node.get("channels") or {}).get("gpu") or {}
+                    gpu_state = str(gpu_ch.get("state") or "").strip().lower()
+                    updated_at = int(node.get("updatedAt") or 0)
+                    age_ms = snap_ts - updated_at
+                    if gpu_state != "connected":
+                        results.append(
+                            {
+                                "node": slurm_name,
+                                "actions": [],
+                                "skipped": [{"reason": f"channel_not_connected:{gpu_state or 'missing'}"}],
+                                "gpuOwners": {},
+                            }
+                        )
+                        continue
+                    if updated_at <= 0 or age_ms > stale_limit:
+                        results.append(
+                            {
+                                "node": slurm_name,
+                                "actions": [],
+                                "skipped": [{"reason": f"stale_telemetry:age_ms={age_ms}"}],
+                                "gpuOwners": {},
+                            }
+                        )
+                        continue
+
+                if hasattr(store, "get_node_gpu_mapping"):
+                    mapping = store.get_node_gpu_mapping(node["id"])
+                    if mapping.get("excludedGpus"):
+                        self.hardware_fault_gpus.setdefault(slurm_name, set()).update(mapping["excludedGpus"])
+                    if mapping.get("physicalToSlurm") and slurm_name not in self.physical_to_slurm_index:
+                        self.physical_to_slurm_index[slurm_name] = dict(mapping["physicalToSlurm"])
+                res = self.reconcile_node(
+                    slurm_name,
+                    gpus=node.get("gpus") or [],
+                    slurm_nodes=slurm_nodes,
+                    slurm_jobs=slurm_jobs,
                 )
-            results.append(res)
+                matched_snode = next((sn for sn in slurm_nodes if sn.get("name") == slurm_name), None)
+                if matched_snode:
+                    store.update_slurm_node_state(
+                        node["id"],
+                        slurm_state=matched_snode.get("state") or [],
+                        features=matched_snode.get("features") or [],
+                        drained_gpus=matched_snode.get("drainedGpus") or [],
+                        gpu_owners=res["gpuOwners"],
+                    )
+                results.append(res)
+            except Exception as exc:
+                results.append(
+                    {
+                        "node": slurm_name,
+                        "actions": [],
+                        "skipped": [],
+                        "gpuOwners": {},
+                        "error": str(exc),
+                    }
+                )
         return {"ok": True, "results": results}

@@ -93,14 +93,20 @@ class TestHubKernel(unittest.TestCase):
         self.assertEqual(map_slurm_state(["OUT_OF_MEMORY"]), "failed")
         self.assertEqual(map_slurm_state(["WEIRD_UNKNOWN"]), "orphaned")
 
-    def test_declarative_registry_override_disable_reload_and_error_isolation(self):
+    def test_declarative_registry_override_disable_reload_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "plugins.yaml"
             cfg_path.write_text(
                 "schemaVersion: 1\n"
                 "monitoring:\n"
                 "  mode: always\n"
+                "auth:\n"
+                "  strategy: forward-auth\n"
                 "plugins:\n"
+                "  auth:\n"
+                "    forward-auth:\n"
+                "      enabled: true\n"
+                "      trustProxyHeaders: true\n"
                 "  providers:\n"
                 "    mock:\n"
                 "      enabled: true\n"
@@ -114,19 +120,59 @@ class TestHubKernel(unittest.TestCase):
             self.assertTrue(reg.is_enabled("providers", "mock"))
             self.assertFalse(reg.is_enabled("providers", "autodl"))
             self.assertEqual(reg.get_manifest()["monitoring"]["mode"], "always")
+            self.assertEqual(reg.get_manifest()["auth"]["strategy"], "forward-auth")
 
-            # Corrupt YAML or wrong schemaVersion must NOT crash core; records structured error & falls back cleanly
+            # Hot-reload with wrong schemaVersion MUST preserve last valid manifest (NEVER downgrade auth to `none`!)
             cfg_path.write_text("schemaVersion: 99\nplugins: {}\n", encoding="utf-8")
             st = reg.reload()
             self.assertFalse(st["valid"])
             self.assertEqual(st["errors"][0]["code"], "UNSUPPORTED_SCHEMA_VERSION")
-            # Default manifest stays usable
-            self.assertTrue(reg.is_enabled("auth", "none"))
+            self.assertEqual(reg.get_manifest()["auth"]["strategy"], "forward-auth")
+            self.assertEqual(reg.get_manifest()["monitoring"]["mode"], "always")
+            self.assertFalse(reg.is_enabled("providers", "autodl"))
 
+            # Hot-reload with corrupt YAML also preserves last valid manifest
             cfg_path.write_text("plugins: [not: valid: yaml\n", encoding="utf-8")
             st2 = reg.reload()
             self.assertFalse(st2["valid"])
             self.assertEqual(st2["errors"][0]["code"], "MANIFEST_PARSE_ERROR")
+            self.assertEqual(reg.get_manifest()["auth"]["strategy"], "forward-auth")
+
+            # Startup load with missing explicit path -> Fail-Closed (`__invalid_manifest__` -> 401!)
+            missing_reg = PluginRegistry(config_path=Path(tmp) / "does-not-exist.yaml")
+            self.assertFalse(missing_reg.status()["valid"])
+            self.assertEqual(missing_reg.status()["errors"][0]["code"], "MANIFEST_NOT_FOUND")
+            self.assertEqual(missing_reg.get_manifest()["auth"]["strategy"], "__invalid_manifest__")
+
+            bus_m = EventBus()
+            store_m = TelemetryStore(sqlite_path=":memory:", event_bus=bus_m)
+            self.addCleanup(store_m.close)
+            host_m = PluginHost(registry=missing_reg, event_bus=bus_m, store=store_m, ssh_runner=SshRunner())
+            host_m.register_auth(NoneAuthPlugin())
+            host_m.register_auth(ForwardAuthPlugin(trust_proxy_headers=True))
+            host_m.start_all()
+            self.assertIsNone(host_m.authenticate({}))
+            self.assertIsNotNone(host_m.get_plugin_statuses()["authFailClosed"])
+
+            # Startup load with corrupt YAML -> Fail-Closed (`__invalid_manifest__` -> 401!)
+            bad_startup = Path(tmp) / "bad_startup.yaml"
+            bad_startup.write_text("plugins: [broken\n", encoding="utf-8")
+            bad_reg = PluginRegistry(config_path=bad_startup)
+            self.assertFalse(bad_reg.status()["valid"])
+            self.assertEqual(bad_reg.get_manifest()["auth"]["strategy"], "__invalid_manifest__")
+            bus_b = EventBus()
+            store_b = TelemetryStore(sqlite_path=":memory:", event_bus=bus_b)
+            self.addCleanup(store_b.close)
+            host_b = PluginHost(registry=bad_reg, event_bus=bus_b, store=store_b, ssh_runner=SshRunner())
+            host_b.register_auth(NoneAuthPlugin())
+            host_b.start_all()
+            self.assertIsNone(host_b.authenticate({}))
+
+            # Fixing the bad startup manifest and calling reload_manifest() recovers cleanly
+            bad_startup.write_text("schemaVersion: 1\nauth:\n  strategy: none\n", encoding="utf-8")
+            rec_st = host_b.reload_manifest()
+            self.assertTrue(rec_st["valid"])
+            self.assertIsNotNone(host_b.authenticate({}))
 
     def test_entry_points_external_plugin_discovery_and_fault_isolation(self):
         class _ExtModule:
@@ -157,7 +203,9 @@ class TestHubKernel(unittest.TestCase):
                 ]
 
         with tempfile.TemporaryDirectory() as tmp:
-            reg = PluginRegistry(config_path=Path(tmp) / "missing.yaml")
+            cfg = Path(tmp) / "plugins.yaml"
+            cfg.write_text("schemaVersion: 1\n", encoding="utf-8")
+            reg = PluginRegistry(config_path=cfg)
             bus = EventBus()
             store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
             self.addCleanup(store.close)
@@ -224,7 +272,9 @@ class TestHubKernel(unittest.TestCase):
 
     def test_on_demand_controller_zero_viewers_standby_and_collector_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
-            reg = PluginRegistry(config_path=Path(tmp) / "missing.yaml")
+            cfg = Path(tmp) / "plugins.yaml"
+            cfg.write_text("schemaVersion: 1\n", encoding="utf-8")
+            reg = PluginRegistry(config_path=cfg)
             bus = EventBus()
             store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
             self.addCleanup(store.close)
@@ -401,6 +451,8 @@ class TestHubKernel(unittest.TestCase):
         argv = runner.build_ssh_argv({"alias": "gpu-box"}, "nvidia-smi")
         self.assertIn("--", argv)
         self.assertEqual(argv[argv.index("--") + 1], "gpu-box")
+        self.assertIn("ControlMaster=no", argv)
+        self.assertIn("ControlPath=none", argv)
 
         for bad_target in (
             {"alias": "-oProxyCommand=evil"},

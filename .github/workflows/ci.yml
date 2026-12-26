@@ -125,7 +125,8 @@ jobs:
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
-      contains(inputs.jobs, 'ui-smoke')
+      contains(inputs.jobs, 'ui-smoke') ||
+      contains(inputs.jobs, 'package')
     needs: [frontend-build]
     runs-on: ubuntu-24.04
     steps:
@@ -197,14 +198,21 @@ jobs:
           REXP_WEB_DIST="$PWD/web/dist" .venv/bin/python -m rexp hub serve --host 127.0.0.1 --port 3800 --mock --monitoring-mode always > /tmp/hub.log 2>&1 &
           HUB_PID=$!
           trap "kill $HUB_PID 2>/dev/null || true" EXIT
+          READY=0
           for i in $(seq 1 60); do
-            curl -fsS http://127.0.0.1:3800/api/healthz >/dev/null 2>&1 && break
+            if curl -fsS http://127.0.0.1:3800/api/healthz >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:3800/api/healthz
+          if [ "$READY" -ne 1 ] || ! curl -fsS http://127.0.0.1:3800/api/healthz; then
+            echo "::group::Hub log (healthz failed)"; tail -n 120 /tmp/hub.log || true; echo "::endgroup::"
+            exit 1
+          fi
           echo
           if ! NODE_PATH=/tmp/pw-runner/node_modules SHOT_DIR=/tmp/shots node tools/ui_smoke.cjs; then
-            echo "::group::Hub log"; tail -n 120 /tmp/hub.log; echo "::endgroup::"
+            echo "::group::Hub log"; tail -n 120 /tmp/hub.log || true; echo "::endgroup::"
             exit 1
           fi
 
@@ -223,7 +231,7 @@ jobs:
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'package')
-    needs: [python-tests, frontend-build]
+    needs: [python-tests, frontend-build, ui-smoke]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -300,7 +300,7 @@ class TestSlurmBackend(unittest.TestCase):
 
         # Injection attempts MUST be rejected
         bad_payloads = [
-            {"name": "ok", "command": "echo hi", "nodelist": ["kss;rm -rf /"]},
+            {"name": "ok", "command": "echo hi", "nodelist": ["node-a;rm -rf /"]},
             {"name": "ok", "command": "echo hi", "partition": "--evil"},
             {"name": "ok", "command": "echo hi", "gpu_type": "4080s$(id)", "gpu_count": 1},
             {"name": "ok", "command": "echo hi", "features": ["bf16|id"]},
@@ -365,7 +365,7 @@ class TestSlurmBackend(unittest.TestCase):
                 command="python run.py",
                 gpu_count=1,
                 features=["bf16", "fp8"],
-                exclude_nodes=["node-kss"],
+                exclude_nodes=["node-win-b"],
             )
         )
         self.assertTrue(res["ok"])
@@ -373,10 +373,101 @@ class TestSlurmBackend(unittest.TestCase):
         cancel = ms.cancel_job(res["jobId"])
         self.assertEqual(cancel["state"], "cancelled")
 
+        # Out-of-bounds GPU index raises ValueError (converted to HTTP 400 by jobs module)
+        with self.assertRaises(ValueError):
+            ms.drain_gpu("node-win-b", 5, "manual_exclude:oob")
+        with self.assertRaises(ValueError):
+            ms.resume_gpu("node-win-b", 5)
+
+        # Job 102 (fp8-eval-5090) binds actual RTX 5090 index [2]; Job 104 (sft-eval-4090) binds RTX 4090 index [0]
+        jobs_by_id = {j["jobId"]: j for j in ms.list_jobs()}
+        self.assertEqual(jobs_by_id["102"]["gpuType"], "rtx5090")
+        self.assertEqual(jobs_by_id["102"]["allocatedGpuIndices"], [2])
+        self.assertEqual(jobs_by_id["104"]["gpuType"], "rtx4090")
+        self.assertEqual(jobs_by_id["104"]["allocatedGpuIndices"], [0])
+
+    def test_heterogeneous_generic_gres_used_unindexed_drain_whole_node_down_and_sacct_degradation(self):
+        # 1. Typeless job `gpu:1(IDX:2)` on heterogeneous 2x4090 + 2x5090 maps IDX:2 -> rtx5090!
+        nodes_generic_idx = parse_scontrol_nodes_json(
+            {
+                "nodes": [
+                    {
+                        "name": "node-het-a",
+                        "state": ["MIXED"],
+                        "partitions": ["zone-a"],
+                        "gres": "gpu:rtx4090:2(S:0),gpu:rtx5090:2(S:1)",
+                        "gres_used": "gpu:1(IDX:2)",
+                        "drained_tres": [],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(nodes_generic_idx[0]["availableGpus"], 3)
+        self.assertEqual(nodes_generic_idx[0]["availableGpuTypes"], {"rtx4090": 2, "rtx5090": 1})
+
+        # 2. Unindexed generic `gres_used` + drained_tres: MUST NOT drop `gres_used["total"]`,
+        #    and `sum(availableGpuTypes.values()) <= availableGpus`!
+        nodes_unindexed = parse_scontrol_nodes_json(
+            {
+                "nodes": [
+                    {
+                        "name": "node-het-b",
+                        "state": ["MIXED", "DEGRADED"],
+                        "partitions": ["zone-a"],
+                        "gres": "gpu:rtx4090:2(S:0),gpu:rtx5090:2(S:1)",
+                        "gres_used": "gpu:2",
+                        "drained_tres": [{"index": "0", "reason": "manual_exclude:m", "tres_name": "gres/gpu:rtx4090", "uuid": ""}],
+                    }
+                ]
+            }
+        )
+        # 4 total - (1 drained + 2 unindexed alloc) = 1 available
+        self.assertEqual(nodes_unindexed[0]["availableGpus"], 1)
+        self.assertLessEqual(sum(nodes_unindexed[0]["availableGpuTypes"].values()), 1)
+
+        # 3. Whole-node DOWN/DRAIN/DRAINING/DRAINED/FAIL/FAILING/NOT_RESPONDING -> 0 available GPUs & types
+        for bad_state in ("DOWN", "DRAIN", "DRAINING", "DRAINED", "FAIL", "FAILING", "NOT_RESPONDING"):
+            with self.subTest(bad_state=bad_state):
+                parsed = parse_scontrol_nodes_json(
+                    {
+                        "nodes": [
+                            {
+                                "name": "node-down",
+                                "state": ["IDLE", bad_state],
+                                "partitions": ["zone-a"],
+                                "gres": "gpu:rtx4090:2(S:0),gpu:rtx5090:2(S:1)",
+                                "gres_used": "gpu:0",
+                                "drained_tres": [],
+                            }
+                        ]
+                    }
+                )
+                self.assertEqual(parsed[0]["availableGpus"], 0)
+                self.assertEqual(parsed[0]["availableGpuTypes"], {"rtx4090": 0, "rtx5090": 0})
+
+        # 4. sacct non-zero exit or timeout degrades gracefully to [] + warning (no crash)
+        def _sacct_fail(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "sacct":
+                return subprocess.CompletedProcess(argv, 1, "", "Slurm accounting storage is disabled")
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+        sched_fail = SlurmSchedulerPlugin(runner=_sacct_fail)
+        self.assertEqual(sched_fail.job_history(), [])
+        self.assertIn("accounting storage is disabled", sched_fail.last_history_warning or "")
+
+        def _sacct_timeout(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "sacct":
+                raise subprocess.TimeoutExpired(argv, 15.0)
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+        sched_to = SlurmSchedulerPlugin(runner=_sacct_timeout)
+        self.assertEqual(sched_to.job_history(), [])
+        self.assertIsNotNone(sched_to.last_history_warning)
+
     def test_expand_slurm_hostlist_multinode_gres_detail_and_json_report(self):
         self.assertEqual(
-            expand_slurm_hostlist("node-[01-02,04],kss,z235"),
-            ["node-01", "node-02", "node-04", "kss", "z235"],
+            expand_slurm_hostlist("node-[01-02,04],node-a,node-b"),
+            ["node-01", "node-02", "node-04", "node-a", "node-b"],
         )
         self.assertEqual(expand_slurm_hostlist("gpu[1-3]"), ["gpu1", "gpu2", "gpu3"])
         self.assertEqual(expand_slurm_hostlist("None assigned"), [])

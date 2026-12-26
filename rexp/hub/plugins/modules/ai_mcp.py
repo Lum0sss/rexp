@@ -32,7 +32,13 @@ JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 
 _MAX_SESSIONS = 1024
+_SESSION_TTL_S = 3600.0
+_MAX_BATCH_SIZE = 64
 _ALLOWED_CLOUD_PROVIDERS = ("autodl", "scnet", "mornai")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 _SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
 _HOSTNAME_HOST_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[A-Za-z0-9])(?::(\d{1,5}))?$")
@@ -610,14 +616,22 @@ class AiMcpModulePlugin:
     version = "0.2.0"
     description = "原生 Streamable HTTP MCP (2025-03-26) 服务端、动态集群 SKILL.md 与 AI 客户端接入配置。"
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_ttl_s: float = _SESSION_TTL_S) -> None:
         self._sessions_lock = threading.Lock()
         self._sessions: dict[str, float] = {}
+        self._session_ttl_s = max(1.0, float(session_ttl_s))
+
+    def _purge_expired_sessions_locked(self, now: float) -> None:
+        cutoff = now - self._session_ttl_s
+        expired = [sid for sid, ts in self._sessions.items() if ts < cutoff]
+        for sid in expired:
+            self._sessions.pop(sid, None)
 
     def _create_session(self) -> str:
         sid = uuid.uuid4().hex
         now = time.time()
         with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
             if len(self._sessions) >= _MAX_SESSIONS:
                 oldest = min(self._sessions.items(), key=lambda kv: kv[1])[0]
                 self._sessions.pop(oldest, None)
@@ -630,9 +644,11 @@ class AiMcpModulePlugin:
         clean = str(sid).strip()
         if not clean:
             return None
+        now = time.time()
         with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
             if clean in self._sessions:
-                self._sessions[clean] = time.time()
+                self._sessions[clean] = now
                 return clean
         return None
 
@@ -642,7 +658,9 @@ class AiMcpModulePlugin:
         clean = str(sid).strip()
         if not clean:
             return False
+        now = time.time()
         with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
             return self._sessions.pop(clean, None) is not None
 
     def register_routes(self, router: Any, ctx: Any) -> None:
@@ -900,8 +918,8 @@ class AiMcpModulePlugin:
                         body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, "Empty JSON-RPC request body"),
                     )
                 try:
-                    parsed = json.loads(raw_body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                except (UnicodeDecodeError, ValueError) as exc:
                     return HttpResponse(
                         status=400,
                         body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}"),
@@ -909,16 +927,43 @@ class AiMcpModulePlugin:
             else:
                 parsed = req.get("body")
 
-            incoming_sid = req["headers"].get("mcp-session-id")
-            active_sid = self._touch_session(incoming_sid)
-            user = req.get("user")
-
             if isinstance(parsed, list):
                 if not parsed:
                     return HttpResponse(
                         status=400,
                         body=_jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "Empty JSON-RPC batch"),
                     )
+                if len(parsed) > _MAX_BATCH_SIZE:
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(
+                            None,
+                            JSONRPC_INVALID_REQUEST,
+                            f"JSON-RPC batch size exceeds maximum ({_MAX_BATCH_SIZE})",
+                        ),
+                    )
+
+            incoming_sid = str(req["headers"].get("mcp-session-id") or "").strip()
+            is_initialize = (
+                isinstance(parsed, dict) and parsed.get("method") == "initialize"
+            ) or (
+                isinstance(parsed, list)
+                and len(parsed) > 0
+                and all(isinstance(item, dict) and item.get("method") == "initialize" for item in parsed)
+            )
+            active_sid = self._touch_session(incoming_sid)
+            if incoming_sid and not is_initialize and active_sid is None:
+                return HttpResponse(
+                    status=404,
+                    body=err_envelope(
+                        "SESSION_NOT_FOUND",
+                        "Unknown or expired Mcp-Session-Id",
+                        status=404,
+                    ),
+                )
+            user = req.get("user")
+
+            if isinstance(parsed, list):
                 responses: list[dict[str, Any]] = []
                 issued_sid: str | None = None
                 for item in parsed:
@@ -956,13 +1001,22 @@ class AiMcpModulePlugin:
             )
 
         def mcp_delete(req: dict[str, Any]) -> HttpResponse:
-            self._delete_session(req["headers"].get("mcp-session-id"))
+            incoming_sid = str(req["headers"].get("mcp-session-id") or "").strip()
+            if incoming_sid and not self._delete_session(incoming_sid):
+                return HttpResponse(
+                    status=404,
+                    body=err_envelope(
+                        "SESSION_NOT_FOUND",
+                        "Unknown or expired Mcp-Session-Id",
+                        status=404,
+                    ),
+                )
             return HttpResponse(status=204, body=b"")
 
         def get_ai_skill(req: dict[str, Any]) -> HttpResponse | dict[str, Any]:
             try:
                 caps = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=req.get("user"))
-            except RouteError:
+            except Exception:
                 caps = {
                     "available": False,
                     "partitions": [],

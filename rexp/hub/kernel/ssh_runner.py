@@ -108,6 +108,8 @@ class SshRunner:
         args = [
             self.binary,
             "-o", "BatchMode=yes",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
             "-o", "StrictHostKeyChecking=accept-new",
             "-o", f"ConnectTimeout={self.connect_timeout_s}",
             "-o", f"ServerAliveInterval={self.server_alive_interval_s}",

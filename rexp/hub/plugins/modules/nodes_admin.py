@@ -9,44 +9,7 @@ from rexp.hub.kernel.ssh_runner import validate_ssh_token
 
 _HOST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
-CLOUD_PROVIDER_BLUEPRINTS = [
-    {
-        "id": "autodl",
-        "name": "AutoDL (Pro & Standard)",
-        "description": "云端弹性实例、余额/账单、开关机/无卡开机与释放。",
-        "plannedCapabilities": {
-            "listInstances": True,
-            "market": True,
-            "billing": True,
-            "power": True,
-            "release": True,
-            "nonGpu": True,
-        },
-    },
-    {
-        "id": "scnet",
-        "name": "SCNet (国家超算互联网 DCU/HPC)",
-        "description": "国家超算互联网 AK/SK Notebook 实例查询与启停释放。",
-        "plannedCapabilities": {
-            "listInstances": True,
-            "market": True,
-            "power": True,
-            "release": True,
-        },
-    },
-    {
-        "id": "mornai",
-        "name": "MornAI (晨涧云)",
-        "description": "按小时/按天双口径云实例列表、钱包与开关机。",
-        "plannedCapabilities": {
-            "listInstances": True,
-            "market": True,
-            "billing": True,
-            "power": True,
-            "release": True,
-        },
-    },
-]
+CLOUD_PROVIDER_BLUEPRINTS: list[dict[str, Any]] = []
 
 
 def _require_admin(req: dict[str, Any]) -> None:

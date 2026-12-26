@@ -63,6 +63,27 @@ class TestHubStaticWeb(unittest.TestCase):
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(data["status"], "ok")
 
+    def test_blocks_null_byte_backslash_and_windows_drive_paths(self):
+        import http.client
+
+        with mock.patch.dict(os.environ, {"REXP_WEB_DIST": str(self.web_dist)}):
+            for bad_path in (
+                "/%00index.html",
+                "/assets/app%00.js",
+                "/assets%5capp.js",
+                "/C:/Windows/win.ini",
+                "/%2fserver/share/file.txt",
+            ):
+                with self.subTest(bad_path=bad_path):
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                    try:
+                        conn.request("GET", bad_path)
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 400)
+                    finally:
+                        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

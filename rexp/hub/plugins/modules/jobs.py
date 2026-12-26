@@ -96,6 +96,37 @@ def _sync_slurm_overlay(ctx: Any) -> None:
             pass
 
 
+def run_drain_guard_reconcile(
+    store: Any,
+    sched: Any,
+    *,
+    require_fresh: bool = True,
+    max_stale_ms: int = 30_000,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Run one SingleGpuDrainGuard sweep with store-derived excluded/mapping metadata."""
+    hw_faults: dict[str, list[int]] = {}
+    phys_maps: dict[str, dict[int, int]] = {}
+    for node in store.list_nodes():
+        sname = str(node.get("slurmNode") or node["id"])
+        mapping = store.get_node_gpu_mapping(node["id"])
+        if mapping["excludedGpus"]:
+            hw_faults[sname] = list(mapping["excludedGpus"])
+        if mapping["physicalToSlurm"]:
+            phys_maps[sname] = dict(mapping["physicalToSlurm"])
+    guard = SingleGpuDrainGuard(
+        sched,
+        hardware_fault_gpus=hw_faults,
+        physical_to_slurm_index=phys_maps,
+    )
+    return guard.reconcile_all(
+        store,
+        require_fresh=require_fresh,
+        max_stale_ms=max_stale_ms,
+        now_ms=now_ms,
+    )
+
+
 class JobsModulePlugin:
     id = "jobs"
     name = "Slurm Jobs & Single-GPU Scheduling"
@@ -177,13 +208,30 @@ class JobsModulePlugin:
         def list_history(req: dict[str, Any]) -> dict[str, Any]:
             sched = _require_scheduler(ctx)
             if not sched.is_available():
-                return {"available": False, "jobs": [], "status": sched.status()}
+                return {"available": False, "historyAvailable": False, "jobs": [], "status": sched.status()}
             try:
                 limit = max(1, min(200, int(req["query"].get("limit", "50"))))
             except ValueError:
                 limit = 50
             reports = ctx.store.get_job_reports()
-            return {"available": True, "jobs": _merge_job_reports(sched.job_history(limit=limit), reports)}
+            try:
+                raw_jobs = sched.job_history(limit=limit)
+                warning = getattr(sched, "last_history_warning", None)
+            except Exception as exc:
+                raw_jobs = []
+                warning = str(exc)
+            if warning:
+                return {
+                    "available": True,
+                    "historyAvailable": False,
+                    "warning": str(warning),
+                    "jobs": [],
+                }
+            return {
+                "available": True,
+                "historyAvailable": True,
+                "jobs": _merge_job_reports(raw_jobs, reports),
+            }
 
         def submit_job(req: dict[str, Any]) -> dict[str, Any]:
             _require_writer(req)
@@ -345,6 +393,8 @@ class JobsModulePlugin:
                             )
             try:
                 result = sched.resume_gpu(node, slurm_idx)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_RESUME_ARGS") from exc
             except KeyError as exc:
                 raise RouteError(404, str(exc), code="NODE_NOT_FOUND") from exc
             except Exception as exc:
@@ -364,21 +414,8 @@ class JobsModulePlugin:
         def reconcile_drain_guard(req: dict[str, Any]) -> dict[str, Any]:
             _require_admin(req)
             sched = _require_scheduler(ctx)
-            hw_faults: dict[str, list[int]] = {}
-            phys_maps: dict[str, dict[int, int]] = {}
-            for node in ctx.store.list_nodes():
-                sname = str(node.get("slurmNode") or node["id"])
-                mapping = ctx.store.get_node_gpu_mapping(node["id"])
-                if mapping["excludedGpus"]:
-                    hw_faults[sname] = list(mapping["excludedGpus"])
-                if mapping["physicalToSlurm"]:
-                    phys_maps[sname] = dict(mapping["physicalToSlurm"])
-            guard = SingleGpuDrainGuard(
-                sched,
-                hardware_fault_gpus=hw_faults,
-                physical_to_slurm_index=phys_maps,
-            )
-            res = guard.reconcile_all(ctx.store)
+            res = run_drain_guard_reconcile(ctx.store, sched, require_fresh=True, max_stale_ms=30_000)
+            _sync_slurm_overlay(ctx)
             return ok_envelope(data=res, message="Drain guard reconciliation completed")
 
         router.get("/api/plugins/jobs/status", get_status)

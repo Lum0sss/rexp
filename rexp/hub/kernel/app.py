@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any, Mapping
 import yaml
 
 from rexp.hub.kernel.event_bus import EventBus
-from rexp.hub.kernel.host import PluginHost, RouteError, Router
+from rexp.hub.kernel.host import PluginContext, PluginHost, RouteError, Router
 from rexp.hub.kernel.registry import PluginRegistry
 from rexp.hub.kernel.sse import SseHub
 from rexp.hub.kernel.ssh_runner import SshRunner
@@ -28,6 +29,7 @@ from rexp.hub.plugins.modules import (
     MonitorModulePlugin,
     NodesAdminModulePlugin,
 )
+from rexp.hub.plugins.modules.jobs import run_drain_guard_reconcile
 from rexp.hub.plugins.providers import (
     AutoDLProvider,
     MockProvider,
@@ -56,6 +58,38 @@ def load_kernel_config_file(path: str | Path | None) -> dict[str, Any]:
     return dict(data)
 
 
+def _resolve_drain_guard_interval_s(
+    explicit_arg: float | None,
+    merged_inline: Mapping[str, Any],
+    registry: PluginRegistry,
+    *,
+    mock_mode: bool,
+) -> float:
+    if explicit_arg is not None:
+        return max(0.0, float(explicit_arg))
+    if "drainGuardIntervalSec" in merged_inline and merged_inline["drainGuardIntervalSec"] is not None:
+        return max(0.0, float(merged_inline["drainGuardIntervalSec"]))
+    mon_inline = merged_inline.get("monitoring")
+    if isinstance(mon_inline, Mapping) and mon_inline.get("drainGuardIntervalSec") is not None:
+        return max(0.0, float(mon_inline["drainGuardIntervalSec"]))
+    plugins_inline = merged_inline.get("plugins")
+    if isinstance(plugins_inline, Mapping):
+        mods_inline = plugins_inline.get("modules")
+        if isinstance(mods_inline, Mapping):
+            jobs_inline = mods_inline.get("jobs")
+            if isinstance(jobs_inline, Mapping) and jobs_inline.get("drainGuardIntervalSec") is not None:
+                return max(0.0, float(jobs_inline["drainGuardIntervalSec"]))
+    if mock_mode:
+        return 0.0
+    manifest = registry.get_manifest()
+    if manifest.get("drainGuardIntervalSec") is not None:
+        return max(0.0, float(manifest["drainGuardIntervalSec"]))
+    jobs_cfg = registry.get_plugin_config("modules", "jobs")
+    if jobs_cfg.get("drainGuardIntervalSec") is not None:
+        return max(0.0, float(jobs_cfg["drainGuardIntervalSec"]))
+    return 30.0
+
+
 class HubKernel:
     """Assembled Open Micro-Kernel runtime combining store, plugins, SSE, and router."""
 
@@ -69,6 +103,7 @@ class HubKernel:
         plugin_host: PluginHost,
         sse_hub: SseHub,
         router: Router,
+        drain_guard_interval_s: float = 0.0,
     ) -> None:
         self.registry = registry
         self.event_bus = event_bus
@@ -78,6 +113,52 @@ class HubKernel:
         self.sse_hub = sse_hub
         self.router = router
         self.started_at = time.monotonic()
+        self.drain_guard_interval_s = max(0.0, float(drain_guard_interval_s))
+        self._bg_stop = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+        if self.drain_guard_interval_s > 0:
+            self._bg_thread = threading.Thread(
+                target=self._drain_guard_loop,
+                name="rexp-drain-guard",
+                daemon=True,
+            )
+            self._bg_thread.start()
+
+    def run_drain_guard_tick(self, *, now_ms: int | None = None, max_stale_ms: int = 30_000) -> dict[str, Any]:
+        """Run one periodic Slurm overlay refresh + fresh-node SingleGpuDrainGuard sweep."""
+        slurm_entry = self.plugin_host.providers.get("slurm-nodes")
+        if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
+            try:
+                slurm_entry["plugin"].refresh(PluginContext(self.plugin_host, "providers", "slurm-nodes"))
+            except Exception:
+                pass
+
+        jobs_entry = self.plugin_host.modules.get("jobs")
+        sched = self.plugin_host.get_active_scheduler()
+        if not (jobs_entry and jobs_entry.get("enabled")) or sched is None or not sched.is_available():
+            return {"ok": False, "reason": "scheduler_unavailable", "results": []}
+
+        res = run_drain_guard_reconcile(
+            self.store,
+            sched,
+            require_fresh=True,
+            max_stale_ms=max_stale_ms,
+            now_ms=now_ms,
+        )
+        if any(r.get("actions") for r in (res.get("results") or [])):
+            if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
+                try:
+                    slurm_entry["plugin"].refresh(PluginContext(self.plugin_host, "providers", "slurm-nodes"))
+                except Exception:
+                    pass
+        return res
+
+    def _drain_guard_loop(self) -> None:
+        while not self._bg_stop.wait(self.drain_guard_interval_s):
+            try:
+                self.run_drain_guard_tick()
+            except Exception:
+                pass
 
     def healthz(self) -> dict[str, Any]:
         return {
@@ -90,6 +171,10 @@ class HubKernel:
         }
 
     def stop(self) -> None:
+        self._bg_stop.set()
+        t = self._bg_thread
+        if t and t.is_alive():
+            t.join(timeout=2.0)
         self.sse_hub.close()
         self.plugin_host.stop_all()
         self.store.close()
@@ -107,6 +192,7 @@ def create_hub_kernel(
     coalesce_ms: int = 1500,
     heartbeat_ms: int = 20000,
     stall_threshold_ms: int | None = None,
+    drain_guard_interval_s: float | None = None,
     discover_entry_points: bool = True,
 ) -> HubKernel:
     """Instantiate, wire, and start the complete REXP Open Micro-Kernel."""
@@ -242,6 +328,13 @@ def create_hub_kernel(
     plugin_host.mount_module_routes(router)
     plugin_host.start_all()
 
+    eff_drain_guard_s = _resolve_drain_guard_interval_s(
+        drain_guard_interval_s,
+        merged_inline,
+        registry,
+        mock_mode=mock_mode,
+    )
+
     return HubKernel(
         registry=registry,
         event_bus=event_bus,
@@ -250,4 +343,5 @@ def create_hub_kernel(
         plugin_host=plugin_host,
         sse_hub=sse_hub,
         router=router,
+        drain_guard_interval_s=eff_drain_guard_s,
     )

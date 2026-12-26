@@ -238,6 +238,8 @@ class TestHubUnifiedApi(unittest.TestCase):
         code, hosts = self._req("GET", "/api/plugins/nodes-admin/hosts")
         self.assertEqual(code, 200)
         self.assertTrue(any(h["id"] == "lab-box" for h in hosts["hosts"]))
+        # Already-live cloud providers (AutoDL/SCNet/MornAI) must NOT appear as "future" blueprints
+        self.assertEqual(hosts["futureProviders"], [])
 
         code, excl = self._req(
             "POST",
@@ -429,13 +431,150 @@ class TestHubUnifiedApi(unittest.TestCase):
             self.assertLess(elapsed, 3.0)
             self.assertEqual(srv3._hub_kernel.sse_hub.client_count, 0)
 
-        # Verify ssl.SSLSocket guard is present in http_api module
+        # Verify ssl.SSLSocket guard and handler-thread TLS handshake are present
         import inspect
         import rexp.hub.http_api as _http_api
         src = inspect.getsource(_http_api.make_hub_server)
         self.assertIn("isinstance(self.connection, ssl.SSLSocket)", src)
         self.assertIn("self.connection.settimeout(15.0)", src)
+        self.assertIn("do_handshake()", src)
+        serve_src = inspect.getsource(_http_api.serve_hub)
+        self.assertIn("do_handshake_on_connect=False", serve_src)
         self.assertTrue(hasattr(_ssl, "SSLSocket"))
+
+        # Behavioral check: Handler.setup() sets handshake timeout and absorbs SSLError cleanly
+        from unittest import mock as _mock
+
+        bad_sock = _mock.MagicMock(spec=_ssl.SSLSocket)
+        bad_sock.do_handshake.side_effect = _ssl.SSLError("simulated half-open handshake timeout")
+        handler_cls = self.server.RequestHandlerClass
+        h = handler_cls(bad_sock, ("127.0.0.1", 55555), self.server)
+        self.assertTrue(getattr(h, "_tls_handshake_failed", False))
+        bad_sock.settimeout.assert_called_once_with(10.0)
+        bad_sock.do_handshake.assert_called_once()
+
+    def test_csrf_origin_content_type_host_allowlist_and_insecure_banner(self):
+        import io
+        import os
+        from unittest import mock as _mock
+        from rexp.hub.http_api import _warn_if_insecure_exposure
+
+        def _raw(method: str, path: str, *, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request(method, path, body=body, headers=dict(headers or {}))
+                resp = conn.getresponse()
+                raw = resp.read()
+                return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
+            finally:
+                conn.close()
+
+        submit_bytes = json.dumps({"name": "csrf-test", "command": "echo hi"}).encode("utf-8")
+
+        # 1. Cross-origin text/plain CSRF to /api/plugins/jobs/submit -> 403/415
+        code, _ = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+        )
+        self.assertIn(code, (403, 415))
+        self.assertEqual(code, 403)
+
+        # 2. Same-origin / no-Origin text/plain body -> 415 UNSUPPORTED_MEDIA_TYPE
+        code, err = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(code, 415)
+        self.assertEqual(err["errorDetail"]["code"], "UNSUPPORTED_MEDIA_TYPE")
+
+        # 3. Sec-Fetch-Site: cross-site -> 403
+        code, _ = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(code, 403)
+
+        # 4. Different-port Origin -> 403
+        code, _ = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={"Content-Type": "application/json", "Origin": "http://127.0.0.1:9999"},
+        )
+        self.assertEqual(code, 403)
+
+        # 5. DNS rebinding malicious Host -> 403 on GET and POST
+        code, _ = _raw("GET", "/api/me", headers={"Host": "evil.rebind.example"})
+        self.assertEqual(code, 403)
+        code, _ = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={"Host": "evil.rebind.example", "Content-Type": "application/json"},
+        )
+        self.assertEqual(code, 403)
+
+        # 6. Allowlisted Host via REXP_ALLOWED_HOSTS -> 200
+        with _mock.patch.dict(os.environ, {"REXP_ALLOWED_HOSTS": "hub.lab.example"}):
+            code, me = _raw("GET", "/api/me", headers={"Host": "hub.lab.example:8443"})
+            self.assertEqual(code, 200)
+            self.assertEqual(me["authStrategy"], "none")
+
+        # 7. Legitimate same-origin application/json; charset=utf-8 -> 200
+        code, ok_sub = _raw(
+            "POST",
+            "/api/plugins/jobs/submit",
+            body=submit_bytes,
+            headers={
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(ok_sub["ok"])
+
+        # 8. Out-of-bounds GPU index on MockSlurmSchedulerPlugin.drain_gpu -> 400
+        code, oob = self._req("POST", "/api/plugins/jobs/nodes/node-win-b/gpus/99/drain", {"reason": "test"})
+        self.assertEqual(code, 400)
+        self.assertFalse(oob["ok"])
+
+        # 9. Non-loopback + auth.strategy='none' emits prominent warning banner to stderr
+        buf = io.StringIO()
+        warned = _warn_if_insecure_exposure("0.0.0.0", 8800, self.server._hub_kernel, stream=buf)
+        self.assertTrue(warned)
+        self.assertIn("SECURITY WARNING", buf.getvalue())
+        self.assertIn("auth.strategy='none'", buf.getvalue())
+
+        # Loopback does NOT emit warning
+        buf_lo = io.StringIO()
+        self.assertFalse(_warn_if_insecure_exposure("127.0.0.1", 8800, self.server._hub_kernel, stream=buf_lo))
+        self.assertEqual(buf_lo.getvalue(), "")
+
+    def test_jobs_history_graceful_degradation_when_sacct_unavailable(self):
+        sched = self.server._hub_kernel.plugin_host.get_active_scheduler()
+        orig = sched.job_history
+        try:
+            def _failing_history(limit: int = 50):
+                sched.last_history_warning = "Slurm accounting storage is disabled"
+                return []
+
+            sched.job_history = _failing_history
+            code, payload = self._req("GET", "/api/plugins/jobs/history")
+            self.assertEqual(code, 200)
+            self.assertTrue(payload["available"])
+            self.assertFalse(payload["historyAvailable"])
+            self.assertIn("accounting storage is disabled", payload["warning"])
+            self.assertEqual(payload["jobs"], [])
+        finally:
+            sched.job_history = orig
+            sched.last_history_warning = None
 
 
 if __name__ == "__main__":
