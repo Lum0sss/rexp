@@ -253,16 +253,18 @@ jobs:
         run: |
           pip install --quiet build
           python -m build --outdir dist-release
-          python -c '
-            import zipfile, glob, sys
-            whls = glob.glob("dist-release/*.whl")
-            assert whls, "No wheel built"
-            with zipfile.ZipFile(whls[0]) as z:
+          python - <<'PY'
+          import glob
+          import zipfile
+
+          whls = glob.glob("dist-release/*.whl")
+          assert whls, "No wheel built"
+          with zipfile.ZipFile(whls[0]) as z:
               names = z.namelist()
               assert "rexp/hub/web/index.html" in names, "Missing embedded index.html in wheel"
               assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded assets/ in wheel"
               print("Wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
-          '
+          PY
           (cd dist-release && sha256sum *.whl *.tar.gz > SHA256SUMS)
           cat dist-release/SHA256SUMS
 
