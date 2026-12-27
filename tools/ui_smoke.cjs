@@ -871,6 +871,7 @@ async function storageWriteFlow(page, tag) {
           `${tag}: Python snippet loads the repo offline from the shared cache`
         );
         await radio(page, "代码片段类型", 0);
+        await seen(page, '[data-testid="storage-snippets"][data-kind="env"]', 3_000);
         check(await go(crumb("hf_hub"), "hf_hub", "the hf_hub breadcrumb"), `${tag}: breadcrumb back to the cache root`);
       }
     }
@@ -880,11 +881,17 @@ async function storageWriteFlow(page, tag) {
     if ((await go(openEntry("models"), "models", "opening models")) && (await go(openEntry("dlm"), "models/dlm", "opening models/dlm"))) {
       v = await storageView(page);
       check(JSON.stringify(v.entries) === '["file:README.md"]', `${tag}: models/dlm listed (${v.entries.join(",")})`);
-      check(v.snippet.split("\n").includes(`cd ${root}/models/dlm`), `${tag}: 离线变量 snippet cds into the browsed folder`);
+      // Opening two folders can leave the page scrolled; the tab strip must not sit under the sticky header.
+      await toTop(page);
+      await radio(page, "代码片段类型", 0);
+      await seen(page, '[data-testid="storage-snippets"][data-kind="env"]', 3_000);
+      v = await storageView(page);
+      check(v.snippet.split("\n").includes(`cd ${root}/models/dlm`), `${tag}: 离线变量 snippet cds into the browsed folder (${v.kind}: ${v.snippet.slice(0, 80)})`);
       await radio(page, "代码片段类型", 1);
       await seen(page, '[data-testid="storage-snippets"][data-kind="slurm"]', 3_000);
       check((await storageView(page)).snippet.includes(`job.sh ${root}/models/dlm`), `${tag}: Slurm snippet passes the browsed folder`);
       await radio(page, "代码片段类型", 0);
+      await seen(page, '[data-testid="storage-snippets"][data-kind="env"]', 3_000);
       check(await go(crumb("models"), "models", "the models breadcrumb"), `${tag}: a parent breadcrumb goes one level up`);
     }
     check(await toRoot(), `${tag}: back at the mount root`);
