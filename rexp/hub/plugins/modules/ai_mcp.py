@@ -316,7 +316,6 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Job name."},
                 "command": {
                     "type": "string",
-                    "maxLength": 8192,
                     "description": "Command to run (required for command/experiment; optional for interactive).",
                 },
                 "job_kind": {
@@ -422,7 +421,7 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Borrow job name."},
-                "command": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "Single-GPU command to run."},
+                "command": {"type": "string", "minLength": 1, "description": "Single-GPU command to run."},
                 "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional target node ID."},
                 "gpu_index": {"type": "integer", "minimum": 0, "maximum": 128, "description": "Optional pinned GPU index."},
                 "workdir": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional absolute POSIX working directory."},

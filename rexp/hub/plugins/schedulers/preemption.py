@@ -599,8 +599,6 @@ class CudaCheckpointPreemptionPlugin:
         command = str(payload.get("command") or "").strip()
         if not command or "\x00" in command:
             raise ValueError("command is required and must not contain NUL bytes")
-        if len(command) > 8192:
-            raise ValueError("command exceeds maximum length (8192)")
 
         req_node = str(payload.get("node") or "").strip() or None
         raw_gpu = payload.get("gpuIndex", payload.get("gpu_index"))
@@ -1095,8 +1093,6 @@ class MockPreemptionPlugin:
         command = str(payload.get("command") or "").strip()
         if not command or "\x00" in command:
             raise ValueError("command is required and must not contain NUL bytes")
-        if len(command) > 8192:
-            raise ValueError("command exceeds maximum length (8192)")
 
         req_node = str(payload.get("node") or "").strip() or None
         raw_gpu = payload.get("gpuIndex", payload.get("gpu_index"))
