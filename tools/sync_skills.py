@@ -25,13 +25,14 @@ def main() -> None:
         shutil.copy2(md, dest)
         print(f"synced {md} -> {dest}")
         synced += 1
-    for name in ("schemas.md", "使用说明书.md"):
+    doc_names = ("architecture.md", "schemas.md", "使用说明书.md")
+    for name in doc_names:
         src = ROOT / "docs" / name
         dest = ROOT / "rexp" / "docs" / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
         print(f"synced {src} -> {dest}")
-    print(f"done ({synced} skills, 2 documents)")
+    print(f"done ({synced} skills, {len(doc_names)} documents)")
 
 
 if __name__ == "__main__":

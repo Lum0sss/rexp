@@ -1,0 +1,1283 @@
+"""Module 6: Native Streamable HTTP MCP (`2025-03-26` / `2025-06-18`), Dynamic `SKILL.md`, and AI Client Config.
+
+Implements:
+- `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
+- 16 unified in-process MCP tools (including `slurm_job_logs` and `preemption_*`) with strict viewer/writer/admin
+  role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
+- `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` (zero private IPs)
+- `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import ipaddress
+import json
+import re
+import shlex
+import threading
+import time
+from typing import Any, Mapping
+import uuid
+
+from rexp.hub.kernel.contracts import err_envelope, validate_gpu_index, validate_job_id, validate_slurm_ident
+from rexp.hub.kernel.host import HttpResponse, RouteError
+from rexp.version import __version__
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SERVER_NAME = "rexp-lab-hub"
+
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+JSONRPC_METHOD_NOT_FOUND = -32601
+JSONRPC_INVALID_PARAMS = -32602
+JSONRPC_INTERNAL_ERROR = -32603
+
+_MAX_SESSIONS = 1024
+_SESSION_TTL_S = 3600.0
+_MAX_BATCH_SIZE = 64
+_ALLOWED_CLOUD_PROVIDERS = ("autodl", "scnet", "mornai")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+_SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
+_HOSTNAME_HOST_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[A-Za-z0-9])(?::(\d{1,5}))?$")
+_RFC1918_IP_RE = re.compile(
+    r"(?<![0-9.])(?:"
+    r"10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|"
+    r"172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|"
+    r"192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}"
+    r")(?![0-9.])"
+)
+
+
+MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    # ---- Read-only tools (viewer+) ----
+    {
+        "name": "monitor_snapshot",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "获取全网 GPU/CPU/Slurm 实时快照（含僵尸卡、单卡 Drain 与故障屏蔽卡）。",
+        "description": (
+            "Return the unified real-time GPU/CPU/Slurm fleet snapshot, including "
+            "per-GPU utilization/VRAM, stalled zombie GPUs, drained GPUs, and statically excluded faulty GPUs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "node_health_check",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "对指定节点执行只读 GPU 硬件体检（NVML、PCIe P8 节能感知、ECC）。",
+        "description": (
+            "Run a zero-load read-only GPU health inspection on a target node "
+            "(NVML status, PCIe link speed with P8 idle power-saving awareness, ECC, row remapper)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Target node ID (e.g. node-mixed-a).",
+                },
+            },
+            "required": ["node_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_capabilities",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查询 Slurm 分区、节点、卡型总量与按卡型可用数及精度/互联特征。",
+        "description": (
+            "List available Slurm partitions, nodes, GPU models (total and per-type availableGpuTypes), "
+            "and hardware features (fp16/bf16/fp8/fp4/nvlink/p2p/vram) for job scheduling."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_jobs",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "列出当前活动 Slurm 作业及自报进度/指标。",
+        "description": (
+            "List active Slurm jobs mapped onto canonical JOB_STATES alongside raw Slurm states "
+            "and merged lightweight self-reported progress/metrics."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_history",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查询近期已结束的 Slurm 历史作业记录（sacct）。",
+        "description": "Query recent finished Slurm accounting history (sacct).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50,
+                    "description": "Maximum number of finished jobs to return (1-200).",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_job_logs",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查看指定 Slurm 作业（运行中或已结束）的 stdout/stderr 尾部日志。",
+        "description": (
+            "Tail stdout or stderr logs for an active or recently finished Slurm job "
+            "(resolves log path from live squeue/scontrol, persisted job metadata, or sacct)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1, "maxLength": 32, "description": "Slurm job ID."},
+                "lines": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2000,
+                    "default": 200,
+                    "description": "Maximum number of trailing lines to return (1-2000).",
+                },
+                "stream": {
+                    "type": "string",
+                    "enum": ["stdout", "stderr"],
+                    "default": "stdout",
+                    "description": "Log stream to read ('stdout' or 'stderr').",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cloud_instances",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "summary": "只读列出已配置的云算力实例（AutoDL / SCNet / MornAI）。",
+        "description": (
+            "List read-only cloud compute instances across configured AutoDL, SCNet, and MornAI providers. "
+            "Destructive cloud power/release actions are intentionally NOT exposed to MCP."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cloud_wallet",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "summary": "只读查询指定云算力提供商账户余额。",
+        "description": "Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["autodl", "scnet", "mornai"],
+                    "description": "Cloud provider identifier.",
+                },
+            },
+            "required": ["provider"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preemption_status",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查询事件触发无感借卡状态（各节点 GPU 借还状态、活动/冻结借卡任务与近期回收事件）。",
+        "description": (
+            "Query cluster-wide event-driven transparent GPU borrowing status, including per-GPU "
+            "states (IDLE_FREE/OWNER_ACTIVE/BORROWED_FROM_FREE/BORROWED_FROM_OWNER/RECLAIMING/DISABLED), "
+            "borrowable jobs, and recent event-driven reclaim history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    # ---- Write tools (non-viewer) ----
+    {
+        "name": "slurm_submit_job",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "summary": "提交 Slurm 命令/交互/实验作业（支持按机器、卡型、精度/互联约束与排除）。",
+        "description": (
+            "Submit a Slurm command, interactive, or experiment job with optional machine selection, "
+            "GPU model/count, precision/interconnect features (fp16/bf16/fp8/fp4/nvlink), and node/feature exclusions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Job name."},
+                "command": {
+                    "type": "string",
+                    "maxLength": 8192,
+                    "description": "Command to run (required for command/experiment; optional for interactive).",
+                },
+                "job_kind": {
+                    "type": "string",
+                    "enum": ["command", "interactive", "experiment"],
+                    "default": "command",
+                    "description": "Submission mode.",
+                },
+                "partition": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Target Slurm partition."},
+                "nodelist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Restrict scheduling to specific Slurm node(s).",
+                },
+                "exclude_nodes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exclude specific Slurm node(s).",
+                },
+                "gpu_type": {"type": "string", "minLength": 1, "maxLength": 48, "description": "Requested GPU model."},
+                "gpu_count": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "features": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Required Slurm features (e.g. fp16, bf16, fp8, nvlink, vram32g).",
+                },
+                "exclude_features": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Excluded Slurm features (e.g. v100).",
+                },
+                "cpus": {"type": "integer", "minimum": 1, "maximum": 1024, "default": 2},
+                "mem_mb": {"type": "integer", "minimum": 64, "maximum": 8388608, "default": 4096},
+                "time_limit": {"type": "string", "minLength": 1, "maxLength": 32, "description": "Wall time limit (e.g. 02:00:00)."},
+                "enforce_nvlink": {"type": "boolean", "default": False},
+                "workdir": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Clean absolute POSIX working directory."},
+                "signal_before_end": {"type": "string", "minLength": 1, "maxLength": 32, "description": "Optional Slurm --signal spec."},
+                "extra_env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional non-privileged environment variables for the job.",
+                },
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_cancel_job",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        "summary": "取消指定活动 Slurm 作业（强制要求 confirm=true 二次确认）。",
+        "description": (
+            "Cancel an active Slurm job by job_id. "
+            "SAFETY GUARD: MUST pass confirm=true after explicit user confirmation, otherwise rejected."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1, "maxLength": 32, "description": "Active Slurm job ID to cancel."},
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Must be explicitly set to true after user confirmation.",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_report_job",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "为运行中 Slurm 作业上报轻量进度、阶段与标量指标。",
+        "description": "Report lightweight progress (0-100), stage, message, or scalar metrics for a Slurm job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "minLength": 1, "maxLength": 32, "description": "Slurm job ID."},
+                "progress": {"type": "number", "minimum": 0, "maximum": 100},
+                "stage": {"type": "string", "maxLength": 80},
+                "message": {"type": "string", "maxLength": 300},
+                "metrics": {"type": "object", "additionalProperties": True},
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preemption_submit_borrow",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "summary": "提交单卡可冻结借卡任务（无感借用空闲或空载 GPU，Owner 用卡时事件触发自动冻结归还）。",
+        "description": (
+            "Submit a single-GPU transparent borrowable job that runs on idle/lent GPUs and is "
+            "automatically frozen into host RAM (cuda-checkpoint) upon Owner CUDA activity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Borrow job name."},
+                "command": {"type": "string", "minLength": 1, "maxLength": 8192, "description": "Single-GPU command to run."},
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional target node ID."},
+                "gpu_index": {"type": "integer", "minimum": 0, "maximum": 128, "description": "Optional pinned GPU index."},
+                "workdir": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional absolute POSIX working directory."},
+                "auto_requeue": {"type": "boolean", "default": True, "description": "Auto-requeue if host RAM freeze falls back to eviction."},
+                "env": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional non-privileged environment variables.",
+                },
+            },
+            "required": ["name", "command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "preemption_cancel_borrow",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        "summary": "安全取消指定借卡任务（强制 suspend-before-kill，且须 confirm=true 二次确认）。",
+        "description": (
+            "Safely cancel a borrowable job by borrow_id (enforcing NVIDIA #53 suspend-before-kill). "
+            "SAFETY GUARD: MUST pass confirm=true after explicit user confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "borrow_id": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Borrow job ID to cancel."},
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Optional node ID hint."},
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Must be explicitly set to true after user confirmation.",
+                },
+            },
+            "required": ["borrow_id"],
+            "additionalProperties": False,
+        },
+    },
+    # ---- Admin tools (admin only) ----
+    {
+        "name": "slurm_drain_gpu",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        "summary": "管理员：单卡 Drain（手动排除或标记硬件故障，受保护不自动恢复）。",
+        "description": (
+            "Admin-only: exclude a single GPU from Slurm scheduling (manual_exclude or hardware_fault; "
+            "protected from Drain Guard auto-resume)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Slurm node name."},
+                "gpu_index": {"type": "integer", "minimum": 0, "maximum": 128, "description": "GPU index."},
+                "reason": {"type": "string", "maxLength": 120, "default": "operator_excluded", "description": "Drain reason."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["manual", "hardware_fault"],
+                    "default": "manual",
+                },
+                "index_space": {
+                    "type": "string",
+                    "enum": ["physical", "slurm"],
+                    "default": "physical",
+                },
+            },
+            "required": ["node", "gpu_index"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_resume_gpu",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "管理员：恢复被 Drain 的单张 GPU 参与 Slurm 调度（故障卡需 force=true）。",
+        "description": (
+            "Admin-only: return a drained single GPU to Slurm scheduling. "
+            "GPUs marked hardware_fault refuse resume unless force=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Slurm node name."},
+                "gpu_index": {"type": "integer", "minimum": 0, "maximum": 128, "description": "GPU index."},
+                "force": {"type": "boolean", "default": False, "description": "Required to override hardware_fault."},
+                "index_space": {
+                    "type": "string",
+                    "enum": ["physical", "slurm"],
+                    "default": "physical",
+                },
+            },
+            "required": ["node", "gpu_index"],
+            "additionalProperties": False,
+        },
+    },
+)
+
+_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
+
+
+def _jsonrpc_ok(req_id: Any, result: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _jsonrpc_err(req_id: Any, code: int, message: str, *, data: Any = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": int(code), "message": str(message)}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def _tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = json.dumps(payload, ensure_ascii=False)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": bool(is_error),
+    }
+
+
+def _sanitize_skill_text(text: str) -> str:
+    return _RFC1918_IP_RE.sub("<REDACTED_PRIVATE_IP>", text)
+
+
+def validate_http_host(raw_host: str | None) -> str | None:
+    """Strictly validate an HTTP `Host` header against Host-header/shell injection."""
+    if not raw_host:
+        return None
+    candidate = str(raw_host).strip()
+    if not candidate or len(candidate) > 255:
+        return None
+    if any(ch in candidate for ch in (" ", "\t", "\r", "\n", "@", "/", "\\", "?", "#", "'", '"', "`", "$", ";", "|", "&", "<", ">")):
+        return None
+
+    m6 = _IPV6_HOST_RE.fullmatch(candidate)
+    if m6:
+        addr_str, port_str = m6.group(1), m6.group(2)
+        try:
+            ipaddress.IPv6Address(addr_str)
+        except ValueError:
+            return None
+        if port_str is not None:
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                return None
+            return f"[{addr_str}]:{port}"
+        return f"[{addr_str}]"
+
+    mh = _HOSTNAME_HOST_RE.fullmatch(candidate)
+    if not mh:
+        return None
+    host_part, port_str = mh.group(1), mh.group(2)
+    labels = host_part.split(".")
+    for lbl in labels:
+        if not lbl or len(lbl) > 63 or lbl.startswith("-") or lbl.endswith("-"):
+            return None
+    if port_str is not None:
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        return f"{host_part}:{port}"
+    return host_part
+
+
+def resolve_public_base_url(headers: Mapping[str, str], meta: Mapping[str, Any] | None = None) -> str:
+    """Safely derive `<scheme>://<host>` using server-verified `meta.scheme` and validated `Host`."""
+    meta = meta or {}
+    meta_scheme = str(meta.get("scheme") or "").strip().lower()
+    if meta_scheme in ("http", "https"):
+        scheme = meta_scheme
+    else:
+        raw_proto = str(headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+        scheme = raw_proto if raw_proto in ("http", "https") else "http"
+
+    safe_host = validate_http_host(headers.get("host"))
+    if safe_host is None:
+        port = meta.get("port")
+        if isinstance(port, int) and 1 <= port <= 65535:
+            safe_host = f"127.0.0.1:{port}"
+        else:
+            safe_host = "127.0.0.1:8800"
+    return f"{scheme}://{safe_host}"
+
+
+def _validate_tool_arguments(spec: dict[str, Any], arguments: dict[str, Any]) -> str | None:
+    """Validate required fields, primitive types, enums, bounds, and minLength/maxLength."""
+    schema = spec["inputSchema"]
+    props: dict[str, Any] = schema.get("properties") or {}
+    required: list[str] = list(schema.get("required") or [])
+
+    if schema.get("additionalProperties") is False:
+        unknown = sorted(k for k in arguments if k not in props)
+        if unknown:
+            return f"Unknown parameter(s) for {spec['name']}: {', '.join(unknown)}"
+
+    for req_key in required:
+        if req_key not in arguments or arguments[req_key] is None:
+            return f"Missing required parameter '{req_key}' for {spec['name']}"
+
+    for key, val in arguments.items():
+        if val is None:
+            continue
+        p_schema = props.get(key)
+        if not p_schema:
+            continue
+        expected = p_schema.get("type")
+        if expected == "string":
+            if not isinstance(val, str):
+                return f"Parameter '{key}' must be a string"
+            if "minLength" in p_schema and len(val.strip()) < int(p_schema["minLength"]):
+                return f"Parameter '{key}' must have length >= {p_schema['minLength']}"
+            if "maxLength" in p_schema and len(val) > int(p_schema["maxLength"]):
+                return f"Parameter '{key}' must have length <= {p_schema['maxLength']}"
+            if "enum" in p_schema and val not in p_schema["enum"]:
+                return f"Parameter '{key}' must be one of {p_schema['enum']}"
+        elif expected == "integer":
+            if isinstance(val, bool) or not isinstance(val, int):
+                return f"Parameter '{key}' must be an integer"
+            if "minimum" in p_schema and val < p_schema["minimum"]:
+                return f"Parameter '{key}' must be >= {p_schema['minimum']}"
+            if "maximum" in p_schema and val > p_schema["maximum"]:
+                return f"Parameter '{key}' must be <= {p_schema['maximum']}"
+        elif expected == "number":
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return f"Parameter '{key}' must be a number"
+            if "minimum" in p_schema and val < p_schema["minimum"]:
+                return f"Parameter '{key}' must be >= {p_schema['minimum']}"
+            if "maximum" in p_schema and val > p_schema["maximum"]:
+                return f"Parameter '{key}' must be <= {p_schema['maximum']}"
+        elif expected == "boolean":
+            if not isinstance(val, bool):
+                return f"Parameter '{key}' must be a boolean"
+        elif expected == "array":
+            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                return f"Parameter '{key}' must be an array of strings"
+        elif expected == "object":
+            if not isinstance(val, dict):
+                return f"Parameter '{key}' must be a JSON object"
+            ap = p_schema.get("additionalProperties")
+            if isinstance(ap, dict) and ap.get("type") == "string":
+                if not all(isinstance(v, str) for v in val.values()):
+                    return f"Parameter '{key}' values must all be strings"
+    return None
+
+
+def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str) -> tuple[str, dict[str, Any]]:
+    """Render a sanitized `rexp-cluster` SKILL.md reflecting live cluster capabilities."""
+    partitions = list(caps.get("partitions") or [])
+    gpu_types = list(caps.get("gpuTypes") or [])
+    features_obj = caps.get("features") if isinstance(caps.get("features"), Mapping) else {}
+    precision = list(features_obj.get("precision") or [])
+    interconnect = list(features_obj.get("interconnect") or [])
+    vram_feats = list(features_obj.get("vram") or [])
+    zones = list(features_obj.get("zones") or [])
+    nodes = list(caps.get("nodes") or [])
+
+    agg_avail_types: dict[str, int] = {}
+    total_gpus = 0
+    avail_gpus = 0
+    for n in nodes:
+        total_gpus += int(n.get("gpusTotal") or 0)
+        avail_gpus += int(n.get("availableGpus") or 0)
+        for gtype, cnt in (n.get("availableGpuTypes") or {}).items():
+            agg_avail_types[gtype] = agg_avail_types.get(gtype, 0) + int(cnt)
+
+    gpu_summary_parts: list[str] = []
+    for gt in gpu_types:
+        gname = str(gt.get("name") or "")
+        gtot = int(gt.get("total") or 0)
+        gavail = gt.get("available", agg_avail_types.get(gname, 0))
+        gpu_summary_parts.append(f"`{gname}` ({gavail}/{gtot} available)")
+
+    lines: list[str] = [
+        "---",
+        "name: rexp-cluster",
+        "description: Operate this REXP unified GPU cluster over Streamable HTTP MCP (`/mcp`) and Slurm 26.11 — inspect real-time GPU/health telemetry, pick GPUs by model/precision/interconnect, submit/monitor/tail job logs, and enforce hardware-fault and confirmation guardrails.",
+        "---",
+        "",
+        "# REXP Cluster Skill (Live Dynamic Capabilities)",
+        "",
+        f"- **Hub Server**: `{MCP_SERVER_NAME}` v`{__version__}` (MCP Streamable HTTP `{MCP_PROTOCOL_VERSION}`)",
+        f"- **Generated At (UTC)**: `{generated_at}`",
+        f"- **Scheduler Available**: `{bool(caps.get('available'))}`",
+        f"- **Partitions**: {', '.join(f'`{p}`' for p in partitions) if partitions else '_none detected_'}",
+        f"- **GPU Models (Available / Total)**: {', '.join(gpu_summary_parts) if gpu_summary_parts else '_none detected_'}",
+        f"- **Precision Features**: {', '.join(f'`{f}`' for f in precision) if precision else '_none_'}",
+        f"- **Interconnect Features**: {', '.join(f'`{f}`' for f in interconnect) if interconnect else '_none_'}",
+        f"- **VRAM / Zone Features**: {', '.join(f'`{f}`' for f in [*vram_feats, *zones]) if (vram_feats or zones) else '_none_'}",
+        "",
+        "## Live Node Inventory (Sanitized)",
+        "",
+    ]
+
+    if nodes:
+        lines.extend([
+            "| Node | Partition(s) | State | GPU Models (Avail / Total) | Features | Drained |",
+            "|---|---|---|---|---|---|",
+        ])
+        for n in nodes:
+            n_name = str(n.get("name") or "")
+            n_parts = ", ".join(str(p) for p in (n.get("partitions") or [])) or "-"
+            n_state = ", ".join(str(s) for s in (n.get("state") or [])) or "-"
+            n_types = n.get("gpuTypes") or {}
+            n_avail_types = n.get("availableGpuTypes") or {}
+            if n_types:
+                type_str = ", ".join(
+                    f"`{k}` {n_avail_types.get(k, 0)}/{v}" for k, v in n_types.items()
+                )
+            else:
+                type_str = "CPU-only"
+            n_feats = ", ".join(str(f) for f in (n.get("features") or [])) or "-"
+            n_drained = len(n.get("drainedGpus") or [])
+            lines.append(f"| `{n_name}` | {n_parts} | {n_state} | {type_str} | {n_feats} | {n_drained} |")
+    else:
+        lines.append("_No active Slurm nodes reported right now._")
+
+    lines.extend([
+        "",
+        "## GPU Selection & Scheduling Conventions",
+        "",
+        "1. Always call `slurm_capabilities` and `monitor_snapshot` before submitting GPU jobs to check per-model `availableGpuTypes`, active drains, and stalled zombie GPUs.",
+        "2. Specify hardware constraints declaratively in `slurm_submit_job`:",
+        "   - **Model & Count**: `gpu_type` + `gpu_count` (never assume homogeneous cards on mixed nodes; verify `availableGpuTypes[gpu_type] >= gpu_count`).",
+        "   - **Precision / Interconnect**: `features` (e.g. `[\"bf16\", \"fp8\"]`, `[\"nvlink\"]`) and `enforce_nvlink: true` for multi-GPU NVLink training.",
+        "   - **Exclusions**: `exclude_nodes` or `exclude_features` (e.g. `[\"v100\"]`) to avoid unsuitable hardware.",
+        "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
+        "3. Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
+        "",
+        "## Hardware-Fault & Single-GPU Drain Protection",
+        "",
+        "- Statically excluded GPUs (`excluded: true`, `hardware_fault`) are **never** schedulable and must never be counted as free capacity.",
+        "- GPUs drained by `external_process:` protect active non-Slurm workloads; do **not** resume them manually.",
+        "- GPUs drained with `manual_exclude:` or `hardware_fault:` are protected from automatic recovery; `slurm_resume_gpu` refuses resuming `hardware_fault` unless an admin explicitly passes `force: true`.",
+        "- Physical GPU indices may differ from Slurm GRES indices on nodes with excluded GPUs; default `index_space=\"physical\"` translates transparently.",
+        "",
+        "## Mandatory Safety Redlines",
+        "",
+        "- **NO unconfirmed cancellation**: `slurm_cancel_job` and `preemption_cancel_borrow` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
+        "- **NO destructive cloud actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances` and `cloud_wallet` are read-only).",
+        "- **Role boundaries**: Under `forward-auth`, `viewer` accounts may only invoke read-only tools; write tools require non-viewer roles; single-GPU Drain/Resume require `admin`.",
+        "- **Zero secret / private-IP leakage**: Never write RFC1918 private IPs, SSH keys, or cloud API tokens into code, logs, or prompts.",
+        "",
+        "## Transparent GPU Borrowing (Event-Driven Preemption)",
+        "",
+        "- Use `preemption_status()` to inspect preemption-enabled nodes, per-GPU lending state, host `MemAvailable`, and active/frozen borrow jobs.",
+        "- Use `preemption_submit_borrow(name, command, ...)` for single-GPU workloads that can transparently pause via `cuda-checkpoint` when a Slurm Owner invokes CUDA (strictly event-driven return, never proactive eviction).",
+        "- Use `preemption_cancel_borrow(borrow_id, confirm=True)` to safely terminate a borrow job with NVIDIA `#53` suspend-before-kill protection.",
+        "",
+        f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
+        "",
+        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`",
+        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required)",
+        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`",
+        "",
+    ])
+
+    markdown = _sanitize_skill_text("\n".join(lines))
+    summary = {
+        "schedulerAvailable": bool(caps.get("available")),
+        "partitions": partitions,
+        "gpuTypes": gpu_types,
+        "availableGpuTypes": agg_avail_types,
+        "features": {
+            "all": list(features_obj.get("all") or []),
+            "precision": precision,
+            "interconnect": interconnect,
+            "vram": vram_feats,
+            "zones": zones,
+        },
+        "nodeCount": len(nodes),
+        "totalGpus": total_gpus,
+        "availableGpus": avail_gpus,
+        "toolsCount": len(MCP_TOOL_SPECS),
+    }
+    return markdown, summary
+
+
+class AiMcpModulePlugin:
+    id = "ai-mcp"
+    name = "AI Integration & Streamable HTTP MCP"
+    version = "0.2.0"
+    description = "原生 Streamable HTTP MCP (2025-03-26/2025-06-18) 服务端、动态集群 SKILL.md 与 AI 客户端接入配置。"
+
+    def __init__(self, *, session_ttl_s: float = _SESSION_TTL_S) -> None:
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[str, float] = {}
+        self._session_ttl_s = max(1.0, float(session_ttl_s))
+
+    def _purge_expired_sessions_locked(self, now: float) -> None:
+        cutoff = now - self._session_ttl_s
+        expired = [sid for sid, ts in self._sessions.items() if ts < cutoff]
+        for sid in expired:
+            self._sessions.pop(sid, None)
+
+    def _create_session(self) -> str:
+        sid = uuid.uuid4().hex
+        now = time.time()
+        with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
+            if len(self._sessions) >= _MAX_SESSIONS:
+                oldest = min(self._sessions.items(), key=lambda kv: kv[1])[0]
+                self._sessions.pop(oldest, None)
+            self._sessions[sid] = now
+        return sid
+
+    def _touch_session(self, sid: str | None) -> str | None:
+        if not sid:
+            return None
+        clean = str(sid).strip()
+        if not clean:
+            return None
+        now = time.time()
+        with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
+            if clean in self._sessions:
+                self._sessions[clean] = now
+                return clean
+        return None
+
+    def _delete_session(self, sid: str | None) -> bool:
+        if not sid:
+            return False
+        clean = str(sid).strip()
+        if not clean:
+            return False
+        now = time.time()
+        with self._sessions_lock:
+            self._purge_expired_sessions_locked(now)
+            return self._sessions.pop(clean, None) is not None
+
+    def register_routes(self, router: Any, ctx: Any) -> None:
+        def _dispatch_internal(
+            method: str,
+            path: str,
+            *,
+            user: Any,
+            query: Mapping[str, str] | None = None,
+            body: Mapping[str, Any] | None = None,
+        ) -> Any:
+            handled, payload = router.dispatch(
+                method,
+                path,
+                query=query,
+                body=dict(body) if body is not None else {},
+                headers={},
+                user=user,
+            )
+            if not handled:
+                raise RouteError(503, f"Internal module route unavailable: {method} {path}", code="MODULE_UNAVAILABLE")
+            return payload
+
+        def _execute_tool(tool_name: str, arguments: dict[str, Any], user: Any) -> dict[str, Any]:
+            spec = _TOOLS_BY_NAME[tool_name]
+            if user is None:
+                return _tool_result({"ok": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, is_error=True)
+
+            role = getattr(user, "role", "viewer")
+            access = spec["access"]
+            if access == "write" and role == "viewer":
+                return _tool_result(
+                    {"ok": False, "code": "FORBIDDEN", "error": f"Write access denied for viewer role on tool '{tool_name}'"},
+                    is_error=True,
+                )
+            if access == "admin" and role != "admin":
+                return _tool_result(
+                    {"ok": False, "code": "FORBIDDEN", "error": f"Admin role required for tool '{tool_name}'"},
+                    is_error=True,
+                )
+
+            try:
+                if tool_name == "monitor_snapshot":
+                    data = _dispatch_internal("GET", "/api/plugins/monitor/snapshot", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "node_health_check":
+                    node_id = str(arguments["node_id"]).strip()
+                    if not _SAFE_NODE_ID_RE.fullmatch(node_id):
+                        return _tool_result(
+                            {"ok": False, "code": "INVALID_NODE_ID", "error": f"Invalid node_id: {node_id!r}"},
+                            is_error=True,
+                        )
+                    data = _dispatch_internal("POST", f"/api/plugins/health/check/{node_id}", user=user, body={})
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_capabilities":
+                    data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_jobs":
+                    data = _dispatch_internal("GET", "/api/plugins/jobs/list", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_history":
+                    raw_limit = arguments.get("limit")
+                    limit = int(raw_limit) if raw_limit is not None else 50
+                    data = _dispatch_internal(
+                        "GET",
+                        "/api/plugins/jobs/history",
+                        user=user,
+                        query={"limit": str(limit)},
+                    )
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_job_logs":
+                    job_id = validate_job_id(arguments["job_id"])
+                    raw_lines = arguments.get("lines")
+                    lines = int(raw_lines) if raw_lines is not None else 200
+                    stream = str(arguments.get("stream") or "stdout").strip().lower()
+                    data = _dispatch_internal(
+                        "GET",
+                        f"/api/plugins/jobs/{job_id}/logs",
+                        user=user,
+                        query={"lines": str(lines), "stream": stream},
+                    )
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "cloud_instances":
+                    data = _dispatch_internal("GET", "/api/plugins/cloud/instances", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "cloud_wallet":
+                    provider = str(arguments["provider"]).strip().lower()
+                    if provider not in _ALLOWED_CLOUD_PROVIDERS:
+                        return _tool_result(
+                            {"ok": False, "code": "INVALID_PROVIDER", "error": f"Unsupported cloud provider: {provider!r}"},
+                            is_error=True,
+                        )
+                    data = _dispatch_internal("GET", f"/api/plugins/cloud/{provider}/wallet", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_submit_job":
+                    job_kind = str(arguments.get("job_kind") or "command").strip()
+                    path = "/api/plugins/jobs/interactive" if job_kind == "interactive" else "/api/plugins/jobs/submit"
+                    data = _dispatch_internal("POST", path, user=user, body=arguments)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_cancel_job":
+                    job_id = validate_job_id(arguments["job_id"])
+                    if arguments.get("confirm") is not True:
+                        return _tool_result(
+                            {
+                                "ok": False,
+                                "code": "CONFIRMATION_REQUIRED",
+                                "error": (
+                                    f"Refused to cancel Slurm job {job_id} without confirm=true. "
+                                    "Ask the user for explicit confirmation first."
+                                ),
+                            },
+                            is_error=True,
+                        )
+                    data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/cancel", user=user, body={})
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_report_job":
+                    job_id = validate_job_id(arguments["job_id"])
+                    payload = {k: v for k, v in arguments.items() if k != "job_id" and v is not None}
+                    data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/report", user=user, body=payload)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_drain_gpu":
+                    node = validate_slurm_ident(arguments["node"], label="node")
+                    gpu_index = validate_gpu_index(int(arguments["gpu_index"]))
+                    body = {
+                        "reason": arguments.get("reason") or "operator_excluded",
+                        "kind": arguments.get("kind") or "manual",
+                        "indexSpace": arguments.get("index_space") or "physical",
+                    }
+                    data = _dispatch_internal(
+                        "POST",
+                        f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/drain",
+                        user=user,
+                        body=body,
+                    )
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "slurm_resume_gpu":
+                    node = validate_slurm_ident(arguments["node"], label="node")
+                    gpu_index = validate_gpu_index(int(arguments["gpu_index"]))
+                    body = {
+                        "force": bool(arguments.get("force", False)),
+                        "indexSpace": arguments.get("index_space") or "physical",
+                    }
+                    data = _dispatch_internal(
+                        "POST",
+                        f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/resume",
+                        user=user,
+                        body=body,
+                    )
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_status":
+                    data = _dispatch_internal("GET", "/api/preemption/status", user=user)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_submit_borrow":
+                    body = {
+                        "name": arguments["name"],
+                        "command": arguments["command"],
+                        "node": arguments.get("node"),
+                        "gpuIndex": arguments.get("gpu_index"),
+                        "workdir": arguments.get("workdir"),
+                        "autoRequeue": arguments.get("auto_requeue", True),
+                        "env": arguments.get("env") or {},
+                    }
+                    data = _dispatch_internal("POST", "/api/preemption/borrow", user=user, body=body)
+                    return _tool_result(data, is_error=False)
+
+                if tool_name == "preemption_cancel_borrow":
+                    if arguments.get("confirm") is not True:
+                        return _tool_result(
+                            {
+                                "ok": False,
+                                "code": "CONFIRMATION_REQUIRED",
+                                "error": "Refusing to cancel borrow job without explicit confirm=true",
+                            },
+                            is_error=True,
+                        )
+                    bid = str(arguments["borrow_id"]).strip()
+                    if not bid or "/" in bid or ".." in bid:
+                        return _tool_result(
+                            {"ok": False, "code": "INVALID_BORROW_ID", "error": f"Invalid borrow_id: {bid!r}"},
+                            is_error=True,
+                        )
+                    body = {"node": arguments["node"]} if arguments.get("node") else {}
+                    data = _dispatch_internal("POST", f"/api/preemption/borrow/{bid}/cancel", user=user, body=body)
+                    return _tool_result(data, is_error=False)
+
+                return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
+            except RouteError as exc:
+                return _tool_result(
+                    {"ok": False, "code": exc.code, "error": exc.message, "status": exc.status},
+                    is_error=True,
+                )
+            except (ValueError, KeyError) as exc:
+                return _tool_result({"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc)}, is_error=True)
+            except Exception as exc:
+                return _tool_result({"ok": False, "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
+
+        def _handle_single_rpc(
+            msg: Any,
+            *,
+            user: Any,
+            incoming_sid: str | None,
+        ) -> tuple[dict[str, Any] | None, str | None, bool]:
+            """Process one JSON-RPC 2.0 object.
+
+            Returns `(response_dict_or_None_for_202, new_session_id, is_bad_request)`.
+            """
+            if not isinstance(msg, dict):
+                return _jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC message must be an object"), None, True
+
+            has_id = "id" in msg
+            req_id = msg.get("id")
+            if msg.get("jsonrpc") != "2.0":
+                return _jsonrpc_err(req_id if has_id else None, JSONRPC_INVALID_REQUEST, "Invalid jsonrpc version; expected '2.0'"), None, True
+
+            # Accept JSON-RPC response objects from clients (result/error without method) with 202
+            if "method" not in msg and ("result" in msg or "error" in msg):
+                return None, None, False
+
+            # Reject explicit `"id": null` on JSON-RPC requests per MCP spec
+            if has_id and (req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+                return _jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC 'id' must be a non-null string or integer"), None, True
+
+            method = msg.get("method")
+            if not isinstance(method, str) or not method.strip():
+                return _jsonrpc_err(req_id if has_id else None, JSONRPC_INVALID_REQUEST, "Missing or invalid 'method'"), None, True
+
+            params = msg.get("params")
+            if params is not None and not isinstance(params, dict):
+                if not has_id:
+                    return None, None, False
+                return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'params' must be an object"), None, False
+            params_dict: dict[str, Any] = params or {}
+
+            # Notifications (no "id" member): accept with 202 and empty body
+            if not has_id:
+                return None, None, False
+
+            if method == "initialize":
+                sid = self._create_session()
+                client_proto = str(params_dict.get("protocolVersion") or "").strip()
+                negotiated = client_proto if client_proto in SUPPORTED_MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
+                return (
+                    _jsonrpc_ok(
+                        req_id,
+                        {
+                            "protocolVersion": negotiated,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {
+                                "name": MCP_SERVER_NAME,
+                                "version": __version__,
+                            },
+                        },
+                    ),
+                    sid,
+                    False,
+                )
+
+            if method == "ping":
+                return _jsonrpc_ok(req_id, {}), None, False
+
+            if method == "tools/list":
+                tools_payload = [
+                    {
+                        "name": spec["name"],
+                        "description": spec["description"],
+                        "inputSchema": spec["inputSchema"],
+                        "annotations": dict(spec.get("annotations") or {}),
+                    }
+                    for spec in MCP_TOOL_SPECS
+                ]
+                return _jsonrpc_ok(req_id, {"tools": tools_payload}), None, False
+
+            if method == "tools/call":
+                tool_name = params_dict.get("name")
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "Missing required param 'name'"), None, False
+                spec = _TOOLS_BY_NAME.get(tool_name)
+                if spec is None:
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool: {tool_name}"), None, False
+                raw_args = params_dict.get("arguments")
+                if raw_args is None:
+                    arguments: dict[str, Any] = {}
+                elif isinstance(raw_args, dict):
+                    arguments = raw_args
+                else:
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"), None, False
+
+                validation_err = _validate_tool_arguments(spec, arguments)
+                if validation_err is not None:
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, validation_err), None, False
+
+                call_result = _execute_tool(tool_name, arguments, user)
+                return _jsonrpc_ok(req_id, call_result), None, False
+
+            return _jsonrpc_err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"), None, False
+
+        def mcp_post(req: dict[str, Any]) -> HttpResponse:
+            raw_body = req.get("raw_body")
+            if raw_body is not None:
+                if not raw_body.strip():
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, "Empty JSON-RPC request body"),
+                    )
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                except (UnicodeDecodeError, ValueError) as exc:
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}"),
+                    )
+            else:
+                parsed = req.get("body")
+
+            if isinstance(parsed, list):
+                if not parsed:
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "Empty JSON-RPC batch"),
+                    )
+                if len(parsed) > _MAX_BATCH_SIZE:
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(
+                            None,
+                            JSONRPC_INVALID_REQUEST,
+                            f"JSON-RPC batch size exceeds maximum ({_MAX_BATCH_SIZE})",
+                        ),
+                    )
+
+            incoming_sid = str(req["headers"].get("mcp-session-id") or "").strip()
+            is_initialize = (
+                isinstance(parsed, dict) and parsed.get("method") == "initialize"
+            ) or (
+                isinstance(parsed, list)
+                and len(parsed) > 0
+                and all(isinstance(item, dict) and item.get("method") == "initialize" for item in parsed)
+            )
+            active_sid = self._touch_session(incoming_sid)
+            if incoming_sid and not is_initialize and active_sid is None:
+                return HttpResponse(
+                    status=404,
+                    body=err_envelope(
+                        "SESSION_NOT_FOUND",
+                        "Unknown or expired Mcp-Session-Id",
+                        status=404,
+                    ),
+                )
+            user = req.get("user")
+
+            if isinstance(parsed, list):
+                responses: list[dict[str, Any]] = []
+                issued_sid: str | None = None
+                for item in parsed:
+                    resp_obj, new_sid, _ = _handle_single_rpc(item, user=user, incoming_sid=active_sid)
+                    if new_sid:
+                        issued_sid = new_sid
+                    if resp_obj is not None:
+                        responses.append(resp_obj)
+                hdrs: dict[str, str] = {}
+                eff_sid = issued_sid or active_sid
+                if eff_sid:
+                    hdrs["Mcp-Session-Id"] = eff_sid
+                if not responses:
+                    return HttpResponse(status=202, body=b"", content_type="", headers=hdrs)
+                return HttpResponse(status=200, body=responses, headers=hdrs)
+
+            resp_obj, new_sid, is_bad_req = _handle_single_rpc(parsed, user=user, incoming_sid=active_sid)
+            hdrs = {}
+            eff_sid = new_sid or active_sid
+            if eff_sid:
+                hdrs["Mcp-Session-Id"] = eff_sid
+            if resp_obj is None:
+                return HttpResponse(status=202, body=b"", content_type="", headers=hdrs)
+            return HttpResponse(status=400 if is_bad_req else 200, body=resp_obj, headers=hdrs)
+
+        def mcp_method_not_allowed(_req: dict[str, Any]) -> HttpResponse:
+            return HttpResponse(
+                status=405,
+                body=err_envelope(
+                    "METHOD_NOT_ALLOWED",
+                    "MCP Streamable HTTP endpoint accepts POST (JSON-RPC) and DELETE (close session)",
+                    status=405,
+                ),
+                headers={"Allow": "POST, DELETE"},
+            )
+
+        def mcp_delete(req: dict[str, Any]) -> HttpResponse:
+            incoming_sid = str(req["headers"].get("mcp-session-id") or "").strip()
+            if incoming_sid and not self._delete_session(incoming_sid):
+                return HttpResponse(
+                    status=404,
+                    body=err_envelope(
+                        "SESSION_NOT_FOUND",
+                        "Unknown or expired Mcp-Session-Id",
+                        status=404,
+                    ),
+                )
+            return HttpResponse(status=204, body=b"", content_type="")
+
+        def get_ai_skill(req: dict[str, Any]) -> HttpResponse | dict[str, Any]:
+            try:
+                caps = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=req.get("user"))
+            except Exception:
+                caps = {
+                    "available": False,
+                    "partitions": [],
+                    "gpuTypes": [],
+                    "features": {"all": [], "precision": [], "interconnect": [], "vram": [], "zones": []},
+                    "nodes": [],
+                }
+            generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            markdown, summary = _render_dynamic_skill_markdown(caps, generated_at=generated_at)
+
+            fmt = str(req["query"].get("format") or "").strip().lower()
+            accept = str(req["headers"].get("accept") or "").lower()
+            want_json = fmt == "json" or (fmt not in ("markdown", "md") and "application/json" in accept and "text/markdown" not in accept)
+            if want_json:
+                return {
+                    "markdown": markdown,
+                    "version": __version__,
+                    "generatedAt": generated_at,
+                    "capabilitiesSummary": summary,
+                }
+            return HttpResponse(
+                status=200,
+                body=markdown.encode("utf-8"),
+                content_type="text/markdown; charset=utf-8",
+            )
+
+        def get_ai_config(req: dict[str, Any]) -> dict[str, Any]:
+            base_url = resolve_public_base_url(req["headers"], req.get("meta"))
+            mcp_url = f"{base_url}/mcp"
+            skill_url = f"{base_url}/api/ai/skill"
+            agy_snippet = json.dumps(
+                {"mcpServers": {"rexp": {"url": mcp_url}}},
+                indent=2,
+                ensure_ascii=False,
+            )
+            return {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "supportedProtocolVersions": list(SUPPORTED_MCP_PROTOCOL_VERSIONS),
+                "serverName": MCP_SERVER_NAME,
+                "serverVersion": __version__,
+                "baseUrl": base_url,
+                "mcpUrl": mcp_url,
+                "skillUrl": skill_url,
+                "toolsCount": len(MCP_TOOL_SPECS),
+                "tools": [
+                    {
+                        "name": spec["name"],
+                        "access": spec["access"],
+                        "requiredRole": spec["requiredRole"],
+                        "description": spec["summary"],
+                        "annotations": dict(spec.get("annotations") or {}),
+                    }
+                    for spec in MCP_TOOL_SPECS
+                ],
+                "clients": {
+                    "claude": f"claude mcp add --transport http rexp {shlex.quote(mcp_url)}",
+                    "codex": f"codex mcp add rexp --url {shlex.quote(mcp_url)}",
+                    "agy": agy_snippet,
+                    "skillInstall": f"mkdir -p ~/.claude/skills/rexp-cluster && curl -fsSL {shlex.quote(skill_url)} -o ~/.claude/skills/rexp-cluster/SKILL.md",
+                },
+            }
+
+        router.post("/mcp", mcp_post)
+        router.get("/mcp", mcp_method_not_allowed)
+        router.put("/mcp", mcp_method_not_allowed)
+        router.patch("/mcp", mcp_method_not_allowed)
+        router.delete("/mcp", mcp_delete)
+        router.get("/api/ai/skill", get_ai_skill)
+        router.get("/api/ai/config", get_ai_config)

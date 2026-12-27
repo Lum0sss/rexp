@@ -494,4 +494,88 @@ runs 表增量迁移 `resume_on_start INTEGER NOT NULL DEFAULT 0`：调度器停
 - `GET /api/v1/resources` 返回 `gpus[]` 与 `processes[]`（含 `gpuIndex`、`gpuUuid`、`pid`、`username`、`processName`、`usedMemory`）及 `processError`（成功时为 `null`）；成员 `wait_reason` 保留 `externally occupied: ...` 提示，不暴露其他成员的平台 `run_id`。
 - 个人通知与公共 SMTP 接口：`GET/POST /api/v1/hub/notifications/me`（成员读写自己的通知渠道与事件订阅）、`POST /api/v1/hub/notifications/test`（按渠道即时发送测试消息）、`GET/POST /api/v1/hub/settings/smtp`（管理员配置公共 SMTP 发件箱）。Hub 仅向实验提交者本人推送完成、失败与 30 分钟 0% 算力卡死通知。
 - `NodeConfig.shared_roots`（`dict[str, str]`）记录节点挂载的共享存储路径（如 NAS），`NodeConfig.min_free_disk_gb`（默认 `5.0` GiB）设置本地盘低空间暂停派发阈值；`GET /api/v1/info`、`GET /api/v1/assets` 与 `GET /api/v1/resources` 返回 `storage`（含 `local_root`、`disk` 剩余空间统计、`user_usage[]` 按成员统计的实验磁盘占用排行与 `shared_roots[]`）。Hub `GET /api/v1/hub/overview` 的每张 GPU 额外返回 `zeroUtilSeconds` 与 `stalled`（占卡期间连续 30 分钟 `0%` 利用率告警）。
+
+## 开放微内核插件清单与统一 API Schema（v0.3）
+
+### 声明式插件清单（`~/.config/rexp/plugins.yaml`，`schemaVersion: 1`）
+
+```yaml
+schemaVersion: 1
+allowedHosts: []           # 除回环/IP字面量/绑定host外，额外允许的公开域名（亦可用 REXP_ALLOWED_HOSTS 逗号分隔）
+monitoring:
+  mode: on-demand          # on-demand (0 viewers -> standby) | always
+  standbyGraceSeconds: 15
+auth:
+  strategy: none           # none (default v1) | forward-auth
+plugins:
+  auth:
+    forward-auth:
+      enabled: false
+      trustProxyHeaders: false    # 置于可信 TLS 反代（如 Traefik + Authelia）后显式置 true
+      trustedProxies: ["127.0.0.1", "::1"]  # 允许携带身份头的对端代理 IP / CIDR（未命中直接 401）
+      sharedSecretHeader: ""      # 可选：与反代约定的共享密钥头
+      sharedSecret: ""            # 可选：与反代约定的共享密钥值
+      userHeader: x-auth-request-user
+      fallbackUserHeader: x-forwarded-user
+      emailHeader: x-auth-request-email
+      groupsHeader: x-auth-request-groups
+      adminGroups: [admin]
+  modules:
+    jobs:
+      enabled: true
+      drainGuardIntervalSec: 30   # 周期单卡 Drain Guard + Slurm 节点叠加层刷新间隔秒数（0 禁用）
+  providers:
+    static-ssh:
+      enabled: true
+      hosts:
+        - id: node-a
+          name: Node A
+          zone: zone-a
+          alias: node-a
+          slurmNode: node-a
+          features: [fp16, bf16, fp8, vram32g, zone-a]
+          excludedGpus: [0]
+          excludedGpuReasons:
+            "0": hardware_fault
+```
+
+- **清单 Fail-Closed 策略**：显式指定 `--plugins-config` / `REXP_PLUGINS_CONFIG` 但文件缺失，或启动加载 YAML / schema 校验失败时，记录 `manifest.valid = false` 与 `errors`，并强制将 `auth.strategy` 置为 `"__invalid_manifest__"`（全路由 Fail-Closed 返回 `401`，绝不静默回退到 `none`）；运行期热重载（`POST /api/plugins/reload`）遇到坏清单时，保留上一次合法清单配置与认证策略不降级，仅更新 `manifest.valid = false` 与 `errors`。
+- **HTTP 安全与 TLS**：
+  - 全部微内核路由（`/api/me`、`/api/plugins`、`/api/plugins/*`、`/api/ai/*`、`/api/preemption/*`、`/mcp`）统一校验 Host 白名单（仅放行回环 `localhost`/`127.0.0.1`/`[::1]`、IPv4/IPv6 字面量、当前绑定 host 或 `REXP_ALLOWED_HOSTS`/`allowedHosts` 声明的公开主机名，防 DNS Rebinding，非法 Host 返回 `403`）；非 `GET`/`HEAD`/`OPTIONS` 请求额外校验 `Sec-Fetch-Site != cross-site`（否则 `403`）、`Origin` 与 `Host` 同源（否则 `403`）及非空请求体 `Content-Type` 必须为 `application/json`（否则 `415`）。
+  - 非回环绑定强制要求 `--tls-cert` + `--tls-key` 或显式 `--allow-http`；若非回环绑定且 `auth.strategy` 为 `none`，`serve_hub` 启动时向 `stderr` 打印醒目安全告警横幅。TLS 握手在 Handler 线程内带超时执行，防止半开 TCP 连接阻塞主监听循环。
+
+### 统一快照与 Slurm/云端 API 契约
+
+- `GET /api/healthz`：免认证探针（`ok`、`uptimeSec`、`nodes`、`sseClients`、`activeSshProcesses`、`monitoring`）。
+- `GET /api/me`、`GET /api/plugins`、`POST /api/plugins/reload`、`GET /api/stream`（`HTTP/1.1` + `Connection: close` + `X-Accel-Buffering: no`，推送 `snapshot`/`plugins`/`event` 及 20s 命名 `event: ping` 心跳）。
+- `GET /api/plugins/monitor/snapshot`：100% 兼容 `web/src/types.ts` `MonitorSnapshot`，每节点新增 `zone`、`features`、`slurmState`、`drainedGpus`、`excludedGpus`、`excludedGpuReasons`、`physicalToSlurmIndex`、`gpuOwners`、`gpuUpdatedAt`、`processesUpdatedAt`；`accelerator` 合法枚举统一为 `nvidia | amd | rocm | ascend | musa | dcu | none`；每卡新增 `slurmIndex`（屏蔽卡为 `null`）、`pstate`、`excluded`、`excludedReason`、`drained`、`drainReason`、`owner`、`stalled`、`stalledSince`、`stalledMinutes`；`summary` 剔除静态屏蔽与 `hardware_fault:` 故障卡并统计 `excludedGpus`/`drainedGpus`/`stalledGpus`。
+- `GET /api/plugins/health/report/:nodeId` 与 `POST /api/plugins/health/check/:nodeId`：返回 `HealthReport`，每卡新增 `pstate`、`pciePowerSaving`、`pcieStatus`（`optimal` / `idle_power_saving` / `degraded` / `excluded`）、`excluded`、`excludedReason`；限频告警掩码为 `0xE8`。
+- `GET /api/plugins/jobs/{status,nodes,capabilities,list,history}`、`GET /api/plugins/jobs/:jobId/logs?lines=200&stream=stdout|stderr`、`POST /api/plugins/jobs/{submit,interactive}`、`POST /api/plugins/jobs/:jobId/{cancel,report}`、`POST /api/plugins/jobs/nodes/:node/gpus/:gpuIndex/{drain,resume}`、`POST /api/plugins/jobs/drain-guard/reconcile`：统一使用 `ok_envelope`/`err_envelope` 与 10 态 `JOB_STATES`；`jobs/capabilities` 过滤纯故障卡型（`*_faulty` / 全卡 `hardware_fault:`）并额外返回 `gpuTypeFeatures: Record<string, string[]>`；`jobs/history` 运行 `sacct -a -X -S now-<days>days --json` 并在 `sacct` 不可用/超时时优雅降级返回 `historyAvailable: false`；`jobs/:jobId/logs` 按运行中 `squeue` / SQLite `job_meta` / `sacct` 解析路径，本地 `O_NOFOLLOW` 有界 `seek`、远端 SSH 校验目标与 `readlink -f` 落在允许日志根目录内再有界读取；`interactive` 使用真实 OS 用户、`srun --overlap` 并在未分配节点时返回 `status: "pending_allocation"`；`experiment` 作业前台执行 `rexp exec`；未注册 Slurm 节点（`UNKNOWN`/`NOT_RESPONDING`）调用单卡 Drain/Resume 返回 `409 SLURM_NODE_UNAVAILABLE`；周期 Drain Guard 支持待机单次安全探针、2-tick 释放防抖与 `mem > 500 MiB OR util > 5%` 占用判定。
+- `POST/GET/DELETE /mcp`、`GET /api/ai/skill`、`GET /api/ai/config`（`ai-mcp` 模块，默认启用，可通过 `plugins.modules.ai-mcp.enabled: false` 热禁用，统一走 `PluginHost.authenticate` 与 CSRF/Host 白名单检查）：
+  - `POST /mcp` 实现标准 MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0（`HTTP/1.1` 持久连接、`initialize` 协商 `protocolVersion` 并返回 `Mcp-Session-Id`，会话空闲 TTL `3600s`，未知/已删会话返回 `404`；批量上限 `64` 条，拒绝 `NaN`/`Infinity`；`notifications/initialized` 与 JSON-RPC Response 返回无 `Content-Type` 的 `202` 空体；`ping`、`tools/list`、`tools/call` 进程内调用 **16 个工具**（只读 9 / 写入 5 / 管理员 2，含 `slurm_job_logs` 与 3 个透明借卡工具），`slurm_cancel_job` 与 `preemption_cancel_borrow` 强制 `confirm: true`，禁暴露云实例释放/电源操作）；`GET /mcp` 返回 `405`（`Allow: POST, DELETE`）；`DELETE /mcp` 清理会话并返回 `204`（未知会话返回 `404`）。
+  - `GET /api/ai/skill` 默认返回 `text/markdown; charset=utf-8` 脱敏动态 `SKILL.md`（零私网 IP/凭据，调度器异常时优雅降级返回基础模板），`?format=json` 返回 `{ markdown, version, generatedAt, capabilitiesSummary }`。
+  - `GET /api/ai/config` 白名单校验 `Host` 与 `X-Forwarded-Proto`，返回 `{ protocolVersion, serverName, serverVersion, baseUrl, mcpUrl, skillUrl, toolsCount, tools[], clients: { claude, codex, agy, skillInstall } }`。
+- `GET /api/plugins/cloud/{providers,instances}`、`GET /api/plugins/cloud/:provider/{wallet,bills}`、`GET /api/plugins/cloud/:provider/instances/:instanceId/ssh`、`POST /api/plugins/cloud/:provider/instances/:instanceId/power`：自动脱敏密码与凭据；`power` 支持 `tier`（AutoDL Standard/Pro 路由）且 `action="release"` 强制要求 `confirm: true`；`instances` 透传 `regionErrors` 与厂商报错；未配置凭据时返回 `configured: false`。
+- **事件触发透明借卡 API（`/api/preemption/*` 与 64B `RexpGateShm`）**：
+  - `RexpGateShm`（64 字节小端二进制）：`offset 0` 为 `uint8 state`（`0=ACTIVE`、`1=LENT_OWNER`、`2=FROZEN_BORROWER`），`offset 1` 为 `version=1`，`offset 2` 为 `uint8 checkpointed`（`0=State A 未检查点`、`1=State B 已检查点`，为 1 时拦截门永不 fail-open 进入 `libcuda.so.1`），`offset 3` 为 `reserved0=0`，`offset 4..7` 为 `magic=0x50584552`，`offset 8..11` 为 `owner_pid`，`offset 12..15` 为 `generation`，`offset 16..63` 零填充；作业进程严格 `O_RDONLY`/`PROT_READ` 只读映射，守护进程原地 `pwrite` 更新。
+  - `GET /api/preemption/status`（`viewer+`）：返回 `ok_envelope({ enabled, nodes: [{ nodeId, slurmNode, available, isolationMode, memAvailableMiB, memReserveMiB, cudaCheckpointAvailable, gateLibAvailable, error, gpus: [{ index, state, eligible, disabledReason, ownerJobId, ownerPid, ownerVramMiB, ownerIdleStreakSec, effectiveMinIdleSec, predictedIdleSec, borrowerJobId, borrowerName, borrowerPid, borrowerState, lastReclaimMs, lastReclaimTrigger }] }], borrowJobs: [...], recentEvents: [...] })`。
+  - `POST /api/preemption/borrow`（`writer+`）：提交 `{ name, command, node?, gpuIndex?, workdir?, logPath?, autoRequeue?, env? }`，返回 `ok_envelope({ borrowId, name, node, gpuIndex, state, logPath, job })`。
+  - `POST /api/preemption/borrow/:borrowId/cancel`（`writer+`）：安全取消（强制 `#53` suspend-before-kill），返回 `ok_envelope({ borrowId, node, state: "CANCELLED", suspendBeforeKill })`。
+  - `GET /api/preemption/borrow/:borrowId/logs?lines=200&node=...`（`viewer+`）：强制防符号链接越权日志尾读，返回 `ok_envelope({ borrowId, node, path, lines, content, truncated })`。
+  - `POST /api/preemption/reclaim`（`admin`）：同步回收指定节点 GPU `{ node, gpuIndex, reason? }`，返回 `ok_envelope({ node, gpuIndex, reclaimed, durationMs, state })`。
+  - `MonitorSnapshot` 叠加字段：`GpuMetric` 可选附加 `preemption?: { state, borrowerJobId?, borrowerName?, borrowerState?, ownerJobId?, idleStreakSec?, lastReclaimMs? }`；新增 3 个 MCP 工具 `preemption_status`（`viewer+`）、`preemption_submit_borrow`（`writer+`）、`preemption_cancel_borrow`（`writer+`，强制 `confirm: true`），MCP 总计 16 个工具。
 - 中央控制面 HTTP API（`rexp hub serve`）：`/api/v1/hub/health`、`POST /api/v1/hub/auth/login|logout|password`、`GET/POST/DELETE /api/v1/hub/auth/mcp-token`（一键签发/轮换/吊销个人长期 MCP Token，固定 `member` 最小权限且不登出 Web 会话）、`GET /api/v1/hub/auth/me`（含关联的 `server_username`/`server_uid`）、`GET /api/v1/hub/overview`（后台 5 秒定时采样，含 `nodes[]`、`activeRun` 逐卡映射与 `totals.by_gpu_model`）、`GET /api/v1/hub/runs`（跨节点汇总实验列表，默认全员透明只读并标注 `is_owner`/`can_manage`，支持 `?mine=1` 与 `?owner=`）、`GET /api/v1/hub/queue`（跨节点汇总等待队列，支持「全部节点」视图及 `?mine=1` / `?owner=` / `?search=`）、`GET /api/v1/hub/tune`（跨节点汇总 Ray Tune 参数搜索列表，支持 `?mine=1` 与 `?owner=`）、`POST /api/v1/hub/placement/preview`（跨节点智能选机预览）、`POST /api/v1/hub/submit`（按显卡型号/显存/环境跨节点自动选机提交）、`/api/v1/hub/nodes`、`POST /api/v1/hub/join-tokens`（签发一次性接入码与可直接复制的安装命令及分步指引）、`POST /api/v1/hub/nodes/join`（新节点安装完成后主动回调注册）、`POST /api/v1/hub/nodes/<node_id>/status`、`GET/POST /api/v1/hub/nodes/<node_id>/deploy`（查询节点已保存的部署配置与一键更新/改配/重启指令，或对 Hub 托管 SSH 隧道节点触发远程拉取更新与重启）、`DELETE /api/v1/hub/nodes/<node_id>`、`POST /api/v1/hub/nodes/<node_id>/submit`（向指定节点远程提交实验，节点对应 `POST /api/v1/submit`，上限 64 MiB）、`/api/v1/hub/users` 与 `POST /api/v1/hub/users/<username>`（管理员创建/编辑账号并关联 `server_uid`/`server_username`）、`GET /api/v1/hub/audit`，以及定向代理 `/api/v1/hub/nodes/<node_id>/*`（含 `/runs/<id>/results` 结构化结果、`/runs/<id>/file?path=` 文本文件只读、`/runs/<id>/actions/evaluate|analyze` 远程触发评测分析、`/tune/<id>/trials|charts|trial/<tid>|policy` 参数搜索查询与本人/管理员让位策略切换；列表/队列默认全员透明只读，管理写操作按归属严格校验）。
+
+### 前端类型镜像（`web/src/types.ts`，Stage 2b）
+
+`web/src/types.ts` 是上述 API 在前端的唯一镜像，全部新字段均为**可选**（缺省兜底，旧 Hub 仍可渲染）：
+
+- `GpuMetric`：`pstate`、`slurmIndex`（`null` = 未纳管的故障屏蔽卡）、`excluded`/`excludedReason`、`drained`/`drainReason`、`owner: GpuOwner`（`source: "slurm" | "external"`，`jobId`/`jobName`/`user`/`pids`/`processName`）、`stalled`/`stalledSince`/`stalledMinutes`；`GpuProcess.user`。
+- `NodeSnapshot`：`zone`、`features`、`slurmNode`、`slurmState`、`drainedGpus: SlurmDrainedGpu[]`、`excludedGpus`、`excludedGpuReasons`、`physicalToSlurmIndex`、`gpuOwners`；`ClusterSummary`：`excludedGpus`、`drainedGpus`、`stalledGpus`。
+- `HealthGpuInfo`：`pstate`、`pciePowerSaving`、`pcieStatus`、`excluded`、`excludedReason`。界面规则：`pciePowerSaving` 或 `pcieStatus === "idle_power_saving"` 显示中性「P8 空载节能」，不画黄色警告三角；`excluded` 卡显示「故障屏蔽 · 原因 · 不参与调度与告警」。
+- `PluginStatuses`：`schedulers`、`preemption_hooks`、`manifest: PluginManifestStatus`（`schemaVersion`/`configPath`/`loadedFromFile`/`valid`/`errors[]`）、`authFailClosed`、`entryPointErrors[]`；`PluginEntry.kind` 增加 `"scheduler"` / `"preemption"`。
+- `StaticHostConfig`：`zone`、`features`、`excludedGpus`、`slurmNode`、`physicalToSlurmIndex`（编辑器原样保留）。
+- 作业：`SchedulerStatus`、`JobCapabilities`（`partitions`、`gpuTypes[]`、`features.{all,precision,interconnect,vram,zones}`、`nodes: SlurmCapNode[]`）、`SlurmJob`（时间字段为 **Unix 秒**；`allocatedGpuIndices` 为 Slurm 序号，界面按快照中每卡 `slurmIndex` → `index` 反查物理序号显示（含仅配置 `excludedGpus` 自动推导映射的主机；节点无遥测时才退回 `physicalToSlurmIndex`）；`jobs/history` 降级（`historyAvailable: false` 或请求失败）时界面仅温和提示，不影响运行中/排队中作业）、`JobReport`、`SubmitJobPayload`、`SubmitJobDetails.interactive: InteractiveSession`（`sshCommand`/`srunAttachCommand`/`vscodeUri`/`workdir`/`node`）、`OkEnvelope<D>`。
+- 云：`CloudProviderStatus`、`CloudInstance`（`mock: true` 为 `--mock` 演示实例，界面禁用其电源操作）、`CloudInstancesResponse`、`CloudWallet`、`CloudPowerAction`（`on`/`off`/`non_gpu`/`release`）、`CloudPowerResult`（HTTP 200 + `ok: false` 视为失败并提示 `message`）。
+- 错误：`api.ts` 的 `ApiError(message, status, code)` 同时解析 `error` 字符串与 `errorDetail.{code,message}`。
+- Mock 演示数据：`rexp hub serve --mock` 为运行中的模拟作业 `101`/`102` 预置 `report`（`progress`/`stage`/`message`/`metrics`），仅在尚无同 ID 自报时写入。

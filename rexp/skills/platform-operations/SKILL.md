@@ -619,4 +619,33 @@ Windows 使用当前用户 PATH 和目录继承的 ACL，不承诺 POSIX mode �
 
 `rexp api serve` 以单一节点守护进程同时运行 HTTP API、Unix socket broker 和内嵌调度器（`--start-scheduler` 可随守护进程立即开启调度，默认关闭等待管理 API 开启）；控制目录写入受跨进程文件锁保护，实验子进程 `WorkerStore` 在守护进程短暂重启时自动指数退避重试（默认最多 30s）。
 节点可通过 `rexp api storage-add <name> --path <abs_path>` 登记 NAS 共享存储并在 `/api/v1/info`、`/api/v1/assets` 与 `rexp info` / `rexp assets` 中暴露；成员可通过 `rexp queue / resources / assets / tune list` 查询队列、实时占卡人、公共资产和参数搜索，提交支持 `--version`（旧 `rexp lab <cmd>` 仅作为隐藏兼容别名保留）。
+
+## 统一开放微内核 Hub 与 Slurm 26.11 调度（v0.3）
+
+- 启动统一 Hub（默认免认证 `AuthPlugin=none`，按需采集 0 访客自动释放全部 SSH 子进程）：
+  - `rexp hub serve --host 127.0.0.1 --port 8800 --config hub.yaml --monitoring-mode on-demand --standby-grace 15`
+  - 离线/CI 演示与前端联调：`rexp hub serve --host 127.0.0.1 --port 8800 --mock`
+  - 非回环暴露与 TLS：`--tls-cert <cert.pem> --tls-key <key.pem>`（或仅在明确受控私网下加 `--allow-http`；非回环 + `auth.strategy: none` 会向 `stderr` 打印安全告警）；跨域名反代请配置 `--allowed-hosts` / `REXP_ALLOWED_HOSTS`（或 `allowedHosts`）放行公开 `Host`；多用户账号绑定支持 `rexp hub user-add <账号> --server-user <Linux用户名> [--server-uid <UID>]`。
+  - 可选自定义声明式插件清单：`--plugins-config ~/.config/rexp/plugins.yaml`（支持热重载 `POST /api/plugins/reload` 与 `enabled: false` 禁用内置插件；显式清单缺失或启动加载出错时强制 Fail-Closed 返回 401，热重载坏清单保留上次合法配置不降级）。
+  - 外部反代认证（`forward-auth`）：在 `plugins.yaml` 设置 `auth.strategy: forward-auth` 并配置 `plugins.auth.forward-auth.enabled: true`、`trustProxyHeaders: true` 与 `trustedProxies` CIDR（可选 `sharedSecretHeader`/`sharedSecret`、`userHeader`/`groupsHeader`/`adminGroups`）。
+- 原生 Streamable HTTP MCP 与动态集群 Skill（Stage 2c）：
+  - `POST /mcp`（`HTTP/1.1` 持久连接、MCP `2025-03-26` Streamable HTTP JSON-RPC 2.0，`Mcp-Session-Id` 空闲 TTL 3600s，未知/已删会话返回 404，批量上限 64；`notifications/initialized` 与响应对象返回无 `Content-Type` 的 `202`；`GET /mcp` 返回 405、`DELETE /mcp` 返回 204），进程内暴露 **16 个工具**（只读 9 项含 `slurm_job_logs`/`preemption_status` / 写入 5 项含 `preemption_submit_borrow`/`preemption_cancel_borrow` / 管理员 2 项；`slurm_cancel_job` 与 `preemption_cancel_borrow` 强制 `confirm: true`；严禁暴露云实例释放/电源操作）；
+  - `GET /api/ai/skill`（支持 `Accept: text/markdown` 与 `?format=json`）按实时集群能力动态渲染脱敏 `rexp-cluster` `SKILL.md`；
+  - `GET /api/ai/config` 返回 Claude Code / Codex CLI / Antigravity / 动态 Skill 的接入片段（受 Host 白名单与 CSRF 规则保护）。
+- Slurm 26.11 选卡、日志与单卡隔离：
+  - 通过 `/api/plugins/jobs/capabilities` 或 MCP `slurm_capabilities` 查看可用分区、节点、卡型（含异构按卡型 `availableGpuTypes` 与 `gpuTypeFeatures`，自动过滤纯故障 `*_faulty` 卡型）与硬件特征（`fp16`/`bf16`/`fp8`/`fp4`/`nvlink`/`vram*g`）；
+  - 提交支持按机器（`nodelist`）、排除节点（`exclude_nodes`）、卡型（`gpu_type`）、精度/互联能力（`features`/`exclude_features`/`enforce_nvlink`）、交互开卡（`job_kind="interactive"` 返回 `--overlap` 与 VS Code Remote-SSH URI）与规范实验前台执行（`rexp exec <project> <version> --config <yaml>`）；
+  - 通过 `GET /api/plugins/jobs/<job_id>/logs` 或 MCP `slurm_job_logs` 安全尾读运行中与 `sacct` 历史任务的本机/远端日志；
+  - 手动单卡排除（`manual_exclude:`）与静态坏卡屏蔽（`hardware_fault:`）受 `SingleGpuDrainGuard` 保护，绝不会随野进程退出而自动恢复（对未上线 `UNKNOWN`/`NOT_RESPONDING` 节点明确返回 `409 SLURM_NODE_UNAVAILABLE`）；周期对账默认每 30s 运行一次（`drainGuardIntervalSec`，`0` 禁用），支持待机单次安全探针、2-tick 释放防抖与 `mem > 500 MiB OR util > 5%` 占用判定；含坏卡的节点可通过 `physicalToSlurmIndex`（或结合 Slurm `gpusTotal` 自动判定恒等/压缩映射）精确对齐物理 GPU 与 Slurm GRES 索引；
+  - 运行中 Slurm 作业可通过 `POST /api/plugins/jobs/<job_id>/report` 或 `scontrol update JobId=$SLURM_JOB_ID Extra='{"progress":42.5,"stage":"epoch-2","metrics":{"loss":0.37}}'` 汇报 `progress`/`stage`/`metrics`；`sacct` 不可用时 `/api/plugins/jobs/history` 优雅降级返回 `historyAvailable: false` 与告警信息。
+- 云算力 Provider（AutoDL / SCNet / MornAI）：仅通过环境变量或本地配置提供凭据，未配置时静默返回 `configured: false`；`release` 强制后端 `confirm: true`；严禁将凭据或私网 IP 写入代码仓库。
+- 事件触发透明单卡借还（`rexp preempt` 与 `/api/preemption/*`）：
+  - 节点端通过 `tools/slurm-preempt/install-preempt-node.sh [--borrow-user <user>]` 或 `rexp preempt daemon --config /etc/rexp/preempt.yaml` 运行 `rexp-preemptd`（支持 `rexp preempt status|reclaim|release|register-owner|submit-borrow [--json-stdin]|cancel-borrow|borrow-logs|build-gate`，`--json-stdin` 经 stdin 传递借卡 JSON 避免密钥出现在远端 `ps` argv）；零 Slurm 源码改动，仅对单卡任务启用，强制 `MemAvailable` 安全裕量、WSL2 熔断、NVIDIA `#53` suspend-before-kill 与 `#66` `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`。
+  - Hub 侧通过 `GET /api/preemption/status`、`POST /api/preemption/borrow`、`POST /api/preemption/borrow/<id>/cancel`、`GET /api/preemption/borrow/<id>/logs`、`POST /api/preemption/reclaim` 及 MCP `preemption_status`/`preemption_submit_borrow`/`preemption_cancel_borrow` 统一编排；`SingleGpuDrainGuard` 自动豁免受管借卡 PID 避免误 Drain。
+
+### 统一 Web 界面（Stage 2b）
+
+- `rexp hub serve` 直接托管统一前端（`REXP_WEB_DIST` → 包内 `rexp/hub/web` → 仓库 `web/dist`），支持哈希路由（`#/monitor`、`#/jobs`、`#/cloud`、`#/system`）与 `npm --prefix web test` 前端单测；Node.js `monitor/` 已删除，不要再尝试 `node monitor/server/index.mjs`。离线演示：`rexp hub serve --host 127.0.0.1 --port 8800 --mock --monitoring-mode always`。
+- 页面：算力大盘（区域 × 状态筛选；抽屉内单卡「手动排除 / 恢复调度」走 `POST /api/plugins/jobs/nodes/<slurmNode>/gpus/<物理序号>/drain|resume` 且 `indexSpace=physical`，带撤销；非静态 `hardware_fault` 卡支持管理员确认后强制恢复，静态 `excludedGpus` 需在主机配置中修改）、作业与选卡（可视化选卡 + 实时 Slurm 参数 + 任意命令 / 交互开发卡 / `rexp exec` 规范实验三种显式提交 + 每张作业卡内置「日志」弹窗 + 队列取消二次确认）、云算力（余额、实例、SSH 按需获取与复制、开机 / 无卡开机 / 关机可撤销，释放需输入实例名并带 `confirm: true`）、插件与节点（`plugins.yaml` 状态与热重载、主机区域 / 加速器类型 / 能力标签 / 坏卡屏蔽与原因编辑）。
+- 界面只是同一套 `/api/plugins/*` 接口的前端；Agent 自动化仍优先使用 CLI / MCP（`slurm_capabilities` 等），不要模拟点击。
 中央控制面（内嵌轻量化 Web UI `GET /` 与 HTTP API 共用服务）通过 `rexp hub init / serve / node-add / node-list / node-status / user-add / user-list / overview` 聚合多台算力节点，强制校验 `X-REXP-Node`、维护管理员定时过期会话与审计日志，并提供 `/api/v1/hub/*` 标准接口；管理员可通过 `user-add --server-user` 或 Web UI 按服务器 UID 关联成员账号，并通过 `rexp api env-add / env-promote` 登记或提升全组共享环境。看板默认采用“全员只读透明 + 本人可管理 + 管理员全权”模式（每条记录含 `is_owner`/`can_manage`，支持 `--mine` 与按提交者筛选）。Web UI、CLI（`rexp hub tune`）与 Hub MCP（`tune_searches` / `tune_summary` / `tune_trials` / `tune_trial_detail` / `tune_policy`）完整支持跨节点 Ray Tune 搜索查看、收敛/分布/Pareto 图表与本人或管理员 `yield_to_normal` 让位切换。支持 `rexp hub placement-preview` 与 `rexp hub submit auto` 按显卡型号/显存/环境跨节点智能选机，同时保留显式指定节点。AI Agent 可只配置一个 `rexp hub mcp` 管理全集群实验（含 `run_results`、`run_read_file`、`run_evaluate`、`run_analyze` 直读与触发结果分析，以及失败自动附带 `runner.err` 尾部排障摘要），新机接入 Hub 后按 `node_id` 或 `auto` 立即可用；通用 Linux 排错继续配合 SSH-MCP 使用。新节点可通过 `rexp hub join-token` 签发一次性接入码与复制即用命令，配合 `install-lab-node.sh --join ... --join-token ...` 自动回调注册。

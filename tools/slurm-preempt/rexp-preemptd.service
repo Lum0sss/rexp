@@ -1,0 +1,23 @@
+[Unit]
+Description=REXP Event-Driven Transparent GPU Borrowing Daemon (rexp-preemptd)
+After=network-online.target slurmd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rexp preempt daemon --config /etc/rexp/preempt.yaml
+ExecStopPost=-/bin/rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=rexp-preempt
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=rexp-preempt
+StateDirectoryMode=0750
+LogsDirectory=rexp-preempt
+LogsDirectoryMode=0755
+LimitNOFILE=65536
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -3,21 +3,62 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import re
+import shlex
 import threading
 import time
+from urllib.parse import urlsplit
 
+from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
 from rexp.hub.node_client import NodeClientError, probe_node, request_node
-from rexp.hub.ssh_tunnel import SshTunnelManager, extract_remote_port
 from rexp.hub.store import HubStore, verify_password
 from rexp.server.resource_snapshot import vram_busy_threshold_mb
+
+_LOG = logging.getLogger("rexp.hub.service")
 
 ADMIN_SESSION_TTL_SECONDS = 1800.0   # 30 minutes; never auto-extended by polling
 MEMBER_SESSION_TTL_SECONDS = 86400.0  # 24 hours
 GPU_STALL_THRESHOLD_SECONDS = 1800.0  # 30 minutes of continuous 0% utilization while occupied
+_MAX_TRACKED_RUN_STATES = 5000
+_MAX_NOTIFIED_STALLS = 5000
 
 _MEMBER_ALLOWED_ACTIONS = {"pause", "resume", "cancel", "clean", "retry", "evaluate", "analyze"}
 _ADMIN_ONLY_ACTIONS = {"priority", "expedite"}
+
+
+def _validate_http_url(url: str, label: str = "api_url") -> str:
+    clean = str(url or "").strip()
+    parsed = urlsplit(clean)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise HubError(400, f"Invalid {label}: must be an http:// or https:// URL")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in clean):
+        raise HubError(400, f"Invalid {label}: control characters or whitespace not allowed")
+    return clean.rstrip("/")
+
+
+def _is_allowed_node_get_path(parts: list[str]) -> bool:
+    if not parts:
+        return False
+    if len(parts) == 1 and parts[0] in ("info", "status", "resources", "assets", "scheduler", "runs", "queue", "tune"):
+        return True
+    if parts == ["accounts", "resolve"]:
+        return True
+    if parts[0] == "runs":
+        if len(parts) == 2:
+            return True
+        if len(parts) == 3 and parts[2] in ("logs", "results", "file", "priority-plan"):
+            return True
+        return False
+    if parts[0] == "tune":
+        if len(parts) == 2:
+            return True
+        if len(parts) == 3 and parts[2] in ("trials", "charts"):
+            return True
+        if len(parts) == 4 and parts[2] == "trial":
+            return True
+        return False
+    return False
 
 
 class HubError(Exception):
@@ -45,18 +86,20 @@ class HubService:
         self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
         self.stall_threshold_seconds = max(0.01, float(stall_threshold_seconds))
         self._cache_lock = threading.Lock()
+        self._overview_cond = threading.Condition(self._cache_lock)
+        self._overview_refreshing = False
         self._cached_overview: dict | None = None
         self._cached_at: float = 0.0
         self._zero_util_since: dict[tuple[str, int], tuple[str, float]] = {}
         self._seen_run_status: dict[tuple[str, str], str] = {}
         self._initialized_nodes: set[str] = set()
-        self._notified_stalls: set[tuple[str, str]] = set()
+        self._notified_stalls: dict[tuple[str, str, int], float] = {}
+        self._notify_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rexp-hub-notify")
+        self._notify_closed = False
         self._poller_stop = threading.Event()
         self._poller_thread: threading.Thread | None = None
-        self.tunnels = SshTunnelManager(store)
 
     def start_poller(self) -> None:
-        self.tunnels.restore_persisted()
         if self._poller_thread and self._poller_thread.is_alive():
             return
         self._poller_stop.clear()
@@ -65,18 +108,25 @@ class HubService:
             while not self._poller_stop.is_set():
                 try:
                     self.cluster_overview(force_refresh=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.warning("Hub overview poller tick failed: %s", exc)
                 self._poller_stop.wait(self.poll_interval_seconds)
 
         self._poller_thread = threading.Thread(target=_run, name="rexp-hub-poller", daemon=True)
         self._poller_thread.start()
 
-    def stop_poller(self, *, detach_tunnels: bool = False) -> None:
+    def stop_poller(self) -> None:
         self._poller_stop.set()
         if self._poller_thread and self._poller_thread.is_alive():
             self._poller_thread.join(timeout=3.0)
-        self.tunnels.stop_all(detach=detach_tunnels)
+        with self._cache_lock:
+            closed = self._notify_closed
+            self._notify_closed = True
+        if not closed:
+            try:
+                self._notify_executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                self._notify_executor.shutdown(wait=False)
 
     # ---------------- auth & sessions ----------------------------------
     def login(self, username: str, password: str) -> dict:
@@ -277,10 +327,21 @@ class HubService:
     def update_smtp_settings(self, session: dict, body: dict) -> dict:
         self._require_admin(session)
         existing = self.store.get_hub_setting("smtp") or {}
+        raw_port = body.get("port", existing.get("port", 465))
+        try:
+            port_val = parse_strict_int(raw_port if raw_port not in (None, "") else 465, "port")
+        except ValueError as exc:
+            raise HubError(400, str(exc)) from exc
+        if not (1 <= port_val <= 65535):
+            raise HubError(400, f"SMTP port out of range (1..65535): {port_val}")
+        try:
+            use_ssl = parse_strict_bool(body.get("use_ssl"), "use_ssl", default=bool(existing.get("use_ssl", True)))
+        except ValueError as exc:
+            raise HubError(400, str(exc)) from exc
         updated = {
             "host": str(body.get("host", existing.get("host", ""))).strip(),
-            "port": int(body.get("port", existing.get("port", 465)) or 465),
-            "use_ssl": bool(body.get("use_ssl", existing.get("use_ssl", True))),
+            "port": port_val,
+            "use_ssl": use_ssl,
             "username": str(body.get("username", existing.get("username", ""))).strip(),
             "from_email": str(body.get("from_email", existing.get("from_email", ""))).strip(),
             "password": str(body["password"]) if body.get("password") else existing.get("password", ""),
@@ -315,11 +376,13 @@ class HubService:
             events = cfg.get("events") if isinstance(cfg.get("events"), dict) else {"completed": True, "failed": True, "stalled": True}
             if not events.get(event_key, True):
                 continue
-            threading.Thread(
-                target=dispatch_user_notification,
-                args=(self.store, username, title, body),
-                daemon=True,
-            ).start()
+            with self._cache_lock:
+                if self._notify_closed:
+                    return
+                try:
+                    self._notify_executor.submit(dispatch_user_notification, self.store, username, title, body)
+                except RuntimeError:
+                    return
 
     def list_users(self, session: dict) -> dict:
         self._require_admin(session)
@@ -378,66 +441,26 @@ class HubService:
         node_id: str | None = None,
         description: str = "",
         connection_code: str | None = None,
-        ssh_command: str | None = None,
-        ssh_password: str | None = None,
     ) -> dict:
         if session is not None:
             self._require_admin(session)
-        code_api_url = ""
         if connection_code and str(connection_code).strip():
             decoded = self.decode_node_connection_code(str(connection_code))
-            code_api_url = str(decoded.get("api_url", "")).strip()
-            api_url = (api_url or "").strip() or code_api_url
+            api_url = (api_url or "").strip() or str(decoded.get("api_url", "")).strip()
             token = (token or "").strip() or str(decoded.get("token", "")).strip()
             node_id = (node_id or "").strip() or (str(decoded.get("node_id", "")).strip() or None)
             description = (description or "").strip() or str(decoded.get("description", "")).strip()
 
-        clean_ssh = (ssh_command or "").strip()
-        clean_ssh_pass = str(ssh_password or "")
-        staging_key: str | None = None
-        remote_port: int | None = None
-        if clean_ssh:
-            if not token:
-                raise HubError(400, "Connection code (or node token) is required when configuring an SSH tunnel")
-            remote_port = extract_remote_port(code_api_url or api_url or "http://127.0.0.1:8787")
-            existing_tunnel = self.tunnels.tunnel_status(node_id) if node_id else None
-            pref_port = existing_tunnel.get("local_port") if existing_tunnel else None
-            try:
-                staging_key, worker = self.tunnels.open_staging_tunnel(
-                    ssh_command=clean_ssh,
-                    ssh_password=clean_ssh_pass,
-                    remote_port=remote_port,
-                    preferred_local_port=pref_port,
-                )
-            except (ValueError, RuntimeError) as exc:
-                raise HubError(400, f"SSH tunnel error: {exc}") from exc
-            scheme = "https" if (code_api_url or api_url).startswith("https://") else "http"
-            api_url = f"{scheme}://127.0.0.1:{worker.local_port}"
-
         if not api_url or not token:
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(400, "Both api_url and token are required")
+        api_url = _validate_http_url(api_url, "api_url")
         try:
             info = probe_node(api_url, token, verify_tls=self.verify_tls)
         except NodeClientError as exc:
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(exc.status, exc.message) from exc
         resolved_id = node_id or info.get("node_id")
         if not resolved_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", resolved_id):
-            if staging_key:
-                self.tunnels.discard_staging_tunnel(staging_key)
             raise HubError(400, "Invalid node_id")
-        tunnel_meta = None
-        if staging_key and remote_port is not None:
-            tunnel_meta = self.tunnels.commit_staging_tunnel(
-                staging_key,
-                resolved_id,
-                ssh_command=clean_ssh,
-                ssh_password=clean_ssh_pass,
-                remote_port=remote_port,
-            )
         record = self.store.upsert_node(
             node_id=resolved_id,
             api_url=api_url,
@@ -455,11 +478,8 @@ class HubService:
                 detail={
                     "api_url": api_url,
                     "node_instance_id": info["node_instance_id"],
-                    "ssh_tunnel": tunnel_meta["target"] if tunnel_meta else None,
                 },
             )
-        if tunnel_meta:
-            record = {**record, "ssh_tunnel": tunnel_meta}
         return record
 
     def set_node_status(self, session: dict | None, node_id: str, status: str) -> dict:
@@ -481,7 +501,6 @@ class HubService:
     def remove_node(self, session: dict | None, node_id: str) -> dict:
         if session is not None:
             self._require_admin(session)
-        self.tunnels.remove_tunnel(node_id)
         self.store.remove_node(node_id)
         with self._cache_lock:
             self._cached_overview = None
@@ -511,8 +530,6 @@ class HubService:
         if not node:
             raise HubError(404, f"Node {node_id!r} not found")
         info = node.get("last_info") if isinstance(node.get("last_info"), dict) else {}
-        tunnel = self.tunnels.tunnel_status(node_id)
-        ssh_edit = self.tunnels.get_tunnel_edit_info(node_id)
 
         # Pull latest cached scheduler auto_start if available in overview cache.
         cached_auto = True
@@ -523,12 +540,8 @@ class HubService:
                     cached_auto = bool(ov_node["scheduler"]["auto_start"])
 
         parsed_url = urlsplit(node["api_url"])
-        if tunnel:
-            bind_host = "127.0.0.1"
-            bind_port = int(tunnel.get("remote_port") or 8787)
-        else:
-            bind_host = parsed_url.hostname or "0.0.0.0"
-            bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
+        bind_host = parsed_url.hostname or "0.0.0.0"
+        bind_port = int(parsed_url.port or (443 if parsed_url.scheme == "https" else 8787))
 
         current_root = str(info.get("platform_root") or "/srv/rexp-lab")
         current_cloud = bool(info.get("cloud_container"))
@@ -541,7 +554,7 @@ class HubService:
 
         cli_upgrade_parts = [f"{sudo_prefix}/opt/rexp-lab/runtime/bin/rexp api upgrade"]
         if eff_root != current_root:
-            cli_upgrade_parts.append(f"--root {eff_root}")
+            cli_upgrade_parts.append(f"--root {shlex.quote(eff_root)}")
         if eff_cloud != current_cloud:
             cli_upgrade_parts.append("--cloud-container" if eff_cloud else "--multi-user")
         if eff_auto != cached_auto:
@@ -550,9 +563,9 @@ class HubService:
         restart_cmd = f"{sudo_prefix}/opt/rexp-lab/runtime/bin/rexp api restart"
 
         install_flags = [
-            f"--node-id {node_id}",
-            f"--root {eff_root}",
-            f"--host {bind_host}",
+            f"--node-id {shlex.quote(node_id)}",
+            f"--root {shlex.quote(eff_root)}",
+            f"--host {shlex.quote(bind_host)}",
             f"--port {bind_port}",
             "--allow-http",
             "--emit-code",
@@ -599,12 +612,8 @@ class HubService:
             "port": bind_port,
             "cloud_container": eff_cloud,
             "auto_start": eff_auto,
-            "has_ssh_tunnel": bool(tunnel),
-            "ssh_tunnel": ssh_edit,
             "upgrade_command": upgrade_cmd,
             "restart_command": restart_cmd,
-            "_remote_upgrade_script": remote_upgrade_script,
-            "_remote_restart_script": remote_restart_script,
         }
 
     def get_node_deploy_info(self, session: dict, node_id: str, query: dict | None = None) -> dict:
@@ -628,52 +637,6 @@ class HubService:
                 self._cached_overview = None
 
         remote_action = body.get("remote_action")
-        if remote_action == "reconnect_ssh":
-            node = self.store.get_node(node_id, include_secret=True)
-            if not node:
-                raise HubError(404, f"Node {node_id!r} not found")
-            new_ssh_cmd = str(body.get("ssh_command") or "").strip()
-            raw_pw = body.get("ssh_password")
-            clear_pw = bool(body.get("clear_ssh_password", False))
-            existing_edit = self.tunnels.get_tunnel_edit_info(node_id)
-            default_remote = existing_edit.get("remote_port") or extract_remote_port(node["api_url"])
-            remote_port = int(body.get("remote_port") or default_remote or 8787)
-            try:
-                updated_ssh = self.tunnels.update_node_tunnel(
-                    node_id,
-                    ssh_command=new_ssh_cmd,
-                    ssh_password=str(raw_pw) if raw_pw not in (None, "") else None,
-                    clear_password=clear_pw,
-                    remote_port=remote_port,
-                )
-            except (ValueError, RuntimeError) as exc:
-                raise HubError(400, f"SSH 隧道重连失败: {exc}") from exc
-            if updated_ssh.get("enabled") and updated_ssh.get("local_port"):
-                scheme = "https" if str(node["api_url"]).startswith("https://") else "http"
-                new_api_url = f"{scheme}://127.0.0.1:{updated_ssh['local_port']}"
-                self.store.upsert_node(
-                    node_id=node_id,
-                    api_url=new_api_url,
-                    node_instance_id=node["node_instance_id"],
-                    token=node["token"],
-                    description=node["description"],
-                    info=node.get("last_info"),
-                )
-            with self._cache_lock:
-                self._cached_overview = None
-            self.store.record_audit(
-                actor=session["username"],
-                role=session["role"],
-                action="node.ssh_tunnel.update",
-                target_node=node_id,
-                detail={"enabled": updated_ssh.get("enabled"), "local_port": updated_ssh.get("local_port")},
-            )
-            fresh_spec = self._node_deploy_spec(node_id)
-            return {
-                "ok": True,
-                "spec": {k: v for k, v in fresh_spec.items() if not k.startswith("_")},
-            }
-
         spec = self._node_deploy_spec(
             node_id,
             root_dir=body.get("root_dir"),
@@ -683,27 +646,10 @@ class HubService:
         public_spec = {k: v for k, v in spec.items() if not k.startswith("_")}
         if not remote_action:
             return {"ok": True, "spec": public_spec}
-        if remote_action not in ("upgrade", "restart"):
-            raise HubError(400, "remote_action must be 'upgrade' or 'restart'")
-        raw_script = spec["_remote_upgrade_script"] if remote_action == "upgrade" else spec["_remote_restart_script"]
-        script = "set -e\n" + raw_script + "\n"
-        try:
-            exec_res = self.tunnels.run_remote_script(node_id, script, timeout=120.0)
-        except (ValueError, RuntimeError) as exc:
-            raise HubError(400, str(exc)) from exc
-        with self._cache_lock:
-            self._cached_overview = None
-        self.store.record_audit(
-            actor=session["username"],
-            role=session["role"],
-            action=f"node.remote_{remote_action}",
-            target_node=node_id,
-            detail={"root_dir": spec["root_dir"], "cloud_container": spec["cloud_container"], "ok": exec_res["ok"]},
+        raise HubError(
+            400,
+            "Managed SSH tunnels have been removed in the unified micro-kernel; use Slurm or direct SSH aliases.",
         )
-        if not exec_res["ok"]:
-            err_tail = (exec_res["stderr"] or exec_res["stdout"] or f"exit code {exec_res['returncode']}").strip()[-600:]
-            raise HubError(400, f"远程执行失败: {err_tail}")
-        return {"ok": True, "spec": public_spec, "execution": exec_res}
 
     def create_join_token(
         self,
@@ -736,21 +682,24 @@ class HubService:
             node_id_hint=node_id_hint,
             description=description,
         )
-        resolved_hub = (hub_url or "http://<HUB_HOST>:8800").rstrip("/")
+        if hub_url:
+            resolved_hub = _validate_http_url(hub_url, "hub_url")
+        else:
+            resolved_hub = "http://<HUB_HOST>:8800"
         host_arg = clean_host or "<NODE_IP>"
         port_flag = f" --port {port_num}" if port_num is not None else ""
         cmd_parts = [
             "sudo bash tools/lab-node/install-lab-node.sh",
-            f"--join {resolved_hub}",
-            f"--join-token {record['join_token']}",
-            f"--host {host_arg}{port_flag} --allow-http",
+            f"--join {shlex.quote(resolved_hub)}",
+            f"--join-token {shlex.quote(record['join_token'])}",
+            f"--host {shlex.quote(host_arg)}{port_flag} --allow-http",
         ]
         if auto_start:
             cmd_parts.append("--start-scheduler --enable-boot")
         if node_id_hint:
-            cmd_parts.append(f"--node-id {node_id_hint}")
+            cmd_parts.append(f"--node-id {shlex.quote(str(node_id_hint))}")
         if description:
-            cmd_parts.append(f"--description \"{description}\"")
+            cmd_parts.append(f"--description {shlex.quote(str(description))}")
         command = " ".join(cmd_parts)
         self.store.record_audit(
             actor=actor,
@@ -792,6 +741,7 @@ class HubService:
             raise HubError(401, "Join token is invalid, expired, or already used")
         if not api_url or not node_token:
             raise HubError(400, "Both api_url and token are required")
+        api_url = _validate_http_url(api_url, "api_url")
         try:
             info = probe_node(api_url, node_token, verify_tls=self.verify_tls)
         except NodeClientError as exc:
@@ -822,29 +772,13 @@ class HubService:
 
     # ---------------- cluster overview ---------------------------------
     def _poll_one_node(self, node: dict, *, actor: str, include_resources: bool) -> dict:
-        tunnel_info = self.tunnels.tunnel_status(node["node_id"])
         api_url = node["api_url"]
-        if tunnel_info and tunnel_info.get("local_port"):
-            scheme = "https" if str(api_url).startswith("https://") else "http"
-            expected_url = f"{scheme}://127.0.0.1:{tunnel_info['local_port']}"
-            if api_url != expected_url:
-                api_url = expected_url
-                node = {**node, "api_url": expected_url}
-                self.store.upsert_node(
-                    node_id=node["node_id"],
-                    api_url=expected_url,
-                    node_instance_id=node["node_instance_id"],
-                    token=node["token"],
-                    description=node["description"],
-                    info=node.get("last_info"),
-                )
         base = {
             "node_id": node["node_id"],
             "api_url": api_url,
             "node_instance_id": node["node_instance_id"],
             "status": node["status"],
             "description": node["description"],
-            "ssh_tunnel": tunnel_info,
         }
         if node["status"] == "disabled":
             return {**base, "online": False, "error": "Node is disabled"}
@@ -905,6 +839,13 @@ class HubService:
                         self._seen_run_status[r_key] = new_st
                         if initialized and old_st in {"RUNNING", "PAUSING", "PENDING", "WAITING_FOR_RESOURCE", "WAITING_FOR_SCHEDULE"} and new_st in {"COMPLETED", "FAILED"}:
                             transitions.append((r, new_st))
+                    if len(self._seen_run_status) > _MAX_TRACKED_RUN_STATES:
+                        active_seen_keys = {(node["node_id"], r.get("run_id") or "") for r in recent_runs}
+                        for old_k in list(self._seen_run_status.keys()):
+                            if len(self._seen_run_status) <= _MAX_TRACKED_RUN_STATES // 2:
+                                break
+                            if old_k not in active_seen_keys:
+                                self._seen_run_status.pop(old_k, None)
                     self._initialized_nodes.add(node["node_id"])
                 for r, new_st in transitions:
                     ev = "completed" if new_st == "COMPLETED" else "failed"
@@ -936,6 +877,7 @@ class HubService:
                             gpu_runs[idx] = {
                                 "run_id": run.get("run_id"),
                                 "project": run.get("project"),
+                                "owner_uid": run.get("owner_uid"),
                                 "owner_name": run.get("owner_name"),
                                 "status": run.get("status"),
                                 "progress": run.get("progress"),
@@ -958,9 +900,21 @@ class HubService:
                         active_run = gpu_runs.get(idx)
                         card_procs = procs_by_gpu.get(idx, [])
                         used_mem = g.get("usedMemory")
+                        used_mem_float: float | None = None
+                        if used_mem is not None and not isinstance(used_mem, bool):
+                            try:
+                                used_mem_float = float(used_mem)
+                            except (TypeError, ValueError):
+                                used_mem_float = None
                         thresh_mb = vram_busy_threshold_mb(res_backend, g.get("totalMemory"))
-                        occupied = bool(active_run) or bool(card_procs) or (used_mem is not None and used_mem * 1024 >= thresh_mb)
+                        occupied = bool(active_run) or bool(card_procs) or (used_mem_float is not None and used_mem_float * 1024 >= thresh_mb)
                         util = g.get("utilization")
+                        util_float: float | None = None
+                        if util is not None and not isinstance(util, bool):
+                            try:
+                                util_float = float(util)
+                            except (TypeError, ValueError):
+                                util_float = None
                         holder_tag = (
                             f"run:{active_run['run_id']}"
                             if active_run
@@ -969,7 +923,7 @@ class HubService:
                         key = (node["node_id"], idx)
                         idle_secs = 0.0
                         stalled = False
-                        if isinstance(idx, int) and occupied and util is not None and float(util) <= 0.0:
+                        if isinstance(idx, int) and occupied and util_float is not None and util_float <= 0.0:
                             active_keys.add(key)
                             with self._cache_lock:
                                 prev = self._zero_util_since.get(key)
@@ -981,15 +935,19 @@ class HubService:
                             idle_secs = max(0.0, now_mono - since)
                             stalled = idle_secs >= self.stall_threshold_seconds
                             if stalled and active_run:
-                                stall_key = (node["node_id"], active_run["run_id"])
+                                stall_key = (node["node_id"], str(active_run["run_id"]), idx)
                                 with self._cache_lock:
                                     should_alert = stall_key not in self._notified_stalls
                                     if should_alert:
-                                        self._notified_stalls.add(stall_key)
+                                        if len(self._notified_stalls) >= _MAX_NOTIFIED_STALLS:
+                                            evict_n = len(self._notified_stalls) // 2
+                                            for old_sk in list(self._notified_stalls.keys())[:evict_n]:
+                                                self._notified_stalls.pop(old_sk, None)
+                                        self._notified_stalls[stall_key] = now_mono
                                 if should_alert:
                                     mins = max(1, int(idle_secs // 60))
                                     self._notify_owner_async(
-                                        owner_uid=None,
+                                        owner_uid=active_run.get("owner_uid"),
                                         owner_name=active_run.get("owner_name"),
                                         event_key="stalled",
                                         title=f"[REXP] 疑似卡死告警 · {node['node_id']}/{active_run['run_id']}",
@@ -999,7 +957,7 @@ class HubService:
                             with self._cache_lock:
                                 self._zero_util_since.pop(key, None)
                                 if active_run:
-                                    self._notified_stalls.discard((node["node_id"], active_run["run_id"]))
+                                    self._notified_stalls.pop((node["node_id"], str(active_run["run_id"]), idx), None)
                         enriched_gpus.append({
                             **g,
                             "activeRun": active_run,
@@ -1034,79 +992,100 @@ class HubService:
         include_resources: bool = True,
         force_refresh: bool = False,
     ) -> dict:
-        if include_resources and not force_refresh:
-            with self._cache_lock:
+        cache_ttl = max(3.0, self.poll_interval_seconds + 2.0)
+        joined_inflight = False
+        if include_resources:
+            with self._overview_cond:
                 if (
-                    self._cached_overview is not None
-                    and (time.monotonic() - self._cached_at) < max(3.0, self.poll_interval_seconds + 2.0)
+                    not force_refresh
+                    and self._cached_overview is not None
+                    and (time.monotonic() - self._cached_at) < cache_ttl
                 ):
                     return self._cached_overview
-        actor = f"{session['role']}:{session['username']}" if session else "central-hub"
-        nodes = self.store.list_nodes(include_secret=True)
-        if not nodes:
-            empty = {
-                "nodes": [],
-                "totals": {"nodes": 0, "online_nodes": 0, "gpus": 0, "busy_gpus": 0, "free_gpus": 0, "by_gpu_model": {}},
+                while self._overview_refreshing:
+                    joined_inflight = True
+                    self._overview_cond.wait(timeout=15.0)
+                if (
+                    joined_inflight
+                    and not force_refresh
+                    and self._cached_overview is not None
+                    and (time.monotonic() - self._cached_at) < cache_ttl
+                ):
+                    return self._cached_overview
+                self._overview_refreshing = True
+
+        try:
+            actor = f"{session['role']}:{session['username']}" if session else "central-hub"
+            nodes = self.store.list_nodes(include_secret=True)
+            if not nodes:
+                empty = {
+                    "nodes": [],
+                    "totals": {"nodes": 0, "online_nodes": 0, "gpus": 0, "busy_gpus": 0, "free_gpus": 0, "by_gpu_model": {}},
+                    "polled_at": time.time(),
+                }
+                if include_resources:
+                    with self._overview_cond:
+                        self._cached_overview = empty
+                        self._cached_at = time.monotonic()
+                return empty
+            with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+                results = list(pool.map(lambda n: self._poll_one_node(n, actor=actor, include_resources=include_resources), nodes))
+
+            online_count = 0
+            total_gpus = 0
+            busy_gpus = 0
+            by_model: dict[str, dict[str, int]] = {}
+
+            for item in results:
+                if not item.get("online"):
+                    continue
+                online_count += 1
+                res = item.get("resources") or {}
+                res_backend = res.get("acceleratorBackend") or "cuda"
+                gpus = res.get("gpus") or []
+                procs = res.get("processes") or []
+                busy_indices = {p.get("gpuIndex") for p in procs if isinstance(p.get("gpuIndex"), int)}
+                for gpu in gpus:
+                    total_gpus += 1
+                    used = gpu.get("usedMemory")
+                    thresh_mb = vram_busy_threshold_mb(res_backend, gpu.get("totalMemory"))
+                    is_busy = (
+                        bool(gpu.get("activeRun"))
+                        or (gpu.get("index") in busy_indices)
+                        or (used is not None and used * 1024 >= thresh_mb)
+                    )
+                    if is_busy:
+                        busy_gpus += 1
+                    model_name = gpu.get("name") or "Unknown"
+                    entry = by_model.setdefault(model_name, {"total": 0, "busy": 0, "free": 0})
+                    entry["total"] += 1
+                    if is_busy:
+                        entry["busy"] += 1
+                    else:
+                        entry["free"] += 1
+
+            snapshot = {
+                "nodes": results,
+                "totals": {
+                    "nodes": len(results),
+                    "online_nodes": online_count,
+                    "gpus": total_gpus,
+                    "busy_gpus": busy_gpus,
+                    "free_gpus": total_gpus - busy_gpus,
+                    "by_gpu_model": by_model,
+                },
                 "polled_at": time.time(),
             }
             if include_resources:
-                with self._cache_lock:
-                    self._cached_overview = empty
+                with self._overview_cond:
+                    self._cached_overview = snapshot
                     self._cached_at = time.monotonic()
-            return empty
-        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-            results = list(pool.map(lambda n: self._poll_one_node(n, actor=actor, include_resources=include_resources), nodes))
-
-        online_count = 0
-        total_gpus = 0
-        busy_gpus = 0
-        by_model: dict[str, dict[str, int]] = {}
-
-        for item in results:
-            if not item.get("online"):
-                continue
-            online_count += 1
-            res = item.get("resources") or {}
-            res_backend = res.get("acceleratorBackend") or "cuda"
-            gpus = res.get("gpus") or []
-            procs = res.get("processes") or []
-            busy_indices = {p.get("gpuIndex") for p in procs if isinstance(p.get("gpuIndex"), int)}
-            for gpu in gpus:
-                total_gpus += 1
-                used = gpu.get("usedMemory")
-                thresh_mb = vram_busy_threshold_mb(res_backend, gpu.get("totalMemory"))
-                is_busy = (
-                    bool(gpu.get("activeRun"))
-                    or (gpu.get("index") in busy_indices)
-                    or (used is not None and used * 1024 >= thresh_mb)
-                )
-                if is_busy:
-                    busy_gpus += 1
-                model_name = gpu.get("name") or "Unknown"
-                entry = by_model.setdefault(model_name, {"total": 0, "busy": 0, "free": 0})
-                entry["total"] += 1
-                if is_busy:
-                    entry["busy"] += 1
-                else:
-                    entry["free"] += 1
-
-        snapshot = {
-            "nodes": results,
-            "totals": {
-                "nodes": len(results),
-                "online_nodes": online_count,
-                "gpus": total_gpus,
-                "busy_gpus": busy_gpus,
-                "free_gpus": total_gpus - busy_gpus,
-                "by_gpu_model": by_model,
-            },
-            "polled_at": time.time(),
-        }
-        if include_resources:
-            with self._cache_lock:
-                self._cached_overview = snapshot
-                self._cached_at = time.monotonic()
-        return snapshot
+            return snapshot
+        finally:
+            if include_resources:
+                with self._overview_cond:
+                    self._overview_refreshing = False
+                    self._overview_cond.notify_all()
 
     @staticmethod
     def _annotate_run(run: dict, *, server_username: str, server_uid: int | None, is_admin: bool) -> dict:
@@ -1371,9 +1350,22 @@ class HubService:
         server_username = session.get("server_username") or session["username"]
         server_uid = session.get("server_uid")
         actor = f"{session['role']}:{session['username']}"
-        clean_sub = "/" + subpath.lstrip("/")
+        raw_sub = str(subpath or "")
+        if (
+            "\\" in raw_sub
+            or "\x00" in raw_sub
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_sub)
+            or "%2e" in raw_sub.lower()
+            or "%2f" in raw_sub.lower()
+            or "%5c" in raw_sub.lower()
+        ):
+            raise HubError(400, "Invalid node subpath")
+        raw_segments = raw_sub.lstrip("/").split("/")
+        if any(seg in ("", ".", "..") for seg in raw_segments):
+            raise HubError(400, "Path traversal or empty segment is forbidden in node subpath")
+        parts = list(raw_segments)
+        clean_sub = "/" + "/".join(parts)
         node_path = f"/api/v1{clean_sub}"
-        parts = [p for p in clean_sub.strip("/").split("/") if p]
 
         # Strip any client-supplied owner_uid / owner_name — Hub is the sole authority.
         mine_only = str((query or {}).get("mine", "")).lower() in ("1", "true", "yes")
@@ -1381,6 +1373,8 @@ class HubService:
         forwarded_query = {k: v for k, v in (query or {}).items() if k not in ("owner_uid", "owner_name", "mine", "owner")}
 
         if method == "GET":
+            if not _is_allowed_node_get_path(parts):
+                raise HubError(404, "Node endpoint not found")
             if parts == ["accounts", "resolve"]:
                 self._require_admin(session)
             if len(parts) == 3 and parts[0] == "runs" and parts[2] == "priority-plan":
