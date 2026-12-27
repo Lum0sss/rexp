@@ -913,6 +913,26 @@ export interface AiSkill {
   };
 }
 
+/**
+ * Personal API key (`/api/plugins/account-bindings/api-keys`) for non-browser clients — MCP and CLI
+ * send `Authorization: Bearer rexp_…`. The hub stores only a SHA-256 hash; `keyPrefix` is the first
+ * 12 characters. `role` is the owner's role when the key was created. Timestamps are ISO 8601.
+ */
+export interface ApiKeyInfo {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  role: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+}
+
+/** `POST …/api-keys` answer: the only response that ever carries the plaintext `apiKey`. */
+export interface CreatedApiKey extends ApiKeyInfo {
+  apiKey: string;
+}
+
 export interface CloudPowerResult {
   ok?: boolean;
   configured?: boolean;

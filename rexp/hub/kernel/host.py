@@ -151,6 +151,42 @@ class Router:
         return True, handler(req)
 
 
+def authenticate_hub_request(
+    plugin_host: PluginHost,
+    headers: Mapping[str, str],
+    *,
+    remote_addr: str | None = None,
+    hub_store: Any = None,
+) -> AuthContext | None:
+    """Authenticate a Hub HTTP/MCP/SSE request via active auth plugin or Personal API Key."""
+    auth_ctx = plugin_host.authenticate(headers, remote_addr=remote_addr)
+    if auth_ctx is not None:
+        return auth_ctx
+    if plugin_host.is_auth_fail_closed:
+        return None
+    auth_hdr = ""
+    if hasattr(headers, "get"):
+        auth_hdr = str(headers.get("authorization") or headers.get("Authorization") or "").strip()
+    parts = auth_hdr.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].startswith("rexp_"):
+        store = hub_store if hub_store is not None else plugin_host.get_hub_store()
+        if store is not None:
+            row = store.verify_api_key(parts[1].strip())
+            if row is not None:
+                role = row.get("role")
+                if role not in ("viewer", "writer", "admin"):
+                    return None
+                return AuthContext(
+                    user_id=row["auth_subject"],
+                    name=row["auth_subject"],
+                    groups=(f"role:{role}",),
+                    role=role,
+                    strategy="api-key",
+                    authenticated=True,
+                )
+    return None
+
+
 class _ScopedModuleRouter:
     """Router wrapper binding every route registered by a module to its live enabled state."""
 
@@ -910,6 +946,11 @@ class PluginHost:
                     source=f"module:{mid}",
                     message=f"Route registration failed: {exc}",
                 )
+
+    @property
+    def is_auth_fail_closed(self) -> bool:
+        with self._auth_lock:
+            return self._auth_fail_closed_reason is not None
 
     def authenticate(
         self,

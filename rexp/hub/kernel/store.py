@@ -654,6 +654,10 @@ class TelemetryStore:
             node = self.nodes.get(node_id)
             if rt is None or node is None:
                 return
+            if not gpus and not node.get("noGpu") and rt.get("gpus"):
+                # Never overwrite a known non-empty GPU list with a transient empty collector poll;
+                # keep the previous readings and gpuUpdatedAt so prolonged dropouts age into stale naturally.
+                return
             excluded_set = set(node.get("excludedGpus") or [])
             rt["idleUtilThreshold"] = float(idle_util_threshold)
             rt["idleMemMiBThreshold"] = float(idle_mem_mib_threshold)

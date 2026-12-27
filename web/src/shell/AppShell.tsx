@@ -7,6 +7,7 @@ import { ToastViewport } from "../components/ui/Toast";
 import { api, ApiError } from "../lib/api";
 import { formatTime } from "../lib/format";
 import { press, spring } from "../lib/motion";
+import { mergeSnapshot } from "../lib/snapshot-merge";
 import {
   PluginSlot,
   uiRegistry,
@@ -49,15 +50,7 @@ function routeFromHash(items: readonly NavItemDef[]): string | null {
   return items.some((n) => n.id === id) ? id : null;
 }
 
-/**
- * Keep the newest snapshot: a slow GET (or a stale SSE frame) that lands after a fresher one
- * must never roll the dashboard back in time.
- */
-function newerSnapshot(prev: MonitorSnapshot | null, next: MonitorSnapshot): MonitorSnapshot {
-  return prev && Number.isFinite(prev.ts) && Number.isFinite(next.ts) && next.ts < prev.ts ? prev : next;
-}
-
-/** 2×2 matrix glyph: the same GPU-cell vocabulary as the dashboard (filled · held · held · idle). */
+/** 2×2 matrix glyph: the same GPU-cell vocabulary as the node monitor (filled · held · held · idle). */
 function BrandMark() {
   return (
     <span
@@ -196,8 +189,9 @@ export const AppShell: React.FC = () => {
       const [snap, plg] = await Promise.all([api.getSnapshot(), api.getPlugins()]);
       if (!mountedRef.current) return;
       noteHubTs(snap.ts);
-      // newerSnapshot already refuses to roll back in time, whichever request lands last.
-      setSnapshot((prev) => newerSnapshot(prev, snap));
+      // mergeSnapshot refuses to roll back in time (whichever request lands last) and keeps the
+      // last GPU readings across a transient empty poll.
+      setSnapshot((prev) => mergeSnapshot(prev, snap));
       if (current()) {
         setPlugins(plg);
         setAuthError(null);
@@ -353,7 +347,7 @@ export const AppShell: React.FC = () => {
       try {
         const next = JSON.parse((ev as MessageEvent<string>).data) as MonitorSnapshot;
         noteHubTs(next.ts);
-        setSnapshot((prev) => newerSnapshot(prev, next));
+        setSnapshot((prev) => mergeSnapshot(prev, next));
         setSseState("live");
         setAuthError(null);
       } catch {
@@ -441,7 +435,7 @@ export const AppShell: React.FC = () => {
   const frozen = streamStatus === "paused" || streamStatus === "standby";
   const badges = navItems.map((item) => item.badge?.(ctx) ?? null);
   const monitoring = snapshot?.monitoring;
-  const pageLabel = currentNav?.label ?? "算力大盘";
+  const pageLabel = currentNav?.label ?? "节点监控";
   const displayName = String(user?.name || user?.id || "").trim();
 
   useEffect(() => {

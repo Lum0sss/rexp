@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import err_envelope, parse_strict_bool, parse_strict_int
-from rexp.hub.kernel.host import HttpResponse, RouteError
+from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
 from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.service import HubError, HubService
@@ -954,7 +954,11 @@ def make_hub_server(
 
         def _handle_sse_stream(self) -> None:
             self._drain_unread_body_or_close()
-            auth_ctx = hub_kernel.plugin_host.authenticate(self.headers, remote_addr=self._remote_addr())
+            auth_ctx = authenticate_hub_request(
+                hub_kernel.plugin_host,
+                self.headers,
+                remote_addr=self._remote_addr(),
+            )
             if auth_ctx is None:
                 self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401), close_connection=True)
                 return
@@ -1144,7 +1148,11 @@ def make_hub_server(
                 # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/api/preemption/*`, `/mcp`)
                 if is_kernel_route:
                     self._check_kernel_security()
-                    auth_ctx = hub_kernel.plugin_host.authenticate(self.headers, remote_addr=self._remote_addr())
+                    auth_ctx = authenticate_hub_request(
+                        hub_kernel.plugin_host,
+                        self.headers,
+                        remote_addr=self._remote_addr(),
+                    )
                     if auth_ctx is None:
                         self._drain_unread_body_or_close()
                         self.respond(

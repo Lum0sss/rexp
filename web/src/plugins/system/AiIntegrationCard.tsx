@@ -1,15 +1,33 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Ban, Bot, ChevronDown, CircleCheck, CircleMinus, Eye, FileText, PenLine, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
+import {
+  Ban,
+  Bot,
+  ChevronDown,
+  CircleCheck,
+  CircleMinus,
+  Eye,
+  FileText,
+  Info,
+  KeyRound,
+  PenLine,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  TriangleAlert,
+} from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CopyButton } from "../../components/ui/CopyButton";
+import { ConfirmDialog } from "../../components/ui/Dialog";
 import { Pill } from "../../components/ui/Pill";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
+import { toast } from "../../components/ui/Toast";
 import { api, ApiError, errorText } from "../../lib/api";
-import { formatTime } from "../../lib/format";
+import { formatAgo, formatTime } from "../../lib/format";
 import { collapse } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { AiConfig, AiSkill, AiToolAccess, AiToolInfo, AuthUser } from "../../types";
+import type { AiConfig, AiSkill, AiToolAccess, AiToolInfo, ApiKeyInfo, AuthUser } from "../../types";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Permission tiers — the same three roles the hub enforces in ai_mcp._execute_tool
@@ -120,6 +138,8 @@ type LoadState =
  * tool the hub reports — 17 today: 10 read (incl. `zone_storage_info`) / 5 write / 2 admin — as one cell each, grouped into the hub's three permission tiers, plus the actions that
  * are deliberately out of reach), and how to wire up each client (one snippet per client, copy
  * button always visible). The live SKILL.md is a collapsed preview — fetched only when opened.
+ * The bottom band manages the personal API keys (`Authorization: Bearer rexp_…`) those clients
+ * authenticate with; it stays visible when ai-mcp is off because the CLI uses the same keys.
  */
 export const AiIntegrationCard = memo(function AiIntegrationCard({
   user,
@@ -229,6 +249,8 @@ export const AiIntegrationCard = memo(function AiIntegrationCard({
           </div>
         </div>
       )}
+
+      <ApiKeys user={user} />
     </section>
   );
 });
@@ -558,3 +580,377 @@ function SkillPreview({ reloadKey }: { reloadKey: string }) {
     </div>
   );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Personal API keys — `Authorization: Bearer rexp_…` for MCP clients and the CLI
+// ─────────────────────────────────────────────────────────────────────────────
+
+type KeysState =
+  | { kind: "loading" }
+  | { kind: "ready"; keys: ApiKeyInfo[] }
+  | { kind: "absent" }
+  | { kind: "error"; message: string };
+
+/** Plaintext of a key created in this view: memory only, shown once, gone on dismiss / unmount. */
+interface FreshKey {
+  id: string;
+  name: string;
+  secret: string;
+}
+
+/** HTTP statuses meaning "this Hub has no API-key routes" (older Hub / account-bindings off). */
+const KEYS_ABSENT = new Set([404, 405, 501]);
+/** Same limit as `HubStore.create_api_key`. */
+const KEY_NAME_MAX = 128;
+
+const KEY_INPUT =
+  "h-8 w-full min-w-0 flex-1 rounded-lg border border-line-strong bg-surface px-2.5 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 hover:border-line-bright focus:border-accent/70 disabled:opacity-50";
+
+function isoMs(s: string | null | undefined): number {
+  const ms = s ? Date.parse(s) : NaN;
+  return Number.isFinite(ms) ? ms : NaN;
+}
+
+function dateText(ms: number): string {
+  if (!Number.isFinite(ms)) return "-";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function keyRoleLabel(role: string): string {
+  return role === "admin" ? "管理员" : role === "viewer" ? "只读" : "读写";
+}
+
+/**
+ * Create → the plaintext shows once (copy key / copy header) → the key joins the list with its
+ * prefix, role and last use → revoke behind an explicit confirmation (irreversible, immediate).
+ * Same two-column split as the card body so the divider lines up on desktop.
+ */
+function ApiKeys({ user }: { user: AuthUser | null }) {
+  const [state, setState] = useState<KeysState>({ kind: "loading" });
+  const [draft, setDraft] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [fresh, setFresh] = useState<FreshKey | null>(null);
+  // `target` outlives `confirmOpen` so the dialog keeps its text during the exit animation.
+  const [target, setTarget] = useState<ApiKeyInfo | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [revoking, setRevoking] = useState(false);
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const userId = user?.id ?? "";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const load = useCallback(() => {
+    const seq = ++seqRef.current;
+    const current = () => mountedRef.current && seq === seqRef.current;
+    api
+      .listApiKeys()
+      .then((keys) => {
+        if (current()) setState({ kind: "ready", keys });
+      })
+      .catch((err: unknown) => {
+        if (!current()) return;
+        if (err instanceof ApiError && KEYS_ABSENT.has(err.status)) setState({ kind: "absent" });
+        else setState({ kind: "error", message: errorText(err) });
+      });
+  }, []);
+
+  // Keys belong to the signed-in identity: refetch when it changes; a shown plaintext never carries over.
+  useEffect(() => {
+    setFresh(null);
+    load();
+  }, [userId, load]);
+
+  const create = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const name = draft.trim();
+    if (!name || creating) return;
+    setCreating(true);
+    try {
+      const { apiKey, ...info } = await api.createApiKey(name);
+      if (!mountedRef.current) return;
+      if (state.kind === "ready") {
+        seqRef.current += 1; // a list request still in flight predates this key
+        setState((prev) => (prev.kind === "ready" ? { kind: "ready", keys: [info, ...prev.keys.filter((k) => k.id !== info.id)] } : prev));
+      } else {
+        load();
+      }
+      setFresh({ id: info.id, name: info.name, secret: apiKey });
+      setDraft("");
+    } catch (err) {
+      if (mountedRef.current) toast.push({ tone: "crit", text: "生成 API Key 失败", detail: errorText(err) });
+    } finally {
+      if (mountedRef.current) setCreating(false);
+    }
+  };
+
+  const askRevoke = useCallback((k: ApiKeyInfo) => {
+    setTarget(k);
+    setConfirmOpen(true);
+  }, []);
+
+  const revoke = async () => {
+    const k = target;
+    if (!k || revoking) return;
+    setRevoking(true);
+    try {
+      await api.revokeApiKey(k.id);
+      if (!mountedRef.current) return;
+      seqRef.current += 1;
+      const at = new Date().toISOString();
+      setState((prev) =>
+        prev.kind === "ready" ? { kind: "ready", keys: prev.keys.map((x) => (x.id === k.id ? { ...x, revokedAt: x.revokedAt || at } : x)) } : prev
+      );
+      setFresh((f) => (f && f.id === k.id ? null : f));
+      setConfirmOpen(false);
+      toast.push({ tone: "ok", text: `已吊销「${k.name}」`, detail: "立即生效 · 使用这个 Key 的客户端需换用新 Key" });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof ApiError && err.status === 404) {
+        setConfirmOpen(false);
+        load();
+        toast.push({ tone: "crit", text: "这个 Key 已不存在", detail: "列表已重新读取" });
+      } else {
+        toast.push({ tone: "crit", text: "吊销失败", detail: errorText(err) });
+      }
+    } finally {
+      if (mountedRef.current) setRevoking(false);
+    }
+  };
+
+  const keys = state.kind === "ready" ? state.keys : [];
+  const active = keys.filter((k) => !k.revokedAt);
+  const revokedCount = keys.length - active.length;
+
+  if (state.kind === "absent") {
+    return (
+      <div data-testid="api-keys" data-state="absent" className="border-t border-line p-4">
+        <SectionLabel>个人 API Key</SectionLabel>
+        <p className="flex items-start gap-1.5 text-[11.5px] leading-snug text-ink-3">
+          <CircleMinus className="mt-px size-3.5 shrink-0 text-ink-4" />
+          <span>当前 Hub 没有提供 API Key 接口（account-bindings 模块未启用或 Hub 版本较旧）</span>
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="api-keys"
+      data-state={state.kind}
+      className="grid grid-cols-1 divide-y divide-line border-t border-line lg:grid-cols-2 lg:divide-x lg:divide-y-0"
+    >
+      {/* ── Create + one-time plaintext ─────────────────────── */}
+      <div className="min-w-0 p-4">
+        <SectionLabel aside="权限 = 创建时你的账号角色">个人 API Key</SectionLabel>
+        <p className="mb-2.5 text-[11.5px] leading-snug text-ink-3">
+          MCP 客户端与 CLI 在请求头携带{" "}
+          <code className="font-mono text-[11px] text-ink-2 [overflow-wrap:anywhere]">Authorization: Bearer rexp_…</code> 认证 · 生成后立即可用
+        </p>
+        <form onSubmit={(e) => void create(e)} className="flex min-w-0 items-center gap-2">
+          <input
+            data-testid="api-key-name"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            maxLength={KEY_NAME_MAX}
+            placeholder="名称，如 laptop-claude"
+            aria-label="新 API Key 的名称"
+            spellCheck={false}
+            autoComplete="off"
+            disabled={creating}
+            className={KEY_INPUT}
+          />
+          <Button type="submit" variant="primary" size="sm" icon={Plus} disabled={!draft.trim() || creating} data-testid="api-key-create">
+            {creating ? "生成中…" : "生成 Key"}
+          </Button>
+        </form>
+        {user?.strategy === "none" && (
+          <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-snug text-ink-3">
+            <Info className="mt-px size-3.5 shrink-0 text-ink-4" />
+            <span>当前 Hub 为免认证模式（none）：客户端不带 Key 也能接入；切换到 Forward-Auth 后，非浏览器客户端必须携带 Key</span>
+          </p>
+        )}
+        <AnimatePresence initial={false}>
+          {fresh && (
+            <motion.div
+              key={fresh.id}
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={collapse}
+              className="overflow-hidden"
+            >
+              <FreshKeyBox fresh={fresh} onDismiss={() => setFresh(null)} />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+
+      {/* ── Existing keys ───────────────────────────────────── */}
+      <div className="min-w-0 p-4">
+        <SectionLabel aside="吊销后立即失效">
+          已生成的 Key
+          {state.kind === "ready" && <span className="font-normal tabular-nums text-ink-3"> · {active.length} 个有效</span>}
+        </SectionLabel>
+        {state.kind === "loading" ? (
+          <div className="rounded-lg px-3 py-5 text-center text-[12px] text-ink-3 ring-1 ring-inset ring-line">正在读取 API Key…</div>
+        ) : state.kind === "error" ? (
+          <div className="flex items-start gap-2 rounded-lg border border-crit/30 bg-crit/[0.05] px-3 py-2.5 text-[12px] text-ink-2">
+            <TriangleAlert className="mt-px size-4 shrink-0 text-crit" />
+            <span className="min-w-0 flex-1 break-words">API Key 列表读取失败：{state.message}</span>
+            <Button
+              size="xs"
+              variant="secondary"
+              icon={RefreshCw}
+              onClick={() => {
+                setState({ kind: "loading" });
+                load();
+              }}
+            >
+              重试
+            </Button>
+          </div>
+        ) : active.length === 0 ? (
+          <div data-testid="api-key-empty" className="flex items-start gap-2 rounded-lg border border-dashed border-line-strong px-3 py-3 text-[12px] text-ink-3">
+            <KeyRound className="mt-px size-4 shrink-0 text-ink-4" />
+            <span className="min-w-0">还没有有效的 API Key · 生成一个后粘贴到 MCP 客户端或 CLI 即可使用</span>
+          </div>
+        ) : (
+          <ul data-testid="api-key-list" className="divide-y divide-line overflow-hidden rounded-lg ring-1 ring-inset ring-line">
+            {active.map((k) => (
+              <KeyRow key={k.id} k={k} fresh={fresh?.id === k.id} onRevoke={askRevoke} />
+            ))}
+          </ul>
+        )}
+        {revokedCount > 0 && <p className="mt-1.5 text-[11px] text-ink-4">另有 {revokedCount} 个已吊销的 Key 不再列出（不可再用）</p>}
+      </div>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        title={target ? `吊销「${target.name}」？` : "吊销 API Key？"}
+        consequence={
+          <>
+            使用{" "}
+            <code className="font-mono text-[11.5px] text-ink">{target?.keyPrefix ? `${target.keyPrefix}…` : "这个 Key"}</code>{" "}
+            的 MCP 客户端与 CLI，下一次请求即返回 401（未认证），需要换用新 Key。
+          </>
+        }
+        confirmLabel="吊销"
+        busy={revoking}
+        onConfirm={() => void revoke()}
+        onClose={() => setConfirmOpen(false)}
+      />
+    </div>
+  );
+}
+
+function FreshKeyBox({ fresh, onDismiss }: { fresh: FreshKey; onDismiss: () => void }) {
+  return (
+    <div data-testid="api-key-reveal" className="mt-3 rounded-lg border border-ok/35 bg-ok/[0.05] p-3">
+      <div className="flex items-start gap-2">
+        <CircleCheck className="mt-px size-4 shrink-0 text-ok" />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[12.5px] font-medium text-ink">已生成「{fresh.name}」· 立即可用</div>
+          <div className="mt-0.5 text-[11.5px] leading-snug text-ink-2">
+            明文只显示这一次：Hub 只保存哈希，点「我已保存」或离开本页后无法再查看
+          </div>
+        </div>
+      </div>
+      <div className="mt-2.5 flex min-w-0 items-center gap-2">
+        <code
+          data-testid="api-key-secret"
+          className="min-w-0 flex-1 select-all rounded-lg bg-surface px-2.5 py-[7px] font-mono text-[12px] leading-snug text-ink ring-1 ring-inset ring-line-strong [overflow-wrap:anywhere]"
+        >
+          {fresh.secret}
+        </code>
+        {/* Explicit titles: the default CopyButton title would echo the secret into a tooltip. */}
+        <CopyButton value={fresh.secret} label="复制 Key" size="sm" title="复制 API Key 明文" />
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+        <CopyButton value={`Authorization: Bearer ${fresh.secret}`} label="复制请求头" title="复制含 Key 的 Authorization 请求头" />
+        <span className="min-w-0 truncate font-mono text-[11px] text-ink-3">Authorization: Bearer …</span>
+        <Button size="xs" variant="ghost" className="ml-auto" onClick={onDismiss} data-testid="api-key-dismiss">
+          我已保存
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** Which tool tiers the key unlocks: the same three cells (and fills) as the tier bar above. */
+function KeyRole({ role }: { role: string }) {
+  const allowed = TIERS.filter((t) => tierAllowed(t.key, role) !== false);
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-2 sm:w-[4.75rem]"
+      title={`可调用的工具：${allowed.map((t) => t.label).join("、")}`}
+    >
+      <span aria-hidden="true" className="flex gap-[2px]">
+        {TIERS.map((t) => (
+          <span
+            key={t.key}
+            className={cn("h-2.5 w-2 rounded-[2px]", tierAllowed(t.key, role) !== false ? t.fill : "ring-1 ring-inset ring-line-strong")}
+          />
+        ))}
+      </span>
+      {keyRoleLabel(role)}
+    </span>
+  );
+}
+
+const KeyRow = memo(function KeyRow({ k, fresh, onRevoke }: { k: ApiKeyInfo; fresh: boolean; onRevoke: (k: ApiKeyInfo) => void }) {
+  const lastMs = isoMs(k.lastUsedAt);
+  const used = Number.isFinite(lastMs);
+  return (
+    // Phones: name + revoke on the first line, role and usage below. ≥ sm: one aligned row.
+    <li
+      data-testid="api-key-row"
+      data-key-id={k.id}
+      className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-3 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto_auto]"
+    >
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-[12.5px] font-medium text-ink" title={k.name}>
+            {k.name}
+          </span>
+          {fresh && (
+            <Pill tone="ok" icon={CircleCheck}>
+              刚生成
+            </Pill>
+          )}
+        </div>
+        <div className="truncate font-mono text-[11px] text-ink-3">{k.keyPrefix ? `${k.keyPrefix}…` : "rexp_…"}</div>
+      </div>
+      <div className="order-3 col-span-2 flex flex-wrap items-center gap-x-3 gap-y-1 sm:order-none sm:col-span-1 sm:flex-nowrap">
+        <KeyRole role={k.role} />
+        <div className="flex flex-wrap gap-x-2 text-[11px] leading-snug tabular-nums text-ink-3 sm:w-[7.5rem] sm:flex-col">
+          <span
+            className={used ? "text-ink-2" : undefined}
+            title={used ? `最近一次认证：${new Date(lastMs).toLocaleString("zh-CN", { hour12: false })}` : "还没有客户端用它认证过"}
+          >
+            {used ? `最近使用 ${formatAgo(Date.now() - lastMs)}` : "从未使用"}
+          </span>
+          <span className="text-ink-4">创建于 {dateText(isoMs(k.createdAt))}</span>
+        </div>
+      </div>
+      <Button
+        size="xs"
+        variant="ghost"
+        icon={Trash2}
+        className="order-2 hover:text-crit sm:order-none"
+        onClick={() => onRevoke(k)}
+        aria-label={`吊销 ${k.name}`}
+        title="吊销这个 Key：立即失效，不可恢复"
+      >
+        吊销
+      </Button>
+    </li>
+  );
+});

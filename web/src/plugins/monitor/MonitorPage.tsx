@@ -526,7 +526,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           zoneFilter === "cloud" && zoneCounts.cloud === 0 ? (
             <EmptyState
               icon={CloudOff}
-              title="云端实例不在本地大盘中"
+              title="云端实例不在本地节点监控中"
               body="AutoDL / SCNet / MornAI 实例在「云算力」页统一查看与开关机。"
               action={
                 <Button variant="secondary" size="sm" icon={Cloud} onClick={() => ctx.setActiveRoute("cloud")}>

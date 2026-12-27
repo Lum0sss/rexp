@@ -59,7 +59,7 @@ from rexp.hub.http_api import (
 )
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import AuthContext, err_envelope
-from rexp.hub.kernel.host import HttpResponse, RouteError
+from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
 from rexp.hub.kernel.sse import format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.ai_mcp import (
@@ -612,6 +612,14 @@ def create_hub_asgi_app(
 
         return parsed_host
 
+    def _authenticate_request(headers: Mapping[str, str], remote_addr: str | None) -> AuthContext | None:
+        return authenticate_hub_request(
+            hub_kernel.plugin_host,
+            headers,
+            remote_addr=remote_addr,
+            hub_store=hub_store,
+        )
+
     class _McpAsgiBridge:
         """ASGI endpoint guarding and delegating `/mcp` & `/mcp/` to official `FastMCP.streamable_http_app()`."""
 
@@ -651,7 +659,7 @@ def create_hub_asgi_app(
                 await resp(scope, receive, send)
                 return
 
-            auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+            auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
             if auth_ctx is None:
                 resp = _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                 await resp(scope, receive, send)
@@ -787,7 +795,7 @@ def create_hub_asgi_app(
         except RouteError as exc:
             return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
 
-        auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+        auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
         if auth_ctx is None:
             return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
 
@@ -922,7 +930,7 @@ def create_hub_asgi_app(
                 or norm_path.startswith("/api/preemption/")
             )
             if is_kernel_route:
-                auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+                auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
                 if auth_ctx is None:
                     return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                 body = await _read_json_obj()

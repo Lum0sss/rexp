@@ -17,7 +17,7 @@
               │  - `collectors`: nvidia-smi 流式采集 / CPU / PCIe 健康   │
               │  - `providers`: 静态 SSH / Slurm 节点 / AutoDL / SCNet   │
               │  - `schedulers`: Slurm 26.11 + Drain Guard + 单卡借用抢占 │
-              │  - `modules`: 算力大盘 / 硬件健康 / 选卡提交 / 云算力 / AI │
+              │  - `modules`: 节点监控 / 硬件健康 / 选卡提交 / 云算力 / AI │
               └──────────────┬───────────────────────────┬───────────────┘
                              │ SSH 免 Agent / Slurm      │ HTTP Node API (兼容轻量节点)
                              ▼                           ▼

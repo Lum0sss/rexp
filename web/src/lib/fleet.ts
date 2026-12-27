@@ -19,8 +19,8 @@ export interface ZoneMeta {
 }
 
 export const ZONES: ReadonlyArray<ZoneMeta> = [
-  { id: "zone-a", label: "Zone A", tier: "万兆主力", title: "万兆内网主力算力，适合多卡训练与大数据集" },
-  { id: "zone-b", label: "Zone B", tier: "边缘", title: "边缘 / 工作站节点，网络与存储带宽较低" },
+  { id: "zone-a", label: "Zone A", tier: "机房", title: "机房集群节点" },
+  { id: "zone-b", label: "Zone B", tier: "427", title: "427 房间节点" },
   { id: "zone-c", label: "Zone C", tier: "独立网", title: "独立隔离网络区域", optional: true },
   { id: "cloud", label: "云端", tier: "按量计费", title: "AutoDL / SCNet / MornAI 等云算力实例" },
 ];

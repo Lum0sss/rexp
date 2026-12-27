@@ -1,6 +1,7 @@
 import type {
   AiConfig,
   AiSkill,
+  ApiKeyInfo,
   AuthUser,
   CloudInstancesResponse,
   CloudPowerAction,
@@ -8,6 +9,7 @@ import type {
   CloudProviderStatus,
   CloudSshInfo,
   CloudWallet,
+  CreatedApiKey,
   FutureProviderBlueprint,
   GpuActionDetails,
   HealthReport,
@@ -230,6 +232,11 @@ export const api = {
   /** Live, sanitised `rexp-cluster` SKILL.md rendered from the current Slurm capabilities. */
   getAiSkill: () => apiJson<AiSkill>("/api/ai/skill?format=json"),
 
+  // ── Personal API keys (MCP / CLI `Authorization: Bearer rexp_…`) ──────────
+  listApiKeys,
+  createApiKey,
+  revokeApiKey,
+
   // ── Zone shared folders (`/api/plugins/zones/storage`, viewer+) ───────────
   /** Mount health + 1-level listing per Zone; `null` on a Hub without the zones module. */
   getZoneStorage: fetchZoneStorage,
@@ -284,6 +291,55 @@ export async function fetchZoneStorage(zone?: string, refresh = false): Promise<
     }
     throw err;
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Personal API keys (`/api/plugins/account-bindings/api-keys`, any signed-in user, own keys only).
+// MCP clients and the CLI authenticate with `Authorization: Bearer rexp_…`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const API_KEYS = "/api/plugins/account-bindings/api-keys";
+
+function normalizeApiKey(raw: unknown): ApiKeyInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const text = (v: unknown) => (typeof v === "string" ? v : "");
+  const id = text(r.id).trim();
+  if (!id) return null;
+  return {
+    id,
+    name: text(r.name).trim() || id,
+    keyPrefix: text(r.keyPrefix),
+    role: text(r.role) || "writer",
+    createdAt: text(r.createdAt),
+    lastUsedAt: text(r.lastUsedAt) || null,
+    revokedAt: text(r.revokedAt) || null,
+  };
+}
+
+/** `GET` — the caller's own keys, newest first; revoked ones included (`revokedAt` set). */
+export async function listApiKeys(): Promise<ApiKeyInfo[]> {
+  const raw = await apiJson<{ ok?: boolean; apiKeys?: unknown }>(API_KEYS);
+  assertOk(raw, "API Key 列表读取失败");
+  if (!Array.isArray(raw.apiKeys)) return [];
+  return raw.apiKeys.map(normalizeApiKey).filter((k): k is ApiKeyInfo => k !== null);
+}
+
+/** `POST { name }` — the answer is the only time the plaintext `apiKey` is ever returned. */
+export async function createApiKey(name: string): Promise<CreatedApiKey> {
+  const raw = await apiJson<{ ok?: boolean; apiKey?: unknown }>(API_KEYS, post({ name }));
+  assertOk(raw, "API Key 生成失败");
+  const info = normalizeApiKey(raw.apiKey);
+  const secret = info ? (raw.apiKey as { apiKey?: unknown }).apiKey : undefined;
+  if (!info || typeof secret !== "string" || !secret) throw new ApiError("Hub 没有返回新 Key 的明文", 200, "NO_SECRET");
+  return { ...info, apiKey: secret };
+}
+
+/** `DELETE /{id}` — effective immediately: the next request with this key gets 401. */
+export async function revokeApiKey(id: string): Promise<boolean> {
+  const raw = await apiJson<{ ok?: boolean; revoked?: boolean }>(`${API_KEYS}/${enc(id)}`, { method: "DELETE" });
+  assertOk(raw, "吊销 API Key 失败");
+  return raw.revoked !== false;
 }
 
 /** A 200 envelope that still says `ok: false` is a refusal, not data. */

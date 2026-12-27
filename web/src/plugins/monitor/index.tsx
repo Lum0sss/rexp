@@ -8,8 +8,8 @@ export const monitorUiPlugin: UiPlugin = {
   navItems: [
     {
       id: "monitor",
-      label: "算力大盘",
-      shortLabel: "大盘",
+      label: "节点监控",
+      shortLabel: "监控",
       icon: Activity,
       order: 10,
       badge: (ctx) => ctx.snapshot?.summary.totalGpus ?? null,
