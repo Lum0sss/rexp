@@ -21,8 +21,11 @@ case "$JOB_ID" in
     ''|*[!A-Za-z0-9_.-]*) exit 0 ;;
 esac
 
-# Authoritative job GPU allocation: strictly one numeric GPU index (^[0-9]+$)
-RAW_GPUS="${SLURM_JOB_GPUS:-}"
+# Root Prolog already enforced SLURM_JOB_GPUS single-GPU eligibility by creating
+# job_<id>_gpu<g>.shm ONLY for single-GPU single-node jobs. On `srun` steps Slurm 26.11
+# exports SLURM_STEP_GPUS (rather than SLURM_JOB_GPUS), so fall back cleanly while still
+# gating strictly on the root-authorized regular shm file.
+RAW_GPUS="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}"
 case "$RAW_GPUS" in
     ''|*[!0-9]*) exit 0 ;;
 esac

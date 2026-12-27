@@ -3600,6 +3600,11 @@ class PreemptDaemon:
                         owner = self._owners.get(g_idx)
                         active_bid_now = self._active_borrow_by_gpu.get(g_idx)
                         active_borr_now = self._borrow_jobs.get(active_bid_now) if active_bid_now else None
+                        frozen_on_gpu = [
+                            j
+                            for j in self._borrow_jobs.values()
+                            if j.state == BorrowJobState.FROZEN and j.gpu_index == g_idx
+                        ]
 
                     managed_pids: set[int] = set()
                     if owner is not None and owner.pid:
@@ -3608,6 +3613,11 @@ class PreemptDaemon:
                     if active_borr_now is not None and active_borr_now.pid:
                         managed_pids.update(self._borrower_tree_pids(active_borr_now))
                         managed_pids.add(int(active_borr_now.pid))
+                    for fjob in frozen_on_gpu:
+                        if fjob.pid:
+                            managed_pids.add(int(fjob.pid))
+                        for cpid in fjob.cuda_pids:
+                            managed_pids.add(int(cpid))
 
                     ext_pids: list[int] = []
                     for p in procs_by_gpu.get(g_idx, []):
