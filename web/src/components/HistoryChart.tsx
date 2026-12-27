@@ -542,7 +542,7 @@ function buildOptions(
           if (!t) return;
           const ctx = u.ctx;
           const pxr = uPlot.pxRatio;
-          const { left, top, width } = u.bbox;
+          const { left, width } = u.bbox;
           const right = left + width;
           const yAt = (v: number) => Math.round(u.valToPos(v, "y", true)) + 0.5;
           ctx.save();
