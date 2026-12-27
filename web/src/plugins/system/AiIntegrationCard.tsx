@@ -73,7 +73,7 @@ const TIERS: TierMeta[] = [
     fill: "bg-warn/60",
     iconTone: "text-warn",
   },
-  { key: "admin", label: "管理员", rule: "仅管理员，单卡撤下 / 恢复调度", icon: ShieldCheck, fill: "bg-crit/50", iconTone: "text-crit" },
+  { key: "admin", label: "管理员", rule: "仅管理员，单卡撤下 / 恢复调度、共享存储配置", icon: ShieldCheck, fill: "bg-crit/50", iconTone: "text-crit" },
 ];
 
 /** Never reachable from MCP by design (cloud power / release are not registered as tools). */
@@ -155,7 +155,8 @@ type LoadState =
 
 /**
  * "AI CLI 集成": where AI clients connect (the MCP endpoint, copy-ready), what they may do (every
- * tool the hub reports — 17 today: 10 read (incl. `zone_storage_info`) / 5 write / 2 admin — as one cell each, grouped into the hub's three permission tiers, plus the actions that
+ * tool the hub reports — 19 today: 10 read (incl. `zone_storage_info`) / 5 write / 4 admin (incl.
+ * `zone_storage_update` / `zone_storage_reset`) — as one cell each, grouped into the hub's three permission tiers, plus the actions that
  * are deliberately out of reach), and how to wire up each client (one snippet per client, copy
  * button always visible). The live SKILL.md is a collapsed preview — fetched only when opened.
  * The bottom band manages the personal API keys (`Authorization: Bearer rexp_…`) those clients

@@ -136,7 +136,13 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 10 && cells.write === 5 && cells.admin === 2, `${tag}: 17 tools as 10 read / 5 write / 2 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 10 && cells.write === 5 && cells.admin === 4, `${tag}: 19 tools as 10 read / 5 write / 4 admin cells (${JSON.stringify(cells)})`);
+  const adminLane = page.locator('[data-testid="ai-tool-tiers"] [data-tier-lane="admin"]');
+  const adminTools = (await adminLane.locator("button").allInnerTexts()).map((t) => t.trim());
+  check(
+    ["zone_storage_update", "zone_storage_reset"].every((n) => adminTools.includes(n)) && (await adminLane.innerText()).includes("共享存储配置"),
+    `${tag}: shared storage config tools sit in the admin tier (${adminTools.join(", ")})`
+  );
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
@@ -1654,7 +1660,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (17)"), "live SKILL.md preview rendered");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (19)"), "live SKILL.md preview rendered");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   await checkApiKeys(page, "desktop", 1440);

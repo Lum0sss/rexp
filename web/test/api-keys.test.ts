@@ -101,10 +101,13 @@ test("listApiKeys: own keys by default, ?all=1 for the admin view, junk rows dro
   assert.equal(calls[0].init.credentials, "include");
   assert.deepEqual(mine.map((k) => k.id), [ROW.id, "key_2"]);
 
+  // `calls` accumulates across the three reads of this one mock.
   await listApiKeys({ all: true });
-  assert.equal(calls[0].url, `${ROUTE}?all=1`);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, `${ROUTE}?all=1`);
   await listApiKeys({ all: false });
-  assert.equal(calls[0].url, ROUTE);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].url, ROUTE);
 });
 
 test("listApiKeys: a missing list is empty; ok:false and HTTP errors reject with ApiError", async () => {

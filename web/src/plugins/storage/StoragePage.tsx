@@ -36,13 +36,13 @@ import { ConfirmDialog, Dialog, DialogTitle } from "../../components/ui/Dialog";
 import { Pill } from "../../components/ui/Pill";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { toast } from "../../components/ui/Toast";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import type { ZoneLabels } from "../../lib/fleet";
 import { formatTime } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
 import { useZoneLabels } from "../../lib/zone-labels";
-import { replaceZoneStorageEntry, useZoneStorage } from "../../lib/zone-storage";
+import { loadZoneStorage, refreshZoneStorage, replaceZoneStorageEntry, useZoneStorage } from "../../lib/zone-storage";
 import { sortZoneStorage, zoneHealthMeta, zoneStorageLabel } from "../../lib/zone-storage-model";
 import type { ZoneStorageConfig, ZoneStorageDirEntry, ZoneStorageEntry } from "../../types";
 import {
@@ -234,13 +234,23 @@ export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
       ? listing
       : { key: listingKey, entry: null, error: null, loading: true }
     : { key: listingKey, entry: active, error: null, loading: !active && loading };
+  // The folder on screen right now, for async work that started on another one.
+  const listingKeyRef = useRef(listingKey);
+  useEffect(() => {
+    listingKeyRef.current = listingKey;
+  }, [listingKey]);
 
   const refresh = async () => {
     if (!activeId || refreshing) return;
+    const zone = activeId;
+    const sub = subpath;
+    const startedOn = listingKey;
     setRefreshing(true);
     try {
-      await reprobeZone(activeId);
-      if (subpath) await loadListing(activeId, subpath, true);
+      await reprobeZone(zone);
+      // Switched Zone / folder (or the mount path changed) while the probe ran: skip the stale
+      // re-read, otherwise it would take the sequence guard and cancel the listing now on screen.
+      if (sub && mountedRef.current && listingKeyRef.current === startedOn) await loadListing(zone, sub, true);
     } catch (err) {
       toast.push({ tone: "crit", text: "重新探测失败", detail: storageErrorText(err) });
     } finally {
@@ -251,14 +261,31 @@ export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
   const confirmReset = async () => {
     if (!active) return;
     const label = zoneStorageLabel(active, zoneLabels);
+    const zone = active.zone;
     setResetBusy(true);
     try {
-      const res = await api.resetZoneStorage(active.zone);
-      await reprobeZone(active.zone);
+      const res = await api.resetZoneStorage(zone);
+      let removed = false;
+      try {
+        await reprobeZone(zone);
+      } catch (err) {
+        // A Zone that existed only in the Hub config (no node carries it) is gone once its override
+        // is dropped: the reset succeeded, so re-read the whole report instead of reporting a failure.
+        if (!(err instanceof ApiError && err.code === "ZONE_NOT_FOUND")) throw err;
+        removed = true;
+        await refreshZoneStorage();
+        if (mountedRef.current) setSelected((cur) => (cur === zone ? null : cur));
+        if (window.location.hash === storageHash(zone)) window.history.replaceState(null, "", storageHash());
+      }
+      const where = res.persisted ? "已写入 Hub 配置" : "已在 Hub 生效但未能写入配置文件（Hub 重启后恢复原配置）";
       toast.push({
         tone: "ok",
         text: `${label} 已恢复默认配置`,
-        detail: res.persisted ? "已写入 Hub 配置并重新探测，各节点本机挂载未改动" : "已在 Hub 生效并重新探测，但未能写入配置文件：Hub 重启后恢复原配置",
+        detail: removed
+          ? `${where}；该 Zone 只存在于 Hub 配置中，已从列表移除，各节点本机挂载未改动`
+          : res.persisted
+            ? "已写入 Hub 配置并重新探测，各节点本机挂载未改动"
+            : "已在 Hub 生效并重新探测，但未能写入配置文件：Hub 重启后恢复原配置",
       });
       if (mountedRef.current) setResetOpen(false);
     } catch (err) {
@@ -286,10 +313,11 @@ export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
 
   return (
     <div data-testid="storage-page" data-zone={activeId ?? ""} data-state={data ? "ready" : error ? "error" : "loading"} className="space-y-4">
-      {error && (
+      {/* A failed refresh over a good report; a failed first read is told (with 重试) in the main pane. */}
+      {error && data && (
         <div data-testid="storage-error" className="flex items-start gap-2 rounded-lg border border-crit/30 bg-crit/[0.05] px-3.5 py-2.5 text-[12px] text-ink-2">
           <TriangleAlert className="mt-px size-4 shrink-0 text-crit" />
-          <span className="min-w-0 break-words">{data ? `刷新失败（${error}），显示上一次的结果` : `共享存储读取失败：${error}`}</span>
+          <span className="min-w-0 break-words">{`刷新失败（${error}），显示上一次的结果`}</span>
         </div>
       )}
 
@@ -301,7 +329,7 @@ export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
         </div>
       ) : (
         <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[17.5rem_minmax(0,1fr)]">
-          <ZoneRail zones={zones} activeId={activeId} zoneLabels={zoneLabels} onSelect={selectZone} loading={!data} />
+          <ZoneRail zones={zones} activeId={activeId} zoneLabels={zoneLabels} onSelect={selectZone} loading={loading} />
           <ZoneStrip zones={zones} activeId={activeId} zoneLabels={zoneLabels} onSelect={selectZone} />
 
           <div className="min-w-0 space-y-4">
@@ -337,6 +365,18 @@ export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
                   onConfigure={() => setConfigOpen(true)}
                 />
               </>
+            ) : !data && error && !loading ? (
+              <div
+                data-testid="storage-load-error"
+                className="flex min-w-0 flex-col items-center rounded-xl border border-line bg-surface px-4 py-8 text-center shadow-card"
+              >
+                <TriangleAlert className="size-6 text-crit" />
+                <p className="mt-2 text-[12.5px] font-medium text-ink-2">未能读取共享存储</p>
+                <p className="mt-1 max-w-md break-words text-[11.5px] leading-relaxed text-ink-3">{error}</p>
+                <Button size="xs" variant="secondary" icon={RefreshCw} onClick={() => void loadZoneStorage()} className="mt-3" data-testid="storage-retry">
+                  重试
+                </Button>
+              </div>
             ) : (
               <p className="rounded-xl border border-line bg-surface px-4 py-6 text-center text-[12px] text-ink-3 shadow-card">读取中…</p>
             )}
@@ -642,7 +682,14 @@ function TopologyHeader({
             </span>
             <span className={cn("flex items-center gap-1 text-[10.5px]", meta.tone === "crit" ? "text-crit" : meta.tone === "warn" ? "text-warn" : "text-ink-3")}>
               <HealthIcon className="size-3 shrink-0" />
-              {entry.health === "healthy" ? "独立挂载点" : entry.exists ? "目录存在，非独立挂载点" : "目录不存在"}
+              {/* Only an `unmounted` answer confirms absence; error / no_probe_node never checked it. */}
+              {entry.health === "healthy"
+                ? "独立挂载点"
+                : entry.health === "unmounted"
+                  ? "目录不存在"
+                  : entry.health === "directory_only"
+                    ? "目录存在，非独立挂载点"
+                    : "挂载状态未确认"}
             </span>
           </FlowStep>
           <FlowArrow />
