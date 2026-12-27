@@ -31,7 +31,7 @@ function Stat({ icon: Icon, label, value, unit, caption, captionClass, title }: 
   );
 }
 
-/** Dashed square mirrors the idle tank, so the summary and the matrix share one visual word. */
+/** Dashed square mirrors the idle GPU cell, so the summary and the matrix share one visual word. */
 function IdleGlyph({ className }: { className?: string }) {
   return <span className={cn("inline-block size-3 rounded-[3px] border border-dashed border-ok/80 bg-ok/10", className)} />;
 }

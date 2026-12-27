@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Blocks, Cloud, CloudOff, LayoutGrid, Rows3, Search, SearchX, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
-import { nodeZone, ZONES } from "../../lib/fleet";
+import { gibText, nodeZone, parseFreeVramGiB, ZONES } from "../../lib/fleet";
 import { serverNow } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
@@ -19,6 +19,8 @@ import { NodeListHeader, NodeRow } from "./NodeRow";
 import {
   attentionReasons,
   deriveNodeStatus,
+  externalThresholdText,
+  hasLiveVramTelemetry,
   isOffline,
   isStreamFrozen,
   nodeAgg,
@@ -37,20 +39,29 @@ interface NodeFacts {
   status: NodeStatus;
   zone: ZoneId;
   idle: number;
+  /** Light-occupied cards: an external process within the availability threshold, still schedulable. */
+  light: number;
   usable: number;
   hot: number;
   rogue: number;
   zombie: number;
   faulty: number;
   offline: boolean;
+  /** Live per-card VRAM readings (not standby / Slurm-only / stale / collector trouble). */
+  liveVram: boolean;
+  /** Largest real-time free VRAM among cards Slurm may still be handed (MiB), null without readings. */
+  maxFreeMiB: number | null;
   /** Why the node needs a human (collector, Slurm DOWN / DRAIN, critical health, heat, rogue, zombie). */
   attention: string[];
 }
 
-/** Status filter rules — the same facts drive the counts, the filter and the card colours. */
+/**
+ * Status filter rules — the same facts drive the counts, the filter and the card colours.
+ * A light-occupied card is schedulable, so it counts toward "有空闲" and keeps a node out of "满载".
+ */
 function matches(f: NodeFacts, filter: StatusFilter): boolean {
-  if (filter === "idle") return !f.offline && f.idle > 0;
-  if (filter === "full") return !f.offline && f.usable > 0 && f.idle === 0;
+  if (filter === "idle") return !f.offline && f.idle + f.light > 0;
+  if (filter === "full") return !f.offline && f.usable > 0 && f.idle + f.light === 0;
   if (filter === "alert") return f.attention.length > 0;
   return true;
 }
@@ -63,7 +74,86 @@ const VIEW_OPTIONS: SegmentedOption<ViewMode>[] = [
 const IDLE_MARK = (
   <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[3px] border border-dashed border-ok/80 bg-ok/10" />
 );
-const FULL_MARK = <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[3px] bg-water-4" />;
+const FULL_MARK = <span aria-hidden="true" className="size-2.5 shrink-0 rounded-[3px] bg-util-4" />;
+
+/** Real-time free-VRAM presets (GiB); "0" = no filter. Anything else comes from the custom box. */
+const VRAM_PRESETS: SegmentedOption<string>[] = [
+  { value: "0", label: "不限", title: "不按实时可用显存筛选" },
+  ...[8, 12, 16, 24].map((g) => ({
+    value: String(g),
+    label: `≥${g}G`,
+    title: `只看至少一张可调度 GPU 实时剩余显存 ≥ ${g} GiB 的主机（待机 / 无实时遥测的主机不计入）`,
+  })),
+];
+
+/**
+ * 可用显存 filter: presets + a compact custom GiB box. The control owns only the half-typed draft;
+ * the committed threshold lives in the page (`value`, 0 = off). Memoised: SSE ticks never touch it.
+ */
+const VramFilter = memo(function VramFilter({ value, onChange }: { value: number; onChange: (v: number) => void }) {
+  const [draft, setDraft] = useState("");
+  // A preset click or 清除筛选 elsewhere replaces the value: drop a draft that no longer matches it.
+  const draftValue = parseFreeVramGiB(draft);
+  const shownDraft = draft !== "" && (draftValue === value || Number.isNaN(draftValue)) ? draft : "";
+  const invalid = Number.isNaN(draftValue) && shownDraft !== "";
+  const preset = VRAM_PRESETS.some((o) => Number(o.value) === value) ? String(value) : "custom";
+  return (
+    <div data-testid="vram-filter" className="flex min-w-0 items-center gap-2 lg:shrink-0">
+      <span className="shrink-0 text-[11.5px] font-medium text-ink-3" aria-hidden="true">
+        <span className="hidden sm:inline">可用</span>显存
+      </span>
+      <Segmented<string>
+        id="vram-filter"
+        ariaLabel="按实时可用显存筛选"
+        value={preset}
+        onChange={(v) => {
+          setDraft("");
+          onChange(Number(v));
+        }}
+        options={VRAM_PRESETS}
+        stretch="mobile"
+        className="min-w-0 flex-1 sm:flex-none"
+      />
+      <label className="relative shrink-0" title="自定义：单卡实时剩余显存下限（GiB，0–1024）">
+        <span className="sr-only">自定义可用显存下限（GiB）</span>
+        <input
+          data-testid="vram-filter-custom"
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          value={shownDraft}
+          placeholder={preset === "custom" && value > 0 ? gibText(value) : "自定义"}
+          aria-invalid={invalid || undefined}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            const v = parseFreeVramGiB(raw);
+            if (v === null) {
+              // Emptied the box: the typed threshold goes away with it (a clicked preset stays).
+              if (draft !== "" || preset === "custom") onChange(0);
+            } else if (!Number.isNaN(v)) {
+              onChange(v);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setDraft("");
+              if (shownDraft !== "" || preset === "custom") onChange(0);
+              e.currentTarget.blur();
+            }
+          }}
+          className={cn(
+            "h-9 w-[4.75rem] rounded-lg border bg-surface pl-2 pr-6 text-[12px] tabular-nums text-ink outline-none transition-colors placeholder:text-ink-4 hover:border-line-strong focus:border-accent/60",
+            invalid ? "border-crit/60" : preset === "custom" && value > 0 ? "border-accent/50" : "border-line"
+          )}
+        />
+        <span aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-ink-4">
+          G
+        </span>
+      </label>
+    </div>
+  );
+});
 
 function readViewMode(): ViewMode {
   try {
@@ -77,6 +167,8 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [search, setSearch] = useState("");
   const [zoneFilter, setZoneFilter] = useState<ZoneFilter>("all");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  /** Real-time free-VRAM threshold in GiB; 0 = off. */
+  const [minFreeVramGiB, setMinFreeVramGiB] = useState(0);
   const [viewMode, setViewModeState] = useState<ViewMode>(readViewMode);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   // Coarse clock for "stale" detection and idle durations — not a render loop; it stops while the
@@ -122,12 +214,15 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         status,
         zone: nodeZone(n),
         idle: agg.idle,
+        light: agg.light,
         usable: agg.usable,
         hot: agg.hot,
         rogue: agg.rogue,
         zombie: agg.zombie,
         faulty: agg.faulty,
         offline: isOffline(status),
+        liveVram: hasLiveVramTelemetry(n, status),
+        maxFreeMiB: agg.maxFreeMiB,
         attention: attentionReasons(n, status, agg),
       });
     }
@@ -157,11 +252,20 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     return c;
   }, [inZone, facts]);
 
+  // Free-VRAM filter: conservative — a host without live per-card readings never passes, it is
+  // counted instead so the scope line can say so (same rule as `?min_free_vram_gb=` on the hub).
+  const minFreeMiB = minFreeVramGiB > 0 ? minFreeVramGiB * 1024 : 0;
+  const noLiveVram = useMemo(
+    () => (minFreeMiB > 0 ? inZone.filter((n) => facts.get(n.id)?.liveVram === false).length : 0),
+    [inZone, facts, minFreeMiB]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return inZone.filter((n) => {
       const f = facts.get(n.id);
       if (!f || !matches(f, statusFilter)) return false;
+      if (minFreeMiB > 0 && !(f.liveVram && f.maxFreeMiB !== null && f.maxFreeMiB >= minFreeMiB)) return false;
       if (!q) return true;
       const hay = [
         n.name,
@@ -183,7 +287,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [inZone, facts, statusFilter, search]);
+  }, [inZone, facts, statusFilter, search, minFreeMiB]);
 
   // Same population everywhere (summary band, cards, drawer, picker): usable = not fault-masked.
   const usableCount = useMemo(() => [...facts.values()].reduce((s, f) => s + f.usable, 0), [facts]);
@@ -191,6 +295,9 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const gpuCount = usableCount + faultyCount;
   // Hubs with event-driven borrowing decorate GPUs with `preemption`: only then explain its mark.
   const borrowLegend = useMemo(() => nodes.some((n) => (n.gpus ?? []).some((g) => Boolean(g.preemption?.state))), [nodes]);
+  // 轻占用 is only explained once some card actually carries it (same facts as the cells).
+  const lightLegend = useMemo(() => [...facts.values()].some((f) => f.light > 0), [facts]);
+  const thresholdText = externalThresholdText(ctx.snapshot?.externalThreshold);
 
   // Slot renderers (health badge, card actions) read user / plugins / stream / routing, never the
   // snapshot — a context that only changes with those lets the memoised cards skip clock ticks.
@@ -208,11 +315,12 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   }, []);
   const closeDrawer = useCallback(() => setSelectedNodeId(null), []);
 
-  const hasFilters = search.trim() !== "" || statusFilter !== "all" || zoneFilter !== "all";
+  const hasFilters = search.trim() !== "" || statusFilter !== "all" || zoneFilter !== "all" || minFreeVramGiB > 0;
   const clearFilters = useCallback(() => {
     setSearch("");
     setStatusFilter("all");
     setZoneFilter("all");
+    setMinFreeVramGiB(0);
   }, []);
 
   // Stable option arrays: the memoised Segmented controls skip every SSE tick unless a count changes.
@@ -224,14 +332,14 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         label: "有空闲",
         mark: IDLE_MARK,
         count: counts.idle,
-        title: "至少有一张 GPU 空闲（无进程、低负载、显存几乎未用、未被排除）",
+        title: "至少有一张 GPU 空闲（无进程、低负载、显存几乎未用、未被排除）或轻占用（外部进程未超可用阈值，Slurm 仍可调度）",
       },
       {
         value: "full",
         label: "满载",
         mark: FULL_MARK,
         count: counts.full,
-        title: "可用 GPU 全部被占用或已排除，暂时无法再放作业",
+        title: "可用 GPU 全部被占用或已排除（没有空闲或轻占用的卡），暂时无法再放作业",
       },
       {
         value: "alert",
@@ -266,7 +374,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     [zoneCounts]
   );
 
-  const animKey = `${viewMode}|${statusFilter}|${zoneFilter}`;
+  const animKey = `${viewMode}|${statusFilter}|${zoneFilter}|${minFreeVramGiB}`;
   const stagger = (i: number): React.CSSProperties => ({ animationDelay: `${Math.min(i, 12) * 28}ms` });
 
   return (
@@ -274,7 +382,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       {ctx.snapshot && <FleetSummary nodes={nodes} summary={ctx.snapshot.summary} />}
 
       <section aria-label="节点" className="space-y-3">
-        {/* ── Toolbar: search · status · zone · view ─────────────
+        {/* ── Toolbar: search · status · zone · free VRAM · view ─
             Phone: every filter gets its own full-width row, so the last option is never clipped. */}
         <div data-testid="monitor-toolbar" className="flex flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center lg:gap-2.5">
           <div className="flex items-center gap-2 lg:w-64 lg:shrink-0">
@@ -343,6 +451,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             stretch="mobile"
             className="lg:shrink-0"
           />
+          <VramFilter value={minFreeVramGiB} onChange={setMinFreeVramGiB} />
 
           <AnimatePresence initial={false}>
             {hasFilters && (
@@ -388,8 +497,14 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                 </button>
               </>
             )}
+            {minFreeMiB > 0 && (
+              <span data-testid="vram-scope" className="block text-ink-3" title="可调度 = 未屏蔽、未排除、未撤下的卡；无实时遥测（待机 / 仅 Slurm / 读数过期 / 采集异常）的主机按不满足处理">
+                实时可用显存 ≥ <span className="tabular-nums text-ink-2">{gibText(minFreeVramGiB)}</span> GiB · 已排除
+                {noLiveVram > 0 ? <span className="tabular-nums"> {noLiveVram} 台</span> : null}无实时遥测的待机节点
+              </span>
+            )}
           </p>
-          {gpuCount > 0 && <MatrixLegend showBorrow={borrowLegend} />}
+          {gpuCount > 0 && <MatrixLegend showBorrow={borrowLegend} showLight={lightLegend} lightTitle={thresholdText} />}
         </div>
 
         {/* ── Nodes ───────────────────────────────────────────── */}
@@ -422,7 +537,11 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             <EmptyState
               icon={SearchX}
               title="没有符合条件的主机"
-              body="换个关键词，或清除筛选查看全部主机。"
+              body={
+                minFreeMiB > 0
+                  ? `没有主机的可调度 GPU 实时剩余显存 ≥ ${gibText(minFreeVramGiB)} GiB（待机 / 无实时遥测的主机不计入）。降低阈值，或清除筛选查看全部主机。`
+                  : "换个关键词，或清除筛选查看全部主机。"
+              }
               action={
                 <Button variant="secondary" size="sm" icon={X} onClick={clearFilters}>
                   清除筛选
@@ -472,7 +591,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         )}
       </section>
 
-      <GpuPeek nodes={nodes} now={now} />
+      <GpuPeek nodes={nodes} now={now} externalThreshold={ctx.snapshot?.externalThreshold} />
 
       {/* ── Detail slide-over ───────────────────────────────── */}
       <AnimatePresence>

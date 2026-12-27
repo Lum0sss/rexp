@@ -4,7 +4,7 @@ import type { DotTone } from "../../components/ui/StatusDot";
 import { gpuRole, normalizeSlurmStates, SLURM_ALERT_STATES, SLURM_DOWN_STATES, type GpuMask } from "../../lib/fleet";
 import { formatDuration, isNodeStale, percentOf, TEMP_HOT_C, TEMP_WARM_C } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
-import type { GpuMetric, NodeSnapshot } from "../../types";
+import type { ExternalThreshold, GpuMetric, NodeSnapshot } from "../../types";
 import { gpuPreemptionBadge, type GpuBorrowKind } from "../jobs/preemption-model";
 
 /** True while this browser is not receiving live pushes (manual pause or auto-standby). */
@@ -182,18 +182,20 @@ export function isOffline(status: NodeStatus): boolean {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GPU view model — the matrix encoding
-//   water level  = VRAM occupancy        (stable, "nearly full" reads as a full tank)
-//   water colour = compute load, 5 steps (level 0 = memory held but compute idle)
+//   fill height  = VRAM occupancy (memUsed / memTotal; a nearly full card is nearly fully filled)
+//   fill colour  = compute utilisation, 5 steps (step 0 = VRAM held but compute idle)
 //   dashed green = idle (backend rule: no process, util ≤ 5 %, VRAM ≤ 500 MiB)
+//   dashed grey  = light-occupied (external process within the availability threshold, schedulable)
 //   amber edge   = VRAM ≥ 90 %           flame = core ≥ 82 °C
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const VRAM_FULL_PCT = 90;
 export const VRAM_CRIT_PCT = 97;
 
-export type WaterLevel = 0 | 1 | 2 | 3 | 4;
+/** Compute-utilisation step of a card (selects the fill colour `bg-util-0` … `bg-util-4`). */
+export type LoadLevel = 0 | 1 | 2 | 3 | 4;
 
-export function utilLevel(util: number): WaterLevel {
+export function utilLevel(util: number): LoadLevel {
   if (util >= 90) return 4;
   if (util >= 70) return 3;
   if (util >= 40) return 2;
@@ -201,7 +203,7 @@ export function utilLevel(util: number): WaterLevel {
   return 0;
 }
 
-export const LEVEL_LABEL: Record<WaterLevel, string> = {
+export const LEVEL_LABEL: Record<LoadLevel, string> = {
   0: "算力空转",
   1: "低负载",
   2: "中负载",
@@ -219,7 +221,7 @@ export interface GpuView {
   memUsedMiB: number;
   memTotalMiB: number;
   tempC: number | null;
-  level: WaterLevel;
+  level: LoadLevel;
   idle: boolean;
   busy: boolean;
   vramFull: boolean;
@@ -228,6 +230,10 @@ export interface GpuView {
   /** Scheduling overlay (see lib/fleet.ts): fault / manual exclusion, rogue process, zombie. */
   mask: GpuMask;
   rogue: boolean;
+  /** External process within the availability threshold: neutral, still schedulable. */
+  light: boolean;
+  /** Real-time free VRAM, MiB (null when the card reports no total). */
+  freeMiB: number | null;
   zombie: boolean;
   stalledMinutes: number;
   /** Event-driven borrowing mark (`GpuMetric.preemption`): borrowed by a low-priority job / being returned. */
@@ -260,6 +266,8 @@ export function gpuView(g: GpuMetric): GpuView {
     warm: !faulty && tempC !== null && tempC >= TEMP_WARM_C && tempC < TEMP_HOT_C,
     mask: role.mask,
     rogue: role.rogue,
+    light: role.lightOccupied,
+    freeMiB: role.freeMiB,
     zombie: role.zombie,
     stalledMinutes: role.stalledMinutes,
     borrow: borrow?.kind ?? null,
@@ -280,8 +288,43 @@ export function gpuStateWord(v: GpuView): string {
   if (v.rogue) return "野进程";
   if (v.borrow === "reclaiming") return "归还中";
   if (v.borrow === "borrowed") return "借卡";
+  if (v.light) return "轻占用";
   if (v.idle) return "空闲";
   return LEVEL_LABEL[v.level];
+}
+
+/** Hub defaults (`contracts.DEFAULT_EXTERNAL_*`), used when an older hub sends no threshold. */
+export const DEFAULT_EXTERNAL_THRESHOLD: ExternalThreshold = { freeMemMiB: 16384, freeMemPct: 75, maxUtil: 5 };
+
+/**
+ * The external-process availability threshold in words, same branches as the hub's
+ * `evaluate_external_gpu_threshold`: absolute free VRAM, with a percentage fallback for cards whose
+ * total VRAM does not exceed the absolute bound; either bound alone; or switched off.
+ */
+export function externalThresholdText(t: ExternalThreshold | null | undefined): string {
+  const th = t ?? DEFAULT_EXTERNAL_THRESHOLD;
+  const mib = typeof th.freeMemMiB === "number" && th.freeMemMiB > 0 ? th.freeMemMiB : null;
+  const pct = typeof th.freeMemPct === "number" && th.freeMemPct > 0 ? th.freeMemPct : null;
+  const util = Number.isFinite(th.maxUtil) ? Math.max(0, th.maxUtil) : DEFAULT_EXTERNAL_THRESHOLD.maxUtil;
+  const gib = mib !== null ? `${Math.round((mib / 1024) * 10) / 10} GiB` : "";
+  if (mib !== null && pct !== null) return `剩余显存 ≥ ${gib}（总显存 ≤ ${gib} 的卡按剩余 ≥ ${pct}%）且算力 ≤ ${util}%`;
+  if (mib !== null) return `剩余显存 ≥ ${gib} 且算力 ≤ ${util}%`;
+  if (pct !== null) return `剩余显存 ≥ ${pct}% 且算力 ≤ ${util}%`;
+  return "已关闭（任何外部进程都会触发单卡 Drain）";
+}
+
+/**
+ * Whether a node's GPU readings are live enough for a real-time free-VRAM filter — the hub's
+ * `evaluate_node_free_vram` rule: no collector trouble, not standby / Slurm-only / stale, the GPU
+ * channel connected, and at least one card reporting a VRAM total. Anything else is excluded
+ * conservatively (a standby host's last readings are not "real time").
+ */
+export function hasLiveVramTelemetry(node: Pick<NodeSnapshot, "gpus" | "noGpu" | "channels">, status: NodeStatus): boolean {
+  if (node.noGpu) return false;
+  if (isOffline(status) || status.state === "standby" || status.state === "slurm" || status.state === "stale") return false;
+  const gpuChannel = node.channels?.gpu?.state;
+  if (gpuChannel && gpuChannel !== "connected") return false;
+  return (node.gpus ?? []).some((g) => Number(g.memTotalMiB) > 0);
 }
 
 /**
@@ -359,6 +402,13 @@ export interface NodeAgg {
    */
   usable: number;
   idle: number;
+  /** Light-occupied cards (external process within the availability threshold) — schedulable, neutral. */
+  light: number;
+  /**
+   * Largest real-time free VRAM among usable cards that Slurm can still be handed (not masked, not
+   * excluded, not drained) and that report a total. Null = no such reading (standby, no telemetry).
+   */
+  maxFreeMiB: number | null;
   busy: number;
   hot: number;
   /** Masked cards: any static host-config mask (fault or manual reason) or a hardware_fault drain. */
@@ -377,6 +427,8 @@ export interface NodeAgg {
 
 export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
   let idle = 0;
+  let light = 0;
+  let maxFreeMiB: number | null = null;
   let busy = 0;
   let hot = 0;
   let faulty = 0;
@@ -399,7 +451,11 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
     if (role.mask === "manual") excluded += 1;
     if (role.rogue) rogue += 1;
     if (role.zombie) zombie += 1;
-    if (role.idle) idle += 1;
+    if (role.lightOccupied) light += 1;
+    else if (role.idle) idle += 1;
+    if (!role.mask && !g.drained && role.freeMiB !== null && (maxFreeMiB === null || role.freeMiB > maxFreeMiB)) {
+      maxFreeMiB = role.freeMiB;
+    }
     if (isGpuBusy(g)) busy += 1;
     utilSum += g.util ?? 0;
     utilCount += 1;
@@ -420,6 +476,8 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
     total: gpus.length,
     usable: gpus.length - faulty,
     idle,
+    light,
+    maxFreeMiB,
     busy,
     hot,
     faulty,

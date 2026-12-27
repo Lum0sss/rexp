@@ -66,7 +66,14 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
         "modules": {
             "monitor": {"enabled": True, "idleUtilThreshold": 5, "idleMemMiBThreshold": 500, "stallThresholdMinutes": 30},
             "health": {"enabled": True},
-            "jobs": {"enabled": True, "drainGuardIntervalSec": 30},
+            "jobs": {
+                "enabled": True,
+                "drainGuardIntervalSec": 30,
+                "externalFreeMemMiB": 16384,
+                "externalFreeMemPct": 75,
+                "externalMaxUtil": 5,
+                "externalThresholdOverrides": {},
+            },
             "nodes-admin": {"enabled": True},
             "cloud": {"enabled": True},
             "ai-mcp": {"enabled": True},

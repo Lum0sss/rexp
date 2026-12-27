@@ -27,9 +27,9 @@ def build_hub_mcp(
     # ---------------- 13 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp`) ----------------
 
     @mcp.tool()
-    def monitor_snapshot() -> dict:
-        """Return the unified real-time GPU/CPU/Slurm fleet snapshot, including stalled zombie GPUs, drained GPUs, and excluded faulty GPUs."""
-        return _client().monitor_snapshot()
+    def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> dict:
+        """Return the unified real-time GPU/CPU/Slurm fleet snapshot, with optional real-time free-VRAM filtering (`min_free_vram_gb` in GiB)."""
+        return _client().monitor_snapshot(min_free_vram_gb=min_free_vram_gb)
 
     @mcp.tool()
     def node_health_check(node_id: str) -> dict:
@@ -37,9 +37,9 @@ def build_hub_mcp(
         return _client().node_health_check(node_id)
 
     @mcp.tool()
-    def slurm_capabilities() -> dict:
-        """List available Slurm partitions, nodes, GPU models, and hardware features (fp16/bf16/fp8/fp4/nvlink/vram) for job selection."""
-        return _client().slurm_capabilities()
+    def slurm_capabilities(min_free_vram_gb: Optional[float] = None) -> dict:
+        """List available Slurm partitions, nodes, GPU models, real-time free VRAM, and hardware features (fp16/bf16/fp8/fp4/nvlink/vram) for job selection."""
+        return _client().slurm_capabilities(min_free_vram_gb=min_free_vram_gb)
 
     @mcp.tool()
     def slurm_jobs() -> dict:

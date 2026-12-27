@@ -13,6 +13,7 @@ import {
   Terminal,
   Thermometer,
   Undo2,
+  User,
   UserX,
   Wrench,
   Zap,
@@ -22,10 +23,18 @@ import { gpuRole, slurmIndexText, type GpuRole } from "../../lib/fleet";
 import { formatDuration, formatMiB } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { GpuPreemptionOverlay, NodeSnapshot } from "../../types";
+import type { ExternalThreshold, GpuPreemptionOverlay, NodeSnapshot } from "../../types";
 import { describeGpuBorrow } from "../jobs/preemption-model";
-import { GpuTank } from "./GpuMatrix";
-import { gpuStateWord, gpuView, sortedGpus, VRAM_CRIT_PCT, VRAM_FULL_PCT, type GpuView } from "./node-state";
+import { GpuVramBar } from "./GpuMatrix";
+import {
+  externalThresholdText,
+  gpuStateWord,
+  gpuView,
+  sortedGpus,
+  VRAM_CRIT_PCT,
+  VRAM_FULL_PCT,
+  type GpuView,
+} from "./node-state";
 import { peekStore } from "./peek-store";
 
 const PEEK_W = 268;
@@ -37,7 +46,16 @@ const EDGE = 8;
  * processes, idle duration). One overlay for the whole page; it glides between cells on a spring
  * only while the pointer is moving across the matrix. Touch devices use the drawer instead.
  */
-export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) {
+export function GpuPeek({
+  nodes,
+  now,
+  externalThreshold,
+}: {
+  nodes: NodeSnapshot[];
+  now: number;
+  /** Hub's external-process availability threshold (`MonitorSnapshot.externalThreshold`). */
+  externalThreshold?: ExternalThreshold;
+}) {
   const target = useSyncExternalStore(peekStore.subscribe, peekStore.get, peekStore.get);
   const boxRef = useRef<HTMLDivElement>(null);
   const [boxH, setBoxH] = useState(0);
@@ -115,10 +133,11 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
           >
             {/* Identity */}
             <div className="flex items-start gap-2.5">
-              <GpuTank
+              <GpuVramBar
                 memPct={v.memPct}
                 level={v.level}
                 idle={v.idle}
+                light={v.light}
                 vramFull={v.vramFull}
                 hot={v.hot}
                 mask={v.mask}
@@ -144,7 +163,7 @@ export function GpuPeek({ nodes, now }: { nodes: NodeSnapshot[]; now: number }) 
               </div>
             </div>
 
-            <OwnerBlock role={role} v={v} preemption={gpu.preemption} />
+            <OwnerBlock role={role} v={v} preemption={gpu.preemption} thresholdText={externalThresholdText(externalThreshold)} />
 
             {!faulty && (
               <>
@@ -225,14 +244,25 @@ function stateTone(v: GpuView): string {
   if (v.mask === "manual") return "text-ink-2";
   if (v.zombie || v.rogue) return "text-warn";
   if (v.borrow) return "text-accent";
+  if (v.light) return "text-ink-2";
   if (v.idle) return "text-ok";
   return "text-ink-2";
 }
 
 /** Ownership / scheduling line: the answer to "who holds this card and can I get it?". */
-function OwnerBlock({ role, v, preemption }: { role: GpuRole; v: GpuView; preemption?: GpuPreemptionOverlay | null }) {
+function OwnerBlock({
+  role,
+  v,
+  preemption,
+  thresholdText,
+}: {
+  role: GpuRole;
+  v: GpuView;
+  preemption?: GpuPreemptionOverlay | null;
+  thresholdText: string;
+}) {
   const rows: Array<{ key: string; icon: ComponentType<{ className?: string }>; tone: string; text: ReactNode }> = [];
-  // A fault-masked card never shows a (stale) borrow overlay — same rule as the tank mark.
+  // A fault-masked card never shows a (stale) borrow overlay — same rule as the matrix cell mark.
   const borrow = v.borrow ? describeGpuBorrow(preemption) : null;
   if (role.mask === "fault") {
     rows.push({
@@ -281,6 +311,34 @@ function OwnerBlock({ role, v, preemption }: { role: GpuRole; v: GpuView; preemp
           {role.roguePids.length ? <span className="font-mono text-ink-3"> · PID {role.roguePids.join(", ")}</span> : null}
           <span className="text-ink-3"> · 未经 Slurm 占卡，退出后自动恢复调度</span>
         </>
+      ),
+    });
+  }
+  if (role.lightOccupied) {
+    // Neutral information, not a warning: the card stays schedulable.
+    rows.push({
+      key: "light",
+      icon: User,
+      tone: "text-ink-3",
+      text: (
+        <span data-testid="peek-light" title={`可用阈值：${thresholdText}`}>
+          <span className="font-medium text-ink-2">轻占用</span>
+          {role.freeMiB !== null ? (
+            <>
+              {" · 剩 "}
+              <span className="tabular-nums text-ink-2">{formatMiB(role.freeMiB)}</span> GiB
+            </>
+          ) : null}
+          {role.lightProcess || role.lightPids.length ? (
+            <span className="font-mono text-ink-3">
+              {" · "}
+              {role.lightProcess ?? "进程"}
+              {role.lightPids.length ? ` (PID ${role.lightPids.join(", ")})` : ""}
+            </span>
+          ) : null}
+          {role.lightUser ? <span className="text-ink-3"> · {role.lightUser}</span> : null}
+          <span className="block text-ink-3">达可用阈值，允许 Slurm 调度（不触发无感借卡）</span>
+        </span>
       ),
     });
   }

@@ -12,7 +12,10 @@
 // covers event-driven GPU borrowing (无感借卡) against the hub's MockPreemptionPlugin: the static
 // borrow mark + peek on the Monitor, the borrow lane (cards, logs through the shared dialog, a
 // typed-confirm cancel), and the launch panel's borrow toggle (submit → card → cancel, so the run
-// leaves the mock state as it found it). Fails on ANY console.error, page error or 4xx/5xx. Only the
+// leaves the mock state as it found it). Also covers the external-process availability threshold: the
+// mock's node-main GPU 7 (jupyter, 2 GiB held, 22 GiB free) is a neutral 轻占用 cell (matrix, peek,
+// drawer, picker), and the real-time free-VRAM filters (Monitor 可用显存, Jobs 实时显存 → --exclude).
+// Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
 // build locally — this script consumes the CI-built web/dist.
@@ -233,6 +236,19 @@ async function preemptionStatus(page, tag) {
   };
 }
 
+/** Slurm capabilities as the Jobs page reads them (`nodes` may sit at the top level or in data / details). */
+async function slurmCaps(page) {
+  const r = await page.request.get(`${BASE}/api/plugins/jobs/capabilities`);
+  const body = r.ok() ? await r.json().catch(() => null) : null;
+  const data = body && typeof body === "object" ? { ...body, ...(body.details || {}), ...(body.data || {}) } : {};
+  return Array.isArray(data.nodes) ? data.nodes : [];
+}
+
+/** Node ids of the Monitor cards currently rendered. */
+async function cardIds(page) {
+  return page.locator('[data-testid="node-card"]').evaluateAll((els) => els.map((el) => el.getAttribute("data-node-id")));
+}
+
 /** Borrow cards as rendered: id, state, Pill label and flattened text. */
 async function borrowCards(page) {
   return page.locator('[data-testid="borrow-job-card"]').evaluateAll((els) =>
@@ -311,6 +327,33 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check(faultCells >= 1, `fault-masked GPU rendered with the fault mask (${faultCells})`);
   check((await page.locator('[data-testid="matrix-legend"]').count()) === 1, "matrix legend present");
 
+  // 轻占用: node-main GPU 7 (jupyter holds 2 GiB, 22 GiB free, util 0 → within the external-process
+  // availability threshold) is a calm dashed cell with its real VRAM fill and a neutral word — no
+  // warning colour, no 野进程 badge, still schedulable.
+  const lightCell = page.locator('[data-testid="node-card"][data-node-id="node-main"] [data-gpu-state="light"]');
+  check((await lightCell.count()) === 1, `node-main has exactly one 轻占用 cell (${await lightCell.count()})`);
+  if ((await lightCell.count()) === 1) {
+    const aria = (await lightCell.getAttribute("aria-label")) || "";
+    check(/^GPU 7 /.test(aria) && aria.includes("轻占用") && aria.includes("Slurm 可调度"), `light cell is GPU 7 · 轻占用 · Slurm 可调度 (${aria})`);
+    check((await lightCell.innerText()).includes("轻占用"), "light cell states 轻占用");
+    const loud = await lightCell.evaluate((el) => el.querySelectorAll(".text-warn, .text-crit, svg").length);
+    check(loud === 0, `light cell carries no warning colour, badge or icon (${loud})`);
+    await lightCell.hover();
+    const peekLight = page.locator('[data-testid="gpu-peek"] [data-testid="peek-light"]');
+    const peekLightShown = await peekLight.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    if (peekLightShown) await page.waitForTimeout(450);
+    const peekLightText = peekLightShown ? (await peekLight.innerText()).replace(/\s+/g, " ") : "";
+    check(
+      /轻占用 · 剩 22\.0 GiB/.test(peekLightText) && peekLightText.includes("jupyter") && peekLightText.includes("PID 18299") && peekLightText.includes("达可用阈值，允许 Slurm 调度（不触发无感借卡）"),
+      `GPU peek explains 轻占用 (${peekLightText || "no peek"})`
+    );
+    await zeroIdleGpu(page, "desktop light peek");
+    await shot(page, "desktop-light-peek.png");
+    await page.mouse.move(5, 5);
+    await page.waitForTimeout(300);
+  }
+  check((await page.locator('[data-testid="matrix-legend"]').innerText()).includes("轻占用"), "matrix legend explains 轻占用");
+
   // 无感借卡 on the Monitor: a borrowed / reclaiming card carries a static accent mark, a 借卡 word and
   // `data-preemption-state`; the peek names the borrower, the owner job and the last reclaim latency.
   await preemptionStatus(page, "desktop monitor"); // node runtimes exist by now → re-sync the overlay
@@ -383,6 +426,55 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     await page.waitForTimeout(500);
     await scrollUnlocked(page, "desktop borrow drawer closed");
   }
+
+  // Drawer row of the 轻占用 card: a neutral two-line owner text, no warning.
+  await page.locator('[data-testid="node-card"][data-node-id="node-main"] header button').first().click();
+  await page.waitForSelector('[data-testid="drawer-gpu-list"]', { timeout: 10_000 });
+  await page.waitForTimeout(700);
+  const lightRow = page.locator('[data-testid="drawer-gpu-list"] li[data-gpu-index="7"] [data-testid="drawer-light"]');
+  await lightRow.scrollIntoViewIfNeeded().catch(() => {});
+  const lightRowText = (await lightRow.count()) ? (await lightRow.innerText()).replace(/\s+/g, " ") : "";
+  check(
+    /轻占用 · 剩 22\.0 GiB/.test(lightRowText) && lightRowText.includes("jupyter") && lightRowText.includes("允许 Slurm 调度"),
+    `drawer GPU 7 row explains 轻占用 (${lightRowText || "none"})`
+  );
+  check((await page.locator('[data-testid="drawer-gpu-list"] li[data-gpu-index="7"] .text-warn').count()) === 0, "drawer 轻占用 row has no warning colour");
+  await zeroIdleGpu(page, "desktop light drawer");
+  await shot(page, "desktop-drawer-light.png");
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(500);
+  await scrollUnlocked(page, "desktop light drawer closed");
+
+  // 可用显存 (real-time free VRAM of one schedulable card): ≥16G keeps node-main (idle 3090s with
+  // 23.98 GiB free) and drops node-mixed-a (its only usable card has ~8.5 GiB free); ≥24G keeps only
+  // the flagship's idle 5090 (32 GiB) — node-main's 24558 MiB is just under 24 GiB.
+  const allHosts = (await cardIds(page)).length;
+  await radio(page, "按实时可用显存筛选", 3);
+  await page.waitForTimeout(500);
+  const at16 = await cardIds(page);
+  check(at16.includes("node-main") && at16.includes("node-flagship") && !at16.includes("node-mixed-a"), `可用显存 ≥16G keeps node-main + flagship, drops node-mixed-a (${at16.join(",")})`);
+  const scope16 = (await page.locator('[data-testid="vram-scope"]').innerText().catch(() => "")).replace(/\s+/g, " ");
+  check(scope16.includes("实时可用显存 ≥ 16 GiB") && scope16.includes("无实时遥测的待机节点"), `scope line states the free-VRAM filter (${scope16 || "none"})`);
+  await radio(page, "按实时可用显存筛选", 4);
+  await page.waitForTimeout(500);
+  const at24 = await cardIds(page);
+  check(at24.length === 1 && at24[0] === "node-flagship", `可用显存 ≥24G keeps only the flagship (${at24.join(",")})`);
+  await page.locator('[data-testid="vram-filter-custom"]').fill("20");
+  await page.waitForTimeout(500);
+  const at20 = await cardIds(page);
+  check(at20.includes("node-main") && !at20.includes("node-mixed-a"), `custom 20 GiB keeps node-main (${at20.join(",")})`);
+  check(
+    (await page.locator('[role="radiogroup"][aria-label="按实时可用显存筛选"] [role="radio"][aria-checked="true"]').count()) === 0,
+    "a custom threshold leaves no preset selected"
+  );
+  await noInnerOverflow(page, '[data-testid="vram-filter"]', "desktop 可用显存 filter");
+  await zeroIdleGpu(page, "desktop vram filter");
+  await toTop(page);
+  await shot(page, "desktop-vram-filter.png");
+  await radio(page, "按实时可用显存筛选", 0);
+  await page.waitForTimeout(500);
+  check((await cardIds(page)).length === allHosts, `可用显存 不限 restores all ${allHosts} hosts`);
+  check((await page.locator('[data-testid="vram-scope"]').count()) === 0, "scope note gone once the filter is off");
 
   // Drawer on the host with the masked V100 + the P8 4080S.
   await page.locator('[data-testid="node-card"][data-node-id="node-mixed-a"] header button').first().click();
@@ -620,6 +712,56 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     check((await page.locator(`[role="radiogroup"][aria-label="${g}"]`).count()) >= 1, `desktop launch panel renders the ${g} presets`);
     await noTruncatedRadios(page, g);
   }
+  // 实时显存 on the picker. 轻占用 counts as schedulable (Slurm sees the card unallocated).
+  await page.getByRole("button", { name: "重置" }).click();
+  await page.waitForTimeout(500);
+  const capNodes = await slurmCaps(page);
+  const mainCap = capNodes.find((n) => n.name === "node-main") || {};
+  const mainSlurmFree = typeof mainCap.availableGpus === "number" ? mainCap.availableGpus : 3;
+  const mainRow = page.locator('[data-testid="candidate-row"][data-node="node-main"]');
+  check((await mainRow.locator('[data-cell-state="light"]').count()) === 1, "picker: node-main GPU 7 is a 轻占用 cell");
+  check(
+    (await mainRow.getAttribute("data-available")) === String(Math.min(3, mainSlurmFree)),
+    `picker: idle ×2 + 轻占用 ×1 schedulable on node-main (data-available=${await mainRow.getAttribute("data-available")}, Slurm free ${mainSlurmFree})`
+  );
+  await page.locator('[data-vram-preset="30"]').click();
+  await page.waitForTimeout(600);
+  const flags30 = (await page.locator('[data-testid="slurm-flags"] code').innerText()).replace(/\s+/g, " ");
+  const vramStash = await page.locator('[data-testid="stash-item"][data-stash-kind="freeVram"]').evaluateAll((els) => els.map((el) => el.getAttribute("data-node")));
+  check(vramStash.includes("node-main") && vramStash.includes("node-win-b"), `实时显存 ≥30G stashes the 24 GiB hosts (${vramStash.join(",") || "none"})`);
+  check(/--exclude=\S*node-main/.test(flags30) && /--exclude=\S*node-win-b/.test(flags30), `实时显存 ≥30G becomes --exclude (${flags30})`);
+  check((await page.locator('[data-testid="candidate-row"][data-node="node-flagship"]').getAttribute("data-fits")) === "true", "实时显存 ≥30G: flagship's idle 5090 can start now");
+  await page.locator('[data-testid="stash-item"][data-stash-kind="freeVram"] button').first().click();
+  await page.waitForTimeout(500);
+  check((await page.locator('[data-testid="stash-item"][data-stash-kind="freeVram"]').count()) === 0, "放宽 clears the 实时显存 condition");
+  check((await page.locator('[data-vram-preset="0"]').getAttribute("aria-pressed")) === "true", "实时显存 back to 不限");
+  check(!/--exclude=/.test((await page.locator('[data-testid="slurm-flags"] code').innerText())), "no --exclude once the condition is gone");
+  // Custom 23 GiB: node-main's idle 3090s (23.98 GiB free) qualify, its 轻占用 card (22 GiB) does not —
+  // Slurm may still hand that card out, and the launch panel says so in one line.
+  await page.locator('[data-testid="free-vram-custom"]').fill("23");
+  await page.waitForTimeout(600);
+  check(
+    (await mainRow.getAttribute("data-available")) === String(Math.min(2, mainSlurmFree)),
+    `实时显存 ≥23G: only node-main's idle cards count (data-available=${await mainRow.getAttribute("data-available")})`
+  );
+  const lightNote = page.locator('[data-testid="vram-light-note"]');
+  check(
+    (await lightNote.count()) === 1 && ((await lightNote.getAttribute("data-nodes")) || "").split(",").includes("node-main"),
+    `launch panel notes node-main's 轻占用 card below 23 GiB (${(await lightNote.count()) ? (await lightNote.innerText()).trim() : "none"})`
+  );
+  const hitOrder = await page
+    .locator('[data-testid="candidate-row"][data-fits="true"]')
+    .evaluateAll((els) => els.map((el) => [el.getAttribute("data-node"), Number(el.getAttribute("data-available")), Number(el.getAttribute("data-max-free-mib") || -1)]));
+  const ranked = hitOrder.every((r, i) => i === 0 || r[1] < hitOrder[i - 1][1] || (r[1] === hitOrder[i - 1][1] && r[2] <= hitOrder[i - 1][2]));
+  check(hitOrder.length >= 2 && ranked, `hits ranked by availability, then most free VRAM (${JSON.stringify(hitOrder)})`);
+  await noInnerOverflow(page, '[data-testid="launch-panel"]', "desktop launch panel (实时显存)");
+  await noInnerOverflow(page, '[data-testid="picker-conditions"]', "desktop picker conditions (实时显存)");
+  await zeroIdleGpu(page, "desktop jobs vram");
+  await elementShot(page, '[data-testid="picker-conditions"]', "desktop-picker-vram.png");
+  await page.getByRole("button", { name: "重置" }).click();
+  await page.waitForTimeout(400);
+  check((await page.locator('[data-testid="free-vram-custom"]').inputValue()) === "", "重置 clears the custom 实时显存 box");
+
   await page.mouse.move(5, 5);
   // Dismiss all transient toasts and wait until the exit animation fully removes them from the DOM.
   const dismissToasts = async (label) => {
@@ -703,7 +845,22 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   // Fix #2: the filter bar never clips its last option.
   await lastRadioVisible(m, "按状态筛选", 390);
   await lastRadioVisible(m, "按区域筛选", 390);
+  await lastRadioVisible(m, "按实时可用显存筛选", 390);
+  await noTruncatedRadios(m, "按实时可用显存筛选");
+  await insideViewport(m, '[data-testid="vram-filter-custom"]', 390, "mobile 可用显存 custom box");
   await noHorizontalOverflow(m, "mobile monitor");
+  const mAllHosts = (await cardIds(m)).length;
+  await radio(m, "按实时可用显存筛选", 3);
+  await m.waitForTimeout(500);
+  const mAt16 = await cardIds(m);
+  check(mAt16.includes("node-main") && !mAt16.includes("node-mixed-a"), `mobile: 可用显存 ≥16G filters the hosts (${mAt16.join(",")})`);
+  await noHorizontalOverflow(m, "mobile monitor (可用显存 ≥16G)");
+  await noInnerOverflow(m, '[data-testid="vram-scope"]', "mobile free-VRAM scope note");
+  await zeroIdleGpu(m, "mobile vram filter");
+  await shot(m, "mobile-vram-filter-390.png");
+  await radio(m, "按实时可用显存筛选", 0);
+  await m.waitForTimeout(500);
+  check((await cardIds(m)).length === mAllHosts, "mobile: 可用显存 不限 restores all hosts");
   // The borrow mark at 390: still on the cell, legend wraps instead of scrolling sideways.
   const mBorrowSeen = await m.locator("[data-preemption-state]").first().waitFor({ timeout: 15_000 }).then(() => true, () => false);
   check(mBorrowSeen, `mobile: borrowed GPU cell marked (${await m.locator("[data-preemption-state]").count()})`);
@@ -748,6 +905,16 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await m.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await m.waitForTimeout(800);
   await noHorizontalOverflow(m, "mobile jobs");
+  // 实时显存 row at 390: chips + the custom box wrap, nothing scrolls sideways.
+  await m.locator('[data-vram-preset="16"]').click();
+  await m.waitForTimeout(500);
+  check((await m.locator('[data-vram-preset="16"]').getAttribute("aria-pressed")) === "true", "mobile: 实时显存 ≥16G selected");
+  await noHorizontalOverflow(m, "mobile jobs (实时显存 ≥16G)");
+  await insideViewport(m, '[data-testid="free-vram-custom"]', 390, "mobile 实时显存 custom box");
+  await noInnerOverflow(m, '[data-testid="picker-conditions"]', "mobile picker conditions");
+  await elementShot(m, '[data-testid="picker-conditions"]', "mobile-picker-vram-390.png");
+  await m.getByRole("button", { name: "重置" }).click();
+  await m.waitForTimeout(400);
   await noTruncatedRadios(m, "作业类型");
   for (const g of RESOURCE_GROUPS) {
     check((await m.locator(`[role="radiogroup"][aria-label="${g}"]`).count()) >= 1, `mobile launch panel renders the ${g} presets`);

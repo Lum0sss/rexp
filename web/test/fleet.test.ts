@@ -4,7 +4,11 @@ import {
   ACCELERATOR_CHOICES,
   acceleratorCollected,
   acceleratorLabel,
+  gibText,
+  gpuFreeMiB,
+  gpuRole,
   gpuTypeFeatures,
+  parseFreeVramGiB,
   slurmNodeName,
 } from "../src/lib/fleet.ts";
 
@@ -66,4 +70,81 @@ test("accelerator kinds: every hub kind has a clear label; only NVIDIA is collec
 test("slurmNodeName falls back to the id when the hub sends slurmNode: null", () => {
   assert.equal(slurmNodeName({ id: "node-a", slurmNode: null }), "node-a");
   assert.equal(slurmNodeName({ id: "node-a", slurmNode: "slurm-a" }), "slurm-a");
+});
+
+// ── light-occupied cards (external process within the availability threshold) ──
+
+function card(extra = {}) {
+  return {
+    index: 7,
+    uuid: "GPU-M8-7",
+    name: "RTX 3090",
+    util: 0,
+    memUsedMiB: 2048,
+    memTotalMiB: 24576,
+    powerW: 32,
+    powerLimitW: 350,
+    tempC: 35,
+    fanPct: 45,
+    clockGrMHz: 210,
+    processes: [{ gpuUuid: "GPU-M8-7", pid: 18299, name: "jupyter", user: "carol", usedMiB: 2048 }],
+    idleSince: null,
+    slurmIndex: 6,
+    ...extra,
+  };
+}
+
+const LIGHT_OWNER = { source: "external_light", user: "carol", pids: [18299], processName: "jupyter", memUsedMiB: 2048, memFreeMiB: 22528 };
+
+test("gpuRole: an external_light owner is light-occupied — never rogue, never zombie", () => {
+  const r = gpuRole(card({ owner: LIGHT_OWNER, lightOccupied: true, memFreeMiB: 22528, stalled: true, stalledMinutes: 40 }));
+  assert.equal(r.lightOccupied, true);
+  assert.equal(r.rogue, false, "external_light is not a 野进程");
+  assert.equal(r.rogueUser, null);
+  assert.equal(r.zombie, false, "a light-occupied card is never flagged as a zombie, even with a stale stalled flag");
+  assert.equal(r.lightUser, "carol");
+  assert.deepEqual(r.lightPids, [18299]);
+  assert.equal(r.lightProcess, "jupyter");
+  assert.equal(r.freeMiB, 22528);
+  assert.equal(r.mask, null);
+  assert.equal(r.idle, false);
+});
+
+test("gpuRole: the hub's lightOccupied flag alone is enough; drained / masked / Slurm / rogue cards are never light", () => {
+  const flagOnly = gpuRole(card({ lightOccupied: true }));
+  assert.equal(flagOnly.lightOccupied, true);
+  assert.equal(flagOnly.lightUser, "carol", "falls back to the process list");
+  assert.deepEqual(flagOnly.lightPids, [18299]);
+
+  assert.equal(gpuRole(card({ lightOccupied: true, drained: true, drainReason: "external_process:carol_pid18299" })).lightOccupied, false);
+  assert.equal(gpuRole(card({ lightOccupied: true, excluded: true, excludedReason: "hardware_fault:ecc" })).lightOccupied, false);
+  assert.equal(gpuRole(card({ lightOccupied: true, owner: { source: "slurm", jobId: "1", jobName: "j", user: "u" } })).lightOccupied, false);
+  const heavy = gpuRole(card({ lightOccupied: true, owner: { source: "external", user: "alice", pids: [1] } }));
+  assert.equal(heavy.lightOccupied, false);
+  assert.equal(heavy.rogue, true, "a heavy external process stays a 野进程");
+  assert.equal(gpuRole(card({ stalled: true })).zombie, true, "a plain held card can still be a zombie");
+});
+
+test("gpuFreeMiB: hub memFreeMiB first, else total − used; no total → null", () => {
+  assert.equal(gpuFreeMiB({ memFreeMiB: 1000, memTotalMiB: 24576, memUsedMiB: 0 }), 1000);
+  assert.equal(gpuFreeMiB({ memTotalMiB: 24576, memUsedMiB: 2048 }), 22528);
+  assert.equal(gpuFreeMiB({ memFreeMiB: null, memTotalMiB: 24576, memUsedMiB: 30000 }), 0, "never negative");
+  assert.equal(gpuFreeMiB({ memTotalMiB: 0, memUsedMiB: 0 }), null, "a card without a total makes no claim");
+  assert.equal(gpuRole(card({ memTotalMiB: 0, memUsedMiB: 0 })).freeMiB, null);
+});
+
+test("parseFreeVramGiB: empty → null, 0 → off, (0, 1024] kept to one decimal, anything else NaN", () => {
+  assert.equal(parseFreeVramGiB(""), null);
+  assert.equal(parseFreeVramGiB("  "), null);
+  assert.equal(parseFreeVramGiB("0"), 0);
+  assert.equal(parseFreeVramGiB("16"), 16);
+  assert.equal(parseFreeVramGiB("12.5"), 12.5);
+  assert.equal(parseFreeVramGiB("12.54"), 12.5);
+  assert.equal(parseFreeVramGiB("24G"), 24);
+  assert.equal(parseFreeVramGiB("20 GiB"), 20);
+  assert.equal(parseFreeVramGiB("7."), 7, "a trailing dot while typing is fine");
+  assert.equal(parseFreeVramGiB("1024"), 1024);
+  for (const bad of ["1025", "-1", "abc", "1e3", "Infinity", "NaN", "1,5"]) assert.ok(Number.isNaN(parseFreeVramGiB(bad)), bad);
+  assert.equal(gibText(16), "16");
+  assert.equal(gibText(12.5), "12.5");
 });

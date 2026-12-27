@@ -863,10 +863,14 @@ class MockPreemptionPlugin:
                         "state": (
                             GpuPreemptState.OWNER_ACTIVE.value
                             if i < 4
-                            else (GpuPreemptState.DISABLED.value if i == 5 else GpuPreemptState.IDLE_FREE.value)
+                            else (GpuPreemptState.DISABLED.value if i in (5, 7) else GpuPreemptState.IDLE_FREE.value)
                         ),
-                        "eligible": i != 5,
-                        "disabledReason": "external_process:alice_pid18204" if i == 5 else None,
+                        "eligible": i not in (5, 7),
+                        "disabledReason": (
+                            "external_process:alice_pid18204"
+                            if i == 5
+                            else ("external_process:carol_pid18299" if i == 7 else None)
+                        ),
                         "ownerJobId": "101" if i < 4 else None,
                         "ownerPid": (10801 + i) if i < 4 else None,
                         "ownerVramMiB": 14336 if i < 4 else 0,

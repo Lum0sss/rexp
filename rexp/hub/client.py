@@ -429,8 +429,9 @@ class HubClient:
         return self.request("POST", f"/api/v1/hub/nodes/{_seg(node_id)}/scheduler", body=body)
 
     # ---------------- Unified Open Micro-Kernel API helpers ----------------
-    def monitor_snapshot(self) -> dict:
-        return self.request("GET", "/api/plugins/monitor/snapshot")
+    def monitor_snapshot(self, *, min_free_vram_gb: float | None = None) -> dict:
+        query = {"min_free_vram_gb": min_free_vram_gb} if min_free_vram_gb is not None else None
+        return self.request("GET", "/api/plugins/monitor/snapshot", query=query)
 
     def monitor_status(self) -> dict:
         return self.request("GET", "/api/plugins/monitor/status")
@@ -452,8 +453,9 @@ class HubClient:
     def slurm_nodes(self) -> dict:
         return self.request("GET", "/api/plugins/jobs/nodes")
 
-    def slurm_capabilities(self) -> dict:
-        return self.request("GET", "/api/plugins/jobs/capabilities")
+    def slurm_capabilities(self, *, min_free_vram_gb: float | None = None) -> dict:
+        query = {"min_free_vram_gb": min_free_vram_gb} if min_free_vram_gb is not None else None
+        return self.request("GET", "/api/plugins/jobs/capabilities", query=query)
 
     def slurm_jobs(self) -> dict:
         return self.request("GET", "/api/plugins/jobs/list")

@@ -9,6 +9,7 @@ import time
 from typing import Any, Mapping
 import yaml
 
+from rexp.hub.kernel.contracts import extract_external_threshold_overrides, parse_external_threshold_policy
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.host import PluginContext, PluginHost, RouteError, Router
 from rexp.hub.kernel.registry import PluginRegistry, _deep_merge
@@ -160,6 +161,9 @@ class HubKernel:
             except Exception as exc:
                 _LOG.warning("preemption borrower PID query failed: %s", exc)
 
+        jobs_cfg = self.registry.get_plugin_config("modules", "jobs") or {}
+        ext_policy = parse_external_threshold_policy(jobs_cfg)
+        ext_overrides = extract_external_threshold_overrides(jobs_cfg)
         res = run_drain_guard_reconcile(
             self.store,
             sched,
@@ -168,6 +172,8 @@ class HubKernel:
             max_stale_ms=max_stale_ms,
             now_ms=now_ms,
             exempt_pids_by_node=exempt_pids,
+            external_threshold=ext_policy,
+            external_threshold_overrides=ext_overrides,
         )
         # Only re-sync slurm-nodes provider if actions mutated Slurm state or new nodes need discovery
         if slurm_entry and slurm_entry.get("enabled") and hasattr(slurm_entry["plugin"], "refresh"):
@@ -272,6 +278,9 @@ def create_hub_kernel(
         if stall_threshold_ms is not None
         else int(float(mon_mod_cfg.get("stallThresholdMinutes", 30)) * 60 * 1000)
     )
+    jobs_mod_cfg = registry.get_plugin_config("modules", "jobs") or {}
+    ext_policy = parse_external_threshold_policy(jobs_mod_cfg)
+    ext_overrides = extract_external_threshold_overrides(jobs_mod_cfg)
 
     store: TelemetryStore | None = None
     plugin_host: PluginHost | None = None
@@ -284,6 +293,8 @@ def create_hub_kernel(
             rollup_interval_s=float(storage_cfg.get("rollupIntervalMs", 60000)) / 1000.0,
             retention_days=int(storage_cfg.get("retentionDays", 14)),
             stall_threshold_ms=eff_stall_ms,
+            external_threshold=ext_policy,
+            external_threshold_overrides=ext_overrides,
         )
         store.start_rollup()
 

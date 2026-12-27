@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from rexp.hub.kernel.contracts import evaluate_node_free_vram, parse_min_free_vram_gb
 from rexp.hub.kernel.host import RouteError
 
 _RECENT_RANGES = {"15m": 450, "30m": 900, "1h": 1800}
@@ -17,8 +18,34 @@ class MonitorModulePlugin:
     description = "实时 GPU/CPU 资源看板接口（全网快照、多时间窗历史趋势、按需待机状态与事件日志）。"
 
     def register_routes(self, router: Any, ctx: Any) -> None:
-        def get_snapshot(_req: dict[str, Any]) -> dict[str, Any]:
-            return ctx.store.build_snapshot()
+        def get_snapshot(req: dict[str, Any]) -> dict[str, Any]:
+            try:
+                min_free_gb = parse_min_free_vram_gb(req.get("query"))
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_MIN_FREE_VRAM") from exc
+
+            snap = ctx.store.build_snapshot()
+            if min_free_gb is None:
+                return snap
+
+            min_free_mib = min_free_gb * 1024.0
+            filtered_nodes: list[dict[str, Any]] = []
+            for node in snap.get("nodes") or []:
+                ev = evaluate_node_free_vram(node, min_free_mib=min_free_mib)
+                if min_free_gb > 0.0 and (not ev["telemetryAvailable"] or ev["matchingGpus"] <= 0):
+                    continue
+                enriched = dict(node)
+                enriched["matchingFreeVramGpus"] = ev["matchingGpus"] if ev["telemetryAvailable"] else 0
+                enriched["maxFreeVramMiB"] = ev["maxFreeVramMiB"]
+                filtered_nodes.append(enriched)
+
+            if min_free_gb > 0.0:
+                filtered_nodes.sort(key=lambda n: (-(n.get("maxFreeVramMiB") or 0), str(n.get("id") or "")))
+
+            snap["nodes"] = filtered_nodes
+            snap["summary"] = ctx.store.compute_summary(filtered_nodes)
+            snap["filter"] = {"minFreeVramGb": min_free_gb}
+            return snap
 
         def get_status(_req: dict[str, Any]) -> dict[str, Any]:
             return ctx.host.get_monitoring_state()

@@ -6,6 +6,7 @@ import {
   CAPABILITY_FEATURES,
   DRAIN_PREFIX,
   featureLabel,
+  gibText,
   gpuRole,
   gpuTypeFeatures,
   gpuTypeKey,
@@ -16,6 +17,7 @@ import {
   normalizeSlurmStates,
   slurmNodeName,
 } from "../../lib/fleet";
+import { formatMiB } from "../../lib/format";
 import type { GpuMetric, JobCapabilities, NodeSnapshot, SlurmCapNode, SlurmDrainedGpu, ZoneId } from "../../types";
 import { isBorrowedFromFree } from "./preemption-model";
 
@@ -32,6 +34,11 @@ export interface PickerState {
   /** Pinned node (`--nodelist`). Single pin: a single-node job runs on exactly one machine. */
   pin: string | null;
   excludeNodes: string[];
+  /**
+   * Real-time free VRAM a card must have (GiB); null / ≤ 0 = no filter. Slurm has no such flag:
+   * submit turns it into `--exclude` of the machines it rules out (`freeVramExcludes`).
+   */
+  minFreeVramGiB: number | null;
 }
 
 export const EMPTY_PICK: PickerState = {
@@ -42,9 +49,23 @@ export const EMPTY_PICK: PickerState = {
   partition: null,
   pin: null,
   excludeNodes: [],
+  minFreeVramGiB: null,
 };
 
-export type CellState = "idle" | "busy" | "rogue" | "drained";
+/** Presets of the 实时显存 row (GiB); anything else is typed in the custom box. */
+export const FREE_VRAM_PRESETS: readonly number[] = [8, 12, 16, 24, 30];
+
+/** The active free-VRAM threshold in MiB (0 = no filter). */
+export function minFreeMiB(pick: Pick<PickerState, "minFreeVramGiB">): number {
+  const g = Number(pick.minFreeVramGiB);
+  return Number.isFinite(g) && g > 0 ? g * 1024 : 0;
+}
+
+/**
+ * `light` = 轻占用: an external process sits on the card but within the hub's availability
+ * threshold — not drained, Slurm may allocate it, so it counts as schedulable capacity.
+ */
+export type CellState = "idle" | "light" | "busy" | "rogue" | "drained";
 
 export interface CandidateCell {
   /** Physical index, or a negative placeholder key for cells synthesised from Slurm counts. */
@@ -54,6 +75,14 @@ export interface CandidateCell {
   state: CellState;
   /** Owner / reason line for the cell tooltip. */
   note: string;
+  /**
+   * VRAM a new job would find (MiB): total − used for idle / light / busy cards, the full card for a
+   * free-card borrower (`BORROWED_FROM_FREE` — it is frozen out as soon as a Slurm job lands),
+   * null for cells synthesised from Slurm counters (no reading).
+   */
+  freeMiB: number | null;
+  /** Card VRAM total (MiB); null when unknown (synthetic cell, no reported total). */
+  totalMiB: number | null;
   /** No per-card telemetry: drawn from Slurm's own counters (standby / Slurm-only host). */
   synthetic?: boolean;
 }
@@ -67,7 +96,11 @@ export type StashKind =
   | "gpuType"
   | "typeFeature"
   | "capacity"
-  | "down";
+  | "down"
+  /** Free-VRAM filter on, but no live per-card readings (standby / Slurm-only / collector down). */
+  | "noTelemetry"
+  /** Free-VRAM filter on, and no card in scope even has that much VRAM in total. */
+  | "freeVram";
 
 export interface StashReason {
   kind: StashKind;
@@ -94,6 +127,15 @@ export interface Candidate {
   slurmAvailable: number;
   /** Cards of the requested type held by a process started outside Slurm (野进程). */
   rogue: number;
+  /** Light-occupied cards in scope (external process within the availability threshold; schedulable). */
+  light: number;
+  /**
+   * Free-VRAM filter on: light-occupied cards in scope whose free VRAM is below the threshold.
+   * Slurm may still hand one of them to the job — the launch panel says so.
+   */
+  lightBelow: number;
+  /** Largest free VRAM among schedulable (idle / light) cards in scope, MiB; null without readings. */
+  maxFreeMiB: number | null;
   /** Fault-masked cards on this host (never offered). */
   masked: number;
   /** Per-card telemetry took part; false = Slurm counters only (no GPUs reported / standby / type names differ). */
@@ -211,7 +253,7 @@ function syntheticCells(total: number, available: number, drained: number, type:
   return Array.from({ length: Math.max(0, total) }, (_, i) => {
     const state: CellState = i < free ? "idle" : i < free + out ? "drained" : "busy";
     const note = state === "idle" ? "Slurm 未分配（无逐卡遥测）" : state === "drained" ? "Slurm 已撤下" : "Slurm 已分配";
-    return { physical: -(i + 1), slurm: null, type, state, note, synthetic: true };
+    return { physical: -(i + 1), slurm: null, type, state, note, freeMiB: null, totalMiB: null, synthetic: true };
   });
 }
 
@@ -219,17 +261,32 @@ function cellFor(g: GpuMetric): CandidateCell | null {
   const role = gpuRole(g);
   if (role.mask === "fault" || role.staticMask) return null; // not a Slurm card at all
   const type = gpuTypeKey(g.name);
-  const base = { physical: g.index, slurm: g.slurmIndex ?? null, type };
+  const totalMiB = Number(g.memTotalMiB) > 0 ? Number(g.memTotalMiB) : null;
+  const base = { physical: g.index, slurm: g.slurmIndex ?? null, type, freeMiB: role.freeMiB, totalMiB };
   if (g.drained || role.mask === "manual") {
     return { ...base, state: "drained", note: role.drainKind === "external" ? `野进程占用后已撤下 · ${role.rogueUser ?? ""}` : "已手动排除" };
   }
   if (role.job) return { ...base, state: "busy", note: `#${role.job.id} ${role.job.name} · ${role.job.user}` };
   if (role.rogue) return { ...base, state: "rogue", note: `野进程 · ${role.rogueUser ?? "未知用户"}` };
+  if (role.lightOccupied) {
+    const who = [role.lightProcess, role.lightUser].filter(Boolean).join(" · ");
+    const free = role.freeMiB !== null ? ` · 剩 ${formatMiB(role.freeMiB)} GiB` : "";
+    return { ...base, state: "light", note: `轻占用${free}${who ? ` · ${who}` : ""} · Slurm 可调度` };
+  }
   if (role.idle) return { ...base, state: "idle", note: "空闲" };
   // A managed borrower on a card Slurm never allocated (BORROWED_FROM_FREE / `preempt_borrower`)
-  // does not block Slurm: the Prolog freezes it and hands the card over as soon as a job lands.
-  if (isBorrowedFromFree(g)) return { ...base, state: "idle", note: "空闲 · 借卡任务临时占用，Slurm 作业到达即归还" };
+  // does not block Slurm: the Prolog freezes it and hands the card over as soon as a job lands —
+  // with its whole VRAM, so the free figure is the card's total.
+  if (isBorrowedFromFree(g)) {
+    return { ...base, freeMiB: totalMiB, state: "idle", note: "空闲 · 借卡任务临时占用，Slurm 作业到达即归还" };
+  }
   return { ...base, state: "busy", note: (g.processes ?? [])[0]?.name ?? "使用中" };
+}
+
+/** A cell a new job can land on now: idle or light-occupied, with enough free VRAM when filtered. */
+export function cellQualifies(cell: CandidateCell, minMiB: number): boolean {
+  if (cell.state !== "idle" && cell.state !== "light") return false;
+  return minMiB <= 0 || (cell.freeMiB !== null && cell.freeMiB >= minMiB);
 }
 
 /** Machines with each feature (for the chip counters). */
@@ -249,6 +306,7 @@ export function evaluate(
   const bySlurm = new Map<string, NodeSnapshot>();
   for (const n of nodes) bySlurm.set(slurmNodeName(n), n);
   const need = effectiveGpuCount(pick);
+  const minMiB = minFreeMiB(pick);
   const perTypeReq = pick.features.filter(isPerTypeFeature).map((f) => f.toLowerCase());
   const typeTable = caps?.gpuTypeFeatures ?? null;
   const featuresOf = (t: string) => gpuTypeFeatures(t, typeTable);
@@ -331,10 +389,21 @@ export function evaluate(
     }
 
     const total = telemetry ? cells.length : typeTotal;
-    const telemetryIdle = cells.filter((c) => c.state === "idle").length;
+    // Schedulable now = idle or light-occupied (and, with the free-VRAM filter on, enough free VRAM).
+    const telemetryIdle = cells.filter((c) => cellQualifies(c, minMiB)).length;
     const rogue = telemetry ? cells.filter((c) => c.state === "rogue").length : 0;
+    const lightCells = telemetry ? cells.filter((c) => c.state === "light") : [];
+    const lightBelow = minMiB > 0 ? lightCells.filter((c) => c.freeMiB === null || c.freeMiB < minMiB).length : 0;
+    const freeReadings = telemetry
+      ? cells.filter((c) => (c.state === "idle" || c.state === "light") && c.freeMiB !== null).map((c) => c.freeMiB as number)
+      : [];
+    const maxFreeMiB = freeReadings.length ? Math.max(...freeReadings) : null;
     // Both must agree: Slurm thinks it is unallocated AND telemetry sees it idle (no rogue process).
     const available = telemetry ? Math.min(telemetryIdle, slurmAvailable) : slurmAvailable;
+    // Live readings for the free-VRAM filter: a standby host may keep its last GPU list, but its
+    // GPU channel is no longer connected — that is not "real time" (hub: evaluate_node_free_vram).
+    const gpuChannel = snap?.channels?.gpu?.state;
+    const liveVram = telemetry && !snap?.noGpu && (!gpuChannel || gpuChannel === "connected");
     const masked = hasTelemetry
       ? maskedGpus.length
       : faultDrainsAll + sum(rawTypes.filter(([t]) => isFaultyGpuType(t)).map(([, n]) => n));
@@ -378,6 +447,20 @@ export function evaluate(
     } else if (need > 0 && total < need) {
       reasons.push({ kind: "capacity", text: `最多 ${total} 张${pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}` });
     }
+    // Free-VRAM filter: conservative. No live readings → out; no card in scope even has that much
+    // VRAM in total → out (it can never qualify). A machine whose big-enough cards are merely busy
+    // right now stays a candidate and waits in the queue like any other.
+    if (minMiB > 0 && need > 0) {
+      const gib = gibText(Number(pick.minFreeVramGiB));
+      if (!liveVram) {
+        reasons.push({ kind: "noTelemetry", text: "无实时显存遥测（待机/仅 Slurm 计数）" });
+      } else {
+        const totals = cells.map((c) => c.totalMiB).filter((t): t is number => t !== null);
+        if (totals.length > 0 && totals.length === cells.length && Math.max(...totals) < minMiB) {
+          reasons.push({ kind: "freeVram", text: `单卡显存最多 ${formatMiB(Math.max(...totals), 0)} GiB < ${gib} GiB` });
+        }
+      }
+    }
 
     return {
       name: cn.name,
@@ -392,6 +475,9 @@ export function evaluate(
       available,
       slurmAvailable,
       rogue,
+      light: lightCells.length,
+      lightBelow,
+      maxFreeMiB,
       masked,
       telemetry,
       typeHint: !pick.gpuType && narrowed && fitting ? fitting : null,
@@ -402,8 +488,15 @@ export function evaluate(
     };
   });
 
+  // With the free-VRAM filter on, ties on availability go to the machine with the most free VRAM
+  // on one schedulable card (nvitop's "most free memory first").
+  const freeRank = (c: Candidate) => (minMiB > 0 ? (c.maxFreeMiB ?? -1) : 0);
   const order = (a: Candidate, b: Candidate) =>
-    Number(b.pinned) - Number(a.pinned) || b.available - a.available || b.total - a.total || a.name.localeCompare(b.name);
+    Number(b.pinned) - Number(a.pinned) ||
+    b.available - a.available ||
+    freeRank(b) - freeRank(a) ||
+    b.total - a.total ||
+    a.name.localeCompare(b.name);
   const eligible = all.filter((c) => c.reasons.length === 0);
   return {
     hits: eligible.filter((c) => c.fits).sort(order),
@@ -419,12 +512,36 @@ export function effectiveGpuCount(pick: PickerState): number {
   return pick.gpuType && n === 0 ? 1 : n;
 }
 
-/** The scheduling half of `build_sbatch_argv`, in the same order. */
-export function slurmFlags(pick: PickerState): string[] {
+/**
+ * Machines the free-VRAM filter rules out (no live readings / cards too small), as Slurm
+ * `--exclude` entries: Slurm itself knows nothing about free VRAM. A pinned machine is never
+ * excluded (`--nodelist` and `--exclude` naming the same host would be rejected), nor one the user
+ * already excluded.
+ */
+export function freeVramExcludes(pick: PickerState, stash: readonly Candidate[]): string[] {
+  if (minFreeMiB(pick) <= 0) return [];
+  return stash
+    .filter((c) => !c.pinned && c.name !== pick.pin && !pick.excludeNodes.includes(c.name))
+    .filter((c) => c.reasons.some((r) => r.kind === "noTelemetry" || r.kind === "freeVram"))
+    .map((c) => c.name)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+/** `--exclude` list actually sent: the user's own exclusions, then the free-VRAM ones. */
+export function effectiveExcludeNodes(pick: PickerState, extra: readonly string[] = []): string[] {
+  return [...new Set([...pick.excludeNodes, ...extra])];
+}
+
+/**
+ * The scheduling half of `build_sbatch_argv`, in the same order. `extraExclude` = machines the
+ * free-VRAM filter rules out (`freeVramExcludes`), merged into `--exclude`.
+ */
+export function slurmFlags(pick: PickerState, extraExclude: readonly string[] = []): string[] {
   const flags: string[] = [];
+  const exclude = effectiveExcludeNodes(pick, extraExclude);
   if (pick.partition) flags.push(`--partition=${pick.partition}`);
   if (pick.pin) flags.push(`--nodelist=${pick.pin}`);
-  if (pick.excludeNodes.length) flags.push(`--exclude=${pick.excludeNodes.join(",")}`);
+  if (exclude.length) flags.push(`--exclude=${exclude.join(",")}`);
   const n = effectiveGpuCount(pick);
   if (n > 0) flags.push(pick.gpuType ? `--gres=gpu:${pick.gpuType}:${n}` : `--gres=gpu:${n}`);
   const constraint = [...pick.features, ...pick.excludeFeatures.map((f) => `!${f}`)].join("&");

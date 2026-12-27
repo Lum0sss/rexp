@@ -7,7 +7,7 @@ interface MetricBarProps {
   percent: number;
   /**
    * `auto`  — neutral ink, turns amber ≥ 85 % and red ≥ 95 % (host CPU / memory / VRAM);
-   * `load`  — compute-load hue (same colour as the GPU water);
+   * `load`  — compute-load hue (same colour as the GPU VRAM bar fill);
    * `neutral` — plain ink, never changes colour.
    */
   tone?: MetricTone;

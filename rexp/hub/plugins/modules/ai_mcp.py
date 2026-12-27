@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import ipaddress
 import json
+import math
 import re
 import shlex
 import threading
@@ -62,14 +63,27 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "read",
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "summary": "获取全网 GPU/CPU/Slurm 实时快照（含僵尸卡、单卡 Drain 与故障屏蔽卡）。",
+        "summary": "获取全网 GPU/CPU/Slurm 实时快照（支持按实时可用显存过滤，含僵尸卡、轻占用卡、单卡 Drain 与故障屏蔽卡）。",
         "description": (
             "Return the unified real-time GPU/CPU/Slurm fleet snapshot, including "
-            "per-GPU utilization/VRAM, stalled zombie GPUs, drained GPUs, and statically excluded faulty GPUs."
+            "per-GPU utilization/VRAM/free VRAM, light-occupied GPUs, stalled zombie GPUs, drained GPUs, "
+            "and statically excluded faulty GPUs. Optional `min_free_vram_gb` filters to online nodes "
+            "with live GPU telemetry having at least one usable GPU meeting the free-VRAM threshold."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "min_free_vram_gb": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1024,
+                    "description": (
+                        "Optional minimum real-time free VRAM in GiB (0-1024). "
+                        "When > 0, conservatively excludes offline/standby/no-telemetry nodes and keeps only "
+                        "nodes with at least one usable GPU having free VRAM >= min_free_vram_gb."
+                    ),
+                },
+            },
             "required": [],
             "additionalProperties": False,
         },
@@ -103,14 +117,27 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "read",
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "summary": "查询 Slurm 分区、节点、卡型总量与按卡型可用数及精度/互联特征。",
+        "summary": "查询 Slurm 分区、节点、卡型总量、可用数、实时可用显存与精度/互联特征。",
         "description": (
             "List available Slurm partitions, nodes, GPU models (total and per-type availableGpuTypes), "
-            "and hardware features (fp16/bf16/fp8/fp4/nvlink/p2p/vram) for job scheduling."
+            "real-time free VRAM telemetry per node, and hardware features (fp16/bf16/fp8/fp4/nvlink/p2p/vram) "
+            "for job scheduling. Optional `min_free_vram_gb` filters to live-telemetry nodes meeting the "
+            "free-VRAM threshold and lists excluded nodes in `excludedByFreeVram`."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "min_free_vram_gb": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1024,
+                    "description": (
+                        "Optional minimum real-time free VRAM in GiB (0-1024). "
+                        "When > 0, filters to live-telemetry nodes having at least one schedulable GPU "
+                        "meeting the threshold and conservatively excludes standby/no-telemetry nodes."
+                    ),
+                },
+            },
             "required": [],
             "additionalProperties": False,
         },
@@ -589,8 +616,8 @@ def _validate_tool_arguments(spec: dict[str, Any], arguments: dict[str, Any]) ->
             if "maximum" in p_schema and val > p_schema["maximum"]:
                 return f"Parameter '{key}' must be <= {p_schema['maximum']}"
         elif expected == "number":
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                return f"Parameter '{key}' must be a number"
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                return f"Parameter '{key}' must be a finite number"
             if "minimum" in p_schema and val < p_schema["minimum"]:
                 return f"Parameter '{key}' must be >= {p_schema['minimum']}"
             if "maximum" in p_schema and val > p_schema["maximum"]:
@@ -686,7 +713,8 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
         "",
         "## GPU Selection & Scheduling Conventions",
         "",
-        "1. Always call `slurm_capabilities` and `monitor_snapshot` before submitting GPU jobs to check per-model `availableGpuTypes`, active drains, and stalled zombie GPUs.",
+        "1. Always call `slurm_capabilities` and `monitor_snapshot` before submitting GPU jobs to check per-model `availableGpuTypes`, real-time free VRAM (`min_free_vram_gb`), active drains, and stalled zombie GPUs.",
+        "   - Pass optional `min_free_vram_gb` (0–1024 GiB) to `monitor_snapshot` or `slurm_capabilities` to filter for nodes with real-time usable free VRAM meeting your requirement; standby or no-telemetry nodes are conservatively excluded (`excludedByFreeVram` with `reason: \"no_live_telemetry\"`).",
         "2. Specify hardware constraints declaratively in `slurm_submit_job`:",
         "   - **Model & Count**: `gpu_type` + `gpu_count` (never assume homogeneous cards on mixed nodes; verify `availableGpuTypes[gpu_type] >= gpu_count`).",
         "   - **Precision / Interconnect**: `features` (e.g. `[\"bf16\", \"fp8\"]`, `[\"nvlink\"]`) and `enforce_nvlink: true` for multi-GPU NVLink training.",
@@ -694,10 +722,11 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
         "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
         "3. Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
         "",
-        "## Hardware-Fault & Single-GPU Drain Protection",
+        "## Hardware-Fault, Availability Threshold & Single-GPU Drain Protection",
         "",
         "- Statically excluded GPUs (`excluded: true`, `hardware_fault`) are **never** schedulable and must never be counted as free capacity.",
-        "- GPUs drained by `external_process:` protect active non-Slurm workloads; do **not** resume them manually.",
+        "- External-process free-VRAM availability threshold (default: free VRAM >= 16 GiB, or >= 75% on GPUs with <= 16 GiB total VRAM, and compute utilization <= 5%): GPUs with a light external process that still satisfy this threshold are marked `external_light` (`lightOccupied: true`), are **not** drained by Drain Guard, and remain schedulable by Slurm, while `rexp-preemptd` keeps them `DISABLED` and never borrows them.",
+        "- GPUs drained by `external_process:` protect active non-Slurm workloads whose free VRAM or compute utilization violates the availability threshold; do **not** resume them manually.",
         "- GPUs drained with `manual_exclude:` or `hardware_fault:` are protected from automatic recovery; `slurm_resume_gpu` refuses resuming `hardware_fault` unless an admin explicitly passes `force: true`.",
         "- Physical GPU indices may differ from Slurm GRES indices on nodes with excluded GPUs; default `index_space=\"physical\"` translates transparently.",
         "",
@@ -837,7 +866,10 @@ class AiMcpModulePlugin:
 
             try:
                 if tool_name == "monitor_snapshot":
-                    data = _dispatch_internal("GET", "/api/plugins/monitor/snapshot", user=user)
+                    query: dict[str, str] | None = None
+                    if arguments.get("min_free_vram_gb") is not None:
+                        query = {"min_free_vram_gb": str(arguments["min_free_vram_gb"])}
+                    data = _dispatch_internal("GET", "/api/plugins/monitor/snapshot", user=user, query=query)
                     return _tool_result(data, is_error=False)
 
                 if tool_name == "node_health_check":
@@ -851,7 +883,10 @@ class AiMcpModulePlugin:
                     return _tool_result(data, is_error=False)
 
                 if tool_name == "slurm_capabilities":
-                    data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=user)
+                    query = None
+                    if arguments.get("min_free_vram_gb") is not None:
+                        query = {"min_free_vram_gb": str(arguments["min_free_vram_gb"])}
+                    data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=user, query=query)
                     return _tool_result(data, is_error=False)
 
                 if tool_name == "slurm_jobs":

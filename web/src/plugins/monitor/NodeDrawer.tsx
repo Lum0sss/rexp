@@ -20,6 +20,7 @@ import {
   Terminal,
   TriangleAlert,
   Undo2,
+  User,
   UserX,
   Users,
   Workflow,
@@ -77,11 +78,12 @@ import { useCoarseClock, usePageVisible } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
 import { canManualReclaim, describeGpuBorrow, formatReclaimMs } from "../jobs/preemption-model";
-import { GpuTank } from "./GpuMatrix";
+import { GpuVramBar } from "./GpuMatrix";
 import { IdleChip, TempReadout, TONE_TEXT } from "./NodeCard";
 import {
   canCopySsh,
   deriveNodeStatus,
+  externalThresholdText,
   gpuView,
   isStreamFrozen,
   LEVEL_LABEL,
@@ -495,7 +497,7 @@ function OverviewPanel({
                 合计 <span className="text-ink-2">{formatWatts(agg.powerW)}</span>
               </span>
             )}
-            <IdleChip idle={agg.idle} total={agg.usable} faulty={agg.faulty} />
+            <IdleChip idle={agg.idle} light={agg.light} total={agg.usable} faulty={agg.faulty} />
           </div>
         </header>
         {node.noGpu ? (
@@ -645,10 +647,11 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
       className={cn("grid items-center gap-x-4 gap-y-2 py-2.5 text-[12px]", DETAIL_GRID, faulty && "opacity-90")}
     >
       <div className="col-span-2 flex min-w-0 items-center gap-2.5 sm:col-span-1">
-        <GpuTank
+        <GpuVramBar
           memPct={v.memPct}
           level={v.level}
           idle={v.idle}
+          light={v.light}
           vramFull={v.vramFull}
           hot={v.hot}
           mask={v.mask}
@@ -677,7 +680,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
           >
             物理 #{g.index} · Slurm {slurmIndexText(g)}
           </div>
-          <OwnerLine g={g} v={v} role={role} job={job} now={now} />
+          <OwnerLine g={g} v={v} role={role} job={job} now={now} thresholdText={externalThresholdText(ctx.snapshot?.externalThreshold)} />
         </div>
       </div>
 
@@ -730,7 +733,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
         <ScheduleAction g={g} role={role} node={node} ctx={ctx} isAdmin={isAdmin} />
       </div>
 
-      {/* A fault-masked card never shows a (stale) borrow overlay — same rule as the tank mark. */}
+      {/* A fault-masked card never shows a (stale) borrow overlay — same rule as the matrix cell mark. */}
       {v.borrow && <BorrowStrip g={g} node={node} ctx={ctx} isAdmin={isAdmin} />}
     </li>
   );
@@ -891,19 +894,25 @@ function ReclaimAction({
   );
 }
 
-/** Who holds the card, in one or two short lines: fault / exclusion / Slurm job (+ report) / rogue / zombie / idle. */
+/**
+ * Who holds the card, in one or two short lines: fault / exclusion / Slurm job (+ report) / rogue /
+ * light-occupied / zombie / idle.
+ */
 function OwnerLine({
   g,
   v,
   role,
   job,
   now,
+  thresholdText,
 }: {
   g: GpuMetric;
   v: GpuView;
   role: GpuRole;
   job: SlurmJob | undefined;
   now: number;
+  /** External-process availability threshold in words (`externalThresholdText`). */
+  thresholdText: string;
 }) {
   const procs = g.processes ?? [];
   const line = "mt-0.5 flex min-w-0 items-center gap-1 text-[11px]";
@@ -946,6 +955,29 @@ function OwnerLine({
           野进程 · {role.rogueUser ?? "未知用户"}
           {role.roguePids.length > 0 && ` · PID ${role.roguePids.join(", ")}`}
         </span>
+      </div>
+    );
+  } else if (role.lightOccupied) {
+    // Neutral: an external process sits within the availability threshold, Slurm may still use the card.
+    const who = [
+      role.lightProcess,
+      role.lightPids.length ? `(PID ${role.lightPids.join(", ")})` : null,
+      role.lightUser ? `· ${role.lightUser}` : null,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    primary = (
+      <div data-testid="drawer-light" title={`可用阈值：${thresholdText}`}>
+        <div className={cn(line, "text-ink-2")}>
+          <User className="size-3 shrink-0 text-ink-3" />
+          <span className="truncate">
+            轻占用{role.freeMiB !== null ? ` · 剩 ${formatMiB(role.freeMiB)} GiB` : ""}
+            {who ? <span className="font-mono text-ink-3"> · {who}</span> : null}
+          </span>
+        </div>
+        <div className={cn(line, "text-ink-3")}>
+          <span className="truncate">达可用阈值，允许 Slurm 调度（不触发无感借卡）</span>
+        </div>
       </div>
     );
   } else if (g.owner?.source === "preempt_borrower") {

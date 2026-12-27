@@ -11,12 +11,17 @@ from typing import Any, Mapping
 import weakref
 
 from rexp.hub.kernel.contracts import (
+    ExternalThresholdPolicy,
     SubmitJobSpec,
     build_allowed_log_roots,
     build_safe_remote_log_tail_cmd,
+    evaluate_node_free_vram,
+    extract_external_threshold_overrides,
     is_safe_local_log_path,
     is_safe_remote_log_path,
     ok_envelope,
+    parse_external_threshold_policy,
+    parse_min_free_vram_gb,
     parse_strict_bool,
     parse_strict_int,
     read_local_log_tail,
@@ -31,6 +36,7 @@ from rexp.hub.plugins.schedulers.drain_guard import (
     SingleGpuDrainGuard,
 )
 from rexp.hub.plugins.schedulers.slurm import (
+    _UNAVAILABLE_NODE_STATES,
     _expand_slurm_path_tokens,
     build_interactive_session_info,
     resolve_default_slurm_log_dir,
@@ -298,16 +304,48 @@ _DRAIN_GUARD_CACHE_LOCK = threading.Lock()
 _DRAIN_GUARD_CACHE: "weakref.WeakKeyDictionary[Any, tuple[Any, SingleGpuDrainGuard]]" = weakref.WeakKeyDictionary()
 
 
-def get_or_create_drain_guard(store: Any, sched: Any, *, ssh_runner: Any = None) -> SingleGpuDrainGuard:
+def get_or_create_drain_guard(
+    store: Any,
+    sched: Any,
+    *,
+    ssh_runner: Any = None,
+    external_threshold: ExternalThresholdPolicy | None = None,
+    external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+) -> SingleGpuDrainGuard:
     """Return a persistent SingleGpuDrainGuard per `(store, sched)` so debounce state survives across sweeps."""
+    eff_policy = external_threshold
+    eff_overrides = external_threshold_overrides
+    if (eff_policy is None or eff_overrides is None) and hasattr(store, "get_external_threshold"):
+        store_policy, store_overrides = store.get_external_threshold()
+        if eff_policy is None and isinstance(store_policy, ExternalThresholdPolicy):
+            eff_policy = store_policy
+        if eff_overrides is None and isinstance(store_overrides, Mapping):
+            eff_overrides = store_overrides
+    else:
+        if eff_policy is None and hasattr(store, "external_threshold"):
+            cand = getattr(store, "external_threshold", None)
+            if isinstance(cand, ExternalThresholdPolicy):
+                eff_policy = cand
+        if eff_overrides is None and hasattr(store, "external_threshold_overrides"):
+            cand_ov = getattr(store, "external_threshold_overrides", None)
+            if isinstance(cand_ov, Mapping):
+                eff_overrides = cand_ov
+
     with _DRAIN_GUARD_CACHE_LOCK:
         cached = _DRAIN_GUARD_CACHE.get(store)
         if cached is not None and cached[0] is sched:
             guard = cached[1]
             if ssh_runner is not None:
                 guard.ssh_runner = ssh_runner
+            if eff_policy is not None or eff_overrides is not None:
+                guard.set_external_threshold(eff_policy, eff_overrides)
             return guard
-        guard = SingleGpuDrainGuard(sched, ssh_runner=ssh_runner)
+        guard = SingleGpuDrainGuard(
+            sched,
+            ssh_runner=ssh_runner,
+            external_threshold=eff_policy,
+            external_threshold_overrides=eff_overrides,
+        )
         try:
             _DRAIN_GUARD_CACHE[store] = (sched, guard)
         except TypeError:
@@ -324,9 +362,17 @@ def run_drain_guard_reconcile(
     max_stale_ms: int = 30_000,
     now_ms: int | None = None,
     exempt_pids_by_node: Mapping[str, set[int]] | None = None,
+    external_threshold: ExternalThresholdPolicy | None = None,
+    external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one SingleGpuDrainGuard sweep with persistent per-store debounce state."""
-    guard = get_or_create_drain_guard(store, sched, ssh_runner=ssh_runner)
+    guard = get_or_create_drain_guard(
+        store,
+        sched,
+        ssh_runner=ssh_runner,
+        external_threshold=external_threshold,
+        external_threshold_overrides=external_threshold_overrides,
+    )
     return guard.reconcile_all(
         store,
         require_fresh=require_fresh,
@@ -361,27 +407,61 @@ class JobsModulePlugin:
             except Exception as exc:
                 raise RouteError(503, f"Slurm list_nodes failed: {exc}", code="SCHEDULER_ERROR") from exc
 
-        def get_capabilities(_req: dict[str, Any]) -> dict[str, Any]:
+        def get_capabilities(req: dict[str, Any]) -> dict[str, Any]:
             """Aggregated machine / GPU model / precision / interconnect options (filtering fault-only types)."""
+            try:
+                min_free_gb = parse_min_free_vram_gb(req.get("query"))
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_MIN_FREE_VRAM") from exc
+
             sched = ctx.get_scheduler()
             try:
                 nodes = sched.list_nodes() if (sched and sched.is_available()) else []
             except Exception as exc:
                 raise RouteError(503, f"Slurm list_nodes failed: {exc}", code="SCHEDULER_ERROR") from exc
 
+            snapshot = ctx.store.build_snapshot()
+            store_by_slurm: dict[str, dict[str, Any]] = {}
+            store_by_id: dict[str, dict[str, Any]] = {}
+            for sn in snapshot.get("nodes") or []:
+                sid = str(sn.get("id") or "")
+                if sid:
+                    store_by_id[sid] = sn
+                sname_key = str(sn.get("slurmNode") or "").strip()
+                if sname_key:
+                    store_by_slurm[sname_key] = sn
+
+            min_free_mib = (min_free_gb * 1024.0) if (min_free_gb is not None and min_free_gb > 0.0) else 0.0
             partitions: set[str] = set()
             gpu_types: dict[str, int] = {}
             avail_gpu_types: dict[str, int] = {}
             all_features: set[str] = set()
             out_nodes: list[dict[str, Any]] = []
+            excluded_by_free_vram: list[dict[str, Any]] = []
 
             for n in nodes:
-                for p in n.get("partitions") or []:
-                    partitions.add(p)
+                n_name = str(n["name"])
                 raw_drained = list(n.get("drainedGpus") or [])
+                alloc_slurm_idxs: set[int] = set()
+                for idx in n.get("allocatedGpuIndices") or []:
+                    if idx is not None and not isinstance(idx, bool):
+                        try:
+                            alloc_slurm_idxs.add(int(idx))
+                        except (TypeError, ValueError):
+                            pass
+                drain_slurm_idxs: set[int] = set()
+                for d in raw_drained:
+                    if not isinstance(d, Mapping):
+                        continue
+                    raw_d_idx = d.get("index")
+                    if raw_d_idx is not None and not isinstance(raw_d_idx, bool):
+                        try:
+                            drain_slurm_idxs.add(int(raw_d_idx))
+                        except (TypeError, ValueError):
+                            pass
+
                 raw_types = dict(n.get("gpuTypes") or {})
                 raw_avail = dict(n.get("availableGpuTypes") or {})
-
                 clean_types: dict[str, int] = {}
                 clean_avail: dict[str, int] = {}
                 faulty_slot_count = 0
@@ -391,20 +471,75 @@ class JobsModulePlugin:
                         faulty_slot_count += cnt_int
                         continue
                     clean_types[gtype] = cnt_int
-                    avail_int = int(raw_avail.get(gtype, 0))
-                    clean_avail[gtype] = avail_int
-                    gpu_types[gtype] = gpu_types.get(gtype, 0) + cnt_int
-                    avail_gpu_types[gtype] = avail_gpu_types.get(gtype, 0) + avail_int
-
+                    clean_avail[gtype] = int(raw_avail.get(gtype, 0))
                 clean_total = max(0, int(n.get("gpusTotal", 0)) - faulty_slot_count)
                 clean_avail_total = min(clean_total, sum(clean_avail.values())) if clean_types else 0
+
+                raw_states = [
+                    str(s).strip().upper().rstrip("*+~#$@^!")
+                    for s in (n.get("state") or [])
+                    if str(s).strip()
+                ]
+                node_unavailable = any(s in _UNAVAILABLE_NODE_STATES for s in raw_states)
+
+                store_node = store_by_slurm.get(n_name) or store_by_id.get(n_name)
+                vram_eval = evaluate_node_free_vram(
+                    store_node,
+                    min_free_mib=min_free_mib,
+                    exclude_slurm_allocated=True,
+                    allocated_slurm_indices=alloc_slurm_idxs,
+                    drained_slurm_indices=drain_slurm_idxs,
+                    exclude_heavy_external=True,
+                )
+                telemetry_avail = bool(vram_eval["telemetryAvailable"])
+                max_free_mib = vram_eval["maxFreeVramMiB"]
+                raw_free_vram_gpus = int(vram_eval["matchingGpus"]) if telemetry_avail else 0
+                if node_unavailable or clean_avail_total <= 0:
+                    free_vram_gpus = 0
+                else:
+                    free_vram_gpus = min(raw_free_vram_gpus, clean_avail_total)
+
+                if min_free_gb is not None and min_free_gb > 0.0:
+                    if node_unavailable:
+                        excluded_by_free_vram.append(
+                            {
+                                "name": n_name,
+                                "reason": "node_unavailable",
+                                "maxFreeVramMiB": max_free_mib,
+                            }
+                        )
+                        continue
+                    if not telemetry_avail:
+                        excluded_by_free_vram.append(
+                            {
+                                "name": n_name,
+                                "reason": "no_live_telemetry",
+                                "maxFreeVramMiB": None,
+                            }
+                        )
+                        continue
+                    if free_vram_gpus <= 0:
+                        excluded_by_free_vram.append(
+                            {
+                                "name": n_name,
+                                "reason": "insufficient_free_vram",
+                                "maxFreeVramMiB": max_free_mib,
+                            }
+                        )
+                        continue
+
+                for p in n.get("partitions") or []:
+                    partitions.add(p)
+                for gtype, cnt_int in clean_types.items():
+                    gpu_types[gtype] = gpu_types.get(gtype, 0) + cnt_int
+                    avail_gpu_types[gtype] = avail_gpu_types.get(gtype, 0) + clean_avail.get(gtype, 0)
 
                 for feat in n.get("features") or []:
                     all_features.add(feat)
 
                 out_nodes.append(
                     {
-                        "name": n["name"],
+                        "name": n_name,
                         "partitions": n.get("partitions") or [],
                         "state": n.get("state") or [],
                         "features": n.get("features") or [],
@@ -413,8 +548,14 @@ class JobsModulePlugin:
                         "gpusTotal": clean_total,
                         "availableGpus": clean_avail_total,
                         "drainedGpus": raw_drained,
+                        "telemetryAvailable": telemetry_avail,
+                        "maxFreeVramMiB": max_free_mib,
+                        "freeVramGpus": free_vram_gpus,
                     }
                 )
+
+            if min_free_gb is not None and min_free_gb > 0.0:
+                out_nodes.sort(key=lambda item: (-(item.get("maxFreeVramMiB") or 0), str(item.get("name") or "")))
 
             precision = sorted(f for f in all_features if f in {"fp16", "bf16", "fp8", "fp4", "fp64"})
             interconnect = sorted(f for f in all_features if f in {"nvlink", "p2p", "pcie4", "pcie5"})
@@ -428,7 +569,7 @@ class JobsModulePlugin:
             # Include all canonical entries so frontend picker always has architecture feature definitions
             merged_type_feats = {**GPU_TYPE_FEATURES, **type_feats}
 
-            return {
+            resp: dict[str, Any] = {
                 "available": bool(sched and sched.is_available()),
                 "partitions": sorted(partitions),
                 "gpuTypes": [
@@ -444,7 +585,11 @@ class JobsModulePlugin:
                     "zones": zones,
                 },
                 "nodes": out_nodes,
+                "excludedByFreeVram": excluded_by_free_vram,
             }
+            if min_free_gb is not None:
+                resp["filter"] = {"minFreeVramGb": min_free_gb}
+            return resp
 
         def list_jobs(_req: dict[str, Any]) -> dict[str, Any]:
             sched = _require_scheduler(ctx)
@@ -988,6 +1133,11 @@ class JobsModulePlugin:
                     exempt_pids = preempt.get_active_borrower_pids_by_node(ctx)
                 except Exception:
                     exempt_pids = None
+            jobs_cfg = ctx.get_plugin_config() if hasattr(ctx, "get_plugin_config") else {}
+            if not isinstance(jobs_cfg, Mapping):
+                jobs_cfg = {}
+            ext_policy = parse_external_threshold_policy(jobs_cfg)
+            ext_overrides = extract_external_threshold_overrides(jobs_cfg)
             res = run_drain_guard_reconcile(
                 ctx.store,
                 sched,
@@ -995,6 +1145,8 @@ class JobsModulePlugin:
                 require_fresh=True,
                 max_stale_ms=30_000,
                 exempt_pids_by_node=exempt_pids,
+                external_threshold=ext_policy,
+                external_threshold_overrides=ext_overrides,
             )
             if res.get("ok") is False:
                 raise RouteError(

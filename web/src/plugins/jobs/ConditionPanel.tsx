@@ -1,12 +1,13 @@
-import React, { memo } from "react";
+import React, { memo, useState } from "react";
 import { Ban, Check, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
-import { CAPABILITY_FEATURES, featureLabel, featureTitle, gpuTypeLabel, zoneLabel } from "../../lib/fleet";
+import { CAPABILITY_FEATURES, featureLabel, featureTitle, gibText, gpuTypeLabel, parseFreeVramGiB, zoneLabel } from "../../lib/fleet";
 import { cn } from "../../lib/utils";
 import type { JobCapabilities } from "../../types";
 import {
   dropConstraint,
   EMPTY_PICK,
+  FREE_VRAM_PRESETS,
   MAX_PICK_GPUS,
   offeredGpuTypes,
   vanishedConstraints,
@@ -159,6 +160,8 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
         </Row>
       )}
 
+      <FreeVramRow value={pick.minFreeVramGiB} onChange={(v) => onChange({ ...pick, minFreeVramGiB: v })} />
+
       <Row label="卡型">
         <ChoiceChip active={pick.gpuType === null} onClick={() => setType(null)}>
           不限
@@ -224,6 +227,79 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
   );
 });
 
+/**
+ * 实时显存: the free VRAM one card must have right now. Presets + a custom GiB box; the box keeps
+ * only the half-typed text, the committed value lives in the pick (null = no filter). Standby
+ * machines without live readings and machines whose cards are all smaller drop into the stash.
+ */
+function FreeVramRow({ value, onChange }: { value: number | null; onChange: (v: number | null) => void }) {
+  const [draft, setDraft] = useState("");
+  const active = typeof value === "number" && value > 0 ? value : null;
+  const draftValue = parseFreeVramGiB(draft);
+  // A preset click, 重置 or 放宽 replaces the value: a draft that no longer matches it is dropped.
+  const shownDraft = draft !== "" && (draftValue === (active ?? 0) || Number.isNaN(draftValue)) ? draft : "";
+  const invalid = shownDraft !== "" && Number.isNaN(draftValue);
+  const custom = active !== null && !FREE_VRAM_PRESETS.includes(active);
+  const pickPreset = (v: number | null) => {
+    setDraft("");
+    onChange(v);
+  };
+  return (
+    <Row label="实时显存" hint="单卡剩余 ≥">
+      <ChoiceChip active={active === null} onClick={() => pickPreset(null)} dataVram="0" title="不按实时剩余显存筛选">
+        不限
+      </ChoiceChip>
+      {FREE_VRAM_PRESETS.map((g) => (
+        <ChoiceChip
+          key={g}
+          active={active === g}
+          onClick={() => pickPreset(active === g ? null : g)}
+          dataVram={String(g)}
+          title={`至少一张可调度 GPU 实时剩余显存 ≥ ${g} GiB；待机 / 无实时遥测的机器进入收纳区，提交时按 --exclude 排除`}
+        >
+          ≥{g}G
+        </ChoiceChip>
+      ))}
+      <label className="relative inline-flex shrink-0" title="自定义：单卡实时剩余显存下限（GiB，0–1024）">
+        <span className="sr-only">自定义实时剩余显存下限（GiB）</span>
+        <input
+          data-testid="free-vram-custom"
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          value={shownDraft}
+          placeholder={custom && active !== null ? gibText(active) : "自定义"}
+          aria-invalid={invalid || undefined}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            const v = parseFreeVramGiB(raw);
+            if (v === null) {
+              if (draft !== "" || custom) onChange(null);
+            } else if (!Number.isNaN(v)) {
+              onChange(v > 0 ? v : null);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setDraft("");
+              if (shownDraft !== "" || custom) onChange(null);
+              e.currentTarget.blur();
+            }
+          }}
+          className={cn(
+            "h-7 w-[4.5rem] rounded-md bg-transparent pl-2 pr-5 text-[12px] tabular-nums text-ink outline-none ring-1 ring-inset transition-colors placeholder:text-ink-4 focus:ring-accent/60",
+            invalid ? "ring-crit/60" : custom ? "bg-raised ring-line-bright" : "ring-line hover:ring-line-strong"
+          )}
+        />
+        <span aria-hidden="true" className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[11px] text-ink-4">
+          G
+        </span>
+      </label>
+    </Row>
+  );
+}
+
 function Row({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactNode }) {
   return (
     <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3">
@@ -241,6 +317,7 @@ function ChoiceChip({
   onClick,
   title,
   dataAttr,
+  dataVram,
   children,
 }: {
   active: boolean;
@@ -248,6 +325,8 @@ function ChoiceChip({
   title?: string;
   /** GPU model key, exposed as `data-gpu-type` for the UI smoke test. */
   dataAttr?: string;
+  /** Free-VRAM preset (GiB, "0" = 不限), exposed as `data-vram-preset` for the UI smoke test. */
+  dataVram?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -257,6 +336,7 @@ function ChoiceChip({
       onClick={onClick}
       title={title}
       data-gpu-type={dataAttr}
+      data-vram-preset={dataVram}
       className={cn(
         "inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[12px] font-medium ring-1 ring-inset transition-colors duration-150",
         active ? "bg-raised text-ink shadow-card ring-line-bright" : "text-ink-3 ring-line hover:text-ink-2 hover:ring-line-strong"

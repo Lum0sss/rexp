@@ -36,7 +36,7 @@
   /* Accent: focus rings, active navigation */
   --gh-accent: #8b9cff;
 
-  /* Compute load hue (water colour) */
+  /* Compute load hue (fill colour of GPU VRAM bars, meters) */
   --gh-load: #5b8def;
 
   /* Status — always paired with an icon, shape or label, never colour alone */
@@ -45,12 +45,12 @@
   --gh-crit: #ef5f68;
   --gh-standby: #80808a;
 
-  /* GPU water: level 0 = memory held but compute idle (neutral), 1–4 = load intensity */
-  --gh-water-0: rgb(161 161 170 / 0.22);
-  --gh-water-1: rgb(91 141 239 / 0.3);
-  --gh-water-2: rgb(91 141 239 / 0.48);
-  --gh-water-3: rgb(91 141 239 / 0.68);
-  --gh-water-4: rgb(91 141 239 / 0.9);
+  /* GPU VRAM bar fill by compute utilisation: step 0 = VRAM held but compute idle (neutral), 1–4 = load intensity */
+  --gh-util-0: rgb(161 161 170 / 0.22);
+  --gh-util-1: rgb(91 141 239 / 0.3);
+  --gh-util-2: rgb(91 141 239 / 0.48);
+  --gh-util-3: rgb(91 141 239 / 0.68);
+  --gh-util-4: rgb(91 141 239 / 0.9);
 
   --gh-overlay: rgb(0 0 0 / 0.55);
   --gh-shadow-card: 0 0 #0000;
@@ -85,11 +85,11 @@
   --gh-crit: #dc2626;
   --gh-standby: #71717a;
 
-  --gh-water-0: rgb(113 113 122 / 0.16);
-  --gh-water-1: rgb(47 111 228 / 0.18);
-  --gh-water-2: rgb(47 111 228 / 0.34);
-  --gh-water-3: rgb(47 111 228 / 0.56);
-  --gh-water-4: rgb(47 111 228 / 0.82);
+  --gh-util-0: rgb(113 113 122 / 0.16);
+  --gh-util-1: rgb(47 111 228 / 0.18);
+  --gh-util-2: rgb(47 111 228 / 0.34);
+  --gh-util-3: rgb(47 111 228 / 0.56);
+  --gh-util-4: rgb(47 111 228 / 0.82);
 
   --gh-overlay: rgb(24 24 27 / 0.28);
   --gh-shadow-card: 0 1px 2px rgb(0 0 0 / 0.04);
@@ -127,11 +127,11 @@
   --color-crit: var(--gh-crit);
   --color-standby: var(--gh-standby);
 
-  --color-water-0: var(--gh-water-0);
-  --color-water-1: var(--gh-water-1);
-  --color-water-2: var(--gh-water-2);
-  --color-water-3: var(--gh-water-3);
-  --color-water-4: var(--gh-water-4);
+  --color-util-0: var(--gh-util-0);
+  --color-util-1: var(--gh-util-1);
+  --color-util-2: var(--gh-util-2);
+  --color-util-3: var(--gh-util-3);
+  --color-util-4: var(--gh-util-4);
 }
 
 @layer base {

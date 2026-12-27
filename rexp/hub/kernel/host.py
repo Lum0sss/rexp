@@ -15,7 +15,12 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote
 
-from rexp.hub.kernel.contracts import AuthContext, normalize_capabilities
+from rexp.hub.kernel.contracts import (
+    AuthContext,
+    extract_external_threshold_overrides,
+    normalize_capabilities,
+    parse_external_threshold_policy,
+)
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.registry import PluginRegistry
 from rexp.hub.kernel.ssh_runner import SshRunner
@@ -794,6 +799,12 @@ class PluginHost:
 
             self._resolve_active_auth(manifest)
             self._refresh_schedulers()
+
+            jobs_cfg = self.registry.get_plugin_config("modules", "jobs") or {}
+            self.store.set_external_threshold(
+                parse_external_threshold_policy(jobs_cfg),
+                extract_external_threshold_overrides(jobs_cfg),
+            )
 
             # Refresh monitoring mode & grace unless explicitly pinned via CLI flags
             mon_cfg = manifest.get("monitoring") if isinstance(manifest.get("monitoring"), Mapping) else {}

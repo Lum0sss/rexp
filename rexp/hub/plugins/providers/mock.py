@@ -255,7 +255,7 @@ class MockProvider:
             gpus_total=4,
         )
 
-        # 2. Main: 8x RTX 3090 NVLink
+        # 2. Main: 8x RTX 3090 NVLink (GPU 5 heavy external -> drained; GPU 7 light external -> external_light, not drained)
         ctx.store.update_processes(
             "node-main",
             [
@@ -264,23 +264,25 @@ class MockProvider:
                 {"gpuUuid": "GPU-M8-2", "pid": 10803, "name": "torchrun", "user": "alice", "usedMiB": 19600},
                 {"gpuUuid": "GPU-M8-3", "pid": 10804, "name": "torchrun", "user": "alice", "usedMiB": 19400},
                 {"gpuUuid": "GPU-M8-5", "pid": 18204, "name": "python3", "user": "alice", "usedMiB": 18200},
+                {"gpuUuid": "GPU-M8-7", "pid": 18299, "name": "jupyter", "user": "carol", "usedMiB": 2048},
             ],
             now_ms=now,
         )
         main_gpus = []
         for i in range(8):
             busy = i in (0, 1, 2, 3, 5)
+            light = i == 7
             main_gpus.append(
                 {
                     "index": i,
                     "uuid": f"GPU-M8-{i}",
                     "name": "RTX 3090",
                     "util": wave(i, 89 if busy else 0, 7 if busy else 0),
-                    "memUsedMiB": 20500 if busy else 18,
+                    "memUsedMiB": 20500 if busy else (2048 if light else 18),
                     "memTotalMiB": 24576,
-                    "powerW": 328 if busy else 24,
+                    "powerW": 328 if busy else (32 if light else 24),
                     "powerLimitW": 350,
-                    "tempC": 74 if busy else 32,
+                    "tempC": 74 if busy else (35 if light else 32),
                     "fanPct": 90 if busy else 45,
                     "clockGrMHz": 1695 if busy else 210,
                     "pstate": "P2" if busy else "P8",
@@ -301,7 +303,17 @@ class MockProvider:
         main_owners = self._derive_slurm_owners(
             "node-main",
             jobs,
-            external_owners={"5": {"source": "external", "user": "alice", "pids": [18204], "processName": "python3"}},
+            external_owners={
+                "5": {"source": "external", "user": "alice", "pids": [18204], "processName": "python3"},
+                "7": {
+                    "source": "external_light",
+                    "user": "carol",
+                    "pids": [18299],
+                    "processName": "jupyter",
+                    "memUsedMiB": 2048,
+                    "memFreeMiB": 22528,
+                },
+            },
         )
         ctx.store.update_slurm_node_state(
             "node-main",

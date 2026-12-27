@@ -57,7 +57,7 @@ function newerSnapshot(prev: MonitorSnapshot | null, next: MonitorSnapshot): Mon
   return prev && Number.isFinite(prev.ts) && Number.isFinite(next.ts) && next.ts < prev.ts ? prev : next;
 }
 
-/** 2×2 matrix glyph: the same tank vocabulary as the dashboard (filled · held · held · idle). */
+/** 2×2 matrix glyph: the same GPU-cell vocabulary as the dashboard (filled · held · held · idle). */
 function BrandMark() {
   return (
     <span

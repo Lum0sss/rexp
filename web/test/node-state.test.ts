@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   attentionReasons,
   deriveNodeStatus,
+  externalThresholdText,
+  gpuStateWord,
   gpuView,
+  hasLiveVramTelemetry,
   isMuted,
   nodeAgg,
   slurmAlert,
@@ -149,4 +152,89 @@ test("需关注 reasons: critical health check, Slurm trouble, hot / rogue / zom
   // Paused browser: the overlay is hidden by the frozen state, but the node still needs attention.
   const frozenReasons = attentionReasons(drained, deriveNodeStatus(drained, NOW, true), { hot: 0, rogue: 0, zombie: 0 });
   assert.deepEqual(frozenReasons, ["Slurm DRAIN"]);
+});
+
+// ── 轻占用 (light-occupied) & real-time free VRAM ─────────────────────────────
+
+const lightGpu = (index, extra = {}) =>
+  gpu(index, {
+    idleSince: null,
+    memUsedMiB: 2048,
+    memFreeMiB: 22528,
+    lightOccupied: true,
+    processes: [{ gpuUuid: `GPU-${index}`, pid: 18299, name: "jupyter", user: "carol", usedMiB: 2048 }],
+    owner: { source: "external_light", user: "carol", pids: [18299], processName: "jupyter" },
+    ...extra,
+  });
+
+test("a light-occupied card renders neutral: own state word, no rogue / zombie, real free VRAM", () => {
+  const v = gpuView(lightGpu(7, { stalled: true, stalledMinutes: 45 }));
+  assert.equal(v.light, true);
+  assert.equal(v.rogue, false);
+  assert.equal(v.zombie, false);
+  assert.equal(v.idle, false);
+  assert.equal(v.freeMiB, 22528);
+  assert.equal(gpuStateWord(v), "轻占用");
+  assert.equal(v.memPct, 8.3, "the real (low) VRAM occupancy is drawn");
+});
+
+test("nodeAgg counts light cards apart from idle and keeps them out of 需关注", () => {
+  const gpus = [
+    gpu(0),
+    lightGpu(1),
+    gpu(2, { idleSince: null, util: 90, memUsedMiB: 20000, owner: { source: "slurm", jobId: "1", jobName: "j", user: "u" } }),
+    gpu(3, { idleSince: null, drained: true, drainReason: "external_process:alice_pid1", memUsedMiB: 500 }),
+  ];
+  const agg = nodeAgg(gpus);
+  assert.equal(agg.idle, 1);
+  assert.equal(agg.light, 1);
+  assert.equal(agg.rogue, 1, "the external_process drain is still a 野进程");
+  assert.equal(agg.zombie, 0);
+  assert.equal(agg.maxFreeMiB, 24576, "idle card 0 has the most free VRAM; the drained card 3 is not counted");
+
+  const n = node({ gpus: [gpu(0, { idleSince: null }), lightGpu(1)] });
+  const st = deriveNodeStatus(n, NOW, false);
+  const lightOnly = nodeAgg(n.gpus);
+  assert.equal(lightOnly.idle, 0);
+  assert.equal(lightOnly.light, 1);
+  assert.deepEqual(attentionReasons(n, st, lightOnly), [], "轻占用 never asks for attention");
+});
+
+test("nodeAgg.maxFreeMiB ignores masked / excluded / drained cards and is null without readings", () => {
+  const agg = nodeAgg([
+    gpu(0, { memUsedMiB: 20000 }),
+    gpu(1, { excluded: true, excludedReason: "hardware_fault:ecc", memUsedMiB: 0 }),
+    gpu(2, { drained: true, drainReason: "manual_exclude:maint", memUsedMiB: 0 }),
+  ]);
+  assert.equal(agg.maxFreeMiB, 24576 - 20000);
+  assert.equal(nodeAgg([gpu(0, { memTotalMiB: 0 })]).maxFreeMiB, null);
+  assert.equal(nodeAgg([]).maxFreeMiB, null);
+});
+
+test("hasLiveVramTelemetry: only live hosts with a reported VRAM total count for the free-VRAM filter", () => {
+  const live = node();
+  assert.equal(hasLiveVramTelemetry(live, deriveNodeStatus(live, NOW, false)), true);
+
+  const standby = node({ channels: { gpu: { state: "idle", error: "", at: NOW } } });
+  assert.equal(hasLiveVramTelemetry(standby, deriveNodeStatus(standby, NOW, false)), false, "standby keeps old readings — not real time");
+  assert.equal(hasLiveVramTelemetry(standby, deriveNodeStatus(standby, NOW, true)), false, "a paused browser does not make standby live");
+
+  const slurmOnly = node({ ssh: null, channels: {}, gpus: [] });
+  assert.equal(hasLiveVramTelemetry(slurmOnly, deriveNodeStatus(slurmOnly, NOW, false)), false);
+
+  const stale = node({ updatedAt: NOW - 60_000 });
+  assert.equal(hasLiveVramTelemetry(stale, deriveNodeStatus(stale, NOW, false)), false);
+
+  const noTotal = node({ gpus: [gpu(0, { memTotalMiB: 0 })] });
+  assert.equal(hasLiveVramTelemetry(noTotal, deriveNodeStatus(noTotal, NOW, false)), false);
+
+  const cpuOnly = node({ noGpu: true, gpus: [] });
+  assert.equal(hasLiveVramTelemetry(cpuOnly, deriveNodeStatus(cpuOnly, NOW, false)), false);
+});
+
+test("externalThresholdText spells out the hub's availability threshold branches", () => {
+  assert.equal(externalThresholdText(undefined), "剩余显存 ≥ 16 GiB（总显存 ≤ 16 GiB 的卡按剩余 ≥ 75%）且算力 ≤ 5%");
+  assert.equal(externalThresholdText({ freeMemMiB: 8192, freeMemPct: null, maxUtil: 10 }), "剩余显存 ≥ 8 GiB 且算力 ≤ 10%");
+  assert.equal(externalThresholdText({ freeMemMiB: 0, freeMemPct: 60, maxUtil: 5 }), "剩余显存 ≥ 60% 且算力 ≤ 5%");
+  assert.match(externalThresholdText({ freeMemMiB: null, freeMemPct: null, maxUtil: 5 }), /^已关闭/);
 });

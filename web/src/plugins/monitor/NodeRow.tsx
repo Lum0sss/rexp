@@ -142,7 +142,7 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
       </div>
 
       <div className="justify-self-end md:justify-self-start">
-        {!offline && <IdleChip idle={agg.idle} total={agg.usable} faulty={agg.faulty} />}
+        {!offline && <IdleChip idle={agg.idle} light={agg.light} total={agg.usable} faulty={agg.faulty} />}
       </div>
       <div className="hidden md:block">
         {agg.total > 0 ? <TempReadout tempC={agg.maxTempC} /> : <span className="text-ink-4">-</span>}

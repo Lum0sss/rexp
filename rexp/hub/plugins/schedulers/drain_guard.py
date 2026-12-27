@@ -22,7 +22,13 @@ import threading
 import time
 from typing import Any, Mapping, Sequence
 
-from rexp.hub.kernel.contracts import compute_physical_to_slurm_index
+from rexp.hub.kernel.contracts import (
+    ExternalThresholdPolicy,
+    compute_physical_to_slurm_index,
+    evaluate_external_gpu_threshold,
+    parse_external_threshold_policy,
+    parse_finite_float,
+)
 from rexp.hub.plugins.collectors.nvidia_smi import (
     GPU_FIELDS,
     _NVML_ERROR_RE,
@@ -121,6 +127,8 @@ class SingleGpuDrainGuard:
         physical_to_slurm_index: Mapping[str, Mapping[int, int]] | None = None,
         busy_mem_mib: float = 500.0,
         busy_util: float = 5.0,
+        external_threshold: ExternalThresholdPolicy | None = None,
+        external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         ssh_runner: Any = None,
         post_slurm_debounce_ticks: int = 2,
     ) -> None:
@@ -138,10 +146,53 @@ class SingleGpuDrainGuard:
         self.physical_to_slurm_index: dict[str, dict[int, int]] = {k: dict(v) for k, v in self._init_phys_map.items()}
         self.busy_mem_mib = float(busy_mem_mib)
         self.busy_util = float(busy_util)
+        self.external_threshold: ExternalThresholdPolicy = (
+            external_threshold if external_threshold is not None else ExternalThresholdPolicy()
+        )
+        self.external_threshold_overrides: dict[str, dict[str, Any]] = {
+            str(k): dict(v)
+            for k, v in (external_threshold_overrides or {}).items()
+            if isinstance(v, Mapping)
+        }
         self.post_slurm_debounce_ticks = max(1, int(post_slurm_debounce_ticks))
         self._last_slurm_alloc: dict[str, set[int]] = {}
         self._post_release_ticks: dict[tuple[str, int], int] = {}
         self._state_lock = threading.RLock()
+        self._sweep_lock = threading.RLock()
+
+    def set_external_threshold(
+        self,
+        external_threshold: ExternalThresholdPolicy | None = None,
+        external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        """Update the active external-process availability threshold and per-node overrides."""
+        with self._state_lock:
+            if external_threshold is not None:
+                self.external_threshold = external_threshold
+            if external_threshold_overrides is not None:
+                self.external_threshold_overrides = {
+                    str(k): dict(v)
+                    for k, v in external_threshold_overrides.items()
+                    if isinstance(v, Mapping)
+                }
+
+    def _policy_for_node(self, node_name: str, *, node_id: str | None = None) -> ExternalThresholdPolicy:
+        if not self.external_threshold_overrides:
+            return self.external_threshold
+        override_key = None
+        if node_name in self.external_threshold_overrides:
+            override_key = node_name
+        elif node_id and node_id in self.external_threshold_overrides:
+            override_key = node_id
+        if override_key is None:
+            return self.external_threshold
+        base_cfg: dict[str, Any] = {
+            "externalFreeMemMiB": self.external_threshold.free_mem_mib,
+            "externalFreeMemPct": self.external_threshold.free_mem_pct,
+            "externalMaxUtil": self.external_threshold.max_util,
+            "externalThresholdOverrides": self.external_threshold_overrides,
+        }
+        return parse_external_threshold_policy(base_cfg, node_name=override_key)
 
     def _resolve_node_mapping(
         self,
@@ -282,6 +333,7 @@ class SingleGpuDrainGuard:
         slurm_jobs: Sequence[Mapping[str, Any]],
         node_os: str = "linux",
         exempt_pids: set[int] | None = None,
+        node_id: str | None = None,
     ) -> dict[str, Any]:
         """Reconcile one node's live GPUs against Slurm node/job state."""
         with self._state_lock:
@@ -292,6 +344,7 @@ class SingleGpuDrainGuard:
                 slurm_jobs=slurm_jobs,
                 node_os=node_os,
                 exempt_pids=exempt_pids,
+                node_id=node_id,
             )
 
     def _reconcile_node_locked(
@@ -303,6 +356,7 @@ class SingleGpuDrainGuard:
         slurm_jobs: Sequence[Mapping[str, Any]],
         node_os: str = "linux",
         exempt_pids: set[int] | None = None,
+        node_id: str | None = None,
     ) -> dict[str, Any]:
         slurm_node = next((n for n in slurm_nodes if n.get("name") == node_name), None)
         actions: list[dict[str, Any]] = []
@@ -411,6 +465,8 @@ class SingleGpuDrainGuard:
             preempt_state = str(preempt_info.get("state") or "") if preempt_info else ""
             managed_borrow_gpu = preempt_state in ("BORROWED_FROM_FREE", "RECLAIMING")
 
+            is_light_occupied = False
+            light_eval: dict[str, Any] | None = None
             if (exempt_procs and not non_exempt_procs) or (managed_borrow_gpu and not non_exempt_procs):
                 gpu_owners[str(phys_idx)] = {
                     "source": "preempt_borrower",
@@ -420,11 +476,25 @@ class SingleGpuDrainGuard:
                 procs = []
             else:
                 procs = non_exempt_procs
-                # OR (never AND!): high VRAM at 0% util MUST NOT be resumed into OOM!
-                has_external = bool(procs) or (
-                    float(gpu.get("memUsedMiB") or 0) > eff_busy_mem
-                    or float(gpu.get("util") or 0) > eff_busy_util
+                node_policy = self._policy_for_node(node_name, node_id=node_id)
+                eval_res = evaluate_external_gpu_threshold(
+                    gpu.get("memUsedMiB"),
+                    gpu.get("memTotalMiB"),
+                    gpu.get("util"),
+                    bool(procs),
+                    node_policy,
+                    busy_mem_mib=eff_busy_mem,
+                    busy_util=eff_busy_util,
                 )
+                ext_status = eval_res["status"]
+                if ext_status == "external":
+                    has_external = True
+                elif ext_status == "light_occupied":
+                    has_external = False
+                    is_light_occupied = True
+                    light_eval = eval_res
+                else:
+                    has_external = False
 
             if has_external:
                 # 2-tick debounce right after Slurm job exits so stale process snapshots settle
@@ -474,8 +544,27 @@ class SingleGpuDrainGuard:
                         }
                     )
             else:
-                self._post_release_ticks.pop((node_name, slurm_idx), None)
-                if drained_entry is not None:
+                deb_key = (node_name, slurm_idx)
+                if is_light_occupied:
+                    if deb_key in self._post_release_ticks:
+                        self._post_release_ticks[deb_key] += 1
+                        if self._post_release_ticks[deb_key] < self.post_slurm_debounce_ticks:
+                            skipped.append(
+                                {
+                                    "gpuIndex": phys_idx,
+                                    "slurmIndex": slurm_idx,
+                                    "reason": "post_slurm_release_debounce",
+                                }
+                            )
+                            continue
+                        self._post_release_ticks.pop(deb_key, None)
+                else:
+                    self._post_release_ticks.pop(deb_key, None)
+
+                can_label_light = False
+                if drained_entry is None:
+                    can_label_light = True
+                else:
                     cur_reason = str(drained_entry.get("reason") or "")
                     if is_protected_reason(cur_reason):
                         skipped.append(
@@ -499,6 +588,7 @@ class SingleGpuDrainGuard:
                                 "previousReason": cur_reason,
                             }
                         )
+                        can_label_light = True
                     else:
                         skipped.append(
                             {
@@ -507,6 +597,25 @@ class SingleGpuDrainGuard:
                                 "reason": f"unmanaged_drain_reason:{cur_reason}",
                             }
                         )
+
+                if is_light_occupied and can_label_light:
+                    first_proc = procs[0] if procs else {}
+                    user = _sanitize_user(first_proc.get("user") or first_proc.get("name"))
+                    raw_used_f = parse_finite_float(gpu.get("memUsedMiB"))
+                    mem_used_val = int(round(raw_used_f)) if raw_used_f is not None else 0
+                    free_mib_val = (
+                        int(round(float(light_eval["freeMiB"])))
+                        if light_eval and light_eval.get("freeMiB") is not None
+                        else None
+                    )
+                    gpu_owners[str(phys_idx)] = {
+                        "source": "external_light",
+                        "user": user,
+                        "pids": [int(p["pid"]) for p in procs if p.get("pid") is not None],
+                        "processName": str(first_proc.get("name") or ""),
+                        "memUsedMiB": mem_used_val,
+                        "memFreeMiB": free_mib_val,
+                    }
 
         return {
             "node": node_name,
@@ -526,6 +635,24 @@ class SingleGpuDrainGuard:
         exempt_pids_by_node: Mapping[str, set[int]] | None = None,
     ) -> dict[str, Any]:
         """Run one reconciliation sweep across all nodes in TelemetryStore."""
+        with self._sweep_lock:
+            return self._reconcile_all_locked(
+                store,
+                require_fresh=require_fresh,
+                max_stale_ms=max_stale_ms,
+                now_ms=now_ms,
+                exempt_pids_by_node=exempt_pids_by_node,
+            )
+
+    def _reconcile_all_locked(
+        self,
+        store: Any,
+        *,
+        require_fresh: bool = True,
+        max_stale_ms: int = 30_000,
+        now_ms: int | None = None,
+        exempt_pids_by_node: Mapping[str, set[int]] | None = None,
+    ) -> dict[str, Any]:
         if not self.scheduler or not self.scheduler.is_available():
             return {"ok": False, "reason": "scheduler_unavailable", "results": []}
         slurm_nodes = self.scheduler.list_nodes()
@@ -617,6 +744,7 @@ class SingleGpuDrainGuard:
                     slurm_jobs=slurm_jobs,
                     node_os=str(node.get("os") or "linux"),
                     exempt_pids=node_exempt or None,
+                    node_id=str(node["id"]),
                 )
                 if matched_snode:
                     updated_drained = res.get("drainedGpus") if res.get("actions") else (matched_snode.get("drainedGpus") or [])

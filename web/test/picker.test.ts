@@ -3,11 +3,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   BAD_NODE_STATES,
+  cellQualifies,
   dropConstraint,
+  effectiveExcludeNodes,
   effectiveGpuCount,
   EMPTY_PICK,
   evaluate,
+  FREE_VRAM_PRESETS,
+  freeVramExcludes,
   MAX_PICK_GPUS,
+  minFreeMiB,
   offeredGpuTypes,
   slurmFlags,
   TIME_RE,
@@ -344,4 +349,156 @@ test("config path validation rejects a leading '-' (argv option smuggling), `..`
   assert.notEqual(validateConfigPath("../secrets.yaml"), null);
   assert.notEqual(validateConfigPath("cfg;id.yaml"), null);
   assert.notEqual(validateConfigPath(""), null);
+});
+
+// ── light-occupied cards & the real-time free-VRAM filter ───────────────────
+
+/** node-main-like host: card 0 idle, card 1 light-occupied (jupyter, 2 GiB held), card 2 Slurm job. */
+function lightHost(id = "node-l", extra = {}) {
+  return snap(
+    id,
+    [
+      gpu(0, "NVIDIA GeForce RTX 3090", { memUsedMiB: 18 }),
+      gpu(1, "NVIDIA GeForce RTX 3090", {
+        idleSince: null,
+        memUsedMiB: 2048,
+        memFreeMiB: 22528,
+        lightOccupied: true,
+        processes: [{ gpuUuid: "GPU-1", pid: 18299, name: "jupyter", user: "carol", usedMiB: 2048 }],
+        owner: { source: "external_light", user: "carol", pids: [18299], processName: "jupyter", memUsedMiB: 2048, memFreeMiB: 22528 },
+      }),
+      gpu(2, "NVIDIA GeForce RTX 3090", { idleSince: null, util: 90, memUsedMiB: 20500, owner: { source: "slurm", jobId: "7", jobName: "train", user: "alice" } }),
+    ],
+    extra
+  );
+}
+
+test("EMPTY_PICK has no free-VRAM filter; presets are 8 / 12 / 16 / 24 / 30 GiB", () => {
+  assert.equal(EMPTY_PICK.minFreeVramGiB, null);
+  assert.deepEqual([...FREE_VRAM_PRESETS], [8, 12, 16, 24, 30]);
+  assert.equal(minFreeMiB(pick()), 0);
+  assert.equal(minFreeMiB(pick({ minFreeVramGiB: 0 })), 0);
+  assert.equal(minFreeMiB(pick({ minFreeVramGiB: 16 })), 16384);
+});
+
+test("a light-occupied card is its own cell state, schedulable, never rogue", () => {
+  const node = capNode("node-l", { rtx3090: 3 }, { availableGpus: 2 });
+  const c = find(evaluate(caps([node]), [lightHost()], pick()), "node-l");
+  const states = Object.fromEntries(c.cells.map((cell) => [cell.physical, cell.state]));
+  assert.deepEqual(states, { 0: "idle", 1: "light", 2: "busy" });
+  assert.equal(c.rogue, 0, "an external_light owner is no rogue process");
+  assert.equal(c.light, 1);
+  assert.equal(c.available, 2, "idle + light both count as schedulable (Slurm sees both unallocated)");
+  const light = c.cells.find((cell) => cell.state === "light");
+  assert.equal(light.freeMiB, 22528);
+  assert.equal(light.totalMiB, 24576);
+  assert.match(light.note, /轻占用 · 剩 22\.0 GiB · jupyter · carol/);
+  assert.equal(c.cells.find((cell) => cell.physical === 0).freeMiB, 24576 - 18, "idle card: total − used");
+  assert.equal(c.lightBelow, 0, "no filter: nothing is below a threshold");
+});
+
+test("minFreeVramGiB counts only idle / light cards with enough free VRAM and flags light cards below it", () => {
+  const node = capNode("node-l", { rtx3090: 3 }, { availableGpus: 2 });
+  const at22 = find(evaluate(caps([node]), [lightHost()], pick({ minFreeVramGiB: 22 })), "node-l");
+  assert.equal(at22.available, 2, "22528 MiB ≥ 22 GiB: the light card still qualifies");
+  assert.equal(at22.lightBelow, 0);
+
+  const at23 = find(evaluate(caps([node]), [lightHost()], pick({ minFreeVramGiB: 23 })), "node-l");
+  assert.equal(at23.available, 1, "only the idle card has ≥ 23 GiB free");
+  assert.equal(at23.lightBelow, 1, "the light card is below the threshold — Slurm may still pick it");
+  assert.equal(at23.reasons.length, 0, "big-enough cards: still a candidate");
+  assert.equal(at23.fits, true);
+  assert.equal(at23.maxFreeMiB, 24576 - 18);
+
+  assert.equal(cellQualifies({ state: "light", freeMiB: 22528 }, 23 * 1024), false);
+  assert.equal(cellQualifies({ state: "idle", freeMiB: 24558 }, 23 * 1024), true);
+  assert.equal(cellQualifies({ state: "busy", freeMiB: 24558 }, 0), false);
+  assert.equal(cellQualifies({ state: "idle", freeMiB: null }, 1024), false, "no reading never qualifies under a filter");
+});
+
+test("free-VRAM filter: a standby / Slurm-only host without live readings goes to the stash (noTelemetry)", () => {
+  const standby = capNode("node-standby", { rtx4090: 2 });
+  const parked = capNode("node-parked", { rtx4090: 2 });
+  const parkedHost = snap("node-parked", [gpu(0, "NVIDIA GeForce RTX 4090"), gpu(1, "NVIDIA GeForce RTX 4090")], {
+    channels: { gpu: { state: "idle", error: "", at: 1 } },
+  });
+  const c = caps([standby, parked]);
+
+  const off = evaluate(c, [parkedHost], pick());
+  assert.equal(off.hits.length, 2, "no filter: Slurm counters / last readings still offer both");
+
+  const res = evaluate(c, [parkedHost], pick({ minFreeVramGiB: 16 }));
+  assert.equal(res.hits.length, 0);
+  for (const name of ["node-standby", "node-parked"]) {
+    const cand = find(res, name);
+    assert.equal(cand.reasons[0].kind, "noTelemetry", name);
+    assert.equal(cand.reasons[0].text, "无实时显存遥测（待机/仅 Slurm 计数）");
+  }
+  assert.deepEqual(freeVramExcludes(pick({ minFreeVramGiB: 16 }), res.stash), ["node-parked", "node-standby"]);
+
+  const cpuOnly = evaluate(c, [parkedHost], pick({ minFreeVramGiB: 16, gpuCount: 0 }));
+  assert.equal(cpuOnly.stash.length, 0, "a CPU-only request ignores the free-VRAM filter");
+});
+
+test("free-VRAM filter: cards whose total VRAM is below the threshold stash the node (freeVram)", () => {
+  const small = capNode("node-small", { rtx4070s: 2 });
+  const smallHost = snap("node-small", [
+    gpu(0, "NVIDIA GeForce RTX 4070 SUPER", { memTotalMiB: 12282 }),
+    gpu(1, "NVIDIA GeForce RTX 4070 SUPER", { memTotalMiB: 12282 }),
+  ]);
+  const big = capNode("node-big", { rtx5090: 1 });
+  const bigHost = snap("node-big", [gpu(0, "NVIDIA GeForce RTX 5090", { memTotalMiB: 32768, idleSince: null, util: 95, memUsedMiB: 30000, owner: { source: "slurm", jobId: "9", jobName: "x", user: "u" } })]);
+  const res = evaluate(caps([small, big]), [smallHost, bigHost], pick({ minFreeVramGiB: 16 }));
+
+  const s = find(res, "node-small");
+  assert.equal(s.reasons[0].kind, "freeVram");
+  assert.match(s.reasons[0].text, /单卡显存最多 12 GiB < 16 GiB/);
+  const b = find(res, "node-big");
+  assert.equal(b.reasons.length, 0, "a big card that is merely busy now keeps the node in the queue");
+  assert.equal(b.available, 0);
+  assert.ok(res.waiting.some((x) => x.name === "node-big"));
+});
+
+test("free-VRAM filter: ties on availability rank the machine with the most free VRAM first", () => {
+  const a = capNode("node-a", { rtx4090: 1 });
+  const z = capNode("node-z", { rtx5090: 1 });
+  const hosts = [
+    snap("node-a", [gpu(0, "NVIDIA GeForce RTX 4090", { memTotalMiB: 24576 })]),
+    snap("node-z", [gpu(0, "NVIDIA GeForce RTX 5090", { memTotalMiB: 32768 })]),
+  ];
+  const off = evaluate(caps([a, z]), hosts, pick());
+  assert.deepEqual(off.hits.map((h) => h.name), ["node-a", "node-z"], "no filter: the old order (name) holds");
+  const on = evaluate(caps([a, z]), hosts, pick({ minFreeVramGiB: 8 }));
+  assert.deepEqual(on.hits.map((h) => h.name), ["node-z", "node-a"], "filter on: 32 GiB free beats 24 GiB free");
+  assert.equal(on.hits[0].maxFreeMiB, 32768);
+});
+
+test("a BORROWED_FROM_FREE card offers its whole VRAM to the free-VRAM filter", () => {
+  const node = capNode("node-b", { rtx4090: 1 });
+  const host = snap("node-b", [
+    gpu(0, "NVIDIA GeForce RTX 4090", { idleSince: null, util: 60, memUsedMiB: 20000, preemption: { state: "BORROWED_FROM_FREE", borrowerJobId: "brw-1" } }),
+  ]);
+  const c = find(evaluate(caps([node]), [host], pick({ minFreeVramGiB: 24 })), "node-b");
+  assert.equal(c.cells[0].state, "idle");
+  assert.equal(c.cells[0].freeMiB, 24576, "the borrower is frozen out when a job lands");
+  assert.equal(c.available, 1);
+});
+
+test("free-VRAM excludes merge into --exclude, never naming a pinned or already-excluded machine", () => {
+  const nodes = [capNode("node-a", { rtx4090: 1 }), capNode("node-b", { rtx4090: 1 }), capNode("node-c", { rtx4090: 1 })];
+  const p = pick({ minFreeVramGiB: 16, excludeNodes: ["node-c"] });
+  const res = evaluate(caps(nodes), [], p);
+  const extra = freeVramExcludes(p, res.stash);
+  assert.deepEqual(extra, ["node-a", "node-b"], "standby hosts are excluded; node-c is already in the user's list");
+  assert.deepEqual(effectiveExcludeNodes(p, extra), ["node-c", "node-a", "node-b"]);
+  assert.deepEqual(
+    slurmFlags(p, extra).filter((f) => f.startsWith("--exclude")),
+    ["--exclude=node-c,node-a,node-b"]
+  );
+
+  const pinned = pick({ minFreeVramGiB: 16, pin: "node-a" });
+  const pinnedRes = evaluate(caps(nodes), [], pinned);
+  assert.ok(!freeVramExcludes(pinned, pinnedRes.stash).includes("node-a"), "--nodelist and --exclude never name the same host");
+  assert.deepEqual(freeVramExcludes(pick(), res.stash), [], "no filter: no extra excludes");
+  assert.deepEqual(slurmFlags(pick({ excludeNodes: ["x"] })), ["--exclude=x", "--gres=gpu:1"], "old call shape unchanged");
 });

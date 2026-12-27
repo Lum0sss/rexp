@@ -20,7 +20,7 @@ import { CopyField } from "../../components/ui/CopyButton";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
-import { featureLabel, gpuTypeLabel } from "../../lib/fleet";
+import { featureLabel, gibText, gpuTypeLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { InteractiveSession, JobKind, PreemptionClusterStatus, SlurmJob, SubmitJobPayload } from "../../types";
@@ -28,7 +28,9 @@ import type { PickResult } from "./CandidateChart";
 import { resolveInteractiveSession } from "./job-lanes";
 import { borrowableGpuCount, borrowPlacementText, buildBorrowPayload, findPreemptNode } from "./preemption-model";
 import {
+  effectiveExcludeNodes,
   effectiveGpuCount,
+  freeVramExcludes,
   IDENT_RE,
   slurmFlags,
   TIME_RE,
@@ -138,8 +140,14 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
   const [sessionSeen, setSessionSeen] = useState(false);
 
   const need = effectiveGpuCount(pick);
-  const flags = slurmFlags(pick);
+  // Slurm has no free-VRAM flag: machines the 实时显存 condition rules out become `--exclude`.
+  const vramExcludes = useMemo(() => freeVramExcludes(pick, result.stash), [pick, result.stash]);
+  const flags = slurmFlags(pick, vramExcludes);
   const eligible = result.hits.length + result.waiting.length;
+  const minVram = typeof pick.minFreeVramGiB === "number" && pick.minFreeVramGiB > 0 ? pick.minFreeVramGiB : null;
+  // Honest limit of a node-level exclude: a hit machine may still hand Slurm a light-occupied card
+  // whose free VRAM is below the threshold (Slurm picks the card, not us).
+  const lightRisk = minVram !== null && need > 0 ? result.hits.filter((c) => c.lightBelow > 0) : [];
 
   // Borrowing bypasses Slurm: one card, picked by the node daemon among free / idle-phase GPUs.
   const borrowOffered = mode === "command" && need === 1 && Boolean(preemption?.enabled);
@@ -148,7 +156,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
   const borrowTarget = pinnedPreempt?.nodeId ?? null;
   const borrowFree = borrowableGpuCount(preemption, borrowTarget);
   const borrowNodesOnline = Boolean(preemption?.nodes.some((n) => n.available));
-  const borrowIgnores = Boolean(pick.gpuType) || pick.features.length > 0 || pick.excludeFeatures.length > 0;
+  const borrowIgnores =
+    Boolean(pick.gpuType) || pick.features.length > 0 || pick.excludeFeatures.length > 0 || (pick.minFreeVramGiB ?? 0) > 0;
 
   const autoExpCommand = `rexp exec ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
   const expCommand = expCmdOverride ?? autoExpCommand;
@@ -255,7 +264,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
     const base: Omit<SubmitJobPayload, "jobKind" | "name"> = {
       partition: pick.partition,
       nodelist: pick.pin ? [pick.pin] : [],
-      excludeNodes: pick.excludeNodes,
+      excludeNodes: effectiveExcludeNodes(pick, vramExcludes),
       gpuType: pick.gpuType,
       gpuCount: need,
       features: pick.features,
@@ -353,10 +362,10 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
             <div
               data-testid="borrow-target"
               className="mt-1 min-w-0 break-words text-[10.5px] text-ink-3"
-              title={borrowIgnores ? "借卡由节点守护进程在空闲 / 空载的卡中挑选，型号与特性条件不参与" : undefined}
+              title={borrowIgnores ? "借卡由节点守护进程在空闲 / 空载的卡中挑选，型号、特性与实时显存条件不参与" : undefined}
             >
               借卡目标：{pinnedPreempt?.nodeId ?? "自动选择可借节点"}
-              {borrowIgnores ? " · 不按型号 / 特性筛选" : ""}
+              {borrowIgnores ? " · 不按型号 / 特性 / 实时显存筛选" : ""}
             </div>
           </>
         ) : (
@@ -365,6 +374,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
               <span className="min-w-0 text-ink-2">
                 <b className="font-semibold text-ink">{need}</b> 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : " GPU"}
                 {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.map(featureLabel).join(" + ")}</span>}
+                {minVram !== null && need > 0 && <span className="text-ink-3"> · 单卡实时剩余 ≥ {gibText(minVram)} GiB</span>}
               </span>
               <span
                 className={cn(
@@ -378,6 +388,19 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
             <div className="mt-1 truncate font-mono text-[10.5px] text-ink-3" title={flags.join(" ")}>
               {flags.length ? flags.join(" ") : "无调度约束"}
             </div>
+            {lightRisk.length > 0 && (
+              <div
+                data-testid="vram-light-note"
+                data-nodes={lightRisk.map((c) => c.name).join(",")}
+                className="mt-1 truncate text-[10.5px] text-ink-3"
+                title={`实时显存条件只能按机器排除：${lightRisk
+                  .map((c) => `${c.displayName} 有 ${c.lightBelow} 张轻占用卡剩余不足 ${gibText(minVram ?? 0)} GiB`)
+                  .join("；")}，Slurm 仍可能把作业分到这些卡上`}
+              >
+                注意：{lightRisk[0].displayName}
+                {lightRisk.length > 1 ? ` 等 ${lightRisk.length} 台` : ""} 另有轻占用卡剩余不足 {gibText(minVram ?? 0)} GiB，Slurm 仍可能分到它
+              </div>
+            )}
           </>
         )}
         {best && !borrowing && (

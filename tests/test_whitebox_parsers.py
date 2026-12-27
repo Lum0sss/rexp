@@ -798,12 +798,24 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         res_idle = w_guard.reconcile_node("win-ws", gpus=win_idle_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
         self.assertEqual(drained_calls, [], f"Windows desktop GUI noise should not drain: {res_idle}")
 
-        # Same GPU with a real 6000 MiB compute job MUST drain!
-        win_busy_gpu = [{
+        # Light-occupied Windows compute (6200 MiB used / 24576 MiB total => 18376 MiB >= 16384 MiB free)
+        # is tolerated under the default availability threshold (external_light, no drain).
+        win_light_gpu = [{
             "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 6200, "memTotalMiB": 24576,
             "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None}],
         }]
-        w_guard.reconcile_node("win-ws", gpus=win_busy_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
+        res_light = w_guard.reconcile_node("win-ws", gpus=win_light_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
+        self.assertEqual(drained_calls, [], f"Light-occupied Windows GPU should not drain under default threshold: {res_light}")
+        self.assertEqual(res_light["gpuOwners"]["0"]["source"], "external_light")
+        self.assertEqual(res_light["gpuOwners"]["0"]["memUsedMiB"], 6200)
+        self.assertEqual(res_light["gpuOwners"]["0"]["memFreeMiB"], 18376)
+
+        # Heavy external Windows compute (10000 MiB used => 14576 MiB < 16384 MiB free) MUST drain!
+        win_heavy_gpu = [{
+            "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 10000, "memTotalMiB": 24576,
+            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None}],
+        }]
+        w_guard.reconcile_node("win-ws", gpus=win_heavy_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
         self.assertEqual(len(drained_calls), 1)
         self.assertEqual(drained_calls[0][:2], ("win-ws", 0))
 
@@ -811,6 +823,24 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         win_snode_drained = [{"name": "win-ws", "gpusTotal": 1, "drainedGpus": [{"index": 0, "reason": drained_calls[0][2], "uuid": "GPU-WIN-0"}], "allocatedGpuIndices": []}]
         w_guard.reconcile_node("win-ws", gpus=win_idle_gpu, slurm_nodes=win_snode_drained, slurm_jobs=[], node_os="windows")
         self.assertEqual(resumed_calls, [("win-ws", 0)])
+
+        # Strict mode (free_mem_mib=0, free_mem_pct=0) drains the 6200 MiB process immediately.
+        from rexp.hub.kernel.contracts import ExternalThresholdPolicy
+
+        strict_drained: list[tuple[str, int, str]] = []
+
+        class _StrictSched(_RecSched):
+            def drain_gpu(self, node: str, idx: int, reason: str) -> dict:
+                strict_drained.append((node, idx, reason))
+                return {"ok": True}
+
+        strict_guard = SingleGpuDrainGuard(
+            _StrictSched(),
+            external_threshold=ExternalThresholdPolicy(free_mem_mib=0, free_mem_pct=0),
+        )
+        strict_guard.reconcile_node("win-ws", gpus=win_light_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
+        self.assertEqual(len(strict_drained), 1)
+        self.assertEqual(strict_drained[0][:2], ("win-ws", 0))
 
     def test_repo_hygiene_no_private_ips(self) -> None:
         private_re = re.compile(

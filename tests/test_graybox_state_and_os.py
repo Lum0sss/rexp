@@ -454,7 +454,9 @@ class TestGrayBoxStateAndOS(unittest.TestCase):
             self.assertFalse(_is_pid_alive(pid), f"Orphan OS collector PID {pid} survived standby!")
 
     def test_4_drain_guard_reconcile_protects_fault_0_drains_high_vram_idle_util_1(self) -> None:
-        # Seed fresh GPU & process telemetry for node-mixed-a: GPU 1 has 2000 MiB VRAM at 0% util!
+        # Seed fresh GPU & process telemetry for node-mixed-a:
+        # 1) Light occupancy (2000 MiB / 32760 MiB => 30760 MiB >= 16384 MiB free, 0% util) -> tolerated (no drain).
+        # 2) Heavy occupancy (20000 MiB / 32760 MiB => 12760 MiB < 16384 MiB free, 0% util) -> drained!
         now_ms = int(time.time() * 1000)
         store = self.server._hub_kernel.store
         store.set_channel_status("node-mixed-a", "gpu", {"state": "connected", "error": "", "at": now_ms})
@@ -462,6 +464,20 @@ class TestGrayBoxStateAndOS(unittest.TestCase):
             "node-mixed-a",
             [
                 {"index": 1, "uuid": "GPU-MIXED-4080S", "name": "RTX 4080 SUPER", "util": 0, "memUsedMiB": 2000, "memTotalMiB": 32760},
+            ],
+            now_ms=now_ms,
+        )
+        store.update_processes("node-mixed-a", [], now_ms=now_ms)
+
+        st_light, res_light = _http_json(self.port, "POST", "/api/plugins/jobs/drain-guard/reconcile", {})
+        self.assertEqual(st_light, 200, res_light)
+        self.assertEqual(res_light["data"]["actionCount"], 0)
+
+        # Now raise VRAM occupancy past the free-VRAM availability threshold (20000 MiB used at 0% util -> drain!)
+        store.update_gpus(
+            "node-mixed-a",
+            [
+                {"index": 1, "uuid": "GPU-MIXED-4080S", "name": "RTX 4080 SUPER", "util": 0, "memUsedMiB": 20000, "memTotalMiB": 32760},
             ],
             now_ms=now_ms,
         )
@@ -475,7 +491,7 @@ class TestGrayBoxStateAndOS(unittest.TestCase):
         mixed_slurm = next(n for n in slurm_state["nodes"] if n["name"] == "node-mixed-a")
         drained_by_idx = {int(d["index"]): d["reason"] for d in mixed_slurm["drained_tres"]}
         self.assertEqual(drained_by_idx.get(0), "hardware_fault:dead_v100")  # idx 0 UNTOUCHED
-        self.assertIn(1, drained_by_idx, f"Slurm idx 1 should be drained (OR semantics on 2000MiB/0%util): {drained_by_idx}")
+        self.assertIn(1, drained_by_idx, f"Slurm idx 1 should be drained (OR semantics on 20000MiB/0%util): {drained_by_idx}")
         self.assertTrue(drained_by_idx[1].startswith("external_process:"))
 
         # Rollup + SQLite integrity check

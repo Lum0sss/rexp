@@ -1,7 +1,8 @@
 // Shared fleet vocabulary: zones, hardware capability tags and the per-GPU scheduling role.
 // One source of truth for the dashboard matrix, hover peek, node drawer and the jobs picker,
-// so every surface classifies a card (idle / Slurm job / rogue / zombie / excluded / fault)
-// the same way the backend does (rexp/hub/kernel/store.py + schedulers/drain_guard.py).
+// so every surface classifies a card (idle / Slurm job / rogue / light-occupied / zombie /
+// excluded / fault) the same way the backend does (rexp/hub/kernel/store.py +
+// schedulers/drain_guard.py + contracts.evaluate_external_gpu_threshold).
 import type { GpuMetric, NodeSnapshot, ZoneId } from "../types";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -338,7 +339,16 @@ export interface GpuRole {
   rogueUser: string | null;
   roguePids: number[];
   rogueProcess: string | null;
-  /** VRAM held, ~0 % compute for ≥ 30 min (僵尸卡). */
+  /**
+   * 轻占用: an external process holds the card but free VRAM / compute stay within the hub's
+   * external-process availability threshold (`external_light` / `lightOccupied`). Not drained,
+   * Slurm may still schedule here, `rexp-preemptd` never borrows it. Neutral — never a warning.
+   */
+  lightOccupied: boolean;
+  lightUser: string | null;
+  lightPids: number[];
+  lightProcess: string | null;
+  /** VRAM held, ~0 % compute for ≥ 30 min (僵尸卡). Never set on a light-occupied card. */
   zombie: boolean;
   stalledMinutes: number;
   job: { id: string; name: string; user: string } | null;
@@ -347,6 +357,39 @@ export interface GpuRole {
   drainKind: "manual" | "fault" | "external" | "other" | null;
   /** Free for new work: idle, not drained, not masked. */
   idle: boolean;
+  /** Real-time free VRAM in MiB (`memFreeMiB`, else total − used); null without a reported total. */
+  freeMiB: number | null;
+}
+
+/** Upper bound of a free-VRAM filter, same as the hub's `min_free_vram_gb` validation (GiB). */
+export const FREE_VRAM_MAX_GIB = 1024;
+
+/** Real-time free VRAM of one card in MiB; null when the card reports no total (no claim). */
+export function gpuFreeMiB(g: Pick<GpuMetric, "memFreeMiB" | "memTotalMiB" | "memUsedMiB">): number | null {
+  if (typeof g.memFreeMiB === "number" && Number.isFinite(g.memFreeMiB)) return Math.max(0, g.memFreeMiB);
+  const total = Number(g.memTotalMiB);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const used = Number(g.memUsedMiB);
+  return Math.max(0, total - (Number.isFinite(used) ? Math.max(0, used) : 0));
+}
+
+/**
+ * A free-VRAM threshold typed by hand (GiB, "16" / "12.5" / "24G"). Empty → null; 0 → 0 (filter
+ * off); anything that is not a finite number in [0, 1024] → NaN (invalid: keep the previous
+ * filter). One decimal is kept; a trailing "." while typing is accepted.
+ */
+export function parseFreeVramGiB(raw: string): number | null {
+  const s = raw.trim().replace(/\s*(?:g|gb|gib)$/i, "");
+  if (!s) return null;
+  if (!/^\d+(?:\.\d*)?$/.test(s)) return Number.NaN;
+  const v = Number(s);
+  if (!Number.isFinite(v) || v < 0 || v > FREE_VRAM_MAX_GIB) return Number.NaN;
+  return Math.round(v * 10) / 10;
+}
+
+/** "16" / "12.5" — a GiB threshold without trailing zeros. */
+export function gibText(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
 }
 
 function parseExternal(reason: string): { user: string | null; pid: number | null } {
@@ -377,6 +420,14 @@ export function gpuRole(g: GpuMetric): GpuRole {
   const external = drainKind === "external" ? parseExternal(drainReason) : { user: null, pid: null };
   const rogue = !staticMask && (owner?.source === "external" || drainKind === "external");
   const roguePids = owner?.source === "external" && owner.pids?.length ? owner.pids : external.pid !== null ? [external.pid] : [];
+  const job =
+    owner?.source === "slurm" ? { id: String(owner.jobId ?? ""), name: owner.jobName ?? "", user: owner.user ?? "" } : null;
+  // The hub's verdict (`lightOccupied` / `external_light` owner) — a drained, masked, rogue or
+  // Slurm-held card is never "light", whatever a stale flag says.
+  const lightOccupied =
+    !staticMask && !g.drained && !rogue && !job && (Boolean(g.lightOccupied) || owner?.source === "external_light");
+  const lightOwner = owner?.source === "external_light" ? owner : null;
+  const firstProc = g.processes?.[0];
 
   const reasonText = staticMask
     ? excludedReason || "hardware_fault"
@@ -390,16 +441,22 @@ export function gpuRole(g: GpuMetric): GpuRole {
     rogue,
     rogueUser: rogue ? (owner?.source === "external" ? owner.user ?? external.user : external.user) ?? null : null,
     roguePids: rogue ? roguePids : [],
-    rogueProcess: rogue ? (owner?.processName ?? g.processes?.[0]?.name ?? null) : null,
-    zombie: Boolean(g.stalled) && !staticMask,
+    rogueProcess: rogue ? (owner?.processName ?? firstProc?.name ?? null) : null,
+    lightOccupied,
+    lightUser: lightOccupied ? (lightOwner?.user ?? firstProc?.user ?? null) : null,
+    lightPids: lightOccupied
+      ? lightOwner?.pids?.length
+        ? lightOwner.pids
+        : (g.processes ?? []).map((p) => p.pid).filter((p) => Number.isInteger(p))
+      : [],
+    lightProcess: lightOccupied ? (lightOwner?.processName ?? firstProc?.name ?? null) : null,
+    zombie: Boolean(g.stalled) && !staticMask && !lightOccupied,
     stalledMinutes: g.stalledMinutes ?? 0,
-    job:
-      owner?.source === "slurm"
-        ? { id: String(owner.jobId ?? ""), name: owner.jobName ?? "", user: owner.user ?? "" }
-        : null,
+    job,
     reasonText,
     drainKind,
     idle: g.idleSince !== null && g.idleSince !== undefined && !mask && !g.drained && !staticMask,
+    freeMiB: gpuFreeMiB(g),
   };
 }
 

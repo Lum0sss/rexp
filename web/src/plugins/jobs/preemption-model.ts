@@ -498,7 +498,8 @@ export function reclaimTriggerLabel(trigger: string | null | undefined): string 
 export function isBorrowedFromFree(g: Pick<GpuMetric, "owner" | "preemption">): boolean {
   const source = g.owner?.source;
   if (source === "preempt_borrower") return true;
-  if (source === "slurm" || source === "external") return false;
+  // An external process (heavy or light) disables borrowing on that card (rexp-preemptd DISABLED).
+  if (source === "slurm" || source === "external" || source === "external_light") return false;
   return upper(g.preemption?.state) === "BORROWED_FROM_FREE";
 }
 

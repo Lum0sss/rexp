@@ -2,7 +2,7 @@ import type { Transition } from "motion/react";
 
 /**
  * Spring presets for *interaction moments only* — navigation pills, drawer, dialog, hover peek,
- * chart crosshair. Live telemetry (GPU water levels, meters) never uses Motion: it is plain DOM
+ * chart crosshair. Live telemetry (GPU VRAM bars, meters) never uses Motion: it is plain DOM
  * with a one-shot CSS transform transition, so an idle dashboard costs ~0 GPU.
  */
 export const spring = {

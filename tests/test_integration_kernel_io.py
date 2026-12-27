@@ -38,13 +38,14 @@ class TestRealSqliteTelemetryStore(unittest.TestCase):
                     "excludedGpuReasons": {"0": "hardware_fault"},
                 })
                 now_ms = int(time.time() * 1000)
-                # Update ONLY GPU 1 (GPU 0 absent) -> store MUST synthesize shielded GPU 0 placeholder
+                # Update ONLY GPU 1 (GPU 0 absent) -> store MUST synthesize shielded GPU 0 placeholder.
+                # Use 20480 MiB / 32760 MiB (12280 MiB < 16384 MiB free) at 0% util so it triggers stalled detection.
                 store.update_gpus("node-mixed-a", [
-                    {"index": 1, "uuid": "GPU-4080S", "name": "RTX 4080 SUPER", "util": 0, "memUsedMiB": 4096, "memTotalMiB": 32760, "tempC": 55, "powerW": 80},
+                    {"index": 1, "uuid": "GPU-4080S", "name": "RTX 4080 SUPER", "util": 0, "memUsedMiB": 20480, "memTotalMiB": 32760, "tempC": 55, "powerW": 80},
                 ], now_ms=now_ms - 1000)
                 store.update_processes("node-mixed-a", [
                     {"gpuUuid": "", "pid": 999, "name": "ghost", "user": "nobody", "usedMiB": 100},  # empty UUID MUST be skipped
-                    {"gpuUuid": "GPU-4080S", "pid": 1234, "name": "python", "user": "alice", "usedMiB": 4096},
+                    {"gpuUuid": "GPU-4080S", "pid": 1234, "name": "python", "user": "alice", "usedMiB": 20480},
                 ], now_ms=now_ms)
                 store.update_slurm_node_state("node-mixed-a", features=["bf16", "fp8"], gpus_total=2, drained_gpus=[
                     {"index": 1, "uuid": "GPU-OTHER-UUID", "reason": "external_process:wrong"}  # mismatched UUID MUST NOT attach!

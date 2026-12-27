@@ -6,19 +6,25 @@ import {
   Hourglass,
   Layers,
   MapPin,
+  MemoryStick,
   Pin,
   PinOff,
   PowerOff,
   Puzzle,
   Undo2,
+  WifiOff,
   Wrench,
 } from "lucide-react";
 import { CopyButton } from "../../components/ui/CopyButton";
-import { featureLabel, gpuTypeLabel, isPerTypeFeature, zoneLabel } from "../../lib/fleet";
+import { featureLabel, gibText, gpuTypeLabel, isPerTypeFeature, zoneLabel } from "../../lib/fleet";
+import { formatMiB } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import {
+  cellQualifies,
   effectiveGpuCount,
+  freeVramExcludes,
   MAX_PICK_GPUS,
+  minFreeMiB,
   slurmFlags,
   type Candidate,
   type CandidateCell,
@@ -39,11 +45,13 @@ interface CandidateChartProps {
   loading: boolean;
 }
 
-const CELL_ORDER: Record<CandidateCell["state"], number> = { idle: 0, busy: 1, rogue: 2, drained: 3 };
+const CELL_ORDER: Record<CandidateCell["state"], number> = { idle: 0, light: 1, busy: 2, rogue: 3, drained: 4 };
 
 const CELL_CLASS: Record<CandidateCell["state"], string> = {
   idle: "border border-dashed border-ok/70 bg-ok/[0.08]",
-  busy: "bg-water-3",
+  // 轻占用: schedulable, neutral — a calm dashed grey outline, never a warning colour.
+  light: "border border-dashed border-ink-3/65 bg-ink-3/[0.10]",
+  busy: "bg-util-3",
   rogue: "border border-warn/80 bg-warn/[0.14]",
   drained: "hatch-strong border border-line-strong",
 };
@@ -58,6 +66,8 @@ const STASH_ICON: Record<StashKind, React.ComponentType<{ className?: string }>>
   typeFeature: Puzzle,
   capacity: Layers,
   down: PowerOff,
+  noTelemetry: WifiOff,
+  freeVram: MemoryStick,
 };
 
 /**
@@ -71,7 +81,8 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
   const rows = [...result.hits, ...result.waiting];
   const units = Math.max(MAX_PICK_GPUS, ...rows.map((r) => r.total), need);
   const needPct = (need / units) * 100;
-  const flags = slurmFlags(pick);
+  const minMiB = minFreeMiB(pick);
+  const flags = slurmFlags(pick, freeVramExcludes(pick, result.stash));
   const flagText = flags.join(" ");
   const tagsText = pick.features.filter(isPerTypeFeature).map(featureLabel).join(" + ");
 
@@ -118,6 +129,10 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
         onChange({ ...pick, gpuCount: n, gpuType: n === 0 ? null : pick.gpuType });
         break;
       }
+      case "noTelemetry":
+      case "freeVram":
+        onChange({ ...pick, minFreeVramGiB: null });
+        break;
       case "down":
         break;
     }
@@ -198,6 +213,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               need={need}
               needPct={needPct}
               units={units}
+              minMiB={minMiB}
               onPin={togglePin}
               onExclude={excludeNode}
               onChooseType={chooseType}
@@ -207,7 +223,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
           {result.waiting.length > 0 && (
             <li className="flex items-center gap-2 bg-surface-2/60 px-1 py-1.5 text-[11px] text-ink-3">
               <Hourglass className="size-3 shrink-0 text-ink-4" />
-              以下机器满足条件，但当前空闲卡不足 {need} 张 · 提交后会排队等待
+              以下机器满足条件，但当前{minMiB > 0 ? `实时剩余显存 ≥ ${gibText(minMiB / 1024)} GiB 的` : "空闲"}卡不足 {need} 张 · 提交后会排队等待
             </li>
           )}
           {result.waiting.map((c) => (
@@ -217,6 +233,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               need={need}
               needPct={needPct}
               units={units}
+              minMiB={minMiB}
               onPin={togglePin}
               onExclude={excludeNode}
               onChooseType={chooseType}
@@ -243,6 +260,8 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
                 <li
                   key={c.name}
                   data-testid="stash-item"
+                  data-node={c.name}
+                  data-stash-kind={r?.kind}
                   className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-md bg-surface pl-2 pr-1 text-[11.5px] ring-1 ring-inset ring-line"
                   title={c.reasons.map((x) => x.text).join("；")}
                 >
@@ -254,6 +273,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
                     <button
                       type="button"
                       onClick={() => relax(c)}
+                      title={r?.kind === "noTelemetry" || r?.kind === "freeVram" ? "去掉实时显存条件" : undefined}
                       className="ml-0.5 inline-flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-[11px] text-ink-2 ring-1 ring-inset ring-line hover:bg-surface-3 hover:text-ink"
                     >
                       <Undo2 className="size-3" />
@@ -307,6 +327,7 @@ function CandidateRow({
   need,
   needPct,
   units,
+  minMiB,
   onPin,
   onExclude,
   onChooseType,
@@ -316,6 +337,8 @@ function CandidateRow({
   need: number;
   needPct: number;
   units: number;
+  /** Free-VRAM threshold (MiB, 0 = off): schedulable cards below it are drawn faded and not counted. */
+  minMiB: number;
   onPin: (c: Candidate) => void;
   onExclude: (c: Candidate) => void;
   onChooseType: (t: string) => void;
@@ -323,7 +346,11 @@ function CandidateRow({
   tagsText: string;
 }) {
   const cells = [...c.cells].sort((a, b) => CELL_ORDER[a.state] - CELL_ORDER[b.state] || a.physical - b.physical);
-  const takeIdx = new Set(c.fits ? cells.filter((x) => x.state === "idle").slice(0, need).map((x) => x.physical) : []);
+  // "将分配" preview: idle cards first, then light-occupied ones (CELL_ORDER), enough free VRAM when filtered.
+  const takeIdx = new Set(c.fits ? cells.filter((x) => cellQualifies(x, minMiB)).slice(0, need).map((x) => x.physical) : []);
+  const belowVram =
+    minMiB > 0 ? cells.filter((x) => (x.state === "idle" || x.state === "light") && !cellQualifies(x, minMiB)).length : 0;
+  const minText = minMiB > 0 ? gibText(minMiB / 1024) : "";
   // Slurm can over-state "free" only where telemetry really sees a rogue process on a card of the
   // requested type; any other gap (a process just starting, a busy-but-unowned card) is no rogue.
   const gap = Math.max(0, c.slurmAvailable - c.available);
@@ -332,11 +359,13 @@ function CandidateRow({
     .map(([t, n]) => `${n}× ${gpuTypeLabel(t)}`)
     .join(" · ");
   const readoutTitle =
-    rogueShort > 0
-      ? `Slurm 认为 ${c.slurmAvailable} 张未分配，其中 ${rogueShort} 张被野进程占用`
-      : gap > 0
-        ? `Slurm 认为 ${c.slurmAvailable} 张未分配，遥测显示其中 ${gap} 张正在使用`
-        : `${c.available} 张空闲且可调度 / 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}${c.telemetry ? "" : " · 无逐卡遥测，按 Slurm 计数"}`;
+    belowVram > 0
+      ? `${c.available} 张可调度且实时剩余显存 ≥ ${minText} GiB；另有 ${belowVram} 张可调度但剩余不足`
+      : rogueShort > 0
+        ? `Slurm 认为 ${c.slurmAvailable} 张未分配，其中 ${rogueShort} 张被野进程占用`
+        : gap > 0
+          ? `Slurm 认为 ${c.slurmAvailable} 张未分配，遥测显示其中 ${gap} 张正在使用`
+          : `${c.available} 张可调度（空闲${c.light ? ` / ${c.light} 张轻占用` : ""}）/ 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}${c.telemetry ? "" : " · 无逐卡遥测，按 Slurm 计数"}`;
 
   return (
     <li
@@ -345,6 +374,7 @@ function CandidateRow({
       data-fits={c.fits ? "true" : "false"}
       data-available={c.available}
       data-rogue={rogueShort}
+      data-max-free-mib={c.maxFreeMiB ?? undefined}
       className={cn(
         "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] lg:grid-cols-[18rem_minmax(0,1fr)_4.75rem_3.75rem]",
         !c.fits && "opacity-75"
@@ -361,6 +391,7 @@ function CandidateRow({
         <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types} · ${c.partitions.join(", ")}`}>
           {zoneLabel(c.zone)} · {types || "无 GPU"}
           {!c.telemetry && c.total > 0 && " · 按 Slurm 计数"}
+          {minMiB > 0 && c.maxFreeMiB !== null && ` · 单卡最多剩 ${formatMiB(c.maxFreeMiB)} GiB`}
         </div>
         {c.typeHint && c.typeHint.length > 0 && (
           <div
@@ -389,14 +420,18 @@ function CandidateRow({
             <span
               key={cell.physical}
               data-cell-state={cell.state}
+              data-free-mib={cell.freeMiB ?? undefined}
               title={
                 cell.synthetic
                   ? `${gpuTypeLabel(cell.type)} · ${cell.note}`
-                  : `物理 #${cell.physical}${cell.slurm !== null ? ` · Slurm #${cell.slurm}` : ""} · ${gpuTypeLabel(cell.type)} · ${cell.note}`
+                  : `物理 #${cell.physical}${cell.slurm !== null ? ` · Slurm #${cell.slurm}` : ""} · ${gpuTypeLabel(cell.type)} · ${cell.note}${
+                      cell.freeMiB !== null && cell.state !== "light" ? ` · 剩 ${formatMiB(cell.freeMiB)} GiB` : ""
+                    }${minMiB > 0 && (cell.state === "idle" || cell.state === "light") && !cellQualifies(cell, minMiB) ? `（不足 ${minText} GiB，不计入）` : ""}`
               }
               className={cn(
-                "rounded-[3px] transition-colors duration-200",
-                takeIdx.has(cell.physical) ? "border border-ok bg-ok/45" : CELL_CLASS[cell.state]
+                "rounded-[3px] transition-[background-color,border-color,opacity] duration-200",
+                takeIdx.has(cell.physical) ? "border border-ok bg-ok/45" : CELL_CLASS[cell.state],
+                minMiB > 0 && (cell.state === "idle" || cell.state === "light") && !cellQualifies(cell, minMiB) && "opacity-40"
               )}
             />
           ))}
@@ -462,6 +497,7 @@ function CellLegend() {
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-ink-3">
       {item("border border-ok bg-ok/45", "将分配")}
       {item(CELL_CLASS.idle, "空闲")}
+      {item(CELL_CLASS.light, "轻占用")}
       {item(CELL_CLASS.busy, "作业占用")}
       {item(CELL_CLASS.rogue, "野进程")}
       {item(CELL_CLASS.drained, "已撤下")}

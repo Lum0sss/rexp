@@ -32,17 +32,22 @@ export interface GpuProcess {
 }
 
 /**
- * Who holds a GPU: a Slurm job, a process started outside Slurm ("野进程"), or a managed
+ * Who holds a GPU: a Slurm job, a process started outside Slurm ("野进程"), a managed
  * `rexp-preemptd` borrower on a card Slurm has not allocated (`preempt_borrower`, drain guard —
- * Slurm still sees that card as free and its Prolog takes it back the moment a job lands).
+ * Slurm still sees that card as free and its Prolog takes it back the moment a job lands), or an
+ * external process that still leaves the card above the external-process availability threshold
+ * (`external_light`: not drained, Slurm may schedule onto it, `rexp-preemptd` never borrows it).
  */
 export interface GpuOwner {
-  source: "slurm" | "external" | "preempt_borrower";
+  source: "slurm" | "external" | "external_light" | "preempt_borrower";
   jobId?: string;
   jobName?: string;
   user?: string;
   pids?: number[];
   processName?: string;
+  /** `external_light`: VRAM held by the external process(es) and VRAM left on the card. */
+  memUsedMiB?: number;
+  memFreeMiB?: number;
 }
 
 export interface GpuMetric {
@@ -71,6 +76,13 @@ export interface GpuMetric {
   drained?: boolean;
   drainReason?: string | null;
   owner?: GpuOwner | null;
+  /** Real-time free VRAM (`memTotalMiB − memUsedMiB`, ≥ 0); null when the card reports no total. */
+  memFreeMiB?: number | null;
+  /**
+   * An external process holds the card, but free VRAM and compute stay within the external-process
+   * availability threshold (`MonitorSnapshot.externalThreshold`): not drained, Slurm may schedule here.
+   */
+  lightOccupied?: boolean;
   /** Zombie: VRAM / process held but ~0 % compute for ≥ 30 min. */
   stalled?: boolean;
   stalledSince?: number | null;
@@ -245,6 +257,22 @@ export interface ClusterSummary {
   excludedGpus?: number;
   drainedGpus?: number;
   stalledGpus?: number;
+  /** Usable GPUs held by an external process below the availability threshold (`lightOccupied`). */
+  lightOccupiedGpus?: number;
+  /** Sum of real-time free VRAM over usable GPUs that report a total. */
+  freeVramMiB?: number;
+}
+
+/**
+ * External-process availability threshold (`plugins.modules.jobs.externalFreeMemMiB` /
+ * `externalFreeMemPct` / `externalMaxUtil`). A card held only by external processes stays
+ * schedulable when its compute ≤ `maxUtil` % and its free VRAM ≥ `freeMemMiB` (cards whose total
+ * VRAM ≤ `freeMemMiB` use free ≥ `freeMemPct` % instead). A null / 0 bound is switched off.
+ */
+export interface ExternalThreshold {
+  freeMemMiB: number | null;
+  freeMemPct: number | null;
+  maxUtil: number;
 }
 
 export interface MonitoringState {
@@ -260,6 +288,10 @@ export interface MonitorSnapshot {
   nodes: NodeSnapshot[];
   summary: ClusterSummary;
   monitoring?: MonitoringState;
+  /** Availability threshold the hub applies to external processes (absent on older hubs). */
+  externalThreshold?: ExternalThreshold;
+  /** Present when the snapshot was requested with `?min_free_vram_gb=` (REST / MCP callers). */
+  filter?: { minFreeVramGb: number };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -385,6 +417,12 @@ export interface SlurmCapNode {
   gpusTotal: number;
   availableGpus: number;
   drainedGpus: SlurmDrainedGpu[];
+  /** Live per-card telemetry backs the free-VRAM figures below (false = standby / Slurm-only). */
+  telemetryAvailable?: boolean;
+  /** Largest real-time free VRAM among this node's schedulable cards, MiB. */
+  maxFreeVramMiB?: number | null;
+  /** Schedulable cards meeting `?min_free_vram_gb=` (0 when no filter was asked). */
+  freeVramGpus?: number;
 }
 
 export interface JobCapabilities {
@@ -404,6 +442,9 @@ export interface JobCapabilities {
    * heterogeneous node only offers the cards that really satisfy a precision / VRAM constraint.
    */
   gpuTypeFeatures?: Record<string, string[]>;
+  /** `?min_free_vram_gb=` only: nodes left out, `reason` = `no_live_telemetry` / `insufficient_free_vram`. */
+  excludedByFreeVram?: Array<{ name: string; reason: string; maxFreeVramMiB: number | null }>;
+  filter?: { minFreeVramGb: number };
 }
 
 /** Alias used by the remediation contracts. */

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import errno
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -1194,3 +1195,360 @@ def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(raw_meta, Mapping):
         result["meta"] = _sanitize_recursive(raw_meta)
     return result
+
+
+# ---------------------------------------------------------------------------
+# External-process free-VRAM availability threshold & live free-VRAM filtering
+# ---------------------------------------------------------------------------
+
+DEFAULT_EXTERNAL_FREE_MEM_MIB = 16384.0
+DEFAULT_EXTERNAL_FREE_MEM_PCT = 75.0
+DEFAULT_EXTERNAL_MAX_UTIL = 5.0
+
+
+@dataclass(frozen=True)
+class ExternalThresholdPolicy:
+    """Free-VRAM availability threshold for tolerating light external GPU processes.
+
+    When both `free_mem_mib > 0` and `free_mem_pct > 0`:
+    - GPUs with `memTotalMiB > free_mem_mib` require `freeMiB >= free_mem_mib`.
+    - GPUs with `memTotalMiB <= free_mem_mib` (e.g. 12 GiB / 16 GiB cards)
+      automatically degrade to requiring `freePct >= free_mem_pct`.
+    Compute utilization must also satisfy `util <= max_util`.
+    Setting both `free_mem_mib` and `free_mem_pct` to `0` or `None` disables
+    tolerance (strict mode).
+    """
+
+    free_mem_mib: float | None = DEFAULT_EXTERNAL_FREE_MEM_MIB
+    free_mem_pct: float | None = DEFAULT_EXTERNAL_FREE_MEM_PCT
+    max_util: float = DEFAULT_EXTERNAL_MAX_UTIL
+
+    def to_dict(self) -> dict[str, float | None]:
+        return {
+            "freeMemMiB": self.free_mem_mib,
+            "freeMemPct": self.free_mem_pct,
+            "maxUtil": self.max_util,
+        }
+
+
+def parse_finite_float(raw: Any) -> float | None:
+    """Return a finite float if `raw` is a non-bool numeric value, else None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def extract_external_threshold_overrides(
+    cfg: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Extract per-node external threshold overrides supporting camelCase and snake_case keys."""
+    if not isinstance(cfg, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for key in ("external_threshold_overrides", "externalThresholdOverrides"):
+        raw = cfg.get(key)
+        if isinstance(raw, Mapping):
+            for node_k, node_v in raw.items():
+                if isinstance(node_v, Mapping):
+                    prev = out.get(str(node_k))
+                    out[str(node_k)] = {**(prev or {}), **dict(node_v)}
+    return out
+
+
+def _extract_threshold_float(
+    sources: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+    default: float | None,
+    *,
+    allow_none: bool = True,
+) -> float | None:
+    for src in sources:
+        for key in keys:
+            if key in src:
+                raw = src[key]
+                if raw is None:
+                    return None if allow_none else default
+                val = parse_finite_float(raw)
+                if val is None:
+                    # Fail-closed on explicitly malformed bool/non-numeric/non-finite config values
+                    return 0.0
+                return max(0.0, val)
+    return default
+
+
+def parse_external_threshold_policy(
+    cfg: Mapping[str, Any] | None,
+    node_name: str | None = None,
+) -> ExternalThresholdPolicy:
+    """Parse `ExternalThresholdPolicy` from config mapping with optional per-node overrides."""
+    base_cfg: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else {}
+    sources: list[Mapping[str, Any]] = []
+    if node_name:
+        overrides = extract_external_threshold_overrides(base_cfg)
+        node_override = overrides.get(str(node_name))
+        if isinstance(node_override, Mapping):
+            sources.append(node_override)
+    sources.append(base_cfg)
+
+    free_mem_mib = _extract_threshold_float(
+        sources,
+        ("externalFreeMemMiB", "external_free_mem_mib", "freeMemMiB", "free_mem_mib"),
+        DEFAULT_EXTERNAL_FREE_MEM_MIB,
+        allow_none=True,
+    )
+    free_mem_pct = _extract_threshold_float(
+        sources,
+        ("externalFreeMemPct", "external_free_mem_pct", "freeMemPct", "free_mem_pct"),
+        DEFAULT_EXTERNAL_FREE_MEM_PCT,
+        allow_none=True,
+    )
+    max_util = _extract_threshold_float(
+        sources,
+        ("externalMaxUtil", "external_max_util", "maxUtil", "max_util"),
+        DEFAULT_EXTERNAL_MAX_UTIL,
+        allow_none=False,
+    )
+    return ExternalThresholdPolicy(
+        free_mem_mib=free_mem_mib,
+        free_mem_pct=free_mem_pct,
+        max_util=DEFAULT_EXTERNAL_MAX_UTIL if max_util is None else float(max_util),
+    )
+
+
+def evaluate_external_gpu_threshold(
+    mem_used_mib: float | int | None,
+    mem_total_mib: float | int | None,
+    util: float | int | None,
+    has_procs: bool,
+    policy: ExternalThresholdPolicy | None = None,
+    *,
+    busy_mem_mib: float = 500.0,
+    busy_util: float = 5.0,
+) -> dict[str, Any]:
+    """Classify a non-Slurm GPU into `idle`, `light_occupied`, or `external`.
+
+    Fail-safe guarantees:
+    - Unknown/non-positive `memTotalMiB <= 0` NEVER exempts an occupied GPU (`external`).
+    - Missing, bool, non-numeric, or non-finite VRAM/util readings NEVER exempt an occupied GPU (`external`).
+    - Compute utilization above `policy.max_util` always resolves to `external`.
+    """
+    eff_policy = policy if policy is not None else ExternalThresholdPolicy()
+
+    used = parse_finite_float(mem_used_mib)
+    total = parse_finite_float(mem_total_mib)
+    u = parse_finite_float(util)
+
+    free_mib: float | None = None
+    free_pct: float | None = None
+    raw_free_pct: float | None = None
+    if total is not None and total > 0.0 and used is not None:
+        free_mib = max(0.0, total - max(0.0, used))
+        raw_free_pct = (free_mib / total) * 100.0
+        free_pct = round(raw_free_pct, 2)
+
+    used_invalid = (mem_used_mib is not None) and (used is None)
+    util_invalid = (util is not None) and (u is None)
+    occupied = (
+        bool(has_procs)
+        or used_invalid
+        or (used is not None and used > float(busy_mem_mib))
+        or util_invalid
+        or (u is not None and u > float(busy_util))
+    )
+    if not occupied:
+        return {"status": "idle", "freeMiB": free_mib, "freePct": free_pct}
+
+    # Fail-closed: unknown/missing/invalid VRAM or util cannot be exempted
+    if free_mib is None or raw_free_pct is None or u is None:
+        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+
+    max_util_val = parse_finite_float(eff_policy.max_util)
+    if max_util_val is None or u > max_util_val:
+        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+
+    req_mib_val = parse_finite_float(eff_policy.free_mem_mib)
+    req_pct_val = parse_finite_float(eff_policy.free_mem_pct)
+    if (eff_policy.free_mem_mib is not None and req_mib_val is None) or (
+        eff_policy.free_mem_pct is not None and req_pct_val is None
+    ):
+        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+
+    req_mib = req_mib_val if (req_mib_val is not None and req_mib_val > 0.0) else 0.0
+    req_pct = req_pct_val if (req_pct_val is not None and req_pct_val > 0.0) else 0.0
+
+    if req_mib > 0.0 and req_pct > 0.0:
+        if total > req_mib:
+            passed = free_mib >= req_mib
+        else:
+            passed = raw_free_pct >= req_pct
+    elif req_mib > 0.0:
+        passed = free_mib >= req_mib
+    elif req_pct > 0.0:
+        passed = raw_free_pct >= req_pct
+    else:
+        passed = False
+
+    return {
+        "status": "light_occupied" if passed else "external",
+        "freeMiB": free_mib,
+        "freePct": free_pct,
+    }
+
+
+def parse_min_free_vram_gb(query: Mapping[str, Any] | None) -> float | None:
+    """Parse and validate `min_free_vram_gb` (or `minFreeVramGb`) in [0, 1024] GiB."""
+    if not isinstance(query, Mapping):
+        return None
+    raw = query.get("min_free_vram_gb")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = query.get("minFreeVramGb")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("min_free_vram_gb must be a finite number between 0 and 1024")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("min_free_vram_gb must be a finite number between 0 and 1024") from exc
+    if not math.isfinite(val) or val < 0.0 or val > 1024.0:
+        raise ValueError("min_free_vram_gb must be a finite number between 0 and 1024")
+    return val
+
+
+def evaluate_node_free_vram(
+    node: Mapping[str, Any] | None,
+    *,
+    min_free_mib: float = 0.0,
+    exclude_slurm_allocated: bool = False,
+    allocated_slurm_indices: set[int] | None = None,
+    drained_slurm_indices: set[int] | None = None,
+    exclude_heavy_external: bool = False,
+) -> dict[str, Any]:
+    """Evaluate real-time GPU free VRAM availability for a snapshot node.
+
+    Offline, standby, disconnected, or zero-telemetry nodes conservatively return
+    `telemetryAvailable=False`.
+    """
+    if not isinstance(node, Mapping):
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+        }
+    if str(node.get("status") or "").strip().lower() != "running":
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+        }
+    if node.get("noGpu"):
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+        }
+    channels = node.get("channels")
+    if isinstance(channels, Mapping):
+        gpu_ch = channels.get("gpu")
+        if isinstance(gpu_ch, Mapping):
+            gpu_state = str(gpu_ch.get("state") or "").strip().lower()
+            if gpu_state and gpu_state != "connected":
+                return {
+                    "telemetryAvailable": False,
+                    "usableGpus": 0,
+                    "matchingGpus": 0,
+                    "maxFreeVramMiB": None,
+                }
+    raw_gpus = node.get("gpus")
+    if not isinstance(raw_gpus, Sequence) or not raw_gpus:
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+        }
+    has_live_vram = False
+    for g in raw_gpus:
+        if not isinstance(g, Mapping):
+            continue
+        t_val = parse_finite_float(g.get("memTotalMiB"))
+        if t_val is not None and t_val > 0.0:
+            has_live_vram = True
+            break
+    if not has_live_vram:
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+        }
+
+    alloc_set = allocated_slurm_indices or set()
+    drain_set = drained_slurm_indices or set()
+    usable_free_mibs: list[int] = []
+    for g in raw_gpus:
+        if not isinstance(g, Mapping):
+            continue
+        if g.get("excluded") or g.get("drained"):
+            continue
+        total_val = parse_finite_float(g.get("memTotalMiB"))
+        if total_val is None or total_val <= 0.0:
+            continue
+        owner = g.get("owner") if isinstance(g.get("owner"), Mapping) else {}
+        owner_src = str(owner.get("source") or "").strip().lower()
+        if exclude_slurm_allocated and owner_src == "slurm":
+            continue
+        if exclude_heavy_external and owner_src == "external":
+            continue
+        if "slurmIndex" in g:
+            s_idx = g.get("slurmIndex")
+            if exclude_slurm_allocated and s_idx is None:
+                continue
+        else:
+            s_idx = g.get("index")
+        if s_idx is not None and not isinstance(s_idx, bool):
+            try:
+                s_idx_int = int(s_idx)
+            except (TypeError, ValueError):
+                s_idx_int = None
+            if s_idx_int is not None:
+                if exclude_slurm_allocated and s_idx_int in alloc_set:
+                    continue
+                if s_idx_int in drain_set:
+                    continue
+
+        free_val = parse_finite_float(g.get("memFreeMiB"))
+        if free_val is not None:
+            free_mib = max(0, int(round(free_val)))
+        else:
+            used_val = parse_finite_float(g.get("memUsedMiB"))
+            if used_val is None:
+                continue
+            free_mib = max(0, int(round(total_val - max(0.0, used_val))))
+        usable_free_mibs.append(free_mib)
+
+    if not usable_free_mibs:
+        return {
+            "telemetryAvailable": True,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": 0,
+        }
+
+    threshold = max(0.0, float(min_free_mib))
+    matching = sum(1 for m in usable_free_mibs if float(m) >= threshold)
+    return {
+        "telemetryAvailable": True,
+        "usableGpus": len(usable_free_mibs),
+        "matchingGpus": matching,
+        "maxFreeVramMiB": max(usable_free_mibs),
+    }

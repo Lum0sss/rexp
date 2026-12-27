@@ -130,7 +130,7 @@ export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, cl
           >
             <PluginSlot<NodeSlotProps> name="node-card-actions" ctx={ctx} props={{ node }} />
           </span>
-          {!offline && <IdleChip idle={agg.idle} total={agg.usable} faulty={agg.faulty} />}
+          {!offline && <IdleChip idle={agg.idle} light={agg.light} total={agg.usable} faulty={agg.faulty} />}
         </div>
       </header>
 
@@ -167,12 +167,27 @@ export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, cl
 }, sameNodeItemProps);
 
 /**
- * "2/8 空闲" — the answer to "can I start a job here?". Hollow green square mirrors the idle tank.
+ * "2/8 空闲" — the answer to "can I start a job here?". Hollow green square mirrors the idle GPU cell.
  * `total` counts usable cards only: a fault-masked GPU is never offered as capacity.
+ * `light` = light-occupied cards (external process within the availability threshold): still
+ * schedulable, so a node with no idle card but a light one says "1/8 轻占用", never "无空闲".
  */
-export function IdleChip({ idle, total, faulty = 0 }: { idle: number; total: number; faulty?: number }) {
+export function IdleChip({ idle, light = 0, total, faulty = 0 }: { idle: number; light?: number; total: number; faulty?: number }) {
   if (total === 0 && faulty === 0) return null;
   const maskNote = faulty > 0 ? `（另有 ${faulty} 张故障屏蔽，不计入）` : "";
+  const lightNote = light > 0 ? `；另有 ${light} 张轻占用（外部进程未超可用阈值，Slurm 仍可调度）` : "";
+  if (idle === 0 && light > 0) {
+    return (
+      <span
+        className="inline-flex items-center gap-1 whitespace-nowrap text-[11px]"
+        title={`没有完全空闲的 GPU；${light} 张轻占用：外部进程未超可用阈值，Slurm 仍可调度${maskNote}`}
+      >
+        <span aria-hidden="true" className="size-2 rounded-[2px] border border-dashed border-ink-3/70" />
+        <span className="font-semibold tabular-nums text-ink-2">{light}</span>
+        <span className="tabular-nums text-ink-3">/{total} 轻占用</span>
+      </span>
+    );
+  }
   if (idle === 0) {
     return (
       <span className="whitespace-nowrap text-[11px] text-ink-3" title={`所有可用 GPU 均被占用或已排除${maskNote}`}>
@@ -183,7 +198,7 @@ export function IdleChip({ idle, total, faulty = 0 }: { idle: number; total: num
   return (
     <span
       className="inline-flex items-center gap-1 whitespace-nowrap text-[11px]"
-      title={`无进程、低负载、显存几乎未用且未被排除的 GPU 数量${maskNote}`}
+      title={`无进程、低负载、显存几乎未用且未被排除的 GPU 数量${maskNote}${lightNote}`}
     >
       <span aria-hidden="true" className="size-2 rounded-[2px] border border-dashed border-ok/80 bg-ok/10" />
       <span className="font-semibold tabular-nums text-ok">{idle}</span>
