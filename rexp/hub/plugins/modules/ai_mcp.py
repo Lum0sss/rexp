@@ -2,9 +2,10 @@
 
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
-- 16 unified in-process MCP tools (including `slurm_job_logs` and `preemption_*`) with strict viewer/writer/admin
-  role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
-- `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` (zero private IPs)
+  (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
+- 17 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, and `zone_storage_info`) with strict
+  viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
+- `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
 """
 from __future__ import annotations
@@ -264,6 +265,36 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "zone_storage_info",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查看各 Zone 自动挂载共享目录路径、挂载健康状态与一级共享目录列表（只读）。",
+        "description": (
+            "Inspect configured and discovered Zone shared storage mount paths (default /mnt/zone-shared), "
+            "live mount health (mountpoint / ismount), 1-level read-only listing of models, datasets, "
+            "checkpoints, and shared data inside each Zone, and offline loading hints (HF_HUB_OFFLINE=1)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zone": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional zone identifier (e.g. 'zone-a'). Omit to inspect all zones.",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bypass TTL cache and re-probe live mount health and top-level directory listing.",
+                },
+            },
             "required": [],
             "additionalProperties": False,
         },
@@ -638,8 +669,13 @@ def _validate_tool_arguments(spec: dict[str, Any], arguments: dict[str, Any]) ->
     return None
 
 
-def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str) -> tuple[str, dict[str, Any]]:
-    """Render a sanitized `rexp-cluster` SKILL.md reflecting live cluster capabilities."""
+def _render_dynamic_skill_markdown(
+    caps: Mapping[str, Any],
+    *,
+    generated_at: str,
+    zone_storage: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Render a sanitized `rexp-cluster` SKILL.md reflecting live cluster capabilities & Zone shared storage."""
     partitions = list(caps.get("partitions") or [])
     gpu_types = list(caps.get("gpuTypes") or [])
     features_obj = caps.get("features") if isinstance(caps.get("features"), Mapping) else {}
@@ -648,6 +684,8 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
     vram_feats = list(features_obj.get("vram") or [])
     zones = list(features_obj.get("zones") or [])
     nodes = list(caps.get("nodes") or [])
+    zone_storage_list = list((zone_storage or {}).get("zones") or [])
+    default_zone_mount = str((zone_storage or {}).get("defaultMountPath") or "/mnt/zone-shared")
 
     agg_avail_types: dict[str, int] = {}
     total_gpus = 0
@@ -743,9 +781,45 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
         "- Use `preemption_submit_borrow(name, command, ...)` for single-GPU workloads that can transparently pause via `cuda-checkpoint` when a Slurm Owner invokes CUDA (strictly event-driven return, never proactive eviction).",
         "- Use `preemption_cancel_borrow(borrow_id, confirm=True)` to safely terminate a borrow job with NVIDIA `#53` suspend-before-kill protection.",
         "",
+        "## Zone Shared Storage & Offline Model Loading (`HF_HUB_OFFLINE=1`)",
+        "",
+        f"- Each compute Zone auto-mounts a shared storage directory (default `{default_zone_mount}`, holding models, datasets, checkpoints, and general shared data). Before submitting jobs, call `zone_storage_info(zone?)` to check live mount health and top-level contents in your target Zone.",
+        "- **Always prefer offline loading inside compute jobs**: pass `extra_env: {\"HF_HUB_OFFLINE\": \"1\", \"TRANSFORMERS_OFFLINE\": \"1\"}` and load weights/datasets directly from the Zone's shared mount path (`REXP_ZONE_SHARED_DIR`) instead of downloading from Hugging Face Hub at runtime.",
+        "",
+    ])
+
+    if zone_storage_list:
+        lines.extend([
+            "| Zone | Shared Mount Path | Mount Health | Top-Level Contents (1-level) |",
+            "|---|---|---|---|",
+        ])
+        for zs in zone_storage_list:
+            z_id = str(zs.get("zone") or "-")
+            z_path = str(zs.get("mountPath") or default_zone_mount)
+            z_health = str(zs.get("health") or "unmounted")
+            z_entries = list(zs.get("entries") or [])
+            if z_entries:
+                shown = [
+                    f"`{e.get('name', '')}{'/' if e.get('kind') == 'dir' else ''}`"
+                    for e in z_entries[:15]
+                    if e.get("name")
+                ]
+                extra = int(zs.get("entryCount") or len(z_entries)) - len(shown)
+                content_str = ", ".join(shown) + (f" (+{extra} more)" if extra > 0 else "")
+            else:
+                content_str = "_empty or not mounted_"
+            lines.append(f"| `{z_id}` | `{z_path}` | `{z_health}` | {content_str} |")
+        lines.append("")
+    else:
+        lines.extend([
+            f"- Default shared mount path: `{default_zone_mount}` (call `zone_storage_info` for live status).",
+            "",
+        ])
+
+    lines.extend([
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
-        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`",
+        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`",
         "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required)",
         "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`",
         "",
@@ -764,12 +838,258 @@ def _render_dynamic_skill_markdown(caps: Mapping[str, Any], *, generated_at: str
             "vram": vram_feats,
             "zones": zones,
         },
+        "zoneStorage": [
+            {
+                "zone": str(zs.get("zone") or ""),
+                "mountPath": str(zs.get("mountPath") or default_zone_mount),
+                "health": str(zs.get("health") or "unmounted"),
+                "mounted": bool(zs.get("mounted")),
+                "entryCount": int(zs.get("entryCount") or 0),
+                "hfOffline": bool(zs.get("hfOffline", True)),
+            }
+            for zs in zone_storage_list
+        ],
         "nodeCount": len(nodes),
         "totalGpus": total_gpus,
         "availableGpus": avail_gpus,
         "toolsCount": len(MCP_TOOL_SPECS),
     }
     return markdown, summary
+
+
+def execute_mcp_tool(
+    router: Any,
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+    user: Any,
+    *,
+    validate_args: bool = False,
+) -> dict[str, Any]:
+    """Execute one unified Open Micro-Kernel MCP tool against `router` with strict RBAC & guardrails."""
+    spec = _TOOLS_BY_NAME.get(tool_name)
+    if spec is None:
+        return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
+
+    args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+    if validate_args:
+        validation_err = _validate_tool_arguments(spec, args_dict)
+        if validation_err is not None:
+            return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": validation_err}, is_error=True)
+
+    if user is None:
+        return _tool_result({"ok": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, is_error=True)
+
+    role = getattr(user, "role", "viewer")
+    access = spec["access"]
+    if access == "write" and role == "viewer":
+        return _tool_result(
+            {"ok": False, "code": "FORBIDDEN", "error": f"Write access denied for viewer role on tool '{tool_name}'"},
+            is_error=True,
+        )
+    if access == "admin" and role != "admin":
+        return _tool_result(
+            {"ok": False, "code": "FORBIDDEN", "error": f"Admin role required for tool '{tool_name}'"},
+            is_error=True,
+        )
+
+    def _dispatch_internal(
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, str] | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> Any:
+        handled, payload = router.dispatch(
+            method,
+            path,
+            query=query,
+            body=dict(body) if body is not None else {},
+            headers={},
+            user=user,
+        )
+        if not handled:
+            raise RouteError(503, f"Internal module route unavailable: {method} {path}", code="MODULE_UNAVAILABLE")
+        return payload
+
+    try:
+        if tool_name == "monitor_snapshot":
+            query: dict[str, str] | None = None
+            if args_dict.get("min_free_vram_gb") is not None:
+                query = {"min_free_vram_gb": str(args_dict["min_free_vram_gb"])}
+            data = _dispatch_internal("GET", "/api/plugins/monitor/snapshot", query=query)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "node_health_check":
+            node_id = str(args_dict["node_id"]).strip()
+            if not _SAFE_NODE_ID_RE.fullmatch(node_id):
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_NODE_ID", "error": f"Invalid node_id: {node_id!r}"},
+                    is_error=True,
+                )
+            data = _dispatch_internal("POST", f"/api/plugins/health/check/{node_id}", body={})
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_capabilities":
+            query = None
+            if args_dict.get("min_free_vram_gb") is not None:
+                query = {"min_free_vram_gb": str(args_dict["min_free_vram_gb"])}
+            data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", query=query)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_jobs":
+            data = _dispatch_internal("GET", "/api/plugins/jobs/list")
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_history":
+            raw_limit = args_dict.get("limit")
+            limit = int(raw_limit) if raw_limit is not None else 50
+            data = _dispatch_internal(
+                "GET",
+                "/api/plugins/jobs/history",
+                query={"limit": str(limit)},
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_job_logs":
+            job_id = validate_job_id(args_dict["job_id"])
+            raw_lines = args_dict.get("lines")
+            lines = int(raw_lines) if raw_lines is not None else 200
+            stream = str(args_dict.get("stream") or "stdout").strip().lower()
+            data = _dispatch_internal(
+                "GET",
+                f"/api/plugins/jobs/{job_id}/logs",
+                query={"lines": str(lines), "stream": stream},
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "cloud_instances":
+            data = _dispatch_internal("GET", "/api/plugins/cloud/instances")
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "cloud_wallet":
+            provider = str(args_dict["provider"]).strip().lower()
+            if provider not in _ALLOWED_CLOUD_PROVIDERS:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PROVIDER", "error": f"Unsupported cloud provider: {provider!r}"},
+                    is_error=True,
+                )
+            data = _dispatch_internal("GET", f"/api/plugins/cloud/{provider}/wallet")
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "zone_storage_info":
+            q: dict[str, str] = {}
+            if args_dict.get("zone") is not None and str(args_dict["zone"]).strip() != "":
+                q["zone"] = str(args_dict["zone"]).strip()
+            if args_dict.get("refresh") is True:
+                q["refresh"] = "1"
+            data = _dispatch_internal("GET", "/api/plugins/zones/storage", query=q or None)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_submit_job":
+            job_kind = str(args_dict.get("job_kind") or "command").strip()
+            path = "/api/plugins/jobs/interactive" if job_kind == "interactive" else "/api/plugins/jobs/submit"
+            data = _dispatch_internal("POST", path, body=args_dict)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_cancel_job":
+            job_id = validate_job_id(args_dict["job_id"])
+            if args_dict.get("confirm") is not True:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": (
+                            f"Refused to cancel Slurm job {job_id} without confirm=true. "
+                            "Ask the user for explicit confirmation first."
+                        ),
+                    },
+                    is_error=True,
+                )
+            data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/cancel", body={})
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_report_job":
+            job_id = validate_job_id(args_dict["job_id"])
+            payload = {k: v for k, v in args_dict.items() if k != "job_id" and v is not None}
+            data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/report", body=payload)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_drain_gpu":
+            node = validate_slurm_ident(args_dict["node"], label="node")
+            gpu_index = validate_gpu_index(int(args_dict["gpu_index"]))
+            body = {
+                "reason": args_dict.get("reason") or "operator_excluded",
+                "kind": args_dict.get("kind") or "manual",
+                "indexSpace": args_dict.get("index_space") or "physical",
+            }
+            data = _dispatch_internal(
+                "POST",
+                f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/drain",
+                body=body,
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_resume_gpu":
+            node = validate_slurm_ident(args_dict["node"], label="node")
+            gpu_index = validate_gpu_index(int(args_dict["gpu_index"]))
+            body = {
+                "force": bool(args_dict.get("force", False)),
+                "indexSpace": args_dict.get("index_space") or "physical",
+            }
+            data = _dispatch_internal(
+                "POST",
+                f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/resume",
+                body=body,
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "preemption_status":
+            data = _dispatch_internal("GET", "/api/preemption/status")
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "preemption_submit_borrow":
+            body = {
+                "name": args_dict["name"],
+                "command": args_dict["command"],
+                "node": args_dict.get("node"),
+                "gpuIndex": args_dict.get("gpu_index"),
+                "workdir": args_dict.get("workdir"),
+                "autoRequeue": args_dict.get("auto_requeue", True),
+                "env": args_dict.get("env") or {},
+            }
+            data = _dispatch_internal("POST", "/api/preemption/borrow", body=body)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "preemption_cancel_borrow":
+            if args_dict.get("confirm") is not True:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": "Refusing to cancel borrow job without explicit confirm=true",
+                    },
+                    is_error=True,
+                )
+            bid = str(args_dict["borrow_id"]).strip()
+            if not bid or "/" in bid or ".." in bid:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_BORROW_ID", "error": f"Invalid borrow_id: {bid!r}"},
+                    is_error=True,
+                )
+            body = {"node": args_dict["node"]} if args_dict.get("node") else {}
+            data = _dispatch_internal("POST", f"/api/preemption/borrow/{bid}/cancel", body=body)
+            return _tool_result(data, is_error=False)
+
+        return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
+    except RouteError as exc:
+        return _tool_result(
+            {"ok": False, "code": exc.code, "error": exc.message, "status": exc.status},
+            is_error=True,
+        )
+    except (ValueError, KeyError) as exc:
+        return _tool_result({"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc)}, is_error=True)
+    except Exception as exc:
+        return _tool_result({"ok": False, "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
 
 
 class AiMcpModulePlugin:
@@ -847,197 +1167,7 @@ class AiMcpModulePlugin:
             return payload
 
         def _execute_tool(tool_name: str, arguments: dict[str, Any], user: Any) -> dict[str, Any]:
-            spec = _TOOLS_BY_NAME[tool_name]
-            if user is None:
-                return _tool_result({"ok": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, is_error=True)
-
-            role = getattr(user, "role", "viewer")
-            access = spec["access"]
-            if access == "write" and role == "viewer":
-                return _tool_result(
-                    {"ok": False, "code": "FORBIDDEN", "error": f"Write access denied for viewer role on tool '{tool_name}'"},
-                    is_error=True,
-                )
-            if access == "admin" and role != "admin":
-                return _tool_result(
-                    {"ok": False, "code": "FORBIDDEN", "error": f"Admin role required for tool '{tool_name}'"},
-                    is_error=True,
-                )
-
-            try:
-                if tool_name == "monitor_snapshot":
-                    query: dict[str, str] | None = None
-                    if arguments.get("min_free_vram_gb") is not None:
-                        query = {"min_free_vram_gb": str(arguments["min_free_vram_gb"])}
-                    data = _dispatch_internal("GET", "/api/plugins/monitor/snapshot", user=user, query=query)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "node_health_check":
-                    node_id = str(arguments["node_id"]).strip()
-                    if not _SAFE_NODE_ID_RE.fullmatch(node_id):
-                        return _tool_result(
-                            {"ok": False, "code": "INVALID_NODE_ID", "error": f"Invalid node_id: {node_id!r}"},
-                            is_error=True,
-                        )
-                    data = _dispatch_internal("POST", f"/api/plugins/health/check/{node_id}", user=user, body={})
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_capabilities":
-                    query = None
-                    if arguments.get("min_free_vram_gb") is not None:
-                        query = {"min_free_vram_gb": str(arguments["min_free_vram_gb"])}
-                    data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", user=user, query=query)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_jobs":
-                    data = _dispatch_internal("GET", "/api/plugins/jobs/list", user=user)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_history":
-                    raw_limit = arguments.get("limit")
-                    limit = int(raw_limit) if raw_limit is not None else 50
-                    data = _dispatch_internal(
-                        "GET",
-                        "/api/plugins/jobs/history",
-                        user=user,
-                        query={"limit": str(limit)},
-                    )
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_job_logs":
-                    job_id = validate_job_id(arguments["job_id"])
-                    raw_lines = arguments.get("lines")
-                    lines = int(raw_lines) if raw_lines is not None else 200
-                    stream = str(arguments.get("stream") or "stdout").strip().lower()
-                    data = _dispatch_internal(
-                        "GET",
-                        f"/api/plugins/jobs/{job_id}/logs",
-                        user=user,
-                        query={"lines": str(lines), "stream": stream},
-                    )
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "cloud_instances":
-                    data = _dispatch_internal("GET", "/api/plugins/cloud/instances", user=user)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "cloud_wallet":
-                    provider = str(arguments["provider"]).strip().lower()
-                    if provider not in _ALLOWED_CLOUD_PROVIDERS:
-                        return _tool_result(
-                            {"ok": False, "code": "INVALID_PROVIDER", "error": f"Unsupported cloud provider: {provider!r}"},
-                            is_error=True,
-                        )
-                    data = _dispatch_internal("GET", f"/api/plugins/cloud/{provider}/wallet", user=user)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_submit_job":
-                    job_kind = str(arguments.get("job_kind") or "command").strip()
-                    path = "/api/plugins/jobs/interactive" if job_kind == "interactive" else "/api/plugins/jobs/submit"
-                    data = _dispatch_internal("POST", path, user=user, body=arguments)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_cancel_job":
-                    job_id = validate_job_id(arguments["job_id"])
-                    if arguments.get("confirm") is not True:
-                        return _tool_result(
-                            {
-                                "ok": False,
-                                "code": "CONFIRMATION_REQUIRED",
-                                "error": (
-                                    f"Refused to cancel Slurm job {job_id} without confirm=true. "
-                                    "Ask the user for explicit confirmation first."
-                                ),
-                            },
-                            is_error=True,
-                        )
-                    data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/cancel", user=user, body={})
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_report_job":
-                    job_id = validate_job_id(arguments["job_id"])
-                    payload = {k: v for k, v in arguments.items() if k != "job_id" and v is not None}
-                    data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/report", user=user, body=payload)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_drain_gpu":
-                    node = validate_slurm_ident(arguments["node"], label="node")
-                    gpu_index = validate_gpu_index(int(arguments["gpu_index"]))
-                    body = {
-                        "reason": arguments.get("reason") or "operator_excluded",
-                        "kind": arguments.get("kind") or "manual",
-                        "indexSpace": arguments.get("index_space") or "physical",
-                    }
-                    data = _dispatch_internal(
-                        "POST",
-                        f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/drain",
-                        user=user,
-                        body=body,
-                    )
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "slurm_resume_gpu":
-                    node = validate_slurm_ident(arguments["node"], label="node")
-                    gpu_index = validate_gpu_index(int(arguments["gpu_index"]))
-                    body = {
-                        "force": bool(arguments.get("force", False)),
-                        "indexSpace": arguments.get("index_space") or "physical",
-                    }
-                    data = _dispatch_internal(
-                        "POST",
-                        f"/api/plugins/jobs/nodes/{node}/gpus/{gpu_index}/resume",
-                        user=user,
-                        body=body,
-                    )
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "preemption_status":
-                    data = _dispatch_internal("GET", "/api/preemption/status", user=user)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "preemption_submit_borrow":
-                    body = {
-                        "name": arguments["name"],
-                        "command": arguments["command"],
-                        "node": arguments.get("node"),
-                        "gpuIndex": arguments.get("gpu_index"),
-                        "workdir": arguments.get("workdir"),
-                        "autoRequeue": arguments.get("auto_requeue", True),
-                        "env": arguments.get("env") or {},
-                    }
-                    data = _dispatch_internal("POST", "/api/preemption/borrow", user=user, body=body)
-                    return _tool_result(data, is_error=False)
-
-                if tool_name == "preemption_cancel_borrow":
-                    if arguments.get("confirm") is not True:
-                        return _tool_result(
-                            {
-                                "ok": False,
-                                "code": "CONFIRMATION_REQUIRED",
-                                "error": "Refusing to cancel borrow job without explicit confirm=true",
-                            },
-                            is_error=True,
-                        )
-                    bid = str(arguments["borrow_id"]).strip()
-                    if not bid or "/" in bid or ".." in bid:
-                        return _tool_result(
-                            {"ok": False, "code": "INVALID_BORROW_ID", "error": f"Invalid borrow_id: {bid!r}"},
-                            is_error=True,
-                        )
-                    body = {"node": arguments["node"]} if arguments.get("node") else {}
-                    data = _dispatch_internal("POST", f"/api/preemption/borrow/{bid}/cancel", user=user, body=body)
-                    return _tool_result(data, is_error=False)
-
-                return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
-            except RouteError as exc:
-                return _tool_result(
-                    {"ok": False, "code": exc.code, "error": exc.message, "status": exc.status},
-                    is_error=True,
-                )
-            except (ValueError, KeyError) as exc:
-                return _tool_result({"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc)}, is_error=True)
-            except Exception as exc:
-                return _tool_result({"ok": False, "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
+            return execute_mcp_tool(router, tool_name, arguments, user, validate_args=False)
 
         def _handle_single_rpc(
             msg: Any,
@@ -1254,8 +1384,16 @@ class AiMcpModulePlugin:
                     "features": {"all": [], "precision": [], "interconnect": [], "vram": [], "zones": []},
                     "nodes": [],
                 }
+            try:
+                zone_storage = _dispatch_internal("GET", "/api/plugins/zones/storage", user=req.get("user"))
+            except Exception:
+                zone_storage = None
             generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            markdown, summary = _render_dynamic_skill_markdown(caps, generated_at=generated_at)
+            markdown, summary = _render_dynamic_skill_markdown(
+                caps,
+                generated_at=generated_at,
+                zone_storage=zone_storage,
+            )
 
             fmt = str(req["query"].get("format") or "").strip().lower()
             accept = str(req["headers"].get("accept") or "").lower()

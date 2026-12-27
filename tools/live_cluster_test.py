@@ -476,7 +476,7 @@ class LiveClusterRunner:
             if st != 400 or data.get("error", {}).get("code") != -32600:
                 raise BlackBoxFailure(f"MCP id:null expected 400/-32600, got {st} {data!r}")
 
-            # 5) Trailing slash `/mcp/` -> tools/list with 16 tools + annotations
+            # 5) Trailing slash `/mcp/` -> tools/list with 17 tools + annotations
             st, _, data, _ = _json_req(
                 conn,
                 "POST",
@@ -488,8 +488,15 @@ class LiveClusterRunner:
                 raise BlackBoxFailure(f"POST /mcp/ tools/list returned {st}: {data!r}")
             tools = data.get("result", {}).get("tools") or []
             tool_names = {t["name"] for t in tools}
-            if len(tools) != 16 or "slurm_job_logs" not in tool_names or "preemption_status" not in tool_names:
-                raise BlackBoxFailure(f"Expected 16 MCP tools including slurm_job_logs and preemption_status, got {len(tools)}: {sorted(tool_names)}")
+            if (
+                len(tools) != 17
+                or "slurm_job_logs" not in tool_names
+                or "preemption_status" not in tool_names
+                or "zone_storage_info" not in tool_names
+            ):
+                raise BlackBoxFailure(
+                    f"Expected 17 MCP tools including slurm_job_logs, preemption_status, and zone_storage_info, got {len(tools)}: {sorted(tool_names)}"
+                )
             if not all(isinstance(t.get("annotations"), dict) for t in tools):
                 raise BlackBoxFailure("Every MCP tool must include annotations")
 
@@ -782,7 +789,7 @@ class LiveClusterRunner:
                 body={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                 base_headers=self.base_headers,
             )
-            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 16:
+            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 17:
                 raise BlackBoxFailure(f"TLS POST /mcp tools/list failed: {st} {data!r}")
         finally:
             conn.close()

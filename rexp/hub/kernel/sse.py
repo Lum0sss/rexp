@@ -13,7 +13,7 @@ import json
 import math
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.store import TelemetryStore
@@ -52,11 +52,26 @@ def format_sse_ping(ts_ms: int | None = None) -> bytes:
 class SseClient:
     """Thread-safe bounded outbound frame queue backed by deque(maxlen) + Condition."""
 
-    def __init__(self, hub: "SseHub", max_queue: int = 64) -> None:
+    def __init__(
+        self,
+        hub: "SseHub",
+        max_queue: int = 64,
+        *,
+        on_notify: Callable[[], None] | None = None,
+    ) -> None:
         self._hub = hub
         self._cond = threading.Condition()
         self._deque: deque[bytes] = deque(maxlen=max(1, int(max_queue)))
         self._closed = False
+        self._on_notify = on_notify
+
+    def _fire_notify(self) -> None:
+        cb = self._on_notify
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def push(self, frame: bytes) -> bool:
         with self._cond:
@@ -64,7 +79,8 @@ class SseClient:
                 return False
             self._deque.append(frame)
             self._cond.notify()
-            return True
+        self._fire_notify()
+        return True
 
     def close(self) -> None:
         with self._cond:
@@ -72,6 +88,16 @@ class SseClient:
                 return
             self._closed = True
             self._cond.notify_all()
+        self._fire_notify()
+
+    def pop_frame_nowait(self) -> tuple[bool, bytes | None]:
+        """Non-blocking pop for event-loop driven async SSE bridges (0 worker threads while idle)."""
+        with self._cond:
+            if self._deque:
+                return True, self._deque.popleft()
+            if self._closed:
+                return False, None
+            return True, None
 
     def get_frame(self, timeout: float = 0.25) -> tuple[bool, bytes | None]:
         """Wait up to `timeout` seconds for the next frame.
@@ -178,8 +204,8 @@ class SseHub:
                 self._syncing = False
             raise
 
-    def subscribe(self) -> SseClient:
-        client = SseClient(self)
+    def subscribe(self, *, on_notify: Callable[[], None] | None = None) -> SseClient:
+        client = SseClient(self, on_notify=on_notify)
         with self._lock:
             if self._closed:
                 client.close()

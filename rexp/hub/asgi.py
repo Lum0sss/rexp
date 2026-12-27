@@ -1,0 +1,1103 @@
+"""FastAPI + Uvicorn + Official FastMCP Streamable HTTP ASGI adapter for REXP Hub.
+
+Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
+- Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 17 unified micro-kernel tools
+  with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
+- Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
+  `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
+- Streams real-time Server-Sent Events on both `/events` and `/api/stream`, keeping live
+  viewer count synchronized with `OnDemandController` (zero-viewer standby).
+- Serves the built `web/dist` static SPA with path-traversal protection and immutable asset caching.
+
+`rexp.hub.http_api.make_hub_server` (`HubHTTPServer`) remains 100% backward-compatible.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+import json
+import logging
+from pathlib import Path, PureWindowsPath
+import time
+from typing import Any, AsyncIterator, Mapping, Optional
+from urllib.parse import parse_qs, unquote
+
+import anyio
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import StreamingResponse
+from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import StrictBool
+from starlette.routing import Route
+from starlette.types import Receive, Scope, Send
+
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+except ImportError:  # pragma: no cover - defensive fallback for older mcp builds
+    TransportSecuritySettings = None  # type: ignore[assignment]
+
+from rexp.hub.http_api import (
+    _FALLBACK_HTML,
+    _MAX_SUBMIT_BODY_BYTES,
+    _SAFE_HTTP_METHODS,
+    _SECRET_TRACE_RE,
+    _SINGLETON_SECURITY_HEADERS,
+    _WIN_DRIVE_RE,
+    HubApi,
+    _collect_allowed_hosts,
+    _content_type_for,
+    _is_host_allowed,
+    _normalize_bind_host,
+    _origin_matches_host,
+    _parse_host_header,
+    _reject_json_constant,
+    _warn_if_insecure_exposure,
+    resolve_web_root,
+)
+from rexp.hub.kernel.app import HubKernel, create_hub_kernel
+from rexp.hub.kernel.contracts import AuthContext, err_envelope
+from rexp.hub.kernel.host import HttpResponse, RouteError
+from rexp.hub.kernel.sse import format_sse_ping
+from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
+from rexp.hub.plugins.modules.ai_mcp import (
+    MCP_SERVER_NAME,
+    MCP_TOOL_SPECS,
+    execute_mcp_tool,
+)
+from rexp.hub.service import HubError, HubService
+from rexp.hub.store import HubStore
+from rexp.version import __version__
+
+_LOG = logging.getLogger("rexp.hub.asgi")
+_SINGLETON_LOWER = frozenset(h.lower() for h in _SINGLETON_SECURITY_HEADERS)
+_SPECS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
+_MAX_JSON_BODY_BYTES = 1024 * 1024
+
+
+def _annotations_for(tool_name: str) -> ToolAnnotations:
+    spec = _SPECS_BY_NAME.get(tool_name) or {}
+    raw = spec.get("annotations") or {}
+    return ToolAnnotations(
+        readOnlyHint=raw.get("readOnlyHint"),
+        destructiveHint=raw.get("destructiveHint"),
+        idempotentHint=raw.get("idempotentHint"),
+        openWorldHint=raw.get("openWorldHint"),
+    )
+
+
+def _description_for(tool_name: str) -> str:
+    spec = _SPECS_BY_NAME.get(tool_name) or {}
+    return str(spec.get("description") or "")
+
+
+def _to_call_tool_result(raw_result: Mapping[str, Any]) -> CallToolResult:
+    content = raw_result.get("content") or []
+    text = ""
+    if content and isinstance(content[0], Mapping):
+        text = str(content[0].get("text") or "")
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        isError=bool(raw_result.get("isError")),
+    )
+
+
+def build_kernel_fastmcp(
+    hub_kernel: HubKernel,
+    *,
+    auth_context_var: ContextVar[AuthContext | None],
+) -> FastMCP:
+    """Create an official `FastMCP` instance wired directly to `hub_kernel` (stateless Streamable HTTP)."""
+    fastmcp_kwargs: dict[str, Any] = {
+        "stateless_http": True,
+        "json_response": True,
+        "streamable_http_path": "/mcp",
+    }
+    if TransportSecuritySettings is not None:
+        fastmcp_kwargs["transport_security"] = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    fastmcp = FastMCP(MCP_SERVER_NAME, **fastmcp_kwargs)
+
+    async def _invoke(tool_name: str, args: Mapping[str, Any]) -> CallToolResult:
+        user = auth_context_var.get()
+        clean_args = {k: v for k, v in args.items() if v is not None}
+        raw = await anyio.to_thread.run_sync(
+            lambda: execute_mcp_tool(
+                hub_kernel.router,
+                tool_name,
+                clean_args,
+                user,
+                validate_args=True,
+            )
+        )
+        return _to_call_tool_result(raw)
+
+    # ---------------- Read-only tools (viewer+) ----------------
+
+    @fastmcp.tool(
+        name="monitor_snapshot",
+        description=_description_for("monitor_snapshot"),
+        annotations=_annotations_for("monitor_snapshot"),
+    )
+    async def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> CallToolResult:
+        return await _invoke("monitor_snapshot", {"min_free_vram_gb": min_free_vram_gb})
+
+    @fastmcp.tool(
+        name="node_health_check",
+        description=_description_for("node_health_check"),
+        annotations=_annotations_for("node_health_check"),
+    )
+    async def node_health_check(node_id: str) -> CallToolResult:
+        return await _invoke("node_health_check", {"node_id": node_id})
+
+    @fastmcp.tool(
+        name="slurm_capabilities",
+        description=_description_for("slurm_capabilities"),
+        annotations=_annotations_for("slurm_capabilities"),
+    )
+    async def slurm_capabilities(min_free_vram_gb: Optional[float] = None) -> CallToolResult:
+        return await _invoke("slurm_capabilities", {"min_free_vram_gb": min_free_vram_gb})
+
+    @fastmcp.tool(
+        name="slurm_jobs",
+        description=_description_for("slurm_jobs"),
+        annotations=_annotations_for("slurm_jobs"),
+    )
+    async def slurm_jobs() -> CallToolResult:
+        return await _invoke("slurm_jobs", {})
+
+    @fastmcp.tool(
+        name="slurm_history",
+        description=_description_for("slurm_history"),
+        annotations=_annotations_for("slurm_history"),
+    )
+    async def slurm_history(limit: Optional[int] = 50) -> CallToolResult:
+        return await _invoke("slurm_history", {"limit": limit})
+
+    @fastmcp.tool(
+        name="slurm_job_logs",
+        description=_description_for("slurm_job_logs"),
+        annotations=_annotations_for("slurm_job_logs"),
+    )
+    async def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> CallToolResult:
+        return await _invoke("slurm_job_logs", {"job_id": job_id, "lines": lines, "stream": stream})
+
+    @fastmcp.tool(
+        name="cloud_instances",
+        description=_description_for("cloud_instances"),
+        annotations=_annotations_for("cloud_instances"),
+    )
+    async def cloud_instances() -> CallToolResult:
+        return await _invoke("cloud_instances", {})
+
+    @fastmcp.tool(
+        name="cloud_wallet",
+        description=_description_for("cloud_wallet"),
+        annotations=_annotations_for("cloud_wallet"),
+    )
+    async def cloud_wallet(provider: str) -> CallToolResult:
+        return await _invoke("cloud_wallet", {"provider": provider})
+
+    @fastmcp.tool(
+        name="preemption_status",
+        description=_description_for("preemption_status"),
+        annotations=_annotations_for("preemption_status"),
+    )
+    async def preemption_status() -> CallToolResult:
+        return await _invoke("preemption_status", {})
+
+    @fastmcp.tool(
+        name="zone_storage_info",
+        description=_description_for("zone_storage_info"),
+        annotations=_annotations_for("zone_storage_info"),
+    )
+    async def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False) -> CallToolResult:
+        return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh})
+
+    # ---------------- Write tools (non-viewer) ----------------
+
+    @fastmcp.tool(
+        name="slurm_submit_job",
+        description=_description_for("slurm_submit_job"),
+        annotations=_annotations_for("slurm_submit_job"),
+    )
+    async def slurm_submit_job(
+        name: str,
+        command: Optional[str] = None,
+        job_kind: str = "command",
+        partition: Optional[str] = None,
+        nodelist: Optional[list[str]] = None,
+        exclude_nodes: Optional[list[str]] = None,
+        gpu_type: Optional[str] = None,
+        gpu_count: int = 0,
+        features: Optional[list[str]] = None,
+        exclude_features: Optional[list[str]] = None,
+        cpus: int = 2,
+        mem_mb: int = 4096,
+        time_limit: Optional[str] = None,
+        enforce_nvlink: StrictBool = False,
+        workdir: Optional[str] = None,
+        signal_before_end: Optional[str] = None,
+        extra_env: Optional[dict[str, str]] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_submit_job",
+            {
+                "name": name,
+                "command": command,
+                "job_kind": job_kind,
+                "partition": partition,
+                "nodelist": nodelist,
+                "exclude_nodes": exclude_nodes,
+                "gpu_type": gpu_type,
+                "gpu_count": gpu_count,
+                "features": features,
+                "exclude_features": exclude_features,
+                "cpus": cpus,
+                "mem_mb": mem_mb,
+                "time_limit": time_limit,
+                "enforce_nvlink": enforce_nvlink,
+                "workdir": workdir,
+                "signal_before_end": signal_before_end,
+                "extra_env": extra_env,
+            },
+        )
+
+    @fastmcp.tool(
+        name="slurm_cancel_job",
+        description=_description_for("slurm_cancel_job"),
+        annotations=_annotations_for("slurm_cancel_job"),
+    )
+    async def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> CallToolResult:
+        return await _invoke("slurm_cancel_job", {"job_id": job_id, "confirm": confirm})
+
+    @fastmcp.tool(
+        name="slurm_report_job",
+        description=_description_for("slurm_report_job"),
+        annotations=_annotations_for("slurm_report_job"),
+    )
+    async def slurm_report_job(
+        job_id: str,
+        progress: Optional[float] = None,
+        stage: Optional[str] = None,
+        message: Optional[str] = None,
+        metrics: Optional[dict[str, Any]] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_report_job",
+            {
+                "job_id": job_id,
+                "progress": progress,
+                "stage": stage,
+                "message": message,
+                "metrics": metrics,
+            },
+        )
+
+    @fastmcp.tool(
+        name="preemption_submit_borrow",
+        description=_description_for("preemption_submit_borrow"),
+        annotations=_annotations_for("preemption_submit_borrow"),
+    )
+    async def preemption_submit_borrow(
+        name: str,
+        command: str,
+        node: Optional[str] = None,
+        gpu_index: Optional[int] = None,
+        workdir: Optional[str] = None,
+        auto_requeue: StrictBool = True,
+        env: Optional[dict[str, str]] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "preemption_submit_borrow",
+            {
+                "name": name,
+                "command": command,
+                "node": node,
+                "gpu_index": gpu_index,
+                "workdir": workdir,
+                "auto_requeue": auto_requeue,
+                "env": env,
+            },
+        )
+
+    @fastmcp.tool(
+        name="preemption_cancel_borrow",
+        description=_description_for("preemption_cancel_borrow"),
+        annotations=_annotations_for("preemption_cancel_borrow"),
+    )
+    async def preemption_cancel_borrow(
+        borrow_id: str,
+        node: Optional[str] = None,
+        confirm: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "preemption_cancel_borrow",
+            {"borrow_id": borrow_id, "node": node, "confirm": confirm},
+        )
+
+    # ---------------- Admin tools (admin only) ----------------
+
+    @fastmcp.tool(
+        name="slurm_drain_gpu",
+        description=_description_for("slurm_drain_gpu"),
+        annotations=_annotations_for("slurm_drain_gpu"),
+    )
+    async def slurm_drain_gpu(
+        node: str,
+        gpu_index: int,
+        reason: str = "operator_excluded",
+        kind: str = "manual",
+        index_space: str = "physical",
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_drain_gpu",
+            {
+                "node": node,
+                "gpu_index": gpu_index,
+                "reason": reason,
+                "kind": kind,
+                "index_space": index_space,
+            },
+        )
+
+    @fastmcp.tool(
+        name="slurm_resume_gpu",
+        description=_description_for("slurm_resume_gpu"),
+        annotations=_annotations_for("slurm_resume_gpu"),
+    )
+    async def slurm_resume_gpu(
+        node: str,
+        gpu_index: int,
+        force: StrictBool = False,
+        index_space: str = "physical",
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_resume_gpu",
+            {
+                "node": node,
+                "gpu_index": gpu_index,
+                "force": force,
+                "index_space": index_space,
+            },
+        )
+
+    return fastmcp
+
+
+def _headers_from_scope(scope: Scope) -> tuple[dict[str, str], Counter[str]]:
+    raw_headers = scope.get("headers") or []
+    counts: Counter[str] = Counter()
+    hdrs: dict[str, str] = {}
+    for k_b, v_b in raw_headers:
+        k = k_b.decode("latin-1").lower()
+        v = v_b.decode("latin-1")
+        counts[k] += 1
+        if k not in hdrs:
+            hdrs[k] = v
+    return hdrs, counts
+
+
+def _remote_addr_from_scope(scope: Scope) -> str | None:
+    client = scope.get("client")
+    if isinstance(client, (tuple, list)) and client:
+        return str(client[0])
+    return None
+
+
+def _json_resp(status: int, payload: Any, *, headers: Mapping[str, str] | None = None) -> Response:
+    try:
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        _LOG.exception("Failed to serialize JSON response (status=%s): %s", status, exc)
+        status = 500
+        body = b'{"ok":false,"error":"Hub internal serialization error"}'
+    resp_headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if headers:
+        resp_headers.update({str(k): str(v) for k, v in headers.items()})
+    return Response(content=body, status_code=status, media_type="application/json; charset=utf-8", headers=resp_headers)
+
+
+def _http_response_to_fastapi(resp: HttpResponse, *, head_only: bool = False) -> Response:
+    if isinstance(resp.body, (bytes, bytearray)):
+        data = bytes(resp.body)
+    elif isinstance(resp.body, str):
+        data = resp.body.encode("utf-8")
+    elif resp.body is None:
+        data = b""
+    else:
+        try:
+            data = json.dumps(resp.body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            _LOG.exception("Failed to serialize HttpResponse body: %s", exc)
+            return _json_resp(500, {"ok": False, "error": "Hub internal serialization error"})
+
+    no_entity = resp.status in (204, 304) or (100 <= resp.status < 200)
+    custom = {str(k).lower(): (str(k), str(v)) for k, v in (resp.headers or {}).items()}
+    out_headers: dict[str, str] = {}
+    for low_k, (orig_k, orig_v) in custom.items():
+        if low_k == "connection":
+            continue
+        if no_entity and low_k in ("content-type", "content-length"):
+            continue
+        out_headers[orig_k] = orig_v
+    if "cache-control" not in custom and resp.cache_control:
+        out_headers["Cache-Control"] = resp.cache_control
+    if "x-content-type-options" not in custom:
+        out_headers["X-Content-Type-Options"] = "nosniff"
+    if not no_entity and "content-length" not in custom:
+        out_headers["Content-Length"] = str(len(data))
+
+    media_type: str | None = None
+    if not no_entity and "content-type" not in custom:
+        if resp.content_type and not (resp.status == 202 and len(data) == 0):
+            media_type = resp.content_type
+
+    return Response(
+        content=b"" if (no_entity or head_only) else data,
+        status_code=resp.status,
+        media_type=media_type,
+        headers=out_headers,
+    )
+
+
+def create_hub_asgi_app(
+    hub_dir: str | Path | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8800,
+    admin_ttl_seconds: float | None = None,
+    verify_tls: bool = True,
+    config_path: str | Path | None = None,
+    kernel_config: Mapping[str, Any] | None = None,
+    plugins_config_path: str | Path | None = None,
+    mock_mode: bool = False,
+    monitoring_mode: str | None = None,
+    standby_grace_s: float | None = None,
+    sse_coalesce_ms: int = 1500,
+    sse_heartbeat_ms: int = 20000,
+    stall_threshold_ms: int | None = None,
+    sqlite_path: str | Path | None = None,
+    kernel: HubKernel | None = None,
+    allowed_hosts: list[str] | tuple[str, ...] | None = None,
+    web_root: str | Path | None = None,
+    enable_legacy_api: bool = True,
+) -> FastAPI:
+    """Create the unified FastAPI + Official FastMCP Streamable HTTP ASGI application."""
+    bind_host = _normalize_bind_host(host)
+    hub_store: HubStore | None = None
+    hub_service: HubService | None = None
+    hub_api: HubApi | None = None
+
+    if hub_dir is not None and enable_legacy_api:
+        hub_store = HubStore(str(hub_dir))
+        svc_kwargs: dict[str, Any] = {"verify_tls": verify_tls}
+        if admin_ttl_seconds is not None:
+            svc_kwargs["admin_ttl_seconds"] = admin_ttl_seconds
+        hub_service = HubService(hub_store, **svc_kwargs)
+        hub_api = HubApi(hub_service)
+
+    owns_kernel = kernel is None
+    if kernel is not None:
+        hub_kernel = kernel
+    else:
+        default_db: str | Path = (
+            sqlite_path
+            if sqlite_path is not None
+            else (Path(hub_dir) / "telemetry.db" if hub_dir is not None else ":memory:")
+        )
+        try:
+            hub_kernel = create_hub_kernel(
+                config_path=config_path,
+                config_dict=kernel_config,
+                plugins_config_path=plugins_config_path,
+                mock_mode=mock_mode,
+                monitoring_mode=monitoring_mode,
+                standby_grace_s=standby_grace_s,
+                sqlite_path=default_db,
+                coalesce_ms=sse_coalesce_ms,
+                heartbeat_ms=sse_heartbeat_ms,
+                stall_threshold_ms=stall_threshold_ms,
+            )
+        except Exception:
+            if hub_store is not None:
+                hub_store.close()
+            raise
+
+    auth_context_var: ContextVar[AuthContext | None] = ContextVar("rexp_asgi_auth_ctx", default=None)
+    fastmcp = build_kernel_fastmcp(hub_kernel, auth_context_var=auth_context_var)
+    mcp_starlette_app = fastmcp.streamable_http_app()
+
+    explicit_web_root = Path(web_root).resolve() if web_root is not None else None
+
+    def _effective_scheme(scope: Scope, headers: Mapping[str, str], remote_addr: str | None) -> str:
+        fa_cfg = hub_kernel.registry.get_plugin_config("auth", "forward-auth") or {}
+        trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
+        if _is_peer_trusted(remote_addr, trusted_nets):
+            raw_proto = str(headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+            if raw_proto in ("http", "https"):
+                return raw_proto
+        raw_scheme = str(scope.get("scheme") or "http").lower()
+        return "https" if raw_scheme == "https" else "http"
+
+    def _check_security(
+        scope: Scope,
+        *,
+        headers: Mapping[str, str],
+        header_counts: Counter[str],
+        check_csrf: bool = False,
+        require_json_if_body: bool = False,
+    ) -> tuple[str, int | None]:
+        for low_hdr in _SINGLETON_LOWER:
+            if header_counts.get(low_hdr, 0) > 1:
+                raise RouteError(400, f"Duplicate {low_hdr} header is forbidden", code="BAD_REQUEST")
+
+        raw_host = headers.get("host")
+        # Starlette TestClient uses `testserver` as default Host header; allow only when client is testclient
+        parsed_host = _parse_host_header(raw_host)
+        if parsed_host is None:
+            raise RouteError(403, "Invalid or missing Host header", code="FORBIDDEN")
+
+        client_info = scope.get("client")
+        is_testclient = isinstance(client_info, (tuple, list)) and len(client_info) >= 1 and client_info[0] == "testclient"
+        extra_hosts = list(allowed_hosts or ())
+        if is_testclient and parsed_host[0] == "testserver":
+            extra_hosts.append("testserver")
+
+        allowed = _collect_allowed_hosts(
+            bind_host,
+            hub_kernel.registry.get_allowed_hosts_raw(),
+            extra_hosts,
+        )
+        if not _is_host_allowed(parsed_host, allowed):
+            raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
+
+        method = str(scope.get("method") or "GET").upper()
+        if not check_csrf or method in _SAFE_HTTP_METHODS:
+            return parsed_host
+
+        sec_fetch_site = str(headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site not in ("", "same-origin", "none"):
+            raise RouteError(403, "Cross-site requests are forbidden", code="FORBIDDEN")
+
+        if "origin" in headers:
+            raw_origin = headers.get("origin") or ""
+            eff_scheme = _effective_scheme(scope, headers, _remote_addr_from_scope(scope))
+            if not str(raw_origin).strip() or not _origin_matches_host(
+                raw_origin,
+                parsed_host,
+                effective_scheme=eff_scheme,
+            ):
+                raise RouteError(403, "Cross-origin requests are forbidden", code="FORBIDDEN")
+
+        if require_json_if_body:
+            has_te = bool(headers.get("transfer-encoding"))
+            raw_cl = (headers.get("content-length") or "").strip()
+            has_body = has_te or (raw_cl.isdigit() and int(raw_cl) > 0)
+            if has_body:
+                ct_raw = (headers.get("content-type") or "").strip()
+                media_type = ct_raw.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    raise RouteError(
+                        415,
+                        "Unsupported Media Type: expected application/json",
+                        code="UNSUPPORTED_MEDIA_TYPE",
+                    )
+
+        return parsed_host
+
+    class _McpAsgiBridge:
+        """ASGI endpoint guarding and delegating `/mcp` & `/mcp/` to official `FastMCP.streamable_http_app()`."""
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            method = str(scope.get("method") or "GET").upper()
+            headers, counts = _headers_from_scope(scope)
+            remote_addr = _remote_addr_from_scope(scope)
+
+            try:
+                _check_security(
+                    scope,
+                    headers=headers,
+                    header_counts=counts,
+                    check_csrf=(method != "OPTIONS"),
+                    require_json_if_body=(method == "POST"),
+                )
+            except RouteError as exc:
+                resp = _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+                await resp(scope, receive, send)
+                return
+
+            if method == "OPTIONS":
+                resp = Response(
+                    content=b"",
+                    status_code=204,
+                    headers={
+                        "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
+                        "Access-Control-Expose-Headers": "Mcp-Session-Id",
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+
+            if not hub_kernel.plugin_host.is_module_enabled("ai-mcp"):
+                resp = _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} /mcp", status=404))
+                await resp(scope, receive, send)
+                return
+
+            auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+            if auth_ctx is None:
+                resp = _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                await resp(scope, receive, send)
+                return
+
+            eff_receive: Receive = receive
+            if method == "POST":
+                raw_cl = (headers.get("content-length") or "").strip()
+                if raw_cl.isdigit() and int(raw_cl) > _MAX_JSON_BODY_BYTES:
+                    resp = _json_resp(413, err_envelope("PAYLOAD_TOO_LARGE", "Payload Too Large", status=413))
+                    await resp(scope, receive, send)
+                    return
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    msg = await receive()
+                    if msg.get("type") == "http.disconnect":
+                        return
+                    chunk = msg.get("body") or b""
+                    if chunk:
+                        total += len(chunk)
+                        if total > _MAX_JSON_BODY_BYTES:
+                            resp = _json_resp(413, err_envelope("PAYLOAD_TOO_LARGE", "Payload Too Large", status=413))
+                            await resp(scope, receive, send)
+                            return
+                        chunks.append(chunk)
+                    if not msg.get("more_body", False):
+                        break
+                buffered_body = b"".join(chunks)
+                if buffered_body:
+                    ct_raw = (headers.get("content-type") or "").strip()
+                    media_type = ct_raw.split(";", 1)[0].strip().lower()
+                    if media_type != "application/json":
+                        resp = _json_resp(
+                            415,
+                            err_envelope(
+                                "UNSUPPORTED_MEDIA_TYPE",
+                                "Unsupported Media Type: expected application/json",
+                                status=415,
+                            ),
+                        )
+                        await resp(scope, receive, send)
+                        return
+                sent_body = False
+
+                async def _capped_receive() -> dict[str, Any]:
+                    nonlocal sent_body
+                    if not sent_body:
+                        sent_body = True
+                        return {"type": "http.request", "body": buffered_body, "more_body": False}
+                    return await receive()
+
+                eff_receive = _capped_receive
+
+            token = auth_context_var.set(auth_ctx)
+            try:
+                forward_scope = dict(scope)
+                forward_scope["path"] = "/mcp"
+                forward_scope["raw_path"] = b"/mcp"
+                await mcp_starlette_app(forward_scope, eff_receive, send)
+            finally:
+                auth_context_var.reset(token)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if hub_service is not None:
+            hub_service.start_poller()
+        try:
+            async with fastmcp.session_manager.run():
+                yield
+        finally:
+            if hub_service is not None:
+                try:
+                    hub_service.stop_poller()
+                except Exception:
+                    pass
+            if owns_kernel:
+                try:
+                    hub_kernel.stop()
+                except Exception:
+                    pass
+            if hub_store is not None:
+                try:
+                    hub_store.close()
+                except Exception:
+                    pass
+
+    app = FastAPI(
+        title="REXP Lab Hub",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.hub_kernel = hub_kernel
+    app.state.fastmcp = fastmcp
+    app.state.mcp_app = mcp_starlette_app
+    app.state.hub_store = hub_store
+    app.state.hub_service = hub_service
+
+    # 1. Mount official FastMCP Streamable HTTP app on both `/mcp` and `/mcp/` (zero 307 redirect!)
+    mcp_bridge = _McpAsgiBridge()
+    app.router.routes.append(
+        Route("/mcp", endpoint=mcp_bridge, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    )
+    app.router.routes.append(
+        Route("/mcp/", endpoint=mcp_bridge, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+    )
+
+    # 2. Health endpoint
+    @app.api_route("/api/healthz", methods=["GET", "HEAD"])
+    async def api_healthz(request: Request) -> Response:
+        headers, counts = _headers_from_scope(request.scope)
+        try:
+            _check_security(request.scope, headers=headers, header_counts=counts)
+        except RouteError as exc:
+            return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+        payload = hub_kernel.healthz()
+        resp = _json_resp(200, payload)
+        if request.method == "HEAD":
+            return Response(content=b"", status_code=200, media_type=resp.media_type, headers=dict(resp.headers))
+        return resp
+
+    # 3. SSE real-time telemetry stream on BOTH `/api/stream` and `/events`
+    @app.api_route("/api/stream", methods=["GET", "HEAD"])
+    @app.api_route("/events", methods=["GET", "HEAD"])
+    async def api_sse_stream(request: Request) -> Response:
+        headers, counts = _headers_from_scope(request.scope)
+        remote_addr = _remote_addr_from_scope(request.scope)
+        try:
+            _check_security(request.scope, headers=headers, header_counts=counts)
+        except RouteError as exc:
+            return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+
+        auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+        if auth_ctx is None:
+            return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+
+        sse_headers = {
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        }
+        if request.method == "HEAD":
+            return Response(content=b"", status_code=200, media_type="text/event-stream; charset=utf-8", headers=sse_headers)
+
+        heartbeat_s = hub_kernel.sse_hub.heartbeat_s
+
+        async def _stream_frames() -> AsyncIterator[bytes]:
+            loop = asyncio.get_running_loop()
+            wakeup = asyncio.Event()
+
+            def _on_notify() -> None:
+                try:
+                    loop.call_soon_threadsafe(wakeup.set)
+                except RuntimeError:
+                    pass
+
+            client = None
+            try:
+                with anyio.CancelScope(shield=True):
+                    client = await anyio.to_thread.run_sync(
+                        lambda: hub_kernel.sse_hub.subscribe(on_notify=_on_notify)
+                    )
+                await asyncio.sleep(0)
+                last_sent = time.monotonic()
+                while True:
+                    wakeup.clear()
+                    alive, frame = client.pop_frame_nowait()
+                    if frame is not None:
+                        yield frame
+                        last_sent = time.monotonic()
+                        continue
+                    if not alive:
+                        break
+                    wait_s = max(0.01, heartbeat_s - (time.monotonic() - last_sent))
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=wait_s)
+                    except asyncio.TimeoutError:
+                        yield format_sse_ping()
+                        last_sent = time.monotonic()
+            finally:
+                if client is not None:
+                    try:
+                        with anyio.CancelScope(shield=True):
+                            await anyio.to_thread.run_sync(hub_kernel.sse_hub.unsubscribe, client)
+                    except BaseException:
+                        hub_kernel.sse_hub.unsubscribe(client)
+
+        return StreamingResponse(
+            _stream_frames(),
+            media_type="text/event-stream; charset=utf-8",
+            headers=sse_headers,
+        )
+
+    # 4. Unified `/api/*` delegate (micro-kernel router + legacy `/api/v1/hub/*`)
+    async def _dispatch_api(request: Request) -> Response:
+        headers, counts = _headers_from_scope(request.scope)
+        remote_addr = _remote_addr_from_scope(request.scope)
+        method = request.method.upper()
+        raw_pathname = request.scope.get("path") or "/"
+        clean_path = unquote(raw_pathname)
+        norm_path = clean_path.rstrip("/") or "/"
+        raw_norm_path = raw_pathname.rstrip("/") or "/"
+
+        try:
+            _check_security(
+                request.scope,
+                headers=headers,
+                header_counts=counts,
+                check_csrf=(method != "OPTIONS"),
+                require_json_if_body=(method in ("POST", "PUT", "PATCH", "DELETE")),
+            )
+
+            if method == "OPTIONS":
+                return Response(
+                    content=b"",
+                    status_code=204,
+                    headers={
+                        "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version",
+                        "Access-Control-Expose-Headers": "Mcp-Session-Id",
+                    },
+                )
+
+            raw_qs = (request.scope.get("query_string") or b"").decode("latin-1")
+            values = parse_qs(raw_qs, keep_blank_values=True)
+            if any(len(v) != 1 for v in values.values()):
+                raise ValueError("Duplicate query parameters")
+            query = {k: v[0] for k, v in values.items()}
+
+            async def _read_json_obj() -> dict[str, Any]:
+                if method not in ("POST", "PUT", "PATCH", "DELETE"):
+                    return {}
+                max_size = _MAX_SUBMIT_BODY_BYTES if norm_path.endswith("/submit") else _MAX_JSON_BODY_BYTES
+                raw_cl = (headers.get("content-length") or "").strip()
+                if raw_cl.isdigit() and int(raw_cl) > max_size:
+                    raise RouteError(413, "Payload Too Large", code="PAYLOAD_TOO_LARGE")
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_size:
+                        raise RouteError(413, "Payload Too Large", code="PAYLOAD_TOO_LARGE")
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+                if not raw_body:
+                    return {}
+                ct_raw = (headers.get("content-type") or "").strip()
+                media_type = ct_raw.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    raise RouteError(
+                        415,
+                        "Unsupported Media Type: expected application/json",
+                        code="UNSUPPORTED_MEDIA_TYPE",
+                    )
+                parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Request body must be a JSON object")
+                return parsed
+
+            is_kernel_route = (
+                norm_path in ("/api/me", "/api/plugins")
+                or norm_path.startswith("/api/plugins/")
+                or norm_path.startswith("/api/ai/")
+                or norm_path.startswith("/api/preemption/")
+            )
+            if is_kernel_route:
+                auth_ctx = hub_kernel.plugin_host.authenticate(headers, remote_addr=remote_addr)
+                if auth_ctx is None:
+                    return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                body = await _read_json_obj()
+                dispatch_method = "GET" if method == "HEAD" else method
+                server_info = request.scope.get("server")
+                server_port = server_info[1] if isinstance(server_info, (tuple, list)) and len(server_info) >= 2 else port
+                req_meta = {
+                    "scheme": _effective_scheme(request.scope, headers, remote_addr),
+                    "port": server_port,
+                    "remoteAddr": remote_addr,
+                }
+                handled, payload = await anyio.to_thread.run_sync(
+                    lambda: hub_kernel.router.dispatch(
+                        dispatch_method,
+                        raw_norm_path,
+                        query=query,
+                        body=body,
+                        headers=headers,
+                        user=auth_ctx,
+                        meta=req_meta,
+                    )
+                )
+                if not handled:
+                    return _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404))
+                if isinstance(payload, HttpResponse):
+                    return _http_response_to_fastapi(payload, head_only=(method == "HEAD"))
+                resp = _json_resp(200, payload if isinstance(payload, dict) else {"data": payload})
+                if method == "HEAD":
+                    return Response(content=b"", status_code=200, media_type=resp.media_type, headers=dict(resp.headers))
+                return resp
+
+            if norm_path.startswith("/api/v1/hub/") and hub_api is not None:
+                body = await _read_json_obj()
+                auth_hdr = headers.get("authorization", "")
+                token = auth_hdr[7:] if auth_hdr.startswith("Bearer ") else ""
+                dispatch_method = "GET" if method == "HEAD" else method
+                result = await anyio.to_thread.run_sync(
+                    lambda: hub_api.dispatch(dispatch_method, norm_path, query, body, token=token)
+                )
+                resp = _json_resp(200, result)
+                if method == "HEAD":
+                    return Response(content=b"", status_code=200, media_type=resp.media_type, headers=dict(resp.headers))
+                return resp
+
+            return _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404))
+        except RouteError as exc:
+            return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+        except HubError as exc:
+            return _json_resp(exc.status, {"error": exc.message})
+        except PermissionError as exc:
+            return _json_resp(403, {"error": str(exc) or "Operation not permitted"})
+        except FileNotFoundError as exc:
+            return _json_resp(404, {"error": str(exc) or "Resource not found"})
+        except ValueError as exc:
+            return _json_resp(400, {"error": str(exc)})
+        except Exception as exc:
+            safe_msg = _SECRET_TRACE_RE.sub(r"\1<REDACTED>", f"{type(exc).__name__}: {exc}")
+            _LOG.exception("Unhandled Hub ASGI error on %s %s: %s", method, norm_path, safe_msg)
+            return _json_resp(500, {"error": "Hub internal error; inspect service logs"})
+
+    app.add_api_route(
+        "/api/{rest:path}",
+        _dispatch_api,
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    )
+
+    # 5. Static SPA (`web/dist`) fallback
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
+    async def serve_spa(request: Request, full_path: str = "") -> Response:
+        headers, counts = _headers_from_scope(request.scope)
+        try:
+            _check_security(request.scope, headers=headers, header_counts=counts)
+        except RouteError as exc:
+            return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+
+        raw_path_bytes = request.scope.get("raw_path")
+        raw_path = raw_path_bytes.decode("latin-1") if isinstance(raw_path_bytes, (bytes, bytearray)) else f"/{full_path}"
+        clean_path = unquote(raw_path)
+        if (
+            "%00" in raw_path.lower()
+            or "\x00" in clean_path
+            or "\\" in clean_path
+            or raw_path.startswith("//")
+            or clean_path.startswith("//")
+        ):
+            return _json_resp(400, err_envelope("INVALID_PATH", "Invalid static asset path", status=400))
+
+        rel = clean_path.lstrip("/") or "index.html"
+        if _WIN_DRIVE_RE.match(rel) or PureWindowsPath(rel).drive:
+            return _json_resp(400, err_envelope("INVALID_PATH", "Invalid static asset path", status=400))
+
+        root_dir = explicit_web_root if (explicit_web_root and (explicit_web_root / "index.html").is_file()) else resolve_web_root()
+        has_ext = "." in (Path(rel).name if rel else "")
+        head_only = request.method.upper() == "HEAD"
+
+        def _bytes_resp(data: bytes, content_type: str, cache_control: str) -> Response:
+            return Response(
+                content=b"" if head_only else data,
+                status_code=200,
+                media_type=content_type,
+                headers={
+                    "Cache-Control": cache_control,
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Length": str(len(data)),
+                },
+            )
+
+        if root_dir is None:
+            if not has_ext or clean_path in ("/", "/index.html"):
+                return _bytes_resp(_FALLBACK_HTML, "text/html; charset=utf-8", "no-store")
+            return _json_resp(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
+
+        try:
+            candidate = (root_dir / rel).resolve()
+        except OSError:
+            return _json_resp(400, err_envelope("INVALID_PATH", "Invalid static asset path", status=400))
+
+        if candidate.is_relative_to(root_dir) and candidate.is_file():
+            assets_dir = (root_dir / "assets").resolve()
+            is_hashed = candidate.is_relative_to(assets_dir)
+            cache = "public, max-age=31536000, immutable" if is_hashed else "no-store"
+            return _bytes_resp(candidate.read_bytes(), _content_type_for(candidate), cache)
+
+        if not has_ext or clean_path in ("/", "/index.html"):
+            index_file = root_dir / "index.html"
+            return _bytes_resp(index_file.read_bytes(), "text/html; charset=utf-8", "no-store")
+
+        return _json_resp(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
+
+    return app
+
+
+def serve_hub_asgi(
+    hub_dir: str,
+    host: str = "127.0.0.1",
+    port: int = 8800,
+    *,
+    cert: str | None = None,
+    key: str | None = None,
+    allow_http: bool = False,
+    verify_tls: bool = True,
+    config_path: str | None = None,
+    plugins_config_path: str | None = None,
+    mock_mode: bool = False,
+    monitoring_mode: str | None = None,
+    standby_grace_s: float | None = None,
+    allowed_hosts: list[str] | tuple[str, ...] | None = None,
+    log_level: str = "warning",
+) -> None:
+    """Serve the REXP Hub over FastAPI + Uvicorn + official FastMCP Streamable HTTP."""
+    import uvicorn
+
+    clean_host = _normalize_bind_host(host)
+    if clean_host not in ("localhost", "127.0.0.1", "::1") and not cert and not allow_http:
+        raise ValueError("Non-loopback binding requires TLS or --allow-http for an explicitly trusted private network")
+    if bool(cert) != bool(key):
+        raise ValueError("Provide both --tls-cert and --tls-key")
+
+    app = create_hub_asgi_app(
+        hub_dir,
+        host=clean_host,
+        port=port,
+        verify_tls=verify_tls,
+        config_path=config_path,
+        plugins_config_path=plugins_config_path,
+        mock_mode=mock_mode,
+        monitoring_mode=monitoring_mode,
+        standby_grace_s=standby_grace_s,
+        allowed_hosts=allowed_hosts,
+    )
+    _warn_if_insecure_exposure(clean_host, port, app.state.hub_kernel)
+    uvicorn.run(
+        app,
+        host=clean_host,
+        port=port,
+        ssl_certfile=cert,
+        ssl_keyfile=key,
+        log_level=log_level,
+        access_log=False,
+    )

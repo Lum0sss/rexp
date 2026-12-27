@@ -28,7 +28,9 @@ dependencies = [
   "pydantic>=2.0",
   "typer>=0.12",
   "rich>=13.0",
-  "mcp>=1.0,<2",
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "mcp>=1.23,<2",
   "packaging>=24",
 ]
 

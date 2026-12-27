@@ -149,6 +149,11 @@ def build_hub_mcp(
         """Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai)."""
         return _client().cloud_wallet(provider)
 
+    @mcp.tool()
+    def zone_storage_info(zone: Optional[str] = None, refresh: bool = False) -> dict:
+        """Inspect Zone shared storage mount paths (/mnt/zone-shared), live mount health, 1-level directory listing, and HF_HUB_OFFLINE hints."""
+        return _client().zone_storage(zone=zone, refresh=refresh)
+
     if include_legacy:
         @mcp.tool()
         def hub_session() -> dict:

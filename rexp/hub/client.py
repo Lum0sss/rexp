@@ -544,3 +544,11 @@ class HubClient:
             f"/api/plugins/cloud/{_seg(provider)}/instances/{_seg(instance_id)}/ssh",
             query=query,
         )
+
+    def zone_storage(self, *, zone: str | None = None, refresh: bool = False) -> dict:
+        query: dict = {}
+        if zone is not None and str(zone).strip() != "":
+            query["zone"] = str(zone).strip()
+        if refresh:
+            query["refresh"] = "1"
+        return self.request("GET", "/api/plugins/zones/storage", query=query or None)

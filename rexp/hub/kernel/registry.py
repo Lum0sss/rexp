@@ -78,6 +78,13 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "cloud": {"enabled": True},
             "ai-mcp": {"enabled": True},
             "preemption": {"enabled": True},
+            "zones": {
+                "enabled": True,
+                "defaultMountPath": "/mnt/zone-shared",
+                "cacheTtlSeconds": 30,
+                "maxEntries": 100,
+                "zones": {},
+            },
         },
     },
 }

@@ -31,6 +31,7 @@ from rexp.hub.plugins.modules import (
     MonitorModulePlugin,
     NodesAdminModulePlugin,
     PreemptionModulePlugin,
+    ZonesModulePlugin,
 )
 from rexp.hub.plugins.modules.jobs import run_drain_guard_reconcile
 from rexp.hub.plugins.providers import (
@@ -355,6 +356,7 @@ def create_hub_kernel(
         plugin_host.register_module(CloudModulePlugin())
         plugin_host.register_module(AiMcpModulePlugin())
         plugin_host.register_module(PreemptionModulePlugin())
+        plugin_host.register_module(ZonesModulePlugin())
 
         if discover_entry_points:
             plugin_host.load_external_entry_points()

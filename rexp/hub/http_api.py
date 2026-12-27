@@ -1121,7 +1121,7 @@ def make_hub_server(
                     self.respond(200, hub_kernel.healthz())
                     return
 
-                if norm_path == "/api/stream" and self.command in ("GET", "HEAD"):
+                if norm_path in ("/api/stream", "/events") and self.command in ("GET", "HEAD"):
                     self._handle_sse_stream()
                     return
 

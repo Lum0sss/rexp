@@ -485,7 +485,7 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         import asyncio
         from rexp.hub.mcp import build_hub_mcp
 
-        unified_13 = {
+        unified_14 = {
             "monitor_snapshot",
             "node_health_check",
             "slurm_capabilities",
@@ -499,17 +499,18 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
             "slurm_report_job",
             "cloud_instances",
             "cloud_wallet",
+            "zone_storage_info",
         }
         mcp_default = build_hub_mcp(base_url="http://127.0.0.1:8800")
         self.assertEqual(mcp_default.name, "rexp-lab-hub")
         default_names = {t.name for t in asyncio.run(mcp_default.list_tools())}
-        self.assertTrue(unified_13.issubset(default_names), f"Missing unified tools: {unified_13 - default_names}")
+        self.assertTrue(unified_14.issubset(default_names), f"Missing unified tools: {unified_14 - default_names}")
         for legacy_req in ("cluster_overview", "submit_experiment", "admin_expedite", "admin_join_token", "manage_run"):
             self.assertIn(legacy_req, default_names)
 
         mcp_unified_only = build_hub_mcp(base_url="http://127.0.0.1:8800", include_legacy=False)
         only_names = {t.name for t in asyncio.run(mcp_unified_only.list_tools())}
-        self.assertEqual(only_names, unified_13)
+        self.assertEqual(only_names, unified_14)
 
         # P2-4: slurm_cancel_job MUST strictly require confirm is True (reject truthy non-bools like "false" or 1)
         cancel_tool = mcp_default._tool_manager.get_tool("slurm_cancel_job")
