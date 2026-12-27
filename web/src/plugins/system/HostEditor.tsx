@@ -562,6 +562,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
                   set={set}
                   gpuSlots={gpuSlots ?? 0}
                   maskChanged={!sameIndexSet(form.excludedGpus, initial?.excludedGpus ?? [])}
+                  zoneLabels={zoneLabels}
                 />
               </div>
             </motion.div>
@@ -617,11 +618,14 @@ function SchedulingSection({
   set,
   gpuSlots,
   maskChanged,
+  zoneLabels,
 }: {
   form: FormState;
   set: (patch: Partial<FormState>) => void;
   gpuSlots: number;
   maskChanged: boolean;
+  /** Deployment zone names from the Hub, appended to the Zone A / B / C choices. */
+  zoneLabels?: ZoneLabels;
 }) {
   const [extra, setExtra] = useState("");
   const [extraSlots, setExtraSlots] = useState(0);
