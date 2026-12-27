@@ -10,6 +10,7 @@ OpenSSH `ProxyCommand` generation. Gracefully degrades (`configured: False`,
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -60,6 +61,46 @@ class ColabGuardError(RuntimeError):
     """Raised when CCU balance or burn-rate guard rejects provisioning/submission."""
 
 
+class ColabConcurrencyError(RuntimeError):
+    """Raised when an account exceeds its configured Colab concurrency limit."""
+
+
+def validate_non_negative_finite(value: Any, label: str = "minCcuBalance") -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a non-negative finite number (got bool)")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a non-negative finite number (got {value!r})") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{label} must be a non-negative finite number (got {value!r})")
+    return num
+
+
+def validate_optional_positive_rate(value: Any, label: str = "maxBurnRate") -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive finite number (got bool)")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive finite number (got {value!r})") from exc
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"{label} must be a positive finite number (got {value!r})")
+    return num
+
+
+def tightest_max_burn_rate(*candidates: Any, label: str = "maxBurnRate") -> float | None:
+    """Return the strictest (minimum) positive finite burn-rate ceiling across all limits."""
+    valid: list[float] = []
+    for raw in candidates:
+        rate = validate_optional_positive_rate(raw, label=label)
+        if rate is not None:
+            valid.append(rate)
+    return min(valid) if valid else None
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -82,16 +123,31 @@ def validate_colab_accelerator(value: Any, label: str = "gpu") -> str:
     return clean
 
 
+def _safe_proxy_error_label(url: str) -> str:
+    """Return a credential-redacted preview of a proxy URL safe for exception messages."""
+    redacted = redact_proxy_url(url)
+    if redacted and "@" not in redacted and not any(ch in redacted for ch in ("\r", "\n", "\x00")):
+        return redacted
+    sanitized = re.sub(r"[\r\n\x00]+", " ", str(url or "")).strip()
+    sanitized = re.sub(r"://[^/@\s]*@", "://<redacted>@", sanitized)
+    if "@" in sanitized:
+        return "<redacted>"
+    return sanitized or "<empty>"
+
+
 def validate_proxy_url(url: str) -> str:
     clean = str(url or "").strip()
     if not clean:
         return ""
     if any(ch in clean for ch in ("\r", "\n", "\x00", " ", "\t")):
-        raise ValueError(f"Colab proxy URL contains invalid whitespace or control characters: {url!r}")
+        raise ValueError(
+            f"Colab proxy URL contains invalid whitespace or control characters: {_safe_proxy_error_label(clean)!r}"
+        )
     parsed = urlsplit(clean)
     if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
         raise ValueError(
-            f"Colab proxy URL must use one of {sorted(_ALLOWED_PROXY_SCHEMES)} with a valid host: {url!r}"
+            f"Colab proxy URL must use one of {sorted(_ALLOWED_PROXY_SCHEMES)} with a valid host: "
+            f"{_safe_proxy_error_label(clean)!r}"
         )
     return clean
 
@@ -340,6 +396,7 @@ def _normalize_accounts_input(
     default_proxy_url: str | None,
     default_max_concurrency: int,
     default_min_ccu: float,
+    default_max_burn: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
 
@@ -356,7 +413,15 @@ def _normalize_accounts_input(
         min_ccu_raw = raw.get("minCcuBalance")
         if min_ccu_raw is None:
             min_ccu_raw = raw.get("min_ccu_balance")
-        min_ccu = max(0.0, float(min_ccu_raw)) if min_ccu_raw is not None else max(0.0, float(default_min_ccu))
+        min_ccu = (
+            validate_non_negative_finite(min_ccu_raw, "minCcuBalance")
+            if min_ccu_raw is not None
+            else validate_non_negative_finite(default_min_ccu, "minCcuBalance")
+        )
+        max_burn_raw = raw.get("maxBurnRate")
+        if max_burn_raw is None:
+            max_burn_raw = raw.get("max_burn_rate")
+        max_burn = tightest_max_burn_rate(default_max_burn, max_burn_raw)
         out[clean_name] = {
             "name": clean_name,
             "configDir": str(cfg_dir_raw).strip() if cfg_dir_raw else None,
@@ -364,6 +429,7 @@ def _normalize_accounts_input(
             "proxyUrl": proxy or None,
             "maxConcurrency": max_conc,
             "minCcuBalance": min_ccu,
+            "maxBurnRate": max_burn,
         }
 
     if isinstance(accounts, Mapping):
@@ -384,7 +450,8 @@ def _normalize_accounts_input(
             "oauthConfig": None,
             "proxyUrl": default_proxy_url or None,
             "maxConcurrency": max(1, int(default_max_concurrency)),
-            "minCcuBalance": max(0.0, float(default_min_ccu)),
+            "minCcuBalance": validate_non_negative_finite(default_min_ccu, "minCcuBalance"),
+            "maxBurnRate": validate_optional_positive_rate(default_max_burn, "maxBurnRate"),
         }
     return out
 
@@ -430,12 +497,21 @@ class ColabProvider:
         self._explicit_config_dir = str(config_dir) if config_dir else None
         self._explicit_accounts = accounts
         self._explicit_default_account = validate_colab_ident(default_account, "account")
-        self._explicit_min_ccu = max(0.0, float(min_ccu_balance))
-        self._explicit_max_burn = float(max_burn_rate) if max_burn_rate is not None else None
+        self._explicit_min_ccu = validate_non_negative_finite(min_ccu_balance, "minCcuBalance")
+        self._explicit_max_burn = validate_optional_positive_rate(max_burn_rate, "maxBurnRate")
         self._explicit_max_concurrency = max(1, int(max_concurrency_per_account))
         self.timeout_s = max(1.0, float(timeout_s))
         self._lock = threading.RLock()
+        self._account_locks: dict[str, threading.Lock] = {}
         self._cfg: dict[str, Any] = {}
+
+    def _get_account_lock(self, account: str) -> threading.Lock:
+        with self._lock:
+            lk = self._account_locks.get(account)
+            if lk is None:
+                lk = threading.Lock()
+                self._account_locks[account] = lk
+            return lk
 
     def _effective_settings(self) -> dict[str, Any]:
         with self._lock:
@@ -463,17 +539,12 @@ class ColabProvider:
         )
         default_acct = str(cfg.get("defaultAccount") or self._explicit_default_account).strip() or "default"
         min_ccu_raw = cfg.get("minCcuBalance")
-        min_ccu = (
-            max(0.0, float(min_ccu_raw))
-            if (min_ccu_raw is not None and self._explicit_min_ccu == 0.0)
-            else self._explicit_min_ccu
+        min_ccu = max(
+            self._explicit_min_ccu,
+            validate_non_negative_finite(min_ccu_raw, "minCcuBalance") if min_ccu_raw is not None else 0.0,
         )
         max_burn_raw = cfg.get("maxBurnRate")
-        max_burn = (
-            float(max_burn_raw)
-            if (max_burn_raw is not None and self._explicit_max_burn is None)
-            else self._explicit_max_burn
-        )
+        max_burn = tightest_max_burn_rate(self._explicit_max_burn, max_burn_raw)
         max_conc_raw = cfg.get("maxConcurrencyPerAccount")
         max_conc = (
             max(1, int(max_conc_raw))
@@ -489,6 +560,7 @@ class ColabProvider:
             default_proxy_url=proxy or None,
             default_max_concurrency=max_conc,
             default_min_ccu=min_ccu,
+            default_max_burn=max_burn,
         )
         if default_acct not in accounts_map:
             default_acct = next(iter(accounts_map.keys()))
@@ -579,7 +651,12 @@ class ColabProvider:
 
     def get_account_min_ccu(self, account: str | None = None) -> float:
         acct = self.resolve_account(account)
-        return max(0.0, float(acct.get("minCcuBalance") or 0.0))
+        return validate_non_negative_finite(acct.get("minCcuBalance") or 0.0, "minCcuBalance")
+
+    def get_account_max_burn_rate(self, account: str | None = None) -> float | None:
+        settings = self._effective_settings()
+        acct = self.resolve_account(account)
+        return tightest_max_burn_rate(settings.get("maxBurnRate"), acct.get("maxBurnRate"))
 
     def is_configured(self, *, account: str | None = None) -> bool:
         if not self.is_cli_available():
@@ -859,14 +936,23 @@ class ColabProvider:
     ) -> dict[str, Any]:
         settings = self._effective_settings()
         acct = self.resolve_account(account)
+        req_min = (
+            validate_non_negative_finite(min_ccu_balance, "minCcuBalance")
+            if min_ccu_balance is not None
+            else 0.0
+        )
         eff_min = max(
             0.0,
-            float(settings["minCcuBalance"]),
-            float(acct.get("minCcuBalance") or 0.0),
-            float(min_ccu_balance) if min_ccu_balance is not None else 0.0,
+            validate_non_negative_finite(settings["minCcuBalance"], "minCcuBalance"),
+            validate_non_negative_finite(acct.get("minCcuBalance") or 0.0, "minCcuBalance"),
+            req_min,
         )
-        eff_max_burn = max_burn_rate if max_burn_rate is not None else settings["maxBurnRate"]
-        if eff_min <= 0.0 and (eff_max_burn is None or eff_max_burn <= 0.0):
+        eff_max_burn = tightest_max_burn_rate(
+            settings["maxBurnRate"],
+            acct.get("maxBurnRate"),
+            max_burn_rate,
+        )
+        if eff_min <= 0.0 and eff_max_burn is None:
             return {
                 "allowed": True,
                 "guarded": False,
@@ -915,7 +1001,19 @@ class ColabProvider:
                     "usage": usage,
                 }
 
-        if eff_max_burn is not None and eff_max_burn > 0.0 and burn_rate is not None:
+        if eff_max_burn is not None:
+            if burn_rate is None:
+                return {
+                    "allowed": False,
+                    "guarded": True,
+                    "reason": (
+                        f"Unable to verify CCU burn rate for account '{acct['name']}' "
+                        f"while maxBurnRate guard ({eff_max_burn:.2f}/h) is active"
+                    ),
+                    "minCcuBalance": eff_min,
+                    "maxBurnRate": eff_max_burn,
+                    "usage": usage,
+                }
             if float(burn_rate) > float(eff_max_burn):
                 return {
                     "allowed": False,
@@ -938,6 +1036,16 @@ class ColabProvider:
             "usage": usage,
         }
 
+    def list_active_sessions_for_account(self, account: str | None = None) -> list[dict[str, Any]]:
+        """Query live non-stopped sessions for a single account (fail-closed on CLI errors)."""
+        _, acct = self._require_ready(account)
+        res = self.run_cli(["sessions", "--json"], account=acct["name"], allow_json_fallback=True)
+        if not res["ok"]:
+            err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+            raise RuntimeError(f"colab sessions failed for account '{acct['name']}': {err}")
+        parsed = parse_colab_sessions_output(res["stdout"], account=acct["name"])
+        return [s for s in parsed if str(s.get("status") or "").strip().lower() != "stopped"]
+
     def create_session(
         self,
         name: str | None = None,
@@ -956,28 +1064,39 @@ class ColabProvider:
         if clean_gpu and clean_tpu:
             raise ValueError("Specify either gpu or tpu, not both")
 
-        guard = self.check_ccu_guard(
-            min_ccu_balance=min_ccu_balance,
-            max_burn_rate=max_burn_rate,
-            account=acct["name"],
-        )
-        if not guard["allowed"]:
-            raise ColabGuardError(guard["reason"])
+        acct_name = acct["name"]
+        max_conc = max(1, int(acct.get("maxConcurrency") or 1))
+        with self._get_account_lock(acct_name):
+            guard = self.check_ccu_guard(
+                min_ccu_balance=min_ccu_balance,
+                max_burn_rate=max_burn_rate,
+                account=acct_name,
+            )
+            if not guard["allowed"]:
+                raise ColabGuardError(guard["reason"])
 
-        cli_args = ["new"]
-        if clean_name:
-            cli_args.extend(["-s", clean_name])
-        if clean_gpu:
-            cli_args.extend(["--gpu", clean_gpu])
-        if clean_tpu:
-            cli_args.extend(["--tpu", clean_tpu])
-        if high_mem:
-            cli_args.append("--high-mem")
+            active_sessions = self.list_active_sessions_for_account(account=acct_name)
+            if len(active_sessions) >= max_conc:
+                active_names = ", ".join(s["name"] for s in active_sessions[:4])
+                raise ColabConcurrencyError(
+                    f"Account '{acct_name}' already has {len(active_sessions)}/{max_conc} active session(s) "
+                    f"({active_names}); stop an existing session before creating another"
+                )
 
-        res = self.run_cli(cli_args, account=acct["name"])
-        if not res["ok"]:
-            err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
-            raise RuntimeError(f"colab new failed for account '{acct['name']}': {err}")
+            cli_args = ["new"]
+            if clean_name:
+                cli_args.extend(["-s", clean_name])
+            if clean_gpu:
+                cli_args.extend(["--gpu", clean_gpu])
+            if clean_tpu:
+                cli_args.extend(["--tpu", clean_tpu])
+            if high_mem:
+                cli_args.append("--high-mem")
+
+            res = self.run_cli(cli_args, account=acct_name)
+            if not res["ok"]:
+                err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+                raise RuntimeError(f"colab new failed for account '{acct_name}': {err}")
 
         parsed = _extract_json(res["stdout"])
         resolved_name = clean_name
@@ -994,14 +1113,14 @@ class ColabProvider:
         return {
             "ok": True,
             "provider": self.id,
-            "account": acct["name"],
+            "account": acct_name,
             "name": resolved_name,
             "status": "running",
             "gpu": clean_gpu,
             "tpu": clean_tpu,
             "highMem": bool(high_mem),
             "runtimeId": runtime_id,
-            "sshProxyCommand": self.ssh_proxy_command(resolved_name, account=acct["name"]),
+            "sshProxyCommand": self.ssh_proxy_command(resolved_name, account=acct_name),
             "usage": guard.get("usage"),
             "raw": parsed if parsed is not None else res["stdout"].strip(),
         }
@@ -1045,6 +1164,7 @@ class ColabProvider:
             cli_args.extend(["--tpu", validate_colab_accelerator(tpu, "tpu")])
         if high_mem:
             cli_args.append("--high-mem")
+        cli_args.append("--")
         cli_args.append(str(script_path))
         cli_args.extend(str(a) for a in args)
         return self._cli_argv(binary, cli_args), self.build_env(account=acct["name"], ensure_config_dir=True)

@@ -50,7 +50,7 @@ export function Dialog({ open, onClose, className, testId, children }: DialogPro
               >
                 <motion.div
                   aria-hidden="true"
-                  className="fixed inset-0"
+                  className="pointer-events-none fixed inset-0"
                   style={{ backgroundColor: "var(--gh-overlay)" }}
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}

@@ -24,6 +24,16 @@ SCNET_WWW = "https://www.scnet.cn"
 _MAX_PAGES = 50
 BW1000_MIN_PPN = 15
 _BW1000_TOKENS = ("bw1000", "bw-1", "bw1", "kshd", "dcu", "gfx936")
+_PROTECTED_GAP_KEYS = frozenset(
+    {
+        "GAP_PPN",
+        "GAP_DCU",
+        "GAP_WORK_DIR",
+        "GAP_STD_OUT_FILE",
+        "GAP_STD_ERR_FILE",
+        "GAP_ENV_FILE",
+    }
+)
 _HPC_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _HPC_WALLTIME_RE = re.compile(r"^(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?$")
 _SSH_CMD_RE = re.compile(r"ssh\s+(?:-p\s+(\d+)\s+)?(?:([^@\s]+)@)?([^\s:]+)(?::(\d+))?", re.IGNORECASE)
@@ -48,16 +58,45 @@ def _validate_efile_path(path: Any) -> str:
     return "/" + "/".join(parts) if parts else "/"
 
 
-def _is_bw1000_target(queue: str, accelerator_type: str | None, dcu: int) -> bool:
-    accel_low = str(accelerator_type or "").strip().lower()
-    if accel_low in ("cpu", "none", "no-dcu"):
+def _extra_has_positive_gap_dcu(extra_job_info: Mapping[str, Any] | None) -> bool:
+    if not extra_job_info:
         return False
-    if any(tok in accel_low for tok in _BW1000_TOKENS):
+    for raw_k, raw_v in extra_job_info.items():
+        if str(raw_k).strip().upper() != "GAP_DCU":
+            continue
+        if raw_v is None:
+            continue
+        s = str(raw_v).strip()
+        if not s:
+            continue
+        try:
+            if int(s) > 0:
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _is_bw1000_target(
+    queue: str,
+    accelerator_type: str | None,
+    dcu: int,
+    extra_job_info: Mapping[str, Any] | None = None,
+) -> bool:
+    # Check concrete DCU allocation & BW1000 queue tokens BEFORE honoring accelerator_type="cpu"
+    if int(dcu) > 0:
+        return True
+    if _extra_has_positive_gap_dcu(extra_job_info):
         return True
     q_low = str(queue or "").strip().lower()
     if any(tok in q_low for tok in _BW1000_TOKENS):
         return True
-    return int(dcu) > 0
+    accel_low = str(accelerator_type or "").strip().lower()
+    if any(tok in accel_low for tok in _BW1000_TOKENS):
+        return True
+    if accel_low in ("cpu", "none", "no-dcu"):
+        return False
+    return False
 
 
 def _validate_http_url(url: str) -> str:
@@ -738,13 +777,22 @@ class SCNetProvider:
         if not _HPC_WALLTIME_RE.fullmatch(clean_wall_time):
             raise ValueError(f"Invalid wall_time format: {wall_time!r} (expected HH:MM:SS)")
 
-        is_bw1000 = _is_bw1000_target(clean_queue, accelerator_type, dcu_i)
+        is_bw1000 = _is_bw1000_target(clean_queue, accelerator_type, dcu_i, extra_job_info=extra_job_info)
 
-        # Resolve ppn and guard against smuggling low GAP_PPN via extra_job_info
+        # Reject case-insensitive protected GAP_* overrides in extra_job_info
+        normalized_extra: dict[str, Any] = {}
+        if extra_job_info:
+            for raw_k, raw_v in extra_job_info.items():
+                key_clean = str(raw_k).strip()
+                key_upper = key_clean.upper()
+                if key_upper in _PROTECTED_GAP_KEYS:
+                    raise ValueError(
+                        f"Protected SCNet job parameter {raw_k!r} cannot be overridden via extra_job_info; "
+                        "pass it through the dedicated submit_hpc_job argument"
+                    )
+                normalized_extra[key_clean] = raw_v
+
         raw_ppn = ppn
-        if raw_ppn is None and extra_job_info and "GAP_PPN" in extra_job_info:
-            raw_ppn = int(str(extra_job_info["GAP_PPN"]).strip())
-
         if raw_ppn is None:
             effective_ppn = BW1000_MIN_PPN if is_bw1000 else 4
         else:
@@ -788,11 +836,21 @@ class SCNetProvider:
             job_info["GAP_DCU"] = str(dcu_i)
         if env_file:
             job_info["GAP_ENV_FILE"] = _validate_efile_path(env_file)
-        if extra_job_info:
-            for k, v in extra_job_info.items():
-                if k == "GAP_PPN":
-                    continue
-                job_info[str(k)] = v
+        if normalized_extra:
+            job_info.update(normalized_extra)
+
+        # Post-merge invariant validation on final ppn and all file paths
+        final_ppn = int(str(job_info["GAP_PPN"]).strip())
+        if final_ppn < 1:
+            raise ValueError(f"Final GAP_PPN must be >= 1 (got {final_ppn})")
+        if is_bw1000 and final_ppn < BW1000_MIN_PPN and not allow_low_ppn:
+            raise ValueError(
+                f"BW1000 HPC jobs require ppn >= {BW1000_MIN_PPN} to prevent 4-core cgroup OOM "
+                f"(got ppn={final_ppn}); pass allow_low_ppn=True to override explicitly"
+            )
+        for path_key in ("GAP_WORK_DIR", "GAP_STD_OUT_FILE", "GAP_STD_ERR_FILE", "GAP_ENV_FILE"):
+            if path_key in job_info:
+                job_info[path_key] = _validate_efile_path(job_info[path_key])
 
         base = self._hpc_base(cid)
         url = f"{base}/apptemplates/{quote(clean_tpl, safe='')}/{quote(clean_sub, safe='')}/job"

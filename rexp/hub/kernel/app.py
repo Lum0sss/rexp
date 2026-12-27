@@ -261,6 +261,7 @@ def create_hub_kernel(
                 "autodl": {"enabled": False},
                 "scnet": {"enabled": False},
                 "mornai": {"enabled": False},
+                "colab": {"enabled": False},
                 "mock": {"enabled": True},
             }
         }

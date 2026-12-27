@@ -18,6 +18,7 @@ import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from rexp.hub.kernel.app import create_hub_kernel
 from rexp.hub.kernel.contracts import AuthContext
 from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.host import PluginContext, PluginHost, RouteError, Router
@@ -33,16 +34,19 @@ from rexp.hub.plugins.collectors.hygon_dcu import (
 )
 from rexp.hub.plugins.modules.colab import (
     ColabConcurrencyError,
+    ColabForbiddenPathError,
     ColabModulePlugin,
     ColabScheduler,
 )
 from rexp.hub.plugins.providers.colab import (
     ColabGuardError,
     ColabProvider,
+    validate_proxy_url,
 )
 from rexp.hub.plugins.providers.scnet import (
     BW1000_MIN_PPN,
     SCNetProvider,
+    _is_bw1000_target,
     sign_scnet_request,
 )
 
@@ -195,6 +199,11 @@ def main() -> int:
         i = 0
         while i < len(rest):
             tok = rest[i]
+            if tok == "--":
+                if i + 1 < len(rest):
+                    script_path = rest[i + 1]
+                    script_args = rest[i + 2 :]
+                break
             if tok in ("-s", "--session", "--gpu", "--tpu") and i + 1 < len(rest):
                 if tok == "--gpu":
                     gpu = rest[i + 1]
@@ -504,6 +513,7 @@ class TestColabProviderAndModuleRealCli(unittest.TestCase):
             sched = ColabScheduler(
                 prov,
                 db_path=db_file,
+                allowed_script_roots=[tmp_path],
                 min_ccu_balance=5.0,
                 default_idle_timeout_s=0.18,
                 reap_interval_s=0.04,
@@ -1246,6 +1256,507 @@ class TestSCNetHpcSlurmAndEfileRealHttp(unittest.TestCase):
             self.assertFalse(unconf.efile_mkdir("101", "/work/new")["configured"])
         finally:
             srv.close()
+
+
+# ---------------------------------------------------------------------------
+# Suite 4: P1 & P2 Security / Invariant Regression Tests (Helium XHigh Review)
+# ---------------------------------------------------------------------------
+
+
+class TestIterationBReviewRegressions(unittest.TestCase):
+    def test_p1_strict_one_session_per_account_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cli_path = _write_fake_colab_cli(tmp_path)
+            cfg_a = tmp_path / "acct-strict"
+            _write_oauth_token(cfg_a, ccu_balance=80.0, burn_rate=1.5)
+
+            prov = ColabProvider(
+                binary=str(cli_path),
+                default_account="strict",
+                accounts={"strict": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+            sched = ColabScheduler(prov, db_path=":memory:", default_idle_timeout_s=60.0, reap_interval_s=5.0)
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            try:
+                # 1. Creating a 2nd session via REST or provider while 1 live session exists -> 409 CONCURRENCY_LIMIT_EXCEEDED
+                _, s1 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "s1", "gpu": "T4", "account": "strict"},
+                    user=_admin_user(),
+                )
+                self.assertEqual(s1["name"], "s1")
+
+                with self.assertRaises(RouteError) as dup_ctx:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions",
+                        body={"name": "s2", "gpu": "T4", "account": "strict"},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(dup_ctx.exception.status, 409)
+                self.assertEqual(dup_ctx.exception.code, "CONCURRENCY_LIMIT_EXCEEDED")
+
+                with self.assertRaises(ColabConcurrencyError):
+                    prov.create_session("s3", gpu="T4", account="strict")
+
+                # Ephemeral job cannot bypass active manual session
+                _, blocked_eph = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "ephemeral", "command": "print('blocked')", "account": "strict"},
+                    user=_admin_user(),
+                )
+                blocked_done = sched.wait_for_job(blocked_eph["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(blocked_done["status"], "failed")
+                self.assertIn("active live session", str(blocked_done["error"]))
+
+                # Stop manual session s1
+                router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions/s1/stop",
+                    body={"account": "strict"},
+                    user=_admin_user(),
+                )
+
+                # 2. Active running ephemeral job blocks POST /api/plugins/colab/sessions with 409
+                _, slow_eph = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "ephemeral",
+                        "command": "print('running')",
+                        "args": ["--sleep", "0.45"],
+                        "account": "strict",
+                    },
+                    user=_admin_user(),
+                )
+                with self.assertRaises(RouteError) as sess_while_job:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions",
+                        body={"name": "during-job", "gpu": "T4", "account": "strict"},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(sess_while_job.exception.status, 409)
+                self.assertEqual(sess_while_job.exception.code, "CONCURRENCY_LIMIT_EXCEEDED")
+                self.assertEqual(sched.wait_for_job(slow_eph["job"]["jobId"], timeout_s=10.0)["status"], "completed")
+
+                # 3. Pooled job on T4 -> mismatched pooled job on L4 MUST stop T4 session FIRST
+                _, p_t4 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "pooled", "gpu": "T4", "command": "echo on-t4", "account": "strict"},
+                    user=_admin_user(),
+                )
+                t4_done = sched.wait_for_job(p_t4["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(t4_done["status"], "completed")
+                t4_sess = t4_done["sessionName"]
+                self.assertEqual(len(prov.list_active_sessions_for_account("strict")), 1)
+
+                _, p_l4 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "pooled", "gpu": "L4", "command": "echo on-l4", "account": "strict"},
+                    user=_admin_user(),
+                )
+                l4_done = sched.wait_for_job(p_l4["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(l4_done["status"], "completed")
+                l4_sess = l4_done["sessionName"]
+                self.assertNotEqual(l4_sess, t4_sess)
+                live_after_l4 = prov.list_active_sessions_for_account("strict")
+                self.assertEqual([s["name"] for s in live_after_l4], [l4_sess])
+
+                # 4. Ephemeral job while L4 pooled session is idle MUST stop L4 pooled session FIRST
+                _, eph_after_pool = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "ephemeral", "gpu": "T4", "command": "print('after-pool')", "account": "strict"},
+                    user=_admin_user(),
+                )
+                self.assertEqual(sched.wait_for_job(eph_after_pool["job"]["jobId"], timeout_s=10.0)["status"], "completed")
+                self.assertEqual(prov.list_active_sessions_for_account("strict"), [])
+
+                # Verify CLI invocation ordering: stop(t4) < new(l4) and stop(l4) < run(after-pool)
+                invs = _read_invocations(cfg_a)
+                idx_stop_t4 = next(i for i, r in enumerate(invs) if r["sub"] == "stop" and t4_sess in r["argv"])
+                idx_new_l4 = next(i for i, r in enumerate(invs) if r["sub"] == "new" and l4_sess in r["argv"])
+                idx_stop_l4 = next(i for i, r in enumerate(invs) if r["sub"] == "stop" and l4_sess in r["argv"])
+                idx_run_after = max(i for i, r in enumerate(invs) if r["sub"] == "run")
+                self.assertLess(idx_stop_t4, idx_new_l4)
+                self.assertLess(idx_stop_l4, idx_run_after)
+            finally:
+                sched.close()
+                store.close()
+
+    def test_p1_scnet_bw1000_ppn_and_extra_job_info_bypass_guards(self) -> None:
+        # _is_bw1000_target checks dcu > 0, GAP_DCU, and queue tokens BEFORE accelerator_type="cpu"
+        self.assertTrue(_is_bw1000_target("normal", "cpu", 1))
+        self.assertTrue(_is_bw1000_target("kshdnormal", "cpu", 0))
+        self.assertTrue(_is_bw1000_target("normal", "cpu", 0, extra_job_info={"gap_dcu": "1"}))
+        self.assertFalse(_is_bw1000_target("cpu_debug", "cpu", 0))
+
+        prov = SCNetProvider(
+            user="u",
+            access_key="ak",
+            secret_key="sk",
+            api_base="http://127.0.0.1:1",
+            www_base="http://127.0.0.1:1",
+        )
+        # Bypass attempt 1: accelerator_type="cpu" with dcu=1 and ppn=4
+        with self.assertRaises(ValueError):
+            prov.submit_hpc_job(
+                "101",
+                "jm-1",
+                queue="normal",
+                cmd="bash run.sh",
+                work_dir="/work/u",
+                dcu=1,
+                ppn=4,
+                accelerator_type="cpu",
+            )
+        # Bypass attempt 2: accelerator_type="cpu" on BW1000 queue (`kshdnormal`) with dcu=0 and ppn=4
+        with self.assertRaises(ValueError):
+            prov.submit_hpc_job(
+                "101",
+                "jm-1",
+                queue="kshdnormal",
+                cmd="bash run.sh",
+                work_dir="/work/u",
+                dcu=0,
+                ppn=4,
+                accelerator_type="cpu",
+            )
+        # Bypass attempt 3: case-insensitive protected GAP_* keys in extra_job_info
+        for bad_extra in (
+            {"gap_ppn": "4"},
+            {"Gap_Ppn": "15"},
+            {"gap_dcu": "1"},
+            {"GAP_DCU": "4"},
+            {"gap_work_dir": "/work/../etc"},
+            {"GAP_STD_OUT_FILE": "relative.out"},
+            {"gap_std_err_file": "/tmp/../etc/err"},
+            {"Gap_Env_File": "/tmp/../etc/env"},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject extra_job_info={bad_extra!r}"):
+                prov.submit_hpc_job(
+                    "101",
+                    "jm-1",
+                    queue="cpu_debug",
+                    cmd="bash run.sh",
+                    work_dir="/work/u",
+                    dcu=0,
+                    ppn=4,
+                    accelerator_type="cpu",
+                    extra_job_info=bad_extra,
+                )
+
+    def test_p1_colab_script_path_confinement_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cli_path = _write_fake_colab_cli(tmp_path)
+            cfg_a = tmp_path / "acct-sec"
+            _write_oauth_token(cfg_a, ccu_balance=80.0, burn_rate=1.0)
+            allowed_dir = tmp_path / "allowed_scripts"
+            allowed_dir.mkdir()
+            outside_script = tmp_path / "outside_secret.py"
+            outside_script.write_text("print('outside')\n", encoding="utf-8")
+            inside_script = allowed_dir / "safe_train.py"
+            inside_script.write_text("print('inside-ok')\n", encoding="utf-8")
+
+            prov = ColabProvider(
+                binary=str(cli_path),
+                default_account="sec",
+                accounts={"sec": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+
+            # 1. No allowedScriptRoots configured -> any script path fails with 403 FORBIDDEN_SCRIPT_PATH
+            sched_locked = ColabScheduler(prov, db_path=":memory:", auto_start=False)
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router_locked = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched_locked).register_routes(
+                router_locked,
+                PluginContext(host, "modules", "colab"),
+            )
+            try:
+                with self.assertRaises(RouteError) as no_root_err:
+                    router_locked.dispatch(
+                        "POST",
+                        "/api/plugins/colab/jobs/submit",
+                        body={"mode": "ephemeral", "script": str(inside_script), "account": "sec"},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(no_root_err.exception.status, 403)
+                self.assertEqual(no_root_err.exception.code, "FORBIDDEN_SCRIPT_PATH")
+            finally:
+                sched_locked.close()
+
+            # 2. With allowedScriptRoots=[allowed_dir] -> outside & traversal return 403, inside succeeds
+            sched_scoped = ColabScheduler(
+                prov,
+                db_path=":memory:",
+                allowed_script_roots=[allowed_dir],
+                auto_start=False,
+            )
+            router_scoped = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched_scoped).register_routes(
+                router_scoped,
+                PluginContext(host, "modules", "colab"),
+            )
+            try:
+                for forbidden in (
+                    str(outside_script),
+                    str(allowed_dir / ".." / "outside_secret.py"),
+                    str(tmp_path / "does_not_exist_outside.py"),
+                ):
+                    with self.assertRaises(RouteError) as forb_err:
+                        router_scoped.dispatch(
+                            "POST",
+                            "/api/plugins/colab/jobs/submit",
+                            body={"mode": "ephemeral", "script": forbidden, "account": "sec"},
+                            user=_admin_user(),
+                        )
+                    self.assertEqual(forb_err.exception.status, 403)
+                    self.assertEqual(forb_err.exception.code, "FORBIDDEN_SCRIPT_PATH")
+
+                with self.assertRaises(ColabForbiddenPathError):
+                    sched_scoped.submit_job(mode="ephemeral", script=str(outside_script), account="sec")
+
+                _, ok_sub = router_scoped.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "ephemeral", "script": str(inside_script), "account": "sec"},
+                    user=_admin_user(),
+                )
+                done = sched_scoped.wait_for_job(ok_sub["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(done["status"], "completed")
+            finally:
+                sched_scoped.close()
+                store.close()
+
+    def test_p1_plugin_host_stops_module_on_stop_all_and_set_enabled_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cli_path = _write_fake_colab_cli(tmp_path)
+            cfg_a = tmp_path / "acct-life"
+            _write_oauth_token(cfg_a, ccu_balance=80.0, burn_rate=1.0)
+
+            prov = ColabProvider(
+                binary=str(cli_path),
+                default_account="life",
+                accounts={"life": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+
+            # Case A: host.set_enabled("modules", "colab", False) invokes module.stop()
+            store1 = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host1 = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store1,
+                ssh_runner=SshRunner(),
+            )
+            mod1 = ColabModulePlugin(provider=prov, db_path=tmp_path / "life1.db")
+            host1.register_provider(prov, enabled=True)
+            host1.register_module(mod1, enabled=True)
+            router1 = Router()
+            host1.mount_module_routes(router1)
+            try:
+                _, sub1 = router1.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "ephemeral",
+                        "command": "print('slow')",
+                        "args": ["--sleep", "10.0"],
+                        "account": "life",
+                    },
+                    user=_admin_user(),
+                )
+                sched1 = mod1._scheduler
+                assert sched1 is not None
+                reaper1 = sched1._reaper_thread
+                assert reaper1 is not None and reaper1.is_alive()
+
+                host1.set_enabled("modules", "colab", False)
+                self.assertTrue(sched1._closed)
+                self.assertFalse(reaper1.is_alive())
+                self.assertFalse(host1.is_module_enabled("colab"))
+                self.assertIsNone(mod1._scheduler)
+            finally:
+                host1.stop_all()
+                store1.close()
+
+            # Case B: host.stop_all() invokes module.stop() cleanly
+            store2 = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host2 = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store2,
+                ssh_runner=SshRunner(),
+            )
+            mod2 = ColabModulePlugin(provider=prov, db_path=tmp_path / "life2.db")
+            host2.register_provider(prov, enabled=True)
+            host2.register_module(mod2, enabled=True)
+            router2 = Router()
+            host2.mount_module_routes(router2)
+            try:
+                router2.dispatch("GET", "/api/plugins/colab/status", user=_admin_user())
+                sched2 = mod2._scheduler
+                assert sched2 is not None
+                reaper2 = sched2._reaper_thread
+                assert reaper2 is not None and reaper2.is_alive()
+
+                host2.stop_all()
+                self.assertTrue(sched2._closed)
+                self.assertFalse(reaper2.is_alive())
+            finally:
+                store2.close()
+
+    def test_p1_max_burn_rate_cannot_loosen_server_guard_and_p2_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cli_path = _write_fake_colab_cli(tmp_path)
+            cfg_a = tmp_path / "acct-burn"
+            _write_oauth_token(cfg_a, ccu_balance=80.0, burn_rate=2.0)
+
+            prov_tight = ColabProvider(
+                binary=str(cli_path),
+                default_account="burn",
+                max_burn_rate=1.5,
+                accounts={"burn": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+            sched_tight = ColabScheduler(prov_tight, db_path=":memory:", max_burn_rate=1.5, auto_start=False)
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov_tight, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov_tight, scheduler=sched_tight).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            try:
+                # Caller trying to loosen maxBurnRate=100.0 cannot override server 1.5/h limit
+                with self.assertRaises(RouteError) as sess_burn_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions",
+                        body={"name": "burn-s1", "gpu": "T4", "account": "burn", "maxBurnRate": 100.0},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(sess_burn_err.exception.status, 409)
+                self.assertEqual(sess_burn_err.exception.code, "CCU_GUARD_REJECTED")
+
+                with self.assertRaises(RouteError) as job_burn_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/jobs/submit",
+                        body={"mode": "ephemeral", "command": "print(1)", "account": "burn", "maxBurnRate": 100.0},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(job_burn_err.exception.status, 409)
+                self.assertEqual(job_burn_err.exception.code, "CCU_GUARD_REJECTED")
+
+                # Non-finite / non-positive maxBurnRate values rejected with 400
+                for bad_rate in (0, -1.5, float("nan"), float("inf"), True):
+                    with self.assertRaises(RouteError) as bad_err:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/colab/jobs/submit",
+                            body={"mode": "ephemeral", "command": "print(1)", "account": "burn", "maxBurnRate": bad_rate},
+                            user=_admin_user(),
+                        )
+                    self.assertEqual(bad_err.exception.status, 400)
+            finally:
+                sched_tight.close()
+
+            # Per-job maxBurnRate tightening & SQLite persistence
+            prov_loose = ColabProvider(
+                binary=str(cli_path),
+                default_account="burn",
+                max_burn_rate=5.0,
+                accounts={"burn": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+            sched_loose = ColabScheduler(prov_loose, db_path=tmp_path / "burn.db", max_burn_rate=5.0, auto_start=False)
+            try:
+                # Tighter caller limit (1.5 < burn_rate 2.0) blocks submission
+                with self.assertRaises(ColabGuardError):
+                    sched_loose.submit_job(mode="ephemeral", command="print(1)", account="burn", max_burn_rate=1.5)
+
+                # Valid tighter caller limit (3.0 < server 5.0, >= burn_rate 2.0) persists as 3.0
+                j = sched_loose.submit_job(mode="ephemeral", command="print('ok')", account="burn", max_burn_rate=3.0)
+                done = sched_loose.wait_for_job(j["jobId"], timeout_s=10.0)
+                self.assertEqual(done["status"], "completed")
+                self.assertEqual(done["maxBurnRate"], 3.0)
+            finally:
+                sched_loose.close()
+                store.close()
+
+            # P2 #1: --mock mode disables `colab` provider
+            kernel = create_hub_kernel(mock_mode=True, sqlite_path=":memory:", discover_entry_points=False)
+            try:
+                self.assertFalse(kernel.registry.is_enabled("providers", "colab"))
+                self.assertFalse(kernel.plugin_host.providers["colab"]["enabled"])
+            finally:
+                kernel.stop()
+
+            # P2 #2: build_run_argv inserts `--` before script_path
+            argv, _ = prov_loose.build_run_argv("-weird-name.py", args=["--flag"], gpu="T4", account="burn")
+            dash_idx = argv.index("--")
+            self.assertEqual(argv[dash_idx + 1], "-weird-name.py")
+            self.assertEqual(argv[dash_idx + 2], "--flag")
+
+            # P2 #3: validate_proxy_url redacts credentials in error messages
+            for bad_proxy in (
+                "ftp://alice:supersecret@proxy.example.local:8080",
+                "http://alice:supersecret@proxy.example.local:8080\ninjected",
+            ):
+                with self.assertRaises(ValueError) as perr:
+                    validate_proxy_url(bad_proxy)
+                self.assertNotIn("supersecret", str(perr.exception))
+                self.assertNotIn("alice", str(perr.exception))
+
+            # P2 #4: hygon_dcu.py preserves `usedMiB` unit on per-card & system PID dict entries
+            hy_payload = {
+                "card0": {
+                    "DCU use (%)": "50",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "6442450944",
+                    "Unique ID": "0xcard0",
+                    "PID101": {"name": "worker_a", "usedMiB": 4096},
+                },
+                "system": {
+                    "PID202": {"name": "worker_b", "GPU(s)": "0", "usedMiB": 2048},
+                },
+            }
+            _, hy_procs = parse_hygon_smi_json(hy_payload)
+            by_pid = {p["pid"]: p["usedMiB"] for p in hy_procs}
+            self.assertEqual(by_pid[101], 4096)
+            self.assertEqual(by_pid[202], 2048)
 
 
 if __name__ == "__main__":

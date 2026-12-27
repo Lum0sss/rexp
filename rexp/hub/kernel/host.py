@@ -761,6 +761,7 @@ class PluginHost:
 
             providers_to_stop: list[tuple[str, Any]] = []
             providers_to_start: list[tuple[str, Any]] = []
+            modules_to_stop: list[tuple[str, Any]] = []
 
             with self._lock:
                 started = self._started
@@ -783,6 +784,14 @@ class PluginHost:
                                 entry["status"] = "disabled"
                             elif not was_enabled and now_enabled and started:
                                 providers_to_start.append((pid, entry["plugin"]))
+                        elif category == "modules":
+                            if was_enabled and not now_enabled:
+                                modules_to_stop.append((pid, entry["plugin"]))
+                                entry["status"] = "disabled"
+                            elif not now_enabled:
+                                entry["status"] = "disabled"
+                            elif entry["status"] == "disabled":
+                                entry["status"] = "running"
                         elif category == "collectors":
                             if not now_enabled:
                                 entry["status"] = "disabled"
@@ -794,7 +803,14 @@ class PluginHost:
                             elif entry["status"] == "disabled":
                                 entry["status"] = "running"
 
-            # Execute provider stop/start strictly outside self._lock
+            # Execute module & provider stop/start strictly outside self._lock
+            for _mid, plugin in modules_to_stop:
+                try:
+                    if hasattr(plugin, "stop"):
+                        plugin.stop()
+                except Exception:
+                    pass
+
             for pid, plugin in providers_to_stop:
                 with self._get_provider_lock(pid):
                     try:
@@ -1087,12 +1103,120 @@ class PluginHost:
                 "entryPointErrors": list(self._entry_point_errors),
             }
 
+    def set_enabled(self, category: str, plugin_id: str, enabled: bool) -> bool:
+        """Toggle a registered plugin's enabled state and invoke lifecycle `.stop()` outside `self._lock`."""
+        cat = str(category or "").strip().lower()
+        pid = str(plugin_id or "").strip()
+        target_enabled = bool(enabled)
+
+        module_to_stop: Any = None
+        provider_to_stop: tuple[str, Any] | None = None
+        provider_to_start: tuple[str, Any] | None = None
+        sync_collectors = False
+        refresh_schedulers = False
+
+        with self._lock:
+            if cat == "auth":
+                store_map = self.auth_plugins
+            elif cat == "schedulers":
+                store_map = self.schedulers if pid in self.schedulers else self.preemption_hooks
+            elif cat == "providers":
+                store_map = self.providers
+            elif cat == "collectors":
+                store_map = self.collectors
+            elif cat == "modules":
+                store_map = self.modules
+            else:
+                raise KeyError(f"Unknown plugin category: {category!r}")
+
+            entry = store_map.get(pid)
+            if entry is None:
+                raise KeyError(f"Plugin not found: {category}/{plugin_id}")
+
+            was_enabled = bool(entry["enabled"])
+            entry["enabled"] = target_enabled
+
+            if cat == "modules":
+                if not target_enabled:
+                    entry["status"] = "disabled"
+                    module_to_stop = entry["plugin"]
+                elif entry["status"] == "disabled":
+                    entry["status"] = "running"
+            elif cat == "providers":
+                if was_enabled and not target_enabled:
+                    entry["status"] = "disabled"
+                    provider_to_stop = (pid, entry["plugin"])
+                elif not was_enabled and target_enabled and self._started:
+                    provider_to_start = (pid, entry["plugin"])
+                elif not target_enabled:
+                    entry["status"] = "disabled"
+            elif cat == "collectors":
+                if not target_enabled:
+                    entry["status"] = "disabled"
+                elif entry["status"] == "disabled":
+                    entry["status"] = "running" if self.on_demand.monitoring_active else "standby"
+                sync_collectors = True
+            elif cat == "schedulers":
+                if not target_enabled:
+                    entry["status"] = "disabled"
+                elif entry["status"] == "disabled":
+                    entry["status"] = "running"
+                refresh_schedulers = True
+            else:
+                entry["status"] = "standby" if target_enabled else "disabled"
+
+        # Execute lifecycle hooks strictly outside self._lock
+        if module_to_stop is not None and hasattr(module_to_stop, "stop"):
+            try:
+                module_to_stop.stop()
+            except Exception:
+                pass
+        if provider_to_stop is not None:
+            p_id, plugin = provider_to_stop
+            with self._get_provider_lock(p_id):
+                try:
+                    if hasattr(plugin, "stop"):
+                        plugin.stop()
+                except Exception:
+                    pass
+        if provider_to_start is not None:
+            p_id, plugin = provider_to_start
+            with self._get_provider_lock(p_id):
+                try:
+                    ctx = PluginContext(self, "providers", p_id)
+                    plugin.start(ctx)
+                    if hasattr(plugin, "on_monitoring_active"):
+                        plugin.on_monitoring_active(self.on_demand.monitoring_active, ctx)
+                    with self._lock:
+                        if p_id in self.providers:
+                            self.providers[p_id]["status"] = "running"
+                            self.providers[p_id]["error"] = None
+                            self.providers[p_id]["startedAt"] = _now_ms()
+                except Exception as exc:
+                    with self._lock:
+                        if p_id in self.providers:
+                            self.providers[p_id]["status"] = "error"
+                            self.providers[p_id]["error"] = str(exc)
+        if sync_collectors:
+            self._sync_all_collectors()
+        if refresh_schedulers:
+            self._refresh_schedulers()
+        self.event_bus.emit("plugin:status", self.get_plugin_statuses())
+        return target_enabled
+
     def stop_all(self) -> None:
         self.on_demand.cancel_timers()
         self._detach_all_collectors()
         with self._lock:
+            modules_list = [(mid, entry["plugin"]) for mid, entry in self.modules.items()]
             providers_list = [(pid, entry["plugin"]) for pid, entry in self.providers.items()]
             self._started = False
+        for _mid, plugin in modules_list:
+            try:
+                if hasattr(plugin, "stop"):
+                    plugin.stop()
+            except Exception:
+                pass
         for pid, plugin in providers_list:
             with self._get_provider_lock(pid):
                 try:

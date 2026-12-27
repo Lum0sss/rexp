@@ -529,8 +529,16 @@ def _extract_processes(
             pid = int(m.group(1))
             if isinstance(v, Mapping):
                 fname = str(v.get("Process Name") or v.get("process_name") or v.get("name") or "unknown")
-                mem_raw = v.get("VRAM Used") or v.get("vram_used") or v.get("vram_used_bytes") or v.get("usedMiB")
-                used_mib = _bytes_or_mem_to_mib(mem_raw, key_hint="VRAM Used (B)") or 0
+                mem_key = next(
+                    (
+                        mk
+                        for mk in ("usedMiB", "VRAM Used", "vram_used_bytes", "vram_used", "used_memory")
+                        if mk in v and not _is_sentinel(v[mk])
+                    ),
+                    "",
+                )
+                mem_hint = mem_key if mem_key == "usedMiB" else (f"{mem_key} (B)" if mem_key else "(B)")
+                used_mib = _bytes_or_mem_to_mib(v[mem_key], key_hint=mem_hint) or 0 if mem_key else 0
                 _add_proc(idx, pid, fname, used_mib, user=v.get("user"))
             else:
                 parts = [p.strip() for p in str(v).split(",")]
@@ -549,12 +557,16 @@ def _extract_processes(
             pid = int(m.group(1))
             if isinstance(v, Mapping):
                 fname = str(v.get("Process Name") or v.get("process_name") or v.get("name") or "unknown")
-                mem_raw = (
-                    v.get("VRAM Used")
-                    if "VRAM Used" in v
-                    else v.get("vram_used", v.get("vram_used_bytes", v.get("usedMiB", 0)))
+                mem_key = next(
+                    (
+                        mk
+                        for mk in ("usedMiB", "VRAM Used", "vram_used_bytes", "vram_used", "used_memory")
+                        if mk in v and not _is_sentinel(v[mk])
+                    ),
+                    "",
                 )
-                used_mib = _bytes_or_mem_to_mib(mem_raw, key_hint="(B)") or 0
+                mem_hint = mem_key if mem_key == "usedMiB" else (f"{mem_key} (B)" if mem_key else "(B)")
+                used_mib = _bytes_or_mem_to_mib(v[mem_key], key_hint=mem_hint) or 0 if mem_key else 0
                 explicit_gpus = (
                     v.get("GPU(s)")
                     if "GPU(s)" in v

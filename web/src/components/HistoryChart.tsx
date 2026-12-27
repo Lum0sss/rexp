@@ -273,8 +273,12 @@ export const HistoryChart: React.FC<HistoryChartProps> = ({
     const next = [data, d0, d1, gapMs];
     if (!u || next.every((v, i) => Object.is(v, appliedRef.current[i]))) return;
     appliedRef.current = next;
-    resyncRef.current = true;
-    u.setData(data);
+    resyncRef.current = pinRef.current !== null && (u.cursor.left ?? -1) >= 0;
+    try {
+      u.setData(data);
+    } finally {
+      resyncRef.current = false;
+    }
   }, [data, d0, d1, gapMs]);
 
   // ── Rules / end label only change chrome drawn in hooks ────────────────────
@@ -287,8 +291,12 @@ export const HistoryChart: React.FC<HistoryChartProps> = ({
   useEffect(() => {
     const u = plotRef.current;
     if (!u || width <= 0 || u.width === width) return;
-    resyncRef.current = true;
-    u.setSize({ width, height });
+    resyncRef.current = pinRef.current !== null && (u.cursor.left ?? -1) >= 0;
+    try {
+      u.setSize({ width, height });
+    } finally {
+      resyncRef.current = false;
+    }
   }, [width, height]);
 
   const hoverIdx = hover ? nearestIndex(timestamps, hover.ts) : -1;
@@ -511,7 +519,11 @@ function buildOptions(
           if (left < 0 && !resync) pinRef.current = null;
           if (pin === null || (left < 0 && !resync)) return [-10, -10];
           const pos = u.valToPos(xs[nearestIndex(xs, pin)], "x");
-          return pos < -1 || pos > u.bbox.width / uPlot.pxRatio + 1 ? [-10, y] : [pos, y];
+          if (pos < -1 || pos > u.bbox.width / uPlot.pxRatio + 1) {
+            pinRef.current = null;
+            return [-10, y];
+          }
+          return [pos, y];
         }
         const idx = u.posToIdx(left);
         const ts = xs[idx];

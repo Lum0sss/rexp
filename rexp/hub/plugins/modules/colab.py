@@ -28,19 +28,23 @@ from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.providers.colab import (
     ColabCliUnavailableError,
+    ColabConcurrencyError,
     ColabGuardError,
     ColabNotConfiguredError,
     ColabProvider,
+    tightest_max_burn_rate,
     validate_colab_accelerator,
     validate_colab_ident,
+    validate_non_negative_finite,
+    validate_optional_positive_rate,
 )
 
 TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
 VALID_JOB_MODES = frozenset({"ephemeral", "pooled"})
 
 
-class ColabConcurrencyError(RuntimeError):
-    """Raised when an account exceeds its configured Colab concurrency limit."""
+class ColabForbiddenPathError(PermissionError):
+    """Raised when a submitted script path is not inside configured `allowedScriptRoots`."""
 
 
 def _now_ms() -> int:
@@ -136,6 +140,7 @@ class ColabScheduler:
         *,
         db_path: str | Path = ":memory:",
         work_dir: str | Path | None = None,
+        allowed_script_roots: Sequence[str | Path] | None = None,
         min_ccu_balance: float = 0.0,
         max_burn_rate: float | None = None,
         max_concurrency_per_account: int | None = None,
@@ -146,14 +151,19 @@ class ColabScheduler:
     ) -> None:
         self.provider = provider
         self.db_path = str(db_path)
-        self.min_ccu_balance = max(0.0, float(min_ccu_balance))
-        self.max_burn_rate = float(max_burn_rate) if max_burn_rate is not None else None
+        self.min_ccu_balance = validate_non_negative_finite(min_ccu_balance, "minCcuBalance")
+        self.max_burn_rate = validate_optional_positive_rate(max_burn_rate, "maxBurnRate")
         self.max_concurrency_per_account = (
             max(1, int(max_concurrency_per_account)) if max_concurrency_per_account is not None else None
         )
         self.default_idle_timeout_s = max(0.0, float(default_idle_timeout_s))
         self.reap_interval_s = max(0.02, float(reap_interval_s))
         self.max_log_chars = max(4096, int(max_log_chars))
+        self.allowed_script_roots: tuple[Path, ...] = tuple(
+            Path(str(r)).expanduser().resolve()
+            for r in (allowed_script_roots or ())
+            if str(r or "").strip()
+        )
 
         if work_dir is not None:
             self._work_dir = Path(work_dir)
@@ -210,6 +220,7 @@ class ColabScheduler:
                     ccu_balance_at_submit REAL,
                     idle_timeout_s REAL NOT NULL DEFAULT 300.0,
                     min_ccu_balance REAL NOT NULL DEFAULT 0.0,
+                    max_burn_rate REAL,
                     created_at_ms INTEGER NOT NULL,
                     started_at_ms INTEGER,
                     finished_at_ms INTEGER,
@@ -238,6 +249,12 @@ class ColabScheduler:
                     ON colab_pooled_sessions (account, status, last_used_at_ms);
                 """
             )
+            cols = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(colab_jobs)").fetchall()
+            }
+            if "max_burn_rate" not in cols:
+                self._conn.execute("ALTER TABLE colab_jobs ADD COLUMN max_burn_rate REAL")
             self._conn.commit()
 
     def _recover_interrupted_rows(self) -> None:
@@ -292,15 +309,108 @@ class ColabScheduler:
             return min(self.max_concurrency_per_account, prov_limit) if prov_limit > 0 else self.max_concurrency_per_account
         return max(1, prov_limit)
 
-    def _effective_min_ccu(self, account: str, requested: float | None = None) -> float:
+    def _effective_min_ccu(self, account: str, requested: Any = None) -> float:
         acct_min = self.provider.get_account_min_ccu(account)
-        return max(0.0, self.min_ccu_balance, acct_min, float(requested) if requested is not None else 0.0)
+        req_min = validate_non_negative_finite(requested, "minCcuBalance") if requested is not None else 0.0
+        return max(0.0, self.min_ccu_balance, acct_min, req_min)
+
+    def _effective_max_burn_rate(self, account: str, requested: Any = None) -> float | None:
+        acct_burn = self.provider.get_account_max_burn_rate(account)
+        return tightest_max_burn_rate(self.max_burn_rate, acct_burn, requested)
+
+    def _resolve_allowed_script(self, script: str) -> str:
+        raw = str(script or "").strip()
+        if any(ch in raw for ch in ("\r", "\n", "\x00")):
+            raise ColabForbiddenPathError("Script path contains invalid control characters")
+        if not self.allowed_script_roots:
+            raise ColabForbiddenPathError(
+                "Submitting server-side script paths requires explicitly configured allowedScriptRoots"
+            )
+        resolved = Path(raw).expanduser().resolve(strict=False)
+        if not any(resolved.is_relative_to(root) for root in self.allowed_script_roots):
+            raise ColabForbiddenPathError(
+                f"Script path is outside configured allowedScriptRoots: {raw!r}"
+            )
+        if not resolved.is_file():
+            raise ValueError(f"Script file does not exist: {raw}")
+        return str(resolved)
+
+    def count_active_sessions_and_jobs(self, account: str) -> tuple[int, int]:
+        """Return `(occupied_slots, account_limit)` counting live sessions, tracked pools & running jobs."""
+        acct_name = self.provider.resolve_account(account)["name"]
+        limit = self._account_limit(acct_name)
+        live_sessions = self.provider.list_active_sessions_for_account(account=acct_name)
+        live_names = {str(s["name"]) for s in live_sessions}
+
+        with self._state_lock:
+            running_ids = set(self._running_by_account.get(acct_name, set()))
+            with self._db_lock:
+                if self._closed:
+                    tracked_names: set[str] = set()
+                    running_rows: list[sqlite3.Row] = []
+                else:
+                    pool_rows = self._conn.execute(
+                        "SELECT session_name FROM colab_pooled_sessions WHERE account = ? AND status IN ('ready', 'busy', 'stopping')",
+                        (acct_name,),
+                    ).fetchall()
+                    tracked_names = {str(r["session_name"]) for r in pool_rows}
+                    if running_ids:
+                        placeholders = ",".join("?" for _ in running_ids)
+                        running_rows = self._conn.execute(
+                            f"SELECT job_id, session_name FROM colab_jobs WHERE job_id IN ({placeholders})",
+                            tuple(running_ids),
+                        ).fetchall()
+                    else:
+                        running_rows = []
+
+        union_sessions = live_names | tracked_names
+        extra_running_jobs = sum(
+            1
+            for r in running_rows
+            if not (r["session_name"] and str(r["session_name"]) in union_sessions)
+        )
+        # Account for running jobs whose DB row was not yet returned or had no session_name
+        missing_rows = max(0, len(running_ids) - len(running_rows))
+        occupied = len(union_sessions) + extra_running_jobs + missing_rows
+        return occupied, limit
+
+    def _drain_idle_pooled_sessions_for_account(self, account: str) -> list[str]:
+        """Stop all idle `ready` pooled sessions on `account` so only 1 session can exist at a time."""
+        candidates: list[str] = []
+        with self._state_lock:
+            with self._db_lock:
+                if self._closed:
+                    return []
+                rows = self._conn.execute(
+                    "SELECT session_name FROM colab_pooled_sessions WHERE account = ? AND status = 'ready'",
+                    (account,),
+                ).fetchall()
+                for row in rows:
+                    sess_name = str(row["session_name"])
+                    self._conn.execute(
+                        "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE session_name = ? AND status = 'ready'",
+                        (sess_name,),
+                    )
+                    candidates.append(sess_name)
+                if candidates:
+                    self._conn.commit()
+
+        stopped: list[str] = []
+        for sess_name in candidates:
+            try:
+                self.provider.stop_session(sess_name, account=account)
+            except Exception:
+                pass
+            self.mark_session_stopped(sess_name)
+            stopped.append(sess_name)
+        return stopped
 
     def _row_to_job(self, row: sqlite3.Row) -> dict[str, Any]:
         try:
             args = json.loads(row["args_json"] or "[]")
         except ValueError:
             args = []
+        raw_max_burn = row["max_burn_rate"] if "max_burn_rate" in row.keys() else None
         return {
             "jobId": row["job_id"],
             "name": row["name"],
@@ -319,6 +429,7 @@ class ColabScheduler:
             "ccuBalanceAtSubmit": row["ccu_balance_at_submit"],
             "idleTimeoutSeconds": float(row["idle_timeout_s"]),
             "minCcuBalance": float(row["min_ccu_balance"]),
+            "maxBurnRate": float(raw_max_burn) if raw_max_burn is not None else None,
             "createdAt": int(row["created_at_ms"]),
             "startedAt": int(row["started_at_ms"]) if row["started_at_ms"] is not None else None,
             "finishedAt": int(row["finished_at_ms"]) if row["finished_at_ms"] is not None else None,
@@ -538,10 +649,7 @@ class ColabScheduler:
         if not clean_script and not clean_cmd:
             raise ValueError("Either 'command' or 'script' must be provided")
         if clean_script:
-            sp = Path(clean_script)
-            if not sp.is_file():
-                raise ValueError(f"Script file does not exist: {clean_script}")
-            clean_script = str(sp.resolve())
+            clean_script = self._resolve_allowed_script(clean_script)
 
         clean_gpu = validate_colab_accelerator(gpu, "gpu") if gpu else None
         clean_tpu = validate_colab_accelerator(tpu, "tpu") if tpu else None
@@ -558,7 +666,7 @@ class ColabScheduler:
             raise ColabNotConfiguredError(f"Colab OAuth token is not configured for account '{acct_name}'")
 
         eff_min_ccu = self._effective_min_ccu(acct_name, min_ccu_balance)
-        eff_max_burn = max_burn_rate if max_burn_rate is not None else self.max_burn_rate
+        eff_max_burn = self._effective_max_burn_rate(acct_name, max_burn_rate)
         guard = self.provider.check_ccu_guard(
             min_ccu_balance=eff_min_ccu,
             max_burn_rate=eff_max_burn,
@@ -567,7 +675,11 @@ class ColabScheduler:
         if not guard["allowed"]:
             raise ColabGuardError(guard["reason"])
 
-        eff_idle_s = self.default_idle_timeout_s if idle_timeout_s is None else max(0.0, float(idle_timeout_s))
+        eff_idle_s = (
+            self.default_idle_timeout_s
+            if idle_timeout_s is None
+            else validate_non_negative_finite(idle_timeout_s, "idleTimeoutSeconds")
+        )
         job_id = f"colab-{uuid.uuid4().hex[:12]}"
         job_name = str(name or "").strip() or f"{clean_mode}-{job_id[-6:]}"
         args_list = [str(a) for a in (args or ())]
@@ -590,9 +702,9 @@ class ColabScheduler:
                     INSERT INTO colab_jobs (
                         job_id, name, mode, account, gpu, tpu, high_mem, session_name,
                         script_path, command, args_json, status, exit_code, error, logs,
-                        ccu_balance_at_submit, idle_timeout_s, min_ccu_balance,
+                        ccu_balance_at_submit, idle_timeout_s, min_ccu_balance, max_burn_rate,
                         created_at_ms, started_at_ms, finished_at_ms, updated_at_ms, submitted_by
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, '', ?, ?, ?, ?, NULL, NULL, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, '', ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
                     """,
                     (
                         job_id,
@@ -609,6 +721,7 @@ class ColabScheduler:
                         ccu_bal,
                         eff_idle_s,
                         eff_min_ccu,
+                        eff_max_burn,
                         now,
                         now,
                         submitted_by,
@@ -687,6 +800,8 @@ class ColabScheduler:
         high_mem: bool,
         requested_session: str | None,
         idle_timeout_s: float,
+        min_ccu_balance: float = 0.0,
+        max_burn_rate: float | None = None,
     ) -> str:
         now = _now_ms()
         with self._state_lock:
@@ -729,6 +844,10 @@ class ColabScheduler:
                     self._conn.commit()
                     return sess_name
 
+        # No matching idle pooled session: stop any mismatched idle pooled sessions on this account FIRST
+        # so a Google account never exceeds its 1-session-per-account concurrency invariant!
+        self._drain_idle_pooled_sessions_for_account(account)
+
         # Provision a new pooled session outside state_lock
         desired_name = requested_session or f"pool-{account}-{uuid.uuid4().hex[:8]}"
         created = self.provider.create_session(
@@ -737,7 +856,8 @@ class ColabScheduler:
             tpu=tpu,
             high_mem=high_mem,
             account=account,
-            min_ccu_balance=0.0,
+            min_ccu_balance=min_ccu_balance,
+            max_burn_rate=max_burn_rate,
         )
         sess_name = str(created["name"])
         now2 = _now_ms()
@@ -795,12 +915,13 @@ class ColabScheduler:
                     final_status = "cancelled"
                     return
 
-            # Re-check CCU guard before launching queued/pending workload
-            min_ccu = float(job.get("minCcuBalance") or 0.0)
-            if min_ccu > 0.0 or (self.max_burn_rate is not None and self.max_burn_rate > 0.0):
+            # Re-check CCU guard before launching queued/pending workload (including persisted maxBurnRate)
+            min_ccu = self._effective_min_ccu(account, job.get("minCcuBalance"))
+            eff_max_burn = self._effective_max_burn_rate(account, job.get("maxBurnRate"))
+            if min_ccu > 0.0 or eff_max_burn is not None:
                 guard = self.provider.check_ccu_guard(
                     min_ccu_balance=min_ccu,
-                    max_burn_rate=self.max_burn_rate,
+                    max_burn_rate=eff_max_burn,
                     account=account,
                 )
                 if not guard["allowed"]:
@@ -810,6 +931,15 @@ class ColabScheduler:
 
             mode = job["mode"]
             if mode == "ephemeral":
+                # Stop any idle pooled session on the same Google account before launching `colab run`
+                self._drain_idle_pooled_sessions_for_account(account)
+                live_sessions = self.provider.list_active_sessions_for_account(account=account)
+                limit = self._account_limit(account)
+                if len(live_sessions) >= limit:
+                    raise ColabConcurrencyError(
+                        f"Account '{account}' already has {len(live_sessions)}/{limit} active live session(s); "
+                        "cannot start concurrent ephemeral `colab run`"
+                    )
                 script_path = job.get("script")
                 if not script_path:
                     temp_script = self._work_dir / f"{job_id}.py"
@@ -833,6 +963,8 @@ class ColabScheduler:
                     high_mem=bool(job.get("highMem")),
                     requested_session=job.get("sessionName"),
                     idle_timeout_s=float(job.get("idleTimeoutSeconds") or self.default_idle_timeout_s),
+                    min_ccu_balance=min_ccu,
+                    max_burn_rate=eff_max_burn,
                 )
                 with self._db_lock:
                     self._conn.execute(
@@ -1073,11 +1205,13 @@ class ColabModulePlugin:
         scheduler: ColabScheduler | None = None,
         db_path: str | Path | None = None,
         work_dir: str | Path | None = None,
+        allowed_script_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._explicit_provider = provider
         self._explicit_scheduler = scheduler
         self._explicit_db_path = db_path
         self._explicit_work_dir = work_dir
+        self._explicit_allowed_script_roots = allowed_script_roots
         self._lock = threading.RLock()
         self._scheduler: ColabScheduler | None = scheduler
 
@@ -1100,15 +1234,25 @@ class ColabModulePlugin:
             cfg = ctx.get_plugin_config() if (ctx is not None and hasattr(ctx, "get_plugin_config")) else {}
             cfg = dict(cfg or {})
             db_path = self._explicit_db_path if self._explicit_db_path is not None else _infer_sqlite_path(ctx, cfg)
-            min_ccu = float(cfg.get("minCcuBalance") or 0.0)
-            max_burn = float(cfg["maxBurnRate"]) if cfg.get("maxBurnRate") is not None else None
+            min_ccu = validate_non_negative_finite(cfg.get("minCcuBalance") or 0.0, "minCcuBalance")
+            max_burn = validate_optional_positive_rate(cfg.get("maxBurnRate"), "maxBurnRate")
             max_conc = int(cfg["maxConcurrencyPerAccount"]) if cfg.get("maxConcurrencyPerAccount") is not None else None
             idle_s = float(cfg.get("idleTimeoutSeconds", 300.0))
             reap_s = float(cfg.get("reapIntervalSeconds", 5.0))
+            roots_src = (
+                self._explicit_allowed_script_roots
+                if self._explicit_allowed_script_roots is not None
+                else (cfg.get("allowedScriptRoots") or cfg.get("allowed_script_roots") or ())
+            )
+            if isinstance(roots_src, (str, Path)):
+                roots_list: Sequence[str | Path] = (roots_src,)
+            else:
+                roots_list = tuple(roots_src)
             self._scheduler = ColabScheduler(
                 prov,
                 db_path=db_path,
                 work_dir=self._explicit_work_dir,
+                allowed_script_roots=roots_list,
                 min_ccu_balance=min_ccu,
                 max_burn_rate=max_burn,
                 max_concurrency_per_account=max_conc,
@@ -1125,15 +1269,17 @@ class ColabModulePlugin:
             except Exception:
                 pass
 
-    def _translate_error(self, exc: Exception) -> RouteError:
+    def _translate_error(self, exc: Exception, *, concurrency_status: int = 429) -> RouteError:
         if isinstance(exc, RouteError):
             return exc
+        if isinstance(exc, ColabForbiddenPathError):
+            return RouteError(403, str(exc), code="FORBIDDEN_SCRIPT_PATH")
         if isinstance(exc, (ColabCliUnavailableError, ColabNotConfiguredError)):
             return RouteError(503, str(exc), code="COLAB_UNAVAILABLE")
         if isinstance(exc, ColabGuardError):
             return RouteError(409, str(exc), code="CCU_GUARD_REJECTED")
         if isinstance(exc, ColabConcurrencyError):
-            return RouteError(429, str(exc), code="CONCURRENCY_LIMIT_EXCEEDED")
+            return RouteError(concurrency_status, str(exc), code="CONCURRENCY_LIMIT_EXCEEDED")
         if isinstance(exc, KeyError):
             return RouteError(404, str(exc), code="NOT_FOUND")
         if isinstance(exc, ValueError):
@@ -1196,20 +1342,46 @@ class ColabModulePlugin:
                     "highMem",
                     default=False,
                 )
-                min_ccu = float(body["minCcuBalance"]) if body.get("minCcuBalance") is not None else None
+                min_ccu_raw = body.get("minCcuBalance")
+                if min_ccu_raw is None:
+                    min_ccu_raw = body.get("min_ccu_balance")
+                min_ccu = (
+                    validate_non_negative_finite(min_ccu_raw, "minCcuBalance")
+                    if min_ccu_raw is not None
+                    else None
+                )
+                max_burn_raw = body.get("maxBurnRate")
+                if max_burn_raw is None:
+                    max_burn_raw = body.get("max_burn_rate")
+                max_burn = validate_optional_positive_rate(max_burn_raw, "maxBurnRate")
                 sched = self._get_scheduler(ctx)
-                eff_min = max(sched.min_ccu_balance, min_ccu or 0.0) if (sched.min_ccu_balance > 0 or min_ccu) else None
+                acct_name = prov.resolve_account(body.get("account"))["name"]
+                eff_min = sched._effective_min_ccu(acct_name, min_ccu)
+                eff_max_burn = sched._effective_max_burn_rate(acct_name, max_burn)
+
+                occupied, limit = sched.count_active_sessions_and_jobs(acct_name)
+                if occupied >= limit:
+                    raise ColabConcurrencyError(
+                        f"Account '{acct_name}' already has {occupied}/{limit} active session(s)/job(s); "
+                        "stop or wait for completion before creating another session"
+                    )
+
                 res = prov.create_session(
                     name=body.get("name") or body.get("sessionName"),
                     gpu=body.get("gpu"),
                     tpu=body.get("tpu"),
                     high_mem=high_mem,
-                    account=body.get("account"),
-                    min_ccu_balance=eff_min,
+                    account=acct_name,
+                    min_ccu_balance=eff_min if eff_min > 0.0 else None,
+                    max_burn_rate=eff_max_burn,
                 )
                 pooled = parse_strict_bool(body.get("pooled"), "pooled", default=False)
                 if pooled:
-                    idle_s = float(body["idleTimeoutSeconds"]) if body.get("idleTimeoutSeconds") is not None else None
+                    idle_s = (
+                        validate_non_negative_finite(body["idleTimeoutSeconds"], "idleTimeoutSeconds")
+                        if body.get("idleTimeoutSeconds") is not None
+                        else None
+                    )
                     res["pooledSession"] = sched.register_pooled_session(
                         res["name"],
                         account=res["account"],
@@ -1219,7 +1391,7 @@ class ColabModulePlugin:
                         idle_timeout_s=idle_s,
                     )
             except Exception as exc:
-                raise self._translate_error(exc) from exc
+                raise self._translate_error(exc, concurrency_status=409) from exc
 
             self._record_event(
                 ctx,
@@ -1293,13 +1465,23 @@ class ColabModulePlugin:
                 idle_raw = body.get("idleTimeoutSeconds")
                 if idle_raw is None:
                     idle_raw = body.get("idle_timeout_s")
-                idle_s = float(idle_raw) if idle_raw is not None else None
+                idle_s = (
+                    validate_non_negative_finite(idle_raw, "idleTimeoutSeconds")
+                    if idle_raw is not None
+                    else None
+                )
                 min_ccu_raw = body.get("minCcuBalance")
                 if min_ccu_raw is None:
                     min_ccu_raw = body.get("min_ccu_balance")
-                min_ccu = float(min_ccu_raw) if min_ccu_raw is not None else None
+                min_ccu = (
+                    validate_non_negative_finite(min_ccu_raw, "minCcuBalance")
+                    if min_ccu_raw is not None
+                    else None
+                )
                 max_burn_raw = body.get("maxBurnRate")
-                max_burn = float(max_burn_raw) if max_burn_raw is not None else None
+                if max_burn_raw is None:
+                    max_burn_raw = body.get("max_burn_rate")
+                max_burn = validate_optional_positive_rate(max_burn_raw, "maxBurnRate")
 
                 job = sched.submit_job(
                     mode=str(body.get("mode") or "ephemeral"),
@@ -1378,7 +1560,11 @@ class ColabModulePlugin:
         router.post("/api/plugins/colab/jobs/:jobId/cancel", cancel_job)
 
     def stop(self) -> None:
+        sched_to_close: ColabScheduler | None = None
         with self._lock:
-            if self._scheduler is not None and self._scheduler is not self._explicit_scheduler:
-                self._scheduler.close()
-                self._scheduler = None
+            if self._scheduler is not None:
+                sched_to_close = self._scheduler
+                if self._scheduler is not self._explicit_scheduler:
+                    self._scheduler = None
+        if sched_to_close is not None:
+            sched_to_close.close()

@@ -2373,8 +2373,6 @@ class PreemptDaemon:
         command = str(raw.get("command") or "").strip()
         if not command or "\x00" in command:
             raise ValueError("command is required and must not contain NUL bytes")
-        if len(command) > 8192:
-            raise ValueError("command exceeds maximum length (8192)")
 
         raw_gpu = raw.get("gpu_index", raw.get("gpuIndex"))
         gpu_index: int | None = None
