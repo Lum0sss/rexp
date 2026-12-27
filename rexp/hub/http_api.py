@@ -958,6 +958,7 @@ def make_hub_server(
                 hub_kernel.plugin_host,
                 self.headers,
                 remote_addr=self._remote_addr(),
+                hub_store=store,
             )
             if auth_ctx is None:
                 self.respond(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401), close_connection=True)
@@ -1112,7 +1113,7 @@ def make_hub_server(
                     self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
                     self.send_header(
                         "Access-Control-Allow-Headers",
-                        "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version",
+                        "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
                     )
                     self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
                     if self.close_connection:
@@ -1152,6 +1153,7 @@ def make_hub_server(
                         hub_kernel.plugin_host,
                         self.headers,
                         remote_addr=self._remote_addr(),
+                        hub_store=store,
                     )
                     if auth_ctx is None:
                         self._drain_unread_body_or_close()

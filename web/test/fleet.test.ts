@@ -11,11 +11,15 @@ import {
   gpuTypeFeatures,
   isZoneId,
   nodeZone,
+  normalizeZoneLabels,
   parseFreeVramGiB,
   partitionZone,
   slurmNodeName,
+  zoneDisplayTier,
   ZONES,
   zoneLabel,
+  zoneLabelsKey,
+  zoneMeta,
 } from "../src/lib/fleet.ts";
 
 // Same shape as the hub's `capabilities.gpuTypeFeatures` table.
@@ -164,7 +168,7 @@ test("zones: Zone C is a known, optional segment (independent network)", () => {
   );
   assert.ok(isZoneId("zone-c") && isZoneId("cloud"));
   assert.ok(!isZoneId("zone-d") && !isZoneId("Zone-C") && !isZoneId(undefined));
-  assert.equal(zoneLabel("zone-c"), "Zone C · 独立网");
+  assert.equal(zoneLabel("zone-c"), "Zone C（独立网）");
   assert.equal(featureLabel("zone-c"), "Zone C");
   assert.equal(featureLabel("zone-d"), "zone-d", "unknown zone tags stay verbatim");
 });
@@ -178,4 +182,39 @@ test("nodeZone / partitionZone recognise zone-c from the field, the tag or the p
   assert.equal(partitionZone(["gpu", "zone-c"]), "zone-c");
   assert.equal(partitionZone(["zone-b", "zone-c"]), "zone-b", "first zone partition wins");
   assert.equal(partitionZone(["cloud", "gpu"]), "zone-a", "cloud is never a partition tag");
+});
+
+test("zones: Zone A / B ship no room names; a Hub injects them through zoneLabels", () => {
+  for (const id of ["zone-a", "zone-b"]) {
+    const z = zoneMeta(id);
+    assert.ok(z, id);
+    assert.equal(z.tier, "", `${id} has no built-in tier`);
+    assert.equal(z.title, `${z.label} 节点`);
+    assert.equal(zoneLabel(id), z.label, "no dangling separator without a tier");
+  }
+  assert.equal(zoneMeta("zone-d"), undefined);
+
+  assert.equal(zoneDisplayTier("zone-a", { "zone-a": "  Main hall  " }), "Main hall", "trimmed");
+  assert.equal(zoneLabel("zone-b", { "zone-b": "Lab 2" }), "Zone B（Lab 2）");
+  assert.equal(zoneLabel("zone-c", { "zone-c": "Air-gapped" }), "Zone C（Air-gapped）", "a configured name overrides the built-in tier");
+  assert.equal(zoneDisplayTier("zone-c", {}), "独立网");
+  assert.equal(zoneDisplayTier("zone-c", { "zone-c": "   " }), "独立网", "blank names fall back");
+  assert.equal(zoneDisplayTier("zone-a", { "zone-a": 42 }), "", "non-string names are ignored");
+  assert.equal(zoneDisplayTier("zone-a", null), "");
+  assert.equal(zoneDisplayTier("toString", {}), "", "prototype keys are never names");
+  assert.equal(zoneDisplayTier("zone-a", { "zone-a": "A\nB\tC" }), "A B C", "control characters collapse to spaces");
+  assert.equal(zoneDisplayTier("zone-a", { "zone-a": "x".repeat(80) }).length, 64, "same cap as the Hub");
+  assert.equal(zoneLabel("lab-x", { "lab-x": "Annex" }), "lab-x（Annex）", "unknown ids keep their id");
+  assert.equal(zoneLabel("lab-x"), "lab-x");
+});
+
+test("normalizeZoneLabels / zoneLabelsKey: sanitised and order-independent", () => {
+  assert.deepEqual(normalizeZoneLabels({ " zone-a ": " A ", "zone-b": "", "zone-c": 3 }), { "zone-a": "A" });
+  assert.ok(Object.isFrozen(normalizeZoneLabels({ "zone-a": "A" })));
+  for (const bad of [null, undefined, "zone-a", 7, [], ["A"], {}, { "zone-a": "  " }]) {
+    assert.equal(normalizeZoneLabels(bad), undefined, JSON.stringify(bad));
+    assert.equal(zoneLabelsKey(bad), "", JSON.stringify(bad));
+  }
+  assert.equal(zoneLabelsKey({ "zone-b": "B", "zone-a": "A" }), zoneLabelsKey({ "zone-a": "A", "zone-b": "B" }));
+  assert.notEqual(zoneLabelsKey({ "zone-a": "A" }), zoneLabelsKey({ "zone-a": "B" }));
 });

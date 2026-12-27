@@ -383,7 +383,7 @@ export function shortGpuName(name: string): string {
   return s || raw;
 }
 
-/** Model summary in index order: "8× RTX 3090", "2× RTX 4090 · 2× RTX 5090" (nameless placeholders skipped). */
+/** Model summary in index order: "8× RTX 3090", "2× RTX 4090 + 2× RTX 5090" (nameless placeholders skipped). */
 export function modelSummary(gpus: GpuMetric[]): string {
   const counts = new Map<string, number>();
   for (const g of gpus) {
@@ -391,7 +391,7 @@ export function modelSummary(gpus: GpuMetric[]): string {
     if (!m) continue;
     counts.set(m, (counts.get(m) ?? 0) + 1);
   }
-  return [...counts.entries()].map(([m, n]) => (n > 1 ? `${n}× ${m}` : m)).join(" · ");
+  return [...counts.entries()].map(([m, n]) => (n > 1 ? `${n}× ${m}` : m)).join(" + ");
 }
 
 export interface NodeAgg {

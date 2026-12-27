@@ -149,6 +149,11 @@ def resolve_default_slurm_log_dir(configured: str | None = None) -> str:
         if os.name != "nt":
             validate_log_path(cand, label="REXP_SLURM_LOG_DIR")
         return cand
+    # Default to /tmp (POSIX-guaranteed 1777 on every Slurm compute node). Do NOT assume remote
+    # compute nodes have /scratch just because the Hub host does; operators with a cluster-wide
+    # shared /scratch can opt in via `REXP_SLURM_LOG_DIR=/scratch` or scheduler plugin config.
+    if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+        return "/tmp"
     if os.path.isdir("/scratch") and os.access("/scratch", os.W_OK):
         return "/scratch"
     plat_root = os.environ.get("REXP_PLATFORM_ROOT", "").strip()
@@ -159,8 +164,6 @@ def resolve_default_slurm_log_dir(configured: str | None = None) -> str:
             return _clean_dir_path(candidate.as_posix())
         except OSError:
             pass
-    if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
-        return "/tmp"
     return _clean_dir_path(Path(tempfile.gettempdir()).as_posix())
 
 
@@ -1059,6 +1062,10 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
         argv.append(f"--time={spec.time_limit}")
     if spec.workdir:
         argv.append(f"--chdir={spec.workdir}")
+    elif default_log_dir:
+        argv.append(f"--chdir={str(default_log_dir).rstrip('/') or '/'}")
+    else:
+        argv.append("--chdir=/tmp")
     if spec.output_path:
         argv.append(f"--output={spec.output_path}")
     elif default_log_dir:
@@ -1938,9 +1945,9 @@ class MockSlurmSchedulerPlugin:
         ]
         self._logs: dict[str, str] = {
             "101": "[step 1200] epoch 3/5 loss=1.284 lr=2e-5 tokens/s=18400\n[step 1250] epoch 3/5 loss=1.261 lr=2e-5 tokens/s=18520\n",
-            "102": "[eval] 340/1000 samples · fp8 acc=0.712 (bf16 delta=-0.004)\n",
+            "102": "[eval] 340/1000 samples, fp8 acc=0.712 (bf16 delta=-0.004)\n",
             "104": "[eval] 4090 sft checkpoint eval running...\n",
-            "100": "smoke-bf16 ok · exit 0\n",
+            "100": "smoke-bf16 ok, exit 0\n",
         }
 
     def is_available(self) -> bool:

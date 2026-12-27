@@ -186,9 +186,11 @@ function LogsBody({
           <div className="flex min-w-0 items-start gap-2">
             {failed && <TriangleAlert className="mt-0.5 size-3.5 shrink-0 text-crit" />}
             <div className="min-w-0 break-words">
-              {slurmStates.length > 0 && <span className="font-mono text-[11.5px] text-ink">{slurmStates.join("+")}</span>}
-              {reason && <span> · 原因 {reason}</span>}
-              {typeof job.exitCode === "number" && <span> · 退出码 {job.exitCode}</span>}
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                {slurmStates.length > 0 && <span className="font-mono text-[11.5px] text-ink">{slurmStates.join("+")}</span>}
+                {reason && <span>原因 {reason}</span>}
+                {typeof job.exitCode === "number" && <span>退出码 {job.exitCode}</span>}
+              </div>
               {description && <div className="text-ink-3">{description}</div>}
             </div>
           </div>
@@ -199,13 +201,13 @@ function LogsBody({
 
       <dl className="mt-3 grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 text-[12px] sm:grid-cols-[88px_minmax(0,1fr)]">
         <Detail label="节点">
-          {/* One baseline: `node-main · GPU 0,1,2,3` — the node name is not repeated when the placement is on it. */}
+          {/* One baseline: `node-main GPU 0,1,2,3` — the node name is not repeated when the placement is on it. */}
           <span data-testid="job-log-node" className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-ink-2">
             <Server className="size-3.5 shrink-0 self-center text-ink-4" />
             <span className="min-w-0 truncate">{nodeText || (lane === "queued" ? "尚未分配" : "—")}</span>
             {placement.map((p) => (
               <span key={p.node || "_"} className="shrink-0 font-mono text-[11.5px] text-ink-3">
-                · {p.node && p.node !== nodeText && p.node !== job.nodes ? `${p.node} ` : ""}GPU {p.physical.join(",")}
+                {p.node && p.node !== nodeText && p.node !== job.nodes ? `${p.node} ` : ""}GPU {p.physical.join(",")}
               </span>
             ))}
           </span>

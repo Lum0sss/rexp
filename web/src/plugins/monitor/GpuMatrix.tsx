@@ -9,7 +9,7 @@ import type { GpuView, LoadLevel } from "./node-state";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Encoding (shared by card matrix, list strip, drawer rows, hover peek and the legend):
-//   fill height = VRAM occupancy · fill colour depth = compute utilisation (5 steps)
+//   fill height = VRAM occupancy; fill colour depth = compute utilisation (5 steps)
 //   dashed green outline          = idle (free for new work)
 //   dashed grey outline + fill    = 轻占用 (external process within the availability threshold;
 //                                   Slurm may still schedule here — neutral, no warning colour)
@@ -19,7 +19,7 @@ import type { GpuView, LoadLevel } from "./node-state";
 //   accent outline + ⇄ / ↶ badge  = 借卡 / 归还中 (low-priority borrower on an idle card; static mark)
 //   ink stripes + ⊘               = 已排除 (operator took it out of scheduling)
 //   red cross-hatch + wrench, no fill = 故障屏蔽 (broken card — never looks like an idle card)
-//   amber outline = VRAM ≥ 90 % · flame / red outline = ≥ 82 °C
+//   amber outline = VRAM ≥ 90 %; flame / red outline = ≥ 82 °C
 //
 // Performance: plain DOM. The VRAM fill is a full-height block moved with translateY and a one-shot
 // 300 ms CSS transition (compositor-only). Cells are memoised on primitive props, so an
@@ -280,7 +280,7 @@ function CellState({ p }: { p: CellProps }) {
       <span className="whitespace-nowrap font-medium tracking-tight text-ink-2">
         轻占用
         {p.freeMiB !== null && (
-          <span className="hidden font-normal tabular-nums text-ink-3 @min-[150px]/cell:inline"> · 剩 {formatMiB(p.freeMiB, 0)}G</span>
+          <span className="ml-1 hidden font-normal tabular-nums text-ink-3 @min-[150px]/cell:inline">剩 {formatMiB(p.freeMiB, 0)}G</span>
         )}
       </span>
     );
@@ -303,7 +303,7 @@ function cellStateAttr(p: CellProps): string {
 }
 
 /**
- * One GPU column inside a node card: index row · VRAM bar · value row. Information density follows
+ * One GPU column inside a node card: index row, VRAM bar, value row. Information density follows
  * the cell's own width (container queries): 8-GPU nodes show index + state, 4-GPU nodes add the
  * model and VRAM, 1–2-GPU nodes spell everything out — the card height never changes.
  */
@@ -326,7 +326,7 @@ const GpuCell = memo(function GpuCell(props: CellProps) {
           <span className="min-w-0 truncate tabular-nums text-ink-4">
             <span className="@min-[150px]/cell:hidden">{index}</span>
             <span className="hidden @min-[150px]/cell:inline">GPU {index}</span>
-            <span className="hidden text-ink-3 @min-[68px]/cell:inline"> · {model}</span>
+            <span className="ml-1 hidden text-ink-3 @min-[68px]/cell:inline">{model}</span>
           </span>
           {tempC !== null && !faulty && (
             <span className={cn("hidden shrink-0 tabular-nums @min-[150px]/cell:inline", tempTone)}>{tempC}°C</span>

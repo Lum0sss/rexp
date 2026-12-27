@@ -27,19 +27,19 @@ const STATUS_META: Record<
   { label: (n: number) => string; icon: React.ComponentType<{ className?: string }>; box: string; iconCls: string }
 > = {
   healthy: {
-    label: () => "全部检查通过 · 显存、链路与降频标记正常",
+    label: () => "全部检查通过：显存、链路与降频标记正常",
     icon: ShieldCheck,
     box: "border-ok/25 bg-ok/[0.05]",
     iconCls: "text-ok",
   },
   warn: {
-    label: (n) => `发现 ${n} 项警告 · 建议关注`,
+    label: (n) => `发现 ${n} 项警告，建议关注`,
     icon: ShieldAlert,
     box: "border-warn/30 bg-warn/[0.05]",
     iconCls: "text-warn",
   },
   critical: {
-    label: (n) => `发现严重硬件异常 · 共 ${n} 项`,
+    label: (n) => `发现严重硬件异常，共 ${n} 项`,
     icon: ShieldX,
     box: "border-crit/35 bg-crit/[0.05]",
     iconCls: "text-crit",
@@ -89,7 +89,7 @@ export function throttleBits(hex: string | null | undefined): number | null {
 function throttleText(bits: number | null): string {
   if (bits === null) return "无降频读数";
   const names = THROTTLE_BITS.filter(([b]) => (bits & b) !== 0).map(([, n]) => n);
-  return names.length ? names.join(" · ") : "无降频";
+  return names.length ? names.join(" / ") : "无降频";
 }
 
 /** PCIe link drawn as filled / total segments: degradation is visible without reading numbers. */

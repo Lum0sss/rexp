@@ -178,13 +178,13 @@ test("borrowTimeText follows the state on the hub clock", () => {
   assert.equal(borrowTimeText(job({ state: "QUEUED", createdAt: NOW - 45_000 }), NOW), "已排队 45s");
   assert.equal(borrowTimeText(job({ state: "FROZEN" }), NOW), "卡空出后自动恢复");
   const done = borrowTimeText(job({ state: "COMPLETED", startedAt: NOW - 3_600_000, finishedAt: NOW - 60_000 }), NOW);
-  assert.match(done, /结束 · 用时 59m$/);
+  assert.match(done, /结束，用时 59m$/);
   assert.equal(borrowTimeText(job({ state: "CANCELLED", finishedAt: null }), NOW), "已结束");
 });
 
 test("borrowPlacementText names node and GPU, or says the card is not picked yet", () => {
-  assert.equal(borrowPlacementText({ node: "node-a", gpuIndex: 3 }), "node-a · GPU 3");
-  assert.equal(borrowPlacementText({ node: "node-a", gpuIndex: null }), "node-a · 待分配 GPU");
+  assert.equal(borrowPlacementText({ node: "node-a", gpuIndex: 3 }), "node-a GPU 3");
+  assert.equal(borrowPlacementText({ node: "node-a", gpuIndex: null }), "node-a 待分配 GPU");
   assert.equal(borrowPlacementText({ node: "", gpuIndex: undefined }), "待分配 GPU");
 });
 

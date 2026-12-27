@@ -2,8 +2,15 @@
 // the Hub payload, health wording, the offline-loading env line and node → Zone matching. No DOM,
 // no fetch — unit-tested under web/test/zone-storage.test.ts.
 
-import type { NodeSnapshot, ZoneStorageDirEntry, ZoneStorageEntry, ZoneStorageResponse } from "../types";
-import { ZONES } from "./fleet";
+import type {
+  NodeSnapshot,
+  ZoneDiskUsage,
+  ZoneStorageConfig,
+  ZoneStorageDirEntry,
+  ZoneStorageEntry,
+  ZoneStorageResponse,
+} from "../types";
+import { zoneDisplayTier, ZONES, type ZoneLabels } from "./fleet";
 
 export const DEFAULT_ZONE_MOUNT_PATH = "/mnt/zone-shared";
 
@@ -26,6 +33,26 @@ function normalizeEntry(raw: unknown): ZoneStorageDirEntry | null {
   const name = str(raw.name).trim();
   if (!name || name.includes("/")) return null;
   return { name, kind: str(raw.kind, "other") || "other" };
+}
+
+/** `df` numbers; null unless the total is a positive byte count. */
+function normalizeDiskUsage(raw: unknown): ZoneDiskUsage | null {
+  if (!isObj(raw)) return null;
+  const total = num(raw.totalBytes, 0);
+  if (!(total > 0)) return null;
+  const used = Math.max(0, num(raw.usedBytes, 0));
+  const avail = Math.max(0, num(raw.availBytes, Math.max(0, total - used)));
+  return { totalBytes: total, usedBytes: used, availBytes: avail };
+}
+
+function normalizeConfig(raw: unknown, mountPath: string): ZoneStorageConfig | null {
+  if (!isObj(raw)) return null;
+  return {
+    mountPath: str(raw.mountPath).trim() || mountPath,
+    probeNode: str(raw.probeNode).trim() || null,
+    note: str(raw.note).trim(),
+    custom: raw.custom === true,
+  };
 }
 
 function normalizeZone(raw: unknown, defaultMount: string): ZoneStorageEntry | null {
@@ -55,8 +82,11 @@ function normalizeZone(raw: unknown, defaultMount: string): ZoneStorageEntry | n
     exists: raw.exists === true,
     mounted: raw.mounted === true,
     health: healthRaw || (raw.mounted === true ? "healthy" : "unmounted"),
+    subpath: str(raw.subpath).trim().replace(/^\/+|\/+$/g, ""),
     entries,
     entryCount: Math.max(entries.length, Math.round(num(raw.entryCount, entries.length))),
+    diskUsage: normalizeDiskUsage(raw.diskUsage),
+    config: normalizeConfig(raw.config, mountPath),
     truncated: raw.truncated === true,
     checkedAt: num(raw.checkedAt),
     cached: raw.cached === true,
@@ -85,7 +115,11 @@ export function normalizeZoneStorage(raw: unknown): ZoneStorageResponse {
     checkedAt: num(obj.checkedAt),
   };
   if (single) out.zone = single;
-  if (isObj(obj.filter) && str(obj.filter.zone)) out.filter = { zone: str(obj.filter.zone) };
+  if (isObj(obj.filter) && str(obj.filter.zone)) {
+    const filter: { zone: string; subpath?: string } = { zone: str(obj.filter.zone) };
+    if (str(obj.filter.subpath)) filter.subpath = str(obj.filter.subpath);
+    out.filter = filter;
+  }
   return out;
 }
 
@@ -105,6 +139,8 @@ export function zoneHealthMeta(health: string): { label: string; tone: ZoneHealt
       return { label: "本地目录", tone: "neutral", title: "目录存在但不是独立挂载点（单机 Hub / 本地磁盘），仅该节点可见" };
     case "error":
       return { label: "探测失败", tone: "crit", title: "Hub 无法探测该目录（见错误信息）" };
+    case "no_probe_node":
+      return { label: "无探测节点", tone: "warn", title: "该 Zone 没有 Hub 可以探测的节点：请在共享存储页为它指定探测节点" };
     case "unmounted":
     default:
       return { label: "未挂载", tone: "warn", title: "探测节点上不存在该共享目录：请先挂载，作业才能离线加载" };
@@ -126,6 +162,13 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * Built from the Hub's `envHints`; an older payload without hints falls back to the mount path.
  */
 export function offlineEnvLine(entry: Pick<ZoneStorageEntry, "envHints" | "mountPath" | "hfOffline">): string {
+  return offlineEnvPairs(entry)
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
+    .join(" ");
+}
+
+/** The same variables as ordered `[name, value]` pairs (HF flags first), unquoted. */
+export function offlineEnvPairs(entry: Pick<ZoneStorageEntry, "envHints" | "mountPath" | "hfOffline">): Array<[string, string]> {
   const hints: Record<string, string> = { ...entry.envHints };
   if (Object.keys(hints).length === 0) {
     const flag = entry.hfOffline ? "1" : "0";
@@ -133,15 +176,15 @@ export function offlineEnvLine(entry: Pick<ZoneStorageEntry, "envHints" | "mount
     hints.TRANSFORMERS_OFFLINE = flag;
     hints.REXP_ZONE_SHARED_DIR = entry.mountPath;
   }
-  const keys = Object.keys(hints)
+  return Object.keys(hints)
     .filter((k) => ENV_KEY_RE.test(k))
     .sort((a, b) => {
       const ia = ENV_ORDER.indexOf(a);
       const ib = ENV_ORDER.indexOf(b);
       if (ia !== ib) return (ia < 0 ? ENV_ORDER.length : ia) - (ib < 0 ? ENV_ORDER.length : ib);
       return a.localeCompare(b);
-    });
-  return keys.map((k) => `${k}=${shellQuote(hints[k])}`).join(" ");
+    })
+    .map((k): [string, string] => [k, hints[k]]);
 }
 
 /** `/mnt/zone-shared` + `Qwen2.5-7B` → `/mnt/zone-shared/Qwen2.5-7B`. */
@@ -152,10 +195,17 @@ export function entryPath(mountPath: string, name: string): string {
 
 const ZONE_ORDER = new Map<string, number>(ZONES.map((z, i) => [z.id, i]));
 
-/** Display label: the Hub's own label unless it is just the id (`zone-a` → `Zone A`). */
-export function zoneStorageLabel(entry: Pick<ZoneStorageEntry, "zone" | "label">): string {
+/**
+ * Display label: the Hub's own label unless it is just the id (`zone-a` → `Zone A`). A deployment
+ * zone name from `snapshot.zoneLabels` is appended to the generic label (`Zone B（<name>）`).
+ */
+export function zoneStorageLabel(entry: Pick<ZoneStorageEntry, "zone" | "label">, zoneLabels?: ZoneLabels | null): string {
   if (entry.label && entry.label !== entry.zone) return entry.label;
-  return ZONES.find((z) => z.id === entry.zone)?.label ?? entry.zone;
+  const base = ZONES.find((z) => z.id === entry.zone)?.label ?? entry.zone;
+  // Only a configured name is appended here: the storage strip never showed the built-in tiers.
+  const custom = zoneLabels ? zoneDisplayTier(entry.zone, zoneLabels) : "";
+  const builtin = ZONES.find((z) => z.id === entry.zone)?.tier ?? "";
+  return custom && custom !== builtin ? `${base}（${custom}）` : base;
 }
 
 /** Known Zones in fleet order (A, B, C, cloud), then any configured extra ids alphabetically. */

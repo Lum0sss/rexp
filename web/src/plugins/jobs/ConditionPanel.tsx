@@ -1,7 +1,16 @@
 import React, { memo, useState } from "react";
 import { Ban, Check, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
-import { CAPABILITY_FEATURES, featureLabel, featureTitle, gibText, gpuTypeLabel, parseFreeVramGiB, zoneLabel } from "../../lib/fleet";
+import {
+  CAPABILITY_FEATURES,
+  featureLabel,
+  featureTitle,
+  gibText,
+  gpuTypeLabel,
+  parseFreeVramGiB,
+  zoneLabel,
+  type ZoneLabels,
+} from "../../lib/fleet";
 import { cn } from "../../lib/utils";
 import type { JobCapabilities } from "../../types";
 import {
@@ -24,10 +33,10 @@ const VANISHED_LABEL: Record<VanishedConstraint["kind"], string> = {
   excludeNode: "排除机器",
 };
 
-function vanishedText(c: VanishedConstraint): string {
+function vanishedText(c: VanishedConstraint, zoneLabels?: ZoneLabels): string {
   if (c.kind === "feature" || c.kind === "excludeFeature") return featureLabel(c.value);
   if (c.kind === "gpuType") return gpuTypeLabel(c.value);
-  if (c.kind === "partition") return zoneLabel(c.value);
+  if (c.kind === "partition") return zoneLabel(c.value, zoneLabels);
   return c.value;
 }
 
@@ -37,6 +46,8 @@ interface ConditionPanelProps {
   onChange: (next: PickerState) => void;
   /** Machines carrying each feature. */
   featureCounts: Record<string, number>;
+  /** Deployment zone names from the Hub (`snapshot.zoneLabels`, stable identity via `useZoneLabels`). */
+  zoneLabels?: ZoneLabels;
 }
 
 function samePick(a: PickerState, b: PickerState): boolean {
@@ -47,7 +58,7 @@ function samePick(a: PickerState, b: PickerState): boolean {
  * Conditions live outside the chart in labelled rows (what / why / effect), each row a set of
  * chips — never dropdowns. Every change applies immediately: the candidate chart re-ranks live.
  */
-export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChange, featureCounts }: ConditionPanelProps) {
+export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChange, featureCounts, zoneLabels }: ConditionPanelProps) {
   const extra = [...(caps?.features.precision ?? []), ...(caps?.features.interconnect ?? [])].filter(
     (f) => !(CAPABILITY_FEATURES as readonly string[]).includes(f)
   );
@@ -111,11 +122,11 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
               data-testid="vanished-constraint"
               data-kind={c.kind}
               onClick={() => onChange(dropConstraint(pick, c))}
-              title={`「${vanishedText(c)}」已不在当前 Slurm 能力中，但仍在约束本次请求 · 点击移除`}
+              title={`「${vanishedText(c, zoneLabels)}」已不在当前 Slurm 能力中，但仍在约束本次请求，点击移除`}
               className="inline-flex h-7 max-w-full items-center gap-1 rounded-md bg-warn/[0.07] pl-2 pr-1.5 text-[12px] font-medium text-ink-2 ring-1 ring-inset ring-warn/40 hover:bg-warn/[0.12]"
             >
               <span className="shrink-0 text-[10.5px] font-normal text-warn">{VANISHED_LABEL[c.kind]}</span>
-              <span className="min-w-0 truncate">{vanishedText(c)}</span>
+              <span className="min-w-0 truncate">{vanishedText(c, zoneLabels)}</span>
               <X className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
             </button>
           ))}
@@ -128,7 +139,7 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
           // Two whole phrases: stacked in the narrow desktop label column, inline on phones.
           <>
             <span className="whitespace-nowrap sm:block">点击 = 必须具备</span>
-            <span className="sm:hidden"> · </span>
+            <span className="sm:hidden">，</span>
             <span className="whitespace-nowrap sm:block">⊘ = 排除</span>
           </>
         }
@@ -171,7 +182,7 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
             key={t.name}
             active={pick.gpuType === t.name}
             onClick={() => setType(pick.gpuType === t.name ? null : t.name)}
-            title={`集群共 ${t.total} 张 ${gpuTypeLabel(t.name)}（Slurm 纳管）${typeof t.available === "number" ? ` · 当前 ${t.available} 张未分配` : ""}`}
+            title={`集群共 ${t.total} 张 ${gpuTypeLabel(t.name)}（Slurm 纳管）${typeof t.available === "number" ? `，当前 ${t.available} 张未分配` : ""}`}
             dataAttr={t.name}
           >
             {gpuTypeLabel(t.name)}
@@ -218,7 +229,7 @@ export const ConditionPanel = memo(function ConditionPanel({ caps, pick, onChang
               onClick={() => onChange({ ...pick, partition: pick.partition === p ? null : p })}
               title={`Slurm 分区 ${p}`}
             >
-              {zoneLabel(p)}
+              {zoneLabel(p, zoneLabels)}
             </ChoiceChip>
           ))}
         </Row>
@@ -381,7 +392,7 @@ function FeatureChip({
         type="button"
         aria-pressed={state === "require"}
         onClick={onRequire}
-        title={`${featureTitle(feature) ?? label} · ${count} 台机器具备${state === "require" ? " · 再次点击取消" : " · 点击设为必须"}`}
+        title={`${featureTitle(feature) ?? label}：${count} 台机器具备${state === "require" ? "，再次点击取消" : "，点击设为必须"}`}
         className={cn(
           "inline-flex items-center gap-1.5 whitespace-nowrap pl-2.5 pr-2 text-[12px] font-medium",
           state === "require" ? "text-accent" : state === "exclude" ? "text-crit line-through decoration-crit/60" : none ? "text-ink-4" : "text-ink-2 hover:text-ink"

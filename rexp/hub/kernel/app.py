@@ -309,6 +309,7 @@ def create_hub_kernel(
             stall_threshold_ms=eff_stall_ms,
             external_threshold=ext_policy,
             external_threshold_overrides=ext_overrides,
+            zone_labels=mon_mod_cfg.get("zoneLabels") or registry.get_manifest().get("zoneLabels"),
         )
         store.start_rollup()
 

@@ -292,6 +292,11 @@ export interface MonitorSnapshot {
   externalThreshold?: ExternalThreshold;
   /** Present when the snapshot was requested with `?min_free_vram_gb=` (REST / MCP callers). */
   filter?: { minFreeVramGb: number };
+  /**
+   * Deployment-specific zone names from the Hub config (`{ "zone-a": "<room>" }`), shown after the
+   * generic `Zone A` label. Absent on older Hubs / unconfigured deployments: the generic labels stay.
+   */
+  zoneLabels?: Record<string, string>;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -734,9 +739,32 @@ export interface ReclaimGpuResult {
 /**
  * Live state of a Zone's shared folder: `healthy` = a real mount point; `directory_only` = the
  * folder exists but is not a separate mount (e.g. a local disk on a single-host Hub); `unmounted` =
- * the folder is missing on the probe node; `error` = the probe itself failed (see `error`).
+ * the folder is missing on the probe node; `error` = the probe itself failed (see `error`);
+ * `no_probe_node` = the Zone has no node the Hub can probe from.
  */
-export type ZoneStorageHealth = "healthy" | "directory_only" | "unmounted" | "error";
+export type ZoneStorageHealth = "healthy" | "directory_only" | "unmounted" | "error" | "no_probe_node";
+
+/** `df`-style capacity of the filesystem holding the Zone folder (bytes); absent when not probed. */
+export interface ZoneDiskUsage {
+  totalBytes: number;
+  usedBytes: number;
+  availBytes: number;
+}
+
+/** The Zone's stored storage config (what the admin edits); `custom` = an override exists in the Hub config. */
+export interface ZoneStorageConfig {
+  mountPath: string;
+  probeNode: string | null;
+  note: string;
+  custom: boolean;
+}
+
+/** `PUT /api/plugins/zones/storage/:zone` body (admin). `probeNode: null` = automatic choice. */
+export interface ZoneStorageConfigPayload {
+  mountPath: string;
+  probeNode?: string | null;
+  note?: string;
+}
 
 /** One top-level item of a Zone's shared folder (1-level, read-only listing; dotfiles hidden). */
 export interface ZoneStorageDirEntry {
@@ -766,9 +794,15 @@ export interface ZoneStorageEntry {
   exists: boolean;
   mounted: boolean;
   health: ZoneStorageHealth | (string & {});
+  /** Folder listed in `entries`, relative to `mountPath` (`""` = the mount root; `?subpath=` browsing). */
+  subpath: string;
   entries: ZoneStorageDirEntry[];
-  /** Total non-hidden top-level items; `entries` holds at most `maxEntries` of them. */
+  /** Total non-hidden items of the listed folder; `entries` holds at most `maxEntries` of them. */
   entryCount: number;
+  /** Filesystem capacity at the mount; null when the folder is missing or the probe failed. */
+  diskUsage: ZoneDiskUsage | null;
+  /** Stored config (older Hubs send none). */
+  config: ZoneStorageConfig | null;
   /** More items exist than the Hub listed (`maxEntries`). */
   truncated: boolean;
   /** Hub-clock epoch ms of the probe. */
@@ -786,7 +820,7 @@ export interface ZoneStorageResponse {
   checkedAt: number;
   /** Present with `?zone=`: the single matching Zone. */
   zone?: ZoneStorageEntry;
-  filter?: { zone: string };
+  filter?: { zone: string; subpath?: string };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -862,6 +896,158 @@ export interface CloudSshInfo {
 export type CloudPowerAction = "on" | "off" | "non_gpu" | "release";
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Google Colab (`/api/plugins/colab/*`: rexp/hub/plugins/modules/colab.py over the
+// google-colab-cli provider in rexp/hub/plugins/providers/colab.py). Every field below is filled
+// with a safe default by the normalisers in plugins/cloud/colab-model.ts, whatever the Hub sent.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** One configured Google account (`status.accounts[]`); `proxyUrl` is credential-redacted by the Hub. */
+export interface ColabAccount {
+  name: string;
+  proxyUrl: string | null;
+  /** Live runtimes this account may hold at once, as configured; null = not reported (provider setting applies). */
+  maxConcurrency: number | null;
+  minCcuBalance: number;
+  hasToken: boolean;
+  configured: boolean;
+}
+
+/** `colab usage` for the default account (`status.usage`, only with `?includeUsage=true`). */
+export interface ColabUsage {
+  account: string;
+  configured: boolean;
+  ccuBalance: number | null;
+  burnRatePerHour: number | null;
+  estimatedHoursRemaining: number | null;
+  tier: string | null;
+  checkedAt: number | null;
+  message: string;
+}
+
+/** `status.scheduler`: the SQLite-backed job / pooled-session scheduler. */
+export interface ColabSchedulerSummary {
+  /** Module-level cap (`plugins.modules.colab.maxConcurrencyPerAccount`); null = provider limit only. */
+  maxConcurrencyPerAccount: number | null;
+  minCcuBalance: number;
+  maxBurnRate: number | null;
+  defaultIdleTimeoutSeconds: number | null;
+  jobsByStatus: Record<string, number>;
+  runningByAccount: Record<string, number>;
+  pooledSessions: Record<string, number>;
+}
+
+/** `GET /api/plugins/colab/status[?includeUsage=true]`. `enabled: false` = provider disabled / not registered. */
+export interface ColabStatus {
+  enabled: boolean;
+  configured: boolean;
+  cliAvailable: boolean;
+  proxyConfigured: boolean;
+  proxyUrl: string | null;
+  defaultAccount: string | null;
+  accounts: ColabAccount[];
+  minCcuBalance: number;
+  maxBurnRate: number | null;
+  maxConcurrencyPerAccount: number | null;
+  message: string;
+  scheduler: ColabSchedulerSummary | null;
+  usage: ColabUsage | null;
+  usageError: string | null;
+}
+
+/** A runtime the CLI reports (`colab sessions`). `sshProxyCommand` carries a redacted proxy. */
+export interface ColabLiveSession {
+  name: string;
+  account: string;
+  status: string;
+  gpu: string | null;
+  tpu: string | null;
+  highMem: boolean;
+  runtimeId: string | null;
+  createdAt: number | null;
+  sshProxyCommand: string | null;
+  /** Optional on newer Hubs: the user who started the runtime. */
+  createdBy: string | null;
+}
+
+/** A shared runtime tracked by the scheduler: `ready` (idle, reusable) / `busy` / `stopping` / `stopped`. */
+export interface ColabPooledSession {
+  name: string;
+  account: string;
+  gpu: string | null;
+  tpu: string | null;
+  highMem: boolean;
+  status: string;
+  activeJobId: string | null;
+  idleTimeoutSeconds: number | null;
+  createdAt: number | null;
+  lastUsedAt: number | null;
+  stoppedAt: number | null;
+  createdBy: string | null;
+}
+
+/** `GET /api/plugins/colab/sessions`: live CLI runtimes plus the scheduler's pooled sessions. */
+export interface ColabSessionsResponse {
+  configured: boolean;
+  cliAvailable: boolean;
+  sessions: ColabLiveSession[];
+  pooledSessions: ColabPooledSession[];
+  /** Per-account `colab sessions` failures (other accounts still listed). */
+  accountErrors: Record<string, string>;
+  message: string;
+}
+
+export type ColabJobMode = "ephemeral" | "pooled";
+export type ColabJobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/** One scheduler job (`GET /api/plugins/colab/jobs` → `jobs[]`). Times are Hub epoch ms. */
+export interface ColabJob {
+  jobId: string;
+  name: string;
+  mode: ColabJobMode;
+  account: string;
+  gpu: string | null;
+  tpu: string | null;
+  highMem: boolean;
+  sessionName: string | null;
+  command: string;
+  status: ColabJobStatus | (string & {});
+  exitCode: number | null;
+  error: string | null;
+  createdAt: number | null;
+  startedAt: number | null;
+  finishedAt: number | null;
+  updatedAt: number | null;
+  submittedBy: string | null;
+}
+
+/**
+ * `POST /api/plugins/colab/jobs/submit` (writer). `pooled` runs `command` as a shell command on the
+ * account's shared runtime (`colab ssh`); `ephemeral` writes `command` to a `.py` file for `colab run`.
+ */
+export interface ColabSubmitPayload {
+  mode: ColabJobMode;
+  command: string;
+  gpu?: string;
+  account?: string;
+  name?: string;
+}
+
+/** `POST /api/plugins/colab/sessions` (writer). `pooled: true` registers the runtime for job reuse. */
+export interface ColabStartSessionPayload {
+  gpu?: string;
+  account?: string;
+  highMem?: boolean;
+  pooled?: boolean;
+  name?: string;
+}
+
+/** `POST /api/plugins/colab/jobs/:jobId/cancel` answer. */
+export interface ColabCancelResult {
+  alreadyTerminal: boolean;
+  job: ColabJob | null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AI integration (rexp/hub/plugins/modules/ai_mcp.py)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -914,9 +1100,10 @@ export interface AiSkill {
 }
 
 /**
- * Personal API key (`/api/plugins/account-bindings/api-keys`) for non-browser clients — MCP and CLI
- * send `Authorization: Bearer rexp_…`. The hub stores only a SHA-256 hash; `keyPrefix` is the first
- * 12 characters. `role` is the owner's role when the key was created. Timestamps are ISO 8601.
+ * Personal API key (`/api/plugins/account-bindings/api-keys`) for non-browser clients — MCP clients
+ * and REST API callers send `Authorization: Bearer rexp_…` (the CLI login uses session tokens, not
+ * these keys). The hub stores only a SHA-256 hash; `keyPrefix` is the first 12 characters. `role`
+ * is the owner's role when the key was created (unknown → treated as `viewer`). Timestamps are ISO 8601.
  */
 export interface ApiKeyInfo {
   id: string;
@@ -926,6 +1113,10 @@ export interface ApiKeyInfo {
   createdAt: string;
   lastUsedAt?: string | null;
   revokedAt?: string | null;
+  /** Owner identity (`auth_subject`); shown on the admin 全员 view so departed users' keys can be audited. */
+  authSubject?: string;
+  /** Expiry; null / absent = never expires (older Hubs never set it). */
+  expiresAt?: string | null;
 }
 
 /** `POST …/api-keys` answer: the only response that ever carries the plaintext `apiKey`. */

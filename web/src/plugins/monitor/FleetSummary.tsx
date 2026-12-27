@@ -105,7 +105,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
         caption={
           total === 0
             ? "暂无 GPU"
-            : `${idle > 0 ? "可立即分配" : "可用卡均已占用"}${excludedCount > 0 ? ` · ${excludedCount} 张故障屏蔽` : ""}`
+            : `${idle > 0 ? "可立即分配" : "可用卡均已占用"}${excludedCount > 0 ? `，${excludedCount} 张故障屏蔽` : ""}`
         }
         title="无进程、算力 ≤ 5%、显存 ≤ 500 MiB 且未被排除的 GPU；故障屏蔽卡不计入总数"
       />
@@ -116,7 +116,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
         unit="%"
         caption={
           derived.zombie + derived.rogue > 0
-            ? `${active}/${total} 忙碌${derived.zombie ? ` · ${derived.zombie} 僵尸` : ""}${derived.rogue ? ` · ${derived.rogue} 野进程` : ""}`
+            ? `${active}/${total} 忙碌${derived.zombie ? `，${derived.zombie} 僵尸` : ""}${derived.rogue ? `，${derived.rogue} 野进程` : ""}`
             : `${active} / ${total} 张忙碌`
         }
         captionClass={derived.zombie + derived.rogue > 0 ? "text-warn" : undefined}
@@ -135,7 +135,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
         label="GPU 功耗"
         value={pw.value}
         unit={pw.unit}
-        caption={powerLimitW > 0 ? `上限 ${pl.value} ${pl.unit} · ${Math.round(powerPct)}%` : "无功耗读数"}
+        caption={powerLimitW > 0 ? `上限 ${pl.value} ${pl.unit}（${Math.round(powerPct)}%）` : "无功耗读数"}
         captionClass={powerPct >= 90 ? "text-warn" : undefined}
       />
       <Stat
@@ -151,9 +151,9 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
           !hot
             ? "暂无温度读数"
             : tLevel === "hot"
-              ? `${hot.node} · GPU ${hot.index} 过热`
+              ? `${hot.node} GPU ${hot.index} 过热`
               : tLevel === "warm"
-                ? `${hot.node} · GPU ${hot.index}`
+                ? `${hot.node} GPU ${hot.index}`
                 : `全部低于 ${TEMP_WARM_C}°C`
         }
         captionClass={tLevel === "hot" ? "text-crit" : tLevel === "warm" ? "text-warn" : undefined}
@@ -164,7 +164,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
         label="在线主机"
         value={summary?.onlineNodes ?? 0}
         unit={`/ ${summary?.totalNodes ?? 0} 台`}
-        caption={`CPU ${Math.round(cpuPct)}% · 内存 ${Math.round(memPct)}%`}
+        caption={`CPU ${Math.round(cpuPct)}% / 内存 ${Math.round(memPct)}%`}
         title="宿主机 CPU 与内存的整体占用"
       />
     </section>

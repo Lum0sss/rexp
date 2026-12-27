@@ -7,6 +7,7 @@ import { api, errorText } from "../../lib/api";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { usePageVisible } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
+import { useZoneLabels } from "../../lib/zone-labels";
 import type { JobCapabilities, PreemptionClusterStatus, SchedulerStatus, SlurmJob } from "../../types";
 import { CandidateChart } from "./CandidateChart";
 import { ConditionPanel } from "./ConditionPanel";
@@ -179,6 +180,8 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const nodes = useMemo(() => ctx.snapshot?.nodes ?? [], [ctx.snapshot]);
   const result = useMemo(() => evaluate(caps, nodes, pick), [caps, nodes, pick]);
   const featureCounts = useMemo(() => featureMachineCounts(caps), [caps]);
+  // Stable across SSE frames: only changes when the Hub's configured zone names change.
+  const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
   // Writes (submit / interactive / cancel) need any non-viewer role — the hub's `_require_writer`.
   const canWrite = Boolean(ctx.user && ctx.user.role !== "viewer");
   const refreshSnapshot = ctx.refreshSnapshot;
@@ -214,12 +217,12 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             </span>
           </span>
           <span className="mt-1 block truncate text-[11.5px] text-ink-3">
-            {ready ? `${status?.cluster ?? "cluster"} · ${status?.nodeCount ?? 0} 个节点` : (status?.reason ?? error ?? "等待调度器")}
+            {ready ? `${status?.cluster ?? "cluster"}（${status?.nodeCount ?? 0} 个节点）` : (status?.reason ?? error ?? "等待调度器")}
           </span>
         </BandCell>
         <BandCell label="空闲可调度">
           <span className="text-[22px] font-semibold leading-none tabular-nums text-ok">{ready ? freeNow : "—"}</span>
-          <span className="ml-1 text-[11.5px] text-ink-3">张 · 按当前条件</span>
+          <span className="ml-1 text-[11.5px] text-ink-3">张（按当前条件）</span>
           <span className="mt-1 block truncate text-[11.5px] text-ink-3">已扣除野进程、故障与已撤下的卡</span>
         </BandCell>
         <BandCell label="运行中">
@@ -280,12 +283,12 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         <>
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
             <section aria-label="选卡" className="min-w-0 space-y-4 rounded-xl border border-line bg-surface p-4 shadow-card">
-              <ConditionPanel caps={caps} pick={pick} onChange={setPick} featureCounts={featureCounts} />
+              <ConditionPanel caps={caps} pick={pick} onChange={setPick} featureCounts={featureCounts} zoneLabels={zoneLabels} />
               <div className="border-t border-line pt-4">
-                <CandidateChart result={result} pick={pick} onChange={setPick} loading={!caps} />
+                <CandidateChart result={result} pick={pick} onChange={setPick} loading={!caps} zoneLabels={zoneLabels} />
               </div>
               {/* Shared folders of each Zone: where the picked nodes load models / datasets offline. */}
-              <ZoneStoragePanel candidateZones={candidateZones} className="border-t border-line pt-4" />
+              <ZoneStoragePanel candidateZones={candidateZones} zoneLabels={zoneLabels} className="border-t border-line pt-4" />
             </section>
             <LaunchPanel
               pick={pick}

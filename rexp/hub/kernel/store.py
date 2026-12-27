@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -31,6 +33,40 @@ from rexp.hub.kernel.event_bus import EventBus
 DEFAULT_STALL_THRESHOLD_MS = 30 * 60 * 1000  # 30 minutes of occupied VRAM at ~0% util
 _MAX_EVENTS_ROWS = 10_000
 _MAX_JOB_META_ROWS = 5_000
+_LOG = logging.getLogger("rexp.hub.kernel.store")
+_SLURM_ZONE_RE = re.compile(r"^zone-[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def _has_control_or_bidi(text: str) -> bool:
+    for ch in text:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or (0x80 <= cp <= 0x9F)
+            or cp in (0x200E, 0x200F, 0x061C)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+        ):
+            return True
+    return False
+
+
+def sanitize_zone_labels(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        if _has_control_or_bidi(k) or _has_control_or_bidi(v):
+            continue
+        ck = k.strip()
+        cv = v.strip()
+        if not ck or not cv or len(ck) > 64 or len(cv) > 64:
+            continue
+        out[ck] = cv
+    return out
 
 
 def _now_ms() -> int:
@@ -51,6 +87,7 @@ class TelemetryStore:
         stall_threshold_ms: int = DEFAULT_STALL_THRESHOLD_MS,
         external_threshold: ExternalThresholdPolicy | None = None,
         external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        zone_labels: Mapping[str, Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._db_lock = threading.RLock()
@@ -68,6 +105,8 @@ class TelemetryStore:
             for k, v in (external_threshold_overrides or {}).items()
             if isinstance(v, Mapping)
         }
+        self.zone_labels: dict[str, str] = sanitize_zone_labels(zone_labels)
+        self._empty_gpu_poll_warn_mono: dict[str, float] = {}
 
         self.nodes: dict[str, dict[str, Any]] = {}
         self.runtime: dict[str, dict[str, Any]] = {}
@@ -199,6 +238,8 @@ class TelemetryStore:
                     "health": None,
                     "slurmState": [],
                     "slurmFeatures": [],
+                    "slurmZone": None,
+                    "baseZone": str(node.get("zone") or ""),
                     "baseFeatures": base_features,
                     "slurmGpusTotal": None,
                     "drainedGpus": [],
@@ -209,8 +250,15 @@ class TelemetryStore:
                     "processesUpdatedAt": 0,
                 }
             else:
+                prev_rt["baseZone"] = str(node.get("zone") or "")
                 prev_rt["baseFeatures"] = base_features
-                merged_feats = list(dict.fromkeys([*base_features, *(prev_rt.get("slurmFeatures") or [])]))
+                auth_zone = prev_rt.get("slurmZone")
+                if auth_zone:
+                    node["zone"] = auth_zone
+                    filtered_base = [f for f in base_features if not str(f).lower().startswith("zone-")]
+                else:
+                    filtered_base = base_features
+                merged_feats = list(dict.fromkeys([*filtered_base, *(prev_rt.get("slurmFeatures") or [])]))
                 node["features"] = merged_feats
             self.nodes[node_id] = node
             # Re-apply excluded flag & placeholders if GPUs already exist
@@ -231,8 +279,13 @@ class TelemetryStore:
                 self.idle_tracker.pop(key, None)
             for key in [k for k in self.stall_tracker if k[0] == node_id]:
                 self.stall_tracker.pop(key, None)
+            self._empty_gpu_poll_warn_mono.pop(node_id, None)
         if self.event_bus:
             self.event_bus.emit("node:remove", {"nodeId": node_id})
+
+    def set_zone_labels(self, zone_labels: Mapping[str, Any] | None) -> None:
+        with self._lock:
+            self.zone_labels = sanitize_zone_labels(zone_labels)
 
     def get_node(self, node_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -654,9 +707,18 @@ class TelemetryStore:
             node = self.nodes.get(node_id)
             if rt is None or node is None:
                 return
-            if not gpus and not node.get("noGpu") and rt.get("gpus"):
-                # Never overwrite a known non-empty GPU list with a transient empty collector poll;
+            has_real_gpus = any(not g.get("_syntheticExcluded") for g in (rt.get("gpus") or []))
+            if not gpus and not node.get("noGpu") and has_real_gpus:
+                # Never overwrite a known non-empty real GPU list with a transient empty collector poll;
                 # keep the previous readings and gpuUpdatedAt so prolonged dropouts age into stale naturally.
+                last_warn = self._empty_gpu_poll_warn_mono.get(node_id)
+                if last_warn is None or (now_mono - last_warn) >= 60.0:
+                    self._empty_gpu_poll_warn_mono[node_id] = now_mono
+                    _LOG.warning(
+                        "Ignoring transient empty GPU poll for node %s (preserving %d real GPU readings)",
+                        node_id,
+                        sum(1 for g in (rt.get("gpus") or []) if not g.get("_syntheticExcluded")),
+                    )
                 return
             excluded_set = set(node.get("excludedGpus") or [])
             rt["idleUtilThreshold"] = float(idle_util_threshold)
@@ -871,6 +933,8 @@ class TelemetryStore:
         if self.event_bus:
             self.event_bus.emit("health:update", {"nodeId": node_id, "report": rep_copy})
 
+    _UNSET: Any = object()
+
     def update_slurm_node_state(
         self,
         node_id: str,
@@ -880,6 +944,7 @@ class TelemetryStore:
         drained_gpus: Sequence[Mapping[str, Any]] | None = None,
         gpu_owners: Mapping[str, Mapping[str, Any]] | None = None,
         gpus_total: int | None = None,
+        slurm_zone: Any = _UNSET,
     ) -> None:
         with self._lock:
             rt = self.runtime.get(node_id)
@@ -888,10 +953,26 @@ class TelemetryStore:
                 return
             if slurm_state is not None:
                 rt["slurmState"] = [str(s) for s in slurm_state]
+            if slurm_zone is not self._UNSET:
+                clean_zone = str(slurm_zone or "").strip().rstrip("*").lower()
+                if _SLURM_ZONE_RE.fullmatch(clean_zone):
+                    rt["slurmZone"] = clean_zone
+                    node["zone"] = clean_zone
+                else:
+                    # Slurm node no longer carries a valid zone-* partition/feature: fall back to static baseZone
+                    rt["slurmZone"] = None
+                    node["zone"] = str(rt.get("baseZone") or "")
             if features is not None:
                 rt["slurmFeatures"] = [str(f) for f in features]
                 base = list(rt.get("baseFeatures") or [])
+                if rt.get("slurmZone"):
+                    base = [f for f in base if not str(f).lower().startswith("zone-")]
                 node["features"] = list(dict.fromkeys([*base, *rt["slurmFeatures"]]))
+            elif slurm_zone is not self._UNSET:
+                base = list(rt.get("baseFeatures") or [])
+                if rt.get("slurmZone"):
+                    base = [f for f in base if not str(f).lower().startswith("zone-")]
+                node["features"] = list(dict.fromkeys([*base, *(rt.get("slurmFeatures") or [])]))
             if drained_gpus is not None:
                 rt["drainedGpus"] = [dict(d) for d in drained_gpus]
             if gpu_owners is not None:
@@ -1379,6 +1460,7 @@ class TelemetryStore:
             summary = self.compute_summary(nodes_out)
             monitoring = dict(self.monitoring_state)
             ext_threshold = self.external_threshold.to_dict()
+            zone_labels = dict(self.zone_labels)
 
         return {
             "ts": snap_now,
@@ -1386,6 +1468,7 @@ class TelemetryStore:
             "summary": summary,
             "monitoring": monitoring,
             "externalThreshold": ext_threshold,
+            "zoneLabels": zone_labels,
         }
 
     @staticmethod

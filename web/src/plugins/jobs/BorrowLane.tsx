@@ -126,7 +126,7 @@ export function BorrowLane({ status, canWrite, nowMs, onChanged }: BorrowLanePro
         <ArrowRightLeft className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
         <span className="text-[12.5px] font-semibold text-ink">无感借卡</span>
         <span className="text-[11.5px] tabular-nums text-ink-3">{active.length}</span>
-        <span className="hidden text-[11px] text-ink-4 sm:inline">空闲借用 · 原任务要用时冻结归还</span>
+        <span className="hidden text-[11px] text-ink-4 sm:inline">空闲借用，原任务要用时冻结归还</span>
         <span data-testid="borrow-free" className="ml-auto shrink-0 text-[11px] tabular-nums text-ink-3">
           {status.enabled ? (
             <>
@@ -145,10 +145,10 @@ export function BorrowLane({ status, canWrite, nowMs, onChanged }: BorrowLanePro
         >
           <Undo2 className="mt-px size-3 shrink-0 text-ink-4" aria-hidden="true" />
           <span className="min-w-0 break-words">
-            最近归还 · {borrowPlacementText({ node: lastReclaim.node, gpuIndex: lastReclaim.gpuIndex })}
-            {lastReclaimText ? <span className="tabular-nums text-ink-2"> · 用时 {lastReclaimText}</span> : null}
-            {reclaimTriggerLabel(lastReclaim.trigger) ? ` · ${reclaimTriggerLabel(lastReclaim.trigger)}` : ""}
-            <span className="tabular-nums text-ink-4"> · {formatAgo(nowMs - lastReclaim.ts)}</span>
+            最近归还：{borrowPlacementText({ node: lastReclaim.node, gpuIndex: lastReclaim.gpuIndex })}
+            {lastReclaimText ? <span className="tabular-nums text-ink-2">，用时 {lastReclaimText}</span> : null}
+            {reclaimTriggerLabel(lastReclaim.trigger) ? `，${reclaimTriggerLabel(lastReclaim.trigger)}` : ""}
+            <span className="tabular-nums text-ink-4">（{formatAgo(nowMs - lastReclaim.ts)}）</span>
           </span>
         </p>
       )}
@@ -156,7 +156,7 @@ export function BorrowLane({ status, canWrite, nowMs, onChanged }: BorrowLanePro
       <div className="grid grid-cols-1 gap-2 p-2 sm:grid-cols-2 xl:grid-cols-3">
         {shown.length === 0 ? (
           <div className="rounded-lg border border-dashed border-line-strong px-3 py-4 text-center text-[11.5px] text-ink-4 sm:col-span-2 xl:col-span-3">
-            暂无借卡任务 · 在「发起」中打开「无感借卡」提交单卡命令
+            暂无借卡任务，在「发起」中打开「无感借卡」提交单卡命令
           </div>
         ) : (
           shown.map((j) => (

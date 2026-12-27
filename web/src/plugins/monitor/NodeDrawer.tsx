@@ -52,6 +52,7 @@ import {
   sortFeatures,
   zoneLabel,
   type GpuRole,
+  type ZoneLabels,
 } from "../../lib/fleet";
 import {
   formatBytesGiB,
@@ -76,6 +77,7 @@ import { press, spring } from "../../lib/motion";
 import { gpuColor, MEASURE } from "../../lib/palette";
 import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
 import { useCoarseClock, usePageVisible } from "../../lib/use-clock";
+import { useZoneLabels } from "../../lib/zone-labels";
 import { cn } from "../../lib/utils";
 import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
 import { canManualReclaim, describeGpuBorrow, formatReclaimMs } from "../jobs/preemption-model";
@@ -121,6 +123,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
   // Coarse hub-clock "now" (stops while the tab is hidden): `updatedAt` / `idleSince` are hub stamps.
   const browserNow = useCoarseClock(5000);
   const now = serverNow(ctx.serverOffsetMs, browserNow);
+  const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
   const closeRef = useRef<HTMLButtonElement>(null);
 
   const frozen = isStreamFrozen(ctx);
@@ -181,7 +184,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
         exit={{ x: "100%" }}
         transition={spring.sheet}
       >
-        <DrawerHeader node={node} status={status} titleId={titleId} closeRef={closeRef} onClose={onClose} />
+        <DrawerHeader node={node} status={status} titleId={titleId} closeRef={closeRef} onClose={onClose} zoneLabels={zoneLabels} />
 
         {/* ── Tabs (core + plugin node-detail-tabs) ────────── */}
         <LayoutGroup id="drawer-tabs">
@@ -233,7 +236,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
               {activeTab === "trends" ? (
                 <TrendsPanel node={node} ctx={ctx} frozen={frozen} />
               ) : activeTab === "overview" || !activeExtra ? (
-                <OverviewPanel node={node} ctx={ctx} status={status} frozen={frozen} now={now} />
+                <OverviewPanel node={node} ctx={ctx} status={status} frozen={frozen} now={now} zoneLabels={zoneLabels} />
               ) : (
                 activeExtra.render({ node, ctx })
               )}
@@ -256,12 +259,14 @@ function DrawerHeader({
   titleId,
   closeRef,
   onClose,
+  zoneLabels,
 }: {
   node: NodeSnapshot;
   status: NodeStatus;
   titleId: string;
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
+  zoneLabels?: ZoneLabels;
 }) {
   const target = nodeTarget(node);
   const gpus = sortedGpus(node);
@@ -279,7 +284,7 @@ function DrawerHeader({
     meta.push({
       key: "cpu",
       icon: Cpu,
-      text: `${Number(node.cpu.cores.toFixed(1))} 核 · ${formatBytesGiB(node.cpu.memTotalBytes)} GiB`,
+      text: `${Number(node.cpu.cores.toFixed(1))} 核 / ${formatBytesGiB(node.cpu.memTotalBytes)} GiB`,
     });
   }
   if (node.group) meta.push({ key: "group", icon: Users, text: node.group });
@@ -313,7 +318,7 @@ function DrawerHeader({
             <CopyButton value={node.ssh?.commandHint ?? ""} label="复制 SSH" title="复制 SSH 连接命令" />
           </div>
         )}
-        <NodeTags node={node} />
+        <NodeTags node={node} zoneLabels={zoneLabels} />
       </div>
       <button
         ref={closeRef}
@@ -333,8 +338,9 @@ function DrawerHeader({
  * One wrapped line of identity chips: zone and Slurm membership first, then the capability tags
  * the jobs picker filters on (accent = precision / interconnect), then free-form host tags.
  */
-function NodeTags({ node }: { node: NodeSnapshot }) {
+function NodeTags({ node, zoneLabels }: { node: NodeSnapshot; zoneLabels?: ZoneLabels }) {
   const zone = nodeZone(node);
+  const zoneText = zoneLabel(zone, zoneLabels);
   const features = sortFeatures((node.features ?? []).filter((f) => featureKind(f) !== "zone"));
   // `idle*` → IDLE + NOT_RESPONDING, `MIXED+DRAIN` → MIXED, DRAIN: flags stripped, never shown raw.
   const slurmState = normalizeSlurmStates(node.slurmState);
@@ -343,8 +349,8 @@ function NodeTags({ node }: { node: NodeSnapshot }) {
   const tags = (node.tags ?? []).filter((t) => !features.includes(t));
   return (
     <div className="mt-2.5 flex flex-wrap items-center gap-1" data-testid="drawer-tags">
-      <Pill icon={MapPin} title={`调度区域：${zoneLabel(zone)}`}>
-        {zoneLabel(zone)}
+      <Pill icon={MapPin} title={`调度区域：${zoneText}`}>
+        {zoneText}
       </Pill>
       {/* The hub sends `slurmNode: null` for nodes Slurm does not manage: no badge for those. */}
       {Boolean(node.slurmNode) || slurmState.length > 0 ? (
@@ -352,10 +358,10 @@ function NodeTags({ node }: { node: NodeSnapshot }) {
           icon={Workflow}
           tone={slurmBad ? "crit" : slurmPartial ? "warn" : "neutral"}
           mono
-          title={`Slurm 节点 ${slurmNodeName(node)}${slurmState.length ? ` · 状态 ${slurmState.join("+")}` : ""}`}
+          title={`Slurm 节点 ${slurmNodeName(node)}${slurmState.length ? `，状态 ${slurmState.join("+")}` : ""}`}
         >
           {slurmNodeName(node)}
-          {slurmState.length > 0 && ` · ${slurmState.join("+")}`}
+          {slurmState.length > 0 && ` / ${slurmState.join("+")}`}
         </Pill>
       ) : null}
       {features.length > 0 && <span aria-hidden="true" className="mx-1 h-3 w-px bg-line-strong" />}
@@ -377,7 +383,7 @@ function NodeTags({ node }: { node: NodeSnapshot }) {
 // Overview — every per-GPU detail that was removed from the home cards
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** GPU (identity · index · owner) | 算力 | 显存 | 温度 | 功耗 (+ clock / fan) | 调度 */
+/** GPU (identity, index, owner) | 算力 | 显存 | 温度 | 功耗 (+ clock / fan) | 调度 */
 const DETAIL_GRID =
   "grid-cols-2 sm:grid-cols-[minmax(12rem,1.7fr)_minmax(4.5rem,0.7fr)_minmax(7rem,1fr)_3.75rem_minmax(5.5rem,0.8fr)_6.75rem]";
 
@@ -433,7 +439,7 @@ function FrozenBanner({ ctx, at }: { ctx: AppRuntimeContext; at: number }) {
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line-strong bg-surface-2 px-3 py-2 text-[12px] text-ink-2">
       <StatusDot tone="standby" size="xs" />
       <span className="min-w-0 flex-1">
-        采集已暂停 · 读数停在 <span className="tabular-nums">{formatTime(at)}</span>
+        采集已暂停，读数停在 <span className="tabular-nums">{formatTime(at)}</span>
       </span>
       {ctx.stream && (
         <Button size="xs" variant="live" icon={Play} onClick={ctx.stream.resume}>
@@ -450,12 +456,14 @@ function OverviewPanel({
   status,
   frozen,
   now,
+  zoneLabels,
 }: {
   node: NodeSnapshot;
   ctx: AppRuntimeContext;
   status: NodeStatus;
   frozen: boolean;
   now: number;
+  zoneLabels?: ZoneLabels;
 }) {
   const gpus = sortedGpus(node);
   const agg = nodeAgg(gpus);
@@ -502,7 +510,7 @@ function OverviewPanel({
           </div>
         </header>
         {node.noGpu ? (
-          <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">无 GPU 节点 · 仅采集 CPU / 内存</div>
+          <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">无 GPU 节点，仅采集 CPU / 内存</div>
         ) : gpus.length === 0 ? (
           <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">
             {node.channels?.gpu?.error || "等待 GPU 遥测数据接入…"}
@@ -510,11 +518,11 @@ function OverviewPanel({
         ) : (
           <div className="px-3.5">
             <div className={cn("hidden gap-x-4 border-b border-line py-2 text-[11px] text-ink-4 sm:grid", DETAIL_GRID)}>
-              <span>GPU · 物理 / Slurm 编号 · 归属</span>
+              <span>GPU 编号（物理 / Slurm）与归属</span>
               <span>算力</span>
               <span>显存</span>
               <span>温度</span>
-              <span>功耗 · 频率</span>
+              <span>功耗 / 频率</span>
               <span className="text-right">调度</span>
             </div>
             <ul className="divide-y divide-line" data-testid="drawer-gpu-list">
@@ -571,7 +579,7 @@ function OverviewPanel({
       )}
 
       {/* Zone shared folder (models / datasets for offline loading) */}
-      <NodeZoneStorage node={node} />
+      <NodeZoneStorage node={node} zoneLabels={zoneLabels} />
 
       {/* Processes */}
       <section className="rounded-xl border border-line">
@@ -682,7 +690,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
             className="mt-0.5 font-mono text-[10.5px] tabular-nums text-ink-4"
             title="物理编号 = nvidia-smi 顺序；Slurm 编号 = GRES 中的序号（故障屏蔽卡不纳管，不占 Slurm 编号）"
           >
-            物理 #{g.index} · Slurm {slurmIndexText(g)}
+            物理 #{g.index} / Slurm {slurmIndexText(g)}
           </div>
           <OwnerLine g={g} v={v} role={role} job={job} now={now} thresholdText={externalThresholdText(ctx.snapshot?.externalThreshold)} />
         </div>
@@ -694,7 +702,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
           <span className="flex min-w-0 items-baseline gap-1">
             <b className="shrink-0 whitespace-nowrap font-medium text-crit">故障屏蔽</b>
             <span className="min-w-0 truncate text-ink-3" title="不参与调度、告警与空闲统计，读数不再展示">
-              · 不参与调度、告警与空闲统计，读数不再展示
+              不参与调度、告警与空闲统计，读数不再展示
             </span>
           </span>
         </div>
@@ -723,10 +731,10 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
                 {g.powerW !== null ? Math.round(g.powerW) : "-"}
                 <span className="text-ink-4">{g.powerLimitW ? ` / ${Math.round(g.powerLimitW)} W` : " W"}</span>
               </div>
-              <div className="mt-0.5 truncate text-[10.5px] text-ink-4" title="核心频率 · P-State · 风扇">
+              <div className="mt-0.5 truncate text-[10.5px] text-ink-4" title="核心频率 / P-State / 风扇">
                 {g.clockGrMHz !== null ? `${Math.round(g.clockGrMHz)} MHz` : "- MHz"}
-                {g.pstate ? ` · ${g.pstate}` : ""}
-                {g.fanPct !== null ? ` · 风扇 ${Math.round(g.fanPct)}%` : ""}
+                {g.pstate ? ` / ${g.pstate}` : ""}
+                {g.fanPct !== null ? ` / 风扇 ${Math.round(g.fanPct)}%` : ""}
               </div>
             </div>
           </div>
@@ -745,7 +753,7 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
 
 /**
  * Borrowed / returning card: the hover peek's borrow details as one full-width static line, so
- * touch users see them too (borrower · original owner job + idle streak · last return latency).
+ * touch users see them too (borrower, original owner job + idle streak, last return latency).
  * Admins get a confirm-guarded "手动归还" while the card is borrowed (not while it is returning).
  */
 function BorrowStrip({ g, node, ctx, isAdmin }: { g: GpuMetric; node: NodeSnapshot; ctx: AppRuntimeContext; isAdmin: boolean }) {
@@ -768,7 +776,7 @@ function BorrowStrip({ g, node, ctx, isAdmin }: { g: GpuMetric; node: NodeSnapsh
         ) : null}
         {b.ownerJobId ? (
           <span className="whitespace-nowrap text-ink-3">
-            · 原作业 <span className="font-mono text-ink-2">#{b.ownerJobId}</span>
+            原作业 <span className="font-mono text-ink-2">#{b.ownerJobId}</span>
             {b.idle ? (
               <>
                 {" "}
@@ -778,13 +786,13 @@ function BorrowStrip({ g, node, ctx, isAdmin }: { g: GpuMetric; node: NodeSnapsh
           </span>
         ) : (
           <>
-            <span className="whitespace-nowrap text-ink-3">· 借用空闲卡</span>
-            <span className="whitespace-nowrap text-ink-4">· Slurm 作业到达即归还</span>
+            <span className="whitespace-nowrap text-ink-3">借用空闲卡</span>
+            <span className="whitespace-nowrap text-ink-4">Slurm 作业到达即归还</span>
           </>
         )}
         {b.lastReclaim ? (
           <span className="whitespace-nowrap text-ink-3">
-            · 上次归还 <span className="tabular-nums text-ink-2">{b.lastReclaim}</span>
+            上次归还 <span className="tabular-nums text-ink-2">{b.lastReclaim}</span>
           </span>
         ) : null}
       </span>
@@ -819,7 +827,7 @@ function ReclaimAction({
       mountedRef.current = false;
     };
   }, []);
-  const where = `${node.name} · GPU ${g.index}`;
+  const where = `${node.name} GPU ${g.index}`;
   const refreshSnapshot = ctx.refreshSnapshot;
 
   const run = async () => {
@@ -832,7 +840,7 @@ function ReclaimAction({
           ? {
               tone: "ok",
               text: `已归还 ${where}`,
-              detail: `${took ? `用时 ${took} · ` : ""}借卡任务已冻结到主机内存，卡再次空闲时自动恢复`,
+              detail: `${took ? `用时 ${took}，` : ""}借卡任务已冻结到主机内存，卡再次空闲时自动恢复`,
             }
           : res.error
             ? {
@@ -929,7 +937,7 @@ function OwnerLine({
       <div className={cn(line, "text-crit")}>
         <Wrench className="size-3 shrink-0" />
         <span className="truncate" title={role.reasonText}>
-          {role.staticMask ? "主机配置屏蔽" : "硬件故障"} · {role.reasonText || "hardware_fault"}
+          {role.staticMask ? "主机配置屏蔽" : "硬件故障"}：{role.reasonText || "hardware_fault"}
         </span>
       </div>
     );
@@ -938,17 +946,17 @@ function OwnerLine({
       <div className={cn(line, "text-ink-2")}>
         <Ban className="size-3 shrink-0 text-ink-3" />
         <span className="truncate" title={role.reasonText}>
-          已手动排除 · {role.reasonText || "manual"}
+          已手动排除：{role.reasonText || "manual"}
         </span>
       </div>
     );
   } else if (role.job) {
     primary = (
-      <div className={cn(line, "text-ink-2")} title={`Slurm 作业 #${role.job.id} ${role.job.name} · ${role.job.user}`}>
+      <div className={cn(line, "text-ink-2")} title={`Slurm 作业 #${role.job.id} ${role.job.name}${role.job.user ? `（${role.job.user}）` : ""}`}>
         <Workflow className="size-3 shrink-0 text-ink-3" />
         <span className="shrink-0 font-mono text-ink-3">#{role.job.id}</span>
         <span className="truncate">{role.job.name || "未命名作业"}</span>
-        {role.job.user && <span className="shrink-0 text-ink-3">· {role.job.user}</span>}
+        {role.job.user && <span className="shrink-0 text-ink-3">{role.job.user}</span>}
       </div>
     );
   } else if (role.rogue) {
@@ -956,8 +964,8 @@ function OwnerLine({
       <div className={cn(line, "text-warn")} title="未经 Slurm 分配就在占用这张卡的进程">
         <UserX className="size-3 shrink-0" />
         <span className="truncate">
-          野进程 · {role.rogueUser ?? "未知用户"}
-          {role.roguePids.length > 0 && ` · PID ${role.roguePids.join(", ")}`}
+          野进程（{role.rogueUser ?? "未知用户"}）
+          {role.roguePids.length > 0 && `，PID ${role.roguePids.join(", ")}`}
         </span>
       </div>
     );
@@ -966,7 +974,7 @@ function OwnerLine({
     const who = [
       role.lightProcess,
       role.lightPids.length ? `(PID ${role.lightPids.join(", ")})` : null,
-      role.lightUser ? `· ${role.lightUser}` : null,
+      role.lightUser ? `/ ${role.lightUser}` : null,
     ]
       .filter(Boolean)
       .join(" ");
@@ -975,8 +983,8 @@ function OwnerLine({
         <div className={cn(line, "text-ink-2")}>
           <User className="size-3 shrink-0 text-ink-3" />
           <span className="truncate">
-            轻占用{role.freeMiB !== null ? ` · 剩 ${formatMiB(role.freeMiB)} GiB` : ""}
-            {who ? <span className="font-mono text-ink-3"> · {who}</span> : null}
+            轻占用{role.freeMiB !== null ? `，剩 ${formatMiB(role.freeMiB)} GiB` : ""}
+            {who ? <>，<span className="font-mono text-ink-3">{who}</span></> : null}
           </span>
         </div>
         <div className={cn(line, "text-ink-3")}>
@@ -991,7 +999,7 @@ function OwnerLine({
       <div className={cn(line, "text-ink-2")} title="rexp-preemptd 管理的借卡进程；Slurm 仍视此卡为空闲，作业到达即归还">
         <ArrowRightLeft className="size-3 shrink-0 text-accent" />
         <span className="truncate">
-          借卡任务临时占用 · Slurm 可调度{pids.length > 0 && ` · PID ${pids.join(", ")}`}
+          借卡任务临时占用，Slurm 可调度{pids.length > 0 && `，PID ${pids.join(", ")}`}
         </span>
       </div>
     );
@@ -1014,7 +1022,7 @@ function OwnerLine({
       {v.zombie && (
         <div className={cn(line, "text-warn")} title="占着显存，但连续 30 分钟以上几乎没有算力">
           <Ghost className="size-3 shrink-0" />
-          <span className="truncate">僵尸卡 · {Math.round(v.stalledMinutes)} 分钟无算力</span>
+          <span className="truncate">僵尸卡：{Math.round(v.stalledMinutes)} 分钟无算力</span>
         </div>
       )}
       {role.job && progress !== null && (
@@ -1057,7 +1065,7 @@ function ScheduleAction({
     };
   }, []);
   const target = slurmNodeName(node);
-  const where = `${node.name} · GPU ${g.index}`;
+  const where = `${node.name} GPU ${g.index}`;
   const refreshSnapshot = ctx.refreshSnapshot;
 
   const run = async (action: "drain" | "resume", undo: boolean, force = false) => {
@@ -1071,7 +1079,7 @@ function ScheduleAction({
       const inverse = action === "drain" ? "resume" : "drain";
       toast.push({
         tone: "ok",
-        text: undo ? `已撤销 · ${where}` : action === "drain" ? `已排除 ${where}` : force ? `已强制恢复 ${where}` : `已恢复调度 ${where}`,
+        text: undo ? `已撤销：${where}` : action === "drain" ? `已排除 ${where}` : force ? `已强制恢复 ${where}` : `已恢复调度 ${where}`,
         detail: undo
           ? undefined
           : action === "drain"
@@ -1128,7 +1136,7 @@ function ScheduleAction({
           onClick={() => setConfirmForce(true)}
           title="hardware_fault 屏蔽不会被自动恢复；确认硬件已修复后可强制恢复调度"
         >
-          不可自动恢复 · 强制恢复
+          强制恢复（不可自动恢复）
         </Button>
         <ConfirmDialog
           open={confirmForce}
@@ -1363,7 +1371,7 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
               className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-3"
             >
               <StatusDot tone={frozen ? "standby" : "ok"} size="xs" />
-              最近 15 分钟 · 最右端为当前时刻
+              最近 15 分钟，最右端为当前时刻
             </motion.span>
           )}
         </AnimatePresence>
@@ -1376,8 +1384,7 @@ function TrendsPanel({ node, ctx, frozen }: { node: NodeSnapshot; ctx: AppRuntim
             正在回看 <b className="font-medium text-ink">{RANGE_LABEL[range]}</b>
             {historyWin && (
               <span className="text-ink-3">
-                {" "}
-                · 截至 <span className="tabular-nums">{formatTime(historyWin.fetchedAt)}</span> · 窗口已冻结
+                ，截至 <span className="tabular-nums">{formatTime(historyWin.fetchedAt)}</span>，窗口已冻结
               </span>
             )}
           </span>

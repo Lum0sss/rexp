@@ -2,7 +2,7 @@
 
 Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 - Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
-  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 17 unified micro-kernel tools
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 19 unified micro-kernel tools
   with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
 - Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
   `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
@@ -212,8 +212,12 @@ def build_kernel_fastmcp(
         description=_description_for("zone_storage_info"),
         annotations=_annotations_for("zone_storage_info"),
     )
-    async def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False) -> CallToolResult:
-        return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh})
+    async def zone_storage_info(
+        zone: Optional[str] = None,
+        refresh: StrictBool = False,
+        subpath: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh, "subpath": subpath})
 
     # ---------------- Write tools (non-viewer) ----------------
 
@@ -380,6 +384,44 @@ def build_kernel_fastmcp(
                 "gpu_index": gpu_index,
                 "force": force,
                 "index_space": index_space,
+            },
+        )
+
+    @fastmcp.tool(
+        name="zone_storage_update",
+        description=_description_for("zone_storage_update"),
+        annotations=_annotations_for("zone_storage_update"),
+    )
+    async def zone_storage_update(
+        zone: str,
+        mount_path: str,
+        probe_node: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "zone_storage_update",
+            {
+                "zone": zone,
+                "mount_path": mount_path,
+                "probe_node": probe_node,
+                "note": note,
+            },
+        )
+
+    @fastmcp.tool(
+        name="zone_storage_reset",
+        description=_description_for("zone_storage_reset"),
+        annotations=_annotations_for("zone_storage_reset"),
+    )
+    async def zone_storage_reset(
+        zone: str,
+        confirm: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "zone_storage_reset",
+            {
+                "zone": zone,
+                "confirm": confirm,
             },
         )
 
@@ -880,7 +922,7 @@ def create_hub_asgi_app(
                     status_code=204,
                     headers={
                         "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version",
+                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
                         "Access-Control-Expose-Headers": "Mcp-Session-Id",
                     },
                 )

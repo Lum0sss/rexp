@@ -50,8 +50,8 @@ class MockProvider:
             {
                 "id": "node-flagship",
                 "provider": self.id,
-                "name": "Zone-A · Flagship 2×4090 + 2×5090",
-                "group": "Zone A · 主力算力",
+                "name": "Zone-A / Flagship 2×4090 + 2×5090",
+                "group": "Zone A / 主力算力",
                 "region": "Zone A",
                 "zone": "zone-a",
                 "os": "linux",
@@ -65,8 +65,8 @@ class MockProvider:
             {
                 "id": "node-main",
                 "provider": self.id,
-                "name": "Zone-A · Main 8×3090 NVLink",
-                "group": "Zone A · 主力算力",
+                "name": "Zone-A / Main 8×3090 NVLink",
+                "group": "Zone A / 主力算力",
                 "region": "Zone A",
                 "zone": "zone-a",
                 "os": "linux",
@@ -80,8 +80,8 @@ class MockProvider:
             {
                 "id": "node-mixed-a",
                 "provider": self.id,
-                "name": "Zone-A · Mixed-A (4080S 32G + 屏蔽坏卡 V100)",
-                "group": "Zone A · 混合节点",
+                "name": "Zone-A / Mixed-A (4080S 32G + 屏蔽坏卡 V100)",
+                "group": "Zone A / 混合节点",
                 "region": "Zone A",
                 "zone": "zone-a",
                 "os": "linux",
@@ -98,8 +98,8 @@ class MockProvider:
             {
                 "id": "node-win-b",
                 "provider": self.id,
-                "name": "Zone-B · Win11 3090",
-                "group": "Zone B · 工作站",
+                "name": "Zone-B / Win11 3090",
+                "group": "Zone B / 工作站",
                 "region": "Zone B",
                 "zone": "zone-b",
                 "os": "windows",
@@ -137,7 +137,7 @@ class MockProvider:
             "101": {
                 "progress": 62.5,
                 "stage": "epoch 3/5",
-                "message": "loss 1.284 · 2.1 it/s",
+                "message": "loss 1.284, 2.1 it/s",
                 "metrics": {"loss": 1.284, "lr": 2e-05, "tokens_per_s": 18400},
             },
             "102": {

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from rexp.hub.plugins.schedulers.slurm import _UNAVAILABLE_NODE_STATES
 
 _LOG = logging.getLogger("rexp.hub.providers.slurm_nodes")
+_SLURM_ZONE_RE = re.compile(r"^zone-[a-z0-9][a-z0-9_-]{0,31}$")
 
 
 def _node_status_from_slurm_states(states: list[str]) -> str:
@@ -15,6 +17,19 @@ def _node_status_from_slurm_states(states: list[str]) -> str:
         if base in _UNAVAILABLE_NODE_STATES:
             return "offline"
     return "running"
+
+
+def _resolve_slurm_zone(partitions: list[str] | tuple[str, ...], features: list[str] | tuple[str, ...]) -> str | None:
+    """Derive authoritative `zone-*` from Slurm partitions first, then Slurm features."""
+    for p in partitions:
+        clean = str(p).strip().rstrip("*").lower()
+        if _SLURM_ZONE_RE.fullmatch(clean):
+            return clean
+    for f in features:
+        clean = str(f).strip().lower()
+        if _SLURM_ZONE_RE.fullmatch(clean):
+            return clean
+    return None
 
 
 class SlurmNodesProvider:
@@ -64,16 +79,19 @@ class SlurmNodesProvider:
             states = [str(s) for s in (snode.get("state") or [])]
             derived_status = _node_status_from_slurm_states(states)
 
+            partitions = [str(p) for p in (snode.get("partitions") or [])]
+            sfeatures = [str(f) for f in (snode.get("features") or [])]
+            auth_zone = _resolve_slurm_zone(partitions, sfeatures)
+
             existing = existing_by_slurm.get(sname)
             if existing is None or existing.get("provider") == self.id:
-                partitions = snode.get("partitions") or []
-                zone = partitions[0] if partitions else "zone-a"
+                zone = auth_zone or (partitions[0].rstrip("*") if partitions else "zone-a")
                 ctx.upsert_node(
                     {
                         "id": sname,
                         "provider": self.id,
                         "name": sname,
-                        "group": f"Slurm · {zone}",
+                        "group": f"Slurm / {zone}",
                         "region": zone,
                         "zone": zone,
                         "status": derived_status,
@@ -81,7 +99,7 @@ class SlurmNodesProvider:
                         "accelerator": "nvidia" if (snode.get("gpusTotal") or 0) > 0 else "none",
                         "noGpu": (snode.get("gpusTotal") or 0) <= 0,
                         "ssh": None,
-                        "features": list(snode.get("features") or []),
+                        "features": list(sfeatures),
                         "slurmNode": sname,
                         "capabilities": self.capabilities,
                     }
@@ -94,9 +112,10 @@ class SlurmNodesProvider:
             ctx.store.update_slurm_node_state(
                 target_node_id,
                 slurm_state=states,
-                features=snode.get("features") or [],
+                features=sfeatures,
                 drained_gpus=snode.get("drainedGpus") or [],
                 gpus_total=snode.get("gpusTotal"),
+                slurm_zone=auth_zone,
             )
 
         # Prune Slurm-only nodes that disappeared from scontrol

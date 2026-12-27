@@ -66,7 +66,7 @@ export function sameNodeItemProps(a: NodeItemProps, b: NodeItemProps): boolean {
 
 /**
  * Compact, equal-height node card. Every card has the same five bands whatever the GPU count:
- *   name + availability · model summary · GPU matrix (72 px) · temp / power / host CPU & memory.
+ *   name + availability, model summary, GPU matrix (72 px), temp / power / host CPU & memory.
  * Fine detail (clocks, fans, PIDs, curves, health, SSH) lives in the hover peek and the drawer.
  */
 export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, className, style }: NodeItemProps) {
@@ -139,9 +139,7 @@ export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, cl
         <span className="min-w-0 truncate" title={models || undefined}>
           {models || (node.noGpu ? "无 GPU" : "GPU 型号待识别")}
         </span>
-        <span className="text-ink-4" aria-hidden="true">
-          ·
-        </span>
+        <span className="h-3 w-px shrink-0 bg-line-strong" aria-hidden="true" />
         <span className="inline-flex shrink-0 items-center gap-1" title={node.os === "windows" ? "Windows" : "Linux"}>
           <OsIcon className="size-3 text-ink-4" />
           {node.ssh?.local && <Laptop className="size-3 text-ink-4" aria-label="本机直采" />}
@@ -287,7 +285,7 @@ function CardVitals({ node, agg, muted }: { node: NodeSnapshot; agg: NodeAgg; mu
             <HostMeter
               label="CPU"
               pct={percentOf(cpu.usedCores, cpu.cores)}
-              title={`主机 CPU ${cpu.usedCores.toFixed(1)} / ${Number(cpu.cores.toFixed(1))} 核 · 1 分钟负载 ${cpu.load1}`}
+              title={`主机 CPU ${cpu.usedCores.toFixed(1)} / ${Number(cpu.cores.toFixed(1))} 核，1 分钟负载 ${cpu.load1}`}
               muted={muted}
             />
             <HostMeter
@@ -312,17 +310,17 @@ function MatrixPlaceholder({ node, status }: { node: NodeSnapshot; status: NodeS
   let tone: "crit" | "plain" = "plain";
   if (node.noGpu) {
     icon = CircuitBoard;
-    text = "无 GPU 节点 · 仅采集 CPU / 内存";
+    text = "无 GPU 节点，仅采集 CPU / 内存";
   } else if (status.state === "error") {
     icon = TriangleAlert;
     text = gpuErr || status.detail;
     tone = "crit";
   } else if (status.state === "standby" || status.state === "frozen") {
     icon = Moon;
-    text = "待机中 · 恢复采集后自动刷新 GPU 读数";
+    text = "待机中，恢复采集后自动刷新 GPU 读数";
   } else if (status.state === "slurm") {
     icon = Server;
-    text = status.alert ? `${status.label} · 未配置 SSH 遥测` : "仅 Slurm 纳管 · 未配置 SSH 遥测，无逐卡读数";
+    text = status.alert ? `${status.label}，未配置 SSH 遥测` : "仅 Slurm 纳管，未配置 SSH 遥测，无逐卡读数";
     tone = status.tone === "crit" ? "crit" : "plain";
   }
   const Icon = icon;

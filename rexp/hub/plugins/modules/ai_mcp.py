@@ -3,7 +3,7 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 17 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, and `zone_storage_info`) with strict
+- 19 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, and `zone_storage_*`) with strict
   viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
@@ -19,6 +19,7 @@ import shlex
 import threading
 import time
 from typing import Any, Mapping
+from urllib.parse import quote
 import uuid
 
 from rexp.hub.kernel.contracts import err_envelope, validate_gpu_index, validate_job_id, validate_slurm_ident
@@ -274,11 +275,11 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "read",
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "summary": "查看各 Zone 自动挂载共享目录路径、挂载健康状态与一级共享目录列表（只读）。",
+        "summary": "查看各 Zone 自动挂载共享目录路径、挂载健康状态、容量统计与多级只读目录列表。",
         "description": (
             "Inspect configured and discovered Zone shared storage mount paths (default /mnt/zone-shared), "
-            "live mount health (mountpoint / ismount), 1-level read-only listing of models, datasets, "
-            "checkpoints, and shared data inside each Zone, and offline loading hints (HF_HUB_OFFLINE=1)."
+            "live mount health (mountpoint / ismount), disk usage stats, multi-level read-only listing of "
+            "models, datasets, checkpoints, and shared data inside each Zone, and offline loading hints (HF_HUB_OFFLINE=1)."
         ),
         "inputSchema": {
             "type": "object",
@@ -292,7 +293,13 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "refresh": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Bypass TTL cache and re-probe live mount health and top-level directory listing.",
+                    "description": "Bypass TTL cache and re-probe live mount health and directory listing.",
+                },
+                "subpath": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "default": "",
+                    "description": "Optional relative POSIX subpath inside the zone mountPath (e.g. 'models/dlm'; requires 'zone').",
                 },
             },
             "required": [],
@@ -519,6 +526,75 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "zone_storage_update",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "管理员：新增或修改指定 Zone 的共享存储挂载路径、探测节点与备注配置。",
+        "description": (
+            "Admin-only: update and persist a Zone's shared storage configuration (mount_path, optional "
+            "probe_node, optional note), clear its cache, immediately re-probe, and record an audit log entry."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zone": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Zone identifier (lowercase alphanumeric with _ or -, e.g. 'zone-a').",
+                },
+                "mount_path": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 512,
+                    "description": "Absolute POSIX mount path (rejects '/' and system roots like /etc, /proc, /sys, /dev, /boot, /root).",
+                },
+                "probe_node": {
+                    "type": "string",
+                    "maxLength": 80,
+                    "description": "Optional Hub node ID used to probe this Zone; omit or null for auto-selection.",
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional printable note (0..200 chars, no control or bidi characters).",
+                },
+            },
+            "required": ["zone", "mount_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "zone_storage_reset",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+        "summary": "管理员：移除指定 Zone 的自定义共享存储配置覆盖并恢复默认（须 confirm=true）。",
+        "description": (
+            "Admin-only: remove the custom shared storage override for a Zone, persist to plugins.yaml, "
+            "clear cache, and record an audit log entry. SAFETY GUARD: MUST pass confirm=true after explicit confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "zone": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Zone identifier whose custom storage override should be removed.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "MUST be true after explicit admin confirmation.",
+                },
+            },
+            "required": ["zone"],
+            "additionalProperties": False,
+        },
+    },
 )
 
 _TOOLS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
@@ -545,6 +621,14 @@ def _tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
 
 def _sanitize_skill_text(text: str) -> str:
     return _RFC1918_IP_RE.sub("<REDACTED_PRIVATE_IP>", text)
+
+
+def _escape_md_table_code(raw: Any) -> str:
+    """Safely render untrusted text inside a Markdown table cell code span."""
+    text = str(raw or "")
+    text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = text.replace("|", "\\|").replace("`", "\\`")
+    return f"`{text}`"
 
 
 def validate_http_host(raw_host: str | None) -> str | None:
@@ -782,7 +866,7 @@ def _render_dynamic_skill_markdown(
         "",
         "## Zone Shared Storage & Offline Model Loading (`HF_HUB_OFFLINE=1`)",
         "",
-        f"- Each compute Zone auto-mounts a shared storage directory (default `{default_zone_mount}`, holding models, datasets, checkpoints, and general shared data). Before submitting jobs, call `zone_storage_info(zone?)` to check live mount health and top-level contents in your target Zone.",
+        f"- Each compute Zone auto-mounts a shared storage directory (default {_escape_md_table_code(default_zone_mount)}, holding models, datasets, checkpoints, and general shared data). Before submitting jobs, call `zone_storage_info(zone?)` to check live mount health and top-level contents in your target Zone.",
         "- **Always prefer offline loading inside compute jobs**: pass `extra_env: {\"HF_HUB_OFFLINE\": \"1\", \"TRANSFORMERS_OFFLINE\": \"1\"}` and load weights/datasets directly from the Zone's shared mount path (`REXP_ZONE_SHARED_DIR`) instead of downloading from Hugging Face Hub at runtime.",
         "",
     ])
@@ -793,13 +877,13 @@ def _render_dynamic_skill_markdown(
             "|---|---|---|---|",
         ])
         for zs in zone_storage_list:
-            z_id = str(zs.get("zone") or "-")
-            z_path = str(zs.get("mountPath") or default_zone_mount)
-            z_health = str(zs.get("health") or "unmounted")
+            z_id = _escape_md_table_code(zs.get("zone") or "-")
+            z_path = _escape_md_table_code(zs.get("mountPath") or default_zone_mount)
+            z_health = _escape_md_table_code(zs.get("health") or "unmounted")
             z_entries = list(zs.get("entries") or [])
             if z_entries:
                 shown = [
-                    f"`{e.get('name', '')}{'/' if e.get('kind') == 'dir' else ''}`"
+                    _escape_md_table_code(f"{e.get('name', '')}{'/' if e.get('kind') == 'dir' else ''}")
                     for e in z_entries[:15]
                     if e.get("name")
                 ]
@@ -807,11 +891,11 @@ def _render_dynamic_skill_markdown(
                 content_str = ", ".join(shown) + (f" (+{extra} more)" if extra > 0 else "")
             else:
                 content_str = "_empty or not mounted_"
-            lines.append(f"| `{z_id}` | `{z_path}` | `{z_health}` | {content_str} |")
+            lines.append(f"| {z_id} | {z_path} | {z_health} | {content_str} |")
         lines.append("")
     else:
         lines.extend([
-            f"- Default shared mount path: `{default_zone_mount}` (call `zone_storage_info` for live status).",
+            f"- Default shared mount path: {_escape_md_table_code(default_zone_mount)} (call `zone_storage_info` for live status).",
             "",
         ])
 
@@ -820,7 +904,7 @@ def _render_dynamic_skill_markdown(
         "",
         "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`",
         "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required)",
-        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`",
+        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset`",
         "",
     ])
 
@@ -981,7 +1065,43 @@ def execute_mcp_tool(
                 q["zone"] = str(args_dict["zone"]).strip()
             if args_dict.get("refresh") is True:
                 q["refresh"] = "1"
+            if args_dict.get("subpath") is not None and str(args_dict["subpath"]) != "":
+                q["subpath"] = str(args_dict["subpath"])
             data = _dispatch_internal("GET", "/api/plugins/zones/storage", query=q or None)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "zone_storage_update":
+            zone_id = str(args_dict.get("zone") or "").strip()
+            if not zone_id or "/" in zone_id or "\\" in zone_id:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_ZONE", "error": f"Invalid zone identifier: {zone_id!r}"},
+                    is_error=True,
+                )
+            body: dict[str, Any] = {
+                "mountPath": args_dict["mount_path"],
+                "probeNode": args_dict.get("probe_node"),
+                "note": args_dict.get("note"),
+            }
+            data = _dispatch_internal("PUT", f"/api/plugins/zones/storage/{quote(zone_id, safe='')}", body=body)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "zone_storage_reset":
+            if args_dict.get("confirm") is not True:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": "Refusing to reset zone storage override without explicit confirm=true",
+                    },
+                    is_error=True,
+                )
+            zone_id = str(args_dict.get("zone") or "").strip()
+            if not zone_id or "/" in zone_id or "\\" in zone_id:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_ZONE", "error": f"Invalid zone identifier: {zone_id!r}"},
+                    is_error=True,
+                )
+            data = _dispatch_internal("DELETE", f"/api/plugins/zones/storage/{quote(zone_id, safe='')}")
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_submit_job":
@@ -1414,8 +1534,43 @@ class AiMcpModulePlugin:
             base_url = resolve_public_base_url(req["headers"], req.get("meta"))
             mcp_url = f"{base_url}/mcp"
             skill_url = f"{base_url}/api/ai/skill"
+            active_auth_id = str(getattr(ctx.host, "active_auth_id", "none") or "none").strip().lower()
+            auth_required = active_auth_id != "none"
+            if auth_required:
+                agy_obj = {
+                    "mcpServers": {
+                        "rexp": {
+                            "url": mcp_url,
+                            "headers": {
+                                "Authorization": "Bearer <YOUR_REXP_API_KEY>",
+                            },
+                        }
+                    }
+                }
+                claude_cmd = (
+                    f"claude mcp add --transport http rexp {shlex.quote(mcp_url)} "
+                    '--header "Authorization: Bearer <YOUR_REXP_API_KEY>"'
+                )
+                codex_cmd = (
+                    "# Export your personal API key (sent as Authorization: Bearer <YOUR_REXP_API_KEY>)\n"
+                    "export REXP_API_KEY='<YOUR_REXP_API_KEY>'\n"
+                    f"codex mcp add rexp --url {shlex.quote(mcp_url)} --bearer-token-env-var REXP_API_KEY"
+                )
+                skill_cmd = (
+                    "mkdir -p ~/.claude/skills/rexp-cluster && "
+                    'curl -fsSL -H "Authorization: Bearer <YOUR_REXP_API_KEY>" '
+                    f"{shlex.quote(skill_url)} -o ~/.claude/skills/rexp-cluster/SKILL.md"
+                )
+            else:
+                agy_obj = {"mcpServers": {"rexp": {"url": mcp_url}}}
+                claude_cmd = f"claude mcp add --transport http rexp {shlex.quote(mcp_url)}"
+                codex_cmd = f"codex mcp add rexp --url {shlex.quote(mcp_url)}"
+                skill_cmd = (
+                    "mkdir -p ~/.claude/skills/rexp-cluster && "
+                    f"curl -fsSL {shlex.quote(skill_url)} -o ~/.claude/skills/rexp-cluster/SKILL.md"
+                )
             agy_snippet = json.dumps(
-                {"mcpServers": {"rexp": {"url": mcp_url}}},
+                agy_obj,
                 indent=2,
                 ensure_ascii=False,
             )
@@ -1424,6 +1579,7 @@ class AiMcpModulePlugin:
                 "supportedProtocolVersions": list(SUPPORTED_MCP_PROTOCOL_VERSIONS),
                 "serverName": MCP_SERVER_NAME,
                 "serverVersion": __version__,
+                "authRequired": auth_required,
                 "baseUrl": base_url,
                 "mcpUrl": mcp_url,
                 "skillUrl": skill_url,
@@ -1439,10 +1595,10 @@ class AiMcpModulePlugin:
                     for spec in MCP_TOOL_SPECS
                 ],
                 "clients": {
-                    "claude": f"claude mcp add --transport http rexp {shlex.quote(mcp_url)}",
-                    "codex": f"codex mcp add rexp --url {shlex.quote(mcp_url)}",
+                    "claude": claude_cmd,
+                    "codex": codex_cmd,
                     "agy": agy_snippet,
-                    "skillInstall": f"mkdir -p ~/.claude/skills/rexp-cluster && curl -fsSL {shlex.quote(skill_url)} -o ~/.claude/skills/rexp-cluster/SKILL.md",
+                    "skillInstall": skill_cmd,
                 },
             }
 

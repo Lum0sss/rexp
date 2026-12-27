@@ -67,7 +67,13 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "health-probe": {"enabled": True},
         },
         "modules": {
-            "monitor": {"enabled": True, "idleUtilThreshold": 5, "idleMemMiBThreshold": 500, "stallThresholdMinutes": 30},
+            "monitor": {
+                "enabled": True,
+                "idleUtilThreshold": 5,
+                "idleMemMiBThreshold": 500,
+                "stallThresholdMinutes": 30,
+                "zoneLabels": {},
+            },
             "health": {"enabled": True},
             "jobs": {
                 "enabled": True,
@@ -181,6 +187,7 @@ class PluginRegistry:
         self._inline_overrides = copy.deepcopy(dict(inline_overrides)) if inline_overrides else {}
         self._cli_overrides = copy.deepcopy(dict(cli_overrides)) if cli_overrides else {}
         self._runtime_patches: dict[str, Any] = {}
+        self._runtime_replaced_plugins: set[tuple[str, str]] = set()
         self._file_manifest: dict[str, Any] = {}
         self.entry_point_group = entry_point_group
         self._manifest: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
@@ -193,6 +200,21 @@ class PluginRegistry:
     def _refresh_cached_fields_locked(self) -> None:
         self._cached_allowed_hosts = _extract_raw_allowed_hosts(self._manifest)
 
+    def _apply_runtime_patches_locked(self, base: dict[str, Any]) -> dict[str, Any]:
+        merged = _deep_merge(base, self._runtime_patches) if self._runtime_patches else copy.deepcopy(base)
+        if self._runtime_replaced_plugins:
+            rt_plugins = self._runtime_patches.get("plugins")
+            if isinstance(rt_plugins, Mapping):
+                dst_plugins = merged.setdefault("plugins", {})
+                if isinstance(dst_plugins, dict):
+                    for cat, pid in self._runtime_replaced_plugins:
+                        rt_cat = rt_plugins.get(cat)
+                        if isinstance(rt_cat, Mapping) and pid in rt_cat:
+                            dst_cat = dst_plugins.setdefault(cat, {})
+                            if isinstance(dst_cat, dict):
+                                dst_cat[pid] = copy.deepcopy(rt_cat[pid])
+        return merged
+
     def _build_persistable_manifest_locked(self) -> dict[str, Any]:
         """Build clean persistable manifest excluding ephemeral CLI flags and error sentinels."""
         merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
@@ -201,7 +223,7 @@ class PluginRegistry:
         if self._file_manifest:
             merged = _deep_merge(merged, self._file_manifest)
         if self._runtime_patches:
-            merged = _deep_merge(merged, self._runtime_patches)
+            merged = self._apply_runtime_patches_locked(merged)
         auth_sec = merged.get("auth")
         if isinstance(auth_sec, Mapping) and auth_sec.get("strategy") == "__invalid_manifest__":
             raise RuntimeError("Refusing to persist fail-closed invalid manifest state")
@@ -295,8 +317,9 @@ class PluginRegistry:
             self._file_manifest = parsed_file
             if loaded_file:
                 self._runtime_patches.clear()
+                self._runtime_replaced_plugins.clear()
             elif self._runtime_patches:
-                merged = _deep_merge(merged, self._runtime_patches)
+                merged = self._apply_runtime_patches_locked(merged)
             if self._cli_overrides:
                 merged = _deep_merge(merged, self._cli_overrides)
 
@@ -333,13 +356,38 @@ class PluginRegistry:
                     return copy.deepcopy(dict(cfg))
             return {}
 
+    def has_explicit_plugin_config(self, category: str, plugin_id: str, key: str) -> bool:
+        """Return True if `plugins.<category>.<plugin_id>.<key>` was explicitly configured outside defaults."""
+        with self._lock:
+            for layer in (self._runtime_patches, self._file_manifest, self._inline_overrides):
+                if not isinstance(layer, Mapping):
+                    continue
+                plugins_sec = layer.get("plugins")
+                if not isinstance(plugins_sec, Mapping):
+                    continue
+                cat_sec = plugins_sec.get(category)
+                if not isinstance(cat_sec, Mapping):
+                    continue
+                plug_sec = cat_sec.get(plugin_id)
+                if isinstance(plug_sec, Mapping) and key in plug_sec:
+                    return True
+            return False
+
     def is_enabled(self, category: str, plugin_id: str, default: bool = True) -> bool:
         cfg = self.get_plugin_config(category, plugin_id)
         if "enabled" in cfg:
             return bool(cfg["enabled"])
         return default
 
-    def set_plugin_config(self, category: str, plugin_id: str, patch: Mapping[str, Any], *, persist: bool = False) -> dict[str, Any]:
+    def set_plugin_config(
+        self,
+        category: str,
+        plugin_id: str,
+        patch: Mapping[str, Any],
+        *,
+        persist: bool = False,
+        replace: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             if persist and self._errors:
                 raise RuntimeError("Refusing to save plugin manifest while validation errors exist")
@@ -347,14 +395,18 @@ class PluginRegistry:
             persistable_base = self._build_persistable_manifest_locked()
             base_cat = persistable_base.get("plugins", {}).get(category, {})
             existing_persist = dict(base_cat.get(plugin_id, {})) if isinstance(base_cat, Mapping) and isinstance(base_cat.get(plugin_id), Mapping) else {}
-            updated_persist = _deep_merge(existing_persist, patch)
+            if replace:
+                updated_persist = copy.deepcopy(dict(patch))
+                self._runtime_replaced_plugins.add((category, plugin_id))
+            else:
+                updated_persist = _deep_merge(existing_persist, patch)
 
             rt_plugins = self._runtime_patches.setdefault("plugins", {})
             rt_cat = rt_plugins.setdefault(category, {})
             rt_cat[plugin_id] = copy.deepcopy(updated_persist)
 
             # Recompute active manifest with cli_overrides re-layered strictly on top
-            active_manifest = _deep_merge(persistable_base, self._runtime_patches)
+            active_manifest = self._apply_runtime_patches_locked(persistable_base)
             if self._cli_overrides:
                 active_manifest = _deep_merge(active_manifest, self._cli_overrides)
             self._manifest = active_manifest

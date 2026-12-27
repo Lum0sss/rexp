@@ -41,7 +41,8 @@ type SseState = AppRuntimeContext["sseState"];
 const BRAND = "REXP Lab Hub";
 
 function routeFromHash(items: readonly NavItemDef[]): string | null {
-  let id = window.location.hash.replace(/^#\/?/, "");
+  // Only the first segment picks the page; the rest belongs to it (`#/storage/zone-b`).
+  let id = window.location.hash.replace(/^#\/?/, "").split(/[/?]/)[0];
   try {
     id = decodeURIComponent(id);
   } catch {
@@ -50,7 +51,7 @@ function routeFromHash(items: readonly NavItemDef[]): string | null {
   return items.some((n) => n.id === id) ? id : null;
 }
 
-/** 2×2 matrix glyph: the same GPU-cell vocabulary as the node monitor (filled · held · held · idle). */
+/** 2×2 matrix glyph: the same GPU-cell vocabulary as the node monitor (filled, held, held, idle). */
 function BrandMark() {
   return (
     <span
@@ -162,6 +163,8 @@ export const AppShell: React.FC = () => {
 
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  /** Newest hub `ts` seen (snapshot GET / SSE frame / ping): older stamps never move the clock offset. */
+  const latestHubTsRef = useRef(0);
   const retryAttemptRef = useRef(0);
   const sseStateRef = useRef<SseState>("connecting");
   sseStateRef.current = sseState;
@@ -175,6 +178,10 @@ export const AppShell: React.FC = () => {
 
   const noteHubTs = useCallback((ts: unknown) => {
     if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return;
+    // A slow GET that lands after a fresher SSE frame / ping carries an old `ts`: measuring the
+    // offset from it would skew every "N 秒前" by the request's latency. Same rule as mergeSnapshot.
+    if (ts < latestHubTsRef.current) return;
+    latestHubTsRef.current = ts;
     const off = Math.round(ts - Date.now());
     setServerOffsetMs((prev) => (Math.abs(off - prev) > OFFSET_EPSILON_MS ? off : prev));
   }, []);
@@ -439,13 +446,13 @@ export const AppShell: React.FC = () => {
   const displayName = String(user?.name || user?.id || "").trim();
 
   useEffect(() => {
-    document.title = `${BRAND} · ${pageLabel}`;
+    document.title = `${BRAND} — ${pageLabel}`;
   }, [pageLabel]);
 
   return (
     <div className="flex min-h-dvh flex-col" data-stream-status={streamStatus} data-sse-state={sseState}>
       <h1 className="sr-only">
-        {BRAND} · {pageLabel}
+        {BRAND} — {pageLabel}
       </h1>
 
       {/* ── Top bar: opaque surface, hairline bottom — no blur, no glow ── */}
@@ -550,7 +557,7 @@ export const AppShell: React.FC = () => {
         </AnimatePresence>
       </main>
 
-      {/* App-wide "已应用 · 撤销" feedback (portaled above drawers and dialogs). */}
+      {/* App-wide "已应用" + 撤销 feedback (portaled above drawers and dialogs). */}
       <ToastViewport />
     </div>
   );

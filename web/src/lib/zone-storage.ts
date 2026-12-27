@@ -4,7 +4,7 @@
 // button asks the Hub to bypass its own probe cache (`?refresh=1`).
 
 import { useEffect, useSyncExternalStore } from "react";
-import type { ZoneStorageResponse } from "../types";
+import type { ZoneStorageEntry, ZoneStorageResponse } from "../types";
 import { errorText, fetchZoneStorage } from "./api";
 
 export interface ZoneStorageState {
@@ -72,6 +72,23 @@ export function loadZoneStorage(opts: { refresh?: boolean } = {}): Promise<void>
 
 export function refreshZoneStorage(): Promise<void> {
   return loadZoneStorage({ refresh: true });
+}
+
+/**
+ * Put one freshly probed Zone (a root listing from a config save, an undo or a per-Zone refresh)
+ * into the shared report, so the Jobs strip and the node drawer agree without re-probing every Zone.
+ * Sub-folder listings never replace the root entry.
+ */
+export function replaceZoneStorageEntry(entry: ZoneStorageEntry): void {
+  if (entry.subpath || !state.data) return;
+  const zones = state.data.zones.some((z) => z.zone === entry.zone)
+    ? state.data.zones.map((z) => (z.zone === entry.zone ? entry : z))
+    : [...state.data.zones, entry];
+  // A newer full load in flight would overwrite this with older data: bump it out.
+  seq += 1;
+  inflight = null;
+  fetchedAt = Date.now();
+  patch({ data: { ...state.data, zones, checkedAt: Math.max(state.data.checkedAt, entry.checkedAt) }, status: "ready", error: null, loading: false });
 }
 
 /** Subscribe to the shared report; the first mount (or one after the stale window) fetches. */

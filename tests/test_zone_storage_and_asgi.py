@@ -25,7 +25,13 @@ from rexp.hub.asgi import create_hub_asgi_app
 from rexp.hub.client import HubClient
 from rexp.hub.http_api import make_hub_server
 from rexp.hub.kernel.app import create_hub_kernel
-from rexp.hub.plugins.modules.zones import _build_remote_probe_command, _probe_remote_mount
+from rexp.hub.plugins.modules.zones import (
+    _build_remote_probe_command,
+    _probe_local_mount,
+    _probe_remote_mount,
+    validate_mount_path,
+    validate_subpath,
+)
 
 
 def _free_tcp_port() -> int:
@@ -35,29 +41,86 @@ def _free_tcp_port() -> int:
 
 
 def _install_fake_ssh_mount_probe(bin_dir: Path, log_file: Path) -> Path:
-    """Create a real executable ssh shim responding to remote Zone mount probes."""
+    """Create a real executable ssh shim responding to remote Zone mount probes (including per-call nonces)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "_fake_zone_ssh.py"
     script.write_text(
-        "import pathlib, sys\n"
+        "import pathlib, re, sys\n"
         f"logf = pathlib.Path({str(log_file)!r})\n"
         "full = ' '.join(sys.argv[1:])\n"
         "with logf.open('a', encoding='utf-8') as f: f.write(full + '\\n')\n"
+        "m = re.search(r'REXP_ZM_[0-9a-f]{12}_', full)\n"
+        "pfx = m.group(0) if m else 'REXP_ZM_'\n"
+        "if '/mnt/evil-etc-link' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/etc\\n')\n"
+        "    sys.stdout.write('passwd\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=1\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/spoof-dir' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/spoof-dir\\n')\n"
+        "    sys.stdout.write('REXP_ZM_MOUNTED=0\\n')\n"
+        "    sys.stdout.write('REXP_ZM_TOTAL=999\\n')\n"
+        "    sys.stdout.write('real-model/\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=3\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/zone-c-shared/escape-link' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-c-shared\\n')\n"
+        "    sys.stdout.write(f'{pfx}DF=10000000000 4000000000 6000000000\\n')\n"
+        "    sys.stdout.write(f'{pfx}SUBPATH_ESCAPE=1\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/zone-c-shared/hidden-link' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-c-shared\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALTARGET=/mnt/zone-c-shared/.ssh\\n')\n"
+        "    sys.stdout.write(f'{pfx}SUBPATH_EXISTS=1\\n')\n"
+        "    sys.stdout.write('id_rsa\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=1\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/zone-c-shared/models/dlm' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-c-shared\\n')\n"
+        "    sys.stdout.write(f'{pfx}DF=10000000000 4000000000 6000000000\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALTARGET=/mnt/zone-c-shared/models/dlm\\n')\n"
+        "    sys.stdout.write(f'{pfx}SUBPATH_EXISTS=1\\n')\n"
+        "    sys.stdout.write('ckpt-step-100/\\n')\n"
+        "    sys.stdout.write('config.json\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=2\\n')\n"
+        "    sys.exit(0)\n"
         "if '/mnt/zone-c-shared' in full:\n"
-        "    sys.stdout.write('REXP_ZM_MOUNTED=1\\n')\n"
-        "    sys.stdout.write('REXP_ZM_EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-c-shared\\n')\n"
+        "    sys.stdout.write(f'{pfx}DF=10000000000 4000000000 6000000000\\n')\n"
         "    sys.stdout.write('Qwen3-32B/\\n')\n"
         "    sys.stdout.write('dataset-link@\\n')\n"
         "    sys.stdout.write('manifest.json\\n')\n"
         "    sys.stdout.write('.hidden-ignore\\n')\n"
-        "    sys.stdout.write('REXP_ZM_TOTAL=3\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=3\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/zone-updated' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-updated\\n')\n"
+        "    sys.stdout.write(f'{pfx}DF=20000000000 5000000000 15000000000\\n')\n"
+        "    sys.stdout.write('new-weights/\\n')\n"
+        "    sys.stdout.write('index.yaml\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=2\\n')\n"
         "    sys.exit(0)\n"
         "if '/mnt/zone-d-shared' in full:\n"
-        "    sys.stdout.write('REXP_ZM_MOUNTED=1\\n')\n"
-        "    sys.stdout.write('REXP_ZM_EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/zone-d-shared\\n')\n"
         "    sys.stdout.write('checkpoints/\\n')\n"
         "    sys.stdout.write('datasets/\\n')\n"
-        "    sys.stdout.write('REXP_ZM_TOTAL=7\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=7\\n')\n"
         "    sys.exit(0)\n"
         "sys.stderr.write('ssh probe failed\\n')\n"
         "sys.exit(255)\n",
@@ -109,7 +172,7 @@ class _UvicornThread:
 
 class TestZoneSharedStorage(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory()
+        self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._td.name)
         self.zone_a_dir = self.root / "zone_a_shared"
         self.zone_a_dir.mkdir(parents=True)
@@ -298,7 +361,7 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (17)", md)
+        self.assertIn("Available MCP Tools (19)", md)
         self.assertNotIn("水位", md)
         self.assertNotIn("watermark", md.lower())
         self.assertEqual(len(sk["capabilitiesSummary"]["zoneStorage"]), 3)
@@ -416,10 +479,581 @@ class TestZoneSharedStorage(unittest.TestCase):
                 out = subprocess.run([sh_bin, "-c", cmd], capture_output=True, text=True, timeout=10)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
-                self.assertIn("REXP_ZM_EXISTS=1", lines)
-                self.assertIn("REXP_ZM_TOTAL=5", lines)
+                self.assertTrue(any(ln.startswith("REXP_ZM_") and ln.endswith("_EXISTS=1") for ln in lines), lines)
+                self.assertTrue(any(ln.startswith("REXP_ZM_") and ln.endswith("_TOTAL=5") for ln in lines), lines)
                 item_lines = [ln for ln in lines if not ln.startswith("REXP_ZM_")]
                 self.assertEqual(len(item_lines), 2, lines)
+
+    def test_symlink_directory_probe_disk_usage_and_config_fields(self) -> None:
+        """Verify symlink directory dereferencing (cd -P + ls -1F -- .), random nonce markers, diskUsage, and config metadata."""
+        import re
+        import shutil
+        import subprocess
+
+        cmd_root_1 = _build_remote_probe_command("/mnt/zone-c-shared", max_entries=50)
+        cmd_root_2 = _build_remote_probe_command("/mnt/zone-c-shared", max_entries=50)
+        self.assertIn('cd -P -- "$p"', cmd_root_1)
+        self.assertIn("ls -1F -- .", cmd_root_1)
+        self.assertIn("df -B1 -P -- .", cmd_root_1)
+        m1 = re.search(r"REXP_ZM_[0-9a-f]{12}_", cmd_root_1)
+        m2 = re.search(r"REXP_ZM_[0-9a-f]{12}_", cmd_root_2)
+        self.assertIsNotNone(m1)
+        self.assertIsNotNone(m2)
+        self.assertNotEqual(m1.group(0), m2.group(0), "Per-invocation nonce marker must be randomized")
+
+        # Shell injection safety via shlex.quote on subpath with metacharacters + TOCTOU-free subshell listing
+        cmd_sub = _build_remote_probe_command("/mnt/zone-c-shared", max_entries=20, subpath="models/a;id$(whoami)")
+        self.assertIn("t='/mnt/zone-c-shared/models/a;id$(whoami)'", cmd_sub)
+        self.assertIn('cd -P -- "$t"', cmd_sub)
+        self.assertIn("ls -1F -- .", cmd_sub)
+
+        # Check live GET response includes subpath, diskUsage, and config on each zone entry
+        st, body = self._get("/api/plugins/zones/storage")
+        self.assertEqual(st, 200, body)
+        by_zone = {z["zone"]: z for z in body["zones"]}
+
+        za = by_zone["zone-a"]
+        self.assertEqual(za["subpath"], "")
+        self.assertIsInstance(za["diskUsage"], dict)
+        self.assertGreater(za["diskUsage"]["totalBytes"], 0)
+        self.assertGreaterEqual(za["diskUsage"]["usedBytes"], 0)
+        self.assertGreaterEqual(za["diskUsage"]["availBytes"], 0)
+        self.assertEqual(
+            za["config"],
+            {"mountPath": str(self.zone_a_dir), "probeNode": None, "note": "", "custom": True},
+        )
+
+        zb = by_zone["zone-b"]
+        self.assertEqual(zb["subpath"], "")
+        self.assertIsNone(zb["diskUsage"])
+        self.assertEqual(
+            zb["config"],
+            {"mountPath": str(self.zone_b_missing), "probeNode": None, "note": "", "custom": True},
+        )
+
+        zc = by_zone["zone-c"]
+        self.assertEqual(zc["subpath"], "")
+        self.assertEqual(
+            zc["diskUsage"],
+            {"totalBytes": 10000000000, "usedBytes": 4000000000, "availBytes": 6000000000},
+        )
+        self.assertEqual(
+            zc["config"],
+            {"mountPath": "/mnt/zone-c-shared", "probeNode": "node-c-remote", "note": "", "custom": True},
+        )
+
+        # Real symlink directory probe test (both local and POSIX sh `ls -1F -- "$p/"`) when OS permits symlinks
+        real_target = self.root / "real_symlink_target"
+        real_target.mkdir()
+        (real_target / "models").mkdir()
+        (real_target / "weights.bin").write_text("ok", encoding="utf-8")
+        sym_mount = self.root / "symlink_mount"
+        symlink_created = False
+        try:
+            os.symlink(real_target, sym_mount, target_is_directory=True)
+            symlink_created = True
+        except OSError:
+            symlink_created = False
+
+        if symlink_created:
+            local_res = _probe_local_mount(str(sym_mount), max_entries=20)
+            self.assertTrue(local_res["exists"])
+            self.assertEqual(
+                local_res["entries"],
+                [{"name": "models", "kind": "dir"}, {"name": "weights.bin", "kind": "file"}],
+            )
+            self.assertIsInstance(local_res["diskUsage"], dict)
+
+            sh_bin = shutil.which("sh")
+            if sh_bin:
+                probe = subprocess.run([sh_bin, "-c", "command -v awk >/dev/null 2>&1"], capture_output=True, timeout=5)
+                if probe.returncode == 0:
+                    posix_sym = str(sym_mount)
+                    if os.name == "nt":
+                        rcyg = subprocess.run(
+                            [sh_bin, "-c", 'cygpath -u "$1"', "--", str(sym_mount)],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        posix_sym = (
+                            rcyg.stdout.strip()
+                            if rcyg.returncode == 0 and rcyg.stdout.strip().startswith("/")
+                            else f"/{sym_mount.as_posix()[0].lower()}{sym_mount.as_posix()[2:]}"
+                        )
+                    cmd = _build_remote_probe_command(posix_sym, max_entries=20)
+                    out = subprocess.run([sh_bin, "-c", cmd], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+                    self.assertTrue(any(ln.startswith("REXP_ZM_") and ln.endswith("_EXISTS=1") for ln in lines), lines)
+                    self.assertTrue(any(ln.startswith("REXP_ZM_") and ln.endswith("_TOTAL=2") for ln in lines), lines)
+                    item_lines = [ln for ln in lines if not ln.startswith("REXP_ZM_")]
+                    self.assertEqual(sorted(item_lines), ["models/", "weights.bin"])
+
+    def test_multilevel_subpath_browsing_and_traversal_rejection(self) -> None:
+        """Verify multi-level read-only subpath browsing (local + remote) and strict traversal/hidden rejections."""
+        nested_dir = self.zone_a_dir / "models" / "dlm"
+        nested_dir.mkdir(parents=True)
+        (nested_dir / "v1").mkdir()
+        (nested_dir / "config.json").write_text("{}", encoding="utf-8")
+        (nested_dir / ".secret").write_text("hidden", encoding="utf-8")
+        (self.zone_a_dir / ".ssh").mkdir()
+        (self.zone_a_dir / ".ssh" / "id_rsa").write_text("key", encoding="utf-8")
+
+        # 1. Local multi-level subpath browsing (+ trailing slash normalization)
+        st, body = self._get("/api/plugins/zones/storage?zone=zone-a&subpath=models/dlm/")
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["filter"], {"zone": "zone-a", "subpath": "models/dlm"})
+        za = body["zone"]
+        self.assertEqual(za["subpath"], "models/dlm")
+        self.assertTrue(za["exists"])
+        self.assertIsInstance(za["diskUsage"], dict)
+        self.assertEqual(
+            za["entries"],
+            [{"name": "v1", "kind": "dir"}, {"name": "config.json", "kind": "file"}],
+        )
+
+        # 2. Remote multi-level subpath browsing
+        st_r, body_r = self._get("/api/plugins/zones/storage?zone=zone-c&subpath=models/dlm")
+        self.assertEqual(st_r, 200, body_r)
+        self.assertEqual(body_r["filter"], {"zone": "zone-c", "subpath": "models/dlm"})
+        zc = body_r["zone"]
+        self.assertEqual(zc["subpath"], "models/dlm")
+        self.assertTrue(zc["exists"])
+        self.assertTrue(zc["mounted"])
+        self.assertEqual(zc["health"], "healthy")
+        self.assertEqual(
+            zc["entries"],
+            [{"name": "ckpt-step-100", "kind": "dir"}, {"name": "config.json", "kind": "file"}],
+        )
+        self.assertEqual(
+            zc["diskUsage"],
+            {"totalBytes": 10000000000, "usedBytes": 4000000000, "availBytes": 6000000000},
+        )
+
+        # 3. Remote subpath symlink escape -> 400 INVALID_SUBPATH
+        st_esc, err_esc = self._get("/api/plugins/zones/storage?zone=zone-c&subpath=escape-link")
+        self.assertEqual(st_esc, 400, err_esc)
+        self.assertEqual(err_esc["errorDetail"]["code"], "INVALID_SUBPATH")
+
+        # 4. subpath without zone -> 400 INVALID_SUBPATH
+        st_nz, err_nz = self._get("/api/plugins/zones/storage?subpath=models/dlm")
+        self.assertEqual(st_nz, 400, err_nz)
+        self.assertEqual(err_nz["errorDetail"]["code"], "INVALID_SUBPATH")
+
+        # 5. Traversal, leading slash, backslash, hidden/.ssh, control chars -> 400 INVALID_SUBPATH
+        bad_subpaths = [
+            "/etc",
+            "..",
+            "../etc",
+            "models/../secret",
+            "models/..",
+            ".",
+            ".ssh",
+            "models/.ssh",
+            ".hidden",
+            "models\\dlm",
+            "models//dlm",
+            "models\x00dlm",
+            "models\ndlm",
+        ]
+        for bad in bad_subpaths:
+            with self.assertRaises(ValueError, msg=f"validate_subpath should reject {bad!r}"):
+                validate_subpath(bad)
+        for bad_q in ("%2Fetc", "..", "models%2F..%2Fetc", ".ssh", "models%2F.ssh", "models%5Cdlm", "models%2F%2Fdlm"):
+            st_b, err_b = self._get(f"/api/plugins/zones/storage?zone=zone-a&subpath={bad_q}")
+            self.assertEqual(st_b, 400, f"expected 400 for {bad_q}, got {st_b} {err_b}")
+            self.assertEqual(err_b["errorDetail"]["code"], "INVALID_SUBPATH")
+
+        # 6. Local symlink pointing outside mountPath -> realpath containment rejects with 400 INVALID_SUBPATH
+        outside_dir = self.root / "outside_secret_dir"
+        outside_dir.mkdir()
+        (outside_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+        outside_link = self.zone_a_dir / "outside-link"
+        try:
+            os.symlink(outside_dir, outside_link, target_is_directory=True)
+            st_out, err_out = self._get("/api/plugins/zones/storage?zone=zone-a&subpath=outside-link")
+            self.assertEqual(st_out, 400, err_out)
+            self.assertEqual(err_out["errorDetail"]["code"], "INVALID_SUBPATH")
+        except OSError:
+            pass
+
+    def test_admin_zone_storage_put_delete_refresh_persistence_and_rbac(self) -> None:
+        """Verify PUT/DELETE/POST refresh routes, validation, RBAC, plugins.yaml persistence, and audit log."""
+        fa_yaml = self.root / "zones-admin-plugins.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "ssh": {"binary": str(self.ssh_bin)},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["127.0.0.1", "testclient"],
+                                "adminGroups": ["admins"],
+                            }
+                        },
+                        "providers": {
+                            "static-ssh": {
+                                "enabled": True,
+                                "hosts": [
+                                    {
+                                        "id": "node-c-remote",
+                                        "name": "Zone C Remote",
+                                        "host": "198.51.100.30",
+                                        "user": "tester",
+                                        "port": 22,
+                                        "os": "linux",
+                                        "accelerator": "none",
+                                        "noGpu": True,
+                                        "zone": "zone-c",
+                                    }
+                                ],
+                            },
+                            "slurm-nodes": {"enabled": False},
+                            "mock": {"enabled": False},
+                        },
+                        "modules": {
+                            "zones": {
+                                "enabled": True,
+                                "defaultMountPath": "/mnt/zone-shared",
+                                "cacheTtlSeconds": 60,
+                                "maxEntries": 50,
+                                "zones": {
+                                    "zone-c": {
+                                        "label": "Zone C Remote NFS",
+                                        "mountPath": "/mnt/zone-c-shared",
+                                        "probeNode": "node-c-remote",
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-zones-admin",
+            mock_mode=False,
+            monitoring_mode="on-demand",
+            kernel_config={"ssh": {"binary": str(self.ssh_bin)}},
+            plugins_config_path=fa_yaml,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+        admin_hdrs = {"X-Auth-Request-User": "rootadmin", "X-Auth-Request-Groups": "admins"}
+        writer_hdrs = {"X-Auth-Request-User": "alice", "X-Auth-Request-Groups": "researchers"}
+        viewer_hdrs = {"X-Auth-Request-User": "bob", "X-Auth-Request-Groups": "viewer"}
+
+        with TestClient(app, base_url="http://127.0.0.1:8800", client=("127.0.0.1", 50000)) as client:
+            # 1. Non-admin & unauthenticated PUT/DELETE rejected
+            r_unauth = client.put("/api/plugins/zones/storage/zone-c", json={"mountPath": "/mnt/zone-updated"})
+            self.assertEqual(r_unauth.status_code, 401)
+
+            for hdrs in (viewer_hdrs, writer_hdrs):
+                r_put_deny = client.put(
+                    "/api/plugins/zones/storage/zone-c",
+                    headers=hdrs,
+                    json={"mountPath": "/mnt/zone-updated"},
+                )
+                self.assertEqual(r_put_deny.status_code, 403, r_put_deny.text)
+                r_del_deny = client.delete("/api/plugins/zones/storage/zone-c", headers=hdrs)
+                self.assertEqual(r_del_deny.status_code, 403, r_del_deny.text)
+
+            # 2. Invalid zone IDs, dangerous system mountPaths, bad probeNode, bad note -> 400
+            for bad_zone in ("BAD_UPPER", "all", "zone.dot", "a" * 33):
+                r_bz = client.put(
+                    f"/api/plugins/zones/storage/{bad_zone}",
+                    headers=admin_hdrs,
+                    json={"mountPath": "/mnt/zone-updated"},
+                )
+                self.assertEqual(r_bz.status_code, 400, f"{bad_zone}: {r_bz.text}")
+                self.assertEqual(r_bz.json()["errorDetail"]["code"], "INVALID_ZONE")
+
+            dangerous_paths = [
+                "/",
+                "///",
+                "/etc",
+                "/etc/passwd",
+                "/proc",
+                "/proc/1",
+                "/sys",
+                "/dev",
+                "/boot",
+                "/root",
+                "/root/.ssh",
+                "/home/alice/.ssh",
+                "relative/path",
+                "/mnt/../etc",
+                "C:\\mnt\\shared",
+            ]
+            for bad_path in dangerous_paths:
+                with self.assertRaises(ValueError, msg=f"validate_mount_path should reject {bad_path!r}"):
+                    validate_mount_path(bad_path, require_posix=True)
+                r_bp = client.put(
+                    "/api/plugins/zones/storage/zone-c",
+                    headers=admin_hdrs,
+                    json={"mountPath": bad_path},
+                )
+                self.assertEqual(r_bp.status_code, 400, f"{bad_path}: {r_bp.text}")
+                self.assertEqual(r_bp.json()["errorDetail"]["code"], "INVALID_MOUNT_PATH")
+
+            r_bad_node = client.put(
+                "/api/plugins/zones/storage/zone-c",
+                headers=admin_hdrs,
+                json={"mountPath": "/mnt/zone-updated", "probeNode": "../bad-node"},
+            )
+            self.assertEqual(r_bad_node.status_code, 400)
+            self.assertEqual(r_bad_node.json()["errorDetail"]["code"], "INVALID_PROBE_NODE")
+
+            for bad_note in ("line1\nline2", "bidi\u202etest", "x" * 201):
+                r_bn = client.put(
+                    "/api/plugins/zones/storage/zone-c",
+                    headers=admin_hdrs,
+                    json={"mountPath": "/mnt/zone-updated", "note": bad_note},
+                )
+                self.assertEqual(r_bn.status_code, 400, f"{bad_note!r}: {r_bn.text}")
+                self.assertEqual(r_bn.json()["errorDetail"]["code"], "INVALID_NOTE")
+
+            # 3. Valid admin PUT: persists to plugins.yaml, clears cache, re-probes immediately, records audit
+            r_put = client.put(
+                "/api/plugins/zones/storage/zone-c",
+                headers=admin_hdrs,
+                json={
+                    "mountPath": "/mnt/zone-updated",
+                    "probeNode": "node-c-remote",
+                    "note": "Primary NFS share",
+                },
+            )
+            self.assertEqual(r_put.status_code, 200, r_put.text)
+            put_data = r_put.json()
+            self.assertTrue(put_data["ok"])
+            self.assertTrue(put_data["persisted"])
+            fresh = put_data["zone"]
+            self.assertEqual(fresh["mountPath"], "/mnt/zone-updated")
+            self.assertFalse(fresh["cached"])
+            self.assertEqual(fresh["health"], "healthy")
+            self.assertEqual(
+                fresh["entries"],
+                [{"name": "new-weights", "kind": "dir"}, {"name": "index.yaml", "kind": "file"}],
+            )
+            self.assertEqual(
+                fresh["diskUsage"],
+                {"totalBytes": 20000000000, "usedBytes": 5000000000, "availBytes": 15000000000},
+            )
+            self.assertEqual(
+                fresh["config"],
+                {
+                    "mountPath": "/mnt/zone-updated",
+                    "probeNode": "node-c-remote",
+                    "note": "Primary NFS share",
+                    "custom": True,
+                },
+            )
+
+            persisted_yaml = yaml.safe_load(fa_yaml.read_text(encoding="utf-8"))
+            saved_zc = persisted_yaml["plugins"]["modules"]["zones"]["zones"]["zone-c"]
+            self.assertEqual(saved_zc["mountPath"], "/mnt/zone-updated")
+            self.assertEqual(saved_zc["probeNode"], "node-c-remote")
+            self.assertEqual(saved_zc["note"], "Primary NFS share")
+
+            # 4. POST /:zone/refresh (viewer+ allowed, clears cache for single zone or all)
+            r_ref_unauth = client.post("/api/plugins/zones/storage/zone-c/refresh")
+            self.assertEqual(r_ref_unauth.status_code, 401)
+
+            r_cached = client.get("/api/plugins/zones/storage?zone=zone-c", headers=viewer_hdrs)
+            self.assertEqual(r_cached.status_code, 200)
+            self.assertTrue(r_cached.json()["zone"]["cached"])
+
+            r_ref = client.post("/api/plugins/zones/storage/zone-c/refresh", headers=viewer_hdrs)
+            self.assertEqual(r_ref.status_code, 200, r_ref.text)
+            ref_data = r_ref.json()
+            self.assertTrue(ref_data["ok"])
+            self.assertEqual(len(ref_data["zones"]), 1)
+            self.assertFalse(ref_data["zones"][0]["cached"])
+
+            r_ref_all = client.post("/api/plugins/zones/storage/all/refresh", headers=viewer_hdrs)
+            self.assertEqual(r_ref_all.status_code, 200, r_ref_all.text)
+            self.assertTrue(r_ref_all.json()["ok"])
+            self.assertTrue(all(not z["cached"] for z in r_ref_all.json()["zones"]))
+
+            r_ref_nf = client.post("/api/plugins/zones/storage/zone-nonexistent/refresh", headers=viewer_hdrs)
+            self.assertEqual(r_ref_nf.status_code, 404)
+
+            # 5. Admin DELETE reset: removes custom override from memory and disk, falls back to auto-discovered default
+            r_del = client.delete("/api/plugins/zones/storage/zone-c", headers=admin_hdrs)
+            self.assertEqual(r_del.status_code, 200, r_del.text)
+            del_data = r_del.json()
+            self.assertTrue(del_data["ok"])
+            self.assertTrue(del_data["reset"])
+            self.assertTrue(del_data["persisted"])
+
+            persisted_after_del = yaml.safe_load(fa_yaml.read_text(encoding="utf-8"))
+            self.assertNotIn("zone-c", persisted_after_del["plugins"]["modules"]["zones"]["zones"])
+
+            r_after = client.get("/api/plugins/zones/storage?zone=zone-c", headers=viewer_hdrs)
+            self.assertEqual(r_after.status_code, 200, r_after.text)
+            zc_reset = r_after.json()["zone"]
+            self.assertEqual(zc_reset["mountPath"], "/mnt/zone-shared")
+            self.assertEqual(
+                zc_reset["config"],
+                {"mountPath": "/mnt/zone-shared", "probeNode": None, "note": "", "custom": False},
+            )
+
+            # 6. Verify audit log entries recorded in HubStore
+            hub_store = app.state.hub_kernel.hub_store
+            self.assertIsNotNone(hub_store)
+            actions = [entry["action"] for entry in hub_store.list_audit(limit=50)]
+            self.assertIn("zones.storage.update", actions)
+            self.assertIn("zones.storage.reset", actions)
+
+    def test_p1_p2_security_hardening_canonical_roots_nonce_spoofing_and_legacy_reset(self) -> None:
+        """Audit P1/P2 regression: dangerous roots, symlinked /etc mountPath, nonce spoofing, hidden symlink, legacy reset, audit diff."""
+        from rexp.hub.kernel.ssh_runner import SshRunner
+        from rexp.hub.plugins.modules.ai_mcp import _escape_md_table_code
+
+        # 1. P1-1: /usr, /var, /var/lib, /run, bare /home, /.ssh blocked for BOTH require_posix=True and False;
+        #    /home/<user>/platform/models_store, /mnt/..., /srv/..., /data/... remain allowed.
+        for blocked in ("/", "/home", "/usr", "/usr/local", "/var", "/var/lib", "/run", "/.ssh", "/home/alice/.ssh", "/etc", "/root/.ssh"):
+            with self.assertRaises(ValueError, msg=f"require_posix=True must reject {blocked!r}"):
+                validate_mount_path(blocked, require_posix=True)
+            with self.assertRaises(ValueError, msg=f"require_posix=False must reject POSIX {blocked!r}"):
+                validate_mount_path(blocked, require_posix=False)
+            local_blocked = _probe_local_mount(blocked)
+            self.assertEqual(local_blocked["health"], "error")
+            self.assertFalse(local_blocked["exists"])
+            self.assertEqual(local_blocked["entries"], [])
+
+        for allowed in ("/home/alice/platform/models_store", "/mnt/zone-shared", "/srv/models", "/data/zone-c"):
+            self.assertEqual(validate_mount_path(allowed, require_posix=True), allowed)
+            if os.name == "posix":
+                self.assertEqual(validate_mount_path(allowed, require_posix=False), allowed)
+        self.assertEqual(validate_mount_path(str(self.zone_a_dir), require_posix=False), str(self.zone_a_dir))
+        with self.assertRaises(ValueError):
+            validate_mount_path(str(self.root / ".ssh"), require_posix=False)
+
+        # 2. P1-1: Remote symlinked mountPath resolving to /etc is rejected (health="error", entries=[], no listing!)
+        runner = SshRunner(binary=str(self.ssh_bin))
+        target = {"host": "198.51.100.30", "user": "tester", "port": 22}
+        evil_res = _probe_remote_mount(runner, target, "/mnt/evil-etc-link", max_entries=50)
+        self.assertEqual(evil_res["health"], "error")
+        self.assertFalse(evil_res["exists"])
+        self.assertFalse(evil_res["mounted"])
+        self.assertEqual(evil_res["entries"], [])
+        self.assertIsNone(evil_res["diskUsage"])
+        self.assertIn("forbidden", evil_res["error"].lower())
+
+        # 3. P2-4: Remote symlink resolving to hidden .ssh inside mountPath is rejected via REALTARGET check
+        hid_res = _probe_remote_mount(runner, target, "/mnt/zone-c-shared", max_entries=50, subpath="hidden-link")
+        self.assertTrue(hid_res.get("subpathEscaped"))
+        self.assertEqual(hid_res["entries"], [])
+
+        # 4. P2-4: Malicious filenames named REXP_ZM_MOUNTED=0 / REXP_ZM_TOTAL=999 cannot spoof nonce-prefixed markers
+        spoof_res = _probe_remote_mount(runner, target, "/mnt/spoof-dir", max_entries=50)
+        self.assertEqual(spoof_res["health"], "healthy")
+        self.assertTrue(spoof_res["mounted"])
+        self.assertEqual(spoof_res["entryCount"], 3)
+        entry_names = [e["name"] for e in spoof_res["entries"]]
+        self.assertIn("real-model", entry_names)
+        self.assertIn("REXP_ZM_MOUNTED=0", entry_names)
+        self.assertIn("REXP_ZM_TOTAL=999", entry_names)
+
+        # 5. P1-1 + P2-4 local symlink checks (when OS allows creating symlinks)
+        ssh_dir = self.root / ".ssh"
+        ssh_dir.mkdir(exist_ok=True)
+        (ssh_dir / "id_rsa").write_text("secret", encoding="utf-8")
+        sym_to_ssh = self.root / "safe_looking_mount"
+        try:
+            os.symlink(ssh_dir, sym_to_ssh, target_is_directory=True)
+            res_ssh = _probe_local_mount(str(sym_to_ssh), max_entries=20)
+            self.assertEqual(res_ssh["health"], "error")
+            self.assertFalse(res_ssh["exists"])
+            self.assertEqual(res_ssh["entries"], [])
+        except OSError:
+            pass
+
+        hidden_inside = self.zone_a_dir / ".internal_secret"
+        hidden_inside.mkdir(exist_ok=True)
+        (hidden_inside / "token.txt").write_text("tok", encoding="utf-8")
+        sym_to_hidden = self.zone_a_dir / "visible_to_hidden"
+        try:
+            os.symlink(hidden_inside, sym_to_hidden, target_is_directory=True)
+            st_h, err_h = self._get("/api/plugins/zones/storage?zone=zone-a&subpath=visible_to_hidden")
+            self.assertEqual(st_h, 400, err_h)
+            self.assertEqual(err_h["errorDetail"]["code"], "INVALID_SUBPATH")
+        except OSError:
+            pass
+
+        # 6. P1-2: Deleting last custom override MUST NOT resurrect legacy top-level manifest["zoneStorage"]["zones"]
+        #    AND audit entries contain before/after diff
+        legacy_yaml = self.root / "legacy-zone-storage.yaml"
+        legacy_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "zoneStorage": {
+                        "zones": {
+                            "zone-legacy": {"mountPath": "/mnt/legacy-ghost"},
+                        }
+                    },
+                    "plugins": {
+                        "providers": {"static-ssh": {"enabled": False}, "slurm-nodes": {"enabled": False}, "mock": {"enabled": False}},
+                        "modules": {
+                            "zones": {
+                                "enabled": True,
+                                "zones": {
+                                    "zone-only": {"mountPath": "/mnt/zone-updated", "probeNode": "node-c-remote"},
+                                },
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-legacy-reset",
+            mock_mode=False,
+            monitoring_mode="on-demand",
+            kernel_config={"ssh": {"binary": str(self.ssh_bin)}},
+            plugins_config_path=legacy_yaml,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+        with TestClient(app) as client:
+            r_del = client.delete("/api/plugins/zones/storage/zone-only")
+            self.assertEqual(r_del.status_code, 200, r_del.text)
+            self.assertTrue(r_del.json()["reset"])
+
+            r_list = client.get("/api/plugins/zones/storage")
+            self.assertEqual(r_list.status_code, 200)
+            z_ids = [z["zone"] for z in r_list.json()["zones"]]
+            self.assertNotIn("zone-legacy", z_ids)
+            self.assertNotIn("zone-only", z_ids)
+
+            audit_entries = app.state.hub_kernel.hub_store.list_audit(limit=10)
+            reset_audit = next(e for e in audit_entries if e["action"] == "zones.storage.reset")
+            self.assertEqual(reset_audit["detail"]["before"]["mountPath"], "/mnt/zone-updated")
+            self.assertIsNone(reset_audit["detail"]["after"])
+
+            # 7. P1-2: Validation errors on plugin manifest MUST NOT be bypassed by PUT/DELETE
+            app.state.hub_kernel.registry._errors = [{"code": "TEST_INVALID", "message": "broken yaml"}]
+            r_err = client.put(
+                "/api/plugins/zones/storage/zone-new",
+                json={"mountPath": "/mnt/zone-updated"},
+            )
+            self.assertEqual(r_err.status_code, 409, r_err.text)
+            self.assertEqual(r_err.json()["errorDetail"]["code"], "MANIFEST_INVALID")
+
+        # 8. P2-5: Markdown table cell escaping neutralizes backticks, pipes, and newlines
+        escaped = _escape_md_table_code("evil`|cell\n|row2")
+        self.assertNotIn("\n", escaped)
+        self.assertIn("\\|", escaped)
+        self.assertIn("\\`", escaped)
 
     def test_backward_compat_http_server_events_sse(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5.0)
@@ -444,7 +1078,7 @@ class TestZoneSharedStorage(unittest.TestCase):
 
 class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory()
+        self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._td.name)
         self.zone_dir = self.root / "zone_shared"
         self.zone_dir.mkdir(parents=True)
@@ -548,7 +1182,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 17 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 19 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -558,8 +1192,10 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 17, sorted(names))
+            self.assertEqual(len(tools), 19, sorted(names))
             self.assertIn("zone_storage_info", names)
+            self.assertIn("zone_storage_update", names)
+            self.assertIn("zone_storage_reset", names)
             self.assertIn("slurm_job_logs", names)
             self.assertIn("preemption_status", names)
             by_name = {t["name"]: t for t in tools}
@@ -895,6 +1531,210 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertFalse(kernel.store._closed)
         finally:
             kernel.stop()
+
+    def test_mcp_api_key_zone_storage_browse_update_reset_and_rbac(self) -> None:
+        """Verify MCP zone_storage_info(subpath), zone_storage_update, and zone_storage_reset via Personal API Keys."""
+        nested = self.zone_dir / "models" / "dlm"
+        nested.mkdir(parents=True)
+        (nested / "adapter.safetensors").write_text("ok", encoding="utf-8")
+
+        ssh_log = self.root / "mcp_zone_ssh.log"
+        ssh_bin = _install_fake_ssh_mount_probe(self.root / "mcp_bin", ssh_log)
+        fa_yaml = self.root / "plugins-mcp-zones.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "ssh": {"binary": str(ssh_bin)},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["127.0.0.1", "testclient"],
+                                "adminGroups": ["admins"],
+                            }
+                        },
+                        "providers": {
+                            "static-ssh": {
+                                "enabled": True,
+                                "hosts": [
+                                    {
+                                        "id": "node-c-remote",
+                                        "name": "Zone C Remote",
+                                        "host": "198.51.100.30",
+                                        "user": "tester",
+                                        "port": 22,
+                                        "os": "linux",
+                                        "accelerator": "none",
+                                        "noGpu": True,
+                                        "zone": "zone-c",
+                                    }
+                                ],
+                            },
+                            "slurm-nodes": {"enabled": False},
+                            "mock": {"enabled": False},
+                        },
+                        "modules": {
+                            "zones": {
+                                "enabled": True,
+                                "defaultMountPath": "/mnt/zone-shared",
+                                "cacheTtlSeconds": 30,
+                                "zones": {
+                                    "zone-a": {"mountPath": str(self.zone_dir), "local": True},
+                                },
+                            }
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-mcp-apikey",
+            mock_mode=False,
+            monitoring_mode="on-demand",
+            kernel_config={"ssh": {"binary": str(ssh_bin)}},
+            plugins_config_path=fa_yaml,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+        admin_fwd = {"X-Auth-Request-User": "rootadmin", "X-Auth-Request-Groups": "admins"}
+        writer_fwd = {"X-Auth-Request-User": "alice", "X-Auth-Request-Groups": "researchers"}
+        viewer_fwd = {"X-Auth-Request-User": "bob", "X-Auth-Request-Groups": "viewer"}
+
+        with TestClient(app, base_url="http://127.0.0.1:8800", client=("127.0.0.1", 50000)) as client:
+            # 1. Mint real Personal API keys for admin, writer, and viewer
+            def _mint(fwd_hdrs: dict[str, str], name: str) -> str:
+                r = client.post("/api/plugins/account-bindings/api-keys", headers=fwd_hdrs, json={"name": name})
+                self.assertEqual(r.status_code, 200, r.text)
+                return str(r.json()["apiKey"]["apiKey"])
+
+            admin_key = _mint(admin_fwd, "Admin MCP Key")
+            writer_key = _mint(writer_fwd, "Writer MCP Key")
+            viewer_key = _mint(viewer_fwd, "Viewer MCP Key")
+
+            def _mcp_call(api_key: str, tool_name: str, arguments: dict) -> tuple[int, dict]:
+                r = client.post(
+                    "/mcp",
+                    headers=self._mcp_headers({"Authorization": f"Bearer {api_key}"}),
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    },
+                    follow_redirects=False,
+                )
+                return r.status_code, r.json()
+
+            # 2. Viewer API key can browse nested subpath via MCP zone_storage_info
+            st_info, res_info = _mcp_call(
+                viewer_key,
+                "zone_storage_info",
+                {"zone": "zone-a", "subpath": "models/dlm"},
+            )
+            self.assertEqual(st_info, 200, res_info)
+            self.assertFalse(res_info["result"]["isError"], res_info)
+            info_payload = json.loads(res_info["result"]["content"][0]["text"])
+            self.assertEqual(info_payload["zone"]["subpath"], "models/dlm")
+            self.assertEqual(
+                info_payload["zone"]["entries"],
+                [{"name": "adapter.safetensors", "kind": "file"}],
+            )
+
+            # 3. Non-admin (viewer + writer) API keys DENIED on zone_storage_update & zone_storage_reset via /mcp and REST
+            for non_admin_key in (viewer_key, writer_key):
+                st_u, res_u = _mcp_call(
+                    non_admin_key,
+                    "zone_storage_update",
+                    {"zone": "zone-e", "mount_path": "/mnt/zone-updated", "probe_node": "node-c-remote"},
+                )
+                self.assertEqual(st_u, 200)
+                self.assertTrue(res_u["result"]["isError"], res_u)
+                err_u = json.loads(res_u["result"]["content"][0]["text"])
+                self.assertEqual(err_u["code"], "FORBIDDEN")
+
+                st_r, res_r = _mcp_call(
+                    non_admin_key,
+                    "zone_storage_reset",
+                    {"zone": "zone-a", "confirm": True},
+                )
+                self.assertEqual(st_r, 200)
+                self.assertTrue(res_r["result"]["isError"], res_r)
+                err_r = json.loads(res_r["result"]["content"][0]["text"])
+                self.assertEqual(err_r["code"], "FORBIDDEN")
+
+                r_rest_put = client.put(
+                    "/api/plugins/zones/storage/zone-e",
+                    headers={"Authorization": f"Bearer {non_admin_key}"},
+                    json={"mountPath": "/mnt/zone-updated"},
+                )
+                self.assertEqual(r_rest_put.status_code, 403)
+
+            # 4. Admin API key calling zone_storage_update via /mcp SUCCEEDS (200), persists, re-probes, and audits
+            st_au, res_au = _mcp_call(
+                admin_key,
+                "zone_storage_update",
+                {
+                    "zone": "zone-e",
+                    "mount_path": "/mnt/zone-updated",
+                    "probe_node": "node-c-remote",
+                    "note": "Managed via Admin MCP API Key",
+                },
+            )
+            self.assertEqual(st_au, 200, res_au)
+            self.assertFalse(res_au["result"]["isError"], res_au)
+            au_payload = json.loads(res_au["result"]["content"][0]["text"])
+            self.assertTrue(au_payload["ok"])
+            self.assertTrue(au_payload["persisted"])
+            self.assertEqual(au_payload["zone"]["zone"], "zone-e")
+            self.assertEqual(au_payload["zone"]["mountPath"], "/mnt/zone-updated")
+            self.assertEqual(au_payload["zone"]["health"], "healthy")
+            self.assertEqual(au_payload["zone"]["config"]["note"], "Managed via Admin MCP API Key")
+            self.assertEqual(
+                au_payload["zone"]["entries"],
+                [{"name": "new-weights", "kind": "dir"}, {"name": "index.yaml", "kind": "file"}],
+            )
+
+            disk_cfg = yaml.safe_load(fa_yaml.read_text(encoding="utf-8"))
+            self.assertIn("zone-e", disk_cfg["plugins"]["modules"]["zones"]["zones"])
+
+            # 5. Admin API key calling zone_storage_reset without confirm=True -> CONFIRMATION_REQUIRED
+            st_nc, res_nc = _mcp_call(
+                admin_key,
+                "zone_storage_reset",
+                {"zone": "zone-e", "confirm": False},
+            )
+            self.assertEqual(st_nc, 200)
+            self.assertTrue(res_nc["result"]["isError"], res_nc)
+            self.assertEqual(
+                json.loads(res_nc["result"]["content"][0]["text"])["code"],
+                "CONFIRMATION_REQUIRED",
+            )
+
+            # 6. Admin API key calling zone_storage_reset with confirm=True -> SUCCEEDS (200) and persists removal
+            st_ar, res_ar = _mcp_call(
+                admin_key,
+                "zone_storage_reset",
+                {"zone": "zone-e", "confirm": True},
+            )
+            self.assertEqual(st_ar, 200, res_ar)
+            self.assertFalse(res_ar["result"]["isError"], res_ar)
+            ar_payload = json.loads(res_ar["result"]["content"][0]["text"])
+            self.assertTrue(ar_payload["ok"])
+            self.assertTrue(ar_payload["reset"])
+            self.assertTrue(ar_payload["persisted"])
+
+            disk_cfg_after = yaml.safe_load(fa_yaml.read_text(encoding="utf-8"))
+            self.assertNotIn("zone-e", disk_cfg_after["plugins"]["modules"]["zones"]["zones"])
+
+            hub_store = app.state.hub_kernel.hub_store
+            self.assertIsNotNone(hub_store)
+            audit_actions = [e["action"] for e in hub_store.list_audit(limit=50)]
+            self.assertIn("zones.storage.update", audit_actions)
+            self.assertIn("zones.storage.reset", audit_actions)
 
 
 if __name__ == "__main__":

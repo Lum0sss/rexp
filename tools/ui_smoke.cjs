@@ -19,6 +19,25 @@
 // mount path, health badge, HF_HUB_OFFLINE copy, ?refresh=1), the uPlot trend charts (canvas in a
 // fixed 156px frame, snapped hover tooltip, zero idle loops) and the Radix dialogs (labelled modal,
 // focus in + focus restore, Esc / overlay dismissal, scroll lock without a body margin shift).
+// Also covers the personal API Keys band at 1440 and 390 (list, minting disabled under the mock's
+// `none` auth with its reason, MCP / REST API wording, the admin 我的 / 全员 toggle on `?all=1`, the
+// manual refresh, no overflow, no API key in any DOM attribute) with element review shots.
+// Also covers the Google Colab section of the cloud page at 1440 and 390: the --mock Hub mounts the
+// colab module with the provider disabled, so the section is a calm standby card (how to enable the
+// provider, the per-account concurrency note rendered from the Hub's configured limit (the disabled
+// mock reports none, so no number is claimed), no start / submit, no crit tone) that
+// reads only `GET /api/plugins/colab/status` (the job routes would answer 503), plus the manual
+// refresh, no overflow and element review shots. Every zero-idle-GPU checkpoint also asserts zero
+// U+00B7 middle dots in rendered text, the document title and title / aria-label / placeholder / alt.
+// Also covers the 共享存储 page (3rd nav item, entered from the Jobs strip's 打开管理 deep link) at
+// 1440 and 390: the Zone rail (equal-height cards with health, node count and capacity) or the phone
+// chip strip, the topology header (mount path, probe node, nodes, capacity, 刷新 → POST …/refresh,
+// admin 配置), the snippet strip (离线变量 / Slurm / Enroot / Python), the read-only browser (只读浏览,
+// breadcrumbs, unmounted state) and the #/storage/<zone> hash. On a loopback Hub it also runs the
+// admin config round trip on a throwaway fixture folder created on the Hub host (form validation,
+// 保存 → PUT, 撤销 → DELETE or PUT of the previous override, multi-level ?zone=&subpath= browsing with
+// the HuggingFace cache view, filter, breadcrumbs, empty folder and symlink, 恢复默认 → DELETE) and
+// leaves the Zone config as it found it. Nav order: 监控, 作业, 存储, 云端, 节点.
 // Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
@@ -26,6 +45,7 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { chromium } = require("playwright");
 
@@ -35,8 +55,14 @@ const SETTLE_MS = 1800;
 
 const errors = [];
 const notes = [];
+/** Every `/api/plugins/colab/*` request per page (`{ page, method, path }`), for checkColab. */
+const colabRequests = [];
 
 function track(page, tag) {
+  page.on("request", (r) => {
+    const url = r.url();
+    if (url.startsWith(BASE) && url.includes("/api/plugins/colab/")) colabRequests.push({ page, method: r.method(), path: new URL(url).pathname });
+  });
   page.on("pageerror", (e) => errors.push(`[${tag}] pageerror: ${e.message}`));
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(`[${tag}] console.error: ${m.text()}`);
@@ -47,14 +73,14 @@ function track(page, tag) {
 }
 
 function check(cond, msg) {
-  if (cond) notes.push(`ok  · ${msg}`);
-  else errors.push(`FAIL · ${msg}`);
+  if (cond) notes.push(`ok   ${msg}`);
+  else errors.push(`FAIL ${msg}`);
 }
 
 async function shot(page, name, fullPage = false) {
   const file = path.join(OUT, name);
   await page.screenshot({ path: file, fullPage });
-  notes.push(`shot · ${name}`);
+  notes.push(`shot ${name}`);
 }
 
 async function nav(page, index) {
@@ -114,6 +140,141 @@ async function checkAiCard(page, tag) {
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
 }
 
+/** A full personal API key (`rexp_` + 48 hex). The 12-char `keyPrefix` shown in lists never matches. */
+const FULL_KEY = /rexp_[0-9a-f]{20,}/i;
+
+/** No attribute anywhere in the DOM (title / aria-* / data-* / value …) carries a full API key. */
+async function noSecretInAttributes(page, label) {
+  const hits = await page.evaluate((src) => {
+    const re = new RegExp(src, "i");
+    const out = [];
+    for (const el of document.querySelectorAll("*")) {
+      for (const a of el.attributes) if (re.test(a.value)) out.push(`${el.tagName.toLowerCase()}[${a.name}]`);
+    }
+    return out;
+  }, FULL_KEY.source);
+  check(hits.length === 0, `${label}: no API key in any DOM attribute (${hits.slice(0, 4).join(", ") || "none"})`);
+}
+
+/**
+ * Personal API Keys band under the hub's --mock (auth strategy `none`, local admin): the list
+ * loads, minting is disabled with the Forward-Auth reason, the wording says MCP / REST API, the
+ * admin 我的 / 全员 toggle and the manual refresh hit the real routes (`?all=1`), and the band fits
+ * `viewport` with no secret in any attribute.
+ */
+async function checkApiKeys(page, tag, viewport) {
+  const band = page.locator('[data-testid="api-keys"]');
+  await page.waitForSelector('[data-testid="api-keys"][data-state="ready"], [data-testid="api-keys"][data-state="absent"]', { timeout: 15_000 });
+  const state = await band.getAttribute("data-state");
+  check(state === "ready", `${tag}: API Keys band reads its list (data-state=${state})`);
+  if (state !== "ready") return;
+  const blocked = await page.locator('[data-testid="api-key-create"]').getAttribute("data-blocked");
+  check(blocked === "none", `${tag}: minting is off under auth "none" (data-blocked=${blocked})`);
+  check(
+    (await page.locator('[data-testid="api-key-create-submit"]').isDisabled()) && (await page.locator('[data-testid="api-key-name"]').isDisabled()),
+    `${tag}: name input and 生成 Key are disabled under auth "none"`
+  );
+  const note = (await page.locator('[data-testid="api-key-blocked-note"]').innerText()).trim();
+  check(note.includes("Forward-Auth"), `${tag}: the disabled form says why (${note.slice(0, 40)}…)`);
+  check((await page.locator('[data-testid="api-key-expiry-picker"]').count()) === 0, `${tag}: no expiry picker while minting is off`);
+  const text = (await band.innerText()).replace(/\s+/g, " ");
+  check(text.includes("REST API") && !/CLI/.test(text), `${tag}: API Keys wording is MCP / REST API (no CLI claim)`);
+  check((await page.locator('[data-testid="api-key-reveal"]').count()) === 0, `${tag}: no plaintext reveal without a fresh key`);
+
+  // Local admin: 我的 Key / 全员 Key, backed by GET …/api-keys?all=1.
+  const scopeGroup = '[role="radiogroup"][aria-label="API Key 范围"]';
+  check((await page.locator(scopeGroup).count()) === 1, `${tag}: admin sees the 我的 Key / 全员 Key toggle`);
+  await lastRadioVisible(page, "API Key 范围", viewport);
+  const allResp = page.waitForResponse((r) => r.url().includes("/api/plugins/account-bindings/api-keys?all=1"), { timeout: 10_000 });
+  await radio(page, "API Key 范围", 1);
+  const all = await allResp.then((r) => r.status(), () => 0);
+  check(all === 200, `${tag}: 全员 Key reads ?all=1 (HTTP ${all})`);
+  const allReady = await page
+    .waitForSelector('[data-testid="api-keys"][data-scope="all"][data-state="ready"]', { timeout: 10_000 })
+    .then(() => true, () => false);
+  check(allReady, `${tag}: 全员 Key list rendered`);
+  await radio(page, "API Key 范围", 0);
+  const mineReady = await page
+    .waitForSelector('[data-testid="api-keys"][data-scope="mine"][data-state="ready"]', { timeout: 10_000 })
+    .then(() => true, () => false);
+  check(mineReady, `${tag}: back to 我的 Key`);
+
+  // Manual refresh re-reads the list.
+  const again = page.waitForResponse((r) => /\/api\/plugins\/account-bindings\/api-keys(?:\?|$)/.test(r.url()), { timeout: 10_000 });
+  await page.locator('[data-testid="api-key-refresh"]').click();
+  const refreshed = await again.then((r) => r.status(), () => 0);
+  check(refreshed === 200, `${tag}: API Key list refresh button re-reads the list (HTTP ${refreshed})`);
+  await page.waitForSelector('[data-testid="api-keys"][data-state="ready"]', { timeout: 10_000 });
+  await page.waitForTimeout(300);
+
+  await noInnerOverflow(page, '[data-testid="api-keys"], [data-testid="api-keys"] > div', `${tag} API Keys band`);
+  await insideViewport(page, '[data-testid="api-key-refresh"]', viewport, `${tag} API Key refresh button`);
+  await insideViewport(page, '[data-testid="api-key-create-submit"]', viewport, `${tag} 生成 Key button`);
+  await noSecretInAttributes(page, `${tag} system page`);
+}
+
+/**
+ * Google Colab section under the hub's --mock (colab module mounted, provider disabled): a calm
+ * standby card with the enable steps and the configured-concurrency note, no write buttons,
+ * no crit tone, only `GET /api/plugins/colab/status` read (also on manual refresh), and the
+ * section fits `viewport` without inner overflow.
+ */
+async function checkColab(page, tag, viewport) {
+  const sel = '[data-testid="colab-panel"]';
+  const settled = await page
+    .waitForSelector(`${sel}:not([data-state="loading"])`, { timeout: 15_000 })
+    .then(() => true, () => false);
+  check(settled, `${tag}: Colab section rendered on the cloud page`);
+  if (!settled) return;
+  const panel = page.locator(sel);
+  await panel.scrollIntoViewIfNeeded();
+  const state = await panel.getAttribute("data-state");
+  check(state === "disabled", `${tag}: Colab reads the mock's disabled provider (data-state=${state})`);
+  check((await panel.locator('[data-testid="colab-standby"]').count()) === 1, `${tag}: Colab shows the standby card`);
+  check((await panel.locator('[data-tone="crit"]').count()) === 0, `${tag}: Colab standby carries no crit tone`);
+  const text = (await panel.innerText()).replace(/\s+/g, " ");
+  // The concurrency note comes from the Hub's configured limit; the disabled mock reports none,
+  // so the UI must say so instead of claiming a built-in number.
+  const conc = panel.locator('[data-testid="colab-concurrency"]');
+  const concText = (await conc.innerText().catch(() => "")).replace(/\s+/g, " ");
+  const concLimit = await conc.getAttribute("data-limit").catch(() => null);
+  check(
+    concText.includes("每账号并发上限") && concLimit === "" && concText.includes("未上报") && !/maxConcurrent=/.test(concText),
+    `${tag}: Colab concurrency note reads the configured limit (none reported by the mock: data-limit="${concLimit}")`
+  );
+  check(
+    text.includes("plugins.yaml") && text.includes("plugins.providers.colab.enabled: true"),
+    `${tag}: Colab standby says how to enable the provider`
+  );
+  check(
+    (await panel.locator('[data-testid="colab-start-session"], [data-testid="colab-submit-job"]').count()) === 0,
+    `${tag}: no Colab start / submit while the provider is disabled`
+  );
+  check(
+    (await panel.locator('[data-testid="colab-status-band"], [data-testid="colab-sessions"], [data-testid="colab-jobs"]').count()) === 0,
+    `${tag}: no CCU band / sessions / jobs while the provider is disabled`
+  );
+
+  // Manual refresh re-reads /status (with usage) and nothing else.
+  const again = page.waitForResponse((r) => r.url().includes("/api/plugins/colab/status"), { timeout: 10_000 });
+  await page.locator('[data-testid="colab-refresh"]').click();
+  const refreshed = await again.then((r) => r.status(), () => 0);
+  check(refreshed === 200, `${tag}: Colab refresh re-reads /status (HTTP ${refreshed})`);
+  await page.waitForSelector('[data-testid="colab-refresh"]:not([disabled])', { timeout: 10_000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  const paths = [...new Set(colabRequests.filter((r) => r.page === page).map((r) => `${r.method} ${r.path}`))];
+  check(
+    paths.length === 1 && paths[0] === "GET /api/plugins/colab/status",
+    `${tag}: Colab reads only GET /api/plugins/colab/status while disabled (${paths.join(", ") || "none"})`
+  );
+
+  await noInnerOverflow(page, `${sel}, ${sel} > *, ${sel} [data-testid="colab-standby"] > *, ${sel} ol li`, `${tag} Colab section`);
+  await insideViewport(page, sel, viewport, `${tag} Colab section`);
+  await insideViewport(page, '[data-testid="colab-refresh"]', viewport, `${tag} Colab refresh button`);
+  await insideViewport(page, '[data-testid="colab-checklist"]', viewport, `${tag} Colab checklist`);
+  await noMiddleDot(page, `${tag} Colab`);
+}
+
 /** Full-page shots: start from the top so the sticky header is not captured mid-page. */
 async function toTop(page) {
   await page.evaluate(() => window.scrollTo(0, 0));
@@ -162,6 +323,39 @@ async function zeroIdleGpu(page, tag) {
   check(r.blur.length === 0, `${tag}: no backdrop-filter (${list(r.blur)})`);
   check(r.fixed.length === 0, `${tag}: no background-attachment: fixed (${list(r.fixed)})`);
   check(r.loops.length === 0, `${tag}: no infinite animation (${list(r.loops)})`);
+  await noMiddleDot(page, tag);
+}
+
+/** ui-design absolute rule: the U+00B7 middle dot never appears in UI copy (built here, never typed). */
+const MIDDLE_DOT = String.fromCharCode(0xb7);
+
+/**
+ * No U+00B7 in any rendered text node (script / style excluded), the document title, or the
+ * title / aria-label / placeholder / alt attributes. Hits are reported with the dot spelled out.
+ */
+async function noMiddleDot(page, tag) {
+  const hits = await page.evaluate((dot) => {
+    const out = [];
+    const show = (s) => s.replace(/\s+/g, " ").trim().slice(0, 48).split(dot).join("<U+00B7>");
+    if (document.title.includes(dot)) out.push(`document.title "${show(document.title)}"`);
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) =>
+        n.parentElement && n.parentElement.closest("script, style, noscript, template") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const t = n.nodeValue || "";
+      if (t.includes(dot)) out.push(`text "${show(t)}"`);
+    }
+    const attrs = ["title", "aria-label", "placeholder", "alt"];
+    for (const el of document.querySelectorAll("[title], [aria-label], [placeholder], [alt]")) {
+      for (const a of attrs) {
+        const v = el.getAttribute(a);
+        if (v && v.includes(dot)) out.push(`${el.tagName.toLowerCase()}[${a}] "${show(v)}"`);
+      }
+    }
+    return out;
+  }, MIDDLE_DOT);
+  check(hits.length === 0, `${tag}: zero U+00B7 middle dots in text / title / labels (${hits.slice(0, 3).join(", ") || "none"})`);
 }
 
 /** Waits until the element's text contains `needle`; resolves to whether it did (never throws). */
@@ -258,7 +452,505 @@ async function noTruncatedRadios(page, groupLabel) {
 /** Element-only review shot (e.g. the launch panel with the borrow toggle on). */
 async function elementShot(page, selector, name) {
   await page.locator(selector).first().screenshot({ path: path.join(OUT, name) });
-  notes.push(`shot · ${name}`);
+  notes.push(`shot ${name}`);
+}
+
+// ── 共享存储 (shared storage page) ───────────────────────────────────────────
+const ZONE_STORAGE = "/api/plugins/zones/storage";
+const STORAGE_HEALTHS = [...ZONE_HEALTHS, "no_probe_node"];
+const STORAGE_STATES = ["unmounted", "no-probe", "missing", "error", "empty", "ready"];
+const DEFAULT_MOUNT = "/mnt/zone-shared";
+
+/** Waits for `selector`; resolves whether it appeared (never throws). */
+async function seen(page, selector, timeout = 10_000) {
+  return page.waitForSelector(selector, { timeout }).then(() => true, () => false);
+}
+
+/** Closes every toast (the 撤销 toast lives 8 s and can cover the browser's lower rows). */
+async function closeToasts(page) {
+  const btns = page.locator('button[aria-label="关闭提示"]');
+  for (let i = 0; i < 6 && (await btns.count()) > 0; i++) {
+    await btns.first().click().catch(() => {});
+    await page.waitForTimeout(120);
+  }
+  await page
+    .waitForFunction(() => document.querySelectorAll('button[aria-label="关闭提示"]').length === 0, null, { timeout: 5_000 })
+    .catch(() => {});
+}
+
+/** What the 共享存储 page shows right now (selection, header, browser, snippet). */
+async function storageView(page) {
+  return page.evaluate(() => {
+    const q = (s) => document.querySelector(s);
+    const ds = (s) => (q(s) || { dataset: {} }).dataset;
+    const text = (s) => ((q(s) || {}).textContent || "").trim();
+    const all = (s, f) => [...document.querySelectorAll(s)].map(f);
+    return {
+      zone: ds('[data-testid="storage-page"]').zone || "",
+      health: ds('[data-testid="storage-topology"]').health || "",
+      mount: text('[data-testid="storage-mount-path"]'),
+      state: ds('[data-testid="storage-browser"]').state || "",
+      view: ds('[data-testid="storage-browser"]').view || "",
+      subpath: ds('[data-testid="storage-browser"]').subpath ?? "",
+      entries: all('[data-testid="storage-entry"]', (el) => `${el.dataset.kind}:${el.dataset.name}`),
+      repos: all('[data-testid="storage-hf-repo"]', (el) => el.dataset.repo),
+      groups: all('[data-testid="storage-hf-group"]', (el) => el.dataset.group),
+      crumbs: all('[data-testid="storage-breadcrumbs"] [data-subpath]', (el) => el.textContent.trim()),
+      kind: ds('[data-testid="storage-snippets"]').kind || "",
+      snippet: text('pre[data-testid="storage-snippet"]'),
+    };
+  });
+}
+
+/** Waits until the browser shows `subpath` / one of `state` / the header shows `mount` (resolves a boolean). */
+async function waitBrowser(page, want, timeout = 15_000) {
+  return page
+    .waitForFunction(
+      ({ subpath, state, mount }) => {
+        const b = document.querySelector('[data-testid="storage-browser"]');
+        const m = document.querySelector('[data-testid="storage-mount-path"]');
+        if (!b) return false;
+        if (subpath !== null && b.dataset.subpath !== subpath) return false;
+        if (state !== null && !state.includes(b.dataset.state)) return false;
+        if (mount !== null && (!m || m.textContent.trim() !== mount)) return false;
+        return true;
+      },
+      { subpath: want.subpath ?? null, state: want.state ?? null, mount: want.mount ?? null },
+      { timeout }
+    )
+    .then(() => true, () => false);
+}
+
+/**
+ * 共享存储 page, read-only part (both widths): Zone rail (1440) or chip strip (390) with health,
+ * the topology header, 刷新 → POST …/:zone/refresh, the four snippets, the 只读浏览 browser with its
+ * breadcrumbs and state, Zone switching kept in the hash, a #/storage/<zone> deep link, and the
+ * layout red lines (no overflow, no blur / fixed background / loops, no U+00B7).
+ */
+async function checkStorage(page, tag, viewport) {
+  const ready = await seen(page, '[data-testid="storage-page"][data-state="ready"] [data-testid="storage-topology"]', 15_000);
+  check(ready, `${tag}: 共享存储 page renders the Zone report`);
+  if (!ready) return false;
+  const title = await page.title();
+  check(title.startsWith("REXP Lab Hub — 共享存储"), `${tag}: document title names the 共享存储 page (${title})`);
+  const hash = await page.evaluate(() => location.hash);
+  check(/^#\/storage(?:\/|$)/.test(hash), `${tag}: hash route follows the page (${hash})`);
+
+  // Zone selector: rail cards at 1440, a horizontal chip strip at 390 (never both).
+  const desktop = viewport >= 1024;
+  const pick = desktop ? '[data-testid="storage-zone-card"]' : '[data-testid="storage-zone-chip"]';
+  const zones = await page.locator(pick).evaluateAll((els) =>
+    els.map((el) => ({
+      zone: el.dataset.zone,
+      health: el.dataset.health,
+      current: el.getAttribute("aria-current") === "true",
+      h: Math.round(el.getBoundingClientRect().height),
+      meter: Boolean(el.querySelector('[role="meter"]')),
+      text: el.textContent.replace(/\s+/g, " ").trim(),
+    }))
+  );
+  check(["zone-a", "zone-b"].every((z) => zones.some((r) => r.zone === z)), `${tag}: Zone ${desktop ? "rail" : "strip"} lists Zone A + B (${zones.map((r) => `${r.zone}:${r.health}`).join(",")})`);
+  check(zones.length > 0 && zones.every((r) => STORAGE_HEALTHS.includes(r.health)), `${tag}: every Zone carries a health state`);
+  check(zones.filter((r) => r.current).length === 1, `${tag}: exactly one Zone is selected`);
+  const hidden = desktop ? '[data-testid="storage-zone-strip"]' : '[data-testid="storage-zone-rail"]';
+  check(await page.locator(hidden).isHidden(), `${tag}: only the ${desktop ? "rail" : "chip strip"} is shown at ${viewport}px`);
+  if (desktop) {
+    const heights = [...new Set(zones.map((r) => r.h))];
+    check(heights.length === 1, `${tag}: Zone rail cards share one height (${heights.join(",")} px)`);
+    check(zones.every((r) => /个节点|无节点/.test(r.text) && r.text.includes(DEFAULT_MOUNT)), `${tag}: rail cards show mount path and node count`);
+    check(zones.every((r) => r.meter || r.text.includes("容量未上报")), `${tag}: rail cards show a capacity bar or say capacity is not reported`);
+  }
+
+  // Region B: topology + capacity header.
+  const v = await storageView(page);
+  check(v.mount === DEFAULT_MOUNT, `${tag}: header shows the mount path (${v.mount})`);
+  check(STORAGE_HEALTHS.includes(v.health), `${tag}: header carries the health state (${v.health})`);
+  const steps = await page.locator('[data-testid="storage-flow"] > li[data-testid]').count();
+  check(steps === 3, `${tag}: topology reads 挂载路径 → 探测节点 → 挂载节点 (${steps} steps)`);
+  const probe = (await page.locator('[data-testid="storage-flow-probe"]').innerText()).replace(/\s+/g, " ");
+  check(/本机探测|经 SSH 探测|探测节点不存在|探测节点无执行配置/.test(probe), `${tag}: probe step says how the Hub probes (${probe})`);
+  const nodes = (await page.locator('[data-testid="storage-flow-nodes"]').innerText()).replace(/\s+/g, " ");
+  check(/^挂载节点 \d+/.test(nodes), `${tag}: node step counts the Zone's nodes (${nodes.slice(0, 40)})`);
+  check((await page.locator('[data-testid="storage-capacity"]').count()) === 1, `${tag}: capacity panel present`);
+  check(
+    (await page.locator('[data-testid="storage-refresh"]').count()) === 1 && (await page.locator('[data-testid="storage-configure"]').isEnabled()),
+    `${tag}: 刷新 and the admin 配置 are offered (local admin)`
+  );
+  check(
+    (await page.locator(`[data-testid="storage-flow-mount"] button[title="复制挂载路径：${v.mount}"]`).count()) === 1,
+    `${tag}: the mount path has its copy button`
+  );
+
+  // Region D: read-only browser.
+  check((await page.locator('[data-testid="storage-readonly"]').innerText()).includes("只读浏览"), `${tag}: browser carries the 只读浏览 badge`);
+  check(v.subpath === "" && v.crumbs.length === 1 && v.crumbs[0] === v.mount, `${tag}: root breadcrumb is the mount path (${v.crumbs.join(" / ")})`);
+  check((await page.locator(`[data-testid="storage-breadcrumbs"] button[title="复制当前目录：${v.mount}"]`).count()) === 1, `${tag}: breadcrumbs copy the current folder`);
+  check(STORAGE_STATES.includes(v.state), `${tag}: browser state is one of the known states (${v.state})`);
+  if (v.health === "unmounted") {
+    // The CI runner has no /mnt/zone-shared: the calm unmounted state with the admin's next step.
+    check(v.state === "unmounted", `${tag}: an unmounted Zone shows the unmounted state (${v.state})`);
+    const why = (await page.locator('[data-testid="storage-browser-state"]').innerText().catch(() => "")).replace(/\s+/g, " ");
+    check(why.includes("共享目录未挂载") && why.includes(DEFAULT_MOUNT), `${tag}: unmounted state explains itself (${why.slice(0, 48)})`);
+    check((await page.locator('[data-testid="storage-state-configure"]').count()) === 1, `${tag}: unmounted state offers 修改挂载配置 to the admin`);
+    check((await page.locator('[data-testid="storage-browser"] [data-tone="crit"], [data-testid="storage-topology"] [data-tone="crit"]').count()) === 0, `${tag}: unmounted is not shown as a failure`);
+  }
+
+  // Region C: the snippet follows the chosen kind (and the browsed folder, see the config round trip).
+  const group = "代码片段类型";
+  const kinds = [
+    ["env", (s) => s.startsWith("export HF_HUB_OFFLINE=1") && s.includes(`REXP_ZONE_SHARED_DIR=${v.mount}`)],
+    ["slurm", (s) => s.startsWith("sbatch") && s.includes(`--partition=${v.zone}`) && s.includes("--export=ALL,HF_HUB_OFFLINE=1")],
+    ["enroot", (s) => s.startsWith("srun") && s.includes(`--container-mounts=${v.mount}:${v.mount}:ro`)],
+    ["python", (s) => s.startsWith("import os") && s.includes('os.environ["HF_HUB_OFFLINE"] = "1"')],
+  ];
+  for (let i = 0; i < kinds.length; i++) {
+    const [kind, ok] = kinds[i];
+    await radio(page, group, i);
+    await seen(page, `[data-testid="storage-snippets"][data-kind="${kind}"]`, 5_000);
+    const s = (await storageView(page)).snippet;
+    check(ok(s), `${tag}: ${kind} snippet rendered (${s.split("\n")[0].slice(0, 56)})`);
+  }
+  await lastRadioVisible(page, group, viewport);
+  await noTruncatedRadios(page, group);
+  await radio(page, group, 0);
+  check((await page.locator('[data-testid="storage-snippets"] button[title="复制离线变量片段"]').count()) === 1, `${tag}: the snippet has its copy button`);
+
+  // 刷新 re-probes only this Zone (Hub cache bypassed).
+  const refreshed = page.waitForResponse((r) => r.request().method() === "POST" && r.url().includes(`${ZONE_STORAGE}/${v.zone}/refresh`), { timeout: 10_000 });
+  await page.locator('[data-testid="storage-refresh"]').click();
+  const rs = await refreshed.then((r) => r.status(), () => 0);
+  check(rs === 200, `${tag}: 刷新 re-probes ${v.zone} (POST …/${v.zone}/refresh HTTP ${rs})`);
+  await page.waitForSelector('[data-testid="storage-refresh"]:not([disabled])', { timeout: 10_000 }).catch(() => {});
+  check((await page.locator('[data-testid="storage-error"]').count()) === 0, `${tag}: no storage error after 刷新`);
+
+  // Switching Zones: selection, header and hash (replaceState) follow; a hash edit deep-links back.
+  const other = zones.find((r) => !r.current);
+  if (other) {
+    await page.locator(`${pick}[data-zone="${other.zone}"]`).click();
+    const switched = await seen(page, `[data-testid="storage-page"][data-zone="${other.zone}"]`, 5_000);
+    check(switched && (await page.locator(`${pick}[data-zone="${other.zone}"]`).getAttribute("aria-current")) === "true", `${tag}: selecting ${other.zone} switches the page`);
+    const h = await page.evaluate(() => location.hash);
+    check(h === `#/storage/${other.zone}`, `${tag}: the selected Zone is kept in the hash (${h})`);
+    await page.evaluate((z) => {
+      location.hash = `#/storage/${z}`;
+    }, v.zone);
+    check(await seen(page, `[data-testid="storage-page"][data-zone="${v.zone}"]`, 5_000), `${tag}: #/storage/${v.zone} deep link selects ${v.zone} without leaving the page`);
+  }
+
+  await page.mouse.move(5, 5);
+  await page.waitForTimeout(300);
+  await noHorizontalOverflow(page, `${tag} storage`);
+  await noInnerOverflow(
+    page,
+    '[data-testid="storage-topology"], [data-testid="storage-topology"] > *, [data-testid="storage-flow"] > li, [data-testid="storage-snippets"], [data-testid="storage-snippets"] > *, pre[data-testid="storage-snippet"], [data-testid="storage-browser"], [data-testid="storage-browser"] > *',
+    `${tag} storage page`
+  );
+  for (const id of ["storage-topology", "storage-refresh", "storage-configure", "storage-snippets", "storage-browser"]) {
+    await insideViewport(page, `[data-testid="${id}"]`, viewport, `${tag} ${id}`);
+  }
+  await zeroIdleGpu(page, `${tag} storage`);
+  return true;
+}
+
+/** Throwaway folder tree on the Hub host: a HF cache, nested folders, an empty folder, a link, a dotfile. */
+function makeStorageFixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "rexp-ui-zone-")));
+  const touch = (rel, body = "fixture") => {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), body);
+  };
+  touch("README.md", "UI smoke fixture");
+  touch("models/dlm/README.md");
+  fs.mkdirSync(path.join(root, "datasets"));
+  touch("hf_hub/version.txt", "1");
+  touch("hf_hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/0123abcd/config.json", "{}");
+  fs.mkdirSync(path.join(root, "hf_hub/models--Qwen--Qwen2.5-0.5B-Instruct/blobs"));
+  fs.mkdirSync(path.join(root, "hf_hub/models--Qwen--Qwen2.5-0.5B-Instruct/refs"));
+  fs.mkdirSync(path.join(root, "hf_hub/models--BAAI--bge-m3/snapshots"), { recursive: true });
+  fs.mkdirSync(path.join(root, "hf_hub/datasets--openai--gsm8k/snapshots"), { recursive: true });
+  touch(".hidden/never-listed.txt");
+  let linked = true;
+  try {
+    fs.symlinkSync("models/dlm", path.join(root, "latest"));
+  } catch {
+    linked = false;
+  }
+  return { root, linked };
+}
+
+/**
+ * Admin config round trip on the 共享存储 page against the hub's real routes, on a fixture folder
+ * created on the Hub host (loopback Hub only; `UI_SMOKE_STORAGE_WRITE=0` skips it): a system path
+ * is refused in the form, 保存 → PUT, 撤销 → DELETE, 保存 again → multi-level ?zone=&subpath=
+ * browsing (raw list, HF cache view, filter, breadcrumbs, empty folder, symlink) with the snippets
+ * following the folder, 撤销 of an edit → PUT of the previous override, 恢复默认 → DELETE. A
+ * safety net DELETE runs whatever happens, so the Zone ends with its default config.
+ */
+async function storageWriteFlow(page, tag) {
+  const host = new URL(BASE).hostname;
+  if (!["127.0.0.1", "localhost", "[::1]", "::1"].includes(host) || process.env.UI_SMOKE_STORAGE_WRITE === "0") {
+    notes.push(`skip ${tag}: 共享存储 config round trip (Hub is not on this host)`);
+    return false;
+  }
+  let fixture;
+  try {
+    fixture = makeStorageFixture();
+  } catch (err) {
+    notes.push(`skip ${tag}: 共享存储 config round trip (fixture: ${err.message})`);
+    return false;
+  }
+  const { root, linked } = fixture;
+  // The Hub's PUT only takes a clean absolute POSIX path outside the system roots.
+  if (!root.startsWith("/") || /^\/(?:etc|proc|sys|dev|boot|root|bin|sbin|lib|lib64|usr|var|run)(?:\/|$)/.test(root)) {
+    fs.rmSync(root, { recursive: true, force: true });
+    notes.push(`skip ${tag}: 共享存储 config round trip (temp dir ${root} is not a valid mount path)`);
+    return false;
+  }
+
+  const zone = "zone-a";
+  await page.locator(`[data-testid="storage-zone-card"][data-zone="${zone}"]`).click();
+  await seen(page, `[data-testid="storage-page"][data-zone="${zone}"]`, 5_000);
+  const dlg = '[data-testid="storage-config-dialog"]';
+  const zoneUrl = `${ZONE_STORAGE}/${zone}`;
+  const onZone = (method) => (r) => r.request().method() === method && new URL(r.url()).pathname === zoneUrl;
+  const undoBtn = page.locator("[data-toast-viewport] button", { hasText: "撤销" });
+  const openConfig = async () => {
+    await page.locator('[data-testid="storage-configure"]').click();
+    const open = await seen(page, dlg, 5_000);
+    await page.waitForTimeout(350);
+    return open;
+  };
+  const save = async (label) => {
+    const put = page.waitForResponse(onZone("PUT"), { timeout: 15_000 });
+    await page.locator('[data-testid="storage-config-save"]').click();
+    const st = await put.then((r) => r.status(), () => 0);
+    check(st === 200, `${tag}: ${label} writes the config (PUT HTTP ${st})`);
+    await page.locator(dlg).waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+    return st === 200;
+  };
+  // Click something that reads a sub-folder; checks the ?zone=&subpath= GET and the rendered folder.
+  const go = async (locator, subpath, label) => {
+    const resp = page.waitForResponse(
+      (r) => {
+        if (r.request().method() !== "GET" || new URL(r.url()).pathname !== ZONE_STORAGE) return false;
+        const qs = new URL(r.url()).searchParams;
+        return qs.get("zone") === zone && qs.get("subpath") === subpath;
+      },
+      { timeout: 15_000 }
+    );
+    await locator.click();
+    const st = await resp.then((r) => r.status(), () => 0);
+    const shown = await waitBrowser(page, { subpath, state: ["ready", "empty"] });
+    check(st === 200 && shown, `${tag}: ${label} reads ?zone=${zone}&subpath=${subpath} (HTTP ${st})`);
+    return st === 200 && shown;
+  };
+  const openEntry = (name) => page.locator(`[data-testid="storage-entry"][data-name="${name}"] button[title^="打开 "]`);
+  const crumb = (subpath) => page.locator(`[data-testid="storage-breadcrumbs"] button[data-subpath="${subpath}"]`);
+  const toRoot = async () => {
+    await crumb("").click();
+    return waitBrowser(page, { subpath: "", state: ["ready"] });
+  };
+
+  try {
+    // 1. The dialog: prefilled fields, auto probe node, the effect note, validation before any PUT.
+    check(await openConfig(), `${tag}: 配置 opens the config dialog`);
+    await dialogA11y(page, "配置", `${tag} storage config dialog`);
+    const effect = (await page.locator('[data-testid="storage-config-effect"]').innerText()).replace(/\s+/g, " ");
+    check(effect.includes("保存后立即写入 Hub 配置并重新探测，不修改各节点本机挂载"), `${tag}: config dialog states when and where the change applies`);
+    check((await page.locator('[data-testid="storage-config-mount"]').inputValue()) === DEFAULT_MOUNT, `${tag}: mount path prefilled with the current one`);
+    const opts = await page.locator('[data-testid="storage-config-probe"] option').evaluateAll((els) => els.map((o) => ({ value: o.value, text: o.textContent })));
+    check(
+      opts.length >= 2 && opts[0].value === "" && opts[0].text.includes("自动") && opts.slice(1).every((o) => o.value),
+      `${tag}: probe node = 自动 + the Zone's nodes (${opts.map((o) => o.value || "auto").join(",")})`
+    );
+    check(await page.locator('[data-testid="storage-config-save"]').isDisabled(), `${tag}: 保存 stays disabled while nothing changed`);
+    check((await page.locator('[data-testid="storage-config-reset"]').count()) === 0, `${tag}: no 恢复默认 on a default config`);
+    let puts = 0;
+    const countPut = (r) => {
+      if (r.method() === "PUT" && r.url().includes(ZONE_STORAGE)) puts += 1;
+    };
+    page.on("request", countPut);
+    await page.locator('[data-testid="storage-config-mount"]').fill("/etc/zone-shared");
+    await page.locator('[data-testid="storage-config-save"]').click();
+    check(await waitText(page, dlg, "挂载路径不能位于系统目录 /etc 下", 3_000), `${tag}: a system path is refused in the form`);
+    await page.waitForTimeout(300);
+    page.off("request", countPut);
+    check(puts === 0, `${tag}: a refused path sends no PUT (${puts})`);
+    await noMiddleDot(page, `${tag} storage config dialog`);
+    await overlayFits(page, '[role="dialog"]', `${tag} storage config dialog`);
+    await elementShot(page, dlg, "desktop-storage-config.png");
+
+    // 2. 保存 → PUT: the fixture root replaces the unmounted state; 撤销 drops the override (DELETE).
+    await page.locator('[data-testid="storage-config-mount"]').fill(root);
+    if (await save("保存")) {
+      check(await waitBrowser(page, { mount: root, subpath: "", state: ["ready"] }), `${tag}: the fixture root is listed after saving`);
+      await scrollUnlocked(page, `${tag} storage config dialog closed`);
+      check(await undoBtn.waitFor({ timeout: 5_000 }).then(() => true, () => false), `${tag}: the save toast offers 撤销`);
+      const del = page.waitForResponse(onZone("DELETE"), { timeout: 15_000 });
+      const reprobe = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === `${zoneUrl}/refresh`, { timeout: 15_000 });
+      await undoBtn.click();
+      const ds = await del.then((r) => r.status(), () => 0);
+      const rs = await reprobe.then((r) => r.status(), () => 0);
+      check(ds === 200 && rs === 200, `${tag}: 撤销 of the first override drops it and re-probes (DELETE ${ds}, POST refresh ${rs})`);
+      check(await waitBrowser(page, { mount: DEFAULT_MOUNT, subpath: "" }), `${tag}: back to ${DEFAULT_MOUNT} after 撤销`);
+      check(await waitText(page, "[data-toast-viewport]", "已撤销", 5_000), `${tag}: 撤销 confirms in a toast`);
+    }
+    await closeToasts(page);
+
+    // 3. 保存 again (with a note) and browse the fixture level by level.
+    check(await openConfig(), `${tag}: 配置 opens again`);
+    await page.locator('[data-testid="storage-config-mount"]').fill(root);
+    await page.locator('[data-testid="storage-config-note"]').fill("UI smoke 夹具");
+    if (!(await save("保存 with a note"))) return false;
+    check(await waitBrowser(page, { mount: root, subpath: "", state: ["ready"] }), `${tag}: the fixture root is listed`);
+    await closeToasts(page);
+    let v = await storageView(page);
+    check(["directory_only", "healthy"].includes(v.health), `${tag}: the fixture probes as a readable folder (${v.health})`);
+    check((await page.locator('[data-testid="storage-note"]').innerText().catch(() => "")).includes("UI smoke 夹具"), `${tag}: the note is shown under the header`);
+    check((await page.locator('[data-testid="storage-topology"]').innerText()).includes("自定义配置"), `${tag}: the header says 自定义配置`);
+    const pct = (await page.locator('[data-testid="storage-capacity"]').getAttribute("data-pct")) || "";
+    const capText = await page.locator('[data-testid="storage-capacity"]').innerText();
+    check(/^[0-9]+$/.test(pct) && Number(pct) <= 100 && /[0-9] (?:B|KiB|MiB|GiB|TiB|PiB)/.test(capText), `${tag}: capacity measured on the fixture's filesystem (${pct}%)`);
+    check((await page.locator(`[data-testid="storage-zone-card"][data-zone="${zone}"] [role="meter"]`).count()) === 1, `${tag}: the rail card shows the capacity bar`);
+    const rootWant = ["dir:datasets", "dir:hf_hub", "dir:models", ...(linked ? ["symlink:latest"] : []), "file:README.md"];
+    check(JSON.stringify(v.entries) === JSON.stringify(rootWant), `${tag}: root lists folders, links, then files, dotfiles hidden (${v.entries.join(",")})`);
+    check(v.view === "raw" && (await page.locator('[role="radiogroup"][aria-label="目录视图"]').count()) === 0, `${tag}: no HF view toggle without HF repos`);
+    check(
+      (await page.locator(`[data-testid="storage-entry"][data-name="README.md"] button[title="复制完整路径：${root}/README.md"]`).count()) === 1 &&
+        (await openEntry("README.md").count()) === 0,
+      `${tag}: files copy their full path and are not opened`
+    );
+    await page.locator('[data-testid="storage-filter"]').fill("READ");
+    v = await storageView(page);
+    const footer = (await page.locator('[data-testid="storage-browser"] footer').innerText().catch(() => "")).replace(/\s+/g, " ");
+    check(JSON.stringify(v.entries) === '["file:README.md"]' && footer.includes(`显示 1 / ${rootWant.length} 项`), `${tag}: the filter narrows the folder (${v.entries.join(",")}; ${footer.slice(0, 24)})`);
+    await page.locator('[data-testid="storage-filter"]').fill("");
+
+    // HuggingFace cache root: repo folders grouped as 模型 / 数据集, repo ids decoded.
+    if (await go(openEntry("hf_hub"), "hf_hub", "opening hf_hub")) {
+      v = await storageView(page);
+      check(v.view === "hf" && JSON.stringify(v.groups) === '["models","datasets","other"]', `${tag}: HF cache shown as model / dataset groups (${v.view}: ${v.groups.join(",")})`);
+      check(JSON.stringify(v.repos) === '["BAAI/bge-m3","Qwen/Qwen2.5-0.5B-Instruct","openai/gsm8k"]', `${tag}: repo ids decoded and sorted (${v.repos.join(",")})`);
+      check(JSON.stringify(v.crumbs) === JSON.stringify([root, "hf_hub"]), `${tag}: breadcrumbs ${v.crumbs.join(" / ")}`);
+      check(v.snippet.includes(`HF_HUB_CACHE=${root}/hf_hub`) && !v.snippet.includes("cd "), `${tag}: 离线变量 snippet points HF_HUB_CACHE at the cache root`);
+      await page.locator('[data-testid="storage-filter"]').fill("gsm8k");
+      v = await storageView(page);
+      check(JSON.stringify(v.repos) === '["openai/gsm8k"]' && JSON.stringify(v.groups) === '["datasets"]', `${tag}: the filter matches HF repo ids (${v.repos.join(",")})`);
+      await page.locator('[data-testid="storage-filter"]').fill("");
+      await radio(page, "目录视图", 1);
+      await seen(page, '[data-testid="storage-browser"][data-view="raw"]', 3_000);
+      v = await storageView(page);
+      check(v.entries.includes("dir:models--Qwen--Qwen2.5-0.5B-Instruct") && v.entries.includes("file:version.txt"), `${tag}: 原始目录 lists the cache folders as they are`);
+      await radio(page, "目录视图", 0);
+      await seen(page, '[data-testid="storage-browser"][data-view="hf"]', 3_000);
+      await lastRadioVisible(page, "目录视图", 1440);
+      await page.mouse.move(5, 5);
+      await page.waitForTimeout(300);
+      await noInnerOverflow(page, '[data-testid="storage-hf-repo"], [data-testid="storage-breadcrumbs"]', `${tag} storage HF view`);
+      await zeroIdleGpu(page, `${tag} storage HF view`);
+      await toTop(page);
+      await shot(page, "desktop-storage.png", true);
+
+      // Inside one repo: the Python snippet becomes snapshot_download from the shared cache.
+      const repoDir = "hf_hub/models--Qwen--Qwen2.5-0.5B-Instruct";
+      if (await go(page.locator('[data-testid="storage-hf-repo"][data-repo="Qwen/Qwen2.5-0.5B-Instruct"] button[title^="打开 "]'), repoDir, "opening a model repo")) {
+        v = await storageView(page);
+        check(JSON.stringify(v.entries) === '["dir:blobs","dir:refs","dir:snapshots"]' && v.view === "raw", `${tag}: repo folder listed (${v.entries.join(",")})`);
+        check(JSON.stringify(v.crumbs) === JSON.stringify([root, "hf_hub", "models--Qwen--Qwen2.5-0.5B-Instruct"]), `${tag}: three-level breadcrumbs`);
+        await radio(page, "代码片段类型", 3);
+        await seen(page, '[data-testid="storage-snippets"][data-kind="python"]', 3_000);
+        v = await storageView(page);
+        check(
+          v.snippet.includes("snapshot_download(") && v.snippet.includes('"Qwen/Qwen2.5-0.5B-Instruct",') && v.snippet.includes(`cache_dir="${root}/hf_hub",`) && v.snippet.includes("local_files_only=True"),
+          `${tag}: Python snippet loads the repo offline from the shared cache`
+        );
+        await radio(page, "代码片段类型", 0);
+        check(await go(crumb("hf_hub"), "hf_hub", "the hf_hub breadcrumb"), `${tag}: breadcrumb back to the cache root`);
+      }
+    }
+    check(await toRoot(), `${tag}: the root breadcrumb returns to the mount root`);
+
+    // Nested folders: cd / the job argument follow the folder; a parent crumb goes one level up.
+    if ((await go(openEntry("models"), "models", "opening models")) && (await go(openEntry("dlm"), "models/dlm", "opening models/dlm"))) {
+      v = await storageView(page);
+      check(JSON.stringify(v.entries) === '["file:README.md"]', `${tag}: models/dlm listed (${v.entries.join(",")})`);
+      check(v.snippet.split("\n").includes(`cd ${root}/models/dlm`), `${tag}: 离线变量 snippet cds into the browsed folder`);
+      await radio(page, "代码片段类型", 1);
+      await seen(page, '[data-testid="storage-snippets"][data-kind="slurm"]', 3_000);
+      check((await storageView(page)).snippet.includes(`job.sh ${root}/models/dlm`), `${tag}: Slurm snippet passes the browsed folder`);
+      await radio(page, "代码片段类型", 0);
+      check(await go(crumb("models"), "models", "the models breadcrumb"), `${tag}: a parent breadcrumb goes one level up`);
+    }
+    check(await toRoot(), `${tag}: back at the mount root`);
+
+    // An empty folder, then a symlinked folder (resolved inside the mount).
+    if (await go(openEntry("datasets"), "datasets", "opening the empty datasets folder")) {
+      v = await storageView(page);
+      const msg = (await page.locator('[data-testid="storage-browser-state"]').innerText().catch(() => "")).trim();
+      check(v.state === "empty" && msg.includes("目录为空"), `${tag}: an empty folder says 目录为空 (${v.state})`);
+    }
+    check(await toRoot(), `${tag}: back at the mount root`);
+    if (linked && (await go(openEntry("latest"), "latest", "opening the latest symlink"))) {
+      check(JSON.stringify((await storageView(page)).entries) === '["file:README.md"]', `${tag}: a symlinked folder lists its target`);
+      check(await toRoot(), `${tag}: back at the mount root`);
+    }
+    await noHorizontalOverflow(page, `${tag} storage (browsing)`);
+
+    // 4. 撤销 of an edit puts the previous override back (PUT with the old note).
+    check(await openConfig(), `${tag}: 配置 opens on the custom config`);
+    await page.locator('[data-testid="storage-config-note"]').fill("UI smoke 撤销");
+    if (await save("an edited note")) {
+      check(await waitText(page, '[data-testid="storage-note"]', "UI smoke 撤销", 5_000), `${tag}: the edited note is shown`);
+      const undoReq = page.waitForRequest((r) => r.method() === "PUT" && new URL(r.url()).pathname === zoneUrl, { timeout: 10_000 });
+      const undoResp = page.waitForResponse(onZone("PUT"), { timeout: 15_000 });
+      await undoBtn.click();
+      const body = await undoReq.then((r) => r.postDataJSON(), () => null);
+      const us = await undoResp.then((r) => r.status(), () => 0);
+      check(
+        us === 200 && body && body.mountPath === root && body.note === "UI smoke 夹具" && body.probeNode === null,
+        `${tag}: 撤销 of an edit re-stores the previous override (PUT ${us} ${JSON.stringify(body && { note: body.note, probeNode: body.probeNode })})`
+      );
+      check(await waitText(page, '[data-testid="storage-note"]', "UI smoke 夹具", 5_000), `${tag}: the previous note is back`);
+    }
+    await closeToasts(page);
+
+    // 5. 恢复默认: explicit confirmation, then DELETE + re-probe back to the default mount path.
+    check(await openConfig(), `${tag}: 配置 opens for 恢复默认`);
+    const resetBtn = page.locator('[data-testid="storage-config-reset"]');
+    check((await resetBtn.count()) === 1, `${tag}: 恢复默认 offered on a custom config`);
+    if ((await resetBtn.count()) === 1) {
+      await resetBtn.click();
+      const confirm = page.locator('[data-testid="confirm-dialog"]');
+      const asked = await confirm.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+      check(asked, `${tag}: 恢复默认 asks for confirmation`);
+      if (asked) {
+        await page.waitForTimeout(350);
+        check((await confirm.innerText()).includes("不修改各节点本机挂载"), `${tag}: the confirmation states the consequence`);
+        const del = page.waitForResponse(onZone("DELETE"), { timeout: 15_000 });
+        await confirm.getByRole("button", { name: "恢复默认" }).click();
+        const ds = await del.then((r) => r.status(), () => 0);
+        check(ds === 200, `${tag}: 恢复默认 drops the override (DELETE HTTP ${ds})`);
+        check(await waitBrowser(page, { mount: DEFAULT_MOUNT, subpath: "" }), `${tag}: back to ${DEFAULT_MOUNT} after 恢复默认`);
+        check(await waitText(page, "[data-toast-viewport]", "已恢复默认配置", 5_000), `${tag}: 恢复默认 confirms in a toast`);
+        await confirm.waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+        await scrollUnlocked(page, `${tag} 恢复默认 confirmation closed`);
+        check((await page.locator('[data-testid="storage-topology"]').innerText()).includes("默认配置"), `${tag}: the header says 默认配置 again`);
+      }
+    }
+    await closeToasts(page);
+    return true;
+  } finally {
+    // Safety net: never leave an override behind, whatever failed above.
+    const r = await page.request.get(`${BASE}${ZONE_STORAGE}?zone=${zone}&refresh=1`).catch(() => null);
+    const body = r && r.ok() ? await r.json().catch(() => null) : null;
+    const z = body && (body.zone || (Array.isArray(body.zones) ? body.zones.find((x) => x.zone === zone) : null));
+    if (!z || (z.config && z.config.custom)) {
+      const d = await page.request.delete(`${BASE}${zoneUrl}`).catch(() => null);
+      check(Boolean(d) && d.status() === 200, `${tag}: safety-net DELETE restored the default ${zone} config (HTTP ${d ? d.status() : 0})`);
+      await page.request.post(`${BASE}${zoneUrl}/refresh`).catch(() => null);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 // ── Event-driven GPU borrowing (无感借卡) ──────────────────────────────────────
@@ -380,7 +1072,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await lightCell.count()) === 1, `node-main has exactly one 轻占用 cell (${await lightCell.count()})`);
   if ((await lightCell.count()) === 1) {
     const aria = (await lightCell.getAttribute("aria-label")) || "";
-    check(/^GPU 7 /.test(aria) && aria.includes("轻占用") && aria.includes("Slurm 可调度"), `light cell is GPU 7 · 轻占用 · Slurm 可调度 (${aria})`);
+    check(/^GPU 7 /.test(aria) && aria.includes("轻占用") && aria.includes("Slurm 可调度"), `light cell is GPU 7, 轻占用, Slurm 可调度 (${aria})`);
     check((await lightCell.innerText()).includes("轻占用"), "light cell states 轻占用");
     const loud = await lightCell.evaluate((el) => el.querySelectorAll(".text-warn, .text-crit, svg").length);
     check(loud === 0, `light cell carries no warning colour, badge or icon (${loud})`);
@@ -390,7 +1082,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     if (peekLightShown) await page.waitForTimeout(450);
     const peekLightText = peekLightShown ? (await peekLight.innerText()).replace(/\s+/g, " ") : "";
     check(
-      /轻占用 · 剩 22\.0 GiB/.test(peekLightText) && peekLightText.includes("jupyter") && peekLightText.includes("PID 18299") && peekLightText.includes("达可用阈值，允许 Slurm 调度（不触发无感借卡）"),
+      /轻占用，剩 22\.0 GiB/.test(peekLightText) && peekLightText.includes("jupyter") && peekLightText.includes("PID 18299") && peekLightText.includes("达可用阈值，允许 Slurm 调度（不触发无感借卡）"),
       `GPU peek explains 轻占用 (${peekLightText || "no peek"})`
     );
     await zeroIdleGpu(page, "desktop light peek");
@@ -481,7 +1173,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await lightRow.scrollIntoViewIfNeeded().catch(() => {});
   const lightRowText = (await lightRow.count()) ? (await lightRow.innerText()).replace(/\s+/g, " ") : "";
   check(
-    /轻占用 · 剩 22\.0 GiB/.test(lightRowText) && lightRowText.includes("jupyter") && lightRowText.includes("允许 Slurm 调度"),
+    /轻占用，剩 22\.0 GiB/.test(lightRowText) && lightRowText.includes("jupyter") && lightRowText.includes("允许 Slurm 调度"),
     `drawer GPU 7 row explains 轻占用 (${lightRowText || "none"})`
   );
   check((await page.locator('[data-testid="drawer-gpu-list"] li[data-gpu-index="7"] .text-warn').count()) === 0, "drawer 轻占用 row has no warning colour");
@@ -528,7 +1220,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForTimeout(700);
   check((await page.locator('[data-testid="drawer-tags"]').count()) === 1, "drawer capability tags present");
   check((await page.getByText("不可自动恢复").count()) >= 1, "fault card shows 不可自动恢复");
-  check((await page.getByText("物理 #1 · Slurm #0").count()) >= 1, "physical → Slurm index mapping shown");
+  check((await page.getByText("物理 #1 / Slurm #0").count()) >= 1, "physical → Slurm index mapping shown");
   // Zone 公共目录 of this zone-a host: path + health + copy actions (no /mnt/zone-shared on the CI runner).
   const nodeZone = page.locator('[data-testid="node-zone-storage"]');
   const nodeZoneSeen = await nodeZone.locator('[data-testid="zone-mount-path"]').waitFor({ timeout: 15_000 }).then(() => true, () => false);
@@ -536,8 +1228,10 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   if (nodeZoneSeen) {
     const nz = await nodeZone.locator("[data-zone]").first().evaluate((el) => ({ zone: el.dataset.zone, health: el.dataset.health }));
     const nzPath = (await nodeZone.locator('[data-testid="zone-mount-path"]').innerText()).trim();
-    check(nz.zone === "zone-a" && ZONE_HEALTHS.includes(nz.health) && nzPath === "/mnt/zone-shared", `drawer zone folder: ${nz.zone} · ${nz.health} · ${nzPath}`);
+    check(nz.zone === "zone-a" && ZONE_HEALTHS.includes(nz.health) && nzPath === "/mnt/zone-shared", `drawer zone folder: ${nz.zone} / ${nz.health} / ${nzPath}`);
     check((await nodeZone.getByRole("button", { name: "复制离线变量" }).count()) === 1, "drawer zone folder offers 复制离线变量");
+    const drawerManage = await nodeZone.locator('[data-testid="zone-storage-manage"]').getAttribute("href").catch(() => null);
+    check(drawerManage === `#/storage/${nz.zone}`, `drawer 打开管理 deep-links to the node's Zone on the 共享存储 page (${drawerManage})`);
     await noInnerOverflow(page, '[data-testid="node-zone-storage"]', "desktop drawer zone folder");
   }
   await zeroIdleGpu(page, "desktop drawer");
@@ -588,14 +1282,14 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await page.waitForTimeout(600);
   check((await page.evaluate(() => location.hash)) === "#/jobs", `hash route follows the page (${await page.evaluate(() => location.hash)})`);
-  check((await page.title()).startsWith("REXP Lab Hub · 作业"), `document title names the page (${await page.title()})`);
+  check((await page.title()).startsWith("REXP Lab Hub — 作业"), `document title names the page (${await page.title()})`);
 
   // Job cards name the physical GPUs (Slurm → physical remapping itself is unit-tested in
   // web/test/job-lanes.test.ts). Only the hub's own mock queue is used — no request interception.
   const card101 = page.locator('[data-testid="job-card"][data-job-id="101"]');
   await card101.waitFor({ timeout: 15_000 });
   const text101 = (await card101.innerText()).replace(/\s+/g, " ");
-  check(/node-main\s*·\s*GPU 0,1,2,3(?![\d,])/.test(text101), `job 101 shows node-main · GPU 0,1,2,3 (${text101})`);
+  check(/node-main\s*GPU 0,1,2,3(?![\d,])/.test(text101), `job 101 shows node-main GPU 0,1,2,3 (${text101})`);
   const title101 = (await card101.locator('[title*="物理"]').first().getAttribute("title")) || "";
   check(title101.includes("node-main"), `job 101 placement tooltip names the node (${title101 || "no title"})`);
   const text103 = (await page.locator('[data-testid="job-card"][data-job-id="103"]').innerText()).replace(/\s+/g, " ");
@@ -617,6 +1311,8 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     check(zr.every((r) => ZONE_HEALTHS.includes(r.health)), `zone rows carry a health badge state (${zr.map((r) => r.health).join(",")})`);
     check((await zoneStrip.innerText()).includes("HF_HUB_OFFLINE=1"), "zone strip states the HF_HUB_OFFLINE=1 hint");
     check((await zoneStrip.getByRole("button", { name: "复制离线变量" }).count()) === zr.length, "every zone row offers 复制离线变量");
+    const stripManage = await zoneStrip.locator('header [data-testid="zone-storage-manage"]').getAttribute("href").catch(() => null);
+    check(stripManage === "#/storage", `zone strip 打开管理 links to the 共享存储 page (${stripManage})`);
     // 刷新 re-probes with ?refresh=1 (Hub cache bypassed) and must come back without an error line.
     await zoneStrip.locator('[data-testid="zone-storage-refresh"]').click();
     await page.waitForFunction(() => {
@@ -646,7 +1342,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   );
   const nodeRow = (await dlg.locator('[data-testid="job-log-node"]').innerText()).replace(/\s+/g, " ").trim();
   check(
-    /^node-main\s*·\s*GPU 0,1,2,3(?![\d,])/.test(nodeRow) && (nodeRow.match(/node-main/g) || []).length === 1,
+    /^node-main\s*GPU 0,1,2,3(?![\d,])/.test(nodeRow) && (nodeRow.match(/node-main/g) || []).length === 1,
     `logs dialog shows the physical placement once on one line (${nodeRow})`
   );
   await radio(page, "日志流", 1);
@@ -683,13 +1379,13 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     `every active borrow job has a card (${cards0.map((c) => `${c.id}:${c.state}`).join(", ") || "none"})`
   );
   check(cards0.every((c) => BORROW_LABEL[c.state] && c.pill === BORROW_LABEL[c.state]), `borrow cards carry localised state pills (${cards0.map((c) => c.pill).join(", ")})`);
-  check(cards0.every((c) => /· GPU \d+|待分配 GPU/.test(c.text) && /冻结 \d+ 次/.test(c.text)), "borrow cards show node · GPU and the freeze count");
+  check(cards0.every((c) => /GPU \d+|待分配 GPU/.test(c.text) && /冻结 \d+ 次/.test(c.text)), "borrow cards show node GPU and the freeze count");
   const frozenCard = cards0.find((c) => c.state === "FROZEN");
   check(Boolean(frozenCard) && /冻结 [1-9]\d* 次/.test(frozenCard.text) && /归还 \d+(\.\d)?s/.test(frozenCard.text), `frozen borrower shows its freezes and reclaim latency (${frozenCard ? frozenCard.text : "none"})`);
   check(/空闲可借 \d+ 张/.test(await page.locator('[data-testid="borrow-free"]').innerText()), "lane header counts the borrowable GPUs");
   const lastReclaim = page.locator('[data-testid="borrow-last-reclaim"]');
   const lastReclaimText = (await lastReclaim.count()) ? (await lastReclaim.innerText()).replace(/\s+/g, " ") : "";
-  check(/最近归还 · .+ · GPU \d+ · 用时 \d+(\.\d)?s/.test(lastReclaimText), `lane shows the latest reclaim (${lastReclaimText || "none"})`);
+  check(/最近归还：.+ GPU \d+，用时 \d+(\.\d)?s/.test(lastReclaimText), `lane shows the latest reclaim (${lastReclaimText || "none"})`);
   await noInnerOverflow(page, '[data-testid="borrow-job-card"]', "desktop borrow cards");
   await noInnerOverflow(page, '[data-testid="borrow-lane"]', "desktop borrow lane");
 
@@ -738,7 +1434,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   const borrowToggle = page.locator('[data-testid="borrow-mode-toggle"]');
   check(await borrowToggle.waitFor({ timeout: 15_000 }).then(() => true, () => false), "launch panel offers 无感借卡 for a 1-GPU command job");
   check((await borrowToggle.getAttribute("aria-checked")) === "false", "borrow toggle is off by default");
-  check((await borrowToggle.innerText()).includes("无感借卡（空闲借用 · 遇需冻结）"), "borrow toggle names the mode");
+  check((await borrowToggle.innerText()).includes("无感借卡（空闲借用，遇需冻结）"), "borrow toggle names the mode");
   await borrowToggle.click();
   await page.waitForTimeout(300);
   check((await borrowToggle.getAttribute("aria-checked")) === "true", "borrow toggle switches on");
@@ -896,8 +1592,37 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await toTop(page);
   await shot(page, "desktop-jobs.png", true);
 
-  // Cloud
-  await nav(page, 2);
+  // 共享存储 (3rd nav item, order 25: between 作业与选卡 and 云算力), entered through the Jobs strip's
+  // 打开管理 deep link; then the admin config round trip on a fixture folder (loopback Hub only).
+  const manageLink = page.locator('[data-testid="zone-storage"] header [data-testid="zone-storage-manage"]');
+  if ((await manageLink.count()) === 1) await manageLink.click();
+  else {
+    check(false, "jobs strip offers 打开管理");
+    await nav(page, 2);
+  }
+  const storageSeen = await seen(page, '[data-testid="storage-page"]', 15_000);
+  check(storageSeen, "打开管理 opens the 共享存储 page");
+  // innerText: the phone short label is display:none at 1440 (textContent would carry both).
+  const navNames = await page.locator('nav[aria-label="主导航"] button').evaluateAll((els) => els.map((el) => el.innerText.replace(/[0-9\s]+/g, "")));
+  check(
+    JSON.stringify(navNames) === JSON.stringify(["节点监控", "作业与选卡", "共享存储", "云算力", "插件与节点"]),
+    `nav order: 共享存储 sits between 作业与选卡 and 云算力 (${navNames.join(" / ")})`
+  );
+  check((await page.locator('nav[aria-label="主导航"] button').nth(2).getAttribute("aria-current")) === "page", "共享存储 is the active (3rd) nav item");
+  if (storageSeen && (await checkStorage(page, "desktop", 1440))) {
+    await elementShot(page, '[data-testid="storage-browser"]', "desktop-storage-browser.png");
+    await storageWriteFlow(page, "desktop");
+    await noHorizontalOverflow(page, "desktop storage (after the config round trip)");
+    await zeroIdleGpu(page, "desktop storage (after the config round trip)");
+  }
+  if (!notes.includes("shot desktop-storage.png")) {
+    await page.mouse.move(5, 5);
+    await toTop(page);
+    await shot(page, "desktop-storage.png", true);
+  }
+
+  // Cloud (4th nav item)
+  await nav(page, 3);
   await page.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
   await page.waitForTimeout(500);
   await dismissToasts("desktop cloud");
@@ -907,11 +1632,16 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check(burnText.includes("¥2.38") && !/NaN/.test(burnText), `burn line sums the billing instances per currency (${burnText})`);
   check((await page.locator('[data-testid="provider-card"]').getByText(/账单/).count()) === 0, "provider cards make no bill-viewer claim");
   check((await page.locator('[data-testid="provider-issue"]').count()) === 0, "mock providers report no list / region / wallet errors");
+  await checkColab(page, "desktop", 1440);
+  await page.mouse.move(5, 5);
+  await elementShot(page, '[data-testid="colab-panel"]', "desktop-colab.png");
   await zeroIdleGpu(page, "desktop cloud");
+  await noHorizontalOverflow(page, "desktop cloud");
+  await toTop(page);
   await shot(page, "desktop-cloud.png", true);
 
-  // 插件与节点 + AI CLI integration (4th nav item)
-  await nav(page, 3);
+  // 插件与节点 + AI CLI integration (5th nav item)
+  await nav(page, 4);
   await page.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
   await checkAiCard(page, "desktop system");
   await page.locator('[data-testid="ai-tool-tiers"] button', { hasText: "slurm_cancel_job" }).click();
@@ -927,6 +1657,10 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (17)"), "live SKILL.md preview rendered");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
+  await checkApiKeys(page, "desktop", 1440);
+  await noHorizontalOverflow(page, "desktop system");
+  await page.mouse.move(5, 5);
+  await elementShot(page, '[data-testid="api-keys"]', "desktop-api-keys.png");
   check((await page.locator('[data-testid="plugin-group"] [data-status-raw]').evaluateAll((els) => els.filter((el) => /[A-Za-z]/.test(el.textContent || "")).length)) === 0, "plugin status badges are all localised");
   const badAccel = await page.locator("[data-accelerator]").evaluateAll((els) =>
     els.filter((el) => !(el.textContent || "").trim() || (el.textContent || "").includes("未知")).map((el) => el.getAttribute("data-accelerator"))
@@ -1104,16 +1838,49 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await scrollUnlocked(m, "mobile logs dialog closed");
   await m.waitForTimeout(200);
 
+  // 共享存储 at 390 (3rd nav item): Zone chips in a horizontal strip; header, snippets and browser
+  // full width; the five nav items (监控 / 作业 / 存储 / 云端 / 节点) still fit the phone bar.
   await nav(m, 2);
+  const mStorageSeen = await seen(m, '[data-testid="storage-page"]', 15_000);
+  check(mStorageSeen, "mobile: the 3rd nav item opens the 共享存储 page");
+  const mNav = await m.locator('nav[aria-label="主导航"] button').evaluateAll((els) =>
+    els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { left: r.left, right: r.right, fits: el.scrollWidth <= el.clientWidth + 1, text: el.innerText.replace(/\s+/g, " ").trim() };
+    })
+  );
+  check(
+    mNav.length === 5 && mNav.every((b) => b.left >= 0 && b.right <= 390.5 && b.fits),
+    `mobile: five nav items fit 390px (${mNav.map((b) => `${b.text}${b.fits ? "" : " clipped"}`).join(" / ")})`
+  );
+  check(mNav.length === 5 && mNav[2].text.startsWith("存储"), `mobile: 存储 is the 3rd nav item (${mNav.map((b) => b.text).join(" / ")})`);
+  if (mStorageSeen && (await checkStorage(m, "mobile", 390))) {
+    await insideViewport(m, '[data-testid="storage-zone-strip"]', 390, "mobile storage Zone strip");
+    await noInnerOverflow(m, '[data-testid="storage-zone-chip"]', "mobile storage Zone chips");
+    await noInnerOverflow(m, '[data-testid="storage-flow"] > li', "mobile storage topology steps");
+    await insideViewport(m, 'pre[data-testid="storage-snippet"]', 390, "mobile storage snippet");
+    await insideViewport(m, '[data-testid="storage-filter"]', 390, "mobile storage filter");
+    await elementShot(m, '[data-testid="storage-browser"]', "mobile-storage-browser-390.png");
+  }
+  await noHorizontalOverflow(m, "mobile storage");
+  await noMiddleDot(m, "mobile storage");
+  await toTop(m);
+  await shot(m, "mobile-storage-390.png", true);
+
+  await nav(m, 3);
   await m.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
   await m.waitForTimeout(500);
   await noHorizontalOverflow(m, "mobile cloud");
   await noInnerOverflow(m, '[data-testid="cloud-burn"]', "mobile cloud burn line");
   await noInnerOverflow(m, '[data-testid="cloud-instance"]', "mobile cloud instance rows");
+  await checkColab(m, "mobile", 390);
+  await elementShot(m, '[data-testid="colab-panel"]', "mobile-colab-390.png");
+  await zeroIdleGpu(m, "mobile cloud");
+  await noHorizontalOverflow(m, "mobile cloud (with Colab)");
   await toTop(m);
   await shot(m, "mobile-cloud-390.png", true);
 
-  await nav(m, 3);
+  await nav(m, 4);
   await m.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
   await checkAiCard(m, "mobile system");
   await noTruncatedRadios(m, "AI 客户端");
@@ -1128,7 +1895,11 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await insideViewport(m, '[data-testid="ai-snippet"] button', 390, "mobile snippet copy button");
   await insideViewport(m, '[data-testid="ai-integration"] [data-testid="ai-mcp-url"] + button', 390, "mobile MCP url copy button");
   await noInnerOverflow(m, '[data-testid="ai-skill"] .truncate', "mobile SKILL.md title");
+  await checkApiKeys(m, "mobile", 390);
+  await noTruncatedRadios(m, "API Key 范围");
+  await elementShot(m, '[data-testid="api-keys"]', "mobile-api-keys-390.png");
   await noHorizontalOverflow(m, "mobile system");
+  await noMiddleDot(m, "mobile system");
   await toTop(m);
   await shot(m, "mobile-system-390.png", true);
   await mob.close();

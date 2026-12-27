@@ -13,7 +13,9 @@ import {
   featureTitle,
   isZoneId,
   sortFeatures,
+  zoneDisplayTier,
   ZONES,
+  type ZoneLabels,
 } from "../../lib/fleet";
 import { collapse, spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
@@ -253,19 +255,22 @@ const MODE_OPTIONS: SegmentedOption<"ssh" | "local">[] = [
  * when a legacy host config already carries it (so opening the editor never silently rewrites it).
  * Below `sm` the tier suffix is dropped so four segments still fit a 390px dialog.
  */
-function zoneOptions(current: ZoneId): SegmentedOption<ZoneId>[] {
-  return ZONES.filter((z) => z.id !== "cloud" || current === "cloud").map((z) => ({
-    value: z.id,
-    label: (
-      <>
-        <span className="sm:hidden">{z.label}</span>
-        <span className="hidden sm:inline">
-          {z.label} · {z.tier}
-        </span>
-      </>
-    ),
-    title: z.id === "cloud" ? `${z.title}（static-ssh 主机建议改为 Zone A / B / C）` : `${z.label} · ${z.tier}：${z.title}`,
-  }));
+function zoneOptions(current: ZoneId, zoneLabels?: ZoneLabels): SegmentedOption<ZoneId>[] {
+  return ZONES.filter((z) => z.id !== "cloud" || current === "cloud").map((z) => {
+    // Hub-configured name (snapshot.zoneLabels) first, else the built-in tier; none → just the label.
+    const tier = zoneDisplayTier(z.id, zoneLabels);
+    const full = tier ? `${z.label}（${tier}）` : z.label;
+    return {
+      value: z.id,
+      label: (
+        <>
+          <span className="sm:hidden">{z.label}</span>
+          <span className="hidden sm:inline">{full}</span>
+        </>
+      ),
+      title: z.id === "cloud" ? `${z.title}（static-ssh 主机建议改为 Zone A / B / C）` : tier ? `${full}：${z.title}` : z.title,
+    };
+  });
 }
 
 const OS_OPTIONS: SegmentedOption<StaticHostConfig["os"]>[] = [
@@ -282,10 +287,12 @@ interface HostEditorProps {
   onCancel: () => void;
   /** GPUs the live node reports (max physical index + 1): the mask board offers at least this many slots. */
   gpuSlots?: number;
+  /** Deployment zone names from the Hub (`snapshot.zoneLabels`), shown after Zone A / B / C. */
+  zoneLabels?: ZoneLabels;
 }
 
 /** Rendered inside a `<Dialog>`: the heading is its `DialogTitle` (Radix wires `aria-labelledby`). */
-export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, gpuSlots }) => {
+export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, gpuSlots, zoneLabels }) => {
   const [form, setForm] = useState<FormState>(() => toForm(initial));
   const [touched, setTouched] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
@@ -372,7 +379,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             ) : overwrites ? (
               <span className="text-warn">该 ID 已存在，保存将覆盖原配置</span>
             ) : (
-              "字母或数字开头 · 字母、数字、点、横线、下划线 · ≤ 80 字符"
+              "字母或数字开头；可用字母、数字、点、横线、下划线；≤ 80 字符"
             )
           }
         >
@@ -513,8 +520,8 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
           </span>
           <span className="font-mono text-[11px] text-ink-4">
             {ZONES.find((z) => z.id === form.zone)?.label ?? "Zone A"}
-            {form.features.length ? ` · ${form.features.length} 标签` : ""}
-            {form.excludedGpus.length ? ` · 屏蔽 ${form.excludedGpus.length} 卡` : ""}
+            {form.features.length ? ` / ${form.features.length} 标签` : ""}
+            {form.excludedGpus.length ? ` / 屏蔽 ${form.excludedGpus.length} 卡` : ""}
           </span>
         </button>
 
@@ -589,7 +596,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
       </AnimatePresence>
 
       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
-        <span className="mr-auto text-[11.5px] text-ink-3">立即生效 · 删除后可撤销</span>
+        <span className="mr-auto text-[11.5px] text-ink-3">立即生效，删除后可撤销</span>
         <Button variant="ghost" size="md" onClick={onCancel}>
           取消
         </Button>
@@ -622,7 +629,7 @@ function SchedulingSection({
   const extraClean = extra.trim().toLowerCase();
   const extraInvalid = extraClean !== "" && !FEATURE_RE.test(extraClean);
   const options = sortFeatures([...SUGGESTED_FEATURES, ...form.features]);
-  const zoneOpts = useMemo(() => zoneOptions(form.zone), [form.zone]);
+  const zoneOpts = useMemo(() => zoneOptions(form.zone, zoneLabels), [form.zone, zoneLabels]);
   const maxMasked = form.excludedGpus.length ? Math.max(...form.excludedGpus) + 1 : 0;
   const slotCount = Math.min(MAX_GPU_INDEX + 1, Math.max(MIN_GPU_SLOTS, gpuSlots, maxMasked) + extraSlots);
   const slots = Array.from({ length: slotCount }, (_, i) => i);

@@ -28,6 +28,7 @@ function node(id, gpus, extra = {}) {
   return {
     id,
     name: id,
+    status: "running",
     noGpu: false,
     gpus,
     cpu: null,
@@ -175,4 +176,89 @@ test("gpuChannelFailed reads both the error text and the error states", () => {
   assert.equal(gpuChannelFailed({ channels: { gpu: { state: "connected", error: "", at: 0 } } }), false);
   assert.equal(gpuChannelFailed({ channels: { gpu: { state: "connected", error: "boom", at: 0 } } }), true);
   assert.equal(gpuChannelFailed({ channels: { gpu: { state: "error", error: "", at: 0 } } }), true);
+});
+
+test("a node that left the new frame is not resurrected by the carry", () => {
+  const readings = [gpu(0)];
+  const prev = snap(T0, [node("a", readings), node("b", [gpu(0), gpu(1)])]);
+  const next = snap(T0 + 1500, [node("a", [])], { summary: summary({ totalNodes: 1 }) });
+  const out = mergeSnapshot(prev, next);
+  assert.deepEqual(out.nodes.map((n) => n.id), ["a"]);
+  assert.equal(out.nodes[0].gpus, readings);
+  assert.equal(out.summary.totalGpus, 1, "only the carried cards of nodes still present are counted");
+  // Nothing to carry at all: the frame passes through untouched.
+  const fresh = snap(T0 + 3000, [node("a", [gpu(0, { util: 10 })])]);
+  assert.equal(mergeSnapshot(out, fresh), fresh);
+});
+
+test("a stopped node never inherits GPU readings", () => {
+  const prev = snap(T0, [node("a", [gpu(0)])]);
+  const stopped = snap(T0 + 1500, [node("a", [], { status: "stopped", channels: {} })], {
+    summary: summary({ onlineNodes: 0 }),
+  });
+  const out = mergeSnapshot(prev, stopped);
+  assert.equal(out, stopped);
+  assert.deepEqual(out.nodes[0].gpus, []);
+  assert.equal(out.summary.onlineNodes, 0);
+  assert.equal(out.summary.totalGpus, 0);
+});
+
+test("a frame without a finite ts never replaces one with a finite ts", () => {
+  const prev = snap(T0, [node("a", [gpu(0)])]);
+  for (const ts of [Number.NaN, Infinity, null, undefined, "1700000001000"]) {
+    assert.equal(mergeSnapshot(prev, snap(ts, [node("a", [gpu(0, { util: 99 })])])), prev, `ts=${String(ts)}`);
+  }
+  // A malformed current frame does not block a well-formed newer one.
+  const broken = snap(Number.NaN, [node("a", [gpu(0)])]);
+  const good = snap(T0, [node("a", [gpu(0, { util: 5 })])]);
+  assert.equal(mergeSnapshot(broken, good).nodes[0].gpus[0].util, 5);
+});
+
+test("a malformed gpuUpdatedAt on the carried node falls back to the previous frame's ts", () => {
+  for (const bad of [Number.NaN, Infinity, -5, 0, "1700000000000", null]) {
+    const prev = snap(T0, [node("a", [gpu(0)], { gpuUpdatedAt: bad })]);
+    const next = snap(T0 + 1500, [node("a", [], { gpuUpdatedAt: T0 + 1500 })]);
+    assert.equal(mergeSnapshot(prev, next).nodes[0].gpuUpdatedAt, T0, `gpuUpdatedAt=${String(bad)}`);
+  }
+});
+
+test("reconnecting GPU channel (no error) keeps the readings and counts the node online again", () => {
+  const readings = [gpu(0), gpu(1)];
+  const prev = snap(T0, [node("a", readings)]);
+  // The hub did not count it online: running, but no connected channel, no GPUs and no CPU reading.
+  const next = snap(T0 + 1500, [node("a", [], { cpu: null, channels: { gpu: { state: "reconnecting", error: "", at: T0 } } })], {
+    summary: summary({ totalNodes: 1, onlineNodes: 0 }),
+  });
+  const out = mergeSnapshot(prev, next);
+  assert.equal(out.nodes[0].gpus, readings);
+  assert.equal(out.nodes[0].channels.gpu.state, "reconnecting", "the channel state still comes from the new frame");
+  assert.equal(out.summary.onlineNodes, 1);
+  assert.equal(out.summary.totalGpus, 2);
+});
+
+test("onlineNodes is left alone when the hub already counted the node", () => {
+  const prev = snap(T0, [node("a", [gpu(0)]), node("b", [gpu(0)])]);
+  const next = snap(
+    T0 + 1500,
+    [
+      node("a", []), // GPU channel still connected
+      node("b", [], { cpu: { cores: 8 }, channels: { gpu: { state: "reconnecting", error: "", at: T0 } } }), // CPU reading
+    ],
+    { summary: summary({ totalNodes: 2, onlineNodes: 2 }) }
+  );
+  const out = mergeSnapshot(prev, next);
+  assert.equal(out.nodes[0].gpus.length, 1);
+  assert.equal(out.nodes[1].gpus.length, 1);
+  assert.equal(out.summary.onlineNodes, 2);
+});
+
+test("onlineNodes never exceeds totalNodes, and older summaries without it stay untouched", () => {
+  const prev = snap(T0, [node("a", [gpu(0)])]);
+  const reconnecting = { cpu: null, channels: { gpu: { state: "reconnecting", error: "", at: T0 } } };
+  const inconsistent = snap(T0 + 1500, [node("a", [], reconnecting)], { summary: summary({ totalNodes: 1, onlineNodes: 1 }) });
+  assert.equal(mergeSnapshot(prev, inconsistent).summary.onlineNodes, 1);
+  const base = summary({ totalNodes: 1 });
+  delete base.onlineNodes;
+  const older = snap(T0 + 1500, [node("a", [], reconnecting)], { summary: base });
+  assert.equal("onlineNodes" in mergeSnapshot(prev, older).summary, false);
 });

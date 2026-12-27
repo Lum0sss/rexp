@@ -340,13 +340,13 @@ export function borrowTimeText(job: PreemptionBorrowJob, nowMs: number): string 
   const end = typeof job.finishedAt === "number" && job.finishedAt > 0 ? job.finishedAt : null;
   const start = typeof job.startedAt === "number" && job.startedAt > 0 ? job.startedAt : null;
   const dur = end !== null && start !== null && end >= start ? formatDuration(end - start) : null;
-  return `${end !== null ? `${clock(end)} 结束` : "已结束"}${dur ? ` · 用时 ${dur}` : ""}`;
+  return `${end !== null ? `${clock(end)} 结束` : "已结束"}${dur ? `，用时 ${dur}` : ""}`;
 }
 
-/** `node · GPU 3`, or the waiting state when the daemon has not picked a card yet. */
+/** `node GPU 3`, or the waiting state when the daemon has not picked a card yet. */
 export function borrowPlacementText(job: Pick<PreemptionBorrowJob, "node" | "gpuIndex">): string {
   const gpu = typeof job.gpuIndex === "number" ? `GPU ${job.gpuIndex}` : "待分配 GPU";
-  return job.node ? `${job.node} · ${gpu}` : gpu;
+  return job.node ? `${job.node} ${gpu}` : gpu;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -598,7 +598,7 @@ export function borrowJobAsSlurmJob(job: PreemptionBorrowJob): SlurmJob {
   };
 }
 
-/** Physical placement line for the logs dialog (`node · GPU 3`). */
+/** Physical placement line for the logs dialog (`node GPU 3`). */
 export function borrowPlacement(job: Pick<PreemptionBorrowJob, "node" | "gpuIndex">): GpuPlacement[] {
   const g = job.gpuIndex;
   return typeof g === "number" && Number.isInteger(g) && g >= 0 ? [{ node: job.node, slurm: [], physical: [g], remapped: false }] : [];

@@ -18,12 +18,70 @@ export interface ZoneMeta {
   optional?: boolean;
 }
 
+/**
+ * Generic zone vocabulary. Physical locations (room names / numbers) are deployment data, never
+ * part of the public repo: a Hub injects them through `snapshot.zoneLabels` (see `zoneDisplayTier`).
+ */
 export const ZONES: ReadonlyArray<ZoneMeta> = [
-  { id: "zone-a", label: "Zone A", tier: "机房", title: "机房集群节点" },
-  { id: "zone-b", label: "Zone B", tier: "427", title: "427 房间节点" },
+  { id: "zone-a", label: "Zone A", tier: "", title: "Zone A 节点" },
+  { id: "zone-b", label: "Zone B", tier: "", title: "Zone B 节点" },
   { id: "zone-c", label: "Zone C", tier: "独立网", title: "独立隔离网络区域", optional: true },
   { id: "cloud", label: "云端", tier: "按量计费", title: "AutoDL / SCNet / MornAI 等云算力实例" },
 ];
+
+/** Deployment-specific zone names keyed by zone id (`snapshot.zoneLabels`). */
+export type ZoneLabels = Readonly<Record<string, string>>;
+
+/** Same cap as the Hub's `sanitize_zone_labels` (longer names are dropped there, cut here). */
+const ZONE_LABEL_MAX = 64;
+
+/** One configured zone name: control characters dropped, whitespace collapsed, trimmed, capped. */
+function cleanZoneText(v: unknown): string {
+  if (typeof v !== "string") return "";
+  return v.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, ZONE_LABEL_MAX).trim();
+}
+
+/** The static metadata of a zone id, or undefined for an id outside `ZONES`. */
+export function zoneMeta(zoneId: string): ZoneMeta | undefined {
+  return ZONES.find((m) => m.id === zoneId);
+}
+
+/**
+ * The suffix shown after a zone's generic label: the Hub-configured name (`zoneLabels[zoneId]`,
+ * trimmed) when there is one, else the built-in tier (`""` for Zone A / B in the public build).
+ */
+export function zoneDisplayTier(zoneId: ZoneId | string, zoneLabels?: ZoneLabels | null): string {
+  if (zoneLabels && typeof zoneLabels === "object" && Object.prototype.hasOwnProperty.call(zoneLabels, zoneId)) {
+    const custom = cleanZoneText(zoneLabels[zoneId]);
+    if (custom) return custom;
+  }
+  return zoneMeta(zoneId)?.tier ?? "";
+}
+
+/**
+ * Sanitised copy of a Hub's `zoneLabels` (own string entries with a non-empty name), or undefined
+ * when there is nothing usable — malformed payloads never reach the UI.
+ */
+export function normalizeZoneLabels(raw: unknown): ZoneLabels | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const id = k.trim();
+    const name = cleanZoneText(v);
+    if (id && name) out[id] = name;
+  }
+  return Object.keys(out).length ? Object.freeze(out) : undefined;
+}
+
+/**
+ * Stable identity of a `zoneLabels` payload (sorted JSON, `""` when empty). Every SSE frame parses
+ * a fresh object; memoise on this key so memoised filter chips do not re-render on each tick.
+ */
+export function zoneLabelsKey(raw: unknown): string {
+  const labels = normalizeZoneLabels(raw);
+  if (!labels) return "";
+  return JSON.stringify(Object.entries(labels).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
 
 const ZONE_IDS: ReadonlySet<string> = new Set(ZONES.map((z) => z.id));
 
@@ -51,9 +109,11 @@ export function partitionZone(partitions: ReadonlyArray<string>): ZoneId {
   return partitions.find(isZoneTag) ?? "zone-a";
 }
 
-export function zoneLabel(z: string): string {
-  const meta = ZONES.find((m) => m.id === z);
-  return meta ? `${meta.label} · ${meta.tier}` : z;
+/** "Zone C（独立网）", "Zone A" (no tier configured), "Zone B（<configured name>）"; unknown ids verbatim. */
+export function zoneLabel(z: string, zoneLabels?: ZoneLabels | null): string {
+  const base = zoneMeta(z)?.label ?? z;
+  const tier = zoneDisplayTier(z, zoneLabels);
+  return tier ? `${base}（${tier}）` : base;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

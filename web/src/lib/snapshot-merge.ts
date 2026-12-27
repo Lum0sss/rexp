@@ -3,18 +3,21 @@ import type { ClusterSummary, GpuMetric, MonitorSnapshot, NodeSnapshot } from ".
 /**
  * Snapshot merge for the shell (GET refreshes + SSE frames).
  *
- * 1. Never roll back in time: a slow GET or a stale SSE frame that lands after a fresher one is dropped.
+ * 1. Never roll back in time: a slow GET or a stale SSE frame that lands after a fresher one is
+ *    dropped, and so is a frame whose `ts` is not a finite number while the current one's is.
  * 2. Keep the last GPU readings across a transient empty poll. The hub stores whatever the GPU
  *    collector returned, so one empty nvidia-smi answer (`gpus: []`) without a channel error would
  *    blank every matrix to "等待 GPU 遥测数据接入…" until the next poll. A node keeps its previous
- *    non-empty `gpus` when the new frame has none, the node is not `noGpu`, and the GPU channel
- *    reports no explicit error. `gpuUpdatedAt` stays at the last real reading, so a collector that
- *    keeps answering empty turns into "GPU 读数过期" (node-state `GPU_STALE_MS`) instead of
- *    showing old numbers as current. The hub's `summary` is corrected by the same carried cards.
+ *    non-empty `gpus` when it is still `running`, the new frame has none, the node is not `noGpu`
+ *    and the GPU channel reports no explicit error (`reconnecting` is not an error). Nodes that
+ *    left the new frame stay gone. `gpuUpdatedAt` stays at the last real reading, so a collector
+ *    that keeps answering empty turns into "GPU 读数过期" (node-state `GPU_STALE_MS`) instead of
+ *    showing old numbers as current. The hub's `summary` (GPU counters and `onlineNodes`) is
+ *    corrected by the same carried cards, with the hub's own rules.
  */
 export function mergeSnapshot(prev: MonitorSnapshot | null, next: MonitorSnapshot): MonitorSnapshot {
   if (!prev) return next;
-  if (Number.isFinite(prev.ts) && Number.isFinite(next.ts) && next.ts < prev.ts) return prev;
+  if (Number.isFinite(prev.ts) && (!Number.isFinite(next.ts) || next.ts < prev.ts)) return prev;
   return carryGpuReadings(prev, next);
 }
 
@@ -24,6 +27,15 @@ export function gpuChannelFailed(node: Pick<NodeSnapshot, "channels">): boolean 
   return Boolean(ch && (ch.error || ch.state === "error" || ch.state === "nvml-error"));
 }
 
+/** The hub's `compute_summary` online rule: running, and any connected channel, GPU reading or CPU reading. */
+function countsOnline(n: Pick<NodeSnapshot, "status" | "channels" | "gpus" | "cpu">): boolean {
+  if (n.status !== "running") return false;
+  const connected = Object.values(n.channels ?? {}).some((ch) => ch?.state === "connected");
+  return connected || (n.gpus?.length ?? 0) > 0 || (n.cpu !== null && n.cpu !== undefined);
+}
+
+const finitePositive = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+
 export function carryGpuReadings(prev: MonitorSnapshot, next: MonitorSnapshot): MonitorSnapshot {
   const before = new Map<string, NodeSnapshot>();
   for (const n of prev.nodes ?? []) {
@@ -32,18 +44,32 @@ export function carryGpuReadings(prev: MonitorSnapshot, next: MonitorSnapshot): 
   if (before.size === 0 || !Array.isArray(next.nodes)) return next;
 
   const carried: GpuMetric[] = [];
+  let newlyOnline = 0;
   const nodes = next.nodes.map((n) => {
-    if (n.noGpu || (n.gpus?.length ?? 0) > 0 || gpuChannelFailed(n)) return n;
+    // A stopped / released instance has no GPUs to show; neither does a node that says why.
+    if (n.status !== "running" || n.noGpu || (n.gpus?.length ?? 0) > 0 || gpuChannelFailed(n)) return n;
     const old = before.get(n.id);
     if (!old) return n;
+    // First carry: the previous frame held the last real reading, so its `ts` (else that node's
+    // `updatedAt`) stands in for a missing / malformed `gpuUpdatedAt`. Later carries already have
+    // it set. Never the new frame's stamp: that would present old numbers as current.
+    const stamp = finitePositive(old.gpuUpdatedAt) ?? finitePositive(prev.ts) ?? finitePositive(old.updatedAt);
+    const out: NodeSnapshot = { ...n, gpus: old.gpus };
+    if (stamp !== null) out.gpuUpdatedAt = stamp;
+    else delete out.gpuUpdatedAt;
+    // The hub did not count this node online (no connected channel, no GPUs, no CPU reading);
+    // with the carried GPUs the same rule now does.
+    if (!countsOnline(n) && countsOnline(out)) newlyOnline += 1;
     carried.push(...old.gpus);
-    // First carry: the previous frame held the last real reading, so its `ts` stands in for a
-    // missing `gpuUpdatedAt`. Later carries already have it set.
-    const stamp = typeof old.gpuUpdatedAt === "number" && old.gpuUpdatedAt > 0 ? old.gpuUpdatedAt : prev.ts;
-    return { ...n, gpus: old.gpus, gpuUpdatedAt: stamp };
+    return out;
   });
   if (carried.length === 0) return next;
-  return { ...next, nodes, summary: next.summary ? addGpusToSummary(next.summary, carried) : next.summary };
+  let summary = next.summary ? addGpusToSummary(next.summary, carried) : next.summary;
+  if (summary && newlyOnline > 0 && typeof summary.onlineNodes === "number" && Number.isFinite(summary.onlineNodes)) {
+    const total = typeof summary.totalNodes === "number" && Number.isFinite(summary.totalNodes) ? summary.totalNodes : Infinity;
+    summary = { ...summary, onlineNodes: Math.min(total, summary.onlineNodes + newlyOnline) };
+  }
+  return { ...next, nodes, summary };
 }
 
 const finite = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);

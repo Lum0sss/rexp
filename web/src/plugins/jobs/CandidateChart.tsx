@@ -16,7 +16,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { CopyButton } from "../../components/ui/CopyButton";
-import { featureLabel, gibText, gpuTypeLabel, isPerTypeFeature, zoneLabel } from "../../lib/fleet";
+import { featureLabel, gibText, gpuTypeLabel, isPerTypeFeature, zoneLabel, type ZoneLabels } from "../../lib/fleet";
 import { formatMiB } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import {
@@ -43,6 +43,8 @@ interface CandidateChartProps {
   pick: PickerState;
   onChange: (next: PickerState) => void;
   loading: boolean;
+  /** Deployment zone names from the Hub (`snapshot.zoneLabels`). */
+  zoneLabels?: ZoneLabels;
 }
 
 const CELL_ORDER: Record<CandidateCell["state"], number> = { idle: 0, light: 1, busy: 2, rogue: 3, drained: 4 };
@@ -76,7 +78,7 @@ const STASH_ICON: Record<StashKind, React.ComponentType<{ className?: string }>>
  * count — rows reaching past it can start now, rows short of it would queue. Machines that fail a
  * hard condition drop into the stash below with the reason, one click to relax it.
  */
-export function CandidateChart({ result, pick, onChange, loading }: CandidateChartProps) {
+export function CandidateChart({ result, pick, onChange, loading, zoneLabels }: CandidateChartProps) {
   const need = effectiveGpuCount(pick);
   const rows = [...result.hits, ...result.waiting];
   const units = Math.max(MAX_PICK_GPUS, ...rows.map((r) => r.total), need);
@@ -144,8 +146,8 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
         <h3 className="text-[13px] font-semibold text-ink">
           候选机器
           <span className="ml-2 text-[11.5px] font-normal text-ink-3">
-            <span className={cn("tabular-nums", result.hits.length ? "text-ok" : "text-ink-3")}>{result.hits.length}</span> 台立即可用 ·{" "}
-            <span className="tabular-nums">{result.waiting.length}</span> 台需排队 · <span className="tabular-nums">{result.stash.length}</span> 台不满足
+            <span className={cn("tabular-nums", result.hits.length ? "text-ok" : "text-ink-3")}>{result.hits.length}</span> 台立即可用，
+            <span className="tabular-nums">{result.waiting.length}</span> 台需排队，<span className="tabular-nums">{result.stash.length}</span> 台不满足
           </span>
         </h3>
         <CellLegend />
@@ -153,7 +155,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
 
       {/* Axis: one tick per GPU; click a tick to set the count (the number's natural position). */}
       <div className="grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] lg:grid-cols-[18rem_minmax(0,1fr)_4.75rem_3.75rem] sm:gap-x-3">
-        <span className="hidden text-[10.5px] text-ink-4 sm:block sm:self-end">机器 · 分区</span>
+        <span className="hidden text-[10.5px] text-ink-4 sm:block sm:self-end">机器 / 分区</span>
         <div className="relative h-9" aria-label="需求卡数轴">
           <div className="absolute inset-x-0 bottom-0 flex">
             {Array.from({ length: units + 1 }, (_, i) => {
@@ -191,7 +193,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
             className="pointer-events-none absolute top-0 inline-flex h-[18px] items-center whitespace-nowrap rounded-md bg-ink px-1.5 text-[10.5px] font-medium text-canvas transition-[left,transform] duration-200"
             style={{ left: `${needPct}%`, transform: `translateX(-${needPct}%)` }}
           >
-            {need === 0 ? "仅 CPU · 不占 GPU" : `需 ${need} 张${pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}`}
+            {need === 0 ? "仅 CPU，不占 GPU" : `需 ${need} 张${pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : ""}`}
           </span>
         </div>
         <span className="hidden text-right text-[10.5px] text-ink-4 sm:block sm:self-end">立即可用</span>
@@ -218,12 +220,13 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               onExclude={excludeNode}
               onChooseType={chooseType}
               tagsText={tagsText}
+              zoneLabels={zoneLabels}
             />
           ))}
           {result.waiting.length > 0 && (
             <li className="flex items-center gap-2 bg-surface-2/60 px-1 py-1.5 text-[11px] text-ink-3">
               <Hourglass className="size-3 shrink-0 text-ink-4" />
-              以下机器满足条件，但当前{minMiB > 0 ? `实时剩余显存 ≥ ${gibText(minMiB / 1024)} GiB 的` : "空闲"}卡不足 {need} 张 · 提交后会排队等待
+              以下机器满足条件，但当前{minMiB > 0 ? `实时剩余显存 ≥ ${gibText(minMiB / 1024)} GiB 的` : "空闲"}卡不足 {need} 张，提交后会排队等待
             </li>
           )}
           {result.waiting.map((c) => (
@@ -238,6 +241,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               onExclude={excludeNode}
               onChooseType={chooseType}
               tagsText={tagsText}
+              zoneLabels={zoneLabels}
             />
           ))}
         </ul>
@@ -249,7 +253,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
           <div className="mb-2 flex items-center gap-2 text-[11.5px] text-ink-3">
             <span className="font-medium text-ink-2">已排除 / 不满足</span>
             <span className="tabular-nums">{result.stash.length} 台</span>
-            <span className="hidden text-ink-4 sm:inline">· 点击「放宽」去掉挡住它的那一个条件</span>
+            <span className="hidden text-ink-4 sm:inline">点击「放宽」去掉挡住它的那一个条件</span>
           </div>
           <ul className="flex flex-wrap gap-1.5">
             {result.stash.map((c) => {
@@ -302,7 +306,7 @@ export function CandidateChart({ result, pick, onChange, loading }: CandidateCha
               ))}
             </>
           ) : (
-            <span className="text-ink-3">sbatch（无 GPU、无约束 · 仅 CPU）</span>
+            <span className="text-ink-3">sbatch（无 GPU、无约束，仅 CPU）</span>
           )}
         </code>
         {flagText && <CopyButton value={flagText} label="复制" />}
@@ -332,6 +336,7 @@ function CandidateRow({
   onExclude,
   onChooseType,
   tagsText,
+  zoneLabels,
 }: {
   c: Candidate;
   need: number;
@@ -344,6 +349,7 @@ function CandidateRow({
   onChooseType: (t: string) => void;
   /** Requested per-card tags ("FP4 + 32G 显存") for the heterogeneous-host hint. */
   tagsText: string;
+  zoneLabels?: ZoneLabels;
 }) {
   const cells = [...c.cells].sort((a, b) => CELL_ORDER[a.state] - CELL_ORDER[b.state] || a.physical - b.physical);
   // "将分配" preview: idle cards first, then light-occupied ones (CELL_ORDER), enough free VRAM when filtered.
@@ -357,7 +363,7 @@ function CandidateRow({
   const rogueShort = Math.min(c.rogue, gap);
   const types = Object.entries(c.gpuTypes)
     .map(([t, n]) => `${n}× ${gpuTypeLabel(t)}`)
-    .join(" · ");
+    .join(" + ");
   const readoutTitle =
     belowVram > 0
       ? `${c.available} 张可调度且实时剩余显存 ≥ ${minText} GiB；另有 ${belowVram} 张可调度但剩余不足`
@@ -365,7 +371,7 @@ function CandidateRow({
         ? `Slurm 认为 ${c.slurmAvailable} 张未分配，其中 ${rogueShort} 张被野进程占用`
         : gap > 0
           ? `Slurm 认为 ${c.slurmAvailable} 张未分配，遥测显示其中 ${gap} 张正在使用`
-          : `${c.available} 张可调度（空闲${c.light ? ` / ${c.light} 张轻占用` : ""}）/ 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}${c.telemetry ? "" : " · 无逐卡遥测，按 Slurm 计数"}`;
+          : `${c.available} 张可调度（空闲${c.light ? ` / ${c.light} 张轻占用` : ""}）/ 共 ${c.total} 张${c.masked ? `（另有 ${c.masked} 张故障屏蔽）` : ""}${c.telemetry ? "" : "；无逐卡遥测，按 Slurm 计数"}`;
 
   return (
     <li
@@ -388,10 +394,10 @@ function CandidateRow({
           </span>
           {c.pinned && <Pin className="size-3 shrink-0 text-accent" aria-label="已固定" />}
         </div>
-        <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types} · ${c.partitions.join(", ")}`}>
-          {zoneLabel(c.zone)} · {types || "无 GPU"}
-          {!c.telemetry && c.total > 0 && " · 按 Slurm 计数"}
-          {minMiB > 0 && c.maxFreeMiB !== null && ` · 单卡最多剩 ${formatMiB(c.maxFreeMiB)} GiB`}
+        <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types || "无 GPU"} / 分区 ${c.partitions.join(", ")}`}>
+          {zoneLabel(c.zone, zoneLabels)} / {types || "无 GPU"}
+          {!c.telemetry && c.total > 0 && "，按 Slurm 计数"}
+          {minMiB > 0 && c.maxFreeMiB !== null && `，单卡最多剩 ${formatMiB(c.maxFreeMiB)} GiB`}
         </div>
         {c.typeHint && c.typeHint.length > 0 && (
           <div
@@ -423,9 +429,9 @@ function CandidateRow({
               data-free-mib={cell.freeMiB ?? undefined}
               title={
                 cell.synthetic
-                  ? `${gpuTypeLabel(cell.type)} · ${cell.note}`
-                  : `物理 #${cell.physical}${cell.slurm !== null ? ` · Slurm #${cell.slurm}` : ""} · ${gpuTypeLabel(cell.type)} · ${cell.note}${
-                      cell.freeMiB !== null && cell.state !== "light" ? ` · 剩 ${formatMiB(cell.freeMiB)} GiB` : ""
+                  ? `${gpuTypeLabel(cell.type)}：${cell.note}`
+                  : `物理 #${cell.physical}${cell.slurm !== null ? ` / Slurm #${cell.slurm}` : ""} ${gpuTypeLabel(cell.type)}：${cell.note}${
+                      cell.freeMiB !== null && cell.state !== "light" ? `，剩 ${formatMiB(cell.freeMiB)} GiB` : ""
                     }${minMiB > 0 && (cell.state === "idle" || cell.state === "light") && !cellQualifies(cell, minMiB) ? `（不足 ${minText} GiB，不计入）` : ""}`
               }
               className={cn(

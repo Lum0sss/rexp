@@ -180,6 +180,15 @@ test("zoneStorageLabel: the Hub label unless it is just the id", () => {
   assert.equal(zoneStorageLabel({ zone: "lab-x", label: "lab-x" }), "lab-x");
 });
 
+test("zoneStorageLabel: a deployment zone name (snapshot.zoneLabels) follows the generic label", () => {
+  const labels = { "zone-b": "Lab 2", "lab-x": "Annex" };
+  assert.equal(zoneStorageLabel({ zone: "zone-b", label: "zone-b" }, labels), "Zone B（Lab 2）");
+  assert.equal(zoneStorageLabel({ zone: "lab-x", label: "lab-x" }, labels), "lab-x（Annex）");
+  assert.equal(zoneStorageLabel({ zone: "zone-a", label: "Zone A 主力" }, { "zone-a": "Hall" }), "Zone A 主力", "the Hub's own label wins");
+  assert.equal(zoneStorageLabel({ zone: "zone-c", label: "zone-c" }, labels), "Zone C", "built-in tiers are not appended here");
+  assert.equal(zoneStorageLabel({ zone: "zone-b", label: "zone-b" }, undefined), "Zone B");
+});
+
 test("zoneStorageForNode: the Hub's node list first, then zone id / zone-* tag, never a guess", () => {
   const r = normalizeZoneStorage(HUB);
   assert.equal(zoneStorageForNode(r, { id: "node-flagship" })?.zone, "zone-a", "listed node");

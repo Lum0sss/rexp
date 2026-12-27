@@ -9,6 +9,13 @@ import type {
   CloudProviderStatus,
   CloudSshInfo,
   CloudWallet,
+  ColabCancelResult,
+  ColabJob,
+  ColabLiveSession,
+  ColabSessionsResponse,
+  ColabStartSessionPayload,
+  ColabStatus,
+  ColabSubmitPayload,
   CreatedApiKey,
   FutureProviderBlueprint,
   GpuActionDetails,
@@ -33,6 +40,8 @@ import type {
   SubmitBorrowResult,
   SubmitJobDetails,
   SubmitJobPayload,
+  ZoneStorageConfigPayload,
+  ZoneStorageEntry,
   ZoneStorageResponse,
 } from "../types";
 import {
@@ -42,9 +51,17 @@ import {
   normalizeReclaim,
   normalizeSubmitBorrow,
 } from "../plugins/jobs/preemption-model";
+import {
+  normalizeColabJob,
+  normalizeColabJobs,
+  normalizeColabSessions,
+  normalizeColabStatus,
+  normalizeLiveSession,
+} from "../plugins/cloud/colab-model";
 import { emptyZoneStorage, normalizeZoneStorage } from "./zone-storage-model";
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, "") ?? "";
+// `?.`: Vite defines `import.meta.env`; plain Node (web/test unit tests) does not.
+const API_BASE = (import.meta.env?.VITE_API_BASE as string | undefined)?.replace(/\/+$/, "") ?? "";
 
 /** Error carrying the HTTP status and the Hub's machine-readable code (`errorDetail.code`). */
 export class ApiError extends Error {
@@ -87,7 +104,7 @@ export function sanitizeErrorBody(text: string, status: number): string {
   const heading = pick(/<title[^>]*>([\s\S]*?)<\/title>/i) || pick(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const hint = GATEWAY_HINT[status];
   const base = heading ? clip(heading, 80) : `HTTP ${status}`;
-  return hint && !base.includes(hint) ? `${base} · ${hint}` : base;
+  return hint && !base.includes(hint) ? `${base} — ${hint}` : base;
 }
 
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -226,13 +243,22 @@ export const api = {
       })
     ),
 
+  // ── Google Colab (`/api/plugins/colab/*`, see the named exports below) ─────
+  getColabStatus: fetchColabStatus,
+  getColabSessions: fetchColabSessions,
+  getColabJobs: fetchColabJobs,
+  startColabSession,
+  stopColabSession,
+  submitColabJob,
+  cancelColabJob,
+
   // ── AI integration (Streamable HTTP MCP at /mcp) ──────────────────────────
   /** MCP endpoint, tool permission tiers and ready-to-paste client snippets for this Hub's origin. */
   getAiConfig: () => apiJson<AiConfig>("/api/ai/config"),
   /** Live, sanitised `rexp-cluster` SKILL.md rendered from the current Slurm capabilities. */
   getAiSkill: () => apiJson<AiSkill>("/api/ai/skill?format=json"),
 
-  // ── Personal API keys (MCP / CLI `Authorization: Bearer rexp_…`) ──────────
+  // ── Personal API keys (MCP / REST API `Authorization: Bearer rexp_…`) ─────
   listApiKeys,
   createApiKey,
   revokeApiKey,
@@ -240,6 +266,14 @@ export const api = {
   // ── Zone shared folders (`/api/plugins/zones/storage`, viewer+) ───────────
   /** Mount health + 1-level listing per Zone; `null` on a Hub without the zones module. */
   getZoneStorage: fetchZoneStorage,
+  /** One folder of a Zone (`?zone=&subpath=`), read-only. */
+  browseZoneStorage,
+  /** Admin: write a Zone's mount path / probe node / note and re-probe. */
+  updateZoneStorage: updateZoneStorageConfig,
+  /** Admin: drop a Zone's config override (back to the Hub defaults). */
+  resetZoneStorage: resetZoneStorageConfig,
+  /** viewer+: clear the Hub probe cache of one Zone (or `all`) and re-probe. */
+  refreshZoneStorageProbe,
 
   // ── Nodes admin ───────────────────────────────────────────────────────────
   getStaticHosts: () =>
@@ -293,41 +327,199 @@ export async function fetchZoneStorage(zone?: string, refresh = false): Promise<
   }
 }
 
+const ZONE_STORAGE = "/api/plugins/zones/storage";
+
+/** The single Zone of a `?zone=` / refresh answer, or a typed failure. */
+function singleZone(res: ZoneStorageResponse, zone: string): ZoneStorageEntry {
+  const entry = res.zone ?? res.zones.find((z) => z.zone === zone) ?? null;
+  if (!entry) throw new ApiError(`Hub 没有返回 Zone ${zone}`, 200, "NO_ZONE");
+  return entry;
+}
+
+/**
+ * `GET /api/plugins/zones/storage?zone=<id>[&subpath=<rel>][&refresh=1]` (viewer+): one folder of a
+ * Zone, read-only. `subpath` is relative to the mount (no leading `/`, no `..`, no dot segments);
+ * failures keep the Hub code (`INVALID_SUBPATH` 400, `ZONE_NOT_FOUND` 404). A missing folder is a
+ * normal answer with `health: "error"` and the reason in `error`.
+ */
+export async function browseZoneStorage(zone: string, subpath = "", opts: { refresh?: boolean } = {}): Promise<ZoneStorageEntry> {
+  const qs = new URLSearchParams({ zone });
+  const sub = subpath.replace(/^\/+|\/+$/g, "");
+  if (sub) qs.set("subpath", sub);
+  if (opts.refresh) qs.set("refresh", "1");
+  return singleZone(normalizeZoneStorage(await apiJson<unknown>(`${ZONE_STORAGE}?${qs.toString()}`)), zone);
+}
+
+/**
+ * `PUT /api/plugins/zones/storage/:zone` (admin): store the Zone's mount path, probe node
+ * (`null` = automatic) and note, then re-probe. Answers the fresh root listing and whether the Hub
+ * could also write its config file (`persisted: false` = in effect until the Hub restarts).
+ */
+export async function updateZoneStorageConfig(
+  zone: string,
+  payload: ZoneStorageConfigPayload
+): Promise<{ zone: ZoneStorageEntry; persisted: boolean }> {
+  const body: ZoneStorageConfigPayload = { mountPath: payload.mountPath, probeNode: payload.probeNode ?? null, note: payload.note ?? "" };
+  const raw = await apiJson<{ ok?: boolean; zone?: unknown; persisted?: unknown }>(`${ZONE_STORAGE}/${enc(zone)}`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+  assertOk(raw, "保存共享存储配置失败");
+  return { zone: singleZone(normalizeZoneStorage({ zone: raw.zone }), zone), persisted: raw.persisted !== false };
+}
+
+/** `DELETE /api/plugins/zones/storage/:zone` (admin): remove the override; the Zone falls back to the defaults. */
+export async function resetZoneStorageConfig(zone: string): Promise<{ zone: string; persisted: boolean }> {
+  const raw = await apiJson<{ ok?: boolean; zone?: unknown; persisted?: unknown }>(`${ZONE_STORAGE}/${enc(zone)}`, { method: "DELETE" });
+  assertOk(raw, "恢复默认配置失败");
+  return { zone: typeof raw.zone === "string" && raw.zone ? raw.zone : zone, persisted: raw.persisted !== false };
+}
+
+/** `POST /api/plugins/zones/storage/:zone/refresh` (viewer+; `"all"` = every Zone): bypass the probe cache. */
+export async function refreshZoneStorageProbe(zone: string): Promise<ZoneStorageResponse> {
+  const raw = await apiJson<unknown>(`${ZONE_STORAGE}/${enc(zone)}/refresh`, post());
+  assertOk(raw, "重新探测失败");
+  return normalizeZoneStorage(raw);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Personal API keys (`/api/plugins/account-bindings/api-keys`, any signed-in user, own keys only).
-// MCP clients and the CLI authenticate with `Authorization: Bearer rexp_…`.
+// Google Colab (`/api/plugins/colab/*`, rexp/hub/plugins/modules/colab.py). Reads are open to any
+// caller; start / stop / submit / cancel need a writer (403 `FORBIDDEN` for a viewer). Stop and
+// cancel always send `confirm: true` (the Hub answers 400 `CONFIRMATION_REQUIRED` otherwise).
+// Error codes arrive on `ApiError.code`: `COLAB_UNAVAILABLE` (503), `CCU_GUARD_REJECTED` (409),
+// `CONCURRENCY_LIMIT_EXCEEDED` (409 / 429), `SESSION_BUSY` (409), `NOT_FOUND`, `INVALID_REQUEST`,
+// `COLAB_CLI_ERROR` (502). Every answer goes through plugins/cloud/colab-model.ts normalisers.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const COLAB = "/api/plugins/colab";
+
+/**
+ * `GET /status[?includeUsage=true]`. Resolves `null` when the Hub has no colab module mounted
+ * (older Hub / module disabled: 404 / 405 / 501). A disabled provider is a normal 200 with
+ * `enabled: false`: never call `/sessions` / `/jobs` then (the job routes answer 503).
+ * `includeUsage` runs `colab usage` on the Hub, so poll it sparingly.
+ */
+export async function fetchColabStatus(opts: { includeUsage?: boolean } = {}): Promise<ColabStatus | null> {
+  try {
+    return normalizeColabStatus(await apiJson<unknown>(`${COLAB}/status${opts.includeUsage ? "?includeUsage=true" : ""}`));
+  } catch (err) {
+    if (err instanceof ApiError && PREEMPTION_ABSENT.has(err.status)) return null;
+    throw err;
+  }
+}
+
+/** `GET /sessions` — live CLI runtimes (`sessions`) plus the scheduler's `pooledSessions` (stopped included). */
+export async function fetchColabSessions(): Promise<ColabSessionsResponse> {
+  return normalizeColabSessions(await apiJson<unknown>(`${COLAB}/sessions`));
+}
+
+/** `GET /jobs?limit=` (1..500, newest first). */
+export async function fetchColabJobs(opts: { limit?: number } = {}): Promise<ColabJob[]> {
+  const limit = Math.max(1, Math.min(500, Math.round(Number.isFinite(opts.limit) ? (opts.limit as number) : 50)));
+  return normalizeColabJobs(await apiJson<unknown>(`${COLAB}/jobs?limit=${limit}`));
+}
+
+/** `POST /sessions` (writer) — `colab new` under the CCU guard and the per-account runtime cap. */
+export async function startColabSession(payload: ColabStartSessionPayload): Promise<ColabLiveSession> {
+  const raw = await apiJson<unknown>(`${COLAB}/sessions`, post(payload));
+  assertOk(raw, "启动 Colab 会话失败");
+  const session = normalizeLiveSession(raw);
+  if (!session) throw new ApiError("Hub 没有返回会话名", 200, "NO_SESSION");
+  return session;
+}
+
+/** `POST /sessions/{name}/stop` (admin or the session's creator; refused while `busy`). */
+export async function stopColabSession(
+  name: string,
+  opts: { account?: string | null } = {}
+): Promise<{ name: string; account: string; status: string }> {
+  const raw = await apiJson<{ ok?: boolean; name?: unknown; account?: unknown; status?: unknown }>(
+    `${COLAB}/sessions/${enc(name)}/stop`,
+    post({ confirm: true, ...(opts.account ? { account: opts.account } : {}) })
+  );
+  assertOk(raw, "停止 Colab 会话失败");
+  const text = (v: unknown, d: string) => (typeof v === "string" && v ? v : d);
+  return { name: text(raw.name, name), account: text(raw.account, opts.account ?? ""), status: text(raw.status, "stopped") };
+}
+
+/** `POST /jobs/submit` (writer) — the answer is the queued (or already running) job. */
+export async function submitColabJob(payload: ColabSubmitPayload): Promise<ColabJob> {
+  const raw = await apiJson<{ ok?: boolean; job?: unknown }>(`${COLAB}/jobs/submit`, post(payload));
+  assertOk(raw, "提交 Colab 任务失败");
+  const job = normalizeColabJob(raw.job);
+  if (!job) throw new ApiError("Hub 没有返回任务", 200, "NO_JOB");
+  return job;
+}
+
+/** `POST /jobs/{id}/cancel` (writer). `stopSession` also stops the pooled runtime the job ran on. */
+export async function cancelColabJob(jobId: string, opts: { stopSession?: boolean } = {}): Promise<ColabCancelResult> {
+  const raw = await apiJson<{ ok?: boolean; alreadyTerminal?: unknown; job?: unknown }>(
+    `${COLAB}/jobs/${enc(jobId)}/cancel`,
+    post({ confirm: true, ...(opts.stopSession ? { stopSession: true } : {}) })
+  );
+  assertOk(raw, "取消 Colab 任务失败");
+  return { alreadyTerminal: raw.alreadyTerminal === true, job: normalizeColabJob(raw.job) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Personal API keys (`/api/plugins/account-bindings/api-keys`, any signed-in user, own keys only;
+// `?all=1` lists everyone's for an admin). MCP clients and REST API callers authenticate with
+// `Authorization: Bearer rexp_…` (the CLI login uses session tokens, not these keys).
 // ─────────────────────────────────────────────────────────────────────────────
 
 const API_KEYS = "/api/plugins/account-bindings/api-keys";
 
-function normalizeApiKey(raw: unknown): ApiKeyInfo | null {
-  if (!raw || typeof raw !== "object") return null;
+/** Same bounds as the Hub's `expiresInDays` validation (integer days). */
+export const API_KEY_EXPIRY_MAX_DAYS = 365;
+
+/**
+ * One key's metadata from any Hub version, or null without an id. Missing fields get safe
+ * defaults; an absent / empty role is `viewer` (fail-closed: never shown as more powerful than it
+ * is). Never carries the plaintext even if a buggy Hub echoed it.
+ */
+export function normalizeApiKey(raw: unknown): ApiKeyInfo | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const text = (v: unknown) => (typeof v === "string" ? v : "");
   const id = text(r.id).trim();
   if (!id) return null;
+  const subject = text(r.authSubject).trim();
   return {
     id,
     name: text(r.name).trim() || id,
     keyPrefix: text(r.keyPrefix),
-    role: text(r.role) || "writer",
+    role: text(r.role).trim().toLowerCase() || "viewer",
     createdAt: text(r.createdAt),
     lastUsedAt: text(r.lastUsedAt) || null,
     revokedAt: text(r.revokedAt) || null,
+    expiresAt: text(r.expiresAt) || null,
+    ...(subject ? { authSubject: subject } : {}),
   };
 }
 
-/** `GET` — the caller's own keys, newest first; revoked ones included (`revokedAt` set). */
-export async function listApiKeys(): Promise<ApiKeyInfo[]> {
-  const raw = await apiJson<{ ok?: boolean; apiKeys?: unknown }>(API_KEYS);
+/**
+ * `GET [?all=1]` — the caller's own keys (or, `all` for an admin, every user's keys with their
+ * `authSubject`), newest first; revoked ones included (`revokedAt` set).
+ */
+export async function listApiKeys(opts: { all?: boolean } = {}): Promise<ApiKeyInfo[]> {
+  const raw = await apiJson<{ ok?: boolean; apiKeys?: unknown }>(opts.all ? `${API_KEYS}?all=1` : API_KEYS);
   assertOk(raw, "API Key 列表读取失败");
   if (!Array.isArray(raw.apiKeys)) return [];
   return raw.apiKeys.map(normalizeApiKey).filter((k): k is ApiKeyInfo => k !== null);
 }
 
-/** `POST { name }` — the answer is the only time the plaintext `apiKey` is ever returned. */
-export async function createApiKey(name: string): Promise<CreatedApiKey> {
-  const raw = await apiJson<{ ok?: boolean; apiKey?: unknown }>(API_KEYS, post({ name }));
+/**
+ * `POST { name[, expiresInDays] }` — the answer is the only time the plaintext `apiKey` is ever
+ * returned. `expiresInDays` null / absent = never expires (the field is then not sent, so older
+ * Hubs accept the request; they also ignore it — check `expiresAt` on the answer).
+ */
+export async function createApiKey(name: string, opts: { expiresInDays?: number | null } = {}): Promise<CreatedApiKey> {
+  const days = opts.expiresInDays;
+  if (days !== null && days !== undefined && !(Number.isInteger(days) && days >= 1 && days <= API_KEY_EXPIRY_MAX_DAYS)) {
+    throw new ApiError(`有效期必须是 1–${API_KEY_EXPIRY_MAX_DAYS} 天的整数`, 0, "INVALID_EXPIRES");
+  }
+  const body = typeof days === "number" ? { name, expiresInDays: days } : { name };
+  const raw = await apiJson<{ ok?: boolean; apiKey?: unknown }>(API_KEYS, post(body));
   assertOk(raw, "API Key 生成失败");
   const info = normalizeApiKey(raw.apiKey);
   const secret = info ? (raw.apiKey as { apiKey?: unknown }).apiKey : undefined;

@@ -1,12 +1,18 @@
-"""Module 9: Authelia / Forward-Auth Per-Node Account Bindings & Legacy Account Linking.
+"""Module 9: Authelia / Forward-Auth Per-Node Account Bindings, Legacy Linking & Personal API Keys.
 
-Reuses the existing `user_node_bindings` table in `HubStore` (`hub.db`) and exposes:
+Reuses the existing `user_node_bindings` and `user_api_keys` tables in `HubStore` (`hub.db`) and exposes:
 - `GET /api/plugins/auth/bindings/me` (`viewer+`): caller's bound node accounts + linked legacy account
 - `GET /api/plugins/auth/bindings` (`admin` only): all users' per-node bindings
 - `PUT /api/plugins/auth/bindings` (`admin` only): upsert `(username, nodeId, serverUsername, uid?, linkedLegacyUser?)`
 - `DELETE /api/plugins/auth/bindings` (`admin` only): delete a per-node binding
 - `POST /api/plugins/auth/link-legacy` (`viewer+`): safely link an existing legacy local Hub account to the
-  current external (`forward-auth`) identity with PBKDF2 password verification and privilege-escalation guardrails.
+  current external (`forward-auth`) identity with PBKDF2 password verification and privilege-escalation guardrails
+- `GET /api/plugins/account-bindings/api-keys[?all=1]` (`viewer+`; `?all=1` requires `admin`): list personal API key
+  metadata scoped to the active auth provider
+- `POST /api/plugins/account-bindings/api-keys` (`viewer+`; requires authenticated non-`none`, non-`api-key` session):
+  mint a personal API key (`rexp_...`) with optional `expiresInDays` (1..365)
+- `DELETE /api/plugins/account-bindings/api-keys/:key_id` (`viewer+` owner or `admin`; blocked for `api-key` callers):
+  revoke a personal API key
 """
 from __future__ import annotations
 
@@ -15,6 +21,7 @@ from typing import Any, Mapping
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.store import (
     AccountBindingError,
+    validate_api_key_name,
     validate_auth_provider,
     validate_hub_username,
     validate_node_id,
@@ -34,6 +41,13 @@ def _require_admin(req: Mapping[str, Any]) -> Any:
     if getattr(user, "role", None) != "admin":
         raise RouteError(403, "Admin role required", code="FORBIDDEN")
     return user
+
+
+def _require_hub_store(ctx: Any) -> Any:
+    hub_store = ctx.get_hub_store()
+    if hub_store is None:
+        raise RouteError(503, "Hub store is unavailable", code="SERVICE_UNAVAILABLE")
+    return hub_store
 
 
 def _extract_field(
@@ -112,7 +126,7 @@ class AccountBindingsModulePlugin:
     def register_routes(self, router: Any, ctx: Any) -> None:
         def get_my_bindings(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_authenticated(req)
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             username = str(getattr(user, "user_id", "") or "").strip()
             if not username:
                 raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
@@ -151,7 +165,7 @@ class AccountBindingsModulePlugin:
 
         def list_all_bindings(req: dict[str, Any]) -> dict[str, Any]:
             _require_admin(req)
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             query = req.get("query") or {}
 
             user_filter: str | None = None
@@ -215,7 +229,7 @@ class AccountBindingsModulePlugin:
 
         def upsert_binding(req: dict[str, Any]) -> dict[str, Any]:
             actor = _require_admin(req)
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             body = req.get("body")
             if not isinstance(body, Mapping):
                 raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
@@ -292,7 +306,7 @@ class AccountBindingsModulePlugin:
 
         def delete_binding(req: dict[str, Any]) -> dict[str, Any]:
             actor = _require_admin(req)
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             body = req.get("body") if isinstance(req.get("body"), Mapping) else {}
             query = req.get("query") if isinstance(req.get("query"), Mapping) else {}
 
@@ -389,7 +403,7 @@ class AccountBindingsModulePlugin:
             if not isinstance(raw_password, str) or not raw_password:
                 raise RouteError(400, "password is required", code="INVALID_CREDENTIALS")
 
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             is_admin = getattr(user, "role", None) == "admin"
             try:
                 result = hub_store.link_legacy_account(
@@ -429,73 +443,94 @@ class AccountBindingsModulePlugin:
 
         def list_api_keys(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_authenticated(req)
-            auth_subject = str(getattr(user, "user_id", "") or "").strip()
+            auth_subject = str(getattr(user, "user_id", None) or getattr(user, "id", "") or "").strip()
             if not auth_subject:
                 raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
-            hub_store = ctx.get_hub_store()
-            return {"ok": True, "apiKeys": hub_store.list_api_keys(auth_subject=auth_subject)}
+            hub_store = _require_hub_store(ctx)
+            query = req.get("query") or {}
+            raw_all = str(query.get("all") or "").strip().lower()
+            want_all = raw_all in ("1", "true", "yes", "on")
+            active_provider = str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower() or None
+            if want_all:
+                if getattr(user, "role", None) != "admin":
+                    raise RouteError(403, "Admin role required", code="FORBIDDEN")
+                keys = hub_store.list_api_keys(auth_subject=None, auth_provider=active_provider)
+            else:
+                keys = hub_store.list_api_keys(auth_subject=auth_subject, auth_provider=active_provider)
+            return {"ok": True, "apiKeys": keys}
 
         def create_api_key(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_authenticated(req)
-            auth_subject = str(getattr(user, "user_id", "") or "").strip()
+            auth_subject = str(getattr(user, "user_id", None) or getattr(user, "id", "") or "").strip()
             if not auth_subject:
                 raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
-            auth_provider = str(getattr(user, "strategy", "forward-auth") or "forward-auth").strip().lower()
+            auth_provider = str(getattr(user, "strategy", "none") or "none").strip().lower()
             if auth_provider == "api-key":
                 raise RouteError(403, "API keys cannot mint new API keys", code="FORBIDDEN")
+            if auth_provider == "none" or not getattr(user, "authenticated", False):
+                raise RouteError(
+                    400,
+                    "API keys require forward-auth or an authenticated session",
+                    code="AUTH_REQUIRED_FOR_API_KEY",
+                )
             body = req.get("body")
             if not isinstance(body, Mapping):
                 raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
             raw_name = body.get("name")
-            if not isinstance(raw_name, str):
-                raise RouteError(400, "name must be a string", code="INVALID_NAME")
-            name = raw_name.strip()
-            if not name or len(name) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-                raise RouteError(400, "name must be 1..64 printable characters", code="INVALID_NAME")
+            try:
+                name = validate_api_key_name(raw_name)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_NAME") from exc
+            has_expires, raw_expires = _extract_field(body, "expiresInDays", "expires_in_days")
+            expires_in_days: int | None = None
+            if has_expires and raw_expires is not None:
+                if type(raw_expires) is not int or raw_expires < 1 or raw_expires > 365:
+                    raise RouteError(
+                        400,
+                        "expiresInDays must be an integer between 1 and 365",
+                        code="INVALID_EXPIRES",
+                    )
+                expires_in_days = raw_expires
             raw_role = str(getattr(user, "role", "viewer") or "viewer").strip().lower()
             role = raw_role if raw_role in ("viewer", "writer", "admin") else "viewer"
-            hub_store = ctx.get_hub_store()
+            hub_store = _require_hub_store(ctx)
             try:
                 created = hub_store.create_api_key(
                     auth_subject=auth_subject,
                     auth_provider=auth_provider,
                     name=name,
                     role=role,
+                    expires_in_days=expires_in_days,
+                    audit_actor=auth_subject,
                 )
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_API_KEY") from exc
-            hub_store.record_audit(
-                actor=auth_subject,
-                role=role,
-                action="auth.api_key.create",
-                detail={
-                    "keyId": created["id"],
-                    "name": created["name"],
-                    "keyPrefix": created["keyPrefix"],
-                    "role": created["role"],
-                },
-            )
             return {"ok": True, "apiKey": created}
 
         def revoke_api_key(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_authenticated(req)
-            auth_subject = str(getattr(user, "user_id", "") or "").strip()
+            strategy = str(getattr(user, "strategy", "none") or "none").strip().lower()
+            if strategy == "api-key":
+                raise RouteError(403, "API keys cannot revoke API keys", code="FORBIDDEN")
+            auth_subject = str(getattr(user, "user_id", None) or getattr(user, "id", "") or "").strip()
             if not auth_subject:
                 raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
             key_id = str((req.get("params") or {}).get("key_id") or "").strip()
             if not key_id:
                 raise RouteError(400, "key_id is required", code="INVALID_KEY_ID")
             is_admin = getattr(user, "role", None) == "admin"
-            hub_store = ctx.get_hub_store()
-            revoked = hub_store.revoke_api_key(key_id, auth_subject=auth_subject, is_admin=is_admin)
+            active_provider = str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower() or None
+            hub_store = _require_hub_store(ctx)
+            revoked = hub_store.revoke_api_key(
+                key_id,
+                auth_subject=auth_subject,
+                is_admin=is_admin,
+                auth_provider=active_provider,
+                audit_actor=auth_subject,
+                audit_role=str(getattr(user, "role", "viewer") or "viewer"),
+            )
             if not revoked:
                 raise RouteError(404, "API key not found or not authorized", code="NOT_FOUND")
-            hub_store.record_audit(
-                actor=auth_subject,
-                role=str(getattr(user, "role", "viewer") or "viewer"),
-                action="auth.api_key.revoke",
-                detail={"keyId": key_id, "isAdmin": is_admin},
-            )
             return {"ok": True, "revoked": True}
 
         router.get("/api/plugins/auth/bindings/me", get_my_bindings)

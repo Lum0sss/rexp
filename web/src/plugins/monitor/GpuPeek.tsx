@@ -150,14 +150,14 @@ export function GpuPeek({
               <div className="min-w-0 flex-1">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="truncate text-[12.5px] font-semibold text-ink">
-                    GPU {gpu.index} · {v.model}
+                    GPU {gpu.index}<span className="ml-1.5 font-medium text-ink-2">{v.model}</span>
                   </span>
                   <span className={cn("shrink-0 text-[11px] font-medium", stateTone(v))}>{gpuStateWord(v)}</span>
                 </div>
                 <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-ink-3">
                   <span className="truncate">{node.name}</span>
                   <span className="shrink-0 tabular-nums text-ink-4" title="物理序号 / Slurm GRES 序号">
-                    物理 #{gpu.index} · Slurm {slurmIndexText(gpu)}
+                    物理 #{gpu.index} / Slurm {slurmIndexText(gpu)}
                   </span>
                 </div>
               </div>
@@ -199,7 +199,7 @@ export function GpuPeek({
                   </Vital>
                   <Vital icon={Gauge} label="核心频率">
                     {gpu.clockGrMHz !== null ? `${Math.round(gpu.clockGrMHz)} MHz` : "-"}
-                    {gpu.pstate ? <span className="text-ink-4"> · {gpu.pstate}</span> : null}
+                    {gpu.pstate ? <span className="text-ink-4"> / {gpu.pstate}</span> : null}
                   </Vital>
                   <Vital icon={Fan} label="风扇">
                     {gpu.fanPct !== null ? `${Math.round(gpu.fanPct)}%` : "-"}
@@ -214,17 +214,17 @@ export function GpuPeek({
                         <Terminal className="size-3 shrink-0 text-ink-4" />
                         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
                           {p.name}
-                          {p.user ? <span className="text-ink-4"> · {p.user}</span> : null}
+                          {p.user ? <span className="text-ink-4"> / {p.user}</span> : null}
                         </span>
                         <span className="shrink-0 tabular-nums text-ink-3">{formatMiB(p.usedMiB)} GiB</span>
                       </li>
                     ))}
-                    {procs.length > 3 && <li className="text-ink-4">另有 {procs.length - 3} 个进程 · 点击卡片查看</li>}
+                    {procs.length > 3 && <li className="text-ink-4">另有 {procs.length - 3} 个进程，点击卡片查看</li>}
                   </ul>
                 ) : v.idle ? (
                   <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-ok">
                     <Hourglass className="size-3 shrink-0" />
-                    已空闲 <span className="tabular-nums">{formatDuration(idleMs)}</span> · 可直接使用
+                    已空闲 <span className="tabular-nums">{formatDuration(idleMs)}</span>，可直接使用
                   </div>
                 ) : (
                   <div className="mt-2.5 border-t border-line pt-2.5 text-ink-4">未检测到计算进程</div>
@@ -271,7 +271,7 @@ function OwnerBlock({
       tone: "text-crit",
       text: (
         <>
-          故障屏蔽 <span className="font-mono text-ink-3">{role.reasonText}</span> · 不参与调度与告警，不会自动恢复
+          故障屏蔽 <span className="font-mono text-ink-3">{role.reasonText}</span>，不参与调度与告警，不会自动恢复
         </>
       ),
     });
@@ -282,7 +282,7 @@ function OwnerBlock({
       tone: "text-ink-2",
       text: (
         <>
-          已手动排除{role.reasonText ? <span className="font-mono text-ink-3"> · {role.reasonText}</span> : null} · 在主机详情中恢复调度
+          已手动排除{role.reasonText ? <>（<span className="font-mono text-ink-3">{role.reasonText}</span>）</> : null}，在主机详情中恢复调度
         </>
       ),
     });
@@ -295,7 +295,7 @@ function OwnerBlock({
       text: (
         <>
           Slurm 作业 <span className="font-mono">#{role.job.id}</span> <span className="font-medium">{role.job.name}</span>
-          {role.job.user ? <span className="text-ink-3"> · {role.job.user}</span> : null}
+          {role.job.user ? <span className="text-ink-3">（{role.job.user}）</span> : null}
         </>
       ),
     });
@@ -307,9 +307,9 @@ function OwnerBlock({
       tone: "text-warn",
       text: (
         <>
-          野进程{role.rogueUser ? <span className="text-ink-2"> · {role.rogueUser}</span> : null}
-          {role.roguePids.length ? <span className="font-mono text-ink-3"> · PID {role.roguePids.join(", ")}</span> : null}
-          <span className="text-ink-3"> · 未经 Slurm 占卡，退出后自动恢复调度</span>
+          野进程{role.rogueUser ? <span className="text-ink-2">（{role.rogueUser}）</span> : null}
+          {role.roguePids.length ? <>，<span className="font-mono text-ink-3">PID {role.roguePids.join(", ")}</span></> : null}
+          <span className="block text-ink-3">未经 Slurm 占卡，退出后自动恢复调度</span>
         </>
       ),
     });
@@ -325,18 +325,18 @@ function OwnerBlock({
           <span className="font-medium text-ink-2">轻占用</span>
           {role.freeMiB !== null ? (
             <>
-              {" · 剩 "}
+              {"，剩 "}
               <span className="tabular-nums text-ink-2">{formatMiB(role.freeMiB)}</span> GiB
             </>
           ) : null}
           {role.lightProcess || role.lightPids.length ? (
             <span className="font-mono text-ink-3">
-              {" · "}
+              {"，"}
               {role.lightProcess ?? "进程"}
               {role.lightPids.length ? ` (PID ${role.lightPids.join(", ")})` : ""}
             </span>
           ) : null}
-          {role.lightUser ? <span className="text-ink-3"> · {role.lightUser}</span> : null}
+          {role.lightUser ? <span className="text-ink-3"> / {role.lightUser}</span> : null}
           <span className="block text-ink-3">达可用阈值，允许 Slurm 调度（不触发无感借卡）</span>
         </span>
       ),
@@ -349,7 +349,7 @@ function OwnerBlock({
       tone: "text-warn",
       text: (
         <>
-          僵尸卡 · 算力 0% 已 <span className="tabular-nums">{v.stalledMinutes}</span> 分钟，显存仍被占用
+          僵尸卡：算力 0% 已 <span className="tabular-nums">{v.stalledMinutes}</span> 分钟，显存仍被占用
         </>
       ),
     });
@@ -362,7 +362,7 @@ function OwnerBlock({
       tone: "text-accent",
       text: (
         <span data-testid="peek-borrow">
-          {returning ? "正在归还 · 冻结借卡任务 " : "借卡运行 · "}
+          {returning ? "正在归还：冻结借卡任务 " : "借卡运行："}
           <span className="font-medium text-ink">{borrow.borrower}</span>
           {borrow.borrowerId && borrow.borrowerId !== borrow.borrower ? (
             <span className="whitespace-nowrap font-mono text-ink-3"> {borrow.borrowerId}</span>
@@ -378,7 +378,7 @@ function OwnerBlock({
             )}
             {borrow.lastReclaim ? (
               <>
-                {" · 上次归还 "}
+                {"，上次归还 "}
                 <span className="tabular-nums text-ink-2">{borrow.lastReclaim}</span>
               </>
             ) : null}

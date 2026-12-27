@@ -140,7 +140,7 @@ export function JobBoard({ active, history, nodes, canWrite, clockOffsetMs, pree
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-[13px] font-semibold text-ink">作业队列</h2>
         <span className="min-w-0 text-[11px] text-ink-4">
-          每 6 秒刷新 · 进度由作业自报：
+          每 6 秒刷新；进度由作业自报：
           <code className="font-mono text-[10.5px]">scontrol update JobId=$SLURM_JOB_ID Extra=…</code> 或{" "}
           <code className="font-mono text-[10.5px]">POST /api/plugins/jobs/&lt;id&gt;/report</code>
         </span>
@@ -280,20 +280,20 @@ const JobCard = memo(function JobCard({
   if (lane === "running") {
     const started = job.startTime ?? null;
     timeText = started ? `已运行 ${fmtSec(nowSec - started)}` : "启动中";
-    if (job.timeLimitMin) timeText += ` · 限时 ${fmtSec(job.timeLimitMin * 60)}`;
+    if (job.timeLimitMin) timeText += `，限时 ${fmtSec(job.timeLimitMin * 60)}`;
   } else if (lane === "queued") {
     timeText = job.submitTime ? `已排队 ${fmtSec(nowSec - job.submitTime)}` : "排队中";
   } else {
     const end = job.endTime ?? null;
     const dur = job.elapsedSec ?? (job.startTime && end ? end - job.startTime : null);
-    timeText = `${end ? `${clock(end)} 结束` : "已结束"}${dur !== null && Number.isFinite(dur) ? ` · 用时 ${fmtSec(dur)}` : ""}${
-      job.exitCode !== null && job.exitCode !== undefined ? ` · 退出码 ${job.exitCode}` : ""
+    timeText = `${end ? `${clock(end)} 结束` : "已结束"}${dur !== null && Number.isFinite(dur) ? `，用时 ${fmtSec(dur)}` : ""}${
+      job.exitCode !== null && job.exitCode !== undefined ? `，退出码 ${job.exitCode}` : ""
     }`;
   }
 
   const diagnosis =
     lane === "ended" && (failed || reason || description || (slurmStates.length > 0 && !/^COMPLETED$/i.test(slurmStates.join("+"))))
-      ? [slurmStates.join("+"), reason, description].filter(Boolean).join(" · ")
+      ? [slurmStates.join("+"), reason, description].filter(Boolean).join(" / ")
       : "";
 
   return (
@@ -333,7 +333,7 @@ const JobCard = memo(function JobCard({
             <span className="min-w-0 truncate">{job.nodes}</span>
             {placement.map((p) => (
               <span key={p.node || "_"} className="shrink-0 font-mono text-ink-3" title={placementTitle(p)}>
-                · {multiNode && p.node ? `${p.node} ` : ""}GPU {p.physical.join(",")}
+                {multiNode && p.node ? `${p.node} ` : ""}GPU {p.physical.join(",")}
               </span>
             ))}
           </span>
@@ -342,7 +342,7 @@ const JobCard = memo(function JobCard({
             <Hourglass className="size-3 shrink-0 text-ink-4" />
             <span className="truncate">
               {reason || "等待中"}
-              {description ? ` · ${description}` : ""}
+              {description ? `：${description}` : ""}
             </span>
           </span>
         ) : null}

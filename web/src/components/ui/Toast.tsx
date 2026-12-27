@@ -5,7 +5,7 @@ import { CircleCheck, Info, TriangleAlert, Undo2, X } from "lucide-react";
 import { spring } from "../../lib/motion";
 import { Button } from "./Button";
 
-// App-wide light feedback: "已应用 · 撤销". A tiny external store so any page, drawer or dialog
+// App-wide light feedback: "已应用" with an 撤销 action. A tiny external store so any page, drawer or dialog
 // can push a toast without prop drilling; the single <ToastViewport/> lives in the shell.
 
 export interface ToastItem {

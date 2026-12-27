@@ -545,10 +545,32 @@ class HubClient:
             query=query,
         )
 
-    def zone_storage(self, *, zone: str | None = None, refresh: bool = False) -> dict:
+    def zone_storage(
+        self,
+        *,
+        zone: str | None = None,
+        refresh: bool = False,
+        subpath: str | None = None,
+    ) -> dict:
         query: dict = {}
         if zone is not None and str(zone).strip() != "":
             query["zone"] = str(zone).strip()
         if refresh:
             query["refresh"] = "1"
+        if subpath is not None and str(subpath) != "":
+            query["subpath"] = str(subpath)
         return self.request("GET", "/api/plugins/zones/storage", query=query or None)
+
+    def zone_storage_update(
+        self,
+        zone: str,
+        mount_path: str,
+        *,
+        probe_node: str | None = None,
+        note: str | None = None,
+    ) -> dict:
+        body: dict = {"mountPath": mount_path, "probeNode": probe_node, "note": note}
+        return self.request("PUT", f"/api/plugins/zones/storage/{quote(zone, safe='')}", body=body)
+
+    def zone_storage_reset(self, zone: str) -> dict:
+        return self.request("DELETE", f"/api/plugins/zones/storage/{quote(zone, safe='')}")

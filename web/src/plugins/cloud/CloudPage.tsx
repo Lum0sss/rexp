@@ -47,6 +47,7 @@ import {
   webTerminalHint,
   type Phase,
 } from "./cloud-model";
+import { ColabPanel } from "./ColabPanel";
 
 const POLL_MS = 20_000;
 
@@ -178,7 +179,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         const inverse = undo ? null : undoActionOf(action, prevPhase, canNonGpuOf(capsById[String(inst.provider)], inst));
         toast.push({
           tone: "ok",
-          text: undo ? `已撤销 · ${inst.name}` : `已${ACTION_TEXT[action]} ${inst.name}`,
+          text: undo ? `已撤销：${inst.name}` : `已${ACTION_TEXT[action]} ${inst.name}`,
           detail: undo
             ? undefined
             : action === "off"
@@ -316,9 +317,9 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         </div>
         <span className="hidden h-6 w-px bg-line-strong sm:block" aria-hidden="true" />
         <div className="min-w-0 text-[12px] text-ink-3">
-          <span className="tabular-nums text-ink-2">{lanes.billing.length - noGpuCount}</span> 台计费中 · 照此运行 24 小时约{" "}
+          <span className="tabular-nums text-ink-2">{lanes.billing.length - noGpuCount}</span> 台计费中，照此运行 24 小时约{" "}
           <span className="tabular-nums text-ink-2">{moneyList(scaleTotals(burn, 24))}</span>
-          {noGpuCount > 0 && <span className="text-ink-4"> · {noGpuCount} 台无卡运行未计入</span>}
+          {noGpuCount > 0 && <span className="text-ink-4">（{noGpuCount} 台无卡运行未计入）</span>}
         </div>
         <span className="ml-auto flex items-center gap-2">
           <span className="text-[11px] text-ink-4">每 20 秒刷新</span>
@@ -338,7 +339,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       {/* ── Lanes: billing vs stopped ─────────────────────────── */}
       <InstanceLane
         title="运行中"
-        hint="计费中 · 关机即停止 GPU 计费"
+        hint="计费中，关机即停止 GPU 计费"
         tone="billing"
         items={lanes.billing}
         empty={loaded ? "没有计费中的实例" : "正在读取实例…"}
@@ -346,12 +347,15 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       />
       <InstanceLane
         title="已关机 / 其他"
-        hint="不计 GPU 费用 · 数据盘可能仍按量计费"
+        hint="不计 GPU 费用，数据盘可能仍按量计费"
         tone="off"
         items={lanes.off}
         empty="没有已关机的实例"
         {...laneProps}
       />
+
+      {/* ── Google Colab: own poll, own sessions / jobs; nothing at all on a Hub without the module ── */}
+      <ColabPanel user={ctx.user} serverOffsetMs={ctx.serverOffsetMs} visible={visible} />
 
       <ConfirmDialog
         open={releaseTarget !== null}
@@ -423,7 +427,7 @@ function ProviderCard({
           {PROVIDER_SHORT[String(p.id)] ?? p.name ?? String(p.id)}
         </span>
         <span className={cn("ml-auto shrink-0 text-[11px] font-medium", p.configured ? "text-ok" : "text-ink-3")}>
-          {!p.enabled ? "已停用" : p.configured ? "已接入" : "未配置 · 待机"}
+          {!p.enabled ? "已停用" : p.configured ? "已接入" : "未配置，待机"}
         </span>
       </header>
 
@@ -443,7 +447,7 @@ function ProviderCard({
       <p className="mt-2.5 line-clamp-2 min-h-[2.4em] text-[11px] leading-[1.2] text-ink-3" title={p.message}>
         {p.configured
           ? capTags.length
-            ? `支持 ${capTags.join(" · ")}`
+            ? `支持 ${capTags.join("、")}`
             : "已接入"
           : p.message || "未配置访问凭据，插件静默待机，不会发起任何请求"}
       </p>

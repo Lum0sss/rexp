@@ -9,6 +9,7 @@ import {
   FolderSymlink,
   HardDrive,
   RefreshCw,
+  Wrench,
 } from "lucide-react";
 import { formatTime } from "../lib/format";
 import { cn, copyText } from "../lib/utils";
@@ -23,6 +24,7 @@ import {
   zoneStorageLabel,
   type ZoneHealthTone,
 } from "../lib/zone-storage-model";
+import type { ZoneLabels } from "../lib/fleet";
 import type { NodeSnapshot, ZoneStorageDirEntry, ZoneStorageEntry } from "../types";
 import { Button } from "./ui/Button";
 import { CopyButton } from "./ui/CopyButton";
@@ -52,12 +54,34 @@ function copyEntry(path: string): void {
   );
 }
 
-function HealthPill({ health }: { health: string }) {
+/** Health badge of a Zone folder: icon + label (colour is never the only cue); shared with the 共享存储 page. */
+export function HealthPill({ health }: { health: string }) {
   const meta = zoneHealthMeta(health);
   return (
     <Pill tone={meta.tone} icon={HEALTH_ICON[meta.tone]} title={meta.title}>
       {meta.label}
     </Pill>
+  );
+}
+
+export { HEALTH_ICON as ZONE_HEALTH_ICON };
+
+/**
+ * Deep link to the 共享存储 page (`#/storage`, or `#/storage/<zone>` for one Zone): a plain anchor,
+ * so Back returns here and the shell's hash routing does the navigation.
+ */
+function ManageLink({ zone }: { zone?: string | null }) {
+  const href = zone ? `#/storage/${encodeURIComponent(zone)}` : "#/storage";
+  return (
+    <a
+      href={href}
+      data-testid="zone-storage-manage"
+      title="在共享存储页查看容量、逐级浏览目录与修改挂载配置"
+      className="inline-flex h-6 shrink-0 select-none items-center gap-1 whitespace-nowrap rounded-md bg-surface px-2 text-[11px] font-medium text-ink-2 ring-1 ring-inset ring-line-strong transition-colors duration-150 hover:bg-surface-2 hover:text-ink hover:ring-line-bright"
+    >
+      <Wrench className="size-3 shrink-0" />
+      打开管理
+    </a>
   );
 }
 
@@ -70,14 +94,14 @@ function emptyLine(entry: ZoneStorageEntry): { text: string; crit: boolean } {
 }
 
 /** Top-level folders as copy chips (click = copy the full path) + "+N" for the rest. */
-function EntryChips({ entry, limit }: { entry: ZoneStorageEntry; limit: number }) {
+function EntryChips({ entry, limit, label }: { entry: ZoneStorageEntry; limit: number; label: string }) {
   const { shown, more } = visibleEntries(entry, limit);
   if (shown.length === 0) {
     const empty = emptyLine(entry);
     return <p className={cn("min-w-0 break-words text-[11px]", empty.crit ? "text-crit" : "text-ink-3")}>{empty.text}</p>;
   }
   return (
-    <ul aria-label={`${zoneStorageLabel(entry)} 顶层目录`} className="flex min-w-0 flex-wrap gap-1" data-testid="zone-entries">
+    <ul aria-label={`${label} 顶层目录`} className="flex min-w-0 flex-wrap gap-1" data-testid="zone-entries">
       {shown.map((e: ZoneStorageDirEntry) => {
         const Icon = KIND_ICON[e.kind] ?? FileIcon;
         const path = entryPath(entry.mountPath, e.name);
@@ -125,7 +149,16 @@ function OfflineEnvCopy({ entry }: { entry: ZoneStorageEntry }) {
 }
 
 /** One Zone row of the Jobs strip; memoised on the (stable) report entry. */
-const ZoneRow = memo(function ZoneRow({ entry, candidate }: { entry: ZoneStorageEntry; candidate: boolean }) {
+const ZoneRow = memo(function ZoneRow({
+  entry,
+  candidate,
+  zoneLabels,
+}: {
+  entry: ZoneStorageEntry;
+  candidate: boolean;
+  zoneLabels?: ZoneLabels;
+}) {
+  const label = zoneStorageLabel(entry, zoneLabels);
   return (
     <li
       data-zone={entry.zone}
@@ -133,7 +166,7 @@ const ZoneRow = memo(function ZoneRow({ entry, candidate }: { entry: ZoneStorage
       className="grid min-w-0 grid-cols-1 gap-x-3 gap-y-1.5 px-3 py-2.5 sm:grid-cols-[minmax(7rem,auto)_minmax(0,1fr)_auto] sm:items-start"
     >
       <div className="flex min-w-0 items-center gap-1.5 sm:pt-0.5">
-        <span className="truncate text-[12px] font-medium text-ink">{zoneStorageLabel(entry)}</span>
+        <span className="truncate text-[12px] font-medium text-ink">{label}</span>
         <HealthPill health={entry.health} />
         {candidate && (
           <span className="shrink-0 text-[10.5px] text-accent" title="当前选卡条件的候选节点位于此 Zone">
@@ -143,7 +176,7 @@ const ZoneRow = memo(function ZoneRow({ entry, candidate }: { entry: ZoneStorage
       </div>
       <div className="min-w-0 space-y-1.5">
         <MountPath path={entry.mountPath} />
-        <EntryChips entry={entry} limit={6} />
+        <EntryChips entry={entry} limit={6} label={label} />
       </div>
       <div className="flex items-center sm:justify-end sm:pt-0.5">
         <OfflineEnvCopy entry={entry} />
@@ -173,7 +206,16 @@ function RefreshButton({ loading }: { loading: boolean }) {
  * Jobs page strip: every Zone's shared folder. Renders nothing on a Hub without the zones module.
  * `candidateZones` marks the Zones holding the current picker's candidate nodes.
  */
-export function ZoneStoragePanel({ candidateZones, className }: { candidateZones?: ReadonlySet<string>; className?: string }) {
+export function ZoneStoragePanel({
+  candidateZones,
+  className,
+  zoneLabels,
+}: {
+  candidateZones?: ReadonlySet<string>;
+  className?: string;
+  /** Deployment zone names from the Hub (`snapshot.zoneLabels`, stable identity via `useZoneLabels`). */
+  zoneLabels?: ZoneLabels;
+}) {
   const { status, data, error, loading } = useZoneStorage();
   const zones = useMemo(() => sortZoneStorage(data?.zones ?? []), [data]);
   if (status === "absent" || status === "idle") return null;
@@ -185,12 +227,13 @@ export function ZoneStoragePanel({ candidateZones, className }: { candidateZones
         <HardDrive className="size-3.5 shrink-0 text-ink-4" />
         <h3 className="text-[12.5px] font-semibold text-ink">Zone 公共目录</h3>
         <span className="min-w-0 text-[11px] text-ink-3">
-          作业内离线读取模型与数据集 ·{" "}
+          作业内离线读取模型与数据集：
           <code className="rounded bg-surface-2 px-1 py-px font-mono text-[10.5px] text-ink-2 ring-1 ring-inset ring-line">HF_HUB_OFFLINE=1</code>
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {checkedAt > 0 && <span className="text-[10.5px] tabular-nums text-ink-4">探测于 {formatTime(checkedAt)}</span>}
           <RefreshButton loading={loading} />
+          <ManageLink />
         </span>
       </header>
 
@@ -204,7 +247,7 @@ export function ZoneStoragePanel({ candidateZones, className }: { candidateZones
         zones.length > 0 ? (
           <ul className="mt-2 divide-y divide-line rounded-lg ring-1 ring-inset ring-line">
             {zones.map((z) => (
-              <ZoneRow key={z.zone} entry={z} candidate={Boolean(candidateZones?.has(z.zone))} />
+              <ZoneRow key={z.zone} entry={z} candidate={Boolean(candidateZones?.has(z.zone))} zoneLabels={zoneLabels} />
             ))}
           </ul>
         ) : (
@@ -218,9 +261,16 @@ export function ZoneStoragePanel({ candidateZones, className }: { candidateZones
 }
 
 /** Node drawer section: the shared folder of the node's Zone, its full top-level listing, copy actions. */
-export function NodeZoneStorage({ node }: { node: Pick<NodeSnapshot, "id" | "zone" | "features"> }) {
+export function NodeZoneStorage({
+  node,
+  zoneLabels,
+}: {
+  node: Pick<NodeSnapshot, "id" | "zone" | "features">;
+  zoneLabels?: ZoneLabels;
+}) {
   const { status, data, error, loading } = useZoneStorage();
   const entry = zoneStorageForNode(data, node);
+  const label = entry ? zoneStorageLabel(entry, zoneLabels) : "";
   // Older Hub, or a node outside every Zone with a shared folder (e.g. cloud instances): no section.
   if (status === "absent" || status === "idle" || (data && !entry && !error)) return null;
 
@@ -230,9 +280,12 @@ export function NodeZoneStorage({ node }: { node: Pick<NodeSnapshot, "id" | "zon
         <h3 className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-ink">
           <HardDrive className="size-3.5 shrink-0 text-ink-4" />
           <span className="truncate">Zone 公共目录</span>
-          {entry && <span className="shrink-0 font-normal text-ink-3">{zoneStorageLabel(entry)}</span>}
+          {entry && <span className="shrink-0 font-normal text-ink-3">{label}</span>}
         </h3>
-        <RefreshButton loading={loading} />
+        <span className="flex shrink-0 items-center gap-1.5">
+          <RefreshButton loading={loading} />
+          <ManageLink zone={entry?.zone} />
+        </span>
       </header>
       <div className="space-y-2 px-3.5 py-3" data-zone={entry?.zone} data-health={entry?.health}>
         {error && (
@@ -251,7 +304,7 @@ export function NodeZoneStorage({ node }: { node: Pick<NodeSnapshot, "id" | "zon
               </span>
               <OfflineEnvCopy entry={entry} />
             </div>
-            <EntryChips entry={entry} limit={24} />
+            <EntryChips entry={entry} limit={24} label={label} />
             <p className="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-ink-4">
               {entry.probeNode && <span>探测节点 {entry.probeNode}</span>}
               {entry.mountCheckMethod && <span className="font-mono">{entry.mountCheckMethod}</span>}

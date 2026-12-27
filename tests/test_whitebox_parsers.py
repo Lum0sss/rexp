@@ -283,6 +283,49 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         self.assertIsNotNone(parse_cpu_stat_line("CPUSTAT 4.50 16 8589934592 34359738368 1.25 0"))
         win_cmd = build_win_cpu_command(2000)
         self.assertTrue(win_cmd.startswith("powershell -NoProfile -NonInteractive -EncodedCommand "))
+        self.assertLess(len(win_cmd), 7500)
+        import base64
+        decoded = base64.b64decode(win_cmd.split()[-1]).decode("utf-16-le")
+        self.assertNotIn("Get-CimInstance", decoded)
+        self.assertNotIn("Win32_Processor", decoded)
+        self.assertIn("GetSystemTimes", decoded)
+        self.assertIn("NtQueryInformationProcess", decoded)
+        self.assertIn("WriteFile", decoded)
+        # P1-3: Anc() probes HasExited BEFORE ls.Add(p), recognizes sshd-session, and checks GlobalMemoryStatusEx return
+        self.assertIn("try{bool _=p.HasExited;ls.Add(p);}catch{p.Dispose();break;}", decoded)
+        self.assertIn('nm=="sshd-session"', decoded)
+        self.assertIn("if(!GlobalMemoryStatusEx(m))return new[]{0UL,0UL};", decoded)
+
+    def test_slurm_zone_regex_and_sanitize_zone_labels_bidi_c1(self) -> None:
+        from rexp.hub.kernel.store import TelemetryStore, sanitize_zone_labels
+        from rexp.hub.plugins.providers.slurm_nodes import _resolve_slurm_zone
+
+        # P2-6: reject bare "zone-" and invalid chars; accept valid zone-* ids
+        self.assertIsNone(_resolve_slurm_zone(["zone-"], ["zone-"]))
+        self.assertIsNone(_resolve_slurm_zone(["zone-!bad"], []))
+        self.assertEqual(_resolve_slurm_zone(["zone-c*"], ["zone-a"]), "zone-c")
+        self.assertEqual(_resolve_slurm_zone(["gpu"], ["zone-b"]), "zone-b")
+
+        store = TelemetryStore(sqlite_path=":memory:")
+        try:
+            store.upsert_node({"id": "n1", "provider": "static-ssh", "name": "N1", "zone": "zone-a", "features": ["zone-a"], "os": "linux"})
+            store.update_slurm_node_state("n1", slurm_zone="zone-")
+            self.assertEqual(store.get_node("n1")["zone"], "zone-a")
+            store.update_slurm_node_state("n1", slurm_zone="zone-c")
+            self.assertEqual(store.get_node("n1")["zone"], "zone-c")
+        finally:
+            store.close()
+
+        # P2-6: sanitize_zone_labels rejects C0, C1 (0x80..0x9F), and Unicode bidi controls
+        cleaned = sanitize_zone_labels({
+            "zone-a": "Zone A Main",
+            "zone-c1": "Bad\x85C1",
+            "zone-bidi": "Bad\u202eBidi",
+            "zone-lri": "Bad\u2066Isolate",
+            "zone\x90bad": "Good Value",
+            "zone-b": "Zone B Lab",
+        })
+        self.assertEqual(cleaned, {"zone-a": "Zone A Main", "zone-b": "Zone B Lab"})
 
     def test_contracts_strict_parsing_secrets_and_mapping(self) -> None:
         self.assertEqual(map_slurm_state(["RUNNING", "COMPLETING"]), "verifying")
@@ -500,6 +543,8 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
             "cloud_instances",
             "cloud_wallet",
             "zone_storage_info",
+            "zone_storage_update",
+            "zone_storage_reset",
         }
         mcp_default = build_hub_mcp(base_url="http://127.0.0.1:8800")
         self.assertEqual(mcp_default.name, "rexp-lab-hub")

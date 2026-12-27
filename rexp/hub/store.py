@@ -4,7 +4,7 @@ Always keep this database on the Hub server's local disk, never on NAS/NFS.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -25,6 +25,7 @@ _HUB_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _POSIX_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_API_KEY_RAW_RE = re.compile(r"^rexp_[0-9a-f]{48}$")
 _LEGACY_LINKS_SETTING_KEY = "auth_legacy_links"
 
 FORBIDDEN_SYSTEM_SERVER_USERNAMES: frozenset[str] = frozenset({
@@ -138,6 +139,28 @@ def validate_auth_provider(raw: object) -> str:
     return clean
 
 
+def validate_api_key_name(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("name must be a string")
+    for ch in raw:
+        cp = ord(ch)
+        if (
+            cp < 0x20
+            or cp == 0x7F
+            or (0x80 <= cp <= 0x9F)
+            or cp in (0x200E, 0x200F, 0x061C)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+        ):
+            raise ValueError("name must not contain control or bidi characters")
+    clean_name = raw.strip()
+    if not clean_name:
+        raise ValueError("name is required")
+    if len(clean_name) > 64:
+        raise ValueError("name must be at most 64 characters")
+    return clean_name
+
+
 def hash_password(password: str) -> str:
     if not password or len(password) < 6:
         raise ValueError("Password must be at least 6 characters")
@@ -169,6 +192,8 @@ def _token_digest(token: str) -> str:
 class HubStore:
     def __init__(self, hub_dir: str | Path):
         self._lock = threading.RLock()
+        self._last_used_lock = threading.Lock()
+        self._last_used_mono: dict[str, float] = {}
         if str(hub_dir) == ":memory:":
             self.hub_dir = Path(":memory:")
             self.db_path = Path(":memory:")
@@ -179,7 +204,7 @@ class HubStore:
         self.hub_dir = Path(hub_dir).expanduser().resolve()
         self.hub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.hub_dir / "hub.db"
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
             self.db_path.chmod(0o600)
@@ -195,8 +220,8 @@ class HubStore:
         with self._lock:
             self._conn.executescript(
                 """
-                PRAGMA journal_mode=WAL;
                 PRAGMA busy_timeout = 15000;
+                PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS nodes (
                     node_id TEXT PRIMARY KEY,
                     api_url TEXT NOT NULL,
@@ -276,8 +301,9 @@ class HubStore:
                     name TEXT NOT NULL,
                     key_prefix TEXT NOT NULL,
                     key_hash TEXT NOT NULL UNIQUE,
-                    role TEXT NOT NULL DEFAULT 'writer',
+                    role TEXT NOT NULL DEFAULT 'viewer',
                     created_at TEXT NOT NULL,
+                    expires_at TEXT,
                     last_used_at TEXT,
                     revoked_at TEXT
                 );
@@ -315,6 +341,11 @@ class HubStore:
                 self._conn.execute(
                     "UPDATE user_node_bindings SET updated_at = verified_at WHERE updated_at IS NULL"
                 )
+            api_key_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(user_api_keys)").fetchall()
+            }
+            if "expires_at" not in api_key_cols:
+                self._conn.execute("ALTER TABLE user_api_keys ADD COLUMN expires_at TEXT")
             self._conn.commit()
 
     # ---------------- nodes --------------------------------------------
@@ -1400,41 +1431,70 @@ class HubStore:
         auth_subject: str,
         auth_provider: str = "forward-auth",
         name: str,
-        role: str = "writer",
+        role: str = "viewer",
+        expires_in_days: int | None = None,
+        audit_actor: str | None = None,
     ) -> dict[str, Any]:
         subject = str(auth_subject or "").strip()
         if not subject:
             raise ValueError("auth_subject is required")
-        if not isinstance(name, str):
-            raise ValueError("name must be a string")
-        clean_name = name.strip()
-        if not clean_name:
-            raise ValueError("name is required")
-        if len(clean_name) > 64:
-            raise ValueError("name must be at most 64 characters")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_name):
-            raise ValueError("name must not contain control characters")
-        provider = str(auth_provider or "forward-auth").strip() or "forward-auth"
-        clean_role = str(role or "writer").strip().lower()
+        clean_name = validate_api_key_name(name)
+        provider = validate_auth_provider(auth_provider)
+        if provider in ("none", "api-key"):
+            raise ValueError(f"API keys cannot be bound to auth_provider {provider!r}")
+        clean_role = str(role or "viewer").strip().lower()
         if clean_role not in ("admin", "writer", "viewer"):
             raise ValueError(f"Invalid role: {role!r}")
+        if expires_in_days is not None:
+            if type(expires_in_days) is not int or expires_in_days < 1 or expires_in_days > 365:
+                raise ValueError("expires_in_days must be an integer between 1 and 365")
 
         key_id = f"key_{secrets.token_hex(8)}"
         raw = f"rexp_{secrets.token_hex(24)}"
         key_prefix = raw[:12]
         key_hash = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        created_at = now_iso()
+        created_dt = datetime.now(timezone.utc)
+        created_at = created_dt.isoformat(timespec="seconds")
+        expires_at = (
+            (created_dt + timedelta(days=expires_in_days)).isoformat(timespec="seconds")
+            if expires_in_days is not None
+            else None
+        )
+        actor = str(audit_actor or subject).strip() or subject
+        audit_detail = json.dumps(
+            {
+                "keyId": key_id,
+                "authSubject": subject,
+                "authProvider": provider,
+                "name": clean_name,
+                "keyPrefix": key_prefix,
+                "role": clean_role,
+                "expiresAt": expires_at,
+            },
+            ensure_ascii=False,
+        )
 
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO user_api_keys(
-                    id, auth_subject, auth_provider, name, key_prefix, key_hash, role, created_at, last_used_at, revoked_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-                """,
-                (key_id, subject, provider, clean_name, key_prefix, key_hash, clean_role, created_at),
-            )
-            self._conn.commit()
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO user_api_keys(
+                        id, auth_subject, auth_provider, name, key_prefix, key_hash, role, created_at, expires_at, last_used_at, revoked_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                    """,
+                    (key_id, subject, provider, clean_name, key_prefix, key_hash, clean_role, created_at, expires_at),
+                )
+                self._conn.execute(
+                    "INSERT INTO audit_log(at, actor, role, action, target_node, target_run, detail) VALUES(?, ?, ?, ?, NULL, NULL, ?)",
+                    (created_at, actor, clean_role, "auth.api_key.create", audit_detail),
+                )
+                self._conn.commit()
+            except Exception:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                raise
 
         return {
             "id": key_id,
@@ -1444,31 +1504,35 @@ class HubStore:
             "keyPrefix": key_prefix,
             "role": clean_role,
             "createdAt": created_at,
+            "expiresAt": expires_at,
             "lastUsedAt": None,
             "revokedAt": None,
             "apiKey": raw,
         }
 
-    def list_api_keys(self, *, auth_subject: str | None = None) -> list[dict[str, Any]]:
+    def list_api_keys(
+        self,
+        *,
+        auth_subject: str | None = None,
+        auth_provider: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if auth_subject is not None:
+            clauses.append("auth_subject = ?")
+            params.append(str(auth_subject).strip())
+        if auth_provider is not None:
+            clauses.append("auth_provider = ?")
+            params.append(str(auth_provider).strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, auth_subject, auth_provider, name, key_prefix, role, created_at, expires_at, last_used_at, revoked_at
+            FROM user_api_keys
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+        """
         with self._lock:
-            if auth_subject is not None:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, auth_subject, auth_provider, name, key_prefix, role, created_at, last_used_at, revoked_at
-                    FROM user_api_keys
-                    WHERE auth_subject = ?
-                    ORDER BY created_at DESC, id DESC
-                    """,
-                    (str(auth_subject),),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, auth_subject, auth_provider, name, key_prefix, role, created_at, last_used_at, revoked_at
-                    FROM user_api_keys
-                    ORDER BY created_at DESC, id DESC
-                    """
-                ).fetchall()
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [
             {
                 "id": row["id"],
@@ -1478,6 +1542,7 @@ class HubStore:
                 "keyPrefix": row["key_prefix"],
                 "role": row["role"],
                 "createdAt": row["created_at"],
+                "expiresAt": row["expires_at"],
                 "lastUsedAt": row["last_used_at"],
                 "revokedAt": row["revoked_at"],
             }
@@ -1490,69 +1555,175 @@ class HubStore:
         *,
         auth_subject: str | None = None,
         is_admin: bool = False,
+        auth_provider: str | None = None,
+        audit_actor: str | None = None,
+        audit_role: str | None = None,
     ) -> bool:
+        clean_id = str(key_id or "").strip()
+        if not clean_id:
+            return False
+        clean_subject = str(auth_subject).strip() if auth_subject is not None else None
+        clean_provider = str(auth_provider).strip().lower() if auth_provider is not None else None
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, auth_subject, revoked_at FROM user_api_keys WHERE id = ?",
-                (str(key_id),),
+                "SELECT id, auth_subject, auth_provider, role, revoked_at FROM user_api_keys WHERE id = ?",
+                (clean_id,),
             ).fetchone()
             if row is None:
                 return False
-            if not is_admin and row["auth_subject"] != auth_subject:
+            if clean_provider is not None and str(row["auth_provider"] or "").strip().lower() != clean_provider:
+                return False
+            if not is_admin and (not clean_subject or row["auth_subject"] != clean_subject):
                 return False
             if row["revoked_at"] is None:
-                self._conn.execute(
-                    "UPDATE user_api_keys SET revoked_at = ? WHERE id = ?",
-                    (now_iso(), row["id"]),
+                revoked_at = now_iso()
+                actor = str(audit_actor or clean_subject or ("admin" if is_admin else "system")).strip() or "system"
+                eff_role = str(audit_role or ("admin" if is_admin else (row["role"] or "viewer"))).strip().lower()
+                audit_detail = json.dumps(
+                    {
+                        "keyId": row["id"],
+                        "authSubject": row["auth_subject"],
+                        "authProvider": row["auth_provider"],
+                        "isAdmin": bool(is_admin),
+                    },
+                    ensure_ascii=False,
                 )
-                self._conn.commit()
+                try:
+                    self._conn.execute(
+                        "UPDATE user_api_keys SET revoked_at = ? WHERE id = ?",
+                        (revoked_at, row["id"]),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO audit_log(at, actor, role, action, target_node, target_run, detail) VALUES(?, ?, ?, ?, NULL, NULL, ?)",
+                        (revoked_at, actor, eff_role, "auth.api_key.revoke", audit_detail),
+                    )
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                with self._last_used_lock:
+                    self._last_used_mono.pop(str(row["id"]), None)
             return True
 
-    def verify_api_key(self, raw_key: str) -> dict[str, Any] | None:
-        if not isinstance(raw_key, str) or not raw_key.startswith("rexp_"):
+    def verify_api_key(
+        self,
+        raw_key: str,
+        *,
+        expected_provider: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(raw_key, str) or not _API_KEY_RAW_RE.fullmatch(raw_key):
             return None
         key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT id, auth_subject, auth_provider, name, role, last_used_at, revoked_at
+                SELECT id, auth_subject, auth_provider, name, role, expires_at, last_used_at, revoked_at
                 FROM user_api_keys
                 WHERE key_hash = ?
                 """,
                 (key_hash,),
             ).fetchone()
-            if row is None or row["revoked_at"] is not None:
+            if row is None:
                 return None
-            if row["role"] not in ("viewer", "writer", "admin"):
-                return None
-            should_update_last_used = True
+            row_id = str(row["id"])
+            auth_subject = str(row["auth_subject"])
+            auth_provider = str(row["auth_provider"] or "")
+            name = str(row["name"])
+            role = str(row["role"] or "")
+            expires_at = row["expires_at"]
             prev_used = row["last_used_at"]
-            if isinstance(prev_used, str) and prev_used:
-                try:
-                    prev_dt = datetime.fromisoformat(prev_used.replace("Z", "+00:00"))
-                    if prev_dt.tzinfo is None:
-                        prev_dt = prev_dt.replace(tzinfo=timezone.utc)
-                    elapsed = (datetime.now(timezone.utc) - prev_dt).total_seconds()
-                    if elapsed < 60.0:
-                        should_update_last_used = False
-                except ValueError:
-                    should_update_last_used = True
-            if should_update_last_used:
-                try:
-                    self._conn.execute(
-                        "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
-                        (now_iso(), row["id"]),
-                    )
-                    self._conn.commit()
-                except sqlite3.OperationalError:
+            revoked_at = row["revoked_at"]
+
+        if revoked_at is not None:
+            return None
+        if role not in ("viewer", "writer", "admin"):
+            return None
+        if expected_provider is not None:
+            exp_prov = str(expected_provider).strip().lower()
+            if not exp_prov or auth_provider.strip().lower() != exp_prov:
+                return None
+        if isinstance(expires_at, str) and expires_at.strip():
+            try:
+                exp_dt = datetime.fromisoformat(expires_at.strip().replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= exp_dt:
+                    return None
+            except ValueError:
+                return None
+
+        now_mono = time.monotonic()
+        should_touch = False
+        with self._last_used_lock:
+            next_due = self._last_used_mono.get(row_id)
+            if next_due is None:
+                skip_s = 0.0
+                if isinstance(prev_used, str) and prev_used.strip():
                     try:
-                        self._conn.rollback()
+                        prev_dt = datetime.fromisoformat(prev_used.strip().replace("Z", "+00:00"))
+                        if prev_dt.tzinfo is None:
+                            prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+                        elapsed = (datetime.now(timezone.utc) - prev_dt).total_seconds()
+                        if 0.0 <= elapsed < 60.0:
+                            skip_s = 60.0 - elapsed
+                    except ValueError:
+                        skip_s = 0.0
+                if skip_s > 0.0:
+                    self._last_used_mono[row_id] = now_mono + skip_s
+                else:
+                    self._last_used_mono[row_id] = now_mono + 60.0
+                    should_touch = True
+            elif now_mono >= next_due:
+                self._last_used_mono[row_id] = now_mono + 60.0
+                should_touch = True
+            if len(self._last_used_mono) > 4096:
+                self._last_used_mono = {k: v for k, v in self._last_used_mono.items() if v > now_mono}
+
+        if should_touch:
+            ts_iso = now_iso()
+            if str(self.db_path) != ":memory:":
+                touch_conn: sqlite3.Connection | None = None
+                try:
+                    touch_conn = sqlite3.connect(str(self.db_path), timeout=1.0)
+                    touch_conn.execute("PRAGMA busy_timeout = 1000;")
+                    touch_conn.execute(
+                        "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
+                        (ts_iso, row_id),
+                    )
+                    touch_conn.commit()
+                except sqlite3.OperationalError:
+                    with self._last_used_lock:
+                        self._last_used_mono[row_id] = time.monotonic() + 30.0
+                finally:
+                    if touch_conn is not None:
+                        try:
+                            touch_conn.close()
+                        except Exception:
+                            pass
+            else:
+                try:
+                    with self._lock:
+                        self._conn.execute(
+                            "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
+                            (ts_iso, row_id),
+                        )
+                        self._conn.commit()
+                except sqlite3.OperationalError:
+                    with self._last_used_lock:
+                        self._last_used_mono[row_id] = time.monotonic() + 30.0
+                    try:
+                        with self._lock:
+                            self._conn.rollback()
                     except Exception:
                         pass
+
         return {
-            "id": row["id"],
-            "auth_subject": row["auth_subject"],
-            "auth_provider": row["auth_provider"],
-            "name": row["name"],
-            "role": row["role"],
+            "id": row_id,
+            "auth_subject": auth_subject,
+            "auth_provider": auth_provider,
+            "name": name,
+            "role": role,
         }

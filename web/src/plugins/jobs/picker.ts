@@ -265,21 +265,21 @@ function cellFor(g: GpuMetric): CandidateCell | null {
   const totalMiB = Number(g.memTotalMiB) > 0 ? Number(g.memTotalMiB) : null;
   const base = { physical: g.index, slurm: g.slurmIndex ?? null, type, freeMiB: role.freeMiB, totalMiB };
   if (g.drained || role.mask === "manual") {
-    return { ...base, state: "drained", note: role.drainKind === "external" ? `野进程占用后已撤下 · ${role.rogueUser ?? ""}` : "已手动排除" };
+    return { ...base, state: "drained", note: role.drainKind === "external" ? `野进程占用后已撤下${role.rogueUser ? `（${role.rogueUser}）` : ""}` : "已手动排除" };
   }
-  if (role.job) return { ...base, state: "busy", note: `#${role.job.id} ${role.job.name} · ${role.job.user}` };
-  if (role.rogue) return { ...base, state: "rogue", note: `野进程 · ${role.rogueUser ?? "未知用户"}` };
+  if (role.job) return { ...base, state: "busy", note: `#${role.job.id} ${role.job.name}${role.job.user ? `（${role.job.user}）` : ""}` };
+  if (role.rogue) return { ...base, state: "rogue", note: `野进程（${role.rogueUser ?? "未知用户"}）` };
   if (role.lightOccupied) {
-    const who = [role.lightProcess, role.lightUser].filter(Boolean).join(" · ");
-    const free = role.freeMiB !== null ? ` · 剩 ${formatMiB(role.freeMiB)} GiB` : "";
-    return { ...base, state: "light", note: `轻占用${free}${who ? ` · ${who}` : ""} · Slurm 可调度` };
+    const who = [role.lightProcess, role.lightUser].filter(Boolean).join(" / ");
+    const free = role.freeMiB !== null ? `，剩 ${formatMiB(role.freeMiB)} GiB` : "";
+    return { ...base, state: "light", note: `轻占用${free}${who ? `，${who}` : ""}，Slurm 可调度` };
   }
   if (role.idle) return { ...base, state: "idle", note: "空闲" };
   // A managed borrower on a card Slurm never allocated (BORROWED_FROM_FREE / `preempt_borrower`)
   // does not block Slurm: the Prolog freezes it and hands the card over as soon as a job lands —
   // with its whole VRAM, so the free figure is the card's total.
   if (isBorrowedFromFree(g)) {
-    return { ...base, freeMiB: totalMiB, state: "idle", note: "空闲 · 借卡任务临时占用，Slurm 作业到达即归还" };
+    return { ...base, freeMiB: totalMiB, state: "idle", note: "空闲：借卡任务临时占用，Slurm 作业到达即归还" };
   }
   return { ...base, state: "busy", note: (g.processes ?? [])[0]?.name ?? "使用中" };
 }

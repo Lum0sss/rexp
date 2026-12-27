@@ -2,12 +2,47 @@
 
 在实验室多用户、多算力节点架构下，推荐将 **平台调度管理** 与 **服务器代码开发/排错** 解耦为两个互补通道：
 
-1. **`rexp hub mcp`（单一入口 REXP 控制面 MCP）**：只配置一次，自动覆盖全实验室所有已注册算力节点（增购新机接入 Hub 后无需修改任何客户端配置）。
+1. **Streamable HTTP `/mcp`（v0.3 统一微内核，推荐）** 或 **`rexp hub mcp`（stdio）**：只配置一次，自动覆盖全实验室所有已注册算力节点与 Slurm 集群（增购新机接入 Hub 后无需修改任何客户端配置）。
 2. **SSH / VS Code Remote / 通用 SSH-MCP**：仅用于登录目标服务器编写实验代码、调试 Python 环境与交互式排障。
 
 ---
 
-## 1. 配置单一入口 `rexp hub mcp`
+## 0. 统一微内核 Streamable HTTP `/mcp` 与个人 API Key（MCP / REST API 认证）
+
+v0.3 统一 Hub 直接在 `/mcp` 提供 Streamable HTTP MCP 服务端，并在 `/api/ai/config` 返回可直接复制的客户端接入片段（`authRequired: true` 时自动包含 `Authorization: Bearer <YOUR_REXP_API_KEY>` 引导）：
+
+- 当 Hub 启用外部认证（如 `forward-auth`）时，请先登录 Web UI，在「插件与节点 → AI / MCP 接入」生成个人 API Key（`rexp_...`，仅展示一次，可选 `1..365` 天有效期；免登录 `strategy="none"` 模式下无需也不可签发 Key）。
+- **Claude Code**：
+  ```bash
+  claude mcp add --transport http --header "Authorization: Bearer <YOUR_REXP_API_KEY>" rexp https://<HUB_HOST>/mcp
+  ```
+- **Codex CLI**：
+  ```bash
+  export REXP_API_KEY='<YOUR_REXP_API_KEY>'
+  codex mcp add rexp --url https://<HUB_HOST>/mcp --bearer-token-env-var REXP_API_KEY
+  ```
+- **Antigravity / 通用 MCP JSON**：
+  ```json
+  {
+    "mcpServers": {
+      "rexp": {
+        "url": "https://<HUB_HOST>/mcp",
+        "headers": {
+          "Authorization": "Bearer <YOUR_REXP_API_KEY>"
+        }
+      }
+    }
+  }
+  ```
+- 同步安装动态集群 `SKILL.md`：
+  ```bash
+  mkdir -p ~/.claude/skills/rexp-cluster && curl -fsSL -H "Authorization: Bearer <YOUR_REXP_API_KEY>" https://<HUB_HOST>/api/ai/skill -o ~/.claude/skills/rexp-cluster/SKILL.md
+  ```
+  （若 Hub 未开启认证，省略 `-H "Authorization: ..."` / `--header` / `headers` 即可。）
+
+---
+
+## 1. 配置单一入口 `rexp hub mcp`（stdio 兼容模式）
 
 先在个人电脑（Mac / Windows / Linux）登录一次实验室 Central Hub（登录信息保存在本机 `~/.rexp/hub-client.json`；后续若更换 Hub 服务器地址，重新执行 `login` 即可，无需改动 MCP 配置）：
 

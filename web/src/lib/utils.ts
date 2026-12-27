@@ -8,7 +8,9 @@ export function cn(...inputs: ClassValue[]): string {
 
 /**
  * Copy text to the clipboard. Falls back to a hidden textarea for plain-HTTP intranet
- * deployments where `navigator.clipboard` is unavailable. Never rejects.
+ * deployments where `navigator.clipboard` is unavailable. Never rejects. The fallback textarea
+ * (which may hold a secret, e.g. a freshly minted API key) is always removed and its value wiped,
+ * even when `execCommand` throws.
  */
 export async function copyText(text: string): Promise<boolean> {
   try {
@@ -35,11 +37,14 @@ export async function copyText(text: string): Promise<boolean> {
     ta.style.opacity = "0";
     ta.style.pointerEvents = "none";
     host.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    host.removeChild(ta);
-    prev?.focus({ preventScroll: true });
-    return ok;
+    try {
+      ta.select();
+      return document.execCommand("copy");
+    } finally {
+      ta.value = "";
+      if (ta.parentNode) ta.parentNode.removeChild(ta);
+      prev?.focus({ preventScroll: true });
+    }
   } catch {
     return false;
   }

@@ -25,7 +25,7 @@ export const healthUiPlugin: UiPlugin = {
         // An unknown status from a newer hub degrades to the warning badge instead of crashing the card.
         const b = BADGE[node.health.status as HealthReport["status"]] ?? BADGE.warn;
         return (
-          <Pill tone={b.tone} icon={b.icon} title={`硬件体检 · ${new Date(node.health.checkedAt).toLocaleString("zh-CN", { hour12: false })}`}>
+          <Pill tone={b.tone} icon={b.icon} title={`硬件体检于 ${new Date(node.health.checkedAt).toLocaleString("zh-CN", { hour12: false })}`}>
             {b.label}
           </Pill>
         );

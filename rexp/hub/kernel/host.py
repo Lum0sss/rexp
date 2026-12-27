@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import inspect
+import logging
 import re
 import threading
 import time
@@ -25,6 +26,9 @@ from rexp.hub.kernel.event_bus import EventBus
 from rexp.hub.kernel.registry import PluginRegistry
 from rexp.hub.kernel.ssh_runner import SshRunner
 from rexp.hub.kernel.store import TelemetryStore
+
+
+_LOG = logging.getLogger("rexp.hub.kernel.host")
 
 
 def _now_ms() -> int:
@@ -162,28 +166,54 @@ def authenticate_hub_request(
     auth_ctx = plugin_host.authenticate(headers, remote_addr=remote_addr)
     if auth_ctx is not None:
         return auth_ctx
-    if plugin_host.is_auth_fail_closed:
+    active_provider = str(getattr(plugin_host, "active_auth_id", "none") or "none").strip().lower()
+    if (
+        plugin_host.is_auth_fail_closed
+        or active_provider == "none"
+        or not plugin_host.is_module_enabled("account-bindings")
+    ):
         return None
-    auth_hdr = ""
-    if hasattr(headers, "get"):
-        auth_hdr = str(headers.get("authorization") or headers.get("Authorization") or "").strip()
+    auth_vals: list[str] = []
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "authorization":
+                auth_vals.append(str(v))
+    elif hasattr(headers, "get"):
+        val = headers.get("authorization")
+        if val is not None:
+            auth_vals.append(str(val))
+    if len(auth_vals) != 1:
+        return None
+    auth_hdr = auth_vals[0].strip()
     parts = auth_hdr.split(None, 1)
-    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].startswith("rexp_"):
-        store = hub_store if hub_store is not None else plugin_host.get_hub_store()
-        if store is not None:
-            row = store.verify_api_key(parts[1].strip())
-            if row is not None:
-                role = row.get("role")
-                if role not in ("viewer", "writer", "admin"):
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        raw_token = parts[1].strip()
+        if raw_token.startswith("rexp_"):
+            store = hub_store if hub_store is not None else plugin_host.get_hub_store()
+            if store is not None:
+                try:
+                    row = store.verify_api_key(raw_token, expected_provider=active_provider)
+                except Exception as exc:
+                    _LOG.warning("API key verification failed: %s", exc)
                     return None
-                return AuthContext(
-                    user_id=row["auth_subject"],
-                    name=row["auth_subject"],
-                    groups=(f"role:{role}",),
-                    role=role,
-                    strategy="api-key",
-                    authenticated=True,
-                )
+                if (
+                    plugin_host.is_auth_fail_closed
+                    or str(getattr(plugin_host, "active_auth_id", "none") or "none").strip().lower() != active_provider
+                    or not plugin_host.is_module_enabled("account-bindings")
+                ):
+                    return None
+                if row is not None:
+                    role = row.get("role")
+                    if role not in ("viewer", "writer", "admin"):
+                        return None
+                    return AuthContext(
+                        user_id=row["auth_subject"],
+                        name=row["auth_subject"],
+                        groups=(f"role:{role}",),
+                        role=role,
+                        strategy="api-key",
+                        authenticated=True,
+                    )
     return None
 
 
@@ -880,6 +910,8 @@ class PluginHost:
                 parse_external_threshold_policy(jobs_cfg),
                 extract_external_threshold_overrides(jobs_cfg),
             )
+            mon_mod_cfg = self.registry.get_plugin_config("modules", "monitor") or {}
+            self.store.set_zone_labels(mon_mod_cfg.get("zoneLabels") or manifest.get("zoneLabels"))
 
             # Refresh monitoring mode & grace unless explicitly pinned via CLI flags
             mon_cfg = manifest.get("monitoring") if isinstance(manifest.get("monitoring"), Mapping) else {}

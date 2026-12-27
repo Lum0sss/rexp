@@ -8,6 +8,11 @@ from __future__ import annotations
 
 from typing import Optional
 
+try:
+    from pydantic import StrictBool
+except ImportError:  # pragma: no cover - defensive fallback
+    StrictBool = bool  # type: ignore[misc, assignment]
+
 from rexp.hub.client import HubClient
 
 
@@ -101,7 +106,7 @@ def build_hub_mcp(
         return _client().slurm_submit(spec)
 
     @mcp.tool()
-    def slurm_cancel_job(job_id: str, confirm: bool = False) -> dict:
+    def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> dict:
         """Cancel an active Slurm job by job_id (requires confirm=True)."""
         if confirm is not True:
             raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id}")
@@ -150,9 +155,26 @@ def build_hub_mcp(
         return _client().cloud_wallet(provider)
 
     @mcp.tool()
-    def zone_storage_info(zone: Optional[str] = None, refresh: bool = False) -> dict:
-        """Inspect Zone shared storage mount paths (/mnt/zone-shared), live mount health, 1-level directory listing, and HF_HUB_OFFLINE hints."""
-        return _client().zone_storage(zone=zone, refresh=refresh)
+    def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False, subpath: str = "") -> dict:
+        """Inspect Zone shared storage mount paths (/mnt/zone-shared), live mount health, disk usage, multi-level read-only listing, and HF_HUB_OFFLINE hints."""
+        return _client().zone_storage(zone=zone, refresh=refresh, subpath=subpath or None)
+
+    @mcp.tool()
+    def zone_storage_update(
+        zone: str,
+        mount_path: str,
+        probe_node: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> dict:
+        """Admin-only: update and persist a Zone's shared storage configuration (mount_path, optional probe_node, optional note)."""
+        return _client().zone_storage_update(zone, mount_path, probe_node=probe_node, note=note)
+
+    @mcp.tool()
+    def zone_storage_reset(zone: str, confirm: StrictBool = False) -> dict:
+        """Admin-only: remove a Zone's custom shared storage override and restore defaults (requires confirm=True)."""
+        if confirm is not True:
+            raise ValueError(f"Pass confirm=True after explicit admin confirmation to reset zone storage {zone}")
+        return _client().zone_storage_reset(zone)
 
     if include_legacy:
         @mcp.tool()
@@ -281,9 +303,9 @@ def build_hub_mcp(
             return _client().submit(node_id, project_dir, config_file, version=version)
 
         @mcp.tool()
-        def manage_run(node_id: str, run_id: str, action: str, confirm: bool = False) -> dict:
+        def manage_run(node_id: str, run_id: str, action: str, confirm: StrictBool = False) -> dict:
             """Legacy: Manage a Node-Agent run."""
-            if action in ("cancel", "clean") and not confirm:
+            if action in ("cancel", "clean") and confirm is not True:
                 raise ValueError(f"Pass confirm=True after explicit user confirmation to {action} {node_id}/{run_id}")
             return _client().node_run_action(node_id, run_id, action, confirm=confirm)
 

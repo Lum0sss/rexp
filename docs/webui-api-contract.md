@@ -274,7 +274,7 @@ Assembled shape:
       "api_url": "http://198.51.100.21:8787",
       "node_instance_id": "6f1c2c3e-....",
       "status": "active",
-      "description": "A100 x4 机房",
+      "description": "A100 x4 cluster",
       "ssh_tunnel": null,
       "online": true,
       "info": {

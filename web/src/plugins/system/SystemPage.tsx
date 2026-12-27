@@ -30,10 +30,11 @@ import { Pill, type PillTone } from "../../components/ui/Pill";
 import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
-import { acceleratorCollected, acceleratorLabel, featureKind, featureLabel, sortFeatures, zoneLabel } from "../../lib/fleet";
+import { acceleratorCollected, acceleratorLabel, featureKind, featureLabel, sortFeatures, zoneLabel, type ZoneLabels } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
+import { useZoneLabels } from "../../lib/zone-labels";
 import type {
   Capabilities,
   FutureProviderBlueprint,
@@ -96,6 +97,18 @@ function pluginStatusMeta(p: PluginEntry): { tone: PillTone; icon: React.Compone
   }
 }
 
+/**
+ * A string that changes whenever module `id` is toggled / restarted / upgraded (also by another
+ * admin, via the SSE plugins frame) or after a manifest reload from this page. Primitive, so the
+ * memoised cards that receive it skip the live ticks. `""` while the plugin list is not loaded yet:
+ * the cards treat its arrival as "nothing changed", so a cold load fetches once, not twice.
+ */
+function pluginReloadKey(modules: PluginEntry[] | undefined, id: string, reloads: number): string {
+  if (!modules) return "";
+  const p = modules.find((m) => m.id === id);
+  return `${p ? `${p.enabled}:${p.status}:${p.version}:${p.startedAt ?? ""}` : "-"}#${reloads}`;
+}
+
 /** Live state of a configured host, read from the snapshot (static-ssh node id == host id). */
 function hostLive(host: StaticHostConfig, node: NodeSnapshot | undefined): { tone: DotTone; label: string } {
   if (!host.enabled) return { tone: "off", label: "已停用" };
@@ -140,6 +153,7 @@ function HostRow({
   editing,
   onEdit,
   onDelete,
+  zoneLabels,
 }: {
   host: StaticHostConfig;
   node: NodeSnapshot | undefined;
@@ -147,6 +161,7 @@ function HostRow({
   editing: boolean;
   onEdit: () => void;
   onDelete: () => void;
+  zoneLabels?: ZoneLabels;
 }) {
   const live = hostLive(host, node);
   const OsIcon = host.os === "windows" ? Monitor : Server;
@@ -202,11 +217,11 @@ function HostRow({
               </span>
             ))}
           </div>
-          <HostScheduling host={host} />
+          <HostScheduling host={host} zoneLabels={zoneLabels} />
           {(host.note || host.id !== host.name) && (
             <div className="mt-1 truncate font-mono text-[10.5px] text-ink-4">
               {host.id}
-              {host.note ? ` · ${host.note}` : ""}
+              {host.note ? `（${host.note}）` : ""}
             </div>
           )}
         </div>
@@ -224,7 +239,7 @@ function HostRow({
 }
 
 /** Scheduling identity of a host: zone, Slurm node name, capability tags and masked cards. */
-function HostScheduling({ host }: { host: StaticHostConfig }) {
+function HostScheduling({ host, zoneLabels }: { host: StaticHostConfig; zoneLabels?: ZoneLabels }) {
   const features = sortFeatures((host.features ?? []).filter((f) => featureKind(f) !== "zone"));
   const masked = host.excludedGpus ?? [];
   if (!host.zone && !host.slurmNode && features.length === 0 && masked.length === 0) return null;
@@ -232,7 +247,7 @@ function HostScheduling({ host }: { host: StaticHostConfig }) {
     <div className="mt-1.5 flex flex-wrap items-center gap-1">
       {host.zone && (
         <Pill icon={MapPin} title="调度区域">
-          {zoneLabel(host.zone)}
+          {zoneLabel(host.zone, zoneLabels)}
         </Pill>
       )}
       {host.slurmNode && (
@@ -261,11 +276,11 @@ function HostScheduling({ host }: { host: StaticHostConfig }) {
 type PluginGroupKey = "providers" | "schedulers" | "collectors" | "modules" | "auth";
 
 const PLUGIN_GROUPS: Array<{ key: PluginGroupKey; title: string; sub: string }> = [
-  { key: "providers", title: "算力来源", sub: "Providers · 发现节点" },
-  { key: "schedulers", title: "调度器", sub: "Schedulers · Slurm 作业与单卡 Drain" },
-  { key: "collectors", title: "指标采集", sub: "Collectors · 采集探针" },
-  { key: "modules", title: "功能模块", sub: "Modules · 业务接口" },
-  { key: "auth", title: "认证策略", sub: "Auth · 登录与权限" },
+  { key: "providers", title: "算力来源", sub: "Providers — 发现节点" },
+  { key: "schedulers", title: "调度器", sub: "Schedulers — Slurm 作业与单卡 Drain" },
+  { key: "collectors", title: "指标采集", sub: "Collectors — 采集探针" },
+  { key: "modules", title: "功能模块", sub: "Modules — 业务接口" },
+  { key: "auth", title: "认证策略", sub: "Auth — 登录与权限" },
 ];
 
 function basename(path: string): string {
@@ -318,12 +333,12 @@ function ManifestCard({
               {m && (
                 <>
                   <span className="font-mono text-[11px]">{basename(m.configPath)}</span>
-                  <span>· schema v{m.schemaVersion}</span>
-                  <span>· {m.loadedFromFile ? "来自清单文件" : "未找到清单，使用内置默认"}</span>
+                  <span>schema v{m.schemaVersion}</span>
+                  <span>{m.loadedFromFile ? "来自清单文件" : "未找到清单，使用内置默认"}</span>
                 </>
               )}
               <span>
-                · <span className="tabular-nums text-ink-2">{running}</span>/{enabled} 个已启用插件运行中
+                <span className="tabular-nums text-ink-2">{running}</span>/{enabled} 个已启用插件运行中
               </span>
             </div>
           </div>
@@ -466,6 +481,8 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const isAdmin = ctx.user?.role === "admin";
   const monitoring = ctx.snapshot?.monitoring;
+  // Stable across SSE frames: only changes when the Hub's configured zone names change.
+  const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
 
   const pushToast = useCallback((t: { tone: "ok" | "crit"; text: string; action?: { label: string; run: () => void } }) => {
     toast.push(t);
@@ -589,13 +606,19 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const graceSec = Math.round((monitoring?.standbyGraceMs ?? 15000) / 1000);
   // The AI card refetches its config when ai-mcp is toggled / restarted (also by another admin,
   // via the SSE plugins frame) or after a reload from this page — no full-page refresh needed.
-  const aiMcp = ctx.plugins?.modules?.find((p) => p.id === "ai-mcp");
-  const aiReloadKey = `${aiMcp ? `${aiMcp.enabled}:${aiMcp.status}:${aiMcp.version}:${aiMcp.startedAt ?? ""}` : "-"}#${pluginReloads}`;
+  const aiReloadKey = pluginReloadKey(ctx.plugins?.modules, "ai-mcp", pluginReloads);
+  // Same for the API Keys band: enabling / disabling / restarting account-bindings re-reads the list.
+  const accountBindingsReloadKey = pluginReloadKey(ctx.plugins?.modules, "account-bindings", pluginReloads);
 
   return (
     <div className="space-y-6" data-testid="system-page">
-      {/* ── AI CLI integration: MCP endpoint, tool tiers, client snippets, live SKILL.md ── */}
-      <AiIntegrationCard user={ctx.user} reloadKey={aiReloadKey} />
+      {/* ── AI CLI integration: MCP endpoint, tool tiers, client snippets, live SKILL.md, API keys ── */}
+      <AiIntegrationCard
+        user={ctx.user}
+        reloadKey={aiReloadKey}
+        accountBindingsReloadKey={accountBindingsReloadKey}
+        serverOffsetMs={ctx.serverOffsetMs}
+      />
 
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (
@@ -683,6 +706,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                   editing={editorOpen && editing?.id === h.id}
                   onEdit={() => openEditor(h)}
                   onDelete={() => void handleDelete(h)}
+                  zoneLabels={zoneLabels}
                 />
               ))}
             </AnimatePresence>
@@ -759,6 +783,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             initial={editing}
             existingIds={hosts.map((h) => h.id)}
             gpuSlots={editingGpuSlots}
+            zoneLabels={zoneLabels}
             saving={saving}
             onSubmit={(p) => void handleSave(p)}
             onCancel={closeEditor}

@@ -3,12 +3,13 @@ import { AnimatePresence, motion } from "motion/react";
 import { Blocks, Cloud, CloudOff, LayoutGrid, Rows3, Search, SearchX, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
-import { gibText, nodeZone, parseFreeVramGiB, ZONES } from "../../lib/fleet";
+import { gibText, nodeZone, parseFreeVramGiB, zoneDisplayTier, ZONES } from "../../lib/fleet";
 import { serverNow } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { useCoarseClock } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
+import { useZoneLabels } from "../../lib/zone-labels";
 import type { ZoneId } from "../../types";
 import { FleetSummary } from "./FleetSummary";
 import { MatrixLegend } from "./GpuMatrix";
@@ -175,6 +176,8 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   // tab is hidden. Mapped onto the hub clock: every `updatedAt` / `idleSince` is a hub timestamp.
   const browserNow = useCoarseClock(5000);
   const now = serverNow(ctx.serverOffsetMs, browserNow);
+  // Stable across SSE frames: only changes when the Hub's configured zone names change.
+  const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const setViewMode = useCallback((v: ViewMode) => {
@@ -355,24 +358,28 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const zoneOptions = useMemo<SegmentedOption<ZoneFilter>[]>(
     () => [
       { value: "all", label: "全部区域", count: zoneCounts.all },
-      // Optional zones (Zone C · 独立网) appear once populated — or while selected, so a filter never vanishes under the user.
-      ...ZONES.filter((z) => !z.optional || zoneCounts[z.id] > 0 || zoneFilter === z.id).map((z) => ({
-        value: z.id as ZoneFilter,
-        icon: z.id === "cloud" ? Cloud : undefined,
-        label:
-          z.id === "cloud" ? (
-            z.label
-          ) : (
-            <>
-              {z.label}
-              <span className="hidden sm:inline"> · {z.tier}</span>
-            </>
-          ),
-        count: zoneCounts[z.id],
-        title: z.title,
-      })),
+      // Optional zones (Zone C, 独立网) appear once populated — or while selected, so a filter never vanishes under the user.
+      ...ZONES.filter((z) => !z.optional || zoneCounts[z.id] > 0 || zoneFilter === z.id).map((z) => {
+        // Hub-configured name (zoneLabels) first, else the built-in tier; none → just "Zone A".
+        const tier = zoneDisplayTier(z.id, zoneLabels);
+        return {
+          value: z.id as ZoneFilter,
+          icon: z.id === "cloud" ? Cloud : undefined,
+          label:
+            z.id === "cloud" || !tier ? (
+              z.label
+            ) : (
+              <>
+                {z.label}
+                <span className="hidden sm:inline">（{tier}）</span>
+              </>
+            ),
+          count: zoneCounts[z.id],
+          title: tier && tier !== z.tier ? `${z.label}（${tier}）` : z.title,
+        };
+      }),
     ],
-    [zoneCounts, zoneFilter]
+    [zoneCounts, zoneFilter, zoneLabels]
   );
 
   const animKey = `${viewMode}|${statusFilter}|${zoneFilter}|${minFreeVramGiB}`;
@@ -383,7 +390,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       {ctx.snapshot && <FleetSummary nodes={nodes} summary={ctx.snapshot.summary} />}
 
       <section aria-label="节点" className="space-y-3">
-        {/* ── Toolbar: search · status · zone · free VRAM · view ─
+        {/* ── Toolbar: search / status / zone / free VRAM / view ─
             Phone: every filter gets its own full-width row, so the last option is never clipped. */}
         <div data-testid="monitor-toolbar" className="flex flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center lg:gap-2.5">
           <div className="flex items-center gap-2 lg:w-64 lg:shrink-0">
@@ -485,10 +492,10 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           <p className="text-[12px] text-ink-3">
             {filtered.length === nodes.length ? (
               <>
-                <span className="tabular-nums text-ink-2">{nodes.length}</span> 台主机 ·{" "}
+                <span className="tabular-nums text-ink-2">{nodes.length}</span> 台主机，
                 <span className="tabular-nums text-ink-2">{usableCount}</span> 张可用 GPU
-                {faultyCount > 0 && <span className="tabular-nums"> · {faultyCount} 张故障屏蔽</span>}
-                <span className="hidden 2xl:inline"> · 悬停 GPU 看归属，点击主机排除 / 恢复单卡</span>
+                {faultyCount > 0 && <span className="tabular-nums">，{faultyCount} 张故障屏蔽</span>}
+                <span className="hidden 2xl:inline">；悬停 GPU 看归属，点击主机排除 / 恢复单卡</span>
               </>
             ) : (
               <>
@@ -500,7 +507,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             )}
             {minFreeMiB > 0 && (
               <span data-testid="vram-scope" className="block text-ink-3" title="可调度 = 未屏蔽、未排除、未撤下的卡；无实时遥测（待机 / 仅 Slurm / 读数过期 / 采集异常）的主机按不满足处理">
-                实时可用显存 ≥ <span className="tabular-nums text-ink-2">{gibText(minFreeVramGiB)}</span> GiB · 已排除
+                实时可用显存 ≥ <span className="tabular-nums text-ink-2">{gibText(minFreeVramGiB)}</span> GiB，已排除
                 {noLiveVram > 0 ? <span className="tabular-nums"> {noLiveVram} 台</span> : null}无实时遥测的待机节点
               </span>
             )}

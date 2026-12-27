@@ -285,7 +285,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         setSession(s);
         toast.push({
           tone: "ok",
-          text: `开发卡已申请 · 作业 #${res.jobId ?? "?"}`,
+          text: `开发卡已申请：作业 #${res.jobId ?? "?"}`,
           detail: s?.node ? `分配到 ${s.node}，连接方式见右侧卡片` : "等待 Slurm 分配节点，分配后右侧卡片自动给出连接方式",
         });
       } else {
@@ -353,7 +353,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
           <>
             <div className="flex items-center justify-between gap-2 text-[12px]">
               <span className="min-w-0 text-ink-2">
-                <b className="font-semibold text-ink">1</b> 张 GPU<span className="text-ink-3"> · 无感借卡</span>
+                <b className="font-semibold text-ink">1</b> 张 GPU<span className="text-ink-3">（无感借卡）</span>
               </span>
               <span className={cn("shrink-0 text-[11.5px] tabular-nums", borrowFree ? "text-ok" : "text-warn")}>
                 {borrowFree ? `${borrowFree} 张空闲可借` : "需排队等空闲"}
@@ -365,7 +365,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
               title={borrowIgnores ? "借卡由节点守护进程在空闲 / 空载的卡中挑选，型号、特性与实时显存条件不参与" : undefined}
             >
               借卡目标：{pinnedPreempt?.nodeId ?? "自动选择可借节点"}
-              {borrowIgnores ? " · 不按型号 / 特性 / 实时显存筛选" : ""}
+              {borrowIgnores ? "，不按型号 / 特性 / 实时显存筛选" : ""}
             </div>
           </>
         ) : (
@@ -373,8 +373,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
             <div className="flex items-center justify-between gap-2 text-[12px]">
               <span className="min-w-0 text-ink-2">
                 <b className="font-semibold text-ink">{need}</b> 张{pick.gpuType ? ` ${gpuTypeLabel(pick.gpuType)}` : " GPU"}
-                {pick.features.length > 0 && <span className="text-ink-3"> · 需 {pick.features.map(featureLabel).join(" + ")}</span>}
-                {minVram !== null && need > 0 && <span className="text-ink-3"> · 单卡实时剩余 ≥ {gibText(minVram)} GiB</span>}
+                {pick.features.length > 0 && <span className="text-ink-3">，需 {pick.features.map(featureLabel).join(" + ")}</span>}
+                {minVram !== null && need > 0 && <span className="text-ink-3">，单卡实时剩余 ≥ {gibText(minVram)} GiB</span>}
               </span>
               <span
                 className={cn(
@@ -405,7 +405,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         )}
         {best && !borrowing && (
           <div className="mt-1 text-[11px] text-ink-3">
-            空闲最多：<span className="text-ink-2">{best.displayName}</span>（{best.available} 张）· 最终由 Slurm 决定落点
+            空闲最多：<span className="text-ink-2">{best.displayName}</span>（{best.available} 张），最终由 Slurm 决定落点
           </div>
         )}
       </div>
@@ -436,8 +436,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
                   on={borrow}
                   onToggle={() => setBorrow((v) => !v)}
                   icon={ArrowRightLeft}
-                  title="无感借卡（空闲借用 · 遇需冻结）"
-                  subtitle="不进 Slurm 队列 · 无需 CPU / 内存 / 时限"
+                  title="无感借卡（空闲借用，遇需冻结）"
+                  subtitle="不进 Slurm 队列，无需 CPU / 内存 / 时限"
                   testId="borrow-mode-toggle"
                 />
               )}
@@ -465,7 +465,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
                   <SignalToggle on={signal} onToggle={() => setSignal((v) => !v)} />
                 </>
               )}
-              <Field label="工作目录" hint="可选 · 绝对路径" error={errors.workdir}>
+              <Field label="工作目录" hint="可选，绝对路径" error={errors.workdir}>
                 <TextInput value={workdir} onChange={setWorkdir} placeholder="/srv/rexp/projects/demo" mono invalid={!!errors.workdir} />
               </Field>
             </>
@@ -490,7 +490,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
                 errors={errors}
                 idPrefix="dev"
               />
-              <Field label="工作目录" hint="可选 · VS Code 打开的目录" error={errors.workdir}>
+              <Field label="工作目录" hint="可选，VS Code 打开的目录" error={errors.workdir}>
                 <TextInput value={devWorkdir} onChange={setDevWorkdir} placeholder="/srv/rexp/projects/demo" mono invalid={!!errors.workdir} />
               </Field>
               <p className="flex items-start gap-1.5 text-[11.5px] leading-relaxed text-ink-3">
@@ -513,7 +513,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
               <Field label="配置" error={errors.config}>
                 <TextInput value={config} onChange={setConfig} placeholder="configs/base.yaml" mono invalid={!!errors.config} />
               </Field>
-              <Field label="工作目录" hint="可选 · 配置路径相对于此目录" error={errors.workdir}>
+              <Field label="工作目录" hint="可选，配置路径相对于此目录" error={errors.workdir}>
                 <TextInput value={expWorkdir} onChange={setExpWorkdir} placeholder="/srv/rexp/projects/qwen3" mono invalid={!!errors.workdir} />
               </Field>
               <div data-testid="experiment-command" className="space-y-1">
@@ -612,8 +612,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
               <Laptop className={cn("size-4 shrink-0", sessionEnded ? "text-ink-4" : live.pending ? "text-warn" : "text-ok")} />
               <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
                 开发卡 #{session.jobId}
-                <span className="font-normal text-ink-3">
-                  {" · "}
+                <span className="ml-1.5 font-normal text-ink-3">
                   {sessionEnded ? "会话已结束" : live.node ? live.node : "等待分配节点…"}
                 </span>
               </span>
@@ -642,7 +641,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
             {!sessionEnded && live.sshCommand && <CopyField label="SSH" value={live.sshCommand} />}
             {!sessionEnded && <CopyField label="附着" value={live.srunAttachCommand} />}
             <p className="text-[10.5px] text-ink-4">
-              {live.workdir ? `工作目录 ${live.workdir} · ` : ""}结束开发请在作业队列中取消，立即释放卡
+              {live.workdir ? `工作目录 ${live.workdir}；` : ""}结束开发请在作业队列中取消，立即释放卡
             </p>
           </motion.div>
         )}
@@ -885,14 +884,14 @@ function SignalToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
       title="到时前 2 分钟发 USR1"
       subtitle={
         <>
-          程序收到信号后保存 checkpoint · <span className="whitespace-nowrap">--signal={SIGNAL}</span>
+          程序收到信号后保存 checkpoint，<span className="whitespace-nowrap">--signal={SIGNAL}</span>
         </>
       }
     />
   );
 }
 
-/** One named on/off option of the launch form: icon · title + what it does · switch (one-shot transitions only). */
+/** One named on/off option of the launch form: icon, title + what it does, switch (one-shot transitions only). */
 function ToggleRow({
   on,
   onToggle,

@@ -392,7 +392,7 @@ test("a light-occupied card is its own cell state, schedulable, never rogue", ()
   const light = c.cells.find((cell) => cell.state === "light");
   assert.equal(light.freeMiB, 22528);
   assert.equal(light.totalMiB, 24576);
-  assert.match(light.note, /轻占用 · 剩 22\.0 GiB · jupyter · carol/);
+  assert.match(light.note, /轻占用，剩 22\.0 GiB，jupyter [/] carol/);
   assert.equal(c.cells.find((cell) => cell.physical === 0).freeMiB, 24576 - 18, "idle card: total − used");
   assert.equal(c.lightBelow, 0, "no filter: nothing is below a threshold");
 });

@@ -132,7 +132,7 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
               : status.state === "error"
                 ? status.detail
                 : status.state === "slurm"
-                  ? "仅 Slurm 纳管 · 无逐卡遥测"
+                  ? "仅 Slurm 纳管，无逐卡遥测"
                   : status.state === "standby" || status.state === "frozen"
                     ? "待机中"
                     : "等待数据…"}
