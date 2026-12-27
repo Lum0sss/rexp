@@ -493,13 +493,14 @@ def create_hub_asgi_app(
     hub_service: HubService | None = None
     hub_api: HubApi | None = None
 
-    if hub_dir is not None and enable_legacy_api:
+    if hub_dir is not None:
         hub_store = HubStore(str(hub_dir))
-        svc_kwargs: dict[str, Any] = {"verify_tls": verify_tls}
-        if admin_ttl_seconds is not None:
-            svc_kwargs["admin_ttl_seconds"] = admin_ttl_seconds
-        hub_service = HubService(hub_store, **svc_kwargs)
-        hub_api = HubApi(hub_service)
+        if enable_legacy_api:
+            svc_kwargs: dict[str, Any] = {"verify_tls": verify_tls}
+            if admin_ttl_seconds is not None:
+                svc_kwargs["admin_ttl_seconds"] = admin_ttl_seconds
+            hub_service = HubService(hub_store, **svc_kwargs)
+            hub_api = HubApi(hub_service)
 
     owns_kernel = kernel is None
     if kernel is not None:
@@ -522,6 +523,7 @@ def create_hub_asgi_app(
                 coalesce_ms=sse_coalesce_ms,
                 heartbeat_ms=sse_heartbeat_ms,
                 stall_threshold_ms=stall_threshold_ms,
+                hub_store=hub_store,
             )
         except Exception:
             if hub_store is not None:

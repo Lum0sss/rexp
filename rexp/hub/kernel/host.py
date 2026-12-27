@@ -389,6 +389,13 @@ class PluginContext:
             entry = self.host.collectors.get(collector_id)
             return entry["plugin"] if entry and entry["enabled"] else None
 
+    def get_hub_store(self) -> Any:
+        return self.host.get_hub_store()
+
+    @property
+    def hub_store(self) -> Any:
+        return self.host.get_hub_store()
+
 
 def _call_auth_plugin(plugin: Any, headers: Mapping[str, str], remote_addr: str | None) -> AuthContext | None:
     fn = plugin.authenticate
@@ -414,6 +421,8 @@ class PluginHost:
         ssh_runner: SshRunner,
         monitoring_mode: str | None = None,
         standby_grace_s: float | None = None,
+        hub_store: Any = None,
+        hub_store_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._auth_lock = threading.RLock()
@@ -423,6 +432,9 @@ class PluginHost:
         self.event_bus = event_bus
         self.store = store
         self.ssh_runner = ssh_runner
+        self._hub_store: Any = hub_store
+        self._hub_store_factory = hub_store_factory
+        self._owns_hub_store = False
 
         self.auth_plugins: dict[str, dict[str, Any]] = {}
         self.schedulers: dict[str, dict[str, Any]] = {}
@@ -471,6 +483,17 @@ class PluginHost:
         with self._lock:
             entry = self.modules.get(module_id)
             return bool(entry and entry.get("enabled"))
+
+    def get_hub_store(self) -> Any:
+        with self._lock:
+            if self._hub_store is None and self._hub_store_factory is not None:
+                self._hub_store = self._hub_store_factory()
+                self._owns_hub_store = True
+            return self._hub_store
+
+    @property
+    def hub_store(self) -> Any:
+        return self.get_hub_store()
 
     # ------------------------------------------------------------------
     # Monitoring & On-Demand lifecycle
@@ -1078,3 +1101,13 @@ class PluginHost:
                 except Exception:
                     pass
         self.ssh_runner.stop_all()
+        with self._lock:
+            owned_hub_store = self._hub_store if self._owns_hub_store else None
+            if self._owns_hub_store:
+                self._hub_store = None
+                self._owns_hub_store = False
+        if owned_hub_store is not None:
+            try:
+                owned_hub_store.close()
+            except Exception:
+                pass

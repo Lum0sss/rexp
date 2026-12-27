@@ -24,6 +24,7 @@ from rexp.hub.plugins.collectors import (
     WinCpuCollector,
 )
 from rexp.hub.plugins.modules import (
+    AccountBindingsModulePlugin,
     AiMcpModulePlugin,
     CloudModulePlugin,
     HealthModulePlugin,
@@ -33,6 +34,7 @@ from rexp.hub.plugins.modules import (
     PreemptionModulePlugin,
     ZonesModulePlugin,
 )
+from rexp.hub.store import HubStore
 from rexp.hub.plugins.modules.jobs import run_drain_guard_reconcile
 from rexp.hub.plugins.providers import (
     AutoDLProvider,
@@ -192,6 +194,10 @@ class HubKernel:
             except Exception as exc:
                 _LOG.warning("Periodic drain guard tick failed: %s", exc)
 
+    @property
+    def hub_store(self) -> HubStore:
+        return self.plugin_host.get_hub_store()
+
     def healthz(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -226,6 +232,8 @@ def create_hub_kernel(
     stall_threshold_ms: int | None = None,
     drain_guard_interval_s: float | None = None,
     discover_entry_points: bool = True,
+    hub_store: HubStore | None = None,
+    hub_dir: str | Path | None = None,
 ) -> HubKernel:
     """Instantiate, wire, and start the complete REXP Open Micro-Kernel."""
     file_cfg = load_kernel_config_file(config_path) if config_path else {}
@@ -286,6 +294,7 @@ def create_hub_kernel(
     store: TelemetryStore | None = None
     plugin_host: PluginHost | None = None
     sse_hub: SseHub | None = None
+    owned_eager_hub_store: HubStore | None = None
     try:
         store = TelemetryStore(
             sqlite_path=eff_sqlite,
@@ -299,6 +308,21 @@ def create_hub_kernel(
         )
         store.start_rollup()
 
+        eff_hub_store = hub_store
+        hub_store_factory = None
+        if eff_hub_store is None:
+            bindings_mod_cfg = registry.get_plugin_config("modules", "account-bindings") or {}
+            cfg_hub_dir = bindings_mod_cfg.get("hubDir")
+            if hub_dir is not None:
+                owned_eager_hub_store = HubStore(hub_dir)
+                eff_hub_store = owned_eager_hub_store
+            elif cfg_hub_dir:
+                hub_store_factory = lambda d=cfg_hub_dir: HubStore(d)
+            elif str(eff_sqlite) != ":memory:":
+                hub_store_factory = lambda p=Path(eff_sqlite).parent: HubStore(p)
+            else:
+                hub_store_factory = lambda: HubStore(":memory:")
+
         plugin_host = PluginHost(
             registry=registry,
             event_bus=event_bus,
@@ -306,7 +330,11 @@ def create_hub_kernel(
             ssh_runner=ssh_runner,
             monitoring_mode=monitoring_mode,
             standby_grace_s=standby_grace_s,
+            hub_store=eff_hub_store,
+            hub_store_factory=hub_store_factory,
         )
+        if owned_eager_hub_store is not None:
+            plugin_host._owns_hub_store = True
 
         # 1. Built-in Auth plugins (v1 default: `none`)
         plugin_host.register_auth(NoneAuthPlugin())
@@ -357,6 +385,7 @@ def create_hub_kernel(
         plugin_host.register_module(AiMcpModulePlugin())
         plugin_host.register_module(PreemptionModulePlugin())
         plugin_host.register_module(ZonesModulePlugin())
+        plugin_host.register_module(AccountBindingsModulePlugin())
 
         if discover_entry_points:
             plugin_host.load_external_entry_points()
@@ -431,6 +460,11 @@ def create_hub_kernel(
                 ssh_runner.stop_all()
             except Exception:
                 pass
+            if owned_eager_hub_store is not None:
+                try:
+                    owned_eager_hub_store.close()
+                except Exception:
+                    pass
         if store is not None:
             try:
                 store.close()

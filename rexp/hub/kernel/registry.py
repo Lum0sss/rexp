@@ -43,6 +43,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
                 "emailHeader": "x-auth-request-email",
                 "groupsHeader": "x-auth-request-groups",
                 "adminGroups": ["admin"],
+                "writerGroups": [],
             },
         },
         "schedulers": {
@@ -84,6 +85,10 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
                 "cacheTtlSeconds": 30,
                 "maxEntries": 100,
                 "zones": {},
+            },
+            "account-bindings": {
+                "enabled": True,
+                "privilegedUsernames": [],
             },
         },
     },

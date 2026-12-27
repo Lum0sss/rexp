@@ -543,6 +543,7 @@ def make_hub_server(
             coalesce_ms=sse_coalesce_ms,
             heartbeat_ms=sse_heartbeat_ms,
             stall_threshold_ms=stall_threshold_ms,
+            hub_store=store,
         )
     except Exception:
         store.close()

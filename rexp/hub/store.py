@@ -9,14 +9,132 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
 import time
+from typing import Iterable
 
 from rexp.core.state_store import now_iso
 
 _PBKDF2_ITERATIONS = 200_000
+_DUMMY_PASSWORD_HASH = f"pbkdf2_sha256${_PBKDF2_ITERATIONS}${'0' * 32}${'0' * 64}"
+_HUB_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_POSIX_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_LEGACY_LINKS_SETTING_KEY = "auth_legacy_links"
+
+FORBIDDEN_SYSTEM_SERVER_USERNAMES: frozenset[str] = frozenset({
+    "root",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "games",
+    "man",
+    "lp",
+    "mail",
+    "news",
+    "uucp",
+    "proxy",
+    "www-data",
+    "backup",
+    "list",
+    "irc",
+    "gnats",
+    "nobody",
+    "sshd",
+    "systemd-network",
+    "systemd-resolve",
+    "slurm",
+    "munge",
+    "sudo",
+    "wheel",
+    "adm",
+})
+
+
+class AccountBindingError(ValueError):
+    """Structured validation or security error for account bindings and legacy linking."""
+
+    def __init__(self, message: str, *, code: str = "INVALID_BINDING", status: int = 400) -> None:
+        super().__init__(message)
+        self.code = str(code)
+        self.status = int(status)
+
+
+def validate_hub_username(raw: object, *, label: str = "username") -> str:
+    if not isinstance(raw, str):
+        raise AccountBindingError(f"{label} must be a string", code="INVALID_USERNAME", status=400)
+    clean = raw.strip()
+    if (
+        not clean
+        or clean in (".", "..")
+        or clean.startswith("-")
+        or not _HUB_USERNAME_RE.fullmatch(clean)
+    ):
+        raise AccountBindingError(
+            f"{label} must match [A-Za-z0-9_.-]{{1,64}} and not start with '-'",
+            code="INVALID_USERNAME",
+            status=400,
+        )
+    return clean
+
+
+def validate_node_id(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise AccountBindingError("node_id must be a string", code="INVALID_NODE_ID", status=400)
+    clean = raw.strip()
+    if not clean or ".." in clean or not _NODE_ID_RE.fullmatch(clean):
+        raise AccountBindingError(
+            f"Invalid node_id: {raw!r}",
+            code="INVALID_NODE_ID",
+            status=400,
+        )
+    return clean
+
+
+def validate_posix_username(
+    raw: object,
+    *,
+    label: str = "server_username",
+    forbid_system: bool = True,
+) -> str:
+    if not isinstance(raw, str):
+        raise AccountBindingError(
+            f"{label} must be a string",
+            code="INVALID_SERVER_USERNAME",
+            status=400,
+        )
+    clean = raw.strip()
+    if not _POSIX_USERNAME_RE.fullmatch(clean):
+        raise AccountBindingError(
+            f"{label} must match POSIX regex ^[a-z_][a-z0-9_-]{{0,31}}$",
+            code="INVALID_SERVER_USERNAME",
+            status=400,
+        )
+    if forbid_system and clean in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+        raise AccountBindingError(
+            f"Binding to privileged system username {clean!r} is forbidden",
+            code="PRIVILEGED_ACCOUNT_FORBIDDEN",
+            status=403,
+        )
+    return clean
+
+
+def validate_auth_provider(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise AccountBindingError("auth_provider must be a string", code="INVALID_AUTH_PROVIDER", status=400)
+    clean = raw.strip().lower()
+    if not _AUTH_PROVIDER_RE.fullmatch(clean):
+        raise AccountBindingError(
+            f"Invalid auth_provider: {raw!r}",
+            code="INVALID_AUTH_PROVIDER",
+            status=400,
+        )
+    return clean
 
 
 def hash_password(password: str) -> str:
@@ -49,10 +167,17 @@ def _token_digest(token: str) -> str:
 
 class HubStore:
     def __init__(self, hub_dir: str | Path):
+        self._lock = threading.RLock()
+        if str(hub_dir) == ":memory:":
+            self.hub_dir = Path(":memory:")
+            self.db_path = Path(":memory:")
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            return
         self.hub_dir = Path(hub_dir).expanduser().resolve()
         self.hub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.hub_dir / "hub.db"
-        self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -94,9 +219,13 @@ class HubStore:
                 CREATE TABLE IF NOT EXISTS user_node_bindings (
                     username TEXT NOT NULL,
                     node_id TEXT NOT NULL,
-                    node_instance_id TEXT NOT NULL,
-                    uid INTEGER NOT NULL,
+                    node_instance_id TEXT NOT NULL DEFAULT '',
+                    uid INTEGER NOT NULL DEFAULT -1,
                     verified_at TEXT NOT NULL,
+                    server_username TEXT NOT NULL DEFAULT '',
+                    auth_provider TEXT NOT NULL DEFAULT 'local',
+                    linked_legacy_user TEXT,
+                    updated_at TEXT,
                     PRIMARY KEY (username, node_id)
                 );
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -150,6 +279,27 @@ class HubStore:
             session_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "kind" not in session_cols:
                 self._conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
+            binding_cols = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(user_node_bindings)").fetchall()
+            }
+            if "server_username" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE user_node_bindings ADD COLUMN server_username TEXT NOT NULL DEFAULT ''"
+                )
+                self._conn.execute(
+                    "UPDATE user_node_bindings SET server_username = username WHERE server_username IS NULL OR server_username = ''"
+                )
+            if "auth_provider" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE user_node_bindings ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'"
+                )
+            if "linked_legacy_user" not in binding_cols:
+                self._conn.execute("ALTER TABLE user_node_bindings ADD COLUMN linked_legacy_user TEXT")
+            if "updated_at" not in binding_cols:
+                self._conn.execute("ALTER TABLE user_node_bindings ADD COLUMN updated_at TEXT")
+                self._conn.execute(
+                    "UPDATE user_node_bindings SET updated_at = verified_at WHERE updated_at IS NULL"
+                )
             self._conn.commit()
 
     # ---------------- nodes --------------------------------------------
@@ -334,28 +484,47 @@ class HubStore:
             final_hash = hash_password(password) if password else existing["password_hash"]
             final_enabled = int(existing["enabled"] if enabled is None else bool(enabled))
 
-            if final_username != target_username:
-                self._conn.execute(
-                    """
-                    UPDATE users SET username=?, role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
-                    WHERE username=?
-                    """,
-                    (final_username, final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
-                )
-                self._conn.execute("UPDATE sessions SET username=? WHERE username=?", (final_username, target_username))
-                self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, final_username))
-                self._conn.execute("UPDATE user_node_bindings SET username=? WHERE username=?", (final_username, target_username))
-                self._conn.execute("UPDATE user_notifications SET username=? WHERE username=?", (final_username, target_username))
-            else:
-                self._conn.execute(
-                    """
-                    UPDATE users SET role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
-                    WHERE username=?
-                    """,
-                    (final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
-                )
-                self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, target_username))
-            self._conn.commit()
+            try:
+                if final_username != target_username:
+                    self._conn.execute(
+                        """
+                        UPDATE users SET username=?, role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
+                        WHERE username=?
+                        """,
+                        (final_username, final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
+                    )
+                    self._conn.execute("UPDATE sessions SET username=? WHERE username=?", (final_username, target_username))
+                    self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, final_username))
+                    self._conn.execute("UPDATE user_node_bindings SET username=? WHERE username=?", (final_username, target_username))
+                    self._conn.execute(
+                        "UPDATE user_node_bindings SET linked_legacy_user=? WHERE linked_legacy_user=?",
+                        (final_username, target_username),
+                    )
+                    self._conn.execute("UPDATE user_notifications SET username=? WHERE username=?", (final_username, target_username))
+                    links = self._load_legacy_links_locked()
+                    changed_links = False
+                    if target_username in links and final_username not in links:
+                        links[final_username] = links.pop(target_username)
+                        changed_links = True
+                    for item in links.values():
+                        if item.get("legacy_username") == target_username:
+                            item["legacy_username"] = final_username
+                            changed_links = True
+                    if changed_links:
+                        self._save_legacy_links_locked(links)
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE users SET role=?, server_username=?, server_uid=?, password_hash=?, enabled=?
+                        WHERE username=?
+                        """,
+                        (final_role, final_server_user, final_uid, final_hash, final_enabled, target_username),
+                    )
+                    self._conn.execute("UPDATE sessions SET role=? WHERE username=? AND kind='web'", (final_role, target_username))
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         return self.get_user(final_username)
 
     def change_password(self, username: str, old_password: str, new_password: str) -> dict:
@@ -394,10 +563,32 @@ class HubStore:
             for r in rows
         ]
 
+    @staticmethod
+    def _format_user_node_binding(row: sqlite3.Row) -> dict:
+        raw = dict(row)
+        raw_uid = raw.get("uid")
+        uid_val = raw_uid if (type(raw_uid) is int and raw_uid > 0) else None
+        server_username = (raw.get("server_username") or "").strip() or raw["username"]
+        return {
+            "username": raw["username"],
+            "node_id": raw["node_id"],
+            "server_username": server_username,
+            "uid": uid_val,
+            "node_instance_id": raw.get("node_instance_id") or "",
+            "auth_provider": (raw.get("auth_provider") or "local").strip() or "local",
+            "linked_legacy_user": raw.get("linked_legacy_user") or None,
+            "verified_at": raw.get("verified_at") or "",
+            "updated_at": raw.get("updated_at") or raw.get("verified_at") or "",
+        }
+
     def get_binding(self, username: str, node_id: str, node_instance_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM user_node_bindings WHERE username=? AND node_id=? AND node_instance_id=?",
+                """
+                SELECT * FROM user_node_bindings
+                WHERE username=? AND node_id=? AND node_instance_id=? AND uid>=0
+                  AND (server_username IS NULL OR server_username='' OR server_username=username)
+                """,
                 (username, node_id, node_instance_id),
             ).fetchone()
         return dict(row) if row else None
@@ -405,16 +596,35 @@ class HubStore:
     def set_binding(self, username: str, node_id: str, node_instance_id: str, uid: int) -> dict:
         now = now_iso()
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM user_node_bindings WHERE username=? AND node_id=?",
+                (username, node_id),
+            ).fetchone()
+            if existing is not None:
+                existing_srv = (existing["server_username"] or "").strip()
+                if existing_srv and existing_srv != username:
+                    return {
+                        "username": username,
+                        "node_id": node_id,
+                        "node_instance_id": existing["node_instance_id"],
+                        "uid": existing["uid"],
+                        "verified_at": existing["verified_at"],
+                    }
             self._conn.execute(
                 """
-                INSERT INTO user_node_bindings(username, node_id, node_instance_id, uid, verified_at)
-                VALUES(?, ?, ?, ?, ?)
+                INSERT INTO user_node_bindings(
+                    username, node_id, node_instance_id, uid, verified_at,
+                    server_username, auth_provider, updated_at
+                )
+                VALUES(?, ?, ?, ?, ?, ?, 'local', ?)
                 ON CONFLICT(username, node_id) DO UPDATE SET
                     node_instance_id=excluded.node_instance_id,
                     uid=excluded.uid,
-                    verified_at=excluded.verified_at
+                    verified_at=excluded.verified_at,
+                    server_username=excluded.server_username,
+                    updated_at=excluded.updated_at
                 """,
-                (username, node_id, node_instance_id, uid, now),
+                (username, node_id, node_instance_id, uid, now, username, now),
             )
             self._conn.commit()
         return {
@@ -423,6 +633,499 @@ class HubStore:
             "node_instance_id": node_instance_id,
             "uid": uid,
             "verified_at": now,
+        }
+
+    def _load_legacy_links_locked(self) -> dict[str, dict]:
+        row = self._conn.execute(
+            "SELECT value FROM hub_settings WHERE key=?",
+            (_LEGACY_LINKS_SETTING_KEY,),
+        ).fetchone()
+        if not row:
+            return {}
+        try:
+            parsed = json.loads(row["value"])
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, dict] = {}
+        for k, v in parsed.items():
+            if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("legacy_username"), str):
+                out[k] = {
+                    "legacy_username": v["legacy_username"],
+                    "auth_provider": str(v.get("auth_provider") or "forward-auth"),
+                    "linked_at": str(v.get("linked_at") or ""),
+                }
+        return out
+
+    def _save_legacy_links_locked(self, links: dict[str, dict]) -> None:
+        now = now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO hub_settings(key, value, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            """,
+            (_LEGACY_LINKS_SETTING_KEY, json.dumps(links, ensure_ascii=False), now),
+        )
+
+    def _set_legacy_link_locked(
+        self,
+        auth_username: str,
+        legacy_username: str,
+        *,
+        auth_provider: str = "forward-auth",
+    ) -> dict:
+        links = self._load_legacy_links_locked()
+        existing_own = links.get(auth_username)
+        if existing_own is not None:
+            existing_legacy = str(existing_own.get("legacy_username") or "").strip()
+            if existing_legacy and existing_legacy != legacy_username:
+                raise AccountBindingError(
+                    f"Identity {auth_username!r} is already linked to legacy account {existing_legacy!r}",
+                    code="ALREADY_LINKED_TO_ANOTHER_LEGACY",
+                    status=409,
+                )
+
+        own_bound_row = self._conn.execute(
+            """
+            SELECT linked_legacy_user FROM user_node_bindings
+            WHERE username=? AND linked_legacy_user IS NOT NULL
+              AND linked_legacy_user != '' AND linked_legacy_user != ?
+            LIMIT 1
+            """,
+            (auth_username, legacy_username),
+        ).fetchone()
+        if own_bound_row is not None:
+            raise AccountBindingError(
+                f"Identity {auth_username!r} is already linked to legacy account {own_bound_row['linked_legacy_user']!r}",
+                code="ALREADY_LINKED_TO_ANOTHER_LEGACY",
+                status=409,
+            )
+
+        for existing_auth, entry in links.items():
+            if existing_auth != auth_username and entry.get("legacy_username") == legacy_username:
+                raise AccountBindingError(
+                    f"Legacy account {legacy_username!r} is already linked to another identity",
+                    code="LEGACY_ALREADY_LINKED",
+                    status=409,
+                )
+
+        other_bound_row = self._conn.execute(
+            """
+            SELECT username FROM user_node_bindings
+            WHERE username != ? AND linked_legacy_user = ?
+            LIMIT 1
+            """,
+            (auth_username, legacy_username),
+        ).fetchone()
+        if other_bound_row is not None:
+            raise AccountBindingError(
+                f"Legacy account {legacy_username!r} is already linked to another identity",
+                code="LEGACY_ALREADY_LINKED",
+                status=409,
+            )
+
+        now = now_iso()
+        preserved_linked_at = (
+            str(existing_own.get("linked_at") or "").strip()
+            if (existing_own is not None and existing_own.get("legacy_username") == legacy_username)
+            else ""
+        )
+        record = {
+            "legacy_username": legacy_username,
+            "auth_provider": auth_provider,
+            "linked_at": preserved_linked_at or now,
+        }
+        links[auth_username] = record
+        self._save_legacy_links_locked(links)
+        self._conn.execute(
+            """
+            UPDATE user_node_bindings
+            SET linked_legacy_user=?, updated_at=?
+            WHERE username=? AND (linked_legacy_user IS NULL OR linked_legacy_user = '')
+            """,
+            (legacy_username, now, auth_username),
+        )
+        return dict(record)
+
+    def get_legacy_account_link(self, username: str) -> dict | None:
+        clean_user = str(username or "").strip()
+        if not clean_user:
+            return None
+        with self._lock:
+            links = self._load_legacy_links_locked()
+            entry = links.get(clean_user)
+            if entry is not None:
+                return dict(entry)
+            row = self._conn.execute(
+                """
+                SELECT linked_legacy_user, auth_provider, updated_at, verified_at
+                FROM user_node_bindings
+                WHERE username=? AND linked_legacy_user IS NOT NULL AND linked_legacy_user != ''
+                ORDER BY node_id ASC LIMIT 1
+                """,
+                (clean_user,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "legacy_username": row["linked_legacy_user"],
+            "auth_provider": (row["auth_provider"] or "forward-auth"),
+            "linked_at": row["updated_at"] or row["verified_at"] or "",
+        }
+
+    def list_legacy_account_links(self) -> dict[str, dict]:
+        with self._lock:
+            links = self._load_legacy_links_locked()
+            rows = self._conn.execute(
+                """
+                SELECT username, linked_legacy_user, auth_provider, updated_at, verified_at
+                FROM user_node_bindings
+                WHERE linked_legacy_user IS NOT NULL AND linked_legacy_user != ''
+                ORDER BY username ASC, node_id ASC
+                """
+            ).fetchall()
+        for row in rows:
+            u = row["username"]
+            if u not in links:
+                links[u] = {
+                    "legacy_username": row["linked_legacy_user"],
+                    "auth_provider": (row["auth_provider"] or "forward-auth"),
+                    "linked_at": row["updated_at"] or row["verified_at"] or "",
+                }
+        return {k: dict(v) for k, v in sorted(links.items())}
+
+    def list_user_node_bindings(
+        self,
+        username: str | None = None,
+        node_id: str | None = None,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if username is not None:
+            clauses.append("username=?")
+            params.append(str(username).strip())
+        if node_id is not None:
+            clauses.append("node_id=?")
+            params.append(str(node_id).strip())
+        sql = "SELECT * FROM user_node_bindings"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY username ASC, node_id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._format_user_node_binding(r) for r in rows]
+
+    def upsert_user_node_binding(
+        self,
+        username: str,
+        node_id: str,
+        server_username: str,
+        *,
+        uid: int | None = None,
+        auth_provider: str = "forward-auth",
+        linked_legacy_user: str | None = None,
+    ) -> dict:
+        clean_user = validate_hub_username(username, label="username")
+        clean_node = validate_node_id(node_id)
+        clean_server_user = validate_posix_username(server_username, label="server_username", forbid_system=True)
+        clean_provider = validate_auth_provider(auth_provider)
+
+        if uid is not None:
+            if type(uid) is not int or uid <= 0:
+                raise AccountBindingError(
+                    "uid must be a positive non-root Linux UID",
+                    code="INVALID_UID",
+                    status=400,
+                )
+        clean_linked: str | None = None
+        if linked_legacy_user is not None:
+            if not isinstance(linked_legacy_user, str):
+                raise AccountBindingError(
+                    "linked_legacy_user must be a string",
+                    code="INVALID_LEGACY_USER",
+                    status=400,
+                )
+            stripped_linked = linked_legacy_user.strip()
+            if stripped_linked:
+                clean_linked = validate_hub_username(stripped_linked, label="linked_legacy_user")
+
+        now = now_iso()
+        stored_uid = uid if uid is not None else -1
+        with self._lock:
+            try:
+                existing_row = self._conn.execute(
+                    "SELECT * FROM user_node_bindings WHERE username=? AND node_id=?",
+                    (clean_user, clean_node),
+                ).fetchone()
+
+                if clean_linked is not None:
+                    self._set_legacy_link_locked(clean_user, clean_linked, auth_provider=clean_provider)
+                    eff_linked: str | None = clean_linked
+                elif existing_row is not None and existing_row["linked_legacy_user"]:
+                    eff_linked = existing_row["linked_legacy_user"]
+                else:
+                    link_info = self._load_legacy_links_locked().get(clean_user)
+                    eff_linked = link_info["legacy_username"] if link_info else None
+
+                node_instance_id = ""
+                if existing_row is not None and existing_row["node_instance_id"]:
+                    prev_srv = (existing_row["server_username"] or "").strip() or existing_row["username"]
+                    if prev_srv == clean_server_user and (uid is None or existing_row["uid"] == uid):
+                        node_instance_id = existing_row["node_instance_id"]
+                        if uid is None and type(existing_row["uid"]) is int and existing_row["uid"] > 0:
+                            stored_uid = existing_row["uid"]
+
+                self._conn.execute(
+                    """
+                    INSERT INTO user_node_bindings(
+                        username, node_id, node_instance_id, uid, verified_at,
+                        server_username, auth_provider, linked_legacy_user, updated_at
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(username, node_id) DO UPDATE SET
+                        node_instance_id=excluded.node_instance_id,
+                        uid=excluded.uid,
+                        verified_at=excluded.verified_at,
+                        server_username=excluded.server_username,
+                        auth_provider=excluded.auth_provider,
+                        linked_legacy_user=excluded.linked_legacy_user,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        clean_user,
+                        clean_node,
+                        node_instance_id,
+                        stored_uid,
+                        now,
+                        clean_server_user,
+                        clean_provider,
+                        eff_linked,
+                        now,
+                    ),
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            row = self._conn.execute(
+                "SELECT * FROM user_node_bindings WHERE username=? AND node_id=?",
+                (clean_user, clean_node),
+            ).fetchone()
+        return self._format_user_node_binding(row)
+
+    def delete_user_node_binding(
+        self,
+        username: str,
+        node_id: str,
+        server_username: str | None = None,
+    ) -> bool:
+        clean_user = str(username or "").strip()
+        clean_node = str(node_id or "").strip()
+        if not clean_user or not clean_node:
+            return False
+        with self._lock:
+            if server_username is not None:
+                clean_srv = str(server_username).strip()
+                cur = self._conn.execute(
+                    "DELETE FROM user_node_bindings WHERE username=? AND node_id=? AND server_username=?",
+                    (clean_user, clean_node, clean_srv),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM user_node_bindings WHERE username=? AND node_id=?",
+                    (clean_user, clean_node),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def resolve_node_username(self, username: str, node_id: str) -> str:
+        clean_user = str(username or "").strip()
+        clean_node = str(node_id or "").strip()
+        if not clean_user:
+            raise AccountBindingError("username must be non-empty", code="INVALID_USERNAME", status=400)
+        if not clean_node:
+            return clean_user
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT server_username FROM user_node_bindings WHERE username=? AND node_id=?",
+                (clean_user, clean_node),
+            ).fetchone()
+        if row:
+            bound = (row["server_username"] or "").strip()
+            if bound:
+                return bound
+        return clean_user
+
+    def link_legacy_account(
+        self,
+        auth_username: str,
+        legacy_username: str,
+        password: str,
+        *,
+        auth_provider: str = "forward-auth",
+        allow_privileged: bool = False,
+        extra_privileged_usernames: Iterable[str] = (),
+    ) -> dict:
+        clean_auth = validate_hub_username(auth_username, label="username")
+        clean_legacy = validate_hub_username(legacy_username, label="legacy_username")
+        clean_provider = validate_auth_provider(auth_provider)
+        if not isinstance(password, str) or not password:
+            raise AccountBindingError(
+                "password is required",
+                code="INVALID_CREDENTIALS",
+                status=400,
+            )
+
+        with self._lock:
+            legacy = self.get_user(clean_legacy, include_hash=True)
+            if not legacy:
+                verify_password(password, _DUMMY_PASSWORD_HASH)
+                raise AccountBindingError(
+                    "Invalid legacy username or password",
+                    code="INVALID_CREDENTIALS",
+                    status=401,
+                )
+            if not verify_password(password, legacy["password_hash"]):
+                raise AccountBindingError(
+                    "Invalid legacy username or password",
+                    code="INVALID_CREDENTIALS",
+                    status=401,
+                )
+            if not legacy["enabled"]:
+                raise AccountBindingError(
+                    "Legacy account is disabled",
+                    code="ACCOUNT_DISABLED",
+                    status=403,
+                )
+
+            legacy_server_user = (legacy.get("server_username") or legacy["username"]).strip()
+            legacy_rows = self._conn.execute(
+                "SELECT * FROM user_node_bindings WHERE username=? ORDER BY node_id ASC",
+                (clean_legacy,),
+            ).fetchall()
+
+            if not allow_privileged:
+                privileged: set[str] = set(FORBIDDEN_SYSTEM_SERVER_USERNAMES)
+                privileged.update(
+                    str(item).strip().lower()
+                    for item in extra_privileged_usernames
+                    if str(item).strip()
+                )
+                admin_rows = self._conn.execute(
+                    "SELECT username, server_username FROM users WHERE role='admin'"
+                ).fetchall()
+                for ar in admin_rows:
+                    if ar["username"]:
+                        privileged.add(str(ar["username"]).strip().lower())
+                    if ar["server_username"]:
+                        privileged.add(str(ar["server_username"]).strip().lower())
+
+                admin_binding_rows = self._conn.execute(
+                    """
+                    SELECT b.server_username
+                    FROM user_node_bindings b
+                    JOIN users u ON (u.username = b.username OR u.username = b.linked_legacy_user)
+                    WHERE u.role = 'admin'
+                    """
+                ).fetchall()
+                for abr in admin_binding_rows:
+                    srv = str(abr["server_username"] or "").strip().lower()
+                    if srv:
+                        privileged.add(srv)
+
+                if legacy["role"] == "admin":
+                    raise AccountBindingError(
+                        "Non-admin users cannot link an admin legacy account",
+                        code="PRIVILEGE_ESCALATION_DENIED",
+                        status=403,
+                    )
+                if clean_legacy.lower() in privileged or legacy_server_user.lower() in privileged:
+                    raise AccountBindingError(
+                        "Non-admin users cannot link a privileged account",
+                        code="PRIVILEGE_ESCALATION_DENIED",
+                        status=403,
+                    )
+                for lrow in legacy_rows:
+                    bound_srv = ((lrow["server_username"] or "").strip() or lrow["username"]).lower()
+                    if bound_srv in privileged:
+                        raise AccountBindingError(
+                            "Non-admin users cannot link a legacy account bound to a privileged server username",
+                            code="PRIVILEGE_ESCALATION_DENIED",
+                            status=403,
+                        )
+
+            try:
+                link_record = self._set_legacy_link_locked(
+                    clean_auth,
+                    clean_legacy,
+                    auth_provider=clean_provider,
+                )
+
+                adopted = 0
+                now = now_iso()
+                if clean_legacy != clean_auth:
+                    existing_nodes = {
+                        r["node_id"]
+                        for r in self._conn.execute(
+                            "SELECT node_id FROM user_node_bindings WHERE username=?",
+                            (clean_auth,),
+                        ).fetchall()
+                    }
+                    for lrow in legacy_rows:
+                        nid = lrow["node_id"]
+                        if nid in existing_nodes:
+                            continue
+                        bound_srv = (lrow["server_username"] or "").strip() or clean_legacy
+                        if bound_srv.lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+                            continue
+                        self._conn.execute(
+                            """
+                            INSERT INTO user_node_bindings(
+                                username, node_id, node_instance_id, uid, verified_at,
+                                server_username, auth_provider, linked_legacy_user, updated_at
+                            )
+                            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                clean_auth,
+                                nid,
+                                lrow["node_instance_id"] or "",
+                                lrow["uid"] if type(lrow["uid"]) is int else -1,
+                                lrow["verified_at"] or now,
+                                bound_srv,
+                                clean_provider,
+                                clean_legacy,
+                                now,
+                            ),
+                        )
+                        adopted += 1
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE user_node_bindings
+                        SET auth_provider=?, linked_legacy_user=?, updated_at=?
+                        WHERE username=?
+                        """,
+                        (clean_provider, clean_legacy, now, clean_auth),
+                    )
+
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            bindings = self.list_user_node_bindings(username=clean_auth)
+
+        return {
+            "username": clean_auth,
+            "auth_provider": clean_provider,
+            "linked_legacy_user": clean_legacy,
+            "linked_at": link_record["linked_at"],
+            "legacy_role": legacy["role"],
+            "legacy_server_username": legacy_server_user,
+            "adopted_bindings": adopted,
+            "bindings": bindings,
         }
 
     # ---------------- sessions -----------------------------------------

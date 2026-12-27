@@ -1,0 +1,428 @@
+"""Module 9: Authelia / Forward-Auth Per-Node Account Bindings & Legacy Account Linking.
+
+Reuses the existing `user_node_bindings` table in `HubStore` (`hub.db`) and exposes:
+- `GET /api/plugins/auth/bindings/me` (`viewer+`): caller's bound node accounts + linked legacy account
+- `GET /api/plugins/auth/bindings` (`admin` only): all users' per-node bindings
+- `PUT /api/plugins/auth/bindings` (`admin` only): upsert `(username, nodeId, serverUsername, uid?, linkedLegacyUser?)`
+- `DELETE /api/plugins/auth/bindings` (`admin` only): delete a per-node binding
+- `POST /api/plugins/auth/link-legacy` (`viewer+`): safely link an existing legacy local Hub account to the
+  current external (`forward-auth`) identity with PBKDF2 password verification and privilege-escalation guardrails.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from rexp.hub.kernel.host import RouteError
+from rexp.hub.store import (
+    AccountBindingError,
+    validate_auth_provider,
+    validate_hub_username,
+    validate_node_id,
+    validate_posix_username,
+)
+
+
+def _require_authenticated(req: Mapping[str, Any]) -> Any:
+    user = req.get("user")
+    if user is None:
+        raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+    return user
+
+
+def _require_admin(req: Mapping[str, Any]) -> Any:
+    user = _require_authenticated(req)
+    if getattr(user, "role", None) != "admin":
+        raise RouteError(403, "Admin role required", code="FORBIDDEN")
+    return user
+
+
+def _extract_field(
+    mapping: Mapping[str, Any],
+    camel_key: str,
+    snake_key: str | None = None,
+) -> tuple[bool, Any]:
+    has_camel = camel_key in mapping
+    has_snake = bool(snake_key and snake_key in mapping)
+    if has_camel and has_snake:
+        if mapping[camel_key] != mapping[snake_key]:  # type: ignore[index]
+            raise RouteError(
+                400,
+                f"Conflicting fields {camel_key!r} and {snake_key!r}",
+                code="CONFLICTING_FIELDS",
+            )
+        return True, mapping[camel_key]
+    if has_camel:
+        return True, mapping[camel_key]
+    if has_snake and snake_key is not None:
+        return True, mapping[snake_key]
+    return False, None
+
+
+def _serialize_binding(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "username": item["username"],
+        "nodeId": item["node_id"],
+        "serverUsername": item["server_username"],
+        "uid": item.get("uid"),
+        "authProvider": item.get("auth_provider") or "local",
+        "linkedLegacyUser": item.get("linked_legacy_user"),
+        "verifiedAt": item.get("verified_at") or "",
+        "updatedAt": item.get("updated_at") or item.get("verified_at") or "",
+    }
+
+
+def _serialize_legacy_link(link: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not link or not link.get("legacy_username"):
+        return None
+    return {
+        "legacyUsername": link["legacy_username"],
+        "authProvider": link.get("auth_provider") or "forward-auth",
+        "linkedAt": link.get("linked_at") or "",
+    }
+
+
+def _node_username_map(bindings: list[dict[str, Any]]) -> dict[str, str]:
+    return {b["node_id"]: b["server_username"] for b in bindings}
+
+
+def _extra_privileged_usernames(ctx: Any) -> set[str]:
+    cfg = ctx.get_plugin_config() or {}
+    raw = cfg.get("privilegedUsernames")
+    if isinstance(raw, str):
+        return {p.strip().lower() for p in raw.split(",") if p.strip()}
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(p).strip().lower() for p in raw if str(p).strip()}
+    return set()
+
+
+def _parse_optional_uid(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if type(raw) is not int or raw <= 0:
+        raise RouteError(400, "uid must be a positive non-root Linux UID", code="INVALID_UID")
+    return raw
+
+
+class AccountBindingsModulePlugin:
+    id = "account-bindings"
+    name = "Account Bindings & Legacy Account Linking"
+    version = "0.1.0"
+    description = "Authelia / Forward-Auth 统一身份与多节点 Linux 账号映射及旧本地账号安全绑定。"
+
+    def register_routes(self, router: Any, ctx: Any) -> None:
+        def get_my_bindings(req: dict[str, Any]) -> dict[str, Any]:
+            user = _require_authenticated(req)
+            hub_store = ctx.get_hub_store()
+            username = str(getattr(user, "user_id", "") or "").strip()
+            if not username:
+                raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+
+            query = req.get("query") or {}
+            has_node, raw_node_id = _extract_field(query, "nodeId", "node_id")
+            node_filter: str | None = None
+            if has_node and str(raw_node_id or "").strip():
+                try:
+                    node_filter = validate_node_id(raw_node_id)
+                except AccountBindingError as exc:
+                    raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            all_user_bindings = hub_store.list_user_node_bindings(username=username)
+            visible_bindings = (
+                [b for b in all_user_bindings if b["node_id"] == node_filter]
+                if node_filter is not None
+                else all_user_bindings
+            )
+            legacy_link = hub_store.get_legacy_account_link(username)
+            payload: dict[str, Any] = {
+                "ok": True,
+                "username": username,
+                "role": getattr(user, "role", "viewer"),
+                "authStrategy": getattr(user, "strategy", "none"),
+                "defaultServerUsername": username,
+                "linkedLegacyUser": legacy_link["legacy_username"] if legacy_link else None,
+                "legacyLink": _serialize_legacy_link(legacy_link),
+                "bindings": [_serialize_binding(b) for b in visible_bindings],
+                "nodeUsernames": _node_username_map(visible_bindings),
+            }
+            if node_filter is not None:
+                payload["nodeId"] = node_filter
+                payload["resolvedServerUsername"] = hub_store.resolve_node_username(username, node_filter)
+            return payload
+
+        def list_all_bindings(req: dict[str, Any]) -> dict[str, Any]:
+            _require_admin(req)
+            hub_store = ctx.get_hub_store()
+            query = req.get("query") or {}
+
+            user_filter: str | None = None
+            raw_username = query.get("username")
+            if raw_username is not None and str(raw_username).strip():
+                try:
+                    user_filter = validate_hub_username(raw_username, label="username")
+                except AccountBindingError as exc:
+                    raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            node_filter: str | None = None
+            has_node, raw_node = _extract_field(query, "nodeId", "node_id")
+            if has_node and str(raw_node or "").strip():
+                try:
+                    node_filter = validate_node_id(raw_node)
+                except AccountBindingError as exc:
+                    raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            rows = hub_store.list_user_node_bindings(username=user_filter, node_id=node_filter)
+            legacy_links = hub_store.list_legacy_account_links()
+            if user_filter is not None:
+                legacy_links = {k: v for k, v in legacy_links.items() if k == user_filter}
+
+            by_user: dict[str, dict[str, Any]] = {}
+            for item in rows:
+                uname = item["username"]
+                entry = by_user.setdefault(
+                    uname,
+                    {
+                        "username": uname,
+                        "linkedLegacyUser": (legacy_links.get(uname) or {}).get("legacy_username")
+                        or item.get("linked_legacy_user"),
+                        "nodeUsernames": {},
+                        "bindings": [],
+                    },
+                )
+                entry["nodeUsernames"][item["node_id"]] = item["server_username"]
+                entry["bindings"].append(_serialize_binding(item))
+
+            if node_filter is None:
+                for uname, link in legacy_links.items():
+                    if uname not in by_user:
+                        by_user[uname] = {
+                            "username": uname,
+                            "linkedLegacyUser": link["legacy_username"],
+                            "nodeUsernames": {},
+                            "bindings": [],
+                        }
+
+            serialized = [_serialize_binding(r) for r in rows]
+            return {
+                "ok": True,
+                "bindings": serialized,
+                "byUser": dict(sorted(by_user.items())),
+                "legacyLinks": {
+                    uname: _serialize_legacy_link(link)
+                    for uname, link in sorted(legacy_links.items())
+                },
+                "total": len(serialized),
+            }
+
+        def upsert_binding(req: dict[str, Any]) -> dict[str, Any]:
+            actor = _require_admin(req)
+            hub_store = ctx.get_hub_store()
+            body = req.get("body")
+            if not isinstance(body, Mapping):
+                raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
+
+            has_user, raw_username = _extract_field(body, "username")
+            has_node, raw_node_id = _extract_field(body, "nodeId", "node_id")
+            has_server, raw_server_user = _extract_field(body, "serverUsername", "server_username")
+            has_uid, raw_uid = _extract_field(body, "uid")
+            has_provider, raw_provider = _extract_field(body, "authProvider", "auth_provider")
+            has_legacy, raw_legacy = _extract_field(body, "linkedLegacyUser", "linked_legacy_user")
+
+            if not has_user or raw_username is None:
+                raise RouteError(400, "username is required", code="INVALID_USERNAME")
+            if not has_node or raw_node_id is None:
+                raise RouteError(400, "nodeId is required", code="INVALID_NODE_ID")
+            if not has_server or raw_server_user is None:
+                raise RouteError(400, "serverUsername is required", code="INVALID_SERVER_USERNAME")
+
+            uid_val = _parse_optional_uid(raw_uid) if has_uid else None
+            provider_val = "forward-auth"
+            if has_provider and raw_provider is not None and str(raw_provider).strip():
+                try:
+                    provider_val = validate_auth_provider(raw_provider)
+                except AccountBindingError as exc:
+                    raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            legacy_val: str | None = None
+            if has_legacy and raw_legacy is not None:
+                if not isinstance(raw_legacy, str):
+                    raise RouteError(400, "linkedLegacyUser must be a string", code="INVALID_LEGACY_USER")
+                if raw_legacy.strip():
+                    legacy_val = raw_legacy.strip()
+
+            try:
+                clean_user = validate_hub_username(raw_username, label="username")
+                clean_node = validate_node_id(raw_node_id)
+                clean_server = validate_posix_username(
+                    raw_server_user,
+                    label="serverUsername",
+                    forbid_system=True,
+                )
+                saved = hub_store.upsert_user_node_binding(
+                    clean_user,
+                    clean_node,
+                    clean_server,
+                    uid=uid_val,
+                    auth_provider=provider_val,
+                    linked_legacy_user=legacy_val,
+                )
+            except AccountBindingError as exc:
+                raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            hub_store.record_audit(
+                actor=str(getattr(actor, "user_id", "admin")),
+                role=str(getattr(actor, "role", "admin")),
+                action="auth.upsert_binding",
+                target_node=saved["node_id"],
+                detail={
+                    "username": saved["username"],
+                    "nodeId": saved["node_id"],
+                    "serverUsername": saved["server_username"],
+                    "uid": saved["uid"],
+                    "authProvider": saved["auth_provider"],
+                    "linkedLegacyUser": saved["linked_legacy_user"],
+                },
+            )
+            return {
+                "ok": True,
+                "binding": _serialize_binding(saved),
+                "resolvedServerUsername": hub_store.resolve_node_username(
+                    saved["username"], saved["node_id"]
+                ),
+            }
+
+        def delete_binding(req: dict[str, Any]) -> dict[str, Any]:
+            actor = _require_admin(req)
+            hub_store = ctx.get_hub_store()
+            body = req.get("body") if isinstance(req.get("body"), Mapping) else {}
+            query = req.get("query") if isinstance(req.get("query"), Mapping) else {}
+
+            has_user, raw_username = _extract_field(body, "username")
+            if not has_user:
+                has_user, raw_username = _extract_field(query, "username")
+
+            has_node, raw_node_id = _extract_field(body, "nodeId", "node_id")
+            if not has_node:
+                has_node, raw_node_id = _extract_field(query, "nodeId", "node_id")
+
+            has_server, raw_server_user = _extract_field(body, "serverUsername", "server_username")
+            if not has_server:
+                has_server, raw_server_user = _extract_field(query, "serverUsername", "server_username")
+
+            if not has_user or raw_username is None:
+                raise RouteError(400, "username is required", code="INVALID_USERNAME")
+            if not has_node or raw_node_id is None:
+                raise RouteError(400, "nodeId is required", code="INVALID_NODE_ID")
+
+            try:
+                clean_user = validate_hub_username(raw_username, label="username")
+                clean_node = validate_node_id(raw_node_id)
+                clean_server: str | None = None
+                if has_server and raw_server_user is not None and str(raw_server_user).strip():
+                    clean_server = validate_posix_username(
+                        raw_server_user,
+                        label="serverUsername",
+                        forbid_system=False,
+                    )
+            except AccountBindingError as exc:
+                raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            deleted = hub_store.delete_user_node_binding(
+                clean_user,
+                clean_node,
+                server_username=clean_server,
+            )
+            if not deleted:
+                raise RouteError(
+                    404,
+                    f"Binding not found for ({clean_user}, {clean_node})",
+                    code="BINDING_NOT_FOUND",
+                )
+
+            hub_store.record_audit(
+                actor=str(getattr(actor, "user_id", "admin")),
+                role=str(getattr(actor, "role", "admin")),
+                action="auth.delete_binding",
+                target_node=clean_node,
+                detail={
+                    "username": clean_user,
+                    "nodeId": clean_node,
+                    "serverUsername": clean_server,
+                },
+            )
+            out: dict[str, Any] = {
+                "ok": True,
+                "deleted": True,
+                "username": clean_user,
+                "nodeId": clean_node,
+            }
+            if clean_server is not None:
+                out["serverUsername"] = clean_server
+            return out
+
+        def link_legacy(req: dict[str, Any]) -> dict[str, Any]:
+            user = _require_authenticated(req)
+            strategy = str(getattr(user, "strategy", "none") or "none").strip().lower()
+            if strategy == "none" or not getattr(user, "authenticated", False):
+                raise RouteError(
+                    400,
+                    "Legacy account linking requires an authenticated external identity (e.g. forward-auth)",
+                    code="AUTH_STRATEGY_UNSUPPORTED",
+                )
+            auth_username = str(getattr(user, "user_id", "") or "").strip()
+            if not auth_username:
+                raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+
+            body = req.get("body")
+            if not isinstance(body, Mapping):
+                raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
+
+            has_legacy, raw_legacy = _extract_field(body, "legacyUsername", "legacy_username")
+            raw_password = body.get("password")
+            if not has_legacy or raw_legacy is None:
+                raise RouteError(400, "legacyUsername is required", code="INVALID_LEGACY_USER")
+            if not isinstance(raw_password, str) or not raw_password:
+                raise RouteError(400, "password is required", code="INVALID_CREDENTIALS")
+
+            hub_store = ctx.get_hub_store()
+            is_admin = getattr(user, "role", None) == "admin"
+            try:
+                result = hub_store.link_legacy_account(
+                    auth_username,
+                    raw_legacy,
+                    raw_password,
+                    auth_provider=strategy,
+                    allow_privileged=is_admin,
+                    extra_privileged_usernames=_extra_privileged_usernames(ctx),
+                )
+            except AccountBindingError as exc:
+                raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            hub_store.record_audit(
+                actor=auth_username,
+                role=str(getattr(user, "role", "viewer")),
+                action="auth.link_legacy",
+                detail={
+                    "username": result["username"],
+                    "authProvider": result["auth_provider"],
+                    "linkedLegacyUser": result["linked_legacy_user"],
+                    "adoptedBindings": result["adopted_bindings"],
+                },
+            )
+            return {
+                "ok": True,
+                "username": result["username"],
+                "authProvider": result["auth_provider"],
+                "linkedLegacyUser": result["linked_legacy_user"],
+                "linkedAt": result["linked_at"],
+                "legacyRole": result["legacy_role"],
+                "legacyServerUsername": result["legacy_server_username"],
+                "adoptedBindings": result["adopted_bindings"],
+                "bindings": [_serialize_binding(b) for b in result["bindings"]],
+                "nodeUsernames": _node_username_map(result["bindings"]),
+            }
+
+        router.get("/api/plugins/auth/bindings/me", get_my_bindings)
+        router.get("/api/plugins/auth/bindings", list_all_bindings)
+        router.put("/api/plugins/auth/bindings", upsert_binding)
+        router.delete("/api/plugins/auth/bindings", delete_binding)
+        router.post("/api/plugins/auth/link-legacy", link_legacy)
