@@ -556,7 +556,9 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     );
     check(frames.every((f) => f.frame === 156 && (f.canvas === 0 || f.canvas === 156)), `chart frames keep their 156px box (${JSON.stringify(frames.slice(0, 3))})`);
     const over = page.locator(".gh-chart .u-over").first();
-    await over.hover();
+    const obox = await over.boundingBox();
+    if (obox) await page.mouse.move(obox.x + obox.width - 4, obox.y + obox.height / 2);
+    else await over.hover();
     const tipSeen = await page.locator('[data-testid="chart-tooltip"]').first().waitFor({ timeout: 5_000 }).then(() => true, () => false);
     check(tipSeen, "hovering a chart shows the snapped tooltip");
     await page.mouse.move(4, 4);
