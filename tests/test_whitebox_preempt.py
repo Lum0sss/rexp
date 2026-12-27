@@ -807,39 +807,43 @@ class TestRound2And3PreemptFixesWhitebox(unittest.TestCase):
                 daemon.db.close()
 
     def test_systemd_borrow_argv_env_file_no_secrets_and_no_expand(self) -> None:
-        from rexp.preempt.daemon import _build_systemd_borrow_argv, _format_borrow_env_file
+        from rexp.preempt.daemon import _build_systemd_borrow_argv, _format_borrow_launch_script
 
-        env_text = _format_borrow_env_file(
+        script_text = _format_borrow_launch_script(
             {
                 "APP_TOKEN": "tok'with spaces;id",
                 "REXP_BORROW_ID": "brw-sysd-1",
                 "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128,expandable_segments:False",
-            }
+            },
+            "echo $APP_TOKEN && python train.py",
         )
-        self.assertIn("APP_TOKEN=", env_text)
-        self.assertIn("REXP_BORROW_ID=brw-sysd-1", env_text)
-        self.assertIn("expandable_segments:False", env_text)
+        self.assertIn("APP_TOKEN=", script_text)
+        self.assertIn("REXP_BORROW_ID=brw-sysd-1", script_text)
+        self.assertIn("expandable_segments:False", script_text)
+        self.assertIn("exec /bin/sh -c", script_text)
 
         argv = _build_systemd_borrow_argv(
             scope_base="rexp-borrow-brw-sysd-1",
             gpu_index=0,
             command="echo $APP_TOKEN && python train.py",
-            env_file="/run/rexp-preempt/env/borrow_brw-sysd-1.env",
+            env_file="/run/rexp-preempt/env/borrow_brw-sysd-1.sh",
             setpriv_bin="/usr/bin/setpriv",
             uid=1001,
             gid=1001,
         )
         self.assertEqual(argv[0], "systemd-run")
         self.assertIn("--scope", argv)
-        self.assertIn("--expand-environment=no", argv)
+        # Must NOT require systemd >=254 --expand-environment=no (breaks Ubuntu 22.04 systemd 249!)
+        self.assertFalse(any(a.startswith("--expand-environment") for a in argv), argv)
         self.assertFalse(any(a.startswith("--setenv=") for a in argv), f"Secrets leaked in argv: {argv}")
+        self.assertNotIn("$", " ".join(argv), f"Shell expansion risk in systemd-run argv: {argv}")
         self.assertNotIn("tok'with spaces;id", " ".join(argv))
         self.assertIn("/usr/bin/setpriv", argv)
         self.assertIn("--reuid=1001", argv)
         self.assertIn("--regid=1001", argv)
         self.assertIn("--clear-groups", argv)
         self.assertIn("--no-new-privs", argv)
-        self.assertIn("/run/rexp-preempt/env/borrow_brw-sysd-1.env", argv)
+        self.assertEqual(argv[-2:], ["/bin/sh", "/run/rexp-preempt/env/borrow_brw-sysd-1.sh"])
 
     def test_auto_requeue_false_strings_blocked_env_and_mock_topology(self) -> None:
         from rexp.hub.plugins.schedulers.preemption import MockPreemptionPlugin

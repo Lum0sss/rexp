@@ -322,6 +322,23 @@ def _format_borrow_env_file(env: Mapping[str, str]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def _format_borrow_launch_script(env: Mapping[str, str], command: str) -> str:
+    """Build a `0600` POSIX `/bin/sh` launch script containing both env and command.
+
+    Keeping both secrets AND the user command inside the `0600` file means `systemd-run --scope`
+    never sees any `$VAR` or secret in `argv`, avoiding both `/proc/<pid>/cmdline` leaks and
+    systemd's `--expand-environment` incompatibility across Ubuntu 22.04 (systemd 249) / 24.04+.
+    """
+    env_block = _format_borrow_env_file(env)
+    return (
+        "#!/bin/sh\n"
+        "set -a\n"
+        f"{env_block}"
+        "set +a\n"
+        f"exec /bin/sh -c {shlex.quote(str(command))}\n"
+    )
+
+
 def _build_systemd_borrow_argv(
     *,
     scope_base: str,
@@ -332,11 +349,11 @@ def _build_systemd_borrow_argv(
     uid: int | None = None,
     gid: int | None = None,
 ) -> list[str]:
-    """Build a secret-free, non-expanding `systemd-run --scope` argv using a `0600` temp env file."""
+    """Build a secret-free, version-portable `systemd-run --scope` argv invoking the `0600` launch script."""
+    _ = command  # Embedded in `env_file` launch script so systemd-run never expands or exposes it!
     argv = [
         "systemd-run",
         "--scope",
-        "--expand-environment=no",
         f"--unit={scope_base}",
         "-p",
         "DevicePolicy=closed",
@@ -361,8 +378,7 @@ def _build_systemd_borrow_argv(
                 "--",
             ]
         )
-    wrapper = 'envf="$1"; shift; set -a; . "$envf"; set +a; rm -f "$envf"; exec /bin/sh -c "$1"'
-    argv.extend(["/bin/sh", "-c", wrapper, "_", env_file, command])
+    argv.extend(["/bin/sh", env_file])
     return argv
 
 
@@ -2886,7 +2902,7 @@ class PreemptDaemon:
                 os.chmod(env_dir, 0o711)
             except OSError:
                 pass
-            env_file = env_dir / f"borrow_{job.borrow_id}_{os.getpid()}.env"
+            env_file = env_dir / f"borrow_{job.borrow_id}.sh"
             env_flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -2898,7 +2914,14 @@ class PreemptDaemon:
                 env_file.unlink(missing_ok=True)
                 efd = os.open(str(env_file), env_flags, 0o600)
                 try:
-                    os.write(efd, _format_borrow_env_file(env).encode("utf-8"))
+                    payload = _format_borrow_launch_script(env, job.command).encode("utf-8")
+                    view = memoryview(payload)
+                    written = 0
+                    while written < len(payload):
+                        n = os.write(efd, view[written:])
+                        if n <= 0:
+                            raise OSError("short write on borrower launch script")
+                        written += n
                     if pw is not None and hasattr(os, "fchown"):
                         os.fchown(efd, int(pw.pw_uid), int(pw.pw_gid))
                 finally:
@@ -3084,6 +3107,7 @@ class PreemptDaemon:
             except OSError:
                 pass
         remove_shm(job.shm_path)
+        (Path(self.config.runtime_dir) / "env" / f"borrow_{job.borrow_id}.sh").unlink(missing_ok=True)
         job.shm_path = ""
         job.scope_unit = ""
         return did_suspend
