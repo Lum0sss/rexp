@@ -329,7 +329,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   const browser = await chromium.launch();
 
   // ── Desktop 1440 ───────────────────────────────────────────────────────────
-  const desk = await browser.newContext({ viewport: { width: 1440, height: 960 }, colorScheme: "dark" });
+  const desk = await browser.newContext({ viewport: { width: 1440, height: 960 }, colorScheme: "dark", locale: "zh-CN" });
   const page = await desk.newPage();
   track(page, "desktop");
   // Borrowing overlay first, so the very first Monitor snapshot already carries it.
@@ -945,7 +945,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await desk.close();
 
   // ── Mobile 390 ─────────────────────────────────────────────────────────────
-  const mob = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true, isMobile: true });
+  const mob = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: "dark", hasTouch: true, isMobile: true, locale: "zh-CN" });
   const m = await mob.newPage();
   track(m, "mobile");
   await m.goto(BASE, { waitUntil: "load" });
