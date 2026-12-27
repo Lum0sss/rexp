@@ -1,6 +1,6 @@
 import React, { useId, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronDown, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import {
@@ -287,6 +287,18 @@ interface HostEditorProps {
 export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, titleId, gpuSlots }) => {
   const [form, setForm] = useState<FormState>(() => toForm(initial));
   const [touched, setTouched] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
+    Boolean(
+      initial &&
+        (initial.gpuFilter ||
+          (initial.tags && initial.tags.length > 0) ||
+          initial.note ||
+          (initial.features && initial.features.filter((f) => !f.startsWith("zone-")).length > 0) ||
+          (initial.excludedGpus && initial.excludedGpus.length > 0) ||
+          (initial.slurmNode && initial.slurmNode !== initial.id) ||
+          (initial.zone && initial.zone !== "zone-a"))
+    )
+  );
   const set = (patch: Partial<FormState>) => setForm((f) => ({ ...f, ...patch }));
 
   const error = validate(form);
@@ -375,9 +387,6 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
         </Field>
         <Field label="显示名称">
           <input value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="GPU Node 01" className={INPUT} />
-        </Field>
-        <Field label="分组" className="sm:col-span-2">
-          <input value={form.group} onChange={(e) => set({ group: e.target.value })} placeholder={DEFAULT_GROUP} className={INPUT} />
         </Field>
       </div>
 
@@ -488,29 +497,69 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ink-3" />
           </span>
         </Field>
-        <Field label="GPU 型号过滤（可选）" hint="按型号名正则匹配，留空采集全部 GPU">
-          <input
-            value={form.gpuFilter}
-            onChange={(e) => set({ gpuFilter: e.target.value })}
-            placeholder="4090|5090"
-            spellCheck={false}
-            className={cn(INPUT, "font-mono")}
-          />
-        </Field>
-        <Field label="标签" hint="逗号分隔">
-          <input value={form.tags} onChange={(e) => set({ tags: e.target.value })} placeholder="Mesh, 4090" className={INPUT} />
-        </Field>
-        <Field label="备注" className="sm:col-span-2">
-          <input value={form.note} onChange={(e) => set({ note: e.target.value })} className={INPUT} />
-        </Field>
       </div>
 
-      <SchedulingSection
-        form={form}
-        set={set}
-        gpuSlots={gpuSlots ?? 0}
-        maskChanged={!sameIndexSet(form.excludedGpus, initial?.excludedGpus ?? [])}
-      />
+      <div className="rounded-xl border border-line bg-surface-2/60">
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          aria-expanded={showAdvanced}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-[12px] font-medium text-ink-2 transition-colors hover:text-ink"
+        >
+          <span className="flex items-center gap-1.5">
+            {showAdvanced ? <ChevronDown className="size-3.5 text-ink-3" /> : <ChevronRight className="size-3.5 text-ink-3" />}
+            高级配置（分组、区域、Slurm 能力标签、故障卡屏蔽与备注）
+          </span>
+          <span className="font-mono text-[11px] text-ink-4">
+            {form.zone === "zone-b" ? "Zone B" : form.zone === "cloud" ? "云端" : "Zone A"}
+            {form.features.length ? ` · ${form.features.length} 标签` : ""}
+            {form.excludedGpus.length ? ` · 屏蔽 ${form.excludedGpus.length} 卡` : ""}
+          </span>
+        </button>
+
+        <AnimatePresence initial={false}>
+          {showAdvanced && (
+            <motion.div
+              key="host-advanced"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={collapse}
+              className="overflow-hidden"
+            >
+              <div className="space-y-3 border-t border-line p-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label="分组">
+                    <input value={form.group} onChange={(e) => set({ group: e.target.value })} placeholder={DEFAULT_GROUP} className={INPUT} />
+                  </Field>
+                  <Field label="GPU 型号过滤（可选）" hint="按型号名正则匹配，留空采集全部 GPU">
+                    <input
+                      value={form.gpuFilter}
+                      onChange={(e) => set({ gpuFilter: e.target.value })}
+                      placeholder="4090|5090"
+                      spellCheck={false}
+                      className={cn(INPUT, "font-mono")}
+                    />
+                  </Field>
+                  <Field label="标签" hint="逗号分隔">
+                    <input value={form.tags} onChange={(e) => set({ tags: e.target.value })} placeholder="Mesh, 4090" className={INPUT} />
+                  </Field>
+                  <Field label="备注">
+                    <input value={form.note} onChange={(e) => set({ note: e.target.value })} className={INPUT} />
+                  </Field>
+                </div>
+
+                <SchedulingSection
+                  form={form}
+                  set={set}
+                  gpuSlots={gpuSlots ?? 0}
+                  maskChanged={!sameIndexSet(form.excludedGpus, initial?.excludedGpus ?? [])}
+                />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       <div className="flex items-center gap-3 rounded-xl border border-line bg-surface-2 px-3 py-2.5">
         <Switch checked={form.enabled} onChange={(v) => set({ enabled: v })} label="启用采集" />

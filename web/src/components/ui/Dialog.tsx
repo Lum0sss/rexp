@@ -62,7 +62,7 @@ export function Dialog({
             aria-hidden="true"
           />
           <div
-            className="absolute inset-0 flex items-start justify-center overflow-y-auto overscroll-contain px-3 py-6 sm:items-center sm:py-10"
+            className="absolute inset-0 flex items-start justify-center overflow-y-auto overscroll-contain px-3 py-4 sm:py-8"
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) onClose();
             }}
@@ -72,7 +72,7 @@ export function Dialog({
               aria-modal="true"
               aria-labelledby={labelledBy}
               className={cn(
-                "relative w-full max-w-[640px] rounded-2xl border border-line-strong bg-surface p-5 shadow-pop",
+                "relative my-auto w-full max-w-[640px] rounded-2xl border border-line-strong bg-surface p-5 shadow-pop",
                 className
               )}
               initial={{ opacity: 0, y: 14, scale: 0.97 }}
