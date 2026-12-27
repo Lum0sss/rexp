@@ -1139,6 +1139,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   }
   console.log("\nUI smoke passed: 0 console errors, 0 page errors, all layout checks green.");
 })().catch((err) => {
+  if (errors.length) console.error("\nCaptured page/console errors:\n" + errors.join("\n"));
   console.error(err);
   process.exit(1);
 });
