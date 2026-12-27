@@ -520,6 +520,11 @@ plugins:
       emailHeader: x-auth-request-email
       groupsHeader: x-auth-request-groups
       adminGroups: [admin]
+  schedulers:
+    slurm:
+      enabled: true
+      submitAsUser: false         # true = 按 user_node_bindings 解析成员 Linux 账号并通过 sudo -n -u 非 root 提交/取消作业（需配置 sudoers）
+      sudoBin: sudo               # 可选 sudo 可执行文件路径
   modules:
     jobs:
       enabled: true

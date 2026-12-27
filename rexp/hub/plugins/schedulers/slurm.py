@@ -1181,6 +1181,18 @@ def _extract_sbatch_job_id(stdout: str) -> str:
     raise ValueError(f"Could not parse Slurm job_id from sbatch output: {stdout!r}")
 
 
+_POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def _validate_sudo_target_user(raw: str | None) -> str:
+    clean = str(raw or "").strip()
+    if not clean or clean.lower() in {"root", "local-admin"}:
+        raise ValueError(f"Refused unsafe Slurm target user: {raw!r}")
+    if not _POSIX_USER_RE.fullmatch(clean):
+        raise ValueError(f"Invalid POSIX username for Slurm sudo execution: {raw!r}")
+    return clean
+
+
 class SlurmSchedulerPlugin:
     """Real Slurm 26.11.1 (`data_parser/v0.0.46`) scheduler plugin."""
 
@@ -1200,6 +1212,8 @@ class SlurmSchedulerPlugin:
         history_days: int = 7,
         interactive_poll_timeout_s: float = 2.5,
         interactive_poll_interval_s: float = 0.5,
+        submit_as_user: bool = False,
+        sudo_bin: str = "sudo",
     ) -> None:
         self.timeout_s = max(1.0, float(timeout_s))
         self._runner = runner
@@ -1208,7 +1222,31 @@ class SlurmSchedulerPlugin:
         self.history_days = max(1, int(history_days))
         self.interactive_poll_timeout_s = max(0.0, float(interactive_poll_timeout_s))
         self.interactive_poll_interval_s = max(0.05, float(interactive_poll_interval_s))
+        self.submit_as_user = bool(submit_as_user)
+        self.sudo_bin = str(sudo_bin or "sudo").strip() or "sudo"
         self.last_history_warning: str | None = None
+
+    def _sudo_prefix(
+        self,
+        target_user: str | None,
+        *,
+        preserve_env_keys: Sequence[str] = (),
+    ) -> tuple[list[str], str | None]:
+        if not self.submit_as_user:
+            return [], None
+        clean = str(target_user or "").strip()
+        if not clean or clean.lower() == "local-admin":
+            return [], None
+        current_os = resolve_local_os_user()
+        if current_os and clean == current_os:
+            return [], None
+        validated = _validate_sudo_target_user(clean)
+        prefix = [self.sudo_bin, "-n", "-u", validated]
+        if preserve_env_keys:
+            clean_keys = sorted({str(k).strip() for k in preserve_env_keys if str(k).strip()})
+            if clean_keys:
+                prefix.append(f"--preserve-env={','.join(clean_keys)}")
+        return prefix, validated
 
     def allowed_log_roots(self) -> list[str]:
         return build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
@@ -1445,7 +1483,14 @@ class SlurmSchedulerPlugin:
             time.sleep(min(self.interactive_poll_interval_s, max(0.01, deadline - time.monotonic())))
 
     def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
-        argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
+        env_keys = sorted(spec.extra_env.keys()) if spec.extra_env else []
+        sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
+        effective_log_dir = self.log_dir
+        if eff_sudo_user and not spec.output_path and spec.workdir:
+            # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by arc)
+            # is typically unwritable by the target user; write job logs inside their workdir.
+            effective_log_dir = spec.workdir
+        argv = build_sbatch_argv(spec, default_log_dir=effective_log_dir)
         allowed_roots = self.allowed_log_roots()
         if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
@@ -1453,12 +1498,13 @@ class SlurmSchedulerPlugin:
             raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
         if not self.is_available():
             raise RuntimeError("Slurm CLI (sbatch) is not available on this host")
-        res = self._run(argv, extra_env=spec.extra_env)
+        exec_argv = [*sudo_prefix, *argv] if sudo_prefix else argv
+        res = self._run(exec_argv, extra_env=spec.extra_env)
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or f"sbatch exited {res.returncode}").strip())
         job_id = _extract_sbatch_job_id(res.stdout or "")
 
-        out_template = spec.output_path or f"{self.log_dir.rstrip('/')}/rexp-slurm-%j.out"
+        out_template = spec.output_path or f"{effective_log_dir.rstrip('/')}/rexp-slurm-%j.out"
         resolved_stdout = out_template.replace("%j", job_id).replace("%J", job_id)
         resolved_stderr = (
             spec.error_path.replace("%j", job_id).replace("%J", job_id) if spec.error_path else None
@@ -1467,10 +1513,11 @@ class SlurmSchedulerPlugin:
         job_state = "queued"
         assigned_node: str | None = None
         details: dict[str, Any] = {
-            "argv": argv,
+            "argv": exec_argv,
             "spec": _redacted_spec_dict(spec),
             "stdout": resolved_stdout,
             "stderr": resolved_stderr,
+            "submittedAs": eff_sudo_user or resolve_local_os_user(),
         }
         extra_top: dict[str, Any] = {}
 
@@ -1510,11 +1557,17 @@ class SlurmSchedulerPlugin:
         spec.job_kind = "interactive"
         return self.submit_job(spec)
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_job(self, job_id: str, *, user: str | None = None) -> dict[str, Any]:
         clean_id = validate_job_id(job_id)
         if not self.is_available():
             raise RuntimeError("Slurm CLI (scancel) is not available on this host")
-        argv = ["scancel", clean_id]
+        target_user = str(user or "").strip() or None
+        if not target_user and self.submit_as_user:
+            detail = self.get_job_detail(clean_id)
+            if detail and detail.get("user"):
+                target_user = str(detail["user"]).strip() or None
+        sudo_prefix, _ = self._sudo_prefix(target_user)
+        argv = [*sudo_prefix, "scancel", clean_id]
         res = self._run(argv)
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or f"scancel exited {res.returncode}").strip())

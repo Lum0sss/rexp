@@ -243,9 +243,13 @@ def _sync_slurm_overlay(ctx: Any) -> None:
             pass
 
 
-def _allowed_log_roots(ctx: Any, sched: Any) -> list[str]:
+def _allowed_log_roots(ctx: Any, sched: Any, *, extra_roots: Sequence[str] = ()) -> list[str]:
     log_dir = getattr(sched, "log_dir", None) or resolve_default_slurm_log_dir()
     extra: list[str] = list(getattr(sched, "extra_log_roots", None) or [])
+    for item in extra_roots:
+        clean = str(item or "").strip()
+        if clean:
+            extra.append(clean)
     registry = getattr(ctx, "registry", None)
     if registry is not None and hasattr(registry, "get_plugin_config"):
         try:
@@ -256,6 +260,115 @@ def _allowed_log_roots(ctx: Any, sched: Any) -> list[str]:
         except Exception:
             pass
     return build_allowed_log_roots(log_dir=str(log_dir), extra_log_roots=extra)
+
+
+def _list_caller_bindings(ctx: Any, username: str) -> list[dict[str, Any]]:
+    get_hub_store = getattr(ctx, "get_hub_store", None)
+    if not callable(get_hub_store):
+        return []
+    hub_store = get_hub_store()
+    if hub_store is None or not hasattr(hub_store, "list_user_node_bindings"):
+        return []
+    try:
+        return list(hub_store.list_user_node_bindings(username=username) or [])
+    except Exception:
+        return []
+
+
+def _resolve_submission_user(
+    ctx: Any,
+    sched: Any,
+    caller: Any,
+    body: dict[str, Any],
+) -> None:
+    """Resolve `body['user']` from caller identity and `user_node_bindings`."""
+    if caller is None:
+        return
+    strategy = str(getattr(caller, "strategy", "none") or "none")
+    auth_user = str(getattr(caller, "user_id", "") or "").strip()
+    if strategy == "none" or not auth_user or auth_user == "local-admin":
+        return
+
+    submit_as_user = bool(getattr(sched, "submit_as_user", False))
+    explicit_user = str(body.get("user") or "").strip()
+    is_admin = getattr(caller, "role", None) == "admin"
+
+    bindings = _list_caller_bindings(ctx, auth_user)
+    by_node = {
+        str(b.get("node_id") or "").strip(): str(b.get("server_username") or "").strip()
+        for b in bindings
+        if str(b.get("node_id") or "").strip() and str(b.get("server_username") or "").strip()
+    }
+    wildcard_user = by_node.get("*")
+
+    raw_nodelist = body.get("nodelist")
+    if isinstance(raw_nodelist, str):
+        req_nodes = [n.strip() for n in raw_nodelist.split(",") if n.strip()]
+    elif isinstance(raw_nodelist, (list, tuple)):
+        req_nodes = [str(n).strip() for n in raw_nodelist if str(n).strip()]
+    else:
+        req_nodes = []
+
+    resolved_os_user: str | None = None
+    if req_nodes:
+        matched: list[str] = []
+        missing: list[str] = []
+        for node in req_nodes:
+            u = by_node.get(node) or wildcard_user
+            if u:
+                matched.append(u)
+            else:
+                missing.append(node)
+        distinct = sorted(set(matched))
+        if len(distinct) > 1:
+            raise RouteError(
+                400,
+                f"Conflicting Linux account bindings for user '{auth_user}' across nodes {req_nodes}: {distinct}",
+                code="AMBIGUOUS_NODE_BINDING",
+            )
+        if missing and submit_as_user and not (is_admin and explicit_user):
+            raise RouteError(
+                403,
+                f"No Linux account binding configured for user '{auth_user}' on node(s): {', '.join(missing)}",
+                code="NO_NODE_BINDING",
+            )
+        if distinct and not missing:
+            resolved_os_user = distinct[0]
+    else:
+        distinct = sorted({u for u in by_node.values() if u})
+        if len(distinct) == 1:
+            resolved_os_user = distinct[0]
+        elif len(distinct) > 1:
+            if wildcard_user:
+                resolved_os_user = wildcard_user
+            elif submit_as_user and not (is_admin and explicit_user):
+                raise RouteError(
+                    400,
+                    f"User '{auth_user}' has different Linux usernames across nodes; specify nodelist or unify bindings",
+                    code="AMBIGUOUS_NODE_BINDING",
+                )
+        elif submit_as_user and not (is_admin and explicit_user):
+            raise RouteError(
+                403,
+                f"No Linux account binding configured for user '{auth_user}'",
+                code="NO_NODE_BINDING",
+            )
+
+    if submit_as_user and explicit_user and not is_admin:
+        allowed_self = {auth_user}
+        if resolved_os_user:
+            allowed_self.add(resolved_os_user)
+        if explicit_user not in allowed_self:
+            raise RouteError(
+                403,
+                f"Non-admin caller '{auth_user}' cannot submit job as '{explicit_user}'",
+                code="FORBIDDEN_USER_SPOOF",
+            )
+
+    target_user = explicit_user if (is_admin and explicit_user) else (resolved_os_user or explicit_user or auth_user)
+    if submit_as_user and target_user.lower() == "root":
+        raise RouteError(403, "Refused to submit Slurm job as root", code="FORBIDDEN_ROOT_USER")
+    body["user"] = target_user
 
 
 def _is_local_node_name(node_name: str | None, store_node: Mapping[str, Any] | None) -> bool:
@@ -718,7 +831,8 @@ class JobsModulePlugin:
             if target_node and (not stored_meta or stored_meta.get("node") != target_node):
                 ctx.store.save_job_meta(job_id, node=target_node)
 
-            allowed_roots = _allowed_log_roots(ctx, sched)
+            meta_workdir = str((stored_meta or {}).get("workdir") or "").strip()
+            allowed_roots = _allowed_log_roots(ctx, sched, extra_roots=(meta_workdir,) if meta_workdir else ())
             store_node = _find_store_node_for_slurm(ctx.store, target_node)
             is_local = _is_local_node_name(target_node, store_node)
 
@@ -871,9 +985,7 @@ class JobsModulePlugin:
             body = dict(req.get("body") if isinstance(req.get("body"), dict) else {})
             # Contract 3: NEVER inject synthetic 'local-admin' when auth.strategy == 'none'!
             caller = req.get("user")
-            if not body.get("user") and caller is not None:
-                if getattr(caller, "strategy", "none") != "none" and getattr(caller, "user_id", "") != "local-admin":
-                    body["user"] = caller.user_id
+            _resolve_submission_user(ctx, sched, caller, body)
             try:
                 spec = SubmitJobSpec.from_dict(body)
                 allowed_roots = _allowed_log_roots(ctx, sched)
@@ -938,7 +1050,29 @@ class JobsModulePlugin:
                 raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
             try:
                 job_id = validate_job_id(req["params"]["jobId"])
-                result = sched.cancel_job(job_id)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
+
+            meta = ctx.store.get_job_meta(job_id) or {}
+            detail = sched.get_job_detail(job_id) if hasattr(sched, "get_job_detail") else None
+            job_os_user = str((meta.get("user") or (detail or {}).get("user") or "")).strip() or None
+
+            caller = req.get("user")
+            if caller is not None and getattr(caller, "strategy", "none") != "none" and getattr(caller, "role", None) != "admin":
+                auth_user = str(getattr(caller, "user_id", "") or "").strip()
+                allowed_users = {auth_user}
+                for b in _list_caller_bindings(ctx, auth_user):
+                    su = str(b.get("server_username") or "").strip()
+                    if su:
+                        allowed_users.add(su)
+                if job_os_user and job_os_user not in allowed_users:
+                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+
+            try:
+                try:
+                    result = sched.cancel_job(job_id, user=job_os_user)
+                except TypeError:
+                    result = sched.cancel_job(job_id)
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
             except KeyError as exc:

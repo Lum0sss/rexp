@@ -359,6 +359,8 @@ def create_hub_kernel(
                     log_dir=slurm_cfg.get("logDir"),
                     history_days=int(slurm_cfg.get("historyDays", 7)),
                     extra_log_roots=slurm_cfg.get("extraLogRoots"),
+                    submit_as_user=bool(slurm_cfg.get("submitAsUser", False)),
+                    sudo_bin=str(slurm_cfg.get("sudoBin") or "sudo"),
                 )
             )
             preempt_plugin = CudaCheckpointPreemptionPlugin(
