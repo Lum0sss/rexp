@@ -178,19 +178,23 @@ def main() -> int:
         print(json.dumps(entry))
 
     elif sub == "stop":
-        name = None
-        for i, tok in enumerate(rest):
-            if tok in ("-s", "--session") and i + 1 < len(rest):
-                name = rest[i + 1]
-                break
-        sessions = _load_sessions(cfg)
-        if not name or name not in sessions:
-            sys.stderr.write(f"session not found: {name}\n")
+        if (cfg / "fail_stop").exists():
+            sys.stderr.write("simulated colab stop failure\n")
             rc = 1
         else:
-            sessions.pop(name, None)
-            _save_sessions(cfg, sessions)
-            print(json.dumps({"stopped": name}))
+            name = None
+            for i, tok in enumerate(rest):
+                if tok in ("-s", "--session") and i + 1 < len(rest):
+                    name = rest[i + 1]
+                    break
+            sessions = _load_sessions(cfg)
+            if not name or name not in sessions:
+                sys.stderr.write(f"session not found: {name}\n")
+                rc = 1
+            else:
+                sessions.pop(name, None)
+                _save_sessions(cfg, sessions)
+                print(json.dumps({"stopped": name}))
 
     elif sub == "run":
         gpu = None
@@ -362,6 +366,18 @@ def _viewer_user() -> AuthContext:
         email="viewer@example.local",
         groups=("viewer",),
         role="viewer",
+        strategy="test",
+        authenticated=True,
+    )
+
+
+def _writer_user(user_id: str) -> AuthContext:
+    return AuthContext(
+        user_id=user_id,
+        name=user_id,
+        email=f"{user_id}@example.local",
+        groups=("researchers",),
+        role="writer",
         strategy="test",
         authenticated=True,
     )
@@ -557,7 +573,7 @@ class TestColabProviderAndModuleRealCli(unittest.TestCase):
                 _, stopped = router.dispatch(
                     "POST",
                     "/api/plugins/colab/sessions/manual-s1/stop",
-                    body={"account": "main"},
+                    body={"account": "main", "confirm": True},
                     user=_admin_user(),
                 )
                 self.assertTrue(stopped["ok"])
@@ -1328,7 +1344,7 @@ class TestIterationBReviewRegressions(unittest.TestCase):
                 router.dispatch(
                     "POST",
                     "/api/plugins/colab/sessions/s1/stop",
-                    body={"account": "strict"},
+                    body={"account": "strict", "confirm": True},
                     user=_admin_user(),
                 )
 
@@ -1446,6 +1462,10 @@ class TestIterationBReviewRegressions(unittest.TestCase):
             {"Gap_Ppn": "15"},
             {"gap_dcu": "1"},
             {"GAP_DCU": "4"},
+            {"gap_queue": "kshdnormal"},
+            {"GAP_QUEUE": "bw1000"},
+            {"gap_nnode": "4"},
+            {"GAP_NNODE": "2"},
             {"gap_work_dir": "/work/../etc"},
             {"GAP_STD_OUT_FILE": "relative.out"},
             {"gap_std_err_file": "/tmp/../etc/err"},
@@ -1757,6 +1777,192 @@ class TestIterationBReviewRegressions(unittest.TestCase):
             by_pid = {p["pid"]: p["usedMiB"] for p in hy_procs}
             self.assertEqual(by_pid[101], 4096)
             self.assertEqual(by_pid[202], 2048)
+
+    def test_p1_colab_audit_events_stopping_recovery_stop_failure_retry_and_stop_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cli_path = _write_fake_colab_cli(tmp_path)
+            cfg_a = tmp_path / "acct-audit"
+            _write_oauth_token(cfg_a, ccu_balance=80.0, burn_rate=1.0)
+            db_file = tmp_path / "audit_colab.db"
+
+            prov = ColabProvider(
+                binary=str(cli_path),
+                default_account="audit",
+                accounts={"audit": {"configDir": str(cfg_a), "maxConcurrency": 1}},
+            )
+            sched = ColabScheduler(prov, db_path=db_file, default_idle_timeout_s=0.05, auto_start=False)
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            bob = _writer_user("writer-bob")
+            carol = _writer_user("writer-carol")
+            try:
+                # 1. P1 #6: POST /sessions/:name/stop requires confirm=True, owner/admin, and non-busy
+                _, bob_sess = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "bob-s1", "gpu": "T4", "account": "audit", "pooled": True},
+                    user=bob,
+                )
+                self.assertEqual(bob_sess["name"], "bob-s1")
+
+                # P1 #3: _record_event actually persisted event into TelemetryStore using `meta=`
+                evts = [e for e in store.recent_events(limit=20) if e.get("source") == "module:colab"]
+                self.assertGreaterEqual(len(evts), 1)
+                self.assertEqual(evts[0]["meta"]["session"], "bob-s1")
+
+                # Missing or non-strict confirm -> 400 CONFIRMATION_REQUIRED
+                for bad_body in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1}):
+                    with self.assertRaises(RouteError) as cm_conf:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/colab/sessions/bob-s1/stop",
+                            body={**bad_body, "account": "audit"},
+                            user=bob,
+                        )
+                    self.assertEqual(cm_conf.exception.status, 400)
+                    self.assertEqual(cm_conf.exception.code, "CONFIRMATION_REQUIRED")
+
+                # Different non-admin writer cannot stop bob's session -> 403 FORBIDDEN
+                with self.assertRaises(RouteError) as cm_forb:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions/bob-s1/stop",
+                        body={"confirm": True, "account": "audit"},
+                        user=carol,
+                    )
+                self.assertEqual(cm_forb.exception.status, 403)
+                self.assertEqual(cm_forb.exception.code, "FORBIDDEN")
+
+                # Busy pooled session cannot be stopped even by admin -> 409 SESSION_BUSY
+                _, busy_job = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "pooled",
+                        "sessionName": "bob-s1",
+                        "command": "sleep 5.0",
+                        "account": "audit",
+                    },
+                    user=bob,
+                )
+                busy_job_id = busy_job["job"]["jobId"]
+                # Wait until pooled session transitions to busy
+                wait_deadline = time.monotonic() + 5.0
+                while time.monotonic() < wait_deadline:
+                    if sched.get_session_state("bob-s1")["busy"]:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(sched.get_session_state("bob-s1")["busy"])
+
+                with self.assertRaises(RouteError) as cm_busy:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions/bob-s1/stop",
+                        body={"confirm": True, "account": "audit"},
+                        user=_admin_user(),
+                    )
+                self.assertEqual(cm_busy.exception.status, 409)
+                self.assertEqual(cm_busy.exception.code, "SESSION_BUSY")
+
+                # 2. P1 #5: Failed stop_session during cancel_job(stopSession=True) restores state to `ready`
+                fail_flag = cfg_a / "fail_stop"
+                fail_flag.write_text("1", encoding="utf-8")
+                _, cancel_res = router.dispatch(
+                    "POST",
+                    f"/api/plugins/colab/jobs/{busy_job_id}/cancel",
+                    body={"confirm": True, "stopSession": True},
+                    user=bob,
+                )
+                self.assertEqual(cancel_res["job"]["status"], "cancelled")
+                self.assertFalse(cancel_res.get("sessionStopped"))
+                self.assertTrue(cancel_res.get("sessionStopError"))
+                self.assertEqual(sched.get_session_state("bob-s1")["status"], "ready")
+
+                # P1 #5: Failed stop_session during reap_idle_sessions restores state to `ready` (not `stopped`)
+                future_ms = int(time.time() * 1000) + 60_000
+                reaped_fail = sched.reap_idle_sessions(now_ms=future_ms)
+                self.assertEqual(reaped_fail, [])
+                self.assertEqual(sched.get_session_state("bob-s1")["status"], "ready")
+
+                # P1 #5: Failed stop_session during _drain_idle_pooled_sessions_for_account raises & restores `ready`
+                with self.assertRaises(RuntimeError):
+                    sched._drain_idle_pooled_sessions_for_account("audit")
+                self.assertEqual(sched.get_session_state("bob-s1")["status"], "ready")
+
+                # Clear failure -> next reap_idle_sessions retries and succeeds!
+                fail_flag.unlink()
+                reaped_ok = sched.reap_idle_sessions(now_ms=future_ms)
+                self.assertEqual(reaped_ok, ["bob-s1"])
+                self.assertEqual(sched.get_session_state("bob-s1")["status"], "stopped")
+
+                # Owner writer can stop own idle session with confirm=True; admin can stop another writer's session
+                _, bob_s2 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "bob-s2", "gpu": "T4", "account": "audit"},
+                    user=bob,
+                )
+                self.assertEqual(bob_s2["name"], "bob-s2")
+                _, stopped_by_owner = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions/bob-s2/stop",
+                    body={"confirm": True, "account": "audit"},
+                    user=bob,
+                )
+                self.assertTrue(stopped_by_owner["ok"])
+
+                _, bob_s3 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "bob-s3", "gpu": "T4", "account": "audit"},
+                    user=bob,
+                )
+                self.assertEqual(bob_s3["name"], "bob-s3")
+                _, stopped_by_admin = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions/bob-s3/stop",
+                    body={"confirm": True, "account": "audit"},
+                    user=_admin_user(),
+                )
+                self.assertTrue(stopped_by_admin["ok"])
+
+                # 3. P1 #4: Startup recovery resets `stopping` pooled sessions back to `ready`
+                old_ts = int(time.time() * 1000) - 60_000
+                with sched._db_lock:
+                    sched._conn.execute(
+                        """
+                        INSERT INTO colab_pooled_sessions (
+                            session_name, account, gpu, tpu, high_mem, status,
+                            active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms, created_by
+                        ) VALUES ('stuck-stop', 'audit', 'T4', NULL, 0, 'stopping', NULL, 10.0, ?, ?, NULL, 'writer-bob')
+                        """,
+                        (old_ts, old_ts),
+                    )
+                    sched._conn.commit()
+            finally:
+                sched.close()
+                store.close()
+
+            # Re-open scheduler on same DB -> `stuck-stop` MUST recover to `ready` with original last_used_at_ms
+            recovered = ColabScheduler(prov, db_path=db_file, auto_start=False)
+            try:
+                pools = {p["name"]: p for p in recovered.list_pooled_sessions(account="audit", include_stopped=True)}
+                self.assertEqual(pools["stuck-stop"]["status"], "ready")
+                self.assertEqual(pools["stuck-stop"]["lastUsedAt"], old_ts)
+            finally:
+                recovered.close()
 
 
 if __name__ == "__main__":

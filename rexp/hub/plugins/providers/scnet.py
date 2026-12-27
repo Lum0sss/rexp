@@ -28,6 +28,8 @@ _PROTECTED_GAP_KEYS = frozenset(
     {
         "GAP_PPN",
         "GAP_DCU",
+        "GAP_QUEUE",
+        "GAP_NNODE",
         "GAP_WORK_DIR",
         "GAP_STD_OUT_FILE",
         "GAP_STD_ERR_FILE",

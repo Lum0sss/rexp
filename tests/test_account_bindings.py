@@ -796,5 +796,169 @@ class TestAccountBindingsHttpServerAndModuleGating(unittest.TestCase):
         self.assertEqual(st_gated, 404)
 
 
+class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_p1_link_legacy_adopts_service_linux_username_rows_and_isolates_unrelated_custom_bindings(self) -> None:
+        store = HubStore(self.root / "svc-rows-hub")
+        try:
+            # Legacy user `legacy_lin` maps to Linux username `lin_gpu`
+            store.upsert_user("legacy_lin", "LinLegacy!2026", role="member", server_username="lin_gpu", server_uid=1042)
+            # service.py stores bindings keyed by Linux username `lin_gpu`
+            store.set_binding("lin_gpu", "node-svc", "inst-svc", 1042)
+            # Pre-migration style row with empty server_username under `lin_gpu`
+            store._conn.execute(
+                """
+                INSERT INTO user_node_bindings(
+                    username, node_id, node_instance_id, uid, verified_at,
+                    server_username, auth_provider, linked_legacy_user, updated_at
+                )
+                VALUES('lin_gpu', 'node-pre', 'inst-pre', 1043, '2026-01-01T00:00:00Z', '', 'local', NULL, '2026-01-01T00:00:00Z')
+                """
+            )
+            # Unrelated custom binding on `lin_gpu` pointing to a DIFFERENT Linux account `charlie_other`
+            store.upsert_user_node_binding("lin_gpu", "node-other", "charlie_other", uid=1099)
+            # Another unrelated user's row
+            store.upsert_user_node_binding("someone_else", "node-else", "lin_gpu", uid=1042)
+            store._conn.commit()
+
+            linked = store.link_legacy_account("sso_lin", "legacy_lin", "LinLegacy!2026")
+            self.assertEqual(linked["adopted_bindings"], 2)
+            by_node = {b["node_id"]: b for b in linked["bindings"]}
+            self.assertEqual(set(by_node.keys()), {"node-svc", "node-pre"})
+            self.assertEqual(by_node["node-svc"]["server_username"], "lin_gpu")
+            self.assertEqual(by_node["node-svc"]["uid"], 1042)
+            self.assertEqual(by_node["node-pre"]["server_username"], "lin_gpu")
+            self.assertEqual(by_node["node-pre"]["uid"], 1043)
+            # Must NOT adopt unrelated custom binding `charlie_other` or another user's row
+            self.assertNotIn("node-other", by_node)
+            self.assertNotIn("node-else", by_node)
+
+            # Privileged check runs on service.py-keyed Linux username rows too
+            store.upsert_user("admin_acct", "AdminPass!2026", role="admin", server_username="admin_acct")
+            store.upsert_user_node_binding("admin_acct", "node-gpu", "shared_admin_srv")
+            store.upsert_user("member_priv_srv", "MemberPass!2026", role="member", server_username="shared_admin_srv")
+            store.set_binding("shared_admin_srv", "node-gpu", "inst-gpu", 1001)
+            with self.assertRaises(AccountBindingError) as cm_priv:
+                store.link_legacy_account("sso_attacker", "member_priv_srv", "MemberPass!2026")
+            self.assertEqual(cm_priv.exception.status, 403)
+            self.assertEqual(cm_priv.exception.code, "PRIVILEGE_ESCALATION_DENIED")
+        finally:
+            store.close()
+
+    def test_p1_link_legacy_pbkdf2_runs_outside_lock_and_rechecks_toctou(self) -> None:
+        # Use a real lock wrapper (zero unittest.mock) to prove self._lock is released during
+        # PBKDF2 and deterministically test concurrent password rotation & disable TOCTOU re-check.
+        class _GatedRLock:
+            def __init__(self) -> None:
+                self._inner = threading.RLock()
+                self.worker_tid: int | None = None
+                self.worker_depth = 0
+                self.top_level_acquires = 0
+                self.top_level_releases = 0
+                self.first_release = threading.Event()
+                self.allow_second_acquire = threading.Event()
+
+            def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+                is_worker = threading.get_ident() == self.worker_tid
+                if is_worker and self.worker_depth == 0:
+                    self.top_level_acquires += 1
+                    if self.top_level_acquires == 2:
+                        self.allow_second_acquire.wait(timeout=5.0)
+                ok = self._inner.acquire(blocking) if timeout == -1 else self._inner.acquire(blocking, timeout)
+                if ok and is_worker:
+                    self.worker_depth += 1
+                return ok
+
+            def release(self) -> None:
+                is_worker = threading.get_ident() == self.worker_tid
+                if is_worker:
+                    self.worker_depth -= 1
+                self._inner.release()
+                if is_worker and self.worker_depth == 0:
+                    self.top_level_releases += 1
+                    if self.top_level_releases == 1:
+                        self.first_release.set()
+
+            def __enter__(self) -> "_GatedRLock":
+                self.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                self.release()
+
+        # Case A: Password rotated concurrently while PBKDF2 runs outside self._lock -> 401 INVALID_CREDENTIALS
+        store_pw = HubStore(self.root / "race-pw-hub")
+        try:
+            store_pw.upsert_user("race_user", "OldPass!2026", role="member", server_username="race_user")
+            gate = _GatedRLock()
+            store_pw._lock = gate  # type: ignore[assignment]
+            err_box: list[Exception] = []
+            worker_ready = threading.Event()
+
+            def _worker() -> None:
+                gate.worker_tid = threading.get_ident()
+                worker_ready.set()
+                try:
+                    store_pw.link_legacy_account("sso_race", "race_user", "OldPass!2026")
+                except Exception as exc:
+                    err_box.append(exc)
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            self.assertTrue(worker_ready.wait(timeout=5.0))
+            self.assertTrue(gate.first_release.wait(timeout=5.0), "self._lock was not released before PBKDF2")
+            # Rotate password while worker is executing PBKDF2 outside self._lock
+            store_pw.update_user("race_user", password="RotatedPass!2026")
+            gate.allow_second_acquire.set()
+            t.join(timeout=5.0)
+            self.assertEqual(len(err_box), 1)
+            self.assertIsInstance(err_box[0], AccountBindingError)
+            assert isinstance(err_box[0], AccountBindingError)
+            self.assertEqual(err_box[0].status, 401)
+            self.assertEqual(err_box[0].code, "INVALID_CREDENTIALS")
+            self.assertIsNone(store_pw.get_legacy_account_link("sso_race"))
+        finally:
+            store_pw.close()
+
+        # Case B: Account disabled concurrently while PBKDF2 runs outside self._lock -> 403 ACCOUNT_DISABLED
+        store_dis = HubStore(self.root / "race-dis-hub")
+        try:
+            store_dis.upsert_user("race_user", "KeepPass!2026", role="member", server_username="race_user")
+            gate2 = _GatedRLock()
+            store_dis._lock = gate2  # type: ignore[assignment]
+            err_box2: list[Exception] = []
+            worker_ready2 = threading.Event()
+
+            def _worker2() -> None:
+                gate2.worker_tid = threading.get_ident()
+                worker_ready2.set()
+                try:
+                    store_dis.link_legacy_account("sso_race2", "race_user", "KeepPass!2026")
+                except Exception as exc:
+                    err_box2.append(exc)
+
+            t2 = threading.Thread(target=_worker2, daemon=True)
+            t2.start()
+            self.assertTrue(worker_ready2.wait(timeout=5.0))
+            self.assertTrue(gate2.first_release.wait(timeout=5.0), "self._lock was not released before PBKDF2")
+            store_dis.update_user("race_user", enabled=False)
+            gate2.allow_second_acquire.set()
+            t2.join(timeout=5.0)
+            self.assertEqual(len(err_box2), 1)
+            self.assertIsInstance(err_box2[0], AccountBindingError)
+            assert isinstance(err_box2[0], AccountBindingError)
+            self.assertEqual(err_box2[0].status, 403)
+            self.assertEqual(err_box2[0].code, "ACCOUNT_DISABLED")
+            self.assertIsNone(store_dis.get_legacy_account_link("sso_race2"))
+        finally:
+            store_dis.close()
+
+
 if __name__ == "__main__":
     unittest.main()

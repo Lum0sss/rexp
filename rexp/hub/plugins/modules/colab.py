@@ -243,10 +243,18 @@ class ColabScheduler:
                     idle_timeout_s REAL NOT NULL DEFAULT 300.0,
                     created_at_ms INTEGER NOT NULL,
                     last_used_at_ms INTEGER NOT NULL,
-                    stopped_at_ms INTEGER
+                    stopped_at_ms INTEGER,
+                    created_by TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_colab_pool_acct_status
                     ON colab_pooled_sessions (account, status, last_used_at_ms);
+
+                CREATE TABLE IF NOT EXISTS colab_session_owners (
+                    session_name TEXT PRIMARY KEY,
+                    account TEXT NOT NULL,
+                    created_by TEXT,
+                    created_at_ms INTEGER NOT NULL
+                );
                 """
             )
             cols = {
@@ -255,6 +263,12 @@ class ColabScheduler:
             }
             if "max_burn_rate" not in cols:
                 self._conn.execute("ALTER TABLE colab_jobs ADD COLUMN max_burn_rate REAL")
+            pool_cols = {
+                str(r[1])
+                for r in self._conn.execute("PRAGMA table_info(colab_pooled_sessions)").fetchall()
+            }
+            if "created_by" not in pool_cols:
+                self._conn.execute("ALTER TABLE colab_pooled_sessions ADD COLUMN created_by TEXT")
             self._conn.commit()
 
     def _recover_interrupted_rows(self) -> None:
@@ -276,8 +290,8 @@ class ColabScheduler:
                 UPDATE colab_pooled_sessions
                    SET status = 'ready',
                        active_job_id = NULL,
-                       last_used_at_ms = ?
-                 WHERE status = 'busy'
+                       last_used_at_ms = CASE WHEN status = 'stopping' THEN last_used_at_ms ELSE ? END
+                 WHERE status IN ('busy', 'stopping')
                 """,
                 (now,),
             )
@@ -396,13 +410,19 @@ class ColabScheduler:
                     self._conn.commit()
 
         stopped: list[str] = []
+        failed: list[tuple[str, str]] = []
         for sess_name in candidates:
             try:
                 self.provider.stop_session(sess_name, account=account)
-            except Exception:
-                pass
+            except Exception as exc:
+                self.restore_session_ready(sess_name)
+                failed.append((sess_name, str(exc)))
+                continue
             self.mark_session_stopped(sess_name)
             stopped.append(sess_name)
+        if failed:
+            details = "; ".join(f"{name}: {err}" for name, err in failed)
+            raise RuntimeError(f"Failed to stop idle pooled session(s) on account '{account}': {details}")
         return stopped
 
     def _row_to_job(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -547,6 +567,7 @@ class ColabScheduler:
         tpu: str | None = None,
         high_mem: bool = False,
         idle_timeout_s: float | None = None,
+        created_by: str | None = None,
     ) -> dict[str, Any]:
         clean_name = validate_colab_ident(session_name, "session")
         clean_acct = validate_colab_ident(account, "account")
@@ -557,8 +578,8 @@ class ColabScheduler:
                 """
                 INSERT INTO colab_pooled_sessions (
                     session_name, account, gpu, tpu, high_mem, status,
-                    active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms
-                ) VALUES (?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, NULL)
+                    active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms, created_by
+                ) VALUES (?, ?, ?, ?, ?, 'ready', NULL, ?, ?, ?, NULL, ?)
                 ON CONFLICT(session_name) DO UPDATE SET
                     account = excluded.account,
                     gpu = excluded.gpu,
@@ -568,9 +589,21 @@ class ColabScheduler:
                     active_job_id = NULL,
                     idle_timeout_s = excluded.idle_timeout_s,
                     last_used_at_ms = excluded.last_used_at_ms,
-                    stopped_at_ms = NULL
+                    stopped_at_ms = NULL,
+                    created_by = COALESCE(excluded.created_by, colab_pooled_sessions.created_by)
                 """,
-                (clean_name, clean_acct, gpu, tpu, 1 if high_mem else 0, idle_s, now, now),
+                (clean_name, clean_acct, gpu, tpu, 1 if high_mem else 0, idle_s, now, now, created_by),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO colab_session_owners (session_name, account, created_by, created_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_name) DO UPDATE SET
+                    account = excluded.account,
+                    created_by = COALESCE(excluded.created_by, colab_session_owners.created_by),
+                    created_at_ms = excluded.created_at_ms
+                """,
+                (clean_name, clean_acct, created_by, now),
             )
             self._conn.commit()
             row = self._conn.execute(
@@ -578,6 +611,79 @@ class ColabScheduler:
                 (clean_name,),
             ).fetchone()
             return self._row_to_pooled_session(row)
+
+    def record_session_owner(self, session_name: str, *, account: str, created_by: str | None) -> None:
+        clean_name = validate_colab_ident(session_name, "session")
+        clean_acct = validate_colab_ident(account, "account")
+        now = _now_ms()
+        with self._db_lock:
+            if self._closed:
+                return
+            self._conn.execute(
+                """
+                INSERT INTO colab_session_owners (session_name, account, created_by, created_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_name) DO UPDATE SET
+                    account = excluded.account,
+                    created_by = COALESCE(excluded.created_by, colab_session_owners.created_by),
+                    created_at_ms = excluded.created_at_ms
+                """,
+                (clean_name, clean_acct, created_by, now),
+            )
+            self._conn.commit()
+
+    def get_session_state(self, session_name: str) -> dict[str, Any]:
+        clean_name = validate_colab_ident(session_name, "session")
+        with self._state_lock:
+            with self._db_lock:
+                if self._closed:
+                    return {"name": clean_name, "status": None, "createdBy": None, "busy": False}
+                prow = self._conn.execute(
+                    "SELECT * FROM colab_pooled_sessions WHERE session_name = ?",
+                    (clean_name,),
+                ).fetchone()
+                orow = self._conn.execute(
+                    "SELECT * FROM colab_session_owners WHERE session_name = ?",
+                    (clean_name,),
+                ).fetchone()
+                running_job = self._conn.execute(
+                    "SELECT job_id FROM colab_jobs WHERE session_name = ? AND status = 'running' LIMIT 1",
+                    (clean_name,),
+                ).fetchone()
+        owner: str | None = None
+        if prow is not None and "created_by" in prow.keys() and prow["created_by"]:
+            owner = str(prow["created_by"])
+        elif orow is not None and orow["created_by"]:
+            owner = str(orow["created_by"])
+        status = str(prow["status"]) if prow is not None else None
+        busy = bool(status == "busy" or running_job is not None)
+        return {
+            "name": clean_name,
+            "account": str(prow["account"]) if prow is not None else (str(orow["account"]) if orow is not None else None),
+            "status": status,
+            "createdBy": owner,
+            "busy": busy,
+            "activeJobId": (
+                str(prow["active_job_id"])
+                if (prow is not None and prow["active_job_id"])
+                else (str(running_job["job_id"]) if running_job is not None else None)
+            ),
+        }
+
+    def restore_session_ready(self, session_name: str) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            self._conn.execute(
+                """
+                UPDATE colab_pooled_sessions
+                   SET status = CASE WHEN status IN ('stopping', 'busy') THEN 'ready' ELSE status END,
+                       active_job_id = NULL
+                 WHERE session_name = ?
+                """,
+                (str(session_name),),
+            )
+            self._conn.commit()
 
     def mark_session_stopped(self, session_name: str) -> None:
         now = _now_ms()
@@ -802,6 +908,7 @@ class ColabScheduler:
         idle_timeout_s: float,
         min_ccu_balance: float = 0.0,
         max_burn_rate: float | None = None,
+        created_by: str | None = None,
     ) -> str:
         now = _now_ms()
         with self._state_lock:
@@ -866,16 +973,28 @@ class ColabScheduler:
                 """
                 INSERT INTO colab_pooled_sessions (
                     session_name, account, gpu, tpu, high_mem, status,
-                    active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms
-                ) VALUES (?, ?, ?, ?, ?, 'busy', ?, ?, ?, ?, NULL)
+                    active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms, created_by
+                ) VALUES (?, ?, ?, ?, ?, 'busy', ?, ?, ?, ?, NULL, ?)
                 ON CONFLICT(session_name) DO UPDATE SET
                     status = 'busy',
                     active_job_id = excluded.active_job_id,
                     idle_timeout_s = excluded.idle_timeout_s,
                     last_used_at_ms = excluded.last_used_at_ms,
-                    stopped_at_ms = NULL
+                    stopped_at_ms = NULL,
+                    created_by = COALESCE(excluded.created_by, colab_pooled_sessions.created_by)
                 """,
-                (sess_name, account, gpu, tpu, 1 if high_mem else 0, job_id, idle_timeout_s, now2, now2),
+                (sess_name, account, gpu, tpu, 1 if high_mem else 0, job_id, idle_timeout_s, now2, now2, created_by),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO colab_session_owners (session_name, account, created_by, created_at_ms)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_name) DO UPDATE SET
+                    account = excluded.account,
+                    created_by = COALESCE(excluded.created_by, colab_session_owners.created_by),
+                    created_at_ms = excluded.created_at_ms
+                """,
+                (sess_name, account, created_by, now2),
             )
             self._conn.commit()
         return sess_name
@@ -965,6 +1084,7 @@ class ColabScheduler:
                     idle_timeout_s=float(job.get("idleTimeoutSeconds") or self.default_idle_timeout_s),
                     min_ccu_balance=min_ccu,
                     max_burn_rate=eff_max_burn,
+                    created_by=job.get("submittedBy"),
                 )
                 with self._db_lock:
                     self._conn.execute(
@@ -1097,17 +1217,36 @@ class ColabScheduler:
                     break
                 self._cond.wait(timeout=0.05)
 
+        session_stopped: bool | None = None
+        session_stop_error: str | None = None
         if sess_to_stop is not None:
             s_name, s_acct = sess_to_stop
+            with self._state_lock:
+                with self._db_lock:
+                    if not self._closed:
+                        self._conn.execute(
+                            "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE session_name = ? AND status = 'ready'",
+                            (s_name,),
+                        )
+                        self._conn.commit()
             try:
                 self.provider.stop_session(s_name, account=s_acct)
-            except Exception:
-                pass
-            self.mark_session_stopped(s_name)
+            except Exception as exc:
+                self.restore_session_ready(s_name)
+                session_stopped = False
+                session_stop_error = str(exc)
+            else:
+                self.mark_session_stopped(s_name)
+                session_stopped = True
 
         final_job = self.get_job(job_id)
         assert final_job is not None
-        return {"ok": True, "alreadyTerminal": False, "job": final_job}
+        out: dict[str, Any] = {"ok": True, "alreadyTerminal": False, "job": final_job}
+        if session_stopped is not None:
+            out["sessionStopped"] = session_stopped
+        if session_stop_error is not None:
+            out["sessionStopError"] = session_stop_error
+        return out
 
     def reap_idle_sessions(self, *, now_ms: int | None = None) -> list[str]:
         now = now_ms if now_ms is not None else _now_ms()
@@ -1137,7 +1276,8 @@ class ColabScheduler:
             try:
                 self.provider.stop_session(sess_name, account=acct)
             except Exception:
-                pass
+                self.restore_session_ready(sess_name)
+                continue
             self.mark_session_stopped(sess_name)
             stopped.append(sess_name)
         return stopped
@@ -1265,7 +1405,7 @@ class ColabModulePlugin:
         store = getattr(ctx, "store", None)
         if store is not None and hasattr(store, "record_event"):
             try:
-                store.record_event(level=level, source="module:colab", message=message, detail=dict(detail or {}))
+                store.record_event(level=level, source="module:colab", message=message, meta=dict(detail or {}))
             except Exception:
                 pass
 
@@ -1375,6 +1515,8 @@ class ColabModulePlugin:
                     min_ccu_balance=eff_min if eff_min > 0.0 else None,
                     max_burn_rate=eff_max_burn,
                 )
+                owner_id = str(getattr(user, "user_id", "") or "").strip() or None
+                sched.record_session_owner(res["name"], account=res["account"], created_by=owner_id)
                 pooled = parse_strict_bool(body.get("pooled"), "pooled", default=False)
                 if pooled:
                     idle_s = (
@@ -1389,6 +1531,7 @@ class ColabModulePlugin:
                         tpu=res.get("tpu"),
                         high_mem=bool(res.get("highMem")),
                         idle_timeout_s=idle_s,
+                        created_by=owner_id,
                     )
             except Exception as exc:
                 raise self._translate_error(exc, concurrency_status=409) from exc
@@ -1408,11 +1551,38 @@ class ColabModulePlugin:
                 raise RouteError(503, "Colab provider is disabled or not registered", code="COLAB_UNAVAILABLE")
             sess_name = req["params"]["name"]
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            if body.get("confirm") is not True:
+                raise RouteError(
+                    400,
+                    "Stopping a Colab session requires explicit confirm=true",
+                    code="CONFIRMATION_REQUIRED",
+                )
             q = req.get("query") or {}
             acct = body.get("account") or q.get("account")
+            sched = self._get_scheduler(ctx)
+            try:
+                sess_state = sched.get_session_state(sess_name)
+            except Exception as exc:
+                raise self._translate_error(exc) from exc
+
+            is_admin = getattr(user, "role", None) == "admin"
+            caller_id = str(getattr(user, "user_id", "") or "").strip()
+            owner_id = str(sess_state.get("createdBy") or "").strip()
+            if not is_admin and (not owner_id or owner_id != caller_id):
+                raise RouteError(
+                    403,
+                    "Only an admin or the session owner can stop this Colab session",
+                    code="FORBIDDEN",
+                )
+            if sess_state.get("busy"):
+                raise RouteError(
+                    409,
+                    f"Colab session '{sess_name}' is busy with an active job; cancel the job before stopping",
+                    code="SESSION_BUSY",
+                )
+
             try:
                 res = prov.stop_session(sess_name, account=acct)
-                sched = self._get_scheduler(ctx)
                 sched.mark_session_stopped(res["name"])
             except Exception as exc:
                 raise self._translate_error(exc) from exc

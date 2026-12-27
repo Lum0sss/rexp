@@ -979,15 +979,33 @@ class HubStore:
             )
 
         with self._lock:
+            legacy_snapshot = self.get_user(clean_legacy, include_hash=True)
+
+        # Run 200k-iteration PBKDF2 verification strictly outside self._lock
+        if not legacy_snapshot:
+            verify_password(password, _DUMMY_PASSWORD_HASH)
+            raise AccountBindingError(
+                "Invalid legacy username or password",
+                code="INVALID_CREDENTIALS",
+                status=401,
+            )
+        expected_hash = str(legacy_snapshot.get("password_hash") or "")
+        if not verify_password(password, expected_hash):
+            raise AccountBindingError(
+                "Invalid legacy username or password",
+                code="INVALID_CREDENTIALS",
+                status=401,
+            )
+        if not legacy_snapshot["enabled"]:
+            raise AccountBindingError(
+                "Legacy account is disabled",
+                code="ACCOUNT_DISABLED",
+                status=403,
+            )
+
+        with self._lock:
             legacy = self.get_user(clean_legacy, include_hash=True)
-            if not legacy:
-                verify_password(password, _DUMMY_PASSWORD_HASH)
-                raise AccountBindingError(
-                    "Invalid legacy username or password",
-                    code="INVALID_CREDENTIALS",
-                    status=401,
-                )
-            if not verify_password(password, legacy["password_hash"]):
+            if not legacy or str(legacy.get("password_hash") or "") != expected_hash:
                 raise AccountBindingError(
                     "Invalid legacy username or password",
                     code="INVALID_CREDENTIALS",
@@ -1001,7 +1019,18 @@ class HubStore:
                 )
 
             legacy_server_user = (legacy.get("server_username") or legacy["username"]).strip()
+            # Match rows belonging to legacy_server_user (how service.py stores bindings under
+            # Linux username, plus rows under clean_legacy pointing to legacy_server_user).
             legacy_rows = self._conn.execute(
+                """
+                SELECT * FROM user_node_bindings
+                WHERE username IN (?, ?)
+                  AND COALESCE(NULLIF(server_username, ''), username) = ?
+                ORDER BY CASE WHEN username = ? THEN 0 ELSE 1 END, node_id ASC
+                """,
+                (clean_legacy, legacy_server_user, legacy_server_user, clean_legacy),
+            ).fetchall()
+            legacy_owned_rows = self._conn.execute(
                 "SELECT * FROM user_node_bindings WHERE username=? ORDER BY node_id ASC",
                 (clean_legacy,),
             ).fetchall()
@@ -1047,7 +1076,7 @@ class HubStore:
                         code="PRIVILEGE_ESCALATION_DENIED",
                         status=403,
                     )
-                for lrow in legacy_rows:
+                for lrow in (*legacy_rows, *legacy_owned_rows):
                     bound_srv = ((lrow["server_username"] or "").strip() or lrow["username"]).lower()
                     if bound_srv in privileged:
                         raise AccountBindingError(
@@ -1065,43 +1094,43 @@ class HubStore:
 
                 adopted = 0
                 now = now_iso()
-                if clean_legacy != clean_auth:
-                    existing_nodes = {
-                        r["node_id"]
-                        for r in self._conn.execute(
-                            "SELECT node_id FROM user_node_bindings WHERE username=?",
-                            (clean_auth,),
-                        ).fetchall()
-                    }
-                    for lrow in legacy_rows:
-                        nid = lrow["node_id"]
-                        if nid in existing_nodes:
-                            continue
-                        bound_srv = (lrow["server_username"] or "").strip() or clean_legacy
-                        if bound_srv.lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
-                            continue
-                        self._conn.execute(
-                            """
-                            INSERT INTO user_node_bindings(
-                                username, node_id, node_instance_id, uid, verified_at,
-                                server_username, auth_provider, linked_legacy_user, updated_at
-                            )
-                            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                clean_auth,
-                                nid,
-                                lrow["node_instance_id"] or "",
-                                lrow["uid"] if type(lrow["uid"]) is int else -1,
-                                lrow["verified_at"] or now,
-                                bound_srv,
-                                clean_provider,
-                                clean_legacy,
-                                now,
-                            ),
+                existing_nodes = {
+                    r["node_id"]
+                    for r in self._conn.execute(
+                        "SELECT node_id FROM user_node_bindings WHERE username=?",
+                        (clean_auth,),
+                    ).fetchall()
+                }
+                for lrow in legacy_rows:
+                    nid = lrow["node_id"]
+                    if nid in existing_nodes:
+                        continue
+                    bound_srv = (lrow["server_username"] or "").strip() or legacy_server_user
+                    if bound_srv.lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+                        continue
+                    self._conn.execute(
+                        """
+                        INSERT INTO user_node_bindings(
+                            username, node_id, node_instance_id, uid, verified_at,
+                            server_username, auth_provider, linked_legacy_user, updated_at
                         )
-                        adopted += 1
-                else:
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_auth,
+                            nid,
+                            lrow["node_instance_id"] or "",
+                            lrow["uid"] if type(lrow["uid"]) is int else -1,
+                            lrow["verified_at"] or now,
+                            bound_srv,
+                            clean_provider,
+                            clean_legacy,
+                            now,
+                        ),
+                    )
+                    existing_nodes.add(nid)
+                    adopted += 1
+                if clean_legacy == clean_auth:
                     self._conn.execute(
                         """
                         UPDATE user_node_bindings
