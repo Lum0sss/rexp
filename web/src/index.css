@@ -252,6 +252,20 @@
   animation: gh-rise 280ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
 }
 
+/*
+ * Radix dialogs lock scrolling via react-remove-scroll, which pads <body> by the scrollbar width.
+ * `html { scrollbar-gutter: stable }` already reserves that gutter, so the extra margin would
+ * shift the page sideways on open. Unlayered + more specific to beat its injected !important rule.
+ */
+html body[data-scroll-locked] {
+  margin-right: 0 !important;
+}
+
+/* uPlot crosshair (HistoryChart): a solid hairline in the theme ink instead of uPlot's dashed default. */
+.gh-chart .u-hz .u-cursor-x {
+  border-right: 1px solid color-mix(in oklab, var(--gh-ink-3) 60%, transparent);
+}
+
 /* Theme switch: suppress colour transitions for one frame so 100s of nodes don't animate. */
 .gh-no-transitions,
 .gh-no-transitions * {

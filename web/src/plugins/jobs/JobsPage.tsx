@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { RefreshCw, TriangleAlert, Workflow } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { StatusDot } from "../../components/ui/StatusDot";
+import { ZoneStoragePanel } from "../../components/ZoneStorage";
 import { api, errorText } from "../../lib/api";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { usePageVisible } from "../../lib/use-clock";
@@ -196,6 +197,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const counts = useMemo(() => queueCounts(active), [active]);
   const freeNow = [...result.hits, ...result.waiting].reduce((s, c) => s + c.available, 0);
+  const candidateZones = useMemo(() => new Set<string>([...result.hits, ...result.waiting].map((c) => c.zone)), [result]);
 
   return (
     <div className="space-y-5" data-testid="jobs-page">
@@ -282,6 +284,8 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               <div className="border-t border-line pt-4">
                 <CandidateChart result={result} pick={pick} onChange={setPick} loading={!caps} />
               </div>
+              {/* Shared folders of each Zone: where the picked nodes load models / datasets offline. */}
+              <ZoneStoragePanel candidateZones={candidateZones} className="border-t border-line pt-4" />
             </section>
             <LaunchPanel
               pick={pick}

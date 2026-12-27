@@ -230,7 +230,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   }, [nodes, now, frozen]);
 
   const zoneCounts = useMemo(() => {
-    const c: Record<ZoneFilter, number> = { all: nodes.length, "zone-a": 0, "zone-b": 0, cloud: 0 };
+    const c: Record<ZoneFilter, number> = { all: nodes.length, "zone-a": 0, "zone-b": 0, "zone-c": 0, cloud: 0 };
     for (const f of facts.values()) c[f.zone] += 1;
     return c;
   }, [nodes.length, facts]);
@@ -355,7 +355,8 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const zoneOptions = useMemo<SegmentedOption<ZoneFilter>[]>(
     () => [
       { value: "all", label: "全部区域", count: zoneCounts.all },
-      ...ZONES.map((z) => ({
+      // Optional zones (Zone C · 独立网) appear once populated — or while selected, so a filter never vanishes under the user.
+      ...ZONES.filter((z) => !z.optional || zoneCounts[z.id] > 0 || zoneFilter === z.id).map((z) => ({
         value: z.id as ZoneFilter,
         icon: z.id === "cloud" ? Cloud : undefined,
         label:
@@ -371,7 +372,7 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         title: z.title,
       })),
     ],
-    [zoneCounts]
+    [zoneCounts, zoneFilter]
   );
 
   const animKey = `${viewMode}|${statusFilter}|${zoneFilter}|${minFreeVramGiB}`;

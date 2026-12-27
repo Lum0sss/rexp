@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { HistoryChart, type ChartSeries } from "../../components/HistoryChart";
 import { MetricBar } from "../../components/MetricBar";
+import { NodeZoneStorage } from "../../components/ZoneStorage";
 import { Button } from "../../components/ui/Button";
 import { CopyButton } from "../../components/ui/CopyButton";
 import { ConfirmDialog } from "../../components/ui/Dialog";
@@ -568,6 +569,9 @@ function OverviewPanel({
           </div>
         </section>
       )}
+
+      {/* Zone shared folder (models / datasets for offline loading) */}
+      <NodeZoneStorage node={node} />
 
       {/* Processes */}
       <section className="rounded-xl border border-line">

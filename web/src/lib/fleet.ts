@@ -9,20 +9,46 @@ import type { GpuMetric, NodeSnapshot, ZoneId } from "../types";
 // Zones
 // ─────────────────────────────────────────────────────────────────────────────
 
-export const ZONES: ReadonlyArray<{ id: ZoneId; label: string; tier: string; title: string }> = [
+export interface ZoneMeta {
+  id: ZoneId;
+  label: string;
+  tier: string;
+  title: string;
+  /** Only offered as a Monitor filter once a node actually sits in it (most labs have no such segment). */
+  optional?: boolean;
+}
+
+export const ZONES: ReadonlyArray<ZoneMeta> = [
   { id: "zone-a", label: "Zone A", tier: "万兆主力", title: "万兆内网主力算力，适合多卡训练与大数据集" },
   { id: "zone-b", label: "Zone B", tier: "边缘", title: "边缘 / 工作站节点，网络与存储带宽较低" },
+  { id: "zone-c", label: "Zone C", tier: "独立网", title: "独立隔离网络区域", optional: true },
   { id: "cloud", label: "云端", tier: "按量计费", title: "AutoDL / SCNet / MornAI 等云算力实例" },
 ];
+
+const ZONE_IDS: ReadonlySet<string> = new Set(ZONES.map((z) => z.id));
+
+/** A known zone id (`zone-a` / `zone-b` / `zone-c` / `cloud`). */
+export function isZoneId(z: unknown): z is ZoneId {
+  return typeof z === "string" && ZONE_IDS.has(z);
+}
+
+/** A physical zone carried as a Slurm partition / feature tag (`zone-*`; `cloud` is never a tag). */
+function isZoneTag(t: string): t is ZoneId {
+  return t.startsWith("zone-") && isZoneId(t);
+}
 
 const CLOUD_PROVIDERS = new Set(["autodl", "scnet", "mornai"]);
 
 export function nodeZone(node: Pick<NodeSnapshot, "zone" | "provider" | "features">): ZoneId {
   const z = String(node.zone ?? "").toLowerCase();
-  if (z === "zone-a" || z === "zone-b" || z === "cloud") return z;
+  if (isZoneId(z)) return z;
   if (CLOUD_PROVIDERS.has(node.provider)) return "cloud";
-  const feat = (node.features ?? []).find((f) => f === "zone-a" || f === "zone-b");
-  return (feat as ZoneId | undefined) ?? "zone-a";
+  return (node.features ?? []).find(isZoneTag) ?? "zone-a";
+}
+
+/** First `zone-*` partition of a Slurm node (zones double as partitions), else Zone A. */
+export function partitionZone(partitions: ReadonlyArray<string>): ZoneId {
+  return partitions.find(isZoneTag) ?? "zone-a";
 }
 
 export function zoneLabel(z: string): string {
@@ -210,7 +236,7 @@ export function featureLabel(f: string): string {
   if (/^pcie\d$/.test(k)) return `PCIe ${k.slice(4)}.0`;
   const vram = /^vram(\d+)g$/.exec(k);
   if (vram) return `${vram[1]}G 显存`;
-  if (k === "zone-a" || k === "zone-b") return k === "zone-a" ? "Zone A" : "Zone B";
+  if (isZoneTag(k)) return ZONES.find((z) => z.id === k)?.label ?? k;
   if (/^(rtx|gtx|tesla|[avhlb])\d/.test(k)) return gpuTypeLabel(k);
   return f;
 }

@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileText, RefreshCw, Server, SquareTerminal, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CopyButton, CopyField } from "../../components/ui/CopyButton";
-import { Dialog } from "../../components/ui/Dialog";
+import { Dialog, DialogTitle } from "../../components/ui/Dialog";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { api, errorText } from "../../lib/api";
 import { featureLabel } from "../../lib/fleet";
@@ -58,14 +58,12 @@ export interface JobLogsDialogProps {
  * exact submission (command, sbatch line, workdir) and Slurm's own verdict for failed jobs.
  */
 export function JobLogsDialog({ job, open, placement, stateLabel, onClose, fetchLog, streams = ALL_STREAMS }: JobLogsDialogProps) {
-  const titleId = useId();
   return (
-    <Dialog open={open && job !== null} onClose={onClose} labelledBy={titleId} className="max-w-[880px] max-sm:p-4">
+    <Dialog open={open && job !== null} onClose={onClose} className="max-w-[880px] max-sm:p-4">
       {job && (
         <LogsBody
           key={job.jobId}
           job={job}
-          titleId={titleId}
           placement={placement}
           stateLabel={stateLabel}
           onClose={onClose}
@@ -79,7 +77,6 @@ export function JobLogsDialog({ job, open, placement, stateLabel, onClose, fetch
 
 function LogsBody({
   job,
-  titleId,
   placement,
   stateLabel,
   onClose,
@@ -87,7 +84,6 @@ function LogsBody({
   streams,
 }: {
   job: SlurmJob;
-  titleId: string;
   placement: GpuPlacement[];
   stateLabel: string;
   onClose: () => void;
@@ -165,10 +161,10 @@ function LogsBody({
           <FileText className="size-[18px] text-ink-2" />
         </span>
         <div className="min-w-0 flex-1">
-          <h3 id={titleId} className="flex min-w-0 items-baseline gap-2 text-[15px] font-semibold tracking-[-0.01em] text-ink">
+          <DialogTitle className="flex min-w-0 items-baseline gap-2 text-[15px] font-semibold tracking-[-0.01em] text-ink">
             <span className="min-w-0 truncate">{job.name}</span>
             <span className="shrink-0 font-mono text-[12px] font-normal text-ink-4">#{job.jobId}</span>
-          </h3>
+          </DialogTitle>
           <p className="mt-0.5 flex min-w-0 flex-wrap gap-x-2 text-[11.5px] text-ink-3">
             <span className={cn(failed ? "text-crit" : "text-ink-2")}>{stateLabel}</span>
             {slurmStates.length > 0 && <span className="font-mono text-[11px] text-ink-4">{slurmStates.join("+")}</span>}

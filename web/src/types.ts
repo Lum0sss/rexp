@@ -19,8 +19,8 @@ export interface Capabilities {
 // Monitor snapshot
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Physical location / network tier of a node. */
-export type ZoneId = "zone-a" | "zone-b" | "cloud";
+/** Physical location / network tier of a node (`zone-c` = isolated network segment). */
+export type ZoneId = "zone-a" | "zone-b" | "zone-c" | "cloud";
 
 export interface GpuProcess {
   gpuUuid: string;
@@ -723,6 +723,70 @@ export interface ReclaimGpuResult {
   state?: PreemptionGpuState | (string & {}) | null;
   /** Daemon failure token when `reclaimed` is false, e.g. `owner_restore_failed` (card stays guarded). */
   error?: string | null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Zone shared storage (`GET /api/plugins/zones/storage`, rexp/hub/plugins/modules/zones.py)
+// Read through `normalizeZoneStorage` (lib/zone-storage-model.ts): every field may be missing on
+// an older Hub, and a Hub without the zones module answers 404 (feature hidden).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Live state of a Zone's shared folder: `healthy` = a real mount point; `directory_only` = the
+ * folder exists but is not a separate mount (e.g. a local disk on a single-host Hub); `unmounted` =
+ * the folder is missing on the probe node; `error` = the probe itself failed (see `error`).
+ */
+export type ZoneStorageHealth = "healthy" | "directory_only" | "unmounted" | "error";
+
+/** One top-level item of a Zone's shared folder (1-level, read-only listing; dotfiles hidden). */
+export interface ZoneStorageDirEntry {
+  name: string;
+  kind: "dir" | "symlink" | "file" | "other" | (string & {});
+}
+
+/** One Zone's shared folder as probed by the Hub (`zones[]` of the storage response). */
+export interface ZoneStorageEntry {
+  /** Zone id (`zone-a`, `zone-b`, `zone-c`, or any configured id). */
+  zone: string;
+  label: string;
+  /** Absolute POSIX mount path on every node of the Zone (default `/mnt/zone-shared`). */
+  mountPath: string;
+  autoMounted: boolean;
+  /** Jobs should load models / datasets offline from the mount (`HF_HUB_OFFLINE=1`). */
+  hfOffline: boolean;
+  /** `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` / `REXP_ZONE_SHARED_DIR` → value. */
+  envHints: Record<string, string>;
+  /** Node ids the Hub places in this Zone. */
+  nodes: string[];
+  /** Node the probe ran on (health is measured there and shared by the whole Zone). */
+  probeNode: string | null;
+  /** `local` / `ssh`; `missing_node` / `unprobed` = the configured `probeNode` cannot be probed. */
+  probeMode: "local" | "ssh" | "missing_node" | "unprobed" | (string & {});
+  mountCheckMethod: string;
+  exists: boolean;
+  mounted: boolean;
+  health: ZoneStorageHealth | (string & {});
+  entries: ZoneStorageDirEntry[];
+  /** Total non-hidden top-level items; `entries` holds at most `maxEntries` of them. */
+  entryCount: number;
+  /** More items exist than the Hub listed (`maxEntries`). */
+  truncated: boolean;
+  /** Hub-clock epoch ms of the probe. */
+  checkedAt: number;
+  /** Served from the Hub's probe cache (`cacheTtlSeconds`, `?refresh=1` bypasses it). */
+  cached: boolean;
+  error: string;
+}
+
+/** `GET /api/plugins/zones/storage[?zone=&refresh=1]`. */
+export interface ZoneStorageResponse {
+  zones: ZoneStorageEntry[];
+  defaultMountPath: string;
+  hfOfflineRecommended: boolean;
+  checkedAt: number;
+  /** Present with `?zone=`: the single matching Zone. */
+  zone?: ZoneStorageEntry;
+  filter?: { zone: string };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

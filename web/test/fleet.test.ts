@@ -4,12 +4,18 @@ import {
   ACCELERATOR_CHOICES,
   acceleratorCollected,
   acceleratorLabel,
+  featureLabel,
   gibText,
   gpuFreeMiB,
   gpuRole,
   gpuTypeFeatures,
+  isZoneId,
+  nodeZone,
   parseFreeVramGiB,
+  partitionZone,
   slurmNodeName,
+  ZONES,
+  zoneLabel,
 } from "../src/lib/fleet.ts";
 
 // Same shape as the hub's `capabilities.gpuTypeFeatures` table.
@@ -147,4 +153,29 @@ test("parseFreeVramGiB: empty → null, 0 → off, (0, 1024] kept to one decimal
   for (const bad of ["1025", "-1", "abc", "1e3", "Infinity", "NaN", "1,5"]) assert.ok(Number.isNaN(parseFreeVramGiB(bad)), bad);
   assert.equal(gibText(16), "16");
   assert.equal(gibText(12.5), "12.5");
+});
+
+test("zones: Zone C is a known, optional segment (independent network)", () => {
+  assert.deepEqual(ZONES.map((z) => z.id), ["zone-a", "zone-b", "zone-c", "cloud"]);
+  const c = ZONES.find((z) => z.id === "zone-c");
+  assert.deepEqual(
+    c && { label: c.label, tier: c.tier, title: c.title, optional: c.optional },
+    { label: "Zone C", tier: "独立网", title: "独立隔离网络区域", optional: true }
+  );
+  assert.ok(isZoneId("zone-c") && isZoneId("cloud"));
+  assert.ok(!isZoneId("zone-d") && !isZoneId("Zone-C") && !isZoneId(undefined));
+  assert.equal(zoneLabel("zone-c"), "Zone C · 独立网");
+  assert.equal(featureLabel("zone-c"), "Zone C");
+  assert.equal(featureLabel("zone-d"), "zone-d", "unknown zone tags stay verbatim");
+});
+
+test("nodeZone / partitionZone recognise zone-c from the field, the tag or the partition", () => {
+  assert.equal(nodeZone({ zone: "zone-c", provider: "static", features: [] }), "zone-c");
+  assert.equal(nodeZone({ zone: "ZONE-C", provider: "static" }), "zone-c", "case-insensitive field");
+  assert.equal(nodeZone({ provider: "static", features: ["fp16", "zone-c"] }), "zone-c", "zone-* feature tag");
+  assert.equal(nodeZone({ provider: "autodl", features: ["zone-c"] }), "cloud", "cloud providers stay cloud");
+  assert.equal(nodeZone({ provider: "static", features: ["zone-x"] }), "zone-a", "unknown tags fall back to Zone A");
+  assert.equal(partitionZone(["gpu", "zone-c"]), "zone-c");
+  assert.equal(partitionZone(["zone-b", "zone-c"]), "zone-b", "first zone partition wins");
+  assert.equal(partitionZone(["cloud", "gpu"]), "zone-a", "cloud is never a partition tag");
 });

@@ -31,6 +31,7 @@ import type {
   SubmitBorrowResult,
   SubmitJobDetails,
   SubmitJobPayload,
+  ZoneStorageResponse,
 } from "../types";
 import {
   normalizeBorrowLog,
@@ -39,6 +40,7 @@ import {
   normalizeReclaim,
   normalizeSubmitBorrow,
 } from "../plugins/jobs/preemption-model";
+import { emptyZoneStorage, normalizeZoneStorage } from "./zone-storage-model";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, "") ?? "";
 
@@ -228,6 +230,10 @@ export const api = {
   /** Live, sanitised `rexp-cluster` SKILL.md rendered from the current Slurm capabilities. */
   getAiSkill: () => apiJson<AiSkill>("/api/ai/skill?format=json"),
 
+  // ── Zone shared folders (`/api/plugins/zones/storage`, viewer+) ───────────
+  /** Mount health + 1-level listing per Zone; `null` on a Hub without the zones module. */
+  getZoneStorage: fetchZoneStorage,
+
   // ── Nodes admin ───────────────────────────────────────────────────────────
   getStaticHosts: () =>
     apiJson<{ hosts: StaticHostConfig[]; futureProviders: FutureProviderBlueprint[] }>("/api/plugins/nodes-admin/hosts"),
@@ -255,8 +261,30 @@ export function errorText(err: unknown): string {
 // normalisers in plugins/jobs/preemption-model.ts: missing / null fields get safe defaults.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** HTTP statuses meaning "this Hub predates the preemption routes", not "something broke". */
+/** HTTP statuses meaning "this Hub predates the route", not "something broke". */
 const PREEMPTION_ABSENT = new Set([404, 405, 501]);
+
+/**
+ * `GET /api/plugins/zones/storage[?zone=&refresh=1]` (viewer+): each Zone's shared folder, its
+ * live mount health and a 1-level listing. Resolves `null` when the Hub has no zones module
+ * (older Hub / module disabled: 404 / 405 / 501) so the UI simply hides the strip; an unknown
+ * `zone` (`ZONE_NOT_FOUND`) is an empty report. Any other failure rejects.
+ */
+export async function fetchZoneStorage(zone?: string, refresh = false): Promise<ZoneStorageResponse | null> {
+  const qs = new URLSearchParams();
+  if (zone) qs.set("zone", zone);
+  if (refresh) qs.set("refresh", "1");
+  const q = qs.toString();
+  try {
+    return normalizeZoneStorage(await apiJson<unknown>(`/api/plugins/zones/storage${q ? `?${q}` : ""}`));
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.code === "ZONE_NOT_FOUND") return emptyZoneStorage();
+      if (PREEMPTION_ABSENT.has(err.status)) return null;
+    }
+    throw err;
+  }
+}
 
 /** A 200 envelope that still says `ok: false` is a refusal, not data. */
 function assertOk(raw: unknown, fallback: string): void {

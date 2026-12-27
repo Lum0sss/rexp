@@ -134,18 +134,64 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package.json
+            web/package-lock.json
+
+      # Lockfile drift guard: a dependency declared in web/package.json but not yet pinned in
+      # web/package-lock.json (lockfiles are never regenerated on dev machines — no local npm) would
+      # make `npm ci` fail. Detect it up front, install with `npm install` instead and publish the
+      # regenerated lockfile as an artifact so it can be committed (publish.yml stays strict `npm ci`).
+      - name: Check web/package-lock.json pins every web/package.json dependency
+        id: lock-sync
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = require("./web/package.json");
+            const lock = require("./web/package-lock.json");
+            const pkgs = lock.packages || {};
+            const root = pkgs[""] || {};
+            const want = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+            const have = { ...(root.dependencies || {}), ...(root.devDependencies || {}) };
+            const drift = Object.keys(want).filter((k) => want[k] !== have[k] || !pkgs["node_modules/" + k]);
+            if (drift.length) {
+              console.log("::warning title=web/package-lock.json out of sync::" + drift.join(", ") +
+                " not pinned: npm ci would fail, installing with npm install. Commit web/package-lock.json from the web-package-lock artifact to restore strict npm ci.");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "drift=1\n");
+            } else {
+              console.log("web/package-lock.json pins every declared dependency");
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "drift=0\n");
+            }
+          '
 
       - name: Restore web/node_modules cache
         id: nm-cache
         uses: actions/cache@v4
         with:
           path: web/node_modules
-          key: ${{ runner.os }}-node22-web-nm-${{ hashFiles('web/package-lock.json') }}
+          # package.json is part of the key: a newly declared dependency must never restore a tree without it.
+          key: ${{ runner.os }}-node22-web-nm-${{ hashFiles('web/package.json', 'web/package-lock.json') }}
 
       - name: Install frontend dependencies (on cache miss)
         if: steps.nm-cache.outputs.cache-hit != 'true'
-        run: npm --prefix web ci --prefer-offline --no-audit
+        run: |
+          if [ "${{ steps.lock-sync.outputs.drift }}" = "1" ]; then
+            npm --prefix web install --no-audit --no-fund
+          else
+            npm --prefix web ci --prefer-offline --no-audit
+          fi
+
+      - name: Regenerate web/package-lock.json (lockfile drift with a node_modules cache hit)
+        if: steps.lock-sync.outputs.drift == '1' && steps.nm-cache.outputs.cache-hit == 'true'
+        run: npm --prefix web install --package-lock-only --no-audit --no-fund
+
+      - name: Upload regenerated web/package-lock.json (commit it to restore strict npm ci)
+        if: steps.lock-sync.outputs.drift == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-package-lock-${{ github.sha }}
+          path: web/package-lock.json
+          retention-days: 7
 
       - name: Restore Vite & TypeScript incremental build caches
         uses: actions/cache@v4
@@ -153,9 +199,9 @@ jobs:
           path: |
             web/node_modules/.vite
             web/.tsbuildinfo
-          key: ${{ runner.os }}-web-build-${{ hashFiles('web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-${{ github.sha }}
+          key: ${{ runner.os }}-web-build-${{ hashFiles('web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-web-build-${{ hashFiles('web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-
+            ${{ runner.os }}-web-build-${{ hashFiles('web/package.json', 'web/package-lock.json', 'web/tsconfig.json', 'web/vite.config.ts') }}-
             ${{ runner.os }}-web-build-
 
       - name: Run frontend unit tests (Node built-in test runner)

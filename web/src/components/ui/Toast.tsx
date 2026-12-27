@@ -63,7 +63,7 @@ const ICON_TONE = { ok: "text-ok", crit: "text-crit", info: "text-ink-3" } as co
 export function ToastViewport() {
   const list = useSyncExternalStore(toast.subscribe, toast.get, toast.get);
   return createPortal(
-    <div className="pointer-events-none fixed inset-x-0 bottom-4 z-[70] flex flex-col items-center gap-2 px-3">
+    <div data-toast-viewport="" className="pointer-events-none fixed inset-x-0 bottom-4 z-[70] flex flex-col items-center gap-2 px-3">
       <AnimatePresence initial={false}>
         {list.map((t) => {
           const Icon = ICON[t.tone];

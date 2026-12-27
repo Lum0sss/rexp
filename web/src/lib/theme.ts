@@ -29,6 +29,31 @@ export function applyTheme(mode: ThemeMode): void {
   window.requestAnimationFrame(() => root.classList.remove("gh-no-transitions"));
 }
 
+const themeListeners = new Set<() => void>();
+let themeObserver: MutationObserver | null = null;
+
+/**
+ * Runs `cb` after every `data-theme` switch on <html> (one shared MutationObserver, attached only
+ * while someone listens). For canvas charts, which cannot resolve `var(--gh-*)` by themselves.
+ */
+export function onThemeChange(cb: () => void): () => void {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
+  themeListeners.add(cb);
+  if (!themeObserver) {
+    themeObserver = new MutationObserver(() => {
+      for (const fn of [...themeListeners]) fn();
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+  return () => {
+    themeListeners.delete(cb);
+    if (themeListeners.size === 0 && themeObserver) {
+      themeObserver.disconnect();
+      themeObserver = null;
+    }
+  };
+}
+
 export function useTheme(): { theme: ThemeMode; toggle: () => void } {
   const [theme, setTheme] = useState<ThemeMode>(readTheme);
   const toggle = useCallback(() => {

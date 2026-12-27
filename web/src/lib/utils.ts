@@ -20,16 +20,25 @@ export async function copyText(text: string): Promise<boolean> {
     // fall through to legacy path
   }
   try {
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Inside an open modal dialog the textarea must live in it: the dialog's focus trap would
+    // pull focus (and the selection) straight back out of a <body>-level textarea.
+    const host = prev?.closest('[role="dialog"]') ?? document.body;
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
+    ta.setAttribute("aria-hidden", "true");
+    ta.tabIndex = -1;
     ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.left = "0";
     ta.style.opacity = "0";
     ta.style.pointerEvents = "none";
-    document.body.appendChild(ta);
+    host.appendChild(ta);
     ta.select();
     const ok = document.execCommand("copy");
-    document.body.removeChild(ta);
+    host.removeChild(ta);
+    prev?.focus({ preventScroll: true });
     return ok;
   } catch {
     return false;

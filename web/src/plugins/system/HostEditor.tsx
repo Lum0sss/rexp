@@ -2,6 +2,7 @@ import React, { useId, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, ChevronDown, ChevronRight, Laptop, Monitor, Network, Plus, Save, Server, TriangleAlert, Wrench, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { DialogTitle } from "../../components/ui/Dialog";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import {
   ACCELERATOR_CHOICES,
@@ -10,6 +11,7 @@ import {
   CAPABILITY_FEATURES,
   featureLabel,
   featureTitle,
+  isZoneId,
   sortFeatures,
   ZONES,
 } from "../../lib/fleet";
@@ -66,7 +68,7 @@ const REASON_SUGGESTIONS = [
 ];
 
 function asZone(z: string | undefined): ZoneId {
-  return z === "zone-b" || z === "cloud" ? z : "zone-a";
+  return isZoneId(z) ? z : "zone-a";
 }
 
 function sameIndexSet(a: readonly number[], b: readonly number[]): boolean {
@@ -247,9 +249,9 @@ const MODE_OPTIONS: SegmentedOption<"ssh" | "local">[] = [
 ];
 
 /**
- * static-ssh hosts live in Zone A / B; "云端" is for cloud-provider instances and is only offered
+ * static-ssh hosts live in Zone A / B / C; "云端" is for cloud-provider instances and is only offered
  * when a legacy host config already carries it (so opening the editor never silently rewrites it).
- * Below `sm` the tier suffix is dropped so three segments still fit a 390px dialog.
+ * Below `sm` the tier suffix is dropped so four segments still fit a 390px dialog.
  */
 function zoneOptions(current: ZoneId): SegmentedOption<ZoneId>[] {
   return ZONES.filter((z) => z.id !== "cloud" || current === "cloud").map((z) => ({
@@ -262,7 +264,7 @@ function zoneOptions(current: ZoneId): SegmentedOption<ZoneId>[] {
         </span>
       </>
     ),
-    title: z.id === "cloud" ? `${z.title}（static-ssh 主机建议改为 Zone A / B）` : `${z.label} · ${z.tier}：${z.title}`,
+    title: z.id === "cloud" ? `${z.title}（static-ssh 主机建议改为 Zone A / B / C）` : `${z.label} · ${z.tier}：${z.title}`,
   }));
 }
 
@@ -278,13 +280,12 @@ interface HostEditorProps {
   saving: boolean;
   onSubmit: (payload: Partial<StaticHostConfig>) => void;
   onCancel: () => void;
-  /** Id for the heading, so a surrounding dialog can reference it via aria-labelledby. */
-  titleId?: string;
   /** GPUs the live node reports (max physical index + 1): the mask board offers at least this many slots. */
   gpuSlots?: number;
 }
 
-export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, titleId, gpuSlots }) => {
+/** Rendered inside a `<Dialog>`: the heading is its `DialogTitle` (Radix wires `aria-labelledby`). */
+export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, saving, onSubmit, onCancel, gpuSlots }) => {
   const [form, setForm] = useState<FormState>(() => toForm(initial));
   const [touched, setTouched] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState<boolean>(() =>
@@ -327,7 +328,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 id={titleId} className="text-[15px] font-semibold tracking-[-0.01em] text-ink">
+          <DialogTitle className="text-[15px] font-semibold tracking-[-0.01em] text-ink">
             {editing ? (
               <>
                 编辑主机 <span className="font-mono text-[13px] font-normal text-ink-3">{originalId}</span>
@@ -335,7 +336,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             ) : (
               "新增主机"
             )}
-          </h3>
+          </DialogTitle>
           <p className="mt-0.5 text-[12px] text-ink-3">保存后当前会话立即热重载生效，采集连接即时重建。</p>
         </div>
         <Button size="icon-sm" variant="ghost" icon={X} onClick={onCancel} aria-label="关闭（Esc）" title="关闭（Esc）" />
@@ -511,7 +512,7 @@ export const HostEditor: React.FC<HostEditorProps> = ({ initial, existingIds, sa
             高级配置（分组、区域、Slurm 能力标签、故障卡屏蔽与备注）
           </span>
           <span className="font-mono text-[11px] text-ink-4">
-            {form.zone === "zone-b" ? "Zone B" : form.zone === "cloud" ? "云端" : "Zone A"}
+            {ZONES.find((z) => z.id === form.zone)?.label ?? "Zone A"}
             {form.features.length ? ` · ${form.features.length} 标签` : ""}
             {form.excludedGpus.length ? ` · 屏蔽 ${form.excludedGpus.length} 卡` : ""}
           </span>

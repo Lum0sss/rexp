@@ -15,6 +15,10 @@
 // leaves the mock state as it found it). Also covers the external-process availability threshold: the
 // mock's node-main GPU 7 (jupyter, 2 GiB held, 22 GiB free) is a neutral 轻占用 cell (matrix, peek,
 // drawer, picker), and the real-time free-VRAM filters (Monitor 可用显存, Jobs 实时显存 → --exclude).
+// Also covers the Zone 公共目录 (`GET /api/plugins/zones/storage`: Jobs strip + node drawer section,
+// mount path, health badge, HF_HUB_OFFLINE copy, ?refresh=1), the uPlot trend charts (canvas in a
+// fixed 156px frame, snapped hover tooltip, zero idle loops) and the Radix dialogs (labelled modal,
+// focus in + focus restore, Esc / overlay dismissal, scroll lock without a body margin shift).
 // Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
@@ -179,13 +183,55 @@ async function waitText(page, selector, needle, timeout = 10_000) {
   }
 }
 
-/** After an overlay closes, the shared ref-counted body scroll lock must be fully released. */
+/**
+ * After an overlay closes, every body lock must be fully released: the drawer's ref-counted inline
+ * `overflow`, and the Radix dialog's react-remove-scroll attribute + outside `pointer-events: none`.
+ */
 async function scrollUnlocked(page, label) {
-  const ok = await page
-    .waitForFunction(() => document.body.style.overflow !== "hidden", null, { timeout: 5_000 })
-    .then(() => true, () => false);
-  check(ok, `${label}: <body> scroll lock released (overflow=${await page.evaluate(() => document.body.style.overflow || "''")})`);
+  const released = () =>
+    document.body.style.overflow !== "hidden" &&
+    !document.body.hasAttribute("data-scroll-locked") &&
+    document.body.style.pointerEvents !== "none";
+  const ok = await page.waitForFunction(released, null, { timeout: 5_000 }).then(() => true, () => false);
+  const state = await page.evaluate(() => ({
+    overflow: document.body.style.overflow || "''",
+    scrollLocked: document.body.getAttribute("data-scroll-locked"),
+    pointerEvents: document.body.style.pointerEvents || "''",
+  }));
+  check(ok, `${label}: <body> scroll lock released (${JSON.stringify(state)})`);
 }
+
+/** Radix dialog wiring: labelled modal, focus inside, scroll lock without a sideways body shift. */
+async function dialogA11y(page, titleNeedle, label) {
+  const r = await page.locator('[role="dialog"]').last().evaluate((el) => {
+    const id = el.getAttribute("aria-labelledby");
+    const title = id ? document.getElementById(id) : null;
+    const active = document.activeElement;
+    return {
+      modal: el.getAttribute("aria-modal"),
+      title: title ? title.textContent.replace(/\s+/g, " ").trim() : "",
+      focusInside: Boolean(active && el.contains(active)),
+      locked: document.body.hasAttribute("data-scroll-locked"),
+      bodyMargin: getComputedStyle(document.body).marginRight,
+    };
+  });
+  check(r.modal === "true" && r.title.includes(titleNeedle), `${label}: labelled modal dialog (title "${r.title}")`);
+  check(r.focusInside, `${label}: focus moved into the dialog`);
+  check(r.locked && r.bodyMargin === "0px", `${label}: scroll locked without a body margin shift (${r.bodyMargin})`);
+}
+
+/** Zone 公共目录 rows as rendered (`li[data-zone]` inside `scope`). */
+async function zoneRows(page, scope) {
+  return page.locator(`${scope} li[data-zone]`).evaluateAll((els) =>
+    els.map((el) => ({
+      zone: el.dataset.zone,
+      health: el.dataset.health,
+      path: ((el.querySelector('[data-testid="zone-mount-path"]') || {}).textContent || "").trim(),
+    }))
+  );
+}
+
+const ZONE_HEALTHS = ["healthy", "directory_only", "unmounted", "error"];
 
 /** The fixed overlay that hosts a dialog / drawer must not scroll sideways either. */
 async function overlayFits(page, selector, label) {
@@ -483,8 +529,43 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await page.locator('[data-testid="drawer-tags"]').count()) === 1, "drawer capability tags present");
   check((await page.getByText("不可自动恢复").count()) >= 1, "fault card shows 不可自动恢复");
   check((await page.getByText("物理 #1 · Slurm #0").count()) >= 1, "physical → Slurm index mapping shown");
+  // Zone 公共目录 of this zone-a host: path + health + copy actions (no /mnt/zone-shared on the CI runner).
+  const nodeZone = page.locator('[data-testid="node-zone-storage"]');
+  const nodeZoneSeen = await nodeZone.locator('[data-testid="zone-mount-path"]').waitFor({ timeout: 15_000 }).then(() => true, () => false);
+  check(nodeZoneSeen, "drawer shows the node's Zone 公共目录");
+  if (nodeZoneSeen) {
+    const nz = await nodeZone.locator("[data-zone]").first().evaluate((el) => ({ zone: el.dataset.zone, health: el.dataset.health }));
+    const nzPath = (await nodeZone.locator('[data-testid="zone-mount-path"]').innerText()).trim();
+    check(nz.zone === "zone-a" && ZONE_HEALTHS.includes(nz.health) && nzPath === "/mnt/zone-shared", `drawer zone folder: ${nz.zone} · ${nz.health} · ${nzPath}`);
+    check((await nodeZone.getByRole("button", { name: "复制离线变量" }).count()) === 1, "drawer zone folder offers 复制离线变量");
+    await noInnerOverflow(page, '[data-testid="node-zone-storage"]', "desktop drawer zone folder");
+  }
   await zeroIdleGpu(page, "desktop drawer");
   await shot(page, "desktop-drawer-overview.png");
+
+  // 趋势: uPlot canvases in a fixed-height frame; hovering snaps a crosshair + tooltip; idle = no loops.
+  await page.getByRole("tab", { name: "趋势" }).click();
+  const chartSeen = await page.locator(".gh-chart canvas").first().waitFor({ timeout: 20_000 }).then(() => true, () => false);
+  check(chartSeen, `trends tab renders uPlot canvases (${await page.locator(".gh-chart canvas").count()})`);
+  if (chartSeen) {
+    const frames = await page.locator('.gh-chart[data-chart="uplot"]').evaluateAll((els) =>
+      els.map((el) => {
+        const c = el.querySelector("canvas");
+        return { frame: Math.round(el.getBoundingClientRect().height), canvas: c ? Math.round(c.getBoundingClientRect().height) : 0, w: c ? c.width : 0 };
+      })
+    );
+    check(frames.every((f) => f.frame === 156 && (f.canvas === 0 || f.canvas === 156)), `chart frames keep their 156px box (${JSON.stringify(frames.slice(0, 3))})`);
+    const over = page.locator(".gh-chart .u-over").first();
+    await over.hover();
+    const tipSeen = await page.locator('[data-testid="chart-tooltip"]').first().waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    check(tipSeen, "hovering a chart shows the snapped tooltip");
+    await page.mouse.move(4, 4);
+    await page.locator('[data-testid="chart-tooltip"]').waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+    check((await page.locator('[data-testid="chart-tooltip"]').count()) === 0, "tooltip hides when the pointer leaves");
+    await page.waitForTimeout(400);
+    await zeroIdleGpu(page, "desktop trends");
+    await shot(page, "desktop-drawer-trends.png");
+  }
 
   await page.getByRole("tab", { name: "硬件体检" }).click();
   await page.waitForSelector('[data-testid="health-tab"]', { timeout: 10_000 });
@@ -521,10 +602,35 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await page.locator('[data-testid="job-logs-button"]').count()) === (await page.locator('[data-testid="job-card"]').count()), "every job card offers 日志");
   await zeroIdleGpu(page, "desktop jobs");
 
+  // Zone 公共目录 strip under the candidates: one row per mock Zone (A, B) with the default shared
+  // folder; the CI runner has no /mnt/zone-shared, so health is whatever the hub's local probe says.
+  const zoneStrip = page.locator('[data-testid="zone-storage"]');
+  const zoneStripSeen = await zoneStrip.locator('li[data-zone="zone-a"]').waitFor({ timeout: 15_000 }).then(() => true, () => false);
+  check(zoneStripSeen, "jobs page shows the Zone 公共目录 strip");
+  if (zoneStripSeen) {
+    const zr = await zoneRows(page, '[data-testid="zone-storage"]');
+    check(["zone-a", "zone-b"].every((z) => zr.some((r) => r.zone === z)), `zone strip lists Zone A + B (${zr.map((r) => r.zone).join(",")})`);
+    check(zr.every((r) => r.path === "/mnt/zone-shared"), `zone rows show the shared mount path (${zr.map((r) => r.path).join(",")})`);
+    check(zr.every((r) => ZONE_HEALTHS.includes(r.health)), `zone rows carry a health badge state (${zr.map((r) => r.health).join(",")})`);
+    check((await zoneStrip.innerText()).includes("HF_HUB_OFFLINE=1"), "zone strip states the HF_HUB_OFFLINE=1 hint");
+    check((await zoneStrip.getByRole("button", { name: "复制离线变量" }).count()) === zr.length, "every zone row offers 复制离线变量");
+    // 刷新 re-probes with ?refresh=1 (Hub cache bypassed) and must come back without an error line.
+    await zoneStrip.locator('[data-testid="zone-storage-refresh"]').click();
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="zone-storage"] [data-testid="zone-storage-refresh"]');
+      return b && !b.disabled;
+    }, null, { timeout: 15_000 }).catch(() => {});
+    check((await zoneStrip.locator('[data-testid="zone-storage-error"]').count()) === 0, "zone strip refresh succeeds");
+    await noInnerOverflow(page, '[data-testid="zone-storage"] li[data-zone]', "desktop zone rows");
+    await zeroIdleGpu(page, "desktop zone strip");
+    await elementShot(page, '[data-testid="zone-storage"]', "desktop-zone-storage.png");
+  }
+
   // Job Logs & details (job 101): hub logs route, stream switch, line count, submission details.
   await card101.locator('[data-testid="job-logs-button"]').click();
   const dlg = page.locator('[data-testid="job-logs-dialog"][data-job-id="101"]');
   await dlg.waitFor({ timeout: 10_000 });
+  await dialogA11y(page, "#101", "desktop logs dialog");
   check(await waitText(page, '[data-testid="job-log-content"]', "loss="), "job 101 log tail rendered (loss=…)");
   const meta101 = (await dlg.locator('[data-testid="job-log-meta"]').innerText()).replace(/\s+/g, " ");
   check(meta101.includes("/scratch/rexp-slurm-101.out") && meta101.includes("node-main"), `log meta shows path and node (${meta101})`);
@@ -557,6 +663,11 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await dlg.count()) === 0, "Esc closes the logs dialog");
   await scrollUnlocked(page, "logs dialog closed");
   await page.waitForTimeout(300);
+  const refocused = await page.evaluate(() => {
+    const a = document.activeElement;
+    return a ? a.getAttribute("data-testid") || a.tagName.toLowerCase() : "";
+  });
+  check(refocused === "job-logs-button", `focus returns to the 日志 button after close (${refocused})`);
 
   // ── 无感借卡 lane: the mock plugin's RUNNING + FROZEN borrowers ──────────────────
   const lane = page.locator('[data-testid="borrow-lane"]');
@@ -874,6 +985,14 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await noHorizontalOverflow(m, "mobile drawer");
   await noInnerOverflow(m, 'aside[role="dialog"] > div.overflow-y-auto', "mobile drawer body");
   await noInnerOverflow(m, '[data-testid="drawer-gpu-list"]', "mobile drawer GPU list");
+  if (await m.locator('[data-testid="node-zone-storage"] [data-testid="zone-mount-path"]').waitFor({ timeout: 10_000 }).then(() => true, () => false)) {
+    await m.locator('[data-testid="node-zone-storage"]').scrollIntoViewIfNeeded().catch(() => {});
+    await noInnerOverflow(m, '[data-testid="node-zone-storage"], [data-testid="node-zone-storage"] [data-testid="zone-entries"]', "mobile drawer zone folder");
+    await insideViewport(m, '[data-testid="node-zone-storage"]', 390, "mobile drawer zone folder");
+    await elementShot(m, '[data-testid="node-zone-storage"]', "mobile-drawer-zone-390.png");
+  } else {
+    check(false, "mobile drawer shows the node's Zone 公共目录");
+  }
   await zeroIdleGpu(m, "mobile drawer");
   await shot(m, "mobile-drawer-390.png");
   await m.keyboard.press("Escape");
@@ -905,6 +1024,16 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await m.waitForSelector('[data-testid="candidate-row"]', { timeout: 15_000 });
   await m.waitForTimeout(800);
   await noHorizontalOverflow(m, "mobile jobs");
+  // Zone 公共目录 at 390: rows stack (label + badge / path + copy / chips / env copy), nothing clips.
+  if (await m.locator('[data-testid="zone-storage"] li[data-zone]').first().waitFor({ timeout: 15_000 }).then(() => true, () => false)) {
+    const mzr = await zoneRows(m, '[data-testid="zone-storage"]');
+    check(mzr.length >= 2 && mzr.every((r) => r.path === "/mnt/zone-shared"), `mobile: zone strip rows (${mzr.map((r) => `${r.zone}:${r.health}`).join(",")})`);
+    await noInnerOverflow(m, '[data-testid="zone-storage"], [data-testid="zone-storage"] li[data-zone]', "mobile zone strip");
+    await insideViewport(m, '[data-testid="zone-storage"]', 390, "mobile zone strip");
+    await elementShot(m, '[data-testid="zone-storage"]', "mobile-zone-storage-390.png");
+  } else {
+    check(false, "mobile: jobs page shows the Zone 公共目录 strip");
+  }
   // 实时显存 row at 390: chips + the custom box wrap, nothing scrolls sideways.
   await m.locator('[data-vram-preset="16"]').click();
   await m.waitForTimeout(500);
@@ -962,8 +1091,15 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await noInnerOverflow(m, '[data-testid="job-log-content"]', "mobile log tail");
   await zeroIdleGpu(m, "mobile logs dialog");
   await shot(m, "mobile-job-logs-390.png");
-  await m.keyboard.press("Escape");
-  await m.waitForTimeout(400);
+  // A press on the overlay outside the panel (top-left padding) dismisses the dialog.
+  await m.mouse.click(4, 4);
+  const mDlgGone = await m
+    .locator('[data-testid="job-logs-dialog"]')
+    .waitFor({ state: "detached", timeout: 5_000 })
+    .then(() => true, () => false);
+  check(mDlgGone, "mobile: pressing the overlay closes the logs dialog");
+  await scrollUnlocked(m, "mobile logs dialog closed");
+  await m.waitForTimeout(200);
 
   await nav(m, 2);
   await m.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });

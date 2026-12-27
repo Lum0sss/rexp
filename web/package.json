@@ -10,12 +10,14 @@
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --import ./test/register.mjs --test \"test/**/*.test.ts\" \"test/**/*.test.mjs\""
   },
   "dependencies": {
+    "@radix-ui/react-dialog": "^1.1.14",
     "clsx": "^2.1.1",
     "lucide-react": "^0.511.0",
     "motion": "^15.0.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "tailwind-merge": "^3.7.3"
+    "tailwind-merge": "^3.7.3",
+    "uplot": "^1.6.31"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",

@@ -15,6 +15,7 @@ import {
   isPerTypeFeature,
   nodeZone,
   normalizeSlurmStates,
+  partitionZone,
   slurmNodeName,
 } from "../../lib/fleet";
 import { formatMiB } from "../../lib/format";
@@ -466,7 +467,7 @@ export function evaluate(
       name: cn.name,
       nodeId: snap?.id ?? null,
       displayName: snap?.name ?? cn.name,
-      zone: snap ? nodeZone(snap) : ((cn.partitions.find((p) => p === "zone-a" || p === "zone-b") as ZoneId | undefined) ?? "zone-a"),
+      zone: snap ? nodeZone(snap) : partitionZone(cn.partitions),
       partitions: cn.partitions,
       features: cn.features,
       state,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   CircleCheck,
@@ -452,7 +452,6 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [reloading, setReloading] = useState(false);
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const [pluginReloads, setPluginReloads] = useState(0);
-  const dialogTitleId = useId();
   // A toast's 撤销 can fire after leaving the page: it may still restore the host, but must not
   // set state on (or refresh) an unmounted page.
   const mountedRef = useRef(true);
@@ -754,10 +753,9 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
       {/* ── Host editor dialog ────────────────────────────────── */}
       {isAdmin && (
-        <Dialog open={editorOpen} onClose={closeEditor} labelledBy={dialogTitleId}>
+        <Dialog open={editorOpen} onClose={closeEditor} testId="host-editor-dialog">
           <HostEditor
             key={editorKey}
-            titleId={dialogTitleId}
             initial={editing}
             existingIds={hosts.map((h) => h.id)}
             gpuSlots={editingGpuSlots}

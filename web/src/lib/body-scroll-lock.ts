@@ -1,7 +1,10 @@
-// Ref-counted <body> scroll lock shared by every overlay (node drawer, dialogs, nested confirms).
+// Ref-counted <body> scroll lock for hand-rolled overlays (today: the node drawer).
 // Each overlay saving / restoring `overflow` on its own breaks when they unmount together: React
-// runs the drawer's cleanup before the nested dialog's, so the dialog "restores" the drawer's
+// runs the drawer's cleanup before a nested overlay's, so the inner one "restores" the drawer's
 // `hidden` and the page stays frozen. One counter, one saved value, restored by the last unlock.
+// Modal dialogs (`components/ui/Dialog`, Radix) lock through react-remove-scroll instead — its
+// `body[data-scroll-locked]` stylesheet is independent of this inline `overflow`, so a confirm
+// dialog closing together with the drawer still releases both.
 
 let locks = 0;
 let savedOverflow = "";
