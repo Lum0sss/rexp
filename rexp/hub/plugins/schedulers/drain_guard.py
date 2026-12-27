@@ -267,6 +267,10 @@ class SingleGpuDrainGuard:
         store.update_gpus(node_id, gpus, now_ms=now_ms)
         if hasattr(store, "get_node_gpus"):
             return store.get_node_gpus(node_id, now_ms=now_ms)
+        if hasattr(store, "get_node"):
+            refreshed = store.get_node(node_id)
+            if refreshed and isinstance(refreshed.get("gpus"), list):
+                return list(refreshed["gpus"])
         return gpus
 
     def reconcile_node(
@@ -403,7 +407,11 @@ class SingleGpuDrainGuard:
                 exempt_procs = []
                 non_exempt_procs = procs
 
-            if exempt_procs and not non_exempt_procs:
+            preempt_info = gpu.get("preemption") if isinstance(gpu.get("preemption"), Mapping) else None
+            preempt_state = str(preempt_info.get("state") or "") if preempt_info else ""
+            managed_borrow_gpu = preempt_state in ("BORROWED_FROM_FREE", "RECLAIMING")
+
+            if (exempt_procs and not non_exempt_procs) or (managed_borrow_gpu and not non_exempt_procs):
                 gpu_owners[str(phys_idx)] = {
                     "source": "preempt_borrower",
                     "pids": [int(p["pid"]) for p in exempt_procs if p.get("pid") is not None],

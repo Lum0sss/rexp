@@ -914,6 +914,72 @@ class TestRound2And3PreemptFixesWhitebox(unittest.TestCase):
         finally:
             store.close()
 
+        # 2b. Standby DrainGuard probe returns store-decorated GPUs (with processes & BORROWED_FROM_FREE overlay)
+        #     so active borrowers on free GPUs in on-demand standby are NEVER drained as external_process:unknown_pid0!
+        from rexp.hub.plugins.collectors.nvidia_smi import _PS_MARKER
+        from rexp.hub.plugins.schedulers.drain_guard import SingleGpuDrainGuard
+
+        class _StandbyRunner:
+            def exec(self, _ssh: object, cmd: str, timeout_s: float = 10.0) -> dict[str, object]:
+                _ = timeout_s
+                if "--query-gpu=" in cmd:
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": "0, GPU-STBY-0, Tesla V100-SXM2-32GB, 45, 2048, 32768, 120, 300, 50, 30, 1200, P0\n",
+                        "stderr": "",
+                    }
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": f"GPU-STBY-0, 44444, python, 1800\n{_PS_MARKER}:0\n44444 arc\n",
+                    "stderr": "",
+                }
+
+        class _NoopSched:
+            def __init__(self) -> None:
+                self.drains: list[tuple[str, int, str]] = []
+
+            def is_available(self) -> bool:
+                return True
+
+            def list_nodes(self) -> list[dict[str, object]]:
+                return [{"name": "stby-node", "gpusTotal": 1, "drainedGpus": [], "state": ["IDLE"], "features": []}]
+
+            def list_jobs(self) -> list[dict[str, object]]:
+                return []
+
+            def drain_gpu(self, node: str, idx: int, reason: str) -> dict[str, object]:
+                self.drains.append((node, idx, reason))
+                return {"ok": True}
+
+            def resume_gpu(self, node: str, idx: int) -> dict[str, object]:
+                return {"ok": True}
+
+        stby_store = TelemetryStore(sqlite_path=":memory:")
+        try:
+            stby_store.upsert_node(
+                {
+                    "id": "stby-node",
+                    "name": "Standby Node",
+                    "slurmNode": "stby-node",
+                    "provider": "ssh",
+                    "os": "linux",
+                    "accelerator": "nvidia",
+                    "ssh": {"host": "stby-node"},
+                }
+            )
+            stby_store.update_preemption_state("stby-node", {"0": {"state": "BORROWED_FROM_FREE", "borrowerJobId": "b-stby"}})
+            sched_stby = _NoopSched()
+            dg = SingleGpuDrainGuard(sched_stby, ssh_runner=_StandbyRunner())
+            dg_res = dg.reconcile_all(stby_store, require_fresh=True, exempt_pids_by_node={"stby-node": {44444}})
+            self.assertTrue(dg_res["ok"])
+            self.assertEqual(sched_stby.drains, [], f"Standby DrainGuard falsely drained borrower GPU: {sched_stby.drains}")
+            self.assertEqual(dg_res["results"][0]["gpuOwners"]["0"]["source"], "preempt_borrower")
+            self.assertEqual(dg_res["results"][0]["gpuOwners"]["0"]["pids"], [44444])
+        finally:
+            stby_store.close()
+
         # 3. Static verification of systemd unit, bash hooks, gate C aligned(4)+generation, stress harness UID
         svc = (REPO_ROOT / "tools" / "slurm-preempt" / "rexp-preemptd.service").read_text(encoding="utf-8")
         self.assertIn("RuntimeDirectoryPreserve=yes", svc)
