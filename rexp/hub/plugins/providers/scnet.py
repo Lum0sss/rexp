@@ -16,13 +16,48 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 SCNET_API = "https://api.scnet.cn"
 SCNET_WWW = "https://www.scnet.cn"
 _MAX_PAGES = 50
+BW1000_MIN_PPN = 15
+_BW1000_TOKENS = ("bw1000", "bw-1", "bw1", "kshd", "dcu", "gfx936")
+_HPC_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_HPC_WALLTIME_RE = re.compile(r"^(?:\d{1,3}-)?\d{1,3}:\d{2}(?::\d{2})?$")
 _SSH_CMD_RE = re.compile(r"ssh\s+(?:-p\s+(\d+)\s+)?(?:([^@\s]+)@)?([^\s:]+)(?::(\d+))?", re.IGNORECASE)
+
+
+def _validate_hpc_ident(value: Any, label: str = "identifier") -> str:
+    clean = str(value or "").strip()
+    if not clean or not _HPC_IDENT_RE.fullmatch(clean):
+        raise ValueError(f"Invalid SCNet HPC {label}: {value!r}")
+    return clean
+
+
+def _validate_efile_path(path: Any) -> str:
+    clean = str(path or "").strip()
+    if not clean or not clean.startswith("/"):
+        raise ValueError(f"SCNet efile path must be an absolute path starting with '/': {path!r}")
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"SCNet efile path contains invalid control characters: {path!r}")
+    parts = [p for p in clean.split("/") if p]
+    if ".." in parts:
+        raise ValueError(f"SCNet efile path must not contain '..' traversal segments: {path!r}")
+    return "/" + "/".join(parts) if parts else "/"
+
+
+def _is_bw1000_target(queue: str, accelerator_type: str | None, dcu: int) -> bool:
+    accel_low = str(accelerator_type or "").strip().lower()
+    if accel_low in ("cpu", "none", "no-dcu"):
+        return False
+    if any(tok in accel_low for tok in _BW1000_TOKENS):
+        return True
+    q_low = str(queue or "").strip().lower()
+    if any(tok in q_low for tok in _BW1000_TOKENS):
+        return True
+    return int(dcu) > 0
 
 
 def _validate_http_url(url: str) -> str:
@@ -149,7 +184,7 @@ class SCNetProvider:
     id = "scnet"
     name = "SCNet (国家超算互联网 DCU/HPC)"
     version = "0.2.0"
-    description = "国家超算互联网 AK/SK 轻量封装（区域 token、Notebook 列表/详情/启停释放；未配凭据自动降级）。"
+    description = "国家超算互联网 AK/SK 轻量封装（区域 token、Notebook、HPC/Slurm 作业提交与 efile 文件操作；未配凭据自动降级）。"
     capabilities = {
         "listInstances": True,
         "telemetryGpu": False,
@@ -161,6 +196,8 @@ class SCNetProvider:
         "power": True,
         "release": True,
         "nonGpu": False,
+        "hpc": True,
+        "efile": True,
     }
 
     def __init__(
@@ -306,6 +343,37 @@ class SCNetProvider:
             raw = raw[:-3]
         return f"{raw}/ai/openapi/v2"
 
+    def _hpc_base(self, cluster_id: str) -> str:
+        raw = self._get_center(cluster_id).get("hpcUrl", "").rstrip("/")
+        if not raw:
+            raise RuntimeError(f"SCNet region {cluster_id} does not expose an enabled hpcUrl")
+        _validate_http_url(raw)
+        if raw.endswith("/hpc/openapi/v2"):
+            return raw
+        if raw.endswith("/hpc"):
+            raw = raw[:-4]
+        return f"{raw}/hpc/openapi/v2"
+
+    def _efile_base(self, cluster_id: str) -> str:
+        raw = self._get_center(cluster_id).get("efileUrl", "").rstrip("/")
+        if not raw:
+            raise RuntimeError(f"SCNet region {cluster_id} does not expose an enabled efileUrl")
+        _validate_http_url(raw)
+        if raw.endswith("/efile/openapi/v2"):
+            return raw
+        if raw.endswith("/efile"):
+            raw = raw[:-6]
+        return f"{raw}/efile/openapi/v2"
+
+    def _cluster_username(self, cluster_id: str) -> str:
+        center = self._get_center(cluster_id)
+        uinfo = center.get("user") if isinstance(center.get("user"), Mapping) else {}
+        for key in ("clusterUserName", "userName", "username", "user"):
+            val = str(uinfo.get(key) or "").strip()
+            if val:
+                return val
+        return self._creds()[0]
+
     def list_instances(self) -> dict[str, Any]:
         if not self.is_configured():
             return {"configured": False, "provider": self.id, "instances": [], "message": "SCNet credentials not configured"}
@@ -432,6 +500,480 @@ class SCNetProvider:
         else:
             raise ValueError(f"Unsupported SCNet power action: {action!r}")
         return {"configured": True, "ok": True, "provider": self.id, "instanceId": notebook_id, "clusterId": cid, "action": act, "data": data}
+
+    # ------------------------------------------------------------------
+    # HPC / Slurm OpenAPI v2 & efile extensions
+    # ------------------------------------------------------------------
+
+    def list_hpc_clusters(self, cluster_id: str) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        if not cid:
+            raise ValueError("cluster_id is required")
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "clusters": [],
+                "message": "SCNet credentials not configured",
+            }
+        base = self._hpc_base(cid)
+        data = self._call(f"{base}/cluster", token=self._region_token(cid))
+        raw_items: list[Mapping[str, Any]] = []
+        if isinstance(data, list):
+            raw_items = [x for x in data if isinstance(x, Mapping)]
+        elif isinstance(data, Mapping):
+            for key in ("list", "records", "clusters", "data"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    raw_items = [x for x in val if isinstance(x, Mapping)]
+                    break
+        clusters = [
+            {
+                "jobManagerId": str(item.get("id") or item.get("ID") or item.get("jobManagerId") or "").strip(),
+                "name": str(item.get("text") or item.get("name") or item.get("clusterName") or "").strip(),
+                "schedulerType": str(item.get("jobManagerType") or item.get("schedulerType") or "SLURM").strip(),
+                "clusterId": cid,
+                "raw": dict(item),
+            }
+            for item in raw_items
+        ]
+        return {
+            "configured": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "clusters": clusters,
+        }
+
+    def list_hpc_queues(
+        self,
+        cluster_id: str,
+        job_manager_id: str,
+        *,
+        username: str | None = None,
+    ) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        jm_id = _validate_hpc_ident(job_manager_id, "job_manager_id")
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "jobManagerId": jm_id,
+                "queues": [],
+                "message": "SCNet credentials not configured",
+            }
+        user = str(username or "").strip() or self._cluster_username(cid)
+        base = self._hpc_base(cid)
+        qs = urlencode({"strJobManagerID": jm_id})
+        url = f"{base}/queuenames/users/{quote(user, safe='')}?{qs}"
+        data = self._call(url, token=self._region_token(cid))
+
+        raw_items: list[Any] = []
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, Mapping):
+            for key in ("list", "records", "queues", "data"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    raw_items = val
+                    break
+
+        queues: list[dict[str, Any]] = []
+        for item in raw_items:
+            if isinstance(item, str):
+                qname = item.strip()
+                if qname:
+                    queues.append({"name": qname, "raw": qname})
+            elif isinstance(item, Mapping):
+                qname = str(
+                    item.get("queName")
+                    or item.get("queueName")
+                    or item.get("text")
+                    or item.get("name")
+                    or ""
+                ).strip()
+                if not qname:
+                    continue
+                queues.append(
+                    {
+                        "name": qname,
+                        "freeNodes": item.get("queFreeNodes", item.get("freeNodes")),
+                        "totalNodes": item.get("queNodes", item.get("totalNodes")),
+                        "maxCpus": item.get("queMaxNcpus", item.get("maxCpus")),
+                        "maxDcu": item.get("queMaxDcu", item.get("queMaxGpu", item.get("maxDcu"))),
+                        "maxWallTime": item.get("queMaxWallTime", item.get("maxWallTime")),
+                        "raw": dict(item),
+                    }
+                )
+        return {
+            "configured": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "username": user,
+            "queues": queues,
+        }
+
+    def list_hpc_jobs(
+        self,
+        cluster_id: str,
+        job_manager_id: str,
+        limit: int = 50,
+        *,
+        start: int = 0,
+        job_id: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        jm_id = _validate_hpc_ident(job_manager_id, "job_manager_id")
+        lim = max(1, min(500, int(limit)))
+        st = max(0, int(start))
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "jobManagerId": jm_id,
+                "total": 0,
+                "jobs": [],
+                "message": "SCNet credentials not configured",
+            }
+        params: dict[str, Any] = {
+            "strClusterIDList": jm_id,
+            "start": st,
+            "limit": lim,
+        }
+        if job_id:
+            params["strJobId"] = _validate_hpc_ident(job_id, "job_id")
+        if state:
+            params["strJobStat"] = str(state).strip()
+
+        base = self._hpc_base(cid)
+        data = self._call(f"{base}/jobs?{urlencode(params)}", token=self._region_token(cid)) or {}
+        raw_jobs: list[Mapping[str, Any]] = []
+        total = 0
+        if isinstance(data, list):
+            raw_jobs = [x for x in data if isinstance(x, Mapping)]
+            total = len(raw_jobs)
+        elif isinstance(data, Mapping):
+            for key in ("list", "records", "jobs", "data"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    raw_jobs = [x for x in val if isinstance(x, Mapping)]
+                    break
+            total = int(data.get("total") or len(raw_jobs))
+
+        jobs = [
+            {
+                "jobId": str(row.get("jobId") or row.get("jobID") or row.get("id") or "").strip(),
+                "name": str(row.get("jobName") or row.get("name") or "").strip(),
+                "queue": str(row.get("queue") or row.get("queueName") or "").strip(),
+                "state": str(row.get("jobStatus") or row.get("state") or row.get("status") or "").strip(),
+                "user": str(row.get("user") or row.get("jobOwner") or "").strip(),
+                "nodes": row.get("nodeNum", row.get("nnodes")),
+                "ppn": row.get("procNum", row.get("ppn")),
+                "dcu": row.get("dcuNum", row.get("gpuNum", row.get("dcu"))),
+                "workDir": str(row.get("workDir") or "").strip() or None,
+                "submitTime": row.get("jobSubmitTime", row.get("submitTime")),
+                "startTime": row.get("jobStartTime", row.get("startTime")),
+                "endTime": row.get("jobEndTime", row.get("endTime")),
+                "raw": dict(row),
+            }
+            for row in raw_jobs[:lim]
+        ]
+        return {
+            "configured": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "total": total,
+            "jobs": jobs,
+        }
+
+    def submit_hpc_job(
+        self,
+        cluster_id: str,
+        job_manager_id: str,
+        *,
+        queue: str,
+        cmd: str,
+        work_dir: str,
+        job_name: str = "rexp-hpc-job",
+        nnodes: int = 1,
+        ppn: int | None = None,
+        dcu: int = 1,
+        wall_time: str = "02:00:00",
+        stdout_path: str | None = None,
+        stderr_path: str | None = None,
+        env_file: str | None = None,
+        accelerator_type: str | None = None,
+        allow_low_ppn: bool = False,
+        extra_job_info: Mapping[str, Any] | None = None,
+        template_type: str = "BASIC",
+        sub_type: str = "BASE",
+    ) -> dict[str, Any]:
+        """Submit an HPC/Slurm job via SCNet OpenAPI v2.
+
+        Enforces `ppn >= 15` by default for BW1000 / DCU targets to prevent
+        4-core cgroup RAM OOM on 64GB BW1000 accelerators unless
+        `allow_low_ppn=True` is passed explicitly.
+        """
+        cid = str(cluster_id).strip()
+        jm_id = _validate_hpc_ident(job_manager_id, "job_manager_id")
+        clean_queue = _validate_hpc_ident(queue, "queue")
+        clean_name = _validate_hpc_ident(job_name, "job_name")
+        clean_work_dir = _validate_efile_path(work_dir)
+        clean_cmd = str(cmd or "").strip()
+        if not clean_cmd:
+            raise ValueError("cmd is required for SCNet HPC job submission")
+        if isinstance(nnodes, bool) or int(nnodes) < 1:
+            raise ValueError(f"nnodes must be a positive integer (got {nnodes!r})")
+        if isinstance(dcu, bool) or int(dcu) < 0:
+            raise ValueError(f"dcu must be a non-negative integer (got {dcu!r})")
+        nnodes_i = int(nnodes)
+        dcu_i = int(dcu)
+
+        clean_wall_time = str(wall_time or "02:00:00").strip()
+        if not _HPC_WALLTIME_RE.fullmatch(clean_wall_time):
+            raise ValueError(f"Invalid wall_time format: {wall_time!r} (expected HH:MM:SS)")
+
+        is_bw1000 = _is_bw1000_target(clean_queue, accelerator_type, dcu_i)
+
+        # Resolve ppn and guard against smuggling low GAP_PPN via extra_job_info
+        raw_ppn = ppn
+        if raw_ppn is None and extra_job_info and "GAP_PPN" in extra_job_info:
+            raw_ppn = int(str(extra_job_info["GAP_PPN"]).strip())
+
+        if raw_ppn is None:
+            effective_ppn = BW1000_MIN_PPN if is_bw1000 else 4
+        else:
+            if isinstance(raw_ppn, bool) or int(raw_ppn) < 1:
+                raise ValueError(f"ppn must be a positive integer (got {raw_ppn!r})")
+            effective_ppn = int(raw_ppn)
+
+        if is_bw1000 and effective_ppn < BW1000_MIN_PPN and not allow_low_ppn:
+            raise ValueError(
+                f"BW1000 HPC jobs require ppn >= {BW1000_MIN_PPN} to prevent 4-core cgroup OOM "
+                f"(got ppn={effective_ppn}); pass allow_low_ppn=True to override explicitly"
+            )
+
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "ok": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "jobManagerId": jm_id,
+                "message": "SCNet credentials not configured",
+            }
+
+        clean_tpl = _validate_hpc_ident(template_type, "template_type")
+        clean_sub = _validate_hpc_ident(sub_type, "sub_type")
+        out_file = _validate_efile_path(stdout_path) if stdout_path else f"{clean_work_dir.rstrip('/')}/{clean_name}.out"
+        err_file = _validate_efile_path(stderr_path) if stderr_path else f"{clean_work_dir.rstrip('/')}/{clean_name}.err"
+
+        job_info: dict[str, Any] = {
+            "GAP_JOB_NAME": clean_name,
+            "GAP_WORK_DIR": clean_work_dir,
+            "GAP_QUEUE": clean_queue,
+            "GAP_NNODE": str(nnodes_i),
+            "GAP_PPN": str(effective_ppn),
+            "GAP_WALL_TIME": clean_wall_time,
+            "GAP_CMD_FILE": clean_cmd,
+            "GAP_STD_OUT_FILE": out_file,
+            "GAP_STD_ERR_FILE": err_file,
+        }
+        if dcu_i > 0:
+            job_info["GAP_DCU"] = str(dcu_i)
+        if env_file:
+            job_info["GAP_ENV_FILE"] = _validate_efile_path(env_file)
+        if extra_job_info:
+            for k, v in extra_job_info.items():
+                if k == "GAP_PPN":
+                    continue
+                job_info[str(k)] = v
+
+        base = self._hpc_base(cid)
+        url = f"{base}/apptemplates/{quote(clean_tpl, safe='')}/{quote(clean_sub, safe='')}/job"
+        data = self._call(
+            url,
+            method="POST",
+            token=self._region_token(cid),
+            body={
+                "strJobManagerID": jm_id,
+                "mapAppJobInfo": job_info,
+            },
+        )
+        if isinstance(data, Mapping):
+            submitted_id = str(data.get("jobId") or data.get("jobID") or data.get("id") or "").strip()
+        else:
+            submitted_id = str(data or "").strip()
+
+        return {
+            "configured": True,
+            "ok": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "jobId": submitted_id,
+            "jobName": clean_name,
+            "queue": clean_queue,
+            "nnodes": nnodes_i,
+            "ppn": effective_ppn,
+            "dcu": dcu_i,
+            "ppnGuardApplied": is_bw1000,
+            "ppnGuardOverridden": bool(is_bw1000 and effective_ppn < BW1000_MIN_PPN),
+            "raw": data,
+        }
+
+    def cancel_hpc_job(self, cluster_id: str, job_manager_id: str, job_id: str) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        jm_id = _validate_hpc_ident(job_manager_id, "job_manager_id")
+        jid = _validate_hpc_ident(job_id, "job_id")
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "ok": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "jobManagerId": jm_id,
+                "jobId": jid,
+                "message": "SCNet credentials not configured",
+            }
+        base = self._hpc_base(cid)
+        qs = urlencode(
+            {
+                "strJobManagerID": jm_id,
+                "strJobID": jid,
+                "strJobInfoMap": f"{jm_id}:{jid}",
+            }
+        )
+        data = self._call(f"{base}/jobs?{qs}", method="DELETE", token=self._region_token(cid))
+        return {
+            "configured": True,
+            "ok": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "jobId": jid,
+            "raw": data,
+        }
+
+    def efile_ls(
+        self,
+        cluster_id: str,
+        path: str,
+        *,
+        start: int = 0,
+        limit: int = 100,
+        order_by: str = "name",
+        order: str = "asc",
+    ) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        clean_path = _validate_efile_path(path)
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "path": clean_path,
+                "total": 0,
+                "entries": [],
+                "message": "SCNet credentials not configured",
+            }
+        order_by_clean = str(order_by or "name").strip()
+        order_clean = str(order or "asc").strip().lower()
+        if order_clean not in ("asc", "desc"):
+            raise ValueError(f"order must be 'asc' or 'desc' (got {order!r})")
+        qs = urlencode(
+            {
+                "path": clean_path,
+                "start": max(0, int(start)),
+                "limit": max(1, min(1000, int(limit))),
+                "orderBy": order_by_clean,
+                "order": order_clean,
+            }
+        )
+        base = self._efile_base(cid)
+        data = self._call(f"{base}/file/list?{qs}", token=self._region_token(cid)) or {}
+
+        raw_entries: list[Mapping[str, Any]] = []
+        total = 0
+        if isinstance(data, list):
+            raw_entries = [x for x in data if isinstance(x, Mapping)]
+            total = len(raw_entries)
+        elif isinstance(data, Mapping):
+            for key in ("fileList", "list", "records", "entries", "data"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    raw_entries = [x for x in val if isinstance(x, Mapping)]
+                    break
+            total = int(data.get("total") or len(raw_entries))
+
+        entries = [
+            {
+                "name": str(item.get("name") or item.get("fileName") or "").strip(),
+                "path": str(
+                    item.get("path")
+                    or f"{clean_path.rstrip('/')}/{str(item.get('name') or item.get('fileName') or '').lstrip('/')}"
+                ),
+                "isDir": bool(
+                    item.get("isDirectory")
+                    if "isDirectory" in item
+                    else item.get("isDir", str(item.get("type") or "").lower() in ("d", "dir", "directory"))
+                ),
+                "size": int(item.get("size") or 0),
+                "lastModifiedTime": item.get("lastModifiedTime", item.get("mtime")),
+                "permission": str(item.get("permission") or "").strip() or None,
+                "owner": str(item.get("owner") or "").strip() or None,
+            }
+            for item in raw_entries
+        ]
+        return {
+            "configured": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "path": clean_path,
+            "total": total,
+            "entries": entries,
+        }
+
+    def efile_mkdir(
+        self,
+        cluster_id: str,
+        path: str,
+        *,
+        create_parents: bool = True,
+    ) -> dict[str, Any]:
+        cid = str(cluster_id).strip()
+        clean_path = _validate_efile_path(path)
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "ok": False,
+                "provider": self.id,
+                "clusterId": cid,
+                "path": clean_path,
+                "message": "SCNet credentials not configured",
+            }
+        base = self._efile_base(cid)
+        qs = urlencode({"path": clean_path, "createParents": "true" if create_parents else "false"})
+        data = self._call(
+            f"{base}/file/mkdir?{qs}",
+            method="POST",
+            token=self._region_token(cid),
+            body={"path": clean_path, "createParents": bool(create_parents)},
+        )
+        return {
+            "configured": True,
+            "ok": True,
+            "provider": self.id,
+            "clusterId": cid,
+            "path": clean_path,
+            "createParents": bool(create_parents),
+            "raw": data,
+        }
 
     def start(self, ctx: Any) -> None:
         with self._lock:

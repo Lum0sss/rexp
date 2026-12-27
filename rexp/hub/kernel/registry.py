@@ -57,9 +57,11 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "autodl": {"enabled": True},
             "scnet": {"enabled": True},
             "mornai": {"enabled": True},
+            "colab": {"enabled": True},
         },
         "collectors": {
             "nvidia-smi": {"enabled": True, "intervalMs": 2000, "processPollMs": 10000},
+            "hygon-dcu": {"enabled": True, "intervalMs": 2000},
             "linux-cpu": {"enabled": True, "intervalMs": 2000},
             "win-cpu": {"enabled": True, "intervalMs": 2000},
             "health-probe": {"enabled": True},
@@ -78,6 +80,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
             "nodes-admin": {"enabled": True},
             "cloud": {"enabled": True},
             "ai-mcp": {"enabled": True},
+            "colab": {"enabled": True},
             "preemption": {"enabled": True},
             "zones": {
                 "enabled": True,

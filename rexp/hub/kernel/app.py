@@ -44,6 +44,9 @@ from rexp.hub.plugins.providers import (
     SlurmNodesProvider,
     StaticSshProvider,
 )
+from rexp.hub.plugins.collectors.hygon_dcu import HygonDcuCollector
+from rexp.hub.plugins.modules.colab import ColabModulePlugin
+from rexp.hub.plugins.providers.colab import ColabProvider
 from rexp.hub.plugins.schedulers import (
     CudaCheckpointPreemptionPlugin,
     MockPreemptionPlugin,
@@ -369,9 +372,11 @@ def create_hub_kernel(
         plugin_host.register_provider(AutoDLProvider())
         plugin_host.register_provider(SCNetProvider())
         plugin_host.register_provider(MornAIProvider())
+        plugin_host.register_provider(ColabProvider())
 
         # 4. Built-in Collector plugins
         plugin_host.register_collector(NvidiaSmiCollector())
+        plugin_host.register_collector(HygonDcuCollector())
         plugin_host.register_collector(LinuxCpuCollector())
         plugin_host.register_collector(WinCpuCollector())
         plugin_host.register_collector(HealthProbeCollector())
@@ -383,6 +388,7 @@ def create_hub_kernel(
         plugin_host.register_module(NodesAdminModulePlugin())
         plugin_host.register_module(CloudModulePlugin())
         plugin_host.register_module(AiMcpModulePlugin())
+        plugin_host.register_module(ColabModulePlugin())
         plugin_host.register_module(PreemptionModulePlugin())
         plugin_host.register_module(ZonesModulePlugin())
         plugin_host.register_module(AccountBindingsModulePlugin())
