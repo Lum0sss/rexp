@@ -21,8 +21,10 @@ import codecs
 import copy
 from dataclasses import dataclass
 import fnmatch
+import gzip
 import hashlib
 import inspect
+import io
 import ipaddress
 import json
 import logging
@@ -36,6 +38,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -66,6 +69,14 @@ DEFAULT_RECONCILE_INTERVAL_S = 60.0
 DEFAULT_TUNNEL_READY_TIMEOUT_S = 8.0
 DEFAULT_AUTO_ATTACH_MAX_RETRIES = 5
 DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S = 60.0
+DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH = "/usr/local/bin/cuda-checkpoint"
+DEFAULT_PREEMPT_GATE_LIB_PATH = "/usr/local/lib/rexp/librexp_gpu_gate.so"
+DEFAULT_PREEMPT_MIN_IDLE_S = 60.0
+DEFAULT_PREEMPT_MEM_RESERVE_MIB = 8192
+DEFAULT_PREEMPT_CONTROL_SOCKET = "/run/rexp-preempt/control.sock"
+DEFAULT_PREEMPT_REXP_BIN = "/usr/local/bin/rexp"
+_PREEMPT_HOOK_FILENAMES = ("prolog.sh", "epilog.sh", "task_prolog.sh")
+_PREEMPT_MIN_IDLE_FLOOR_S = 5.0
 REAL_MEMORY_SCALE = 0.92
 REAL_MEMORY_FLOOR_MIB = 1024
 
@@ -1298,6 +1309,370 @@ build_container_bootstrap_script = render_remote_bootstrap_script
 
 
 # ---------------------------------------------------------------------------
+# Opt-in container GPU preemption helpers (strictly default OFF)
+# ---------------------------------------------------------------------------
+
+
+def build_slurm_to_local_gpu_map(
+    device_files: Sequence[str] | None,
+    gpu_count: int,
+) -> dict[int, int]:
+    """Map sorted `/dev/nvidia<N>` minors to 0-based container `nvidia-smi` indices."""
+    count = parse_strict_int(gpu_count, "gpu_count", default=0)
+    if count < 0 or count > 64:
+        raise ValueError(f"gpu_count must be between 0 and 64, got {count}")
+    if count == 0:
+        return {}
+    if device_files:
+        minors: set[int] = set()
+        for raw in device_files:
+            clean_dev = str(raw or "").strip()
+            m = _NVIDIA_DEV_RE.fullmatch(clean_dev)
+            if not m:
+                raise ValueError(f"Invalid NVIDIA device file path: {raw!r}")
+            minors.add(int(m.group(1)))
+        ordered = sorted(minors)
+        if len(ordered) < count:
+            raise ValueError(
+                f"Container exposed {len(ordered)} NVIDIA device(s) ({ordered}) but gpu_count={count}"
+            )
+        selected = ordered[:count]
+        return {minor: local_idx for local_idx, minor in enumerate(selected)}
+    return {idx: idx for idx in range(count)}
+
+
+def render_container_preempt_yaml(
+    *,
+    node_name: str,
+    gpu_count: int,
+    device_files: Sequence[str] | None = None,
+    default_borrow_user: str = "",
+    min_idle_s: float = DEFAULT_PREEMPT_MIN_IDLE_S,
+    mem_reserve_mib: int = DEFAULT_PREEMPT_MEM_RESERVE_MIB,
+) -> str:
+    """Render `/etc/rexp/preempt.yaml` for container `env-pgid` mode (`use_systemd_scope: false`)."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    count = parse_strict_int(gpu_count, "gpu_count", default=0)
+    if count < 0 or count > 64:
+        raise ValueError(f"gpu_count must be between 0 and 64, got {count}")
+    clean_min_idle = _parse_non_negative_float(
+        min_idle_s, "preemptMinIdleSeconds", default=DEFAULT_PREEMPT_MIN_IDLE_S
+    )
+    if clean_min_idle < _PREEMPT_MIN_IDLE_FLOOR_S:
+        raise ValueError(
+            f"preemptMinIdleSeconds must be a finite number >= {_PREEMPT_MIN_IDLE_FLOOR_S}, got {min_idle_s!r}"
+        )
+    clean_mem_reserve = parse_strict_int(
+        mem_reserve_mib, "preemptMemReserveMiB", default=DEFAULT_PREEMPT_MEM_RESERVE_MIB
+    )
+    if clean_mem_reserve < 0:
+        raise ValueError(f"preemptMemReserveMiB must be >= 0, got {mem_reserve_mib!r}")
+    clean_borrow_user = str(default_borrow_user or "").strip()
+    if clean_borrow_user:
+        clean_borrow_user = validate_posix_username(
+            clean_borrow_user, label="default_borrow_user", forbid_system=True
+        )
+    slurm_to_phys = build_slurm_to_local_gpu_map(device_files, count)
+    payload: dict[str, Any] = {
+        "node_id": clean_node,
+        "slurm_node": clean_node,
+        "enabled_gpus": list(range(count)),
+        "slurm_to_physical_gpu": slurm_to_phys,
+        "use_systemd_scope": False,
+        "allow_root_borrow": False,
+        "default_borrow_user": clean_borrow_user,
+        "min_idle_s": float(clean_min_idle),
+        "mem_reserve_mib": int(clean_mem_reserve),
+        "cuda_checkpoint_bin": DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH,
+        "gate_lib_path": DEFAULT_PREEMPT_GATE_LIB_PATH,
+        "runtime_dir": "/run/rexp-preempt",
+        "state_db_path": "/var/lib/rexp-preempt/state.db",
+        "borrow_log_dir": "/var/log/rexp-preempt",
+    }
+    rendered = "# Managed by REXP CloudSlurmManager (container preemption)\n" + yaml.safe_dump(
+        payload, sort_keys=False, allow_unicode=False
+    )
+    return _normalize_lf(rendered)
+
+
+def _discover_preempt_hooks_dir(configured_dir: str | Path | None = None) -> Path:
+    """Locate directory containing `prolog.sh`, `epilog.sh`, and `task_prolog.sh`."""
+    if configured_dir is not None and str(configured_dir).strip():
+        return Path(str(configured_dir).strip()).expanduser()
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        repo_root / "tools" / "slurm-preempt",
+        Path("/usr/local/lib/rexp"),
+        Path("/opt/rexp/tools/slurm-preempt"),
+    ]
+    for cand in candidates:
+        if cand.is_dir() and all((cand / fn).is_file() for fn in _PREEMPT_HOOK_FILENAMES):
+            return cand
+    raise RuntimeError(
+        "Could not locate preemption hook scripts (prolog.sh, epilog.sh, task_prolog.sh); "
+        "configure preemptHooksDir explicitly"
+    )
+
+
+def _validate_preempt_bundle_inputs(
+    *,
+    cuda_checkpoint_path: str | Path,
+    gate_lib_path: str | Path,
+    hooks_dir: str | Path,
+) -> tuple[bytes, bytes, dict[str, bytes]]:
+    """Fail-closed preflight verifying all preemption host artifacts exist and are readable regular files."""
+    cc_path = Path(str(cuda_checkpoint_path or "")).expanduser()
+    if not str(cuda_checkpoint_path or "").strip() or not cc_path.is_file():
+        raise RuntimeError(
+            f"Preemption preflight failed: cuda-checkpoint binary not found or not a regular file: {cc_path}"
+        )
+    try:
+        cc_bytes = cc_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"Preemption preflight failed: cannot read cuda-checkpoint at {cc_path}: {exc}") from exc
+    if not cc_bytes:
+        raise RuntimeError(f"Preemption preflight failed: cuda-checkpoint binary is empty: {cc_path}")
+
+    gl_path = Path(str(gate_lib_path or "")).expanduser()
+    if not str(gate_lib_path or "").strip() or not gl_path.is_file():
+        raise RuntimeError(
+            f"Preemption preflight failed: gate library not found or not a regular file: {gl_path}"
+        )
+    try:
+        gl_bytes = gl_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"Preemption preflight failed: cannot read gate library at {gl_path}: {exc}") from exc
+    if not gl_bytes:
+        raise RuntimeError(f"Preemption preflight failed: gate library is empty: {gl_path}")
+
+    hd_path = Path(str(hooks_dir or "")).expanduser()
+    if not str(hooks_dir or "").strip() or not hd_path.is_dir():
+        raise RuntimeError(f"Preemption preflight failed: hooks directory not found: {hd_path}")
+
+    hook_payloads: dict[str, bytes] = {}
+    for fname in _PREEMPT_HOOK_FILENAMES:
+        hp = hd_path / fname
+        if not hp.is_file():
+            raise RuntimeError(
+                f"Preemption preflight failed: hook script {fname!r} not found or not a regular file: {hp}"
+            )
+        try:
+            raw_text = hp.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"Preemption preflight failed: cannot read hook script {hp}: {exc}") from exc
+        norm_text = _normalize_lf(raw_text)
+        if not norm_text.strip():
+            raise RuntimeError(f"Preemption preflight failed: hook script is empty: {hp}")
+        if not norm_text.endswith("\n"):
+            norm_text += "\n"
+        hook_payloads[fname] = norm_text.encode("utf-8")
+
+    return cc_bytes, gl_bytes, hook_payloads
+
+
+_MINIMAL_STATE_STORE_STUB = (
+    '"""Minimal standalone timestamp helper for container preemption bundle."""\n'
+    "from __future__ import annotations\n\n"
+    "from datetime import datetime, timezone\n\n\n"
+    "def now_iso() -> str:\n"
+    '    return datetime.now(timezone.utc).isoformat(timespec="seconds")\n'
+)
+
+
+def build_preempt_container_bundle(
+    *,
+    cuda_checkpoint_path: str | Path,
+    gate_lib_path: str | Path,
+    hooks_dir: str | Path,
+    preempt_yaml_text: str,
+) -> bytes:
+    """Build deterministic offline `.tar.gz` bundle for container `rexp-preemptd` deployment."""
+    cc_bytes, gl_bytes, hook_payloads = _validate_preempt_bundle_inputs(
+        cuda_checkpoint_path=cuda_checkpoint_path,
+        gate_lib_path=gate_lib_path,
+        hooks_dir=hooks_dir,
+    )
+    yaml_norm = _normalize_lf(str(preempt_yaml_text or ""))
+    if not yaml_norm.strip():
+        raise RuntimeError("Preemption preflight failed: preempt.yaml text is empty")
+    if not yaml_norm.endswith("\n"):
+        yaml_norm += "\n"
+
+    rexp_pkg_root = Path(__file__).resolve().parents[1]
+    preempt_dir = rexp_pkg_root / "preempt"
+    if not preempt_dir.is_dir():
+        raise RuntimeError(f"Preemption package directory missing in local installation: {preempt_dir}")
+
+    entries: list[tuple[str, int, bytes]] = [
+        ("bin/cuda-checkpoint", 0o755, cc_bytes),
+        ("etc/preempt.yaml", 0o644, yaml_norm.encode("utf-8")),
+        ("lib/epilog.sh", 0o755, hook_payloads["epilog.sh"]),
+        ("lib/librexp_gpu_gate.so", 0o755, gl_bytes),
+        ("lib/prolog.sh", 0o755, hook_payloads["prolog.sh"]),
+        ("lib/task_prolog.sh", 0o755, hook_payloads["task_prolog.sh"]),
+        ("py/rexp/__init__.py", 0o644, b'"""Minimal standalone REXP preemption container package."""\n'),
+        ("py/rexp/core/__init__.py", 0o644, b'"""Minimal standalone REXP core namespace."""\n'),
+        ("py/rexp/core/state_store.py", 0o644, _MINIMAL_STATE_STORE_STUB.encode("utf-8")),
+        ("py/rexp/hub/__init__.py", 0o644, b'"""Minimal standalone REXP hub namespace."""\n'),
+        ("py/rexp/hub/kernel/__init__.py", 0o644, b'"""Minimal standalone REXP hub kernel namespace."""\n'),
+    ]
+
+    def _read_py_lf(src_path: Path) -> bytes:
+        if not src_path.is_file():
+            raise RuntimeError(f"Preemption bundle source module missing: {src_path}")
+        txt = _normalize_lf(src_path.read_text(encoding="utf-8"))
+        if txt and not txt.endswith("\n"):
+            txt += "\n"
+        return txt.encode("utf-8")
+
+    preempt_py_files = sorted(p for p in preempt_dir.glob("*.py") if p.is_file())
+    preempt_names = {p.name for p in preempt_py_files}
+    for req_name in ("__init__.py", "daemon.py", "models.py"):
+        if req_name not in preempt_names:
+            raise RuntimeError(f"Preemption bundle missing required module: {preempt_dir / req_name}")
+    for py_file in preempt_py_files:
+        entries.append((f"py/rexp/preempt/{py_file.name}", 0o644, _read_py_lf(py_file)))
+
+    extra_py_sources = (
+        ("py/rexp/hub/kernel/contracts.py", rexp_pkg_root / "hub" / "kernel" / "contracts.py"),
+        ("py/rexp/hub/store.py", rexp_pkg_root / "hub" / "store.py"),
+        ("py/rexp/core/process.py", rexp_pkg_root / "core" / "process.py"),
+    )
+    for arcname, src in extra_py_sources:
+        entries.append((arcname, 0o644, _read_py_lf(src)))
+
+    entries.sort(key=lambda item: item[0])
+
+    out_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=out_buf, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for arcname, mode, data in entries:
+                ti = tarfile.TarInfo(name=arcname)
+                ti.size = len(data)
+                ti.mode = mode
+                ti.mtime = 0
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                tf.addfile(ti, io.BytesIO(data))
+    return out_buf.getvalue()
+
+
+def render_remote_preempt_bootstrap_script(*, bundle_b64: str) -> str:
+    """Render atomic POSIX shell deployment script for container `rexp-preemptd` (fed via stdin)."""
+    clean_b64 = "".join(str(bundle_b64 or "").split())
+    if not clean_b64:
+        raise ValueError("bundle_b64 must be a non-empty base64 string")
+    try:
+        decoded = base64.b64decode(clean_b64, validate=True)
+    except Exception as exc:
+        raise ValueError(f"bundle_b64 is not valid base64: {exc}") from exc
+    if not decoded:
+        raise ValueError("bundle_b64 decoded to empty bytes")
+
+    wrapped_b64 = "\n".join(clean_b64[i : i + 76] for i in range(0, len(clean_b64), 76))
+    lines = [
+        "set -eu",
+        '_REXP_STAGE=$(mktemp -d -t rexp-preempt-bundle.XXXXXX)',
+        "trap 'rm -rf \"$_REXP_STAGE\"' EXIT",
+        'base64 -d <<\'__REXP_PREEMPT_BUNDLE_EOF__\' > "$_REXP_STAGE/bundle.tar.gz"',
+        wrapped_b64,
+        "__REXP_PREEMPT_BUNDLE_EOF__",
+        'tar -xzf "$_REXP_STAGE/bundle.tar.gz" -C "$_REXP_STAGE"',
+        "mkdir -p /usr/local/bin /usr/local/lib/rexp /etc/rexp /run/rexp-preempt /var/lib/rexp-preempt /var/log/rexp-preempt",
+        "chmod 0755 /usr/local/lib/rexp /etc/rexp /run/rexp-preempt /var/lib/rexp-preempt /var/log/rexp-preempt",
+        'cp -f "$_REXP_STAGE/bin/cuda-checkpoint" /usr/local/bin/.cuda-checkpoint.tmp',
+        "chmod 0755 /usr/local/bin/.cuda-checkpoint.tmp",
+        "mv -f /usr/local/bin/.cuda-checkpoint.tmp /usr/local/bin/cuda-checkpoint",
+        'cp -f "$_REXP_STAGE/lib/librexp_gpu_gate.so" /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp',
+        "chmod 0755 /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp",
+        "mv -f /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp /usr/local/lib/rexp/librexp_gpu_gate.so",
+        "for hook in prolog epilog task_prolog; do",
+        '    cp -f "$_REXP_STAGE/lib/${hook}.sh" "/usr/local/lib/rexp/.${hook}.sh.tmp"',
+        '    chmod 0755 "/usr/local/lib/rexp/.${hook}.sh.tmp"',
+        '    mv -f "/usr/local/lib/rexp/.${hook}.sh.tmp" "/usr/local/lib/rexp/${hook}.sh"',
+        "done",
+        'cp -f "$_REXP_STAGE/etc/preempt.yaml" /etc/rexp/.preempt.yaml.tmp',
+        "chmod 0644 /etc/rexp/.preempt.yaml.tmp",
+        "mv -f /etc/rexp/.preempt.yaml.tmp /etc/rexp/preempt.yaml",
+        "rm -rf /usr/local/lib/rexp/py.new /usr/local/lib/rexp/py.old",
+        'cp -R "$_REXP_STAGE/py" /usr/local/lib/rexp/py.new',
+        "chmod -R a+rX /usr/local/lib/rexp/py.new",
+        "if [ -d /usr/local/lib/rexp/py ]; then",
+        "    mv /usr/local/lib/rexp/py /usr/local/lib/rexp/py.old",
+        "fi",
+        "mv /usr/local/lib/rexp/py.new /usr/local/lib/rexp/py",
+        "rm -rf /usr/local/lib/rexp/py.old",
+        "cat <<'__REXP_WRAPPER_EOF__' > /usr/local/bin/.rexp.tmp",
+        "#!/bin/sh",
+        "set -eu",
+        'PY=""',
+        'for cand in /usr/bin/python3 /usr/local/bin/python3 /root/miniconda3/bin/python3 /opt/conda/bin/python3 "$(command -v python3 2>/dev/null || true)"; do',
+        '    [ -n "$cand" ] && [ -x "$cand" ] || continue',
+        '    if "$cand" -I -c "import yaml, sqlite3" >/dev/null 2>&1; then',
+        '        PY="$cand"',
+        "        break",
+        "    fi",
+        "done",
+        'if [ -z "$PY" ]; then',
+        '    echo "rexp preempt wrapper: no Python 3 interpreter with yaml and sqlite3 found" >&2',
+        "    exit 127",
+        "fi",
+        'exec "$PY" -I -c "import sys; sys.path.insert(0, \'/usr/local/lib/rexp/py\'); from rexp.preempt.standalone_cli import main; raise SystemExit(main(sys.argv[1:]))" "$@"',
+        "__REXP_WRAPPER_EOF__",
+        "chmod 0755 /usr/local/bin/.rexp.tmp",
+        "mv -f /usr/local/bin/.rexp.tmp /usr/local/bin/rexp",
+        "if [ -s /run/rexp-preempt/rexp-preemptd.pid ]; then",
+        '    OLD_PID=$(cat /run/rexp-preempt/rexp-preemptd.pid 2>/dev/null || true)',
+        '    case "$OLD_PID" in',
+        '        \'\'|*[!0-9]*) OLD_PID="" ;;',
+        "    esac",
+        '    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then',
+        '        kill -TERM "$OLD_PID" >/dev/null 2>&1 || true',
+        "        _w=0",
+        '        while [ "$_w" -lt 100 ]; do',
+        '            kill -0 "$OLD_PID" 2>/dev/null || break',
+        "            sleep 0.1",
+        "            _w=$((_w + 1))",
+        "        done",
+        '        if kill -0 "$OLD_PID" 2>/dev/null; then',
+        '            kill -KILL "$OLD_PID" >/dev/null 2>&1 || true',
+        "            sleep 0.1",
+        "        fi",
+        "    fi",
+        "fi",
+        "rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock /run/rexp-preempt/rexp-preemptd.pid",
+        ": > /var/log/rexp-preempt/daemon.log",
+        "nohup /usr/local/bin/rexp preempt daemon --config /etc/rexp/preempt.yaml >/var/log/rexp-preempt/daemon.log 2>&1 </dev/null &",
+        "PREEMPT_BG_PID=$!",
+        "_ready=0",
+        "_i=0",
+        'while [ "$_i" -lt 100 ]; do',
+        "    if [ -S /run/rexp-preempt/control.sock ]; then",
+        "        if /usr/local/bin/rexp preempt status --socket /run/rexp-preempt/control.sock --json >/dev/null 2>&1; then",
+        "            _ready=1",
+        "            break",
+        "        fi",
+        "    fi",
+        '    if ! kill -0 "$PREEMPT_BG_PID" 2>/dev/null; then',
+        "        break",
+        "    fi",
+        "    sleep 0.1",
+        "    _i=$((_i + 1))",
+        "done",
+        'if [ "$_ready" != "1" ]; then',
+        '    echo "rexp-preemptd failed to become ready within 10s:" >&2',
+        "    tail -n 50 /var/log/rexp-preempt/daemon.log >&2 || true",
+        '    kill -TERM "$PREEMPT_BG_PID" >/dev/null 2>&1 || true',
+        "    exit 1",
+        "fi",
+        'echo "REXP_PREEMPT_READY=1"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Tunnel supervisor handle
 # ---------------------------------------------------------------------------
 
@@ -1788,6 +2163,13 @@ class CloudSlurmManager:
         gres_conf_path: str | Path = "/etc/slurm/gres.conf",
         slurm_key_path: str | Path | None = "/etc/slurm/slurm.key",
         deb_bundle_path: str | Path = "",
+        enable_preemption: bool = False,
+        preempt_cuda_checkpoint_path: str | Path = DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH,
+        preempt_gate_lib_path: str | Path = DEFAULT_PREEMPT_GATE_LIB_PATH,
+        preempt_hooks_dir: str | Path = "",
+        preempt_default_borrow_user: str = "",
+        preempt_min_idle_s: float = DEFAULT_PREEMPT_MIN_IDLE_S,
+        preempt_mem_reserve_mib: int = DEFAULT_PREEMPT_MEM_RESERVE_MIB,
         sync_users: Sequence[Any] = (),
         auto_attach_providers: Sequence[str] = (),
         reconcile_interval_s: float = DEFAULT_RECONCILE_INTERVAL_S,
@@ -1882,6 +2264,47 @@ class CloudSlurmManager:
         raw_key_path = "" if slurm_key_path is None else str(slurm_key_path).strip()
         self.slurm_key_path: Path | None = Path(raw_key_path).expanduser() if raw_key_path else None
         self.deb_bundle_path = Path(str(deb_bundle_path)).expanduser() if str(deb_bundle_path or "").strip() else None
+        self.enable_preemption = parse_strict_bool(enable_preemption, "enablePreemption", default=False)
+        raw_cc_path = (
+            str(
+                preempt_cuda_checkpoint_path
+                if preempt_cuda_checkpoint_path is not None
+                else DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH
+            ).strip()
+            or DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH
+        )
+        self.preempt_cuda_checkpoint_path = Path(raw_cc_path).expanduser()
+        raw_gl_path = (
+            str(
+                preempt_gate_lib_path
+                if preempt_gate_lib_path is not None
+                else DEFAULT_PREEMPT_GATE_LIB_PATH
+            ).strip()
+            or DEFAULT_PREEMPT_GATE_LIB_PATH
+        )
+        self.preempt_gate_lib_path = Path(raw_gl_path).expanduser()
+        raw_hooks_dir = str(preempt_hooks_dir or "").strip()
+        self.preempt_hooks_dir: Path | None = Path(raw_hooks_dir).expanduser() if raw_hooks_dir else None
+        raw_borrow_user = str(preempt_default_borrow_user or "").strip()
+        self.preempt_default_borrow_user = (
+            validate_posix_username(raw_borrow_user, label="preemptDefaultBorrowUser", forbid_system=True)
+            if raw_borrow_user
+            else ""
+        )
+        parsed_min_idle = _parse_non_negative_float(
+            preempt_min_idle_s, "preemptMinIdleSeconds", default=DEFAULT_PREEMPT_MIN_IDLE_S
+        )
+        if parsed_min_idle < _PREEMPT_MIN_IDLE_FLOOR_S:
+            raise ValueError(
+                f"preemptMinIdleSeconds must be a finite number >= {_PREEMPT_MIN_IDLE_FLOOR_S}, got {preempt_min_idle_s!r}"
+            )
+        self.preempt_min_idle_s = parsed_min_idle
+        parsed_mem_reserve = parse_strict_int(
+            preempt_mem_reserve_mib, "preemptMemReserveMiB", default=DEFAULT_PREEMPT_MEM_RESERVE_MIB
+        )
+        if parsed_mem_reserve < 0:
+            raise ValueError(f"preemptMemReserveMiB must be >= 0, got {preempt_mem_reserve_mib!r}")
+        self.preempt_mem_reserve_mib = parsed_mem_reserve
         self.sync_users = validate_sync_users(sync_users)
         self.auto_attach_providers: tuple[str, ...] = tuple(
             sorted(
@@ -2095,6 +2518,39 @@ class CloudSlurmManager:
         hub_local_port = parse_strict_int(c.get("hubLocalPort"), "hubLocalPort", default=0)
         slurm_key_path = c["slurmKeyPath"] if "slurmKeyPath" in c else "/etc/slurm/slurm.key"
 
+        raw_enable_preempt = c["enablePreemption"] if "enablePreemption" in c else c.get("enable_preemption")
+        enable_preemption = parse_strict_bool(raw_enable_preempt, "enablePreemption", default=False)
+        raw_cc = (
+            c.get("preemptCudaCheckpointPath")
+            if "preemptCudaCheckpointPath" in c
+            else c.get("preempt_cuda_checkpoint_path")
+        )
+        raw_gl = (
+            c.get("preemptGateLibPath")
+            if "preemptGateLibPath" in c
+            else c.get("preempt_gate_lib_path")
+        )
+        raw_hd = (
+            c.get("preemptHooksDir")
+            if "preemptHooksDir" in c
+            else c.get("preempt_hooks_dir")
+        )
+        raw_bu = (
+            c.get("preemptDefaultBorrowUser")
+            if "preemptDefaultBorrowUser" in c
+            else c.get("preempt_default_borrow_user")
+        )
+        raw_min_idle = (
+            c.get("preemptMinIdleSeconds")
+            if "preemptMinIdleSeconds" in c
+            else c.get("preempt_min_idle_s")
+        )
+        raw_mem_res = (
+            c.get("preemptMemReserveMiB")
+            if "preemptMemReserveMiB" in c
+            else c.get("preempt_mem_reserve_mib")
+        )
+
         return cls(
             enabled=enabled,
             db_path=str(c.get("sqlitePath") or c.get("dbPath") or db_path),
@@ -2117,6 +2573,25 @@ class CloudSlurmManager:
             gres_conf_path=str(c.get("gresConfPath") or "/etc/slurm/gres.conf"),
             slurm_key_path=slurm_key_path,
             deb_bundle_path=str(c.get("debBundlePath") or ""),
+            enable_preemption=enable_preemption,
+            preempt_cuda_checkpoint_path=(
+                str(raw_cc).strip() or DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH
+                if raw_cc is not None
+                else DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH
+            ),
+            preempt_gate_lib_path=(
+                str(raw_gl).strip() or DEFAULT_PREEMPT_GATE_LIB_PATH
+                if raw_gl is not None
+                else DEFAULT_PREEMPT_GATE_LIB_PATH
+            ),
+            preempt_hooks_dir=str(raw_hd or ""),
+            preempt_default_borrow_user=str(raw_bu or ""),
+            preempt_min_idle_s=_parse_non_negative_float(
+                raw_min_idle, "preemptMinIdleSeconds", default=DEFAULT_PREEMPT_MIN_IDLE_S
+            ),
+            preempt_mem_reserve_mib=parse_strict_int(
+                raw_mem_res, "preemptMemReserveMiB", default=DEFAULT_PREEMPT_MEM_RESERVE_MIB
+            ),
             sync_users=list(c.get("syncUsers") or ()),
             auto_attach_providers=list(c.get("autoAttachProviders") or ()),
             reconcile_interval_s=_parse_non_negative_float(
@@ -2188,6 +2663,7 @@ class CloudSlurmManager:
                     created_by TEXT NOT NULL DEFAULT '',
                     ssh_user TEXT NOT NULL DEFAULT 'root',
                     external_tunnel INTEGER NOT NULL DEFAULT 0,
+                    preemption_enabled INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (provider, instance_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_cloud_slurm_status
@@ -2203,6 +2679,10 @@ class CloudSlurmManager:
             if "external_tunnel" not in cols:
                 self._conn.execute(
                     "ALTER TABLE cloud_slurm_attachments ADD COLUMN external_tunnel INTEGER NOT NULL DEFAULT 0"
+                )
+            if "preemption_enabled" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE cloud_slurm_attachments ADD COLUMN preemption_enabled INTEGER NOT NULL DEFAULT 0"
                 )
             self._conn.commit()
 
@@ -2399,6 +2879,7 @@ class CloudSlurmManager:
             "status": str(r["status"]),
             "tunnelPid": r.get("tunnel_pid"),
             "externalTunnel": bool(r.get("external_tunnel") or 0),
+            "preemptionEnabled": bool(r.get("preemption_enabled") or 0),
             "attachedAtMs": r.get("attached_at_ms"),
             "updatedAtMs": int(r["updated_at_ms"]),
             "lastError": str(r.get("last_error") or ""),
@@ -2751,6 +3232,7 @@ class CloudSlurmManager:
         region: str = "",
         features: Sequence[str] = (),
         use_ssh_config_alias: bool = True,
+        preemption_enabled: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build `(telemetry_node_descriptor, static_ssh_host_entry)` from canonical attachment metadata."""
         feat_list = list(dict.fromkeys([*(features or ()), partition, "cloud", provider, *([gpu_type] if gpu_type else [])]))
@@ -2835,6 +3317,14 @@ class CloudSlurmManager:
             "note": f"Cloud Slurm ({provider}/{instance_id})",
             "enabled": True,
         }
+        if preemption_enabled and not no_gpu:
+            preempt_cfg: dict[str, Any] = {
+                "enabled": True,
+                "rexpBin": DEFAULT_PREEMPT_REXP_BIN,
+                "controlSocket": DEFAULT_PREEMPT_CONTROL_SOCKET,
+            }
+            node_desc["preemption"] = dict(preempt_cfg)
+            host_entry["preemption"] = dict(preempt_cfg)
         return node_desc, host_entry
 
     def _register_cloud_node_telemetry(
@@ -2932,6 +3422,53 @@ class CloudSlurmManager:
         self._unregister_cloud_node_telemetry(node_name)
         bindings_removed = self._cleanup_bindings_for_node(node_name)
         return bindings_removed, (slurm_touched or gres_touched)
+
+    def _resolve_preempt_hooks_dir(self) -> Path:
+        return _discover_preempt_hooks_dir(self.preempt_hooks_dir)
+
+    def _resolve_preempt_default_borrow_user(
+        self,
+        exec_users: Sequence[tuple[str, int | None]],
+    ) -> str:
+        if self.preempt_default_borrow_user:
+            return self.preempt_default_borrow_user
+        for uname, _uid in exec_users:
+            if uname and uname != "root":
+                return uname
+        return ""
+
+    def _teardown_remote_preemptd(self, node_name: str, *, timeout_s: float = 20.0) -> bool:
+        """Best-effort graceful remote `rexp-preemptd` stop (SIGTERM + 10s wait) & fail-open hook restore."""
+        clean_cmd = (
+            "if [ -s /run/rexp-preempt/rexp-preemptd.pid ]; then "
+            "PID=$(cat /run/rexp-preempt/rexp-preemptd.pid 2>/dev/null || true); "
+            "case \"$PID\" in ''|*[!0-9]*) PID='' ;; esac; "
+            "if [ -n \"$PID\" ] && kill -0 \"$PID\" 2>/dev/null; then "
+            "kill -TERM \"$PID\" >/dev/null 2>&1 || true; "
+            "_w=0; while [ \"$_w\" -lt 100 ]; do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.1; _w=$((_w + 1)); done; "
+            "if kill -0 \"$PID\" 2>/dev/null; then kill -KILL \"$PID\" >/dev/null 2>&1 || true; fi; "
+            "fi; fi; "
+            "rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock /run/rexp-preempt/rexp-preemptd.pid; "
+            "mkdir -p /usr/local/lib/rexp; "
+            "for hook in prolog epilog task_prolog; do "
+            "printf '#!/bin/sh\\nexit 0\\n' > \"/usr/local/lib/rexp/${hook}.sh\" && "
+            "chmod 0755 \"/usr/local/lib/rexp/${hook}.sh\"; "
+            "done"
+        )
+        try:
+            res = self._cmd_runner([*self._ssh_base_argv(node_name), clean_cmd], timeout_s=timeout_s)
+            if res.returncode == 0:
+                return True
+            _LOG.warning(
+                "Best-effort remote rexp-preemptd teardown on %s exited rc=%s: %s",
+                node_name,
+                res.returncode,
+                res.stderr.strip() or res.stdout.strip(),
+            )
+            return False
+        except Exception as exc:
+            _LOG.warning("Best-effort remote rexp-preemptd teardown on %s failed: %s", node_name, exc)
+            return False
 
     def _teardown_remote_slurmd(self, node_name: str, *, timeout_s: float = 15.0) -> bool:
         """Best-effort bounded-timeout idempotent remote slurmd stop & secret/config purge."""
@@ -3281,6 +3818,7 @@ class CloudSlurmManager:
         last_error: str,
         created_by: str,
         external_tunnel: bool = False,
+        preemption_enabled: bool = False,
     ) -> dict[str, Any]:
         now = _now_ms()
         with self._db_lock:
@@ -3291,9 +3829,9 @@ class CloudSlurmManager:
                     provider, instance_id, node_name, partition, local_port,
                     ssh_host, ssh_port, jump_host, gpu_type, gpu_count,
                     status, tunnel_pid, attached_at_ms, updated_at_ms,
-                    last_error, created_by, ssh_user, external_tunnel
+                    last_error, created_by, ssh_user, external_tunnel, preemption_enabled
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, instance_id) DO UPDATE SET
                     node_name=excluded.node_name,
                     partition=excluded.partition,
@@ -3310,7 +3848,8 @@ class CloudSlurmManager:
                     last_error=excluded.last_error,
                     created_by=excluded.created_by,
                     ssh_user=excluded.ssh_user,
-                    external_tunnel=excluded.external_tunnel
+                    external_tunnel=excluded.external_tunnel,
+                    preemption_enabled=excluded.preemption_enabled
                 """,
                 (
                     provider,
@@ -3331,6 +3870,7 @@ class CloudSlurmManager:
                     created_by,
                     ssh_user,
                     1 if external_tunnel else 0,
+                    1 if preemption_enabled else 0,
                 ),
             )
             self._conn.commit()
@@ -3404,6 +3944,7 @@ class CloudSlurmManager:
         gpu_count: int = 0,
         tunnel_pid: int | None = None,
         external_tunnel: bool = True,
+        preemption_enabled: bool = False,
         region: str = "",
         created_by: str = "admin",
     ) -> dict[str, Any]:
@@ -3480,6 +4021,7 @@ class CloudSlurmManager:
                     last_error="",
                     created_by=str(created_by or "admin"),
                     external_tunnel=bool(external_tunnel),
+                    preemption_enabled=bool(preemption_enabled and clean_gpu_count > 0),
                 )
                 use_cfg_alias = self._ssh_config_has_host(clean_node)
                 node_desc, host_entry = self._build_cloud_node_descriptors(
@@ -3495,6 +4037,7 @@ class CloudSlurmManager:
                     jump_host=clean_jump,
                     region=region,
                     use_ssh_config_alias=use_cfg_alias,
+                    preemption_enabled=bool(preemption_enabled and clean_gpu_count > 0),
                 )
                 # Preserve any already-registered node in TelemetryStore without disrupting live streams,
                 # or register it when absent so adopted nodes always appear on the Hub dashboard.
@@ -3531,6 +4074,7 @@ class CloudSlurmManager:
         force_jump_host: bool | None = None,
         force: bool = False,
         skip_if_active: bool = False,
+        enable_preemption: bool | None = None,
     ) -> dict[str, Any]:
         """Provision container Slurm 26.11 with verify-before-cutover & declarative rollback."""
         clean_provider = validate_cloud_provider(provider)
@@ -3545,6 +4089,11 @@ class CloudSlurmManager:
         clean_gpu_count = parse_strict_int(gpu_count, "gpuCount", default=0)
         if clean_gpu_count < 0 or clean_gpu_count > 64:
             raise ValueError(f"gpuCount must be between 0 and 64, got {clean_gpu_count}")
+        if enable_preemption is None:
+            eff_enable_preemption = bool(self.enable_preemption)
+        else:
+            eff_enable_preemption = parse_strict_bool(enable_preemption, "enablePreemption")
+        eff_preemption_active = bool(eff_enable_preemption and clean_gpu_count > 0)
         if gpu_type is not None and str(gpu_type).strip() != "":
             clean_gpu_type = validate_slurm_gpu_type(gpu_type)
         elif clean_gpu_count > 0:
@@ -3638,6 +4187,16 @@ class CloudSlurmManager:
                     )
                     effective_cluster_name = self._resolve_effective_cluster_name(hub_slurm_text)
 
+                    # Fail-closed preemption artifact preflight BEFORE draining or touching the remote container!
+                    preempt_hooks_dir: Path | None = None
+                    if eff_preemption_active:
+                        preempt_hooks_dir = self._resolve_preempt_hooks_dir()
+                        _validate_preempt_bundle_inputs(
+                            cuda_checkpoint_path=self.preempt_cuda_checkpoint_path,
+                            gate_lib_path=self.preempt_gate_lib_path,
+                            hooks_dir=preempt_hooks_dir,
+                        )
+
                     # P1-2: Drain any already-registered node BEFORE remote SSH/scp/install so
                     # no new Slurm job can be dispatched onto it during the preflight/install window!
                     nodes_to_drain: list[str] = []
@@ -3703,6 +4262,29 @@ class CloudSlurmManager:
                             f"({discovered_gpu_devices}), fewer than requested gpu_count={clean_gpu_count}"
                         )
 
+                    exec_users = self._collect_execution_users()
+                    preempt_bootstrap_script = ""
+                    if eff_preemption_active:
+                        assert preempt_hooks_dir is not None
+                        borrow_user = self._resolve_preempt_default_borrow_user(exec_users)
+                        preempt_yaml_text = render_container_preempt_yaml(
+                            node_name=clean_node,
+                            gpu_count=clean_gpu_count,
+                            device_files=discovered_gpu_devices or None,
+                            default_borrow_user=borrow_user,
+                            min_idle_s=self.preempt_min_idle_s,
+                            mem_reserve_mib=self.preempt_mem_reserve_mib,
+                        )
+                        preempt_bundle_bytes = build_preempt_container_bundle(
+                            cuda_checkpoint_path=self.preempt_cuda_checkpoint_path,
+                            gate_lib_path=self.preempt_gate_lib_path,
+                            hooks_dir=preempt_hooks_dir,
+                            preempt_yaml_text=preempt_yaml_text,
+                        )
+                        preempt_bootstrap_script = render_remote_preempt_bootstrap_script(
+                            bundle_b64=base64.b64encode(preempt_bundle_bytes).decode("ascii"),
+                        )
+
                     # P1-2: Re-check active jobs right before cutover / stopping tunnel / restarting slurmd!
                     # If a job raced in before DRAIN took effect (or scheduler became unavailable),
                     # preflight_tx.rollback() resumes the drained node and preserves the live node untouched!
@@ -3754,6 +4336,13 @@ class CloudSlurmManager:
 
                 preferred_port: int | None = None
                 if had_active_existing:
+                    old_preempt_enabled = (
+                        bool(existing_row["preemption_enabled"])
+                        if "preemption_enabled" in existing_row.keys()
+                        else False
+                    )
+                    if old_preempt_enabled and not eff_preemption_active:
+                        self._teardown_remote_preemptd(old_node)
                     self._stop_tunnel_for(key, existing_row["tunnel_pid"], expected_node_name=old_node)
                     preferred_port = int(existing_row["local_port"])
                     self._wait_port_free(clean_ctrl_ip, preferred_port, timeout_s=2.0)
@@ -3832,7 +4421,6 @@ class CloudSlurmManager:
                         clean_gpu_count,
                         device_files=discovered_gpu_devices or None,
                     )
-                    exec_users = self._collect_execution_users()
                     bootstrap_script = render_remote_bootstrap_script(
                         node_name=clean_node,
                         container_cgroup_conf=container_cgroup_conf,
@@ -3863,6 +4451,20 @@ class CloudSlurmManager:
                     )
                     if m_root_st is not None:
                         container_root_status = m_root_st.group(1)
+
+                    # 3b. Opt-in container GPU preemption deployment (strictly skipped when OFF or CPU-only)
+                    if eff_preemption_active:
+                        tx.register_undo("remote_preemptd", lambda: self._teardown_remote_preemptd(clean_node))
+                        preempt_res = self._cmd_runner(
+                            [*self._ssh_base_argv(clean_node), "sh", "-s"],
+                            input_text=preempt_bootstrap_script,
+                            timeout_s=90.0,
+                        )
+                        if preempt_res.returncode != 0:
+                            raise RuntimeError(
+                                f"Remote preemption bootstrap failed on {clean_node}: "
+                                f"{preempt_res.stderr.strip() or preempt_res.stdout.strip()}"
+                            )
 
                     # 4. Start bidirectional SSH tunnel supervisor and verify readiness before touching slurm.conf
                     stage_target_host, stage_target_port = self._resolve_stage_tunnel_target(ensure_listener=True)
@@ -3951,6 +4553,7 @@ class CloudSlurmManager:
                         region=region,
                         features=features,
                         use_ssh_config_alias=True,
+                        preemption_enabled=eff_preemption_active,
                     )
                     self._register_cloud_node_telemetry(node_desc, host_entry, update_hub_config=True)
                     tx.register_undo("cloud_node_telemetry", lambda: self._unregister_cloud_node_telemetry(clean_node))
@@ -3979,6 +4582,7 @@ class CloudSlurmManager:
                         last_error="",
                         created_by=str(created_by or "admin"),
                         external_tunnel=False,
+                        preemption_enabled=eff_preemption_active,
                     )
                     tx.commit()
                     with self._auto_attach_lock:
@@ -4074,12 +4678,20 @@ class CloudSlurmManager:
                 node_name = str(row["node_name"])
                 partition = str(row["partition"])
                 persisted_pid = row["tunnel_pid"]
+                att_preemption_enabled = (
+                    bool(row["preemption_enabled"]) if "preemption_enabled" in row.keys() else False
+                )
 
                 # 0. Guard against disrupting active running Slurm jobs unless force=True
                 self._ensure_no_active_jobs(node_name, force=force)
 
                 # 1. Stop tunnel (verifying persisted PID identity on Linux before SIGTERM -> SIGKILL)
                 self._stop_tunnel_for(key, persisted_pid, expected_node_name=node_name)
+
+                # 1b. If preemption was enabled, gracefully stop rexp-preemptd & restore fail-open hooks
+                preempt_cleaned = True
+                if att_preemption_enabled:
+                    preempt_cleaned = self._teardown_remote_preemptd(node_name)
 
                 # 2. Best-effort remote container slurmd stop & secret/config cleanup BEFORE deleting SSH config
                 remote_cleaned = self._teardown_remote_slurmd(node_name)
@@ -4130,6 +4742,7 @@ class CloudSlurmManager:
                         "bindingsRemoved": bindings_removed,
                         "slurmReloaded": reloaded_slurm,
                         "remoteCleaned": remote_cleaned,
+                        "preemptCleaned": preempt_cleaned,
                     },
                 }
             finally:
@@ -4160,6 +4773,7 @@ class CloudSlurmManager:
                     partition = str(row["partition"])
                     local_port = int(row["local_port"])
                     is_external = bool(row["external_tunnel"]) if "external_tunnel" in row.keys() else False
+                    is_preempt = bool(row["preemption_enabled"]) if "preemption_enabled" in row.keys() else False
                     key = (pid_str, iid_str)
 
                     # Always rebuild live Hub telemetry descriptor from cloud_slurm.db (SSOT across restarts & reloads)
@@ -4176,6 +4790,7 @@ class CloudSlurmManager:
                         ssh_user=str(row["ssh_user"] or "root"),
                         jump_host=str(row["jump_host"] or ""),
                         use_ssh_config_alias=use_cfg_alias,
+                        preemption_enabled=is_preempt,
                     )
                     self._register_cloud_node_telemetry(node_desc, host_entry, update_hub_config=False)
 

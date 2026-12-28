@@ -3151,7 +3151,7 @@ _DEFAULT_WAIT_CACHE_TTL_S = 0.5
 
 
 class _SingleFlightRetry(Exception):
-    """Internal signal telling async single-flight followers to re-elect a leader when the leader is cancelled."""
+    """Internal signal telling single-flight followers to re-elect a leader when an async leader is cancelled."""
 
 
 class _InFlightWaitPoll:
@@ -3273,55 +3273,65 @@ class JobWaitBroker:
     def list_active_jobs(self, sched: Any) -> dict[str, dict[str, Any]]:
         """Single-flight cached `sched.list_jobs()` returning `{jobId: job_dict}`."""
         sched_id = id(sched)
-        now = time.monotonic()
-        flight_to_wait: _InFlightWaitPoll | None = None
-        own_flight: _InFlightWaitPoll | None = None
+        while True:
+            now = time.monotonic()
+            flight_to_wait: _InFlightWaitPoll | None = None
+            own_flight: _InFlightWaitPoll | None = None
 
-        with self._poll_lock:
-            if (
-                self.cache_ttl_s > 0.0
-                and self._cached_sched_id == sched_id
-                and self._cached_at > 0.0
-                and (now - self._cached_at) < self.cache_ttl_s
-            ):
-                return dict(self._cached_map)
-            if self._inflight is not None and self._inflight.sched_id == sched_id:
-                flight_to_wait = self._inflight
-            else:
-                own_flight = _InFlightWaitPoll(sched_id)
-                self._inflight = own_flight
-
-        if flight_to_wait is not None:
-            flight_to_wait.event.wait()
-            if flight_to_wait.error is not None:
-                raise flight_to_wait.error
-            return dict(flight_to_wait.result)
-
-        assert own_flight is not None
-        try:
-            active_list = sched.list_jobs() or []
-            active_map = {
-                str(j.get("jobId") or ""): dict(j)
-                for j in active_list
-                if isinstance(j, Mapping) and str(j.get("jobId") or "")
-            }
             with self._poll_lock:
-                self._cached_at = time.monotonic()
-                self._cached_sched_id = sched_id
-                self._cached_map = dict(active_map)
-                if self._inflight is own_flight:
-                    self._inflight = None
-            own_flight.finish(result=active_map)
-            return dict(active_map)
-        except Exception as exc:
-            with self._poll_lock:
-                if self._inflight is own_flight:
-                    self._inflight = None
-            own_flight.finish(error=exc)
-            raise
+                if (
+                    self.cache_ttl_s > 0.0
+                    and self._cached_sched_id == sched_id
+                    and self._cached_at > 0.0
+                    and (now - self._cached_at) < self.cache_ttl_s
+                ):
+                    return dict(self._cached_map)
+                if self._inflight is not None and self._inflight.sched_id == sched_id:
+                    flight_to_wait = self._inflight
+                else:
+                    own_flight = _InFlightWaitPoll(sched_id)
+                    self._inflight = own_flight
+
+            if flight_to_wait is not None:
+                flight_to_wait.event.wait()
+                if flight_to_wait.error is not None:
+                    if isinstance(flight_to_wait.error, _SingleFlightRetry):
+                        # Async leader was cancelled; loop back to re-elect a fresh leader or read cache.
+                        continue
+                    raise flight_to_wait.error
+                return dict(flight_to_wait.result)
+
+            assert own_flight is not None
+            try:
+                active_list = sched.list_jobs() or []
+                active_map = {
+                    str(j.get("jobId") or ""): dict(j)
+                    for j in active_list
+                    if isinstance(j, Mapping) and str(j.get("jobId") or "")
+                }
+                with self._poll_lock:
+                    self._cached_at = time.monotonic()
+                    self._cached_sched_id = sched_id
+                    self._cached_map = dict(active_map)
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(result=active_map)
+                return dict(active_map)
+            except Exception as exc:
+                with self._poll_lock:
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(error=exc)
+                raise
+            except BaseException as exc:
+                with self._poll_lock:
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(error=RuntimeError(f"Wait poll aborted: {exc}"))
+                raise
 
     async def list_active_jobs_async(self, sched: Any) -> dict[str, dict[str, Any]]:
-        """Async single-flight cached `sched.list_jobs()` — followers await on the event loop (0 worker threads)."""
+        """Async single-flight cached `sched.list_jobs()` -- followers await on the event loop (0 worker threads)."""
         import asyncio
         import anyio
 
@@ -3382,6 +3392,12 @@ class JobWaitBroker:
                     if self._inflight is own_flight:
                         self._inflight = None
                 own_flight.finish(error=exc)
+                raise
+            except BaseException as exc:
+                with self._poll_lock:
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(error=RuntimeError(f"Wait poll aborted: {exc}"))
                 raise
 
 
@@ -4384,6 +4400,10 @@ class JobsModulePlugin:
                             continue
                 if resolved_local_uids:
                     local_expected_uids = resolved_local_uids
+                elif live_detail is not None or sacct_detail is not None:
+                    # Fail closed for real Slurm jobs when no non-Hub/non-root execution UID could be resolved
+                    # so `read_local_log_tail` rejects any local file rather than silently failing open.
+                    local_expected_uids = set()
 
             p_local = Path(target_path)
             try:

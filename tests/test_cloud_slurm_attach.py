@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -29,6 +32,8 @@ from rexp.hub.slurm_cloud import (
     _PRIVILEGED_ATOMIC_WRITE_PY,
     _pid_is_alive,
     _verify_linux_tunnel_pid,
+    build_preempt_container_bundle,
+    build_slurm_to_local_gpu_map,
     build_ssh_tunnel_argv,
     infer_slurm_gpu_type,
     parse_slurm_cluster_name,
@@ -38,8 +43,10 @@ from rexp.hub.slurm_cloud import (
     remove_slurm_conf_node,
     render_container_cgroup_conf,
     render_container_gres_conf,
+    render_container_preempt_yaml,
     render_container_slurm_conf,
     render_remote_bootstrap_script,
+    render_remote_preempt_bootstrap_script,
     render_ssh_config_block,
     sanitize_cloud_node_name,
     upsert_gres_conf_node,
@@ -3634,6 +3641,755 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 self.assertIsNotNone(adopted_node)
                 assert adopted_node is not None
                 self.assertEqual(adopted_node["ssh"].get("jumpHost"), "campus-jump")
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
+
+
+class TestCloudSlurmOptInPreemption(unittest.TestCase):
+    """Real tests for opt-in cloud container GPU preemption (strictly default OFF)."""
+
+    @staticmethod
+    def _create_preempt_artifacts(root: Path) -> tuple[Path, Path, Path]:
+        cc_path = root / "cuda-checkpoint"
+        cc_path.write_bytes(b"\x7fELF-fake-cuda-checkpoint-binary-v1")
+        gl_path = root / "librexp_gpu_gate.so"
+        gl_path.write_bytes(b"\x7fELF-fake-librexp-gpu-gate-so-v1")
+        hooks_dir = root / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        # Intentionally include CRLF line endings to verify bundle normalizes hooks to pure LF.
+        (hooks_dir / "prolog.sh").write_bytes(b"#!/usr/bin/env bash\r\necho prolog\r\nexit 0\r\n")
+        (hooks_dir / "epilog.sh").write_bytes(b"#!/usr/bin/env bash\r\necho epilog\r\nexit 0\r\n")
+        (hooks_dir / "task_prolog.sh").write_bytes(b"#!/usr/bin/env bash\r\necho task_prolog\r\nexit 0\r\n")
+        return cc_path, gl_path, hooks_dir
+
+    @staticmethod
+    def _extract_bundle_from_script(script_text: str) -> bytes:
+        marker = "__REXP_PREEMPT_BUNDLE_EOF__"
+        start_idx = script_text.index(marker)
+        body_start = script_text.index("\n", start_idx) + 1
+        body_end = script_text.index(f"\n{marker}", body_start)
+        b64_payload = script_text[body_start:body_end]
+        return base64.b64decode("".join(b64_payload.split()), validate=True)
+
+    def test_pure_helpers_gpu_map_preempt_yaml_and_offline_bundle(self) -> None:
+        from rexp.preempt.models import PreemptConfig
+
+        # 1. build_slurm_to_local_gpu_map
+        self.assertEqual(build_slurm_to_local_gpu_map(["/dev/nvidia3"], 1), {3: 0})
+        self.assertEqual(build_slurm_to_local_gpu_map(["/dev/nvidia2", "/dev/nvidia5"], 2), {2: 0, 5: 1})
+        self.assertEqual(build_slurm_to_local_gpu_map(["/dev/nvidia5", "/dev/nvidia2"], 2), {2: 0, 5: 1})
+        self.assertEqual(build_slurm_to_local_gpu_map(None, 2), {0: 0, 1: 1})
+        self.assertEqual(build_slurm_to_local_gpu_map([], 2), {0: 0, 1: 1})
+        self.assertEqual(build_slurm_to_local_gpu_map([], 0), {})
+        with self.assertRaises(ValueError):
+            build_slurm_to_local_gpu_map(["/dev/sda"], 1)
+        with self.assertRaises(ValueError):
+            build_slurm_to_local_gpu_map(["/dev/nvidia3"], 2)
+
+        # 2. render_container_preempt_yaml -> parsed cleanly by real PreemptConfig.from_dict
+        yaml_text = render_container_preempt_yaml(
+            node_name="cloud-preempt-1",
+            gpu_count=2,
+            device_files=["/dev/nvidia5", "/dev/nvidia2"],
+            default_borrow_user="rexp_alice",
+            min_idle_s=45.0,
+            mem_reserve_mib=4096,
+        )
+        self.assertNotIn("\r", yaml_text)
+        raw_cfg = yaml.safe_load(yaml_text)
+        cfg = PreemptConfig.from_dict(raw_cfg)
+        self.assertEqual(cfg.node_id, "cloud-preempt-1")
+        self.assertEqual(cfg.slurm_node, "cloud-preempt-1")
+        self.assertEqual(cfg.enabled_gpus, [0, 1])
+        self.assertEqual(cfg.slurm_to_physical_gpu, {2: 0, 5: 1})
+        self.assertFalse(cfg.use_systemd_scope)
+        self.assertFalse(cfg.allow_root_borrow)
+        self.assertEqual(cfg.default_borrow_user, "rexp_alice")
+        self.assertEqual(cfg.min_idle_s, 45.0)
+        self.assertEqual(cfg.mem_reserve_mib, 4096)
+        self.assertEqual(cfg.cuda_checkpoint_bin, "/usr/local/bin/cuda-checkpoint")
+        self.assertEqual(cfg.gate_lib_path, "/usr/local/lib/rexp/librexp_gpu_gate.so")
+        self.assertEqual(cfg.runtime_dir, "/run/rexp-preempt")
+        self.assertEqual(cfg.state_db_path, "/var/lib/rexp-preempt/state.db")
+        self.assertEqual(cfg.borrow_log_dir, "/var/log/rexp-preempt")
+
+        with self.assertRaises(ValueError):
+            render_container_preempt_yaml(node_name="cloud-p1", gpu_count=1, min_idle_s=2.0)
+        with self.assertRaises(ValueError):
+            render_container_preempt_yaml(node_name="cloud-p1", gpu_count=1, mem_reserve_mib=-1)
+        with self.assertRaises(ValueError):
+            render_container_preempt_yaml(node_name="cloud-p1", gpu_count=1, default_borrow_user="root")
+
+        # 3. build_preempt_container_bundle: fail-closed + deterministic tar.gz + pure LF + real Python import
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cc_path, gl_path, hooks_dir = self._create_preempt_artifacts(root)
+
+            with self.assertRaises(RuntimeError):
+                build_preempt_container_bundle(
+                    cuda_checkpoint_path=root / "missing-cc",
+                    gate_lib_path=gl_path,
+                    hooks_dir=hooks_dir,
+                    preempt_yaml_text=yaml_text,
+                )
+            with self.assertRaises(RuntimeError):
+                build_preempt_container_bundle(
+                    cuda_checkpoint_path=cc_path,
+                    gate_lib_path=root / "missing-gate.so",
+                    hooks_dir=hooks_dir,
+                    preempt_yaml_text=yaml_text,
+                )
+            bad_hooks = root / "incomplete_hooks"
+            bad_hooks.mkdir()
+            (bad_hooks / "prolog.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                build_preempt_container_bundle(
+                    cuda_checkpoint_path=cc_path,
+                    gate_lib_path=gl_path,
+                    hooks_dir=bad_hooks,
+                    preempt_yaml_text=yaml_text,
+                )
+
+            bundle_1 = build_preempt_container_bundle(
+                cuda_checkpoint_path=cc_path,
+                gate_lib_path=gl_path,
+                hooks_dir=hooks_dir,
+                preempt_yaml_text=yaml_text,
+            )
+            bundle_2 = build_preempt_container_bundle(
+                cuda_checkpoint_path=cc_path,
+                gate_lib_path=gl_path,
+                hooks_dir=hooks_dir,
+                preempt_yaml_text=yaml_text,
+            )
+            self.assertEqual(bundle_1, bundle_2, "Preemption bundle tar.gz must be deterministic")
+
+            extract_root = root / "extracted"
+            extract_root.mkdir()
+            with tarfile.open(fileobj=io.BytesIO(bundle_1), mode="r:gz") as tf:
+                members = {m.name: m for m in tf.getmembers()}
+                for exec_name in (
+                    "bin/cuda-checkpoint",
+                    "lib/librexp_gpu_gate.so",
+                    "lib/prolog.sh",
+                    "lib/epilog.sh",
+                    "lib/task_prolog.sh",
+                ):
+                    self.assertIn(exec_name, members)
+                    self.assertEqual(members[exec_name].mode, 0o755)
+                self.assertIn("etc/preempt.yaml", members)
+                self.assertEqual(members["etc/preempt.yaml"].mode, 0o644)
+                for req_py in (
+                    "py/rexp/__init__.py",
+                    "py/rexp/preempt/__init__.py",
+                    "py/rexp/preempt/daemon.py",
+                    "py/rexp/preempt/models.py",
+                    "py/rexp/preempt/standalone_cli.py",
+                    "py/rexp/hub/__init__.py",
+                    "py/rexp/hub/kernel/__init__.py",
+                    "py/rexp/hub/kernel/contracts.py",
+                    "py/rexp/hub/store.py",
+                    "py/rexp/core/__init__.py",
+                    "py/rexp/core/process.py",
+                    "py/rexp/core/state_store.py",
+                ):
+                    self.assertIn(req_py, members)
+                    self.assertEqual(members[req_py].mode, 0o644)
+
+                for lf_name in ("lib/prolog.sh", "lib/epilog.sh", "lib/task_prolog.sh", "etc/preempt.yaml"):
+                    extracted_file = tf.extractfile(members[lf_name])
+                    assert extracted_file is not None
+                    raw_b = extracted_file.read()
+                    self.assertNotIn(b"\r", raw_b, f"{lf_name} must be normalized to pure LF")
+
+                for m in tf.getmembers():
+                    if m.name.startswith("py/") and m.isfile():
+                        dest = extract_root / m.name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        src_f = tf.extractfile(m)
+                        assert src_f is not None
+                        dest.write_bytes(src_f.read())
+
+            # Real isolated `-I` subprocess test running the exact standalone_cli wrapper entrypoint!
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "from rexp.preempt.standalone_cli import main; "
+                        "raise SystemExit(main(['preempt', '--help']))"
+                    ),
+                    str(extract_root / "py"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(
+                probe.returncode,
+                0,
+                f"Standalone preemption bundle failed isolated -I CLI help: stdout={probe.stdout!r} stderr={probe.stderr!r}",
+            )
+            self.assertIn("daemon", probe.stdout)
+            self.assertIn("status", probe.stdout)
+            self.assertIn("reclaim", probe.stdout)
+
+            # 4. render_remote_preempt_bootstrap_script invariants
+            script = render_remote_preempt_bootstrap_script(
+                bundle_b64=base64.b64encode(bundle_1).decode("ascii")
+            )
+            self.assertNotIn("\r", script)
+            self.assertIn("set -eu", script)
+            self.assertIn("/usr/local/bin/cuda-checkpoint", script)
+            self.assertIn("/usr/local/lib/rexp/librexp_gpu_gate.so", script)
+            self.assertIn("/etc/rexp/preempt.yaml", script)
+            self.assertIn("exec \"$PY\" -I -c", script)
+            self.assertIn("rexp.preempt.standalone_cli", script)
+            self.assertIn("preempt daemon --config /etc/rexp/preempt.yaml", script)
+            self.assertIn("preempt status --socket /run/rexp-preempt/control.sock --json", script)
+            self.assertEqual(self._extract_bundle_from_script(script), bundle_1)
+
+    def test_default_preemption_strictly_off_migration_attach_and_http_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Defaults strictly OFF in both direct constructor & from_config
+            default_mgr = CloudSlurmManager(db_path=":memory:")
+            try:
+                self.assertFalse(default_mgr.enable_preemption)
+            finally:
+                default_mgr.stop()
+
+            cfg_mgr = CloudSlurmManager.from_config({}, db_path=":memory:")
+            try:
+                self.assertFalse(cfg_mgr.enable_preemption)
+            finally:
+                cfg_mgr.stop()
+
+            with self.assertRaises(ValueError):
+                CloudSlurmManager.from_config({"enablePreemption": "maybe"}, db_path=":memory:")
+            with self.assertRaises(ValueError):
+                CloudSlurmManager.from_config({"preemptMinIdleSeconds": 2.5}, db_path=":memory:")
+            with self.assertRaises(ValueError):
+                CloudSlurmManager.from_config({"preemptMemReserveMiB": -1}, db_path=":memory:")
+            with self.assertRaises(ValueError):
+                CloudSlurmManager.from_config({"preemptDefaultBorrowUser": "root"}, db_path=":memory:")
+
+            # 2. Backward-compatible SQLite schema migration on pre-existing hub/cloud_slurm.db
+            legacy_db = root / "legacy_cloud_slurm.db"
+            conn = sqlite3.connect(str(legacy_db))
+            conn.executescript(
+                """
+                CREATE TABLE cloud_slurm_attachments (
+                    provider TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    partition TEXT NOT NULL,
+                    local_port INTEGER NOT NULL,
+                    ssh_host TEXT NOT NULL,
+                    ssh_port INTEGER NOT NULL,
+                    jump_host TEXT NOT NULL DEFAULT '',
+                    gpu_type TEXT NOT NULL DEFAULT '',
+                    gpu_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    tunnel_pid INTEGER,
+                    attached_at_ms INTEGER,
+                    updated_at_ms INTEGER NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    ssh_user TEXT NOT NULL DEFAULT 'root',
+                    external_tunnel INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (provider, instance_id)
+                );
+                INSERT INTO cloud_slurm_attachments (
+                    provider, instance_id, node_name, partition, local_port,
+                    ssh_host, ssh_port, gpu_type, gpu_count, status, updated_at_ms
+                ) VALUES (
+                    'autodl', 'legacy-1', 'cloud-legacy-1', 'zone-cloud', 16820,
+                    'legacy.example.invalid', 22020, 'rtx4090', 1, 'attached', 1700000000000
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            migrated_mgr = CloudSlurmManager(db_path=legacy_db)
+            try:
+                atts = migrated_mgr.list_attachments()
+                self.assertEqual(len(atts), 1)
+                self.assertFalse(atts[0]["preemptionEnabled"])
+            finally:
+                migrated_mgr.stop()
+
+            # 3. Default attach (enable_preemption=False) skips preemption bundle/script completely
+            hub_dir = root / "hub"
+            hub_dir.mkdir(parents=True, exist_ok=True)
+            hub_store = HubStore(hub_dir)
+            plugins_yaml = root / "plugins.yaml"
+            hub_config_json = root / "config.json"
+            hub_config_json.write_text(
+                json.dumps({"plugins": {"providers": {"static-ssh": {"hosts": []}}}}),
+                encoding="utf-8",
+            )
+            slurm_conf = root / "slurm.conf"
+            slurm_conf.write_text(
+                "ClusterName=rexp\nNodeName=node-lan CPUs=16 State=UNKNOWN\n"
+                "PartitionName=zone-a Nodes=node-lan Default=YES State=UP\n",
+                encoding="utf-8",
+            )
+            gres_conf = root / "gres.conf"
+            gres_conf.write_text("NodeName=node-lan Name=gpu Type=rtx4090 File=/dev/nvidia0\n", encoding="utf-8")
+            ssh_cfg = root / "config.hub"
+            slurm_key = root / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+            commands: list[tuple[list[str], str | None]] = []
+
+            def fake_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                av = list(argv)
+                commands.append((av, input_text))
+                joined = " ".join(av)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout=(
+                            "NodeName=remote CPUs=16 Boards=1 SocketsPerBoard=1 CoresPerSocket=8 "
+                            "ThreadsPerCore=2 RealMemory=64000\n---REXP-GPU-DEVS---\n/dev/nvidia3\n"
+                        ),
+                    )
+                if av[-2:] == ["sh", "-s"]:
+                    return CommandResult(0, stdout="4321\n")
+                if "scontrol" in joined:
+                    return CommandResult(0, stdout="ok\n")
+                return CommandResult(0, stdout="")
+
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                plugins_config_path=plugins_yaml,
+                hub_store=hub_store,
+                config_dict={"plugins": {"providers": {"static-ssh": {"enabled": True, "hosts": []}}}},
+            )
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=root / "cloud_slurm.db",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                hub_config_path=hub_config_json,
+                # Point to nonexistent preemption paths to prove default OFF never touches them!
+                preempt_cuda_checkpoint_path=root / "does-not-exist-cc",
+                preempt_gate_lib_path=root / "does-not-exist-gate.so",
+                preempt_hooks_dir=root / "does-not-exist-hooks",
+                use_sudo=False,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                scheduler=_IdleTestScheduler(),
+                cmd_runner=fake_runner,
+                tcp_prober=lambda _h, _p, _t=3.0: True,
+                port_prober=lambda _ip, _p: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(argv, 61001),
+                tunnel_ready_prober=lambda _h, _p, _t=0.5: True,
+            )
+            try:
+                cloud_mod = kernel.plugin_host.modules["cloud"]["plugin"]
+                cloud_mod._explicit_slurm_manager = mgr
+
+                admin_user = AuthContext(user_id="admin", name="Admin", role="admin", strategy="forward-auth")
+                ok_list, list_payload = kernel.router.dispatch(
+                    "GET", "/api/plugins/cloud/slurm-attachments", user=admin_user
+                )
+                self.assertTrue(ok_list)
+                self.assertFalse(list_payload["enablePreemption"])
+
+                # Strict boolean rejection on HTTP attach endpoint
+                with self.assertRaises(RouteError) as cm_bad_bool:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/autodl/instances/inst-off-1/slurm-attach",
+                        body={
+                            "host": "off1.example.invalid",
+                            "port": 22010,
+                            "gpuName": "RTX 4090",
+                            "gpuCount": 1,
+                            "enablePreemption": "yes",
+                        },
+                        user=admin_user,
+                    )
+                self.assertEqual(cm_bad_bool.exception.status, 400)
+                self.assertEqual(cm_bad_bool.exception.code, "INVALID_PARAMETER")
+
+                # Default HTTP attach (enablePreemption omitted -> False)
+                ok_att, att_res = kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/inst-off-1/slurm-attach",
+                    body={
+                        "host": "off1.example.invalid",
+                        "port": 22010,
+                        "nodeName": "cloud-off-1",
+                        "gpuName": "RTX 4090",
+                        "gpuCount": 1,
+                    },
+                    user=admin_user,
+                )
+                self.assertTrue(ok_att)
+                self.assertFalse(att_res["attachment"]["preemptionEnabled"])
+
+                sh_scripts = [inp for av, inp in commands if av[-2:] == ["sh", "-s"]]
+                self.assertEqual(len(sh_scripts), 1, "Default OFF must send ONLY Slurm bootstrap, never preemption")
+                self.assertNotIn("rexp-preemptd", sh_scripts[0] or "")
+
+                raw_desc, raw_host = mgr._build_cloud_node_descriptors(
+                    provider="autodl",
+                    instance_id="inst-off-1",
+                    node_name="cloud-off-1",
+                    partition="zone-cloud",
+                    gpu_type="rtx4090",
+                    gpu_count=1,
+                    preemption_enabled=False,
+                )
+                self.assertNotIn("preemption", raw_desc)
+                self.assertNotIn("preemption", raw_host)
+
+                node_desc = kernel.store.get_node("cloud-off-1")
+                self.assertIsNotNone(node_desc)
+                assert node_desc is not None
+                self.assertIsNone(node_desc.get("preemption"))
+
+                cfg_disk = json.loads(hub_config_json.read_text(encoding="utf-8"))
+                hosts = cfg_disk["plugins"]["providers"]["static-ssh"]["hosts"]
+                self.assertEqual(len(hosts), 1)
+                self.assertNotIn("preemption", hosts[0])
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
+
+    def test_opt_in_preemption_attach_preflight_rollback_restore_and_detach_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cc_path, gl_path, hooks_dir = self._create_preempt_artifacts(root)
+            hub_dir = root / "hub"
+            hub_dir.mkdir(parents=True, exist_ok=True)
+            hub_store = HubStore(hub_dir)
+            hub_store._conn.execute(
+                """
+                INSERT INTO user_node_bindings(
+                    username, node_id, node_instance_id, uid, verified_at,
+                    server_username, auth_provider, linked_legacy_user, updated_at
+                ) VALUES (?, '*', '', ?, '2026-01-01T00:00:00Z', ?, 'forward-auth', NULL, '2026-01-01T00:00:00Z')
+                """,
+                ("alice", 2101, "rexp_alice"),
+            )
+            hub_store._conn.commit()
+
+            plugins_yaml = root / "plugins.yaml"
+            hub_config_json = root / "config.json"
+            hub_config_json.write_text(
+                json.dumps({"plugins": {"providers": {"static-ssh": {"hosts": []}}}}),
+                encoding="utf-8",
+            )
+            slurm_conf = root / "slurm.conf"
+            slurm_conf.write_text(
+                "ClusterName=rexp\nNodeName=node-lan CPUs=16 State=UNKNOWN\n"
+                "PartitionName=zone-a Nodes=node-lan Default=YES State=UP\n",
+                encoding="utf-8",
+            )
+            gres_conf = root / "gres.conf"
+            gres_conf.write_text("NodeName=node-lan Name=gpu Type=rtx4090 File=/dev/nvidia0\n", encoding="utf-8")
+            ssh_cfg = root / "config.hub"
+            slurm_key = root / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+            db_file = root / "cloud_slurm.db"
+
+            commands: list[tuple[list[str], str | None]] = []
+            fail_reconfigure = {"value": False}
+
+            def fake_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                av = list(argv)
+                commands.append((av, input_text))
+                joined = " ".join(av)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout=(
+                            "NodeName=remote CPUs=32 Boards=1 SocketsPerBoard=1 CoresPerSocket=16 "
+                            "ThreadsPerCore=2 RealMemory=128000\n---REXP-GPU-DEVS---\n/dev/nvidia3\n"
+                        ),
+                    )
+                if av[-2:] == ["sh", "-s"]:
+                    if input_text and "REXP_PREEMPT_READY=1" in input_text:
+                        return CommandResult(0, stdout="REXP_PREEMPT_READY=1\n")
+                    return CommandResult(0, stdout="5432\n")
+                if "scontrol" in joined and "reconfigure" in joined:
+                    if fail_reconfigure["value"]:
+                        return CommandResult(1, stderr="simulated reconfigure failure")
+                    return CommandResult(0, stdout="ok\n")
+                return CommandResult(0, stdout="")
+
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                plugins_config_path=plugins_yaml,
+                hub_store=hub_store,
+                config_dict={"plugins": {"providers": {"static-ssh": {"enabled": True, "hosts": []}}}},
+            )
+
+            # 1. Fail-closed preflight BEFORE touching the container when cuda-checkpoint is missing
+            bad_mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=db_file,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                hub_config_path=hub_config_json,
+                enable_preemption=False,
+                preempt_cuda_checkpoint_path=root / "missing-cuda-checkpoint",
+                preempt_gate_lib_path=gl_path,
+                preempt_hooks_dir=hooks_dir,
+                use_sudo=False,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                scheduler=_IdleTestScheduler(),
+                cmd_runner=fake_runner,
+                tcp_prober=lambda _h, _p, _t=3.0: True,
+                port_prober=lambda _ip, _p: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(argv, 62001),
+                tunnel_ready_prober=lambda _h, _p, _t=0.5: True,
+            )
+            try:
+                commands.clear()
+                with self.assertRaises(RuntimeError) as cm_preflight:
+                    bad_mgr.attach(
+                        provider="autodl",
+                        instance_id="inst-preempt-bad",
+                        node_name="cloud-preempt-bad",
+                        ssh_host="pbad.example.invalid",
+                        ssh_port=22030,
+                        gpu_name="RTX 4090",
+                        gpu_count=1,
+                        enable_preemption=True,
+                    )
+                self.assertIn("cuda-checkpoint", str(cm_preflight.exception))
+                self.assertEqual(commands, [], "Fail-closed preflight must abort BEFORE running any SSH command")
+            finally:
+                bad_mgr.stop()
+
+            # 2. Full attach with enable_preemption=True (and CPU-only skip check)
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=db_file,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                hub_config_path=hub_config_json,
+                enable_preemption=False,  # Default OFF on manager; explicitly opted-in per attach below!
+                preempt_cuda_checkpoint_path=cc_path,
+                preempt_gate_lib_path=gl_path,
+                preempt_hooks_dir=hooks_dir,
+                preempt_min_idle_s=30.0,
+                preempt_mem_reserve_mib=4096,
+                use_sudo=False,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                scheduler=_IdleTestScheduler(),
+                cmd_runner=fake_runner,
+                tcp_prober=lambda _h, _p, _t=3.0: True,
+                port_prober=lambda _ip, _p: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(argv, 62002),
+                tunnel_ready_prober=lambda _h, _p, _t=0.5: True,
+            )
+            try:
+                # 2a. CPU-only (gpu_count=0) skips preemption even when enable_preemption=True
+                commands.clear()
+                cpu_res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-cpu-only",
+                    node_name="cloud-cpu-only",
+                    ssh_host="cpu.example.invalid",
+                    ssh_port=22031,
+                    gpu_count=0,
+                    enable_preemption=True,
+                )
+                self.assertFalse(cpu_res["attachment"]["preemptionEnabled"])
+                self.assertEqual(len([inp for av, inp in commands if av[-2:] == ["sh", "-s"]]), 1)
+                cpu_node = kernel.store.get_node("cloud-cpu-only")
+                assert cpu_node is not None
+                self.assertIsNone(cpu_node.get("preemption"))
+
+                # 2b. GPU container attach with enable_preemption=True + /dev/nvidia3
+                commands.clear()
+                att_res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-preempt-1",
+                    node_name="cloud-preempt-1",
+                    ssh_host="p1.example.invalid",
+                    ssh_port=22032,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                    enable_preemption=True,
+                )
+                self.assertTrue(att_res["ok"])
+                self.assertTrue(att_res["attachment"]["preemptionEnabled"])
+
+                sh_scripts = [inp for av, inp in commands if av[-2:] == ["sh", "-s"]]
+                self.assertEqual(len(sh_scripts), 2, "Expected Slurm bootstrap + preemption bootstrap")
+                preempt_script = sh_scripts[1] or ""
+                self.assertIn("REXP_PREEMPT_READY=1", preempt_script)
+
+                bundle_bytes = self._extract_bundle_from_script(preempt_script)
+                with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
+                    yaml_f = tf.extractfile("etc/preempt.yaml")
+                    assert yaml_f is not None
+                    preempt_cfg = yaml.safe_load(yaml_f.read().decode("utf-8"))
+                self.assertEqual(preempt_cfg["node_id"], "cloud-preempt-1")
+                self.assertEqual(preempt_cfg["slurm_node"], "cloud-preempt-1")
+                self.assertEqual(preempt_cfg["enabled_gpus"], [0])
+                self.assertEqual(preempt_cfg["slurm_to_physical_gpu"], {3: 0})
+                self.assertFalse(preempt_cfg["use_systemd_scope"])
+                self.assertFalse(preempt_cfg["allow_root_borrow"])
+                self.assertEqual(preempt_cfg["default_borrow_user"], "rexp_alice")
+                self.assertEqual(preempt_cfg["min_idle_s"], 30.0)
+                self.assertEqual(preempt_cfg["mem_reserve_mib"], 4096)
+
+                expected_preempt_desc = {
+                    "enabled": True,
+                    "rexpBin": "/usr/local/bin/rexp",
+                    "controlSocket": "/run/rexp-preempt/control.sock",
+                }
+                live_node = kernel.store.get_node("cloud-preempt-1")
+                self.assertIsNotNone(live_node)
+                assert live_node is not None
+                self.assertEqual(live_node.get("preemption"), expected_preempt_desc)
+
+                cfg_disk = json.loads(hub_config_json.read_text(encoding="utf-8"))
+                host_entries = {
+                    h["id"]: h for h in cfg_disk["plugins"]["providers"]["static-ssh"]["hosts"]
+                }
+                self.assertEqual(host_entries["cloud-preempt-1"].get("preemption"), expected_preempt_desc)
+
+                # 3. Rollback on Step 9 failure calls _teardown_remote_preemptd cleanly
+                commands.clear()
+                fail_reconfigure["value"] = True
+                with self.assertRaises(RuntimeError):
+                    mgr.attach(
+                        provider="autodl",
+                        instance_id="inst-preempt-rb",
+                        node_name="cloud-preempt-rb",
+                        ssh_host="prb.example.invalid",
+                        ssh_port=22033,
+                        gpu_name="RTX 4090",
+                        gpu_count=1,
+                        enable_preemption=True,
+                    )
+                fail_reconfigure["value"] = False
+                teardown_preempt_cmds = [
+                    " ".join(av)
+                    for av, _ in commands
+                    if "rexp-preemptd.pid" in " ".join(av) and "kill -TERM" in " ".join(av)
+                ]
+                self.assertTrue(
+                    len(teardown_preempt_cmds) >= 1,
+                    f"Expected rollback to invoke _teardown_remote_preemptd, got commands={commands!r}",
+                )
+                self.assertIn("exit 0", teardown_preempt_cmds[0])
+                self.assertIn("control.sock", teardown_preempt_cmds[0])
+
+                # 4. Hub restart restore (`recover_tunnels`) preserves preemption descriptor
+                kernel2 = create_hub_kernel(
+                    mock_mode=False,
+                    monitoring_mode="standby",
+                    sqlite_path=":memory:",
+                    plugins_config_path=root / "plugins2.yaml",
+                    hub_store=hub_store,
+                    config_dict={"plugins": {"providers": {"static-ssh": {"enabled": True, "hosts": []}}}},
+                )
+                mgr2 = CloudSlurmManager(
+                    enabled=True,
+                    db_path=db_file,
+                    controller_host="hub-ctrl",
+                    controller_ip="198.51.100.10",
+                    ssh_config_path=ssh_cfg,
+                    slurm_conf_path=slurm_conf,
+                    gres_conf_path=gres_conf,
+                    slurm_key_path=slurm_key,
+                    enable_preemption=True,
+                    use_sudo=False,
+                    hub_store=hub_store,
+                    registry=kernel2.registry,
+                    telemetry_store=kernel2.store,
+                    plugin_host=kernel2.plugin_host,
+                    scheduler=_IdleTestScheduler(),
+                    cmd_runner=fake_runner,
+                    tcp_prober=lambda _h, _p, _t=3.0: True,
+                    port_prober=lambda _ip, _p: True,
+                    tunnel_starter=lambda argv: _FakeTunnelHandle(argv, 62003),
+                    tunnel_ready_prober=lambda _h, _p, _t=0.5: True,
+                )
+                try:
+                    mgr2.recover_tunnels()
+                    restored_gpu = kernel2.store.get_node("cloud-preempt-1")
+                    self.assertIsNotNone(restored_gpu)
+                    assert restored_gpu is not None
+                    self.assertEqual(restored_gpu.get("preemption"), expected_preempt_desc)
+
+                    restored_cpu = kernel2.store.get_node("cloud-cpu-only")
+                    self.assertIsNotNone(restored_cpu)
+                    assert restored_cpu is not None
+                    self.assertIsNone(restored_cpu.get("preemption"))
+                finally:
+                    mgr2.stop()
+                    kernel2.stop()
+
+                # 5. Detach stops rexp-preemptd gracefully & restores fail-open hook stubs BEFORE slurmd teardown
+                commands.clear()
+                det_res = mgr.detach("autodl", "inst-preempt-1")
+                self.assertTrue(det_res["ok"])
+                self.assertTrue(det_res["cleaned"]["preemptCleaned"])
+                self.assertFalse(det_res["attachment"]["preemptionEnabled"])
+
+                preempt_idx = next(
+                    (
+                        i
+                        for i, (av, _) in enumerate(commands)
+                        if "rexp-preemptd.pid" in " ".join(av) and "kill -TERM" in " ".join(av)
+                    ),
+                    -1,
+                )
+                slurmd_idx = next(
+                    (i for i, (av, _) in enumerate(commands) if "pkill -x slurmd" in " ".join(av)),
+                    -1,
+                )
+                self.assertGreaterEqual(preempt_idx, 0, "detach() must stop rexp-preemptd when preemptionEnabled=True")
+                self.assertGreater(slurmd_idx, preempt_idx, "rexp-preemptd teardown must run before slurmd teardown")
+                self.assertIn("control.sock", " ".join(commands[preempt_idx][0]))
+                self.assertIn("gate.sock", " ".join(commands[preempt_idx][0]))
+                self.assertIn("exit 0", " ".join(commands[preempt_idx][0]))
             finally:
                 mgr.stop()
                 kernel.stop()

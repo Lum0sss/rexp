@@ -9,6 +9,86 @@ import sys
 from typing import Any
 
 _MEMINFO_LINE_RE = re.compile(r"^([A-Za-z0-9_()]+):\s+(\d+)\s*(kB|KB|mB|MB|B)?\s*$")
+CAP_SYS_PTRACE_BIT = 19
+_DEFAULT_PROC_SELF_STATUS = "/proc/self/status"
+_CAP_EFF_RE = re.compile(r"^CapEff:\s*([0-9a-fA-F]+)\s*$")
+
+
+def has_cap_sys_ptrace(proc_status_path: str | Path = _DEFAULT_PROC_SELF_STATUS) -> bool:
+    """Return whether the current process has effective `CAP_SYS_PTRACE` (bit 19).
+
+    On non-Linux platforms, returns `True` unless an explicit custom `proc_status_path`
+    file exists (allowing deterministic unit tests against real temp status files on
+    Windows/macOS as well as Linux). Fail-safe returns `True` if missing or unparseable.
+    """
+    p = Path(proc_status_path)
+    if sys.platform != "linux" and (
+        proc_status_path == _DEFAULT_PROC_SELF_STATUS or p == Path(_DEFAULT_PROC_SELF_STATUS)
+    ):
+        return True
+    if not p.is_file():
+        return True
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    for line in text.splitlines():
+        m = _CAP_EFF_RE.match(line.strip())
+        if m:
+            try:
+                cap_eff = int(m.group(1), 16)
+            except ValueError:
+                return True
+            return bool(cap_eff & (1 << CAP_SYS_PTRACE_BIT))
+    return True
+
+
+def read_pid_uid_gid(pid: int, *, proc_root: str | Path = "/proc") -> tuple[int, int] | None:
+    """Read `(effective_uid, effective_gid)` from `<proc_root>/<pid>/status`."""
+    if isinstance(pid, bool):
+        return None
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid_int <= 0:
+        return None
+    status_path = Path(proc_root) / str(pid_int) / "status"
+    if not status_path.is_file():
+        return None
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    euid: int | None = None
+    egid: int | None = None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split(":", 1)[1].split()
+            if len(parts) < 2:
+                return None
+            try:
+                val = int(parts[1])
+            except ValueError:
+                return None
+            if val < 0:
+                return None
+            euid = val
+        elif line.startswith("Gid:"):
+            parts = line.split(":", 1)[1].split()
+            if len(parts) < 2:
+                return None
+            try:
+                val = int(parts[1])
+            except ValueError:
+                return None
+            if val < 0:
+                return None
+            egid = val
+    if euid is None or egid is None:
+        return None
+    return (euid, egid)
 
 
 def parse_proc_meminfo(text: str) -> dict[str, int]:

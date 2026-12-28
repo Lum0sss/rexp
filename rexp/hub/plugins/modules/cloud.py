@@ -689,6 +689,7 @@ class CloudModulePlugin:
             if mode == "mock":
                 return {
                     "enabled": True,
+                    "enablePreemption": False,
                     "mock": True,
                     "autoAttachProviders": [],
                     "partition": DEFAULT_CLOUD_PARTITION,
@@ -696,6 +697,7 @@ class CloudModulePlugin:
                 }
             return {
                 "enabled": bool(backend.enabled),
+                "enablePreemption": bool(backend.enable_preemption),
                 "autoAttachProviders": list(backend.auto_attach_providers),
                 "partition": backend.partition,
                 "attachments": backend.list_attachments(include_detached=include_detached),
@@ -733,6 +735,12 @@ class CloudModulePlugin:
                     _extract_opt(body, "allowNonGpu", "allow_non_gpu"),
                     "allowNonGpu",
                     default=False,
+                )
+                raw_enable_preempt = _extract_opt(body, "enablePreemption", "enable_preemption")
+                enable_preemption: bool | None = (
+                    _parse_strict_json_bool(raw_enable_preempt, "enablePreemption")
+                    if raw_enable_preempt is not None
+                    else None
                 )
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
@@ -855,6 +863,7 @@ class CloudModulePlugin:
                         region=region,
                         created_by=actor,
                         force=force_attach,
+                        enable_preemption=enable_preemption,
                     )
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
@@ -876,6 +885,7 @@ class CloudModulePlugin:
                     "gpuType": att.get("gpuType") or "",
                     "gpuCount": att.get("gpuCount") or 0,
                     "localPort": att.get("localPort"),
+                    "preemptionEnabled": bool(att.get("preemptionEnabled", False)),
                     "mock": mode == "mock",
                 },
             )

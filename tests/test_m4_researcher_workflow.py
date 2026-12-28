@@ -2370,6 +2370,161 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
         self.assertEqual(len(f_results), 3)
         self.assertTrue(all("801" in r for r in f_results))
 
+    def test_sync_wait_broker_follower_recovers_on_async_leader_cancel_and_base_exception(self) -> None:
+        import asyncio
+        import os
+        from rexp.hub.plugins.modules.jobs import JobWaitBroker
+
+        # 1. Sync follower must NOT receive _SingleFlightRetry / 503 when an async leader is cancelled
+        call_num = 0
+        leader_entered = threading.Event()
+        release_first_call = threading.Event()
+
+        class _HandoverSched:
+            def list_jobs(self):
+                nonlocal call_num
+                call_num += 1
+                my_call = call_num
+                if my_call == 1:
+                    leader_entered.set()
+                    release_first_call.wait(timeout=2.0)
+                return [{"jobId": "802", "state": "running", "slurmStates": ["RUNNING"]}]
+
+        broker = JobWaitBroker(cache_ttl_s=0.5)
+        sched = _HandoverSched()
+        sync_out: dict[str, Any] = {}
+        sync_started = threading.Event()
+
+        def _sync_follower() -> None:
+            sync_started.set()
+            try:
+                sync_out["result"] = broker.list_active_jobs(sched)
+            except BaseException as exc:
+                sync_out["error"] = exc
+
+        async def _run_mixed_cancel() -> None:
+            leader = asyncio.create_task(broker.list_active_jobs_async(sched))
+            # Wait for async leader to register self._inflight and enter sched.list_jobs()
+            deadline = time.monotonic() + 2.0
+            while not leader_entered.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue(leader_entered.is_set())
+
+            t = threading.Thread(target=_sync_follower, daemon=True)
+            t.start()
+            sync_started.wait(timeout=1.0)
+            # Let sync follower enter flight_to_wait.event.wait()
+            await asyncio.sleep(0.05)
+
+            leader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await leader
+            release_first_call.set()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "Sync follower must not hang after async leader cancel")
+
+        asyncio.run(_run_mixed_cancel())
+        self.assertNotIn("error", sync_out, f"Sync follower raised unexpected error: {sync_out.get('error')!r}")
+        self.assertIn("802", sync_out.get("result") or {})
+
+        # 2. Non-Exception BaseException in leader clears _inflight and wakes followers (never hangs)
+        class _SyntheticAbort(BaseException):
+            pass
+
+        abort_entered = threading.Event()
+        abort_release = threading.Event()
+
+        class _AbortingSched:
+            def list_jobs(self):
+                abort_entered.set()
+                abort_release.wait(timeout=2.0)
+                raise _SyntheticAbort("simulated abort")
+
+        abort_broker = JobWaitBroker(cache_ttl_s=0.5)
+        abort_sched = _AbortingSched()
+        leader_err: list[BaseException] = []
+        follower_err: list[BaseException] = []
+
+        def _abort_leader() -> None:
+            try:
+                abort_broker.list_active_jobs(abort_sched)
+            except BaseException as exc:
+                leader_err.append(exc)
+
+        def _abort_follower() -> None:
+            try:
+                abort_broker.list_active_jobs(abort_sched)
+            except BaseException as exc:
+                follower_err.append(exc)
+
+        t_lead = threading.Thread(target=_abort_leader, daemon=True)
+        t_lead.start()
+        self.assertTrue(abort_entered.wait(timeout=2.0))
+        t_fol = threading.Thread(target=_abort_follower, daemon=True)
+        t_fol.start()
+        time.sleep(0.05)
+        abort_release.set()
+        t_lead.join(timeout=2.0)
+        t_fol.join(timeout=2.0)
+        self.assertFalse(t_lead.is_alive())
+        self.assertFalse(t_fol.is_alive())
+        self.assertEqual(len(leader_err), 1)
+        self.assertIsInstance(leader_err[0], _SyntheticAbort)
+        self.assertEqual(len(follower_err), 1)
+        self.assertIsInstance(follower_err[0], RuntimeError)
+        self.assertIn("Wait poll aborted", str(follower_err[0]))
+        self.assertIsNone(abort_broker._inflight)
+
+        # 3. Local UID check fails closed for real Slurm jobs when no non-Hub/non-root UID resolves
+        if hasattr(os, "geteuid"):
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                root = Path(tmp)
+                log_dir = root / "shared_logs"
+                log_dir.mkdir(parents=True)
+                secret_file = log_dir / "rexp-slurm-9910.out"
+                secret_file.write_text("SHOULD_FAIL_CLOSED\n", encoding="utf-8")
+
+                store = HubStore(root / "hub.db")
+
+                class _SubmitAsUserNoUidSlurm:
+                    def __init__(self, inner: MockSlurmSchedulerPlugin) -> None:
+                        self._inner = inner
+                        self.extra_log_roots: list[str] = [log_dir.as_posix()]
+                        self.submit_as_user: bool = True
+
+                    def __getattr__(self, name: str) -> Any:
+                        if name == "read_job_logs":
+                            raise AttributeError(name)
+                        return getattr(self._inner, name)
+
+                hub = _LocalTestHub(hub_store=store)
+                try:
+                    hub.scheduler = _SubmitAsUserNoUidSlurm(hub.scheduler)
+                    hub.scheduler._inner._jobs["9910"] = {
+                        "jobId": "9910",
+                        "name": "no-uid-job",
+                        "user": "alice",
+                        "userId": os.geteuid(),
+                        "state": "running",
+                        "slurmStates": ["RUNNING"],
+                        "partition": "zone-a",
+                        "nodes": "localhost",
+                        "nodeList": ["localhost"],
+                        "batchHost": "localhost",
+                        "stdout": secret_file.as_posix(),
+                        "stderr": "",
+                    }
+                    hub.store.save_job_meta(
+                        "9910", user="alice", node="localhost", stdout=secret_file.as_posix()
+                    )
+                    with self.assertRaises(RouteError) as cm_fc:
+                        hub.router.dispatch("GET", "/api/plugins/jobs/9910/logs", user=ALICE_WRITER)
+                    self.assertEqual(cm_fc.exception.status, 403)
+                    self.assertEqual(cm_fc.exception.code, "FORBIDDEN_LOG_PATH")
+                finally:
+                    hub.close()
+                    store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
