@@ -2653,13 +2653,13 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
             )
             self.assertTrue(any(e["name"] == "exp-99" for e in ls_after["entries"]))
 
-            # 2. MCP tool inventory: 26 tools (13 read, 7 write, 6 admin) + accurate annotations
-            self.assertEqual(len(MCP_TOOL_SPECS), 26)
+            # 2. MCP tool inventory: 27 tools (13 read, 8 write, 6 admin) + accurate annotations
+            self.assertEqual(len(MCP_TOOL_SPECS), 27)
             read_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "read"]
             write_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "write"]
             admin_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "admin"]
             self.assertEqual(len(read_specs), 13)
-            self.assertEqual(len(write_specs), 7)
+            self.assertEqual(len(write_specs), 8)
             self.assertEqual(len(admin_specs), 6)
 
             specs_by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
@@ -2781,12 +2781,12 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
             self.assertFalse(ok_conf["isError"])
             self.assertTrue(json.loads(ok_conf["content"][0]["text"])["ok"])
 
-            # Dynamic SKILL.md and /api/ai/config reflect 26 tools
+            # Dynamic SKILL.md and /api/ai/config reflect 27 tools
             _, ai_cfg = router.dispatch("GET", "/api/ai/config", user=admin)
-            self.assertEqual(ai_cfg["toolsCount"], 26)
+            self.assertEqual(ai_cfg["toolsCount"], 27)
             _, skill_json = router.dispatch("GET", "/api/ai/skill", query={"format": "json"}, user=admin)
             md = skill_json["markdown"]
-            self.assertIn("Available MCP Tools (26)", md)
+            self.assertIn("Available MCP Tools (27)", md)
             for tname in ("scnet_hpc_queues", "scnet_hpc_jobs", "scnet_hpc_submit", "scnet_hpc_cancel", "scnet_efile_ls"):
                 self.assertIn(tname, md)
         finally:

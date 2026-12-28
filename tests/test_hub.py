@@ -415,7 +415,7 @@ class CentralHubTests(unittest.TestCase):
         self.assertEqual(a_queue["total"], 3)
         self.assertEqual({r["node_id"] for r in a_queue["runs"]}, {"gpu-node-a", "gpu-node-b"})
 
-        # Verify Hub MCP server registers expected tools (26 unified + legacy) and executes against live Hub.
+        # Verify Hub MCP server registers expected tools (27 unified + legacy) and executes against live Hub.
         from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS
 
         cfg_file = Path(self.temp.name) / "hub-mcp-client.json"
@@ -424,11 +424,12 @@ class CentralHubTests(unittest.TestCase):
             mcp_unified = build_hub_mcp(include_legacy=False)
             unified_names = {t.name for t in asyncio.run(mcp_unified.list_tools())}
             self.assertEqual(unified_names, {s["name"] for s in MCP_TOOL_SPECS})
-            self.assertEqual(len(unified_names), 26)
+            self.assertEqual(len(unified_names), 27)
             mcp = build_hub_mcp()
             tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
             for required in ("cluster_overview", "cluster_runs", "node_resources", "node_queue",
                              "submit_experiment", "manage_run", "admin_expedite", "admin_join_token",
+                             "slurm_stage_files",
                              "preemption_status", "preemption_submit_borrow", "preemption_cancel_borrow",
                              "scnet_hpc_queues", "scnet_hpc_jobs", "scnet_hpc_submit", "scnet_hpc_cancel",
                              "scnet_efile_ls", "cloud_slurm_attach", "cloud_slurm_detach"):

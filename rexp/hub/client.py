@@ -1,12 +1,14 @@
 """Remote HTTP client and local session config for talking to a Central Hub."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import ssl
 import tempfile
+from typing import Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
@@ -470,8 +472,239 @@ class HubClient:
             query={"lines": lines, "stream": stream},
         )
 
-    def slurm_submit(self, spec: dict) -> dict:
-        return self.request("POST", "/api/plugins/jobs/submit", body=spec)
+    def slurm_submit(
+        self,
+        spec: dict,
+        *,
+        stage_id: str | None = None,
+        stage_target_dir: str | None = None,
+        inline_files: list[dict] | None = None,
+    ) -> dict:
+        body = dict(spec)
+        if stage_id is not None:
+            body["stageId"] = stage_id
+        if stage_target_dir is not None:
+            body["stageTargetDir"] = stage_target_dir
+        if inline_files is not None:
+            body["inlineFiles"] = list(inline_files)
+        return self.request("POST", "/api/plugins/jobs/submit", body=body)
+
+    def slurm_submit_job(
+        self,
+        name: str,
+        command: str | None = None,
+        *,
+        job_kind: str = "command",
+        partition: str | None = None,
+        nodelist: list[str] | None = None,
+        exclude_nodes: list[str] | None = None,
+        gpu_type: str | None = None,
+        gpu_count: int = 0,
+        features: list[str] | None = None,
+        exclude_features: list[str] | None = None,
+        cpus: int = 2,
+        mem_mb: int = 4096,
+        time_limit: str | None = None,
+        enforce_nvlink: bool = False,
+        workdir: str | None = None,
+        signal_before_end: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        stage_id: str | None = None,
+        stage_target_dir: str | None = None,
+        inline_files: list[dict] | None = None,
+    ) -> dict:
+        spec: dict = {
+            "job_kind": job_kind,
+            "name": name,
+            "partition": partition,
+            "nodelist": list(nodelist or []),
+            "exclude_nodes": list(exclude_nodes or []),
+            "gpu_type": gpu_type,
+            "gpu_count": int(gpu_count),
+            "features": list(features or []),
+            "exclude_features": list(exclude_features or []),
+            "cpus": int(cpus),
+            "mem_mb": int(mem_mb),
+            "time_limit": time_limit,
+            "enforce_nvlink": bool(enforce_nvlink),
+            "workdir": workdir,
+            "signal_before_end": signal_before_end,
+            "extra_env": dict(extra_env or {}),
+        }
+        if command is not None:
+            spec["command"] = command
+        if stage_id is not None:
+            spec["stageId"] = stage_id
+        if stage_target_dir is not None:
+            spec["stageTargetDir"] = stage_target_dir
+        if inline_files is not None:
+            spec["inlineFiles"] = list(inline_files)
+        if job_kind == "interactive":
+            return self.slurm_interactive(spec)
+        return self.slurm_submit(spec)
+
+    def slurm_stage_exists(self, stage_id: str) -> bool:
+        """Issue `HEAD /api/plugins/jobs/stages/<stage_id>` returning True (200) or False (404)."""
+        url = f"{self.base_url}/api/plugins/jobs/stages/{_seg(stage_id)}"
+        headers = dict(self.extra_headers)
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = Request(url, headers=headers, method="HEAD")
+        try:
+            opener = self._build_opener(url)
+            with opener.open(req, timeout=self.timeout) as resp:
+                return 200 <= int(resp.status) < 300
+        except HTTPError as exc:
+            if exc.code == 404:
+                return False
+            message = f"Hub returned HTTP {exc.code}"
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+                if isinstance(err, dict) and err.get("error"):
+                    message = str(err["error"])
+            except Exception:
+                pass
+            raise HubClientError(exc.code, message) from exc
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            raise HubClientError(0, f"Hub unreachable: {exc}") from exc
+
+    def slurm_get_stage(self, stage_id: str) -> dict | None:
+        """Fetch stage metadata via `GET /api/plugins/jobs/stages/<stage_id>`, returning None on 404."""
+        try:
+            return self.request("GET", f"/api/plugins/jobs/stages/{_seg(stage_id)}")
+        except HubClientError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def slurm_stage_files(
+        self,
+        files: list[dict],
+        *,
+        label: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> dict:
+        body: dict = {"files": list(files)}
+        if label is not None:
+            body["label"] = str(label)
+        if ttl_seconds is not None:
+            body["ttlSeconds"] = int(ttl_seconds)
+        return self.request(
+            "POST",
+            "/api/plugins/jobs/stage",
+            body=body,
+            timeout=max(self.timeout, 120.0),
+        )
+
+    def slurm_stage_archive(
+        self,
+        archive_bytes_or_path: bytes | Path | str,
+        *,
+        label: str | None = None,
+        sha256: str | None = None,
+        ttl_seconds: int | None = None,
+        check_exists_first: bool = True,
+    ) -> dict:
+        """Upload a `.tar.gz` archive to Hub with optional zero-byte SHA-256 pre-check deduplication."""
+        raw_bytes: bytes | None = None
+        archive_path: Path | None = None
+        if isinstance(archive_bytes_or_path, (bytes, bytearray, memoryview)):
+            raw_bytes = bytes(archive_bytes_or_path)
+            content_length = len(raw_bytes)
+            computed_sha = sha256.strip().lower() if sha256 else hashlib.sha256(raw_bytes).hexdigest()
+        else:
+            archive_path = Path(archive_bytes_or_path).expanduser()
+            content_length = int(archive_path.stat().st_size)
+            if sha256:
+                computed_sha = sha256.strip().lower()
+            else:
+                hasher = hashlib.sha256()
+                with open(archive_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                computed_sha = hasher.hexdigest()
+
+        if check_exists_first:
+            existing = self.slurm_get_stage(computed_sha)
+            if isinstance(existing, dict) and existing.get("exists", True):
+                stage_obj = existing.get("stage") if isinstance(existing.get("stage"), dict) else existing
+                return {"ok": True, **stage_obj, "deduplicated": True}
+
+        url = f"{self.base_url}/api/plugins/jobs/stage"
+        headers = dict(self.extra_headers)
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        headers["Content-Type"] = "application/gzip"
+        headers["Content-Length"] = str(content_length)
+        headers["X-REXP-Stage-Sha256"] = computed_sha
+        if label is not None and str(label).strip():
+            clean_lbl = str(label).replace("\r", "").replace("\n", "").strip()
+            if clean_lbl:
+                headers["X-REXP-Stage-Label"] = clean_lbl if clean_lbl.isascii() else quote(clean_lbl, safe=" -_.~")
+        if ttl_seconds is not None:
+            headers["X-REXP-Stage-TTL"] = str(int(ttl_seconds))
+
+        eff_timeout = max(self.timeout, 300.0)
+        try:
+            opener = self._build_opener(url)
+            if raw_bytes is not None:
+                req = Request(url, data=raw_bytes, headers=headers, method="POST")
+                with opener.open(req, timeout=eff_timeout) as resp:
+                    resp_raw = resp.read()
+                    return json.loads(resp_raw.decode("utf-8")) if resp_raw.strip() else {"ok": True, "status": resp.status}
+            assert archive_path is not None
+            with open(archive_path, "rb") as fh:
+                req = Request(url, data=fh, headers=headers, method="POST")
+                with opener.open(req, timeout=eff_timeout) as resp:
+                    resp_raw = resp.read()
+                    return json.loads(resp_raw.decode("utf-8")) if resp_raw.strip() else {"ok": True, "status": resp.status}
+        except HTTPError as exc:
+            message = f"Hub returned HTTP {exc.code}"
+            try:
+                err = json.loads(exc.read().decode("utf-8"))
+                if isinstance(err, dict) and err.get("error"):
+                    message = str(err["error"])
+            except Exception:
+                pass
+            raise HubClientError(exc.code, message) from exc
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            raise HubClientError(0, f"Hub unreachable: {exc}") from exc
+
+    def slurm_stage_path(
+        self,
+        local_path: str | Path,
+        *,
+        label: str | None = None,
+        excludes: Sequence[str] | None = None,
+        respect_gitignore: bool = True,
+        ttl_seconds: int | None = None,
+    ) -> dict:
+        """Deterministically pack a local file or directory and stage it on Central Hub (0-byte skip on dedup)."""
+        from rexp.hub.job_staging import DEFAULT_STAGE_EXCLUDES, pack_local_path_to_tar_gz
+
+        eff_excludes = tuple(excludes) if excludes is not None else DEFAULT_STAGE_EXCLUDES
+        archive_bytes, _manifest = pack_local_path_to_tar_gz(
+            Path(local_path).expanduser(),
+            excludes=eff_excludes,
+            respect_gitignore=respect_gitignore,
+        )
+        sha = hashlib.sha256(archive_bytes).hexdigest()
+        return self.slurm_stage_archive(
+            archive_bytes,
+            label=label,
+            sha256=sha,
+            ttl_seconds=ttl_seconds,
+            check_exists_first=True,
+        )
+
+    def slurm_list_stages(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/stages")
+
+    def slurm_delete_stage(self, stage_id: str) -> dict:
+        return self.request("DELETE", f"/api/plugins/jobs/stages/{_seg(stage_id)}")
 
     def slurm_interactive(self, spec: dict) -> dict:
         return self.request("POST", "/api/plugins/jobs/interactive", body=spec)

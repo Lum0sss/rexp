@@ -398,11 +398,12 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.assertEqual(st, 202)
             self.assertEqual(raw, b"")
 
-            # Trailing slash `/mcp/` -> 26 tools
+            # Trailing slash `/mcp/` -> 27 tools
             st, _, data, _ = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid, path="/mcp/")
             self.assertEqual(st, 200)
             names = [t["name"] for t in data["result"]["tools"]]
-            self.assertEqual(len(names), 26)
+            self.assertEqual(len(names), 27)
+            self.assertIn("slurm_stage_files", names)
             self.assertIn("slurm_job_logs", names)
             self.assertIn("preemption_status", names)
             self.assertIn("preemption_submit_borrow", names)
@@ -1037,6 +1038,180 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                     tls_srv.shutdown()
                     tls_srv.server_close()
                     t_tls.join(timeout=2.0)
+
+    def test_http_job_staging_json_binary_head_download_submit_and_mcp(self) -> None:
+        """Real end-to-end HTTP + MCP Slurm job staging: JSON & binary upload, HEAD, HMAC download, submit pin & token redaction."""
+        import hashlib
+        from rexp.hub.job_staging import build_deterministic_tar_gz
+        from rexp.hub.plugins.modules.jobs import get_stage_store
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10.0)
+        try:
+            # 1. JSON upload via POST /api/plugins/jobs/stage
+            stage_payload = {
+                "label": "bb-json-stage",
+                "files": [
+                    {"path": "train.py", "content": "print('HELLO_STAGED_HTTP')\n", "mode": "0755"},
+                    {"path": "cfg/run.json", "content": '{"lr": 1e-4}\n'},
+                ],
+            }
+            conn.request(
+                "POST",
+                "/api/plugins/jobs/stage",
+                body=json.dumps(stage_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            r_st = conn.getresponse()
+            st_doc = json.loads(r_st.read())
+            self.assertEqual(r_st.status, 200, st_doc)
+            self.assertTrue(st_doc["ok"])
+            stage_id = st_doc["stageId"]
+            self.assertEqual(len(stage_id), 64)
+            self.assertEqual(st_doc["fileCount"], 2)
+
+            # 2. Binary streaming upload via POST /api/plugins/jobs/stage (application/gzip)
+            tgz_bytes, _ = build_deterministic_tar_gz(
+                [{"path": "eval.py", "content": "print('BIN_STAGE_OK')\n"}]
+            )
+            bin_sha = hashlib.sha256(tgz_bytes).hexdigest()
+            conn.request(
+                "POST",
+                "/api/plugins/jobs/stage",
+                body=tgz_bytes,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "X-REXP-Stage-Label": "bb-bin-stage",
+                    "X-REXP-Stage-Sha256": bin_sha,
+                },
+            )
+            r_bin = conn.getresponse()
+            bin_doc = json.loads(r_bin.read())
+            self.assertEqual(r_bin.status, 200, bin_doc)
+            self.assertEqual(bin_doc["stageId"], bin_sha)
+            self.assertEqual(bin_doc["label"], "bb-bin-stage")
+
+            # 3. HEAD /api/plugins/jobs/stages/:stageId -> 200 with X-REXP-Stage-Sha256; nonexistent -> 404
+            conn.request("HEAD", f"/api/plugins/jobs/stages/{bin_sha}")
+            r_hd = conn.getresponse()
+            self.assertEqual(r_hd.read(), b"")
+            self.assertEqual(r_hd.status, 200)
+            self.assertEqual(r_hd.getheader("X-REXP-Stage-Sha256"), bin_sha)
+
+            conn.request("HEAD", f"/api/plugins/jobs/stages/{'0' * 64}")
+            r_hd_nf = conn.getresponse()
+            r_hd_nf.read()
+            self.assertEqual(r_hd_nf.status, 404)
+
+            # 4. GET /api/plugins/jobs/stages/:stageId/download with scoped HMAC Bearer token (and tampered -> 401!)
+            stage_store = get_stage_store(self.server._hub_kernel)
+            valid_tok = stage_store.issue_download_token(bin_sha, ttl_s=3600)
+            conn.request(
+                "GET",
+                f"/api/plugins/jobs/stages/{bin_sha}/download",
+                headers={"Authorization": f"Bearer {valid_tok}"},
+            )
+            r_dl = conn.getresponse()
+            dl_bytes = r_dl.read()
+            self.assertEqual(r_dl.status, 200)
+            self.assertEqual(r_dl.getheader("X-REXP-Stage-Sha256"), bin_sha)
+            self.assertEqual(dl_bytes, tgz_bytes)
+
+            tampered_tok = valid_tok[:-1] + ("0" if valid_tok[-1] != "0" else "1")
+            conn.request(
+                "GET",
+                f"/api/plugins/jobs/stages/{bin_sha}/download",
+                headers={"Authorization": f"Bearer {tampered_tok}"},
+            )
+            r_bad_tok = conn.getresponse()
+            r_bad_tok.read()
+            self.assertEqual(r_bad_tok.status, 401)
+
+            # 5. Submit job with stageId -> pins stage, redacts REXP_STAGE_TOKEN from details & events!
+            conn.request(
+                "POST",
+                "/api/plugins/jobs/submit",
+                body=json.dumps(
+                    {
+                        "name": "staged-http-job",
+                        "command": "python eval.py",
+                        "stageId": bin_sha,
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            r_sub = conn.getresponse()
+            sub_doc = json.loads(r_sub.read())
+            self.assertEqual(r_sub.status, 200, sub_doc)
+            self.assertEqual(sub_doc["details"]["stageId"], bin_sha)
+            sub_jid = sub_doc["jobId"]
+            self.assertIn(sub_jid, stage_store.list_pinned_jobs(bin_sha))
+            # Verify REXP_STAGE_TOKEN value NEVER leaks into details/argv/events
+            self.assertNotIn("extraEnv", sub_doc["details"]["spec"])
+            self.assertIn("REXP_STAGE_TOKEN", sub_doc["details"]["spec"]["extraEnvKeys"])
+            self.assertNotIn(f"{bin_sha}.", json.dumps(sub_doc))
+            self.assertNotIn(valid_tok.rsplit(".", 1)[1], json.dumps(sub_doc))
+            for ev in self.server._hub_kernel.store.recent_events(limit=20):
+                ev_json = json.dumps(ev)
+                self.assertNotIn("extraEnv", ev.get("meta", {}).get("spec", {}))
+                self.assertNotIn(f"{bin_sha}.", ev_json)
+
+            # 6. MCP slurm_stage_files + slurm_submit_job(inlineFiles=...)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 41,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_stage_files",
+                            "arguments": {
+                                "label": "mcp-stage",
+                                "files": [{"path": "mcp_run.py", "content": "print('MCP_OK')\n"}],
+                            },
+                        },
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            r_ms = conn.getresponse()
+            ms_doc = json.loads(r_ms.read())
+            self.assertEqual(r_ms.status, 200, ms_doc)
+            self.assertFalse(ms_doc["result"]["isError"], ms_doc)
+            ms_payload = json.loads(ms_doc["result"]["content"][0]["text"])
+            self.assertTrue(ms_payload["ok"])
+            self.assertEqual(len(ms_payload["stageId"]), 64)
+
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 42,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {
+                                "name": "mcp-inline-job",
+                                "command": "python inline.py",
+                                "inlineFiles": [{"path": "inline.py", "content": "print('INLINE_OK')\n"}],
+                            },
+                        },
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            r_mi = conn.getresponse()
+            mi_doc = json.loads(r_mi.read())
+            self.assertEqual(r_mi.status, 200, mi_doc)
+            self.assertFalse(mi_doc["result"]["isError"], mi_doc)
+            mi_payload = json.loads(mi_doc["result"]["content"][0]["text"])
+            self.assertTrue(mi_payload["ok"])
+            self.assertEqual(len(mi_payload["details"]["stageId"]), 64)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

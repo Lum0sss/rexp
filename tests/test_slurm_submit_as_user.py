@@ -1253,6 +1253,72 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(st_rep_adm, 200, b_rep_adm)
 
+        # 2g. Linux CI `/tmp` Hub-dir defense-in-depth regression:
+        #     EVEN when sched.log_dir == "/tmp" AND Hub dir + plugins.yaml live under `/tmp`,
+        #     targeting plugins.yaml or hub.db as outputPath MUST STILL return 400 FORBIDDEN_LOG_PATH!
+        orig_log_dir = slurm.log_dir
+        orig_cfg_path = self.kernel.registry.config_path
+        orig_hub_db_path = self.hub_store.db_path
+        try:
+            slurm.log_dir = "/tmp"
+            self.kernel.registry.config_path = Path("/tmp/rexp-ci-hub-sim/plugins.yaml")
+            self.hub_store.db_path = Path("/tmp/rexp-ci-hub-sim/hub/hub.db")
+            for tmp_hub_target in (
+                "/tmp/rexp-ci-hub-sim/plugins.yaml",
+                "/tmp/rexp-ci-hub-sim/hub/hub.db",
+                "/tmp/rexp-ci-hub-sim/hub/job-stages/stages.db",
+            ):
+                st_tmp_hub, b_tmp_hub = self._call(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    "alice",
+                    {
+                        "name": "tmp-hub-escape",
+                        "command": "echo hi",
+                        "workdir": "/home",
+                        "outputPath": tmp_hub_target,
+                    },
+                )
+                self.assertEqual(st_tmp_hub, 400, f"target={tmp_hub_target} -> {st_tmp_hub} {b_tmp_hub}")
+                self.assertEqual(b_tmp_hub["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+        finally:
+            slurm.log_dir = orig_log_dir
+            self.kernel.registry.config_path = orig_cfg_path
+            self.hub_store.db_path = orig_hub_db_path
+
+        # 2h. SubmitJobSpec staging validation (mutually exclusive stageId/inlineFiles, forbidden on interactive)
+        fake_sha = "a" * 64
+        with self.assertRaises(ValueError):
+            SubmitJobSpec.from_dict(
+                {
+                    "name": "both-stage",
+                    "command": "python run.py",
+                    "stageId": fake_sha,
+                    "inlineFiles": [{"path": "run.py", "content": "print(1)"}],
+                }
+            )
+        with self.assertRaises(ValueError):
+            SubmitJobSpec.from_dict(
+                {
+                    "name": "inter-stage",
+                    "jobKind": "interactive",
+                    "inlineFiles": [{"path": "run.py", "content": "print(1)"}],
+                }
+            )
+        spec_ok = SubmitJobSpec.from_dict(
+            {
+                "name": "inline-ok",
+                "command": "python run.py",
+                "stageTargetDir": "/tmp/rexp-stage-test",
+                "inlineFiles": [{"path": "run.py", "content": "print('SECRET_SHOULD_NOT_APPEAR')"}],
+            }
+        )
+        d_spec = spec_ok.to_dict()
+        self.assertEqual(d_spec["inlineFileCount"], 1)
+        self.assertEqual(d_spec["stageTargetDir"], "/tmp/rexp-stage-test")
+        self.assertNotIn("inlineFiles", d_spec)
+        self.assertNotIn("SECRET_SHOULD_NOT_APPEAR", json.dumps(d_spec))
+
 
 if __name__ == "__main__":
     unittest.main()

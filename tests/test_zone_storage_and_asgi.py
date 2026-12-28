@@ -361,7 +361,8 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (26)", md)
+        self.assertIn("Available MCP Tools (27)", md)
+        self.assertIn("slurm_stage_files", md)
         self.assertNotIn("水位", md)
         self.assertNotIn("watermark", md.lower())
         self.assertEqual(len(sk["capabilitiesSummary"]["zoneStorage"]), 3)
@@ -1306,7 +1307,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 26 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 27 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -1316,7 +1317,8 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 26, sorted(names))
+            self.assertEqual(len(tools), 27, sorted(names))
+            self.assertIn("slurm_stage_files", names)
             self.assertIn("zone_storage_info", names)
             self.assertIn("zone_storage_update", names)
             self.assertIn("zone_storage_reset", names)
@@ -2134,15 +2136,15 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             finally:
                 app.state.hub_kernel.plugin_host.set_enabled("modules", "ai-mcp", True)
 
-            # 6. Triple-transport parity (Round-2):
-            #    (a) Shared stdlib MCP metadata helpers match all 26 MCP_TOOL_SPECS entries
+            # 6. Triple-transport parity (Round-2 + Milestone 3 27-tool parity):
+            #    (a) Shared stdlib MCP metadata helpers match all 27 MCP_TOOL_SPECS entries
             from rexp.hub.plugins.modules.ai_mcp import (
                 MCP_TOOL_SPECS,
                 get_mcp_tool_annotations_dict,
                 get_mcp_tool_description,
             )
 
-            self.assertEqual(len(MCP_TOOL_SPECS), 26)
+            self.assertEqual(len(MCP_TOOL_SPECS), 27)
             for spec in MCP_TOOL_SPECS:
                 tname = spec["name"]
                 self.assertEqual(get_mcp_tool_description(tname), spec["description"])
@@ -2204,6 +2206,164 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 http_srv.shutdown()
                 http_srv.server_close()
                 http_thread.join(timeout=3.0)
+
+            # 7. Milestone 3 Part 3A: ASGI Slurm Job File Staging (JSON + binary streaming, HEAD, dual-auth download, submit + FastMCP)
+            import hashlib
+            from rexp.hub.job_staging import build_deterministic_tar_gz
+            from rexp.hub.plugins.modules.jobs import get_stage_store
+
+            alice_writer = [
+                ("X-Rexp-Proxy-Secret", proxy_secret),
+                ("X-Auth-Request-User", "alice_w"),
+                ("X-Auth-Request-Groups", "writers"),
+            ]
+            bob_writer = [
+                ("X-Rexp-Proxy-Secret", proxy_secret),
+                ("X-Auth-Request-User", "bob_w"),
+                ("X-Auth-Request-Groups", "writers"),
+            ]
+            viewer_hdrs = [
+                ("X-Rexp-Proxy-Secret", proxy_secret),
+                ("X-Auth-Request-User", "view_u"),
+                ("X-Auth-Request-Groups", "viewers"),
+            ]
+
+            # 7a. Binary streaming upload by viewer -> 403 BEFORE disk write
+            tgz_data, _ = build_deterministic_tar_gz(
+                [{"path": "train.py", "content": "print('ASGI_STAGE_OK')\n"}]
+            )
+            tgz_sha = hashlib.sha256(tgz_data).hexdigest()
+            st_v_bin, _, _ = _raw_http_send(
+                srv.port,
+                "POST",
+                "/api/plugins/jobs/stage",
+                viewer_hdrs + [("Content-Type", "application/gzip")],
+                tgz_data,
+            )
+            self.assertEqual(st_v_bin, 403)
+
+            # 7b. Binary streaming upload by alice_w -> 200 with SHA-256 stageId
+            st_a_bin, _, raw_a_bin = _raw_http_send(
+                srv.port,
+                "POST",
+                "/api/plugins/jobs/stage",
+                alice_writer
+                + [
+                    ("Content-Type", "application/gzip"),
+                    ("X-REXP-Stage-Label", "asgi-bin"),
+                    ("X-REXP-Stage-Sha256", tgz_sha),
+                ],
+                tgz_data,
+            )
+            self.assertEqual(st_a_bin, 200, raw_a_bin)
+            self.assertEqual(json.loads(raw_a_bin)["stageId"], tgz_sha)
+
+            # 7c. HEAD /api/plugins/jobs/stages/:stageId -> owner 200, bob_w 403, missing 404
+            st_hd_ok, hd_hdrs, hd_body = _raw_http_send(
+                srv.port, "HEAD", f"/api/plugins/jobs/stages/{tgz_sha}", alice_writer
+            )
+            self.assertEqual(st_hd_ok, 200)
+            self.assertEqual(hd_body, b"")
+            self.assertEqual(hd_hdrs.get("x-rexp-stage-sha256"), tgz_sha)
+
+            st_hd_bob, _, _ = _raw_http_send(
+                srv.port, "HEAD", f"/api/plugins/jobs/stages/{tgz_sha}", bob_writer
+            )
+            self.assertEqual(st_hd_bob, 403)
+
+            st_hd_nf, _, _ = _raw_http_send(
+                srv.port, "HEAD", f"/api/plugins/jobs/stages/{'f' * 64}", alice_writer
+            )
+            self.assertEqual(st_hd_nf, 404)
+
+            # 7d. Dual-auth GET /download: scoped HMAC Bearer token bypasses ForwardAuth; tampered token -> 401; bob_w -> 403!
+            stage_store = get_stage_store(app.state.hub_kernel)
+            hmac_tok = stage_store.issue_download_token(tgz_sha, ttl_s=3600)
+            st_dl_tok, dl_hdrs, dl_body = _raw_http_send(
+                srv.port,
+                "GET",
+                f"/api/plugins/jobs/stages/{tgz_sha}/download",
+                [("Authorization", f"Bearer {hmac_tok}")],
+            )
+            self.assertEqual(st_dl_tok, 200)
+            self.assertEqual(dl_hdrs.get("x-rexp-stage-sha256"), tgz_sha)
+            self.assertEqual(dl_body, tgz_data)
+
+            bad_hmac = hmac_tok[:-1] + ("0" if hmac_tok[-1] != "0" else "1")
+            st_dl_bad, _, _ = _raw_http_send(
+                srv.port,
+                "GET",
+                f"/api/plugins/jobs/stages/{tgz_sha}/download",
+                [("Authorization", f"Bearer {bad_hmac}")],
+            )
+            self.assertEqual(st_dl_bad, 401)
+
+            st_dl_bob, _, _ = _raw_http_send(
+                srv.port,
+                "GET",
+                f"/api/plugins/jobs/stages/{tgz_sha}/download",
+                bob_writer,
+            )
+            self.assertEqual(st_dl_bob, 403)
+
+            # 7e. FastMCP slurm_stage_files + slurm_submit_job(inline_files=...) over real ASGI `/mcp`!
+            mcp_alice = alice_writer + [
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ]
+            st_fm_stage, _, raw_fm_stage = _raw_http_send(
+                srv.port,
+                "POST",
+                "/mcp",
+                mcp_alice,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 71,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_stage_files",
+                            "arguments": {
+                                "label": "fastmcp-stage",
+                                "files": [{"path": "run.py", "content": "print('FASTMCP_STAGE')\n"}],
+                            },
+                        },
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_fm_stage, 200, raw_fm_stage)
+            fm_stage_doc = json.loads(raw_fm_stage)
+            self.assertFalse(fm_stage_doc["result"]["isError"], fm_stage_doc)
+            fm_stage_payload = json.loads(fm_stage_doc["result"]["content"][0]["text"])
+            self.assertEqual(len(fm_stage_payload["stageId"]), 64)
+
+            st_fm_sub, _, raw_fm_sub = _raw_http_send(
+                srv.port,
+                "POST",
+                "/mcp",
+                mcp_alice,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 72,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {
+                                "name": "fastmcp-inline-job",
+                                "command": "python run.py",
+                                "inline_files": [{"path": "run.py", "content": "print('FASTMCP_INLINE')\n"}],
+                            },
+                        },
+                    }
+                ).encode("utf-8"),
+            )
+            self.assertEqual(st_fm_sub, 200, raw_fm_sub)
+            fm_sub_doc = json.loads(raw_fm_sub)
+            self.assertFalse(fm_sub_doc["result"]["isError"], fm_sub_doc)
+            fm_sub_payload = json.loads(fm_sub_doc["result"]["content"][0]["text"])
+            self.assertEqual(len(fm_sub_payload["details"]["stageId"]), 64)
+            self.assertIn(fm_sub_payload["jobId"], stage_store.list_pinned_jobs(fm_sub_payload["details"]["stageId"]))
         finally:
             srv.stop()
 

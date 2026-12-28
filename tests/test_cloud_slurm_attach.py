@@ -710,11 +710,11 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
                 audits_after = hub_store.list_audit(limit=10)
                 self.assertTrue(any(a["action"] == "cloud.slurm.detach" and a["target_node"] == "cloud-autodl-demo" for a in audits_after))
 
-                # 6. MCP tool inventory (26 tools: 13 read, 7 write, 6 admin) + annotations + RBAC + confirm guard
-                self.assertEqual(len(MCP_TOOL_SPECS), 26)
+                # 6. MCP tool inventory (27 tools: 13 read, 8 write, 6 admin) + annotations + RBAC + confirm guard
+                self.assertEqual(len(MCP_TOOL_SPECS), 27)
                 by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
                 self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 13)
-                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 7)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 8)
                 self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "admin"), 6)
 
                 self.assertEqual(by_name["cloud_slurm_attach"]["requiredRole"], "admin")
@@ -776,11 +776,11 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
                 self.assertFalse(r_det["isError"])
                 self.assertTrue(json.loads(r_det["content"][0]["text"])["ok"])
 
-                # Dynamic SKILL.md and /api/ai/config reflect 26 tools including cloud_slurm_*
+                # Dynamic SKILL.md and /api/ai/config reflect 27 tools including cloud_slurm_*
                 _, ai_cfg = router.dispatch("GET", "/api/ai/config", user=admin)
-                self.assertEqual(ai_cfg["toolsCount"], 26)
+                self.assertEqual(ai_cfg["toolsCount"], 27)
                 _, sk = router.dispatch("GET", "/api/ai/skill", query={"format": "json"}, user=admin)
-                self.assertIn("Available MCP Tools (26)", sk["markdown"])
+                self.assertIn("Available MCP Tools (27)", sk["markdown"])
                 self.assertIn("cloud_slurm_attach", sk["markdown"])
                 self.assertIn("cloud_slurm_detach", sk["markdown"])
             finally:
@@ -807,7 +807,7 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
             )
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
-            self.assertEqual(len(tools), 26)
+            self.assertEqual(len(tools), 27)
             by_name = {t["name"]: t for t in tools}
             self.assertIn("cloud_slurm_attach", by_name)
             self.assertIn("cloud_slurm_detach", by_name)
@@ -3049,6 +3049,224 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 self.assertIn("ProxyJump jump-box", ssh_cfg.read_text(encoding="utf-8"))
             finally:
                 mgr.stop()
+
+    def test_grant_container_root_and_hub_stage_reverse_tunnel(self) -> None:
+        from rexp.hub.kernel.registry import DEFAULT_PLUGIN_MANIFEST
+        from rexp.hub.slurm_cloud import (
+            DEFAULT_HUB_STAGE_FORWARD_PORT,
+            build_container_bootstrap_script,
+        )
+
+        # 1. Registry defaults match Milestone 3 Part 2 contract
+        sc_defaults = DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["cloud"]["slurmCloud"]
+        self.assertIs(sc_defaults["grantContainerRoot"], True)
+        self.assertEqual(sc_defaults["hubStageForwardPort"], 16800)
+        self.assertEqual(sc_defaults["hubLocalHost"], "127.0.0.1")
+        self.assertEqual(sc_defaults["hubLocalPort"], 0)
+        self.assertEqual(DEFAULT_HUB_STAGE_FORWARD_PORT, 16800)
+        self.assertIs(build_container_bootstrap_script, render_remote_bootstrap_script)
+
+        # 2. grant_container_root=True (default): sudoers, usermod, chmod /root & autodl-tmp, symlinks
+        topo = parse_slurmd_c_topology(
+            "NodeName=x CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000"
+        )
+        cg = render_container_cgroup_conf()
+        sc = render_container_slurm_conf(
+            node_name="cloud-autodl-root",
+            controller_host="hub-ctrl",
+            topology=topo,
+            gpu_type="rtx4090",
+            gpu_count=1,
+        )
+        gc = render_container_gres_conf("cloud-autodl-root", "rtx4090", 1)
+
+        script_root = build_container_bootstrap_script(
+            node_name="cloud-autodl-root",
+            container_cgroup_conf=cg,
+            container_slurm_conf=sc,
+            container_gres_conf=gc,
+            sync_users=[("alice", 2101), ("root", 0), ("slurm", 999), ("bob", 2102)],
+        )
+        self.assertIn('usermod -aG "$g" alice', script_root)
+        self.assertIn('usermod -aG "$g" bob', script_root)
+        self.assertNotIn('usermod -aG "$g" root', script_root)
+        self.assertNotIn('usermod -aG "$g" slurm', script_root)
+        self.assertIn("chmod 0755 /root 2>/dev/null || true", script_root)
+        self.assertIn("chmod 1777 /root/autodl-tmp 2>/dev/null || true", script_root)
+        self.assertIn('ln -sfn /root/autodl-tmp "/home/alice/autodl-tmp"', script_root)
+        self.assertIn('ln -sfn /root/autodl-fs "/home/alice/autodl-fs"', script_root)
+        self.assertIn("apt-get install -y -qq --no-install-recommends sudo", script_root)
+        self.assertIn("chmod 0440 /etc/sudoers.d/.rexp-cloud-users.tmp", script_root)
+        self.assertIn("visudo -cf /etc/sudoers.d/.rexp-cloud-users.tmp", script_root)
+        self.assertIn("mv -f /etc/sudoers.d/.rexp-cloud-users.tmp /etc/sudoers.d/rexp-cloud-users", script_root)
+
+        m_sudo = re.search(
+            r"printf '%s' '?([A-Za-z0-9+/=]+)'? \| base64 -d > /etc/sudoers\.d/\.rexp-cloud-users\.tmp",
+            script_root,
+        )
+        self.assertIsNotNone(m_sudo)
+        assert m_sudo is not None
+        decoded_sudoers = base64.b64decode(m_sudo.group(1)).decode("utf-8")
+        self.assertEqual(
+            decoded_sudoers,
+            "alice ALL=(ALL:ALL) NOPASSWD: ALL\nbob ALL=(ALL:ALL) NOPASSWD: ALL\n",
+        )
+
+        # 3. grant_container_root=False emits NONE of the root/sudo/chmod/symlink directives
+        script_no_root = build_container_bootstrap_script(
+            node_name="cloud-autodl-root",
+            container_cgroup_conf=cg,
+            container_slurm_conf=sc,
+            container_gres_conf=gc,
+            sync_users=[("alice", 2101), ("bob", 2102)],
+            grant_container_root=False,
+        )
+        self.assertIn("useradd -m -u 2101 -s /bin/bash alice", script_no_root)
+        for forbidden in (
+            "usermod -aG",
+            "chmod 0755 /root",
+            "chmod 1777 /root/autodl-tmp",
+            "/etc/sudoers.d/rexp-cloud-users",
+            "--no-install-recommends sudo",
+            "/home/alice/autodl-tmp",
+            "/home/alice/autodl-fs",
+        ):
+            self.assertNotIn(forbidden, script_no_root, f"grant_container_root=False must not emit {forbidden!r}")
+
+        # 4. build_ssh_tunnel_argv reverse tunnel for Hub job staging
+        argv_stage = build_ssh_tunnel_argv(
+            ssh_config_path="/tmp/config.hub",
+            controller_ip="198.51.100.10",
+            local_port=16818,
+            node_name="cloud-autodl-stage",
+            hub_stage_forward_port=16800,
+            hub_local_host="127.0.0.1",
+            hub_local_port=8765,
+        )
+        self.assertEqual(argv_stage[-3:], ["-R", "127.0.0.1:16800:127.0.0.1:8765", "cloud-autodl-stage"])
+
+        argv_no_stage = build_ssh_tunnel_argv(
+            ssh_config_path="/tmp/config.hub",
+            controller_ip="198.51.100.10",
+            local_port=16818,
+            node_name="cloud-autodl-stage",
+            hub_stage_forward_port=16800,
+            hub_local_host="127.0.0.1",
+            hub_local_port=0,
+        )
+        self.assertNotIn("127.0.0.1:16800:127.0.0.1:0", argv_no_stage)
+        self.assertEqual(argv_no_stage.count("-R"), 1)
+        self.assertEqual(argv_no_stage[-1], "cloud-autodl-stage")
+
+        with self.assertRaises(ValueError):
+            build_ssh_tunnel_argv(
+                ssh_config_path="/tmp/config.hub",
+                controller_ip="198.51.100.10",
+                local_port=16818,
+                node_name="cloud-autodl-stage",
+                slurmctld_port=6817,
+                hub_stage_forward_port=6817,
+                hub_local_port=8765,
+            )
+
+        # 5. CloudSlurmManager.from_config wires grantContainerRoot + hubStageForwardPort/Host/Port
+        #    through effective_hub_stage_forward_port(), attach(), and recover_tunnels()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            slurm_conf = tmp_path / "slurm.conf"
+            gres_conf = tmp_path / "gres.conf"
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_conf.write_text("ClusterName=rexp-lab\n", encoding="utf-8")
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg.write_text("", encoding="utf-8")
+            slurm_key.write_bytes(b"real-slurm-key-bytes")
+
+            captured_boots: list[str] = []
+            captured_tunnels: list[list[str]] = []
+
+            def _runner(argv, *, input_text=None, timeout_s=30.0):
+                cmd = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in cmd:
+                    return CommandResult(returncode=0, stdout="INSTALLED\n", stderr="")
+                if "/usr/sbin/slurmd -C" in cmd:
+                    return CommandResult(
+                        returncode=0,
+                        stdout="NodeName=autodl-c CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000\n",
+                        stderr="",
+                    )
+                if argv[-2:] == ["sh", "-s"]:
+                    captured_boots.append(str(input_text or ""))
+                    return CommandResult(returncode=0, stdout="54321\n", stderr="")
+                return CommandResult(returncode=0, stdout="", stderr="")
+
+            def _start_tunnel(argv):
+                captured_tunnels.append(list(argv))
+                return _FakeTunnelHandle(list(argv), pid=54321)
+
+            mgr = CloudSlurmManager.from_config(
+                {
+                    "enabled": True,
+                    "controllerHost": "hub-ctrl",
+                    "controllerIp": "198.51.100.10",
+                    "sshConfigPath": str(ssh_cfg),
+                    "slurmConfPath": str(slurm_conf),
+                    "gresConfPath": str(gres_conf),
+                    "slurmKeyPath": str(slurm_key),
+                    "syncUsers": [{"username": "alice", "uid": 2101}],
+                    "grantContainerRoot": False,
+                    "hubStageForwardPort": 16800,
+                    "hubLocalHost": "127.0.0.1",
+                    "hubLocalPort": 8765,
+                    "useSudo": False,
+                },
+                db_path=tmp_path / "cloud_m3.db",
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=_start_tunnel,
+            )
+            try:
+                self.assertIs(mgr.grant_container_root, False)
+                self.assertEqual(mgr.hub_stage_forward_port, 16800)
+                self.assertEqual(mgr.hub_local_host, "127.0.0.1")
+                self.assertEqual(mgr.hub_local_port, 8765)
+                self.assertEqual(mgr.effective_hub_stage_forward_port(), 16800)
+
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-m3-stage",
+                    ssh_host="stage.example.invalid",
+                    ssh_port=28123,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(captured_boots), 1)
+                self.assertNotIn("/etc/sudoers.d/rexp-cloud-users", captured_boots[0])
+                self.assertIn("127.0.0.1:16800:127.0.0.1:8765", res["tunnelArgv"])
+                self.assertIn("127.0.0.1:16800:127.0.0.1:8765", captured_tunnels[0])
+
+                # Simulate Hub restart: recover_tunnels() ALSO carries the Hub staging reverse tunnel!
+                mgr._tunnels.clear()
+                rec = mgr.recover_tunnels()
+                self.assertEqual(len(rec), 1)
+                self.assertTrue(rec[0]["ok"])
+                self.assertEqual(len(captured_tunnels), 2)
+                self.assertIn("127.0.0.1:16800:127.0.0.1:8765", captured_tunnels[1])
+            finally:
+                mgr.stop()
+
+            # Default config (hubLocalPort=0) disables staging forward cleanly
+            mgr_def = CloudSlurmManager.from_config({"enabled": True}, db_path=":memory:")
+            try:
+                self.assertIs(mgr_def.grant_container_root, True)
+                self.assertEqual(mgr_def.hub_stage_forward_port, 16800)
+                self.assertEqual(mgr_def.hub_local_host, "127.0.0.1")
+                self.assertEqual(mgr_def.hub_local_port, 0)
+                self.assertEqual(mgr_def.effective_hub_stage_forward_port(), 0)
+            finally:
+                mgr_def.stop()
 
 
 if __name__ == "__main__":

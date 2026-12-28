@@ -131,6 +131,11 @@ class HubKernel:
         self.sse_hub = sse_hub
         self.router = router
         self.started_at = time.monotonic()
+        self.runtime_scheme: str | None = None
+        self.runtime_host: str | None = None
+        self.runtime_port: int | None = None
+        self.runtime_base_url: str | None = None
+        self.runtime_insecure_tls: bool = False
         self.drain_guard_interval_s = max(0.0, float(drain_guard_interval_s))
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
@@ -200,6 +205,29 @@ class HubKernel:
     @property
     def hub_store(self) -> HubStore:
         return self.plugin_host.get_hub_store()
+
+    def set_runtime_bind(
+        self,
+        *,
+        scheme: str,
+        host: str,
+        port: int,
+        insecure_tls: bool = False,
+    ) -> None:
+        """Record the Hub server's bound scheme/host/port so modules (e.g. job staging) know loopback reachability."""
+        clean_scheme = "https" if str(scheme or "").strip().lower() == "https" else "http"
+        clean_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
+        clean_port = int(port) if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 else None
+        self.runtime_scheme = clean_scheme
+        self.runtime_host = clean_host
+        self.runtime_port = clean_port
+        self.runtime_insecure_tls = bool(insecure_tls)
+        self.runtime_base_url = f"{clean_scheme}://127.0.0.1:{clean_port}" if clean_port else None
+        self.plugin_host.runtime_scheme = clean_scheme  # type: ignore[attr-defined]
+        self.plugin_host.runtime_host = clean_host  # type: ignore[attr-defined]
+        self.plugin_host.runtime_port = clean_port  # type: ignore[attr-defined]
+        self.plugin_host.runtime_base_url = self.runtime_base_url  # type: ignore[attr-defined]
+        self.plugin_host.runtime_insecure_tls = bool(insecure_tls)  # type: ignore[attr-defined]
 
     def healthz(self) -> dict[str, Any]:
         return {

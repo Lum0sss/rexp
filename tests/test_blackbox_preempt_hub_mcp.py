@@ -649,8 +649,8 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 t.join(timeout=3.0)
                 daemon.stop()
 
-    def test_stdio_hub_mcp_26_tool_parity_and_hub_client_unified_roundtrip(self) -> None:
-        """P1 regression: stdio build_hub_mcp() achieves exact 26-tool 1:1 parity with HTTP /mcp & asgi.py, and HubClient covers all unified endpoints."""
+    def test_stdio_hub_mcp_27_tool_parity_and_hub_client_unified_roundtrip(self) -> None:
+        """P1 regression: stdio build_hub_mcp() achieves exact 27-tool 1:1 parity with HTTP /mcp & asgi.py, and HubClient covers all unified endpoints."""
         import asyncio
         from contextvars import ContextVar
         from rexp.hub.asgi import build_kernel_fastmcp
@@ -672,10 +672,10 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                expected_26 = {spec["name"] for spec in MCP_TOOL_SPECS}
-                self.assertEqual(len(expected_26), 26)
+                expected_27 = {spec["name"] for spec in MCP_TOOL_SPECS}
+                self.assertEqual(len(expected_27), 27)
 
-                # 1. Exact 26-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
+                # 1. Exact 27-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
                 #    including tool names, descriptions, and ToolAnnotations (readOnlyHint/destructiveHint/idempotentHint/openWorldHint)!
                 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -683,7 +683,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 stdio_tools = asyncio.run(stdio_unified.list_tools())
                 stdio_by_name = {tool.name: tool for tool in stdio_tools}
                 stdio_names = set(stdio_by_name.keys())
-                self.assertEqual(stdio_names, expected_26)
+                self.assertEqual(stdio_names, expected_27)
 
                 specs_by_name = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
                 for tname, spec in specs_by_name.items():
@@ -707,8 +707,8 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
 
                 stdio_all = build_hub_mcp(base_url=base_url, include_legacy=True)
                 all_names = {tool.name for tool in asyncio.run(stdio_all.list_tools())}
-                self.assertTrue(expected_26.issubset(all_names))
-                self.assertGreater(len(all_names), 26)
+                self.assertTrue(expected_27.issubset(all_names))
+                self.assertGreater(len(all_names), 27)
 
                 def _call_stdio(tool_name: str, args: dict) -> dict:
                     res = asyncio.run(stdio_unified.call_tool(tool_name, args))
@@ -720,6 +720,26 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 # Verify slurm_submit_job accepts command=None for interactive jobs (matching HTTP/ASGI)
                 inter_res = _call_stdio("slurm_submit_job", {"name": "stdio-inter", "job_kind": "interactive"})
                 self.assertTrue(inter_res.get("ok") or inter_res.get("jobId"))
+
+                # Verify 27th tool slurm_stage_files + slurm_submit_job with stage_id round-trip via stdio MCP
+                staged_res = _call_stdio(
+                    "slurm_stage_files",
+                    {
+                        "files": [{"path": "train.py", "content": "print('mcp-staged')\n"}],
+                        "label": "stdio-stage-test",
+                    },
+                )
+                self.assertTrue(staged_res.get("ok"))
+                self.assertTrue(staged_res.get("stageId"))
+                staged_sub = _call_stdio(
+                    "slurm_submit_job",
+                    {
+                        "name": "stdio-staged-job",
+                        "command": "python train.py",
+                        "stage_id": staged_res["stageId"],
+                    },
+                )
+                self.assertTrue(staged_sub.get("ok") or staged_sub.get("jobId"))
 
                 # 2. Preemption round-trip via HubClient & stdio MCP (testing StrictBool confirm via real call_tool()!)
                 cli = HubClient(base_url=base_url, token="")

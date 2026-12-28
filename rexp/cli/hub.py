@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Optional
 import typer
 
 hub_app = typer.Typer(help="Unified Central Hub control plane (Web UI, REST/SSE API, MCP, and CLI).", no_args_is_help=True)
+slurm_app = typer.Typer(help="Submit and stage files for Slurm jobs via Central Hub.", no_args_is_help=True)
+hub_app.add_typer(slurm_app, name="slurm")
 
 
 def _hub_dir(directory: str | None) -> str:
@@ -578,3 +581,136 @@ def hub_mcp_cmd(
     from rexp.hub.mcp import run_hub_mcp
 
     run_hub_mcp(base_url=url, verify_tls=False if insecure_tls else None)
+
+
+@slurm_app.command("stage")
+def slurm_stage_cmd(
+    path: str = typer.Argument(..., help="Local directory or file to pack and stage on Central Hub."),
+    label: Optional[str] = typer.Option(None, "--label", help="Optional human-readable stage label."),
+    ttl: Optional[int] = typer.Option(None, "--ttl", help="Stage retention TTL in seconds."),
+    exclude: Optional[list[str]] = typer.Option(None, "--exclude", help="Additional glob pattern(s) to exclude (repeatable)."),
+    no_gitignore: bool = typer.Option(False, "--no-gitignore", help="Disable root .gitignore filtering."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Pack a local directory or file deterministically and stage it on Central Hub (0-byte skip on dedup)."""
+    from rexp.hub.client import HubClient, HubClientError
+    from rexp.hub.job_staging import DEFAULT_STAGE_EXCLUDES, JobStageError
+
+    eff_excludes = tuple(DEFAULT_STAGE_EXCLUDES) + tuple(exclude or ())
+    try:
+        res = HubClient(base_url=hub_url).slurm_stage_path(
+            path,
+            label=label,
+            excludes=eff_excludes,
+            respect_gitignore=not no_gitignore,
+            ttl_seconds=ttl,
+        )
+    except (HubClientError, JobStageError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(f"stageId:      {res.get('stageId', '')}")
+    typer.echo(f"sha256:       {res.get('sha256', '')}")
+    typer.echo(f"fileCount:    {res.get('fileCount', 0)}")
+    typer.echo(f"sizeBytes:    {res.get('sizeBytes', 0)}")
+    typer.echo(f"deduplicated: {bool(res.get('deduplicated', False))}")
+    if res.get("label"):
+        typer.echo(f"label:        {res.get('label')}")
+
+
+@slurm_app.command("stages")
+def slurm_stages_cmd(
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """List active staged bundles stored on Central Hub."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    try:
+        res = HubClient(base_url=hub_url).slurm_list_stages()
+    except (HubClientError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    stages = res.get("stages") or []
+    if not stages:
+        typer.echo("No active staged bundles.")
+        return
+    for st in stages:
+        sid = str(st.get("stageId") or "")
+        files_n = int(st.get("fileCount") or 0)
+        size_b = int(st.get("sizeBytes") or 0)
+        lbl = str(st.get("label") or "-")
+        typer.echo(f"{sid[:12]}  files={files_n}  bytes={size_b}  label={lbl}  id={sid}")
+
+
+@slurm_app.command("submit")
+def slurm_submit_cmd(
+    name: str = typer.Option(..., "--name", help="Slurm job name."),
+    command: Optional[str] = typer.Option(None, "--command", help="Command to execute inside the Slurm job."),
+    partition: Optional[str] = typer.Option(None, "--partition", help="Target Slurm partition."),
+    nodelist: Optional[str] = typer.Option(None, "--nodelist", help="Comma-separated target Slurm node names."),
+    gpu_type: Optional[str] = typer.Option(None, "--gpu-type", help="Requested GPU model/type (e.g. a100, v100)."),
+    gpu_count: int = typer.Option(0, "--gpu-count", help="Number of GPUs to request."),
+    cpus: int = typer.Option(2, "--cpus", help="Number of CPUs per task."),
+    mem_mb: int = typer.Option(4096, "--mem-mb", help="Memory allocation in MiB."),
+    time_limit: Optional[str] = typer.Option(None, "--time-limit", help="Slurm wall-time limit (e.g. 04:00:00)."),
+    workdir: Optional[str] = typer.Option(None, "--workdir", help="Working directory on compute node."),
+    stage_id: Optional[str] = typer.Option(None, "--stage-id", help="Pre-staged content-addressed SHA-256 stageId."),
+    stage_dir: Optional[str] = typer.Option(None, "--stage-dir", help="Local directory or file to stage before submitting."),
+    stage_target_dir: Optional[str] = typer.Option(None, "--stage-target-dir", help="Optional extraction directory on compute node."),
+    no_gitignore: bool = typer.Option(False, "--no-gitignore", help="Disable root .gitignore filtering when using --stage-dir."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Submit a Slurm job to Central Hub, optionally staging a local directory or referencing a stageId."""
+    from rexp.hub.client import HubClient, HubClientError
+    from rexp.hub.job_staging import JobStageError
+
+    if stage_id and stage_dir:
+        raise typer.BadParameter("Specify either --stage-id or --stage-dir, not both.")
+
+    node_list = [n.strip() for n in nodelist.split(",") if n.strip()] if nodelist else None
+    try:
+        client = HubClient(base_url=hub_url)
+        resolved_stage_id = stage_id
+        if stage_dir:
+            staged = client.slurm_stage_path(
+                stage_dir,
+                label=name,
+                respect_gitignore=not no_gitignore,
+            )
+            resolved_stage_id = str(staged.get("stageId") or "")
+        res = client.slurm_submit_job(
+            name=name,
+            command=command,
+            partition=partition,
+            nodelist=node_list,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            cpus=cpus,
+            mem_mb=mem_mb,
+            time_limit=time_limit,
+            workdir=workdir,
+            stage_id=resolved_stage_id,
+            stage_target_dir=stage_target_dir,
+        )
+    except (HubClientError, JobStageError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(f"jobId:   {res.get('jobId', res.get('job_id', ''))}")
+    if resolved_stage_id:
+        typer.echo(f"stageId: {resolved_stage_id}")
+    if res.get("status"):
+        typer.echo(f"status:  {res.get('status')}")

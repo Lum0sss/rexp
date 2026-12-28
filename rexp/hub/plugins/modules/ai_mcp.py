@@ -3,7 +3,7 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 26 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
+- 27 unified in-process MCP tools (including `slurm_stage_files`, `slurm_job_logs`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
   viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on destructive cancellations and cloud detachment
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
@@ -462,8 +462,62 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "additionalProperties": {"type": "string"},
                     "description": "Optional non-privileged environment variables for the job.",
                 },
+                "stageId": {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64,
+                    "description": "Optional content-addressed SHA-256 stageId from slurm_stage_files.",
+                },
+                "stageTargetDir": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 512,
+                    "description": "Optional absolute POSIX extraction directory on the compute node.",
+                },
+                "inlineFiles": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "minItems": 1,
+                    "description": "Optional inline files [{path, content?, contentBase64?, mode?}] to stage automatically before submit.",
+                },
             },
             "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_stage_files",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "暂存脚本/配置文件到 Hub 内容寻址缓存并返回可复用的 SHA-256 stageId。",
+        "description": (
+            "Stage one or more inline script/config files into the Hub content-addressed staging cache "
+            "and return a deduplicated SHA-256 stageId that can be passed to `slurm_submit_job(stageId=...)` "
+            "for automatic pull & verification on local or cloud compute nodes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "minItems": 1,
+                    "description": "Non-empty list of inline files ({path, content? or contentBase64?, mode?}).",
+                },
+                "label": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Optional human-readable label for the staged bundle.",
+                },
+                "ttlSeconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 2592000,
+                    "description": "Optional retention TTL in seconds (60..2592000).",
+                },
+            },
+            "required": ["files"],
             "additionalProperties": False,
         },
     },
@@ -1112,8 +1166,20 @@ def _validate_tool_arguments(spec: dict[str, Any], arguments: dict[str, Any]) ->
             if not isinstance(val, bool):
                 return f"Parameter '{key}' must be a boolean"
         elif expected == "array":
-            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
-                return f"Parameter '{key}' must be an array of strings"
+            if not isinstance(val, list):
+                return f"Parameter '{key}' must be an array"
+            if "minItems" in p_schema and len(val) < int(p_schema["minItems"]):
+                return f"Parameter '{key}' must contain at least {p_schema['minItems']} item(s)"
+            if "maxItems" in p_schema and len(val) > int(p_schema["maxItems"]):
+                return f"Parameter '{key}' must contain at most {p_schema['maxItems']} item(s)"
+            item_schema = p_schema.get("items") if isinstance(p_schema.get("items"), Mapping) else {}
+            item_type = item_schema.get("type", "string")
+            if item_type == "object":
+                if not all(isinstance(item, dict) for item in val):
+                    return f"Parameter '{key}' must be an array of objects"
+            elif item_type == "string":
+                if not all(isinstance(item, str) for item in val):
+                    return f"Parameter '{key}' must be an array of strings"
         elif expected == "object":
             if not isinstance(val, dict):
                 return f"Parameter '{key}' must be a JSON object"
@@ -1213,6 +1279,7 @@ def _render_dynamic_skill_markdown(
         "   - **Precision / Interconnect**: `features` (e.g. `[\"bf16\", \"fp8\"]`, `[\"nvlink\"]`) and `enforce_nvlink: true` for multi-GPU NVLink training.",
         "   - **Exclusions**: `exclude_nodes` or `exclude_features` (e.g. `[\"v100\"]`) to avoid unsuitable hardware.",
         "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
+        "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache and reuse `stageId` across submissions, or pass `inlineFiles` (and optional `stageTargetDir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
         "3. Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
         "",
         "## Hardware-Fault, Availability Threshold & Single-GPU Drain Protection",
@@ -1275,7 +1342,7 @@ def _render_dynamic_skill_markdown(
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
         "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
-        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
+        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_stage_files`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
         "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset` (`confirm: true` required), `cloud_slurm_attach`, `cloud_slurm_detach` (`confirm: true` required)",
         "",
     ])
@@ -1480,6 +1547,15 @@ def execute_mcp_tool(
             job_kind = str(args_dict.get("job_kind") or "command").strip()
             path = "/api/plugins/jobs/interactive" if job_kind == "interactive" else "/api/plugins/jobs/submit"
             data = _dispatch_internal("POST", path, body=args_dict)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_stage_files":
+            stage_body: dict[str, Any] = {"files": args_dict["files"]}
+            if args_dict.get("label") is not None:
+                stage_body["label"] = args_dict["label"]
+            if args_dict.get("ttlSeconds") is not None:
+                stage_body["ttlSeconds"] = int(args_dict["ttlSeconds"])
+            data = _dispatch_internal("POST", "/api/plugins/jobs/stage", body=stage_body)
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_cancel_job":

@@ -1,8 +1,8 @@
 """Single-entry Central Hub MCP server (stdio) aligned with Streamable HTTP `/mcp`.
 
-Exposes all 26 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
+Exposes all 27 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
 alongside legacy Node-Agent tools by default (`include_legacy=True`) for full backward compatibility.
-Pass `include_legacy=False` to expose only the 26 unified micro-kernel tools.
+Pass `include_legacy=False` to expose only the 27 unified micro-kernel tools.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def build_hub_mcp(
             annotations=ToolAnnotations(**_tool_annotations_dict(tool_name)),
         )
 
-    # ---------------- 26 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
+    # ---------------- 27 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
 
     @_unified_tool("monitor_snapshot")
     def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> dict:
@@ -99,30 +99,40 @@ def build_hub_mcp(
         workdir: Optional[str] = None,
         signal_before_end: Optional[str] = None,
         extra_env: Optional[dict[str, str]] = None,
+        stage_id: Optional[str] = None,
+        stage_target_dir: Optional[str] = None,
+        inline_files: Optional[list[dict]] = None,
     ) -> dict:
-        spec: dict = {
-            "job_kind": job_kind,
-            "name": name,
-            "partition": partition,
-            "nodelist": nodelist or [],
-            "exclude_nodes": exclude_nodes or [],
-            "gpu_type": gpu_type,
-            "gpu_count": gpu_count,
-            "features": features or [],
-            "exclude_features": exclude_features or [],
-            "cpus": cpus,
-            "mem_mb": mem_mb,
-            "time_limit": time_limit,
-            "enforce_nvlink": enforce_nvlink,
-            "workdir": workdir,
-            "signal_before_end": signal_before_end,
-            "extra_env": extra_env or {},
-        }
-        if command is not None:
-            spec["command"] = command
-        if job_kind == "interactive":
-            return _client().slurm_interactive(spec)
-        return _client().slurm_submit(spec)
+        return _client().slurm_submit_job(
+            name=name,
+            command=command,
+            job_kind=job_kind,
+            partition=partition,
+            nodelist=nodelist,
+            exclude_nodes=exclude_nodes,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            features=features,
+            exclude_features=exclude_features,
+            cpus=cpus,
+            mem_mb=mem_mb,
+            time_limit=time_limit,
+            enforce_nvlink=enforce_nvlink,
+            workdir=workdir,
+            signal_before_end=signal_before_end,
+            extra_env=extra_env,
+            stage_id=stage_id,
+            stage_target_dir=stage_target_dir,
+            inline_files=inline_files,
+        )
+
+    @_unified_tool("slurm_stage_files")
+    def slurm_stage_files(
+        files: list[dict],
+        label: Optional[str] = None,
+        ttlSeconds: Optional[int] = None,
+    ) -> dict:
+        return _client().slurm_stage_files(files, label=label, ttl_seconds=ttlSeconds)
 
     @_unified_tool("slurm_cancel_job")
     def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> dict:

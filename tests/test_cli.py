@@ -371,7 +371,7 @@ class TestCLI(PlatformTestCase):
                     f"{proc.stderr.read() if proc.poll() is not None and proc.stderr else ''}",
                 )
 
-                # Verify official FastMCP Streamable HTTP /mcp serves all 26 tools
+                # Verify official FastMCP Streamable HTTP /mcp serves all 27 tools
                 c = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
                 try:
                     c.request(
@@ -386,7 +386,7 @@ class TestCLI(PlatformTestCase):
                     r = c.getresponse()
                     payload = json.loads(r.read().decode("utf-8"))
                     self.assertEqual(r.status, 200)
-                    self.assertEqual(len(payload["result"]["tools"]), 26)
+                    self.assertEqual(len(payload["result"]["tools"]), 27)
                 finally:
                     c.close()
             finally:
@@ -673,3 +673,187 @@ class TestCLI(PlatformTestCase):
                         pipe.close()
                     except OSError:
                         pass
+
+    def test_hub_slurm_stage_and_submit_cli_help_and_roundtrip(self):
+        """Verify `rexp hub slurm stage|stages|submit` CLI help and live HTTP staging + submit round-trip."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import json
+        import tempfile
+        import threading
+        from pathlib import Path
+        from rexp.hub.job_staging import JobStageStore
+
+        # 1. Verify CLI help text for all 3 subcommands
+        res_root = self.run_cli("hub", "slurm", "--help")
+        self.assertEqual(res_root.returncode, 0, res_root.stderr)
+        root_out = _strip_ansi(res_root.stdout)
+        for sub in ("stage", "stages", "submit"):
+            self.assertIn(sub, root_out)
+
+        res_stage_help = self.run_cli("hub", "slurm", "stage", "--help")
+        self.assertEqual(res_stage_help.returncode, 0, res_stage_help.stderr)
+        stage_help = _strip_ansi(res_stage_help.stdout)
+        for flag in ("--label", "--ttl", "--exclude", "--no-gitignore", "--hub-url", "--json"):
+            self.assertIn(flag, stage_help)
+
+        res_submit_help = self.run_cli("hub", "slurm", "submit", "--help")
+        self.assertEqual(res_submit_help.returncode, 0, res_submit_help.stderr)
+        submit_help = _strip_ansi(res_submit_help.stdout)
+        for flag in (
+            "--name",
+            "--command",
+            "--partition",
+            "--nodelist",
+            "--gpu-type",
+            "--gpu-count",
+            "--cpus",
+            "--mem-mb",
+            "--time-limit",
+            "--workdir",
+            "--stage-id",
+            "--stage-dir",
+            "--stage-target-dir",
+            "--no-gitignore",
+            "--hub-url",
+            "--json",
+        ):
+            self.assertIn(flag, submit_help)
+
+        # 2. Live HTTP round-trip via real subprocess CLI + real JobStageStore
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            store = JobStageStore(tmp_path / "stages")
+            proj = tmp_path / "exp_code"
+            proj.mkdir()
+            (proj / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            (proj / "train.py").write_text("print('staged-cli')\n", encoding="utf-8")
+            (proj / "debug.log").write_text("skip\n", encoding="utf-8")
+
+            state = {"uploads": 0, "submitted": []}
+
+            class _CliStagingHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args) -> None:  # noqa: A002
+                    return
+
+                def _send(self, code: int, payload: dict) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    if self.path == "/api/plugins/jobs/stages":
+                        self._send(200, {"ok": True, "stages": store.list_stages()})
+                        return
+                    if self.path.startswith("/api/plugins/jobs/stages/"):
+                        sid = self.path.rsplit("/", 1)[-1]
+                        st = store.get_stage(sid)
+                        if st is None:
+                            self._send(404, {"error": "not found"})
+                            return
+                        self._send(200, {"ok": True, "exists": True, "stage": st})
+                        return
+                    self._send(404, {"error": "not found"})
+
+                def do_POST(self) -> None:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(clen) if clen > 0 else b""
+                    if self.path == "/api/plugins/jobs/stage":
+                        state["uploads"] += 1
+                        rec = store.stage_archive_bytes(
+                            body,
+                            created_by="cli-user",
+                            label=self.headers.get("X-REXP-Stage-Label") or "",
+                            expected_sha256=self.headers.get("X-REXP-Stage-Sha256") or "",
+                        )
+                        self._send(200, {"ok": True, **rec})
+                        return
+                    if self.path == "/api/plugins/jobs/submit":
+                        payload = json.loads(body.decode("utf-8"))
+                        state["submitted"].append(payload)
+                        self._send(200, {"ok": True, "jobId": "9001", "status": "PENDING", "stageId": payload.get("stageId")})
+                        return
+                    self._send(404, {"error": "not found"})
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _CliStagingHandler)
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Stage directory -> uploads once
+                r1 = self.run_cli("hub", "slurm", "stage", str(proj), "--label", "cli-test", "--hub-url", hub_url, "--json")
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                p1 = json.loads(r1.stdout)
+                self.assertFalse(p1["deduplicated"])
+                self.assertEqual(state["uploads"], 1)
+                self.assertEqual([f["path"] for f in p1["files"]], [".gitignore", "train.py"])
+
+                # Re-stage identical directory -> 0-byte dedup skip (uploads stays 1!)
+                r2 = self.run_cli("hub", "slurm", "stage", str(proj), "--hub-url", hub_url, "--json")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                p2 = json.loads(r2.stdout)
+                self.assertTrue(p2["deduplicated"])
+                self.assertEqual(p2["stageId"], p1["stageId"])
+                self.assertEqual(state["uploads"], 1)
+
+                # List active stages
+                r_list = self.run_cli("hub", "slurm", "stages", "--hub-url", hub_url, "--json")
+                self.assertEqual(r_list.returncode, 0, r_list.stderr)
+                listed = json.loads(r_list.stdout)
+                self.assertEqual(len(listed["stages"]), 1)
+
+                # Submit with --stage-dir (hits dedup cache -> uploads still 1!)
+                r_sub = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "submit",
+                    "--name",
+                    "cli-staged-job",
+                    "--command",
+                    "python train.py",
+                    "--partition",
+                    "gpu",
+                    "--nodelist",
+                    "node-a,node-b",
+                    "--gpu-count",
+                    "2",
+                    "--stage-dir",
+                    str(proj),
+                    "--stage-target-dir",
+                    "/root/autodl-tmp/cli-work",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
+                sub_out = json.loads(r_sub.stdout)
+                self.assertEqual(sub_out["jobId"], "9001")
+                self.assertEqual(state["uploads"], 1)
+                self.assertEqual(state["submitted"][-1]["stageId"], p1["stageId"])
+                self.assertEqual(state["submitted"][-1]["stageTargetDir"], "/root/autodl-tmp/cli-work")
+                self.assertEqual(state["submitted"][-1]["nodelist"], ["node-a", "node-b"])
+
+                # Combining --stage-id and --stage-dir fails cleanly
+                r_bad = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "submit",
+                    "--name",
+                    "bad-both",
+                    "--stage-id",
+                    p1["stageId"],
+                    "--stage-dir",
+                    str(proj),
+                    "--hub-url",
+                    hub_url,
+                    check=False,
+                )
+                self.assertNotEqual(r_bad.returncode, 0)
+                self.assertIn("not both", r_bad.stderr)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+                store.close()

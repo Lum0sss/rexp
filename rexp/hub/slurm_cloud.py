@@ -60,6 +60,7 @@ DEFAULT_CLOUD_PARTITION = "zone-cloud"
 DEFAULT_PORT_RANGE = (16818, 16899)
 DEFAULT_SLURMCTLD_PORT = 6817
 DEFAULT_SLURMD_PORT = 6818
+DEFAULT_HUB_STAGE_FORWARD_PORT = 16800
 DEFAULT_RECONCILE_INTERVAL_S = 60.0
 DEFAULT_TUNNEL_READY_TIMEOUT_S = 8.0
 DEFAULT_AUTO_ATTACH_MAX_RETRIES = 5
@@ -925,6 +926,9 @@ def build_ssh_tunnel_argv(
     node_name: str,
     slurmctld_port: int = DEFAULT_SLURMCTLD_PORT,
     slurmd_port: int = DEFAULT_SLURMD_PORT,
+    hub_stage_forward_port: int = 0,
+    hub_local_host: str = "127.0.0.1",
+    hub_local_port: int = 0,
 ) -> list[str]:
     """Build strict `shell=False` argv for the bidirectional Hub <-> cloud Slurm SSH tunnel."""
     clean_bin = validate_executable_bin(ssh_bin or "ssh", "sshBin")
@@ -934,10 +938,18 @@ def build_ssh_tunnel_argv(
     lport = parse_strict_int(local_port, "local_port")
     cport = parse_strict_int(slurmctld_port, "slurmctld_port")
     dport = parse_strict_int(slurmd_port, "slurmd_port")
+    hsport = parse_strict_int(hub_stage_forward_port, "hub_stage_forward_port", default=0)
+    hlport = parse_strict_int(hub_local_port, "hub_local_port", default=0)
     if not (1 <= lport <= 65535 and 1 <= cport <= 65535 and 1 <= dport <= 65535):
         raise ValueError("Tunnel ports must be in 1..65535")
+    if not (0 <= hsport <= 65535 and 0 <= hlport <= 65535):
+        raise ValueError("Hub staging tunnel ports must be in 0..65535")
+    if hsport > 0 and hlport > 0 and hsport == cport:
+        raise ValueError(f"hub_stage_forward_port ({hsport}) cannot collide with slurmctld_port ({cport})")
+    clean_hub_host = validate_controller_ip(str(hub_local_host or "127.0.0.1").strip() or "127.0.0.1")
     bind_ip = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
-    return [
+    hub_bind = f"[{clean_hub_host}]" if ":" in clean_hub_host else clean_hub_host
+    argv = [
         clean_bin,
         "-F",
         clean_cfg,
@@ -954,8 +966,11 @@ def build_ssh_tunnel_argv(
         f"{bind_ip}:{lport}:127.0.0.1:{dport}",
         "-R",
         f"127.0.0.1:{cport}:{bind_ip}:{cport}",
-        clean_node,
     ]
+    if hsport > 0 and hlport > 0:
+        argv.extend(["-R", f"127.0.0.1:{hsport}:{hub_bind}:{hlport}"])
+    argv.append(clean_node)
+    return argv
 
 
 def validate_sync_users(raw_users: Sequence[Any]) -> list[tuple[str, int | None]]:
@@ -1018,6 +1033,7 @@ def render_remote_bootstrap_script(
     node_name: str | None = None,
     sync_users: Sequence[tuple[str, int | None]] = (),
     slurm_key_b64: str | None = None,
+    grant_container_root: bool = True,
 ) -> str:
     """Render deterministic POSIX shell script fed to `ssh ... sh -s` via stdin (zero argv injection)."""
     if node_name is not None and str(node_name).strip() != "":
@@ -1064,7 +1080,8 @@ def render_remote_bootstrap_script(
         ]
     )
 
-    for uname, uid_val in validate_sync_users(sync_users):
+    validated_users = validate_sync_users(sync_users)
+    for uname, uid_val in validated_users:
         q_user = shlex.quote(uname)
         if uid_val is not None:
             expected_uid = int(uid_val)
@@ -1086,6 +1103,53 @@ def render_remote_bootstrap_script(
                 [
                     f"if ! id -u {q_user} >/dev/null 2>&1; then",
                     f"    useradd -m -s /bin/bash {q_user}",
+                    "fi",
+                ]
+            )
+
+    if grant_container_root:
+        lines.extend(
+            [
+                "chmod 0755 /root 2>/dev/null || true",
+                "if [ -d /root/autodl-tmp ]; then chmod 1777 /root/autodl-tmp 2>/dev/null || true; fi",
+            ]
+        )
+        for uname, _uid_val in validated_users:
+            q_user = shlex.quote(uname)
+            lines.extend(
+                [
+                    f'for g in root sudo video; do getent group "$g" >/dev/null 2>&1 && usermod -aG "$g" {q_user} || true; done',
+                    (
+                        f'if [ -d /root/autodl-tmp ] && [ ! -d "/home/{uname}/autodl-tmp" -o -L "/home/{uname}/autodl-tmp" ]; then '
+                        f'ln -sfn /root/autodl-tmp "/home/{uname}/autodl-tmp"; '
+                        f'chown -h {q_user}:{q_user} "/home/{uname}/autodl-tmp" 2>/dev/null || true; fi'
+                    ),
+                    (
+                        f'if [ -d /root/autodl-fs ] && [ ! -d "/home/{uname}/autodl-fs" -o -L "/home/{uname}/autodl-fs" ]; then '
+                        f'ln -sfn /root/autodl-fs "/home/{uname}/autodl-fs"; '
+                        f'chown -h {q_user}:{q_user} "/home/{uname}/autodl-fs" 2>/dev/null || true; fi'
+                    ),
+                ]
+            )
+        if validated_users:
+            sudoers_text = "".join(f"{uname} ALL=(ALL:ALL) NOPASSWD: ALL\n" for uname, _ in validated_users)
+            sudoers_b64 = base64.b64encode(sudoers_text.encode("utf-8")).decode("ascii")
+            lines.extend(
+                [
+                    "if ! command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
+                    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1 "
+                    "|| (apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1) "
+                    "|| true; fi",
+                    "if command -v sudo >/dev/null 2>&1; then mkdir -p /etc/sudoers.d; fi",
+                    "if [ -d /etc/sudoers.d ]; then",
+                    f"    rm -f /etc/sudoers.d/.rexp-cloud-users.tmp && (umask 0077; printf '%s' {shlex.quote(sudoers_b64)} | base64 -d > /etc/sudoers.d/.rexp-cloud-users.tmp)",
+                    "    chown root:root /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    "    chmod 0440 /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    "    if ! command -v visudo >/dev/null 2>&1 || visudo -cf /etc/sudoers.d/.rexp-cloud-users.tmp >/dev/null 2>&1; then",
+                    "        mv -f /etc/sudoers.d/.rexp-cloud-users.tmp /etc/sudoers.d/rexp-cloud-users",
+                    "    else",
+                    "        rm -f /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    "    fi",
                     "fi",
                 ]
             )
@@ -1130,6 +1194,9 @@ def render_remote_bootstrap_script(
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+build_container_bootstrap_script = render_remote_bootstrap_script
 
 
 # ---------------------------------------------------------------------------
@@ -1614,6 +1681,10 @@ class CloudSlurmManager:
         ssh_key: str = "",
         jump_host: str = "",
         force_jump_host: bool = False,
+        grant_container_root: bool = True,
+        hub_stage_forward_port: int = DEFAULT_HUB_STAGE_FORWARD_PORT,
+        hub_local_host: str = "127.0.0.1",
+        hub_local_port: int = 0,
         slurm_conf_path: str | Path = "/etc/slurm/slurm.conf",
         gres_conf_path: str | Path = "/etc/slurm/gres.conf",
         slurm_key_path: str | Path | None = "/etc/slurm/slurm.key",
@@ -1682,6 +1753,26 @@ class CloudSlurmManager:
         raw_jump_host = str(jump_host or "").strip()
         self.jump_host = validate_ssh_jump_host(raw_jump_host, "jumpHost") if raw_jump_host else ""
         self.force_jump_host = bool(force_jump_host)
+        self.grant_container_root = bool(grant_container_root)
+        self.hub_stage_forward_port = parse_strict_int(
+            hub_stage_forward_port,
+            "hubStageForwardPort",
+            default=DEFAULT_HUB_STAGE_FORWARD_PORT,
+        )
+        self.hub_local_port = parse_strict_int(hub_local_port, "hubLocalPort", default=0)
+        if not (0 <= self.hub_stage_forward_port <= 65535):
+            raise ValueError(f"hubStageForwardPort out of range (0..65535): {self.hub_stage_forward_port}")
+        if not (0 <= self.hub_local_port <= 65535):
+            raise ValueError(f"hubLocalPort out of range (0..65535): {self.hub_local_port}")
+        if (
+            self.hub_stage_forward_port > 0
+            and self.hub_local_port > 0
+            and self.hub_stage_forward_port == self.slurmctld_port
+        ):
+            raise ValueError(
+                f"hubStageForwardPort ({self.hub_stage_forward_port}) cannot collide with slurmctldPort ({self.slurmctld_port})"
+            )
+        self.hub_local_host = validate_controller_ip(str(hub_local_host or "127.0.0.1").strip() or "127.0.0.1")
 
         self.slurm_conf_path = Path(str(slurm_conf_path)).expanduser()
         self.gres_conf_path = Path(str(gres_conf_path)).expanduser()
@@ -1772,6 +1863,12 @@ class CloudSlurmManager:
         """Return True if the current thread currently holds `self._op_lock` inside a lifecycle op."""
         return bool(getattr(self._op_local, "depth", 0) > 0)
 
+    def effective_hub_stage_forward_port(self) -> int:
+        """Return active cloud-side reverse tunnel port for Hub job staging, or 0 when disabled."""
+        if self.hub_stage_forward_port > 0 and self.hub_local_port > 0:
+            return int(self.hub_stage_forward_port)
+        return 0
+
     def _enter_op_depth(self) -> None:
         self._op_local.depth = int(getattr(self._op_local, "depth", 0)) + 1
 
@@ -1813,6 +1910,16 @@ class CloudSlurmManager:
         enabled = parse_strict_bool(c.get("enabled"), "enabled", default=False)
         use_sudo = parse_strict_bool(c.get("useSudo"), "useSudo", default=True)
         force_jump_host = parse_strict_bool(c.get("forceJumpHost"), "forceJumpHost", default=False)
+        grant_container_root = parse_strict_bool(
+            c.get("grantContainerRoot"), "grantContainerRoot", default=True
+        )
+        hub_stage_forward_port = parse_strict_int(
+            c.get("hubStageForwardPort"),
+            "hubStageForwardPort",
+            default=DEFAULT_HUB_STAGE_FORWARD_PORT,
+        )
+        hub_local_host = str(c.get("hubLocalHost") or "127.0.0.1").strip() or "127.0.0.1"
+        hub_local_port = parse_strict_int(c.get("hubLocalPort"), "hubLocalPort", default=0)
         slurm_key_path = c["slurmKeyPath"] if "slurmKeyPath" in c else "/etc/slurm/slurm.key"
 
         return cls(
@@ -1828,6 +1935,10 @@ class CloudSlurmManager:
             ssh_key=str(c.get("sshKey") or ""),
             jump_host=str(c.get("jumpHost") or ""),
             force_jump_host=force_jump_host,
+            grant_container_root=grant_container_root,
+            hub_stage_forward_port=hub_stage_forward_port,
+            hub_local_host=hub_local_host,
+            hub_local_port=hub_local_port,
             slurm_conf_path=str(c.get("slurmConfPath") or "/etc/slurm/slurm.conf"),
             gres_conf_path=str(c.get("gresConfPath") or "/etc/slurm/gres.conf"),
             slurm_key_path=slurm_key_path,
@@ -3391,6 +3502,7 @@ class CloudSlurmManager:
                         container_gres_conf=container_gres_conf,
                         sync_users=exec_users,
                         slurm_key_b64=slurm_key_b64,
+                        grant_container_root=self.grant_container_root,
                     )
                     boot_res = self._cmd_runner(
                         [*self._ssh_base_argv(clean_node), "sh", "-s"],
@@ -3414,6 +3526,9 @@ class CloudSlurmManager:
                         node_name=clean_node,
                         slurmctld_port=self.slurmctld_port,
                         slurmd_port=self.slurmd_port,
+                        hub_stage_forward_port=self.hub_stage_forward_port,
+                        hub_local_host=self.hub_local_host,
+                        hub_local_port=self.hub_local_port,
                     )
                     started_tunnel = self._start_tunnel(
                         tunnel_argv,
@@ -3772,6 +3887,9 @@ class CloudSlurmManager:
                             node_name=node_name,
                             slurmctld_port=self.slurmctld_port,
                             slurmd_port=self.slurmd_port,
+                            hub_stage_forward_port=self.hub_stage_forward_port,
+                            hub_local_host=self.hub_local_host,
+                            hub_local_port=self.hub_local_port,
                         )
                         handle = self._start_tunnel(
                             tunnel_argv,

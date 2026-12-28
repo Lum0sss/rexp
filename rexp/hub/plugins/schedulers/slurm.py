@@ -300,6 +300,149 @@ def is_safe_default_workdir_log_root(
     return True
 
 
+def _default_hub_sensitive_guards() -> tuple[list[str], list[str]]:
+    """Collect default Hub state directories and config/DB files for scheduler-level defense-in-depth."""
+    state_dirs: list[str] = []
+    protected_files: list[str] = []
+    candidates: list[str | Path] = []
+    try:
+        candidates.append(Path.home() / ".rexp-hub")
+    except Exception:
+        pass
+    env_hub = os.environ.get("REXP_HUB_DIR", "").strip()
+    if env_hub:
+        candidates.append(env_hub)
+    for item in candidates:
+        norm = _normalize_dir_for_compare(item)
+        if norm and norm != "/" and norm not in state_dirs:
+            state_dirs.append(norm)
+            for fname in ("plugins.yaml", "hub.db", "config.json", "stages.db", ".stage_hmac_key"):
+                fnorm = _normalize_dir_for_compare(f"{norm.rstrip('/')}/{fname}")
+                if fnorm and fnorm not in protected_files:
+                    protected_files.append(fnorm)
+    env_cfg = os.environ.get("REXP_PLUGINS_CONFIG", "").strip()
+    if env_cfg:
+        cnorm = _normalize_dir_for_compare(Path(env_cfg).expanduser())
+        if cnorm and cnorm not in protected_files:
+            protected_files.append(cnorm)
+    return state_dirs, protected_files
+
+
+def is_hub_sensitive_log_path(
+    target_path: str,
+    *,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+    explicit_log_dirs: Sequence[str] = (),
+) -> bool:
+    """Return True if `target_path` targets Hub config/DB/state paths (EVEN when Hub dir lives under `/tmp`).
+
+    Rules:
+    - Exact `protected_files` (`plugins.yaml`, `hub.db`, `config.json`, `stages.db`, `.stage_hmac_key`)
+      are NEVER exempted by any log root (including `/tmp` or `log_dir`).
+    - Paths inside `hub_state_dirs` (`hub_dir`, `~/.rexp-hub`, `REXP_HUB_DIR`, `job-stages`) are ONLY
+      allowed when inside a dedicated `explicit_log_dirs` subdirectory that is STRICTLY more specific
+      than the Hub state dir (never a shared temp root like `/tmp`, never `job-stages`).
+    """
+    norm_t = _normalize_dir_for_compare(target_path)
+    if not norm_t:
+        return True
+    candidates = [norm_t]
+    try:
+        tp = Path(target_path)
+        if tp.exists():
+            res_t = _normalize_dir_for_compare(tp.resolve())
+            if res_t and res_t not in candidates:
+                candidates.append(res_t)
+    except OSError:
+        pass
+
+    # 1. Protected Hub config/DB/key files are NEVER readable or writable as job logs
+    for pf in protected_files:
+        pf_norm = _normalize_dir_for_compare(pf)
+        if not pf_norm:
+            continue
+        pf_variants = [pf_norm]
+        try:
+            pp = Path(str(pf))
+            if pp.exists():
+                pr = _normalize_dir_for_compare(pp.resolve())
+                if pr and pr not in pf_variants:
+                    pf_variants.append(pr)
+        except OSError:
+            pass
+        for cand in candidates:
+            for pv in pf_variants:
+                if (cand.lower() == pv.lower()) if os.name == "nt" else (cand == pv):
+                    return True
+
+    # 2. Pre-normalize dedicated explicit log dirs (excluding broad shared temp roots like /tmp)
+    dedicated_log_dirs: list[str] = []
+    for adm in explicit_log_dirs:
+        adm_norm = _normalize_dir_for_compare(adm)
+        if not adm_norm or adm_norm == "/" or adm_norm.lower() in _SHARED_TEMP_ROOTS:
+            continue
+        if "job-stages" in adm_norm.lower().split("/"):
+            continue
+        if adm_norm not in dedicated_log_dirs:
+            dedicated_log_dirs.append(adm_norm)
+        try:
+            ap = Path(str(adm))
+            if ap.exists():
+                ar = _normalize_dir_for_compare(ap.resolve())
+                if ar and ar != "/" and ar.lower() not in _SHARED_TEMP_ROOTS and ar not in dedicated_log_dirs:
+                    dedicated_log_dirs.append(ar)
+        except OSError:
+            pass
+
+    # 3. Any path inside a Hub state dir is blocked UNLESS inside a more-specific dedicated log_dir
+    for sd in hub_state_dirs:
+        sd_norm = _normalize_dir_for_compare(sd)
+        if not sd_norm or sd_norm == "/" or sd_norm.lower() in _SHARED_TEMP_ROOTS:
+            continue
+        sd_variants = [sd_norm]
+        try:
+            sp = Path(str(sd))
+            if sp.exists():
+                sr = _normalize_dir_for_compare(sp.resolve())
+                if sr and sr != "/" and sr.lower() not in _SHARED_TEMP_ROOTS and sr not in sd_variants:
+                    sd_variants.append(sr)
+        except OSError:
+            pass
+        inside_sd = False
+        for cand in candidates:
+            for sv in sd_variants:
+                if _dir_is_same_or_inside(cand, sv):
+                    inside_sd = True
+                    break
+            if inside_sd:
+                break
+        if not inside_sd:
+            continue
+
+        # Permit ONLY if `cand` is inside a dedicated log dir strictly nested under `sv`
+        # AND `sv` itself is NOT a `job-stages` directory
+        exempt = False
+        if "job-stages" not in sd_norm.lower().split("/"):
+            for adm in dedicated_log_dirs:
+                for sv in sd_variants:
+                    same_dir = (adm.lower() == sv.lower()) if os.name == "nt" else (adm == sv)
+                    if not same_dir and _dir_is_same_or_inside(adm, sv):
+                        for cand in candidates:
+                            cand_same = (cand.lower() == adm.lower()) if os.name == "nt" else (cand == adm)
+                            if not cand_same and _dir_is_same_or_inside(cand, adm):
+                                exempt = True
+                                break
+                    if exempt:
+                        break
+                if exempt:
+                    break
+        if not exempt:
+            return True
+
+    return False
+
+
 def _expand_slurm_path_tokens(
     path: str | None,
     *,
@@ -1779,9 +1922,27 @@ class SlurmSchedulerPlugin:
         env_keys = sorted(spec.extra_env.keys()) if spec.extra_env else []
         sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
         allowed_roots = self.allowed_log_roots()
-        if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
+        def_state_dirs, def_prot_files = _default_hub_sensitive_guards()
+        explicit_dirs = [self.log_dir, *self.extra_log_roots]
+        if spec.output_path and (
+            not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots)
+            or is_hub_sensitive_log_path(
+                spec.output_path,
+                hub_state_dirs=def_state_dirs,
+                protected_files=def_prot_files,
+                explicit_log_dirs=explicit_dirs,
+            )
+        ):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
-        if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
+        if spec.error_path and (
+            not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots)
+            or is_hub_sensitive_log_path(
+                spec.error_path,
+                hub_state_dirs=def_state_dirs,
+                protected_files=def_prot_files,
+                explicit_log_dirs=explicit_dirs,
+            )
+        ):
             raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
         effective_log_dir = self.log_dir
         if eff_sudo_user and not spec.output_path and spec.workdir:
@@ -2432,9 +2593,27 @@ class MockSlurmSchedulerPlugin:
     def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
         argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
         allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
-        if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
+        def_state_dirs, def_prot_files = _default_hub_sensitive_guards()
+        explicit_dirs = [self.log_dir, *self.extra_log_roots]
+        if spec.output_path and (
+            not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots)
+            or is_hub_sensitive_log_path(
+                spec.output_path,
+                hub_state_dirs=def_state_dirs,
+                protected_files=def_prot_files,
+                explicit_log_dirs=explicit_dirs,
+            )
+        ):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
-        if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
+        if spec.error_path and (
+            not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots)
+            or is_hub_sensitive_log_path(
+                spec.error_path,
+                hub_state_dirs=def_state_dirs,
+                protected_files=def_prot_files,
+                explicit_log_dirs=explicit_dirs,
+            )
+        ):
             raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
         with self._lock:
             job_id = str(self._next_job_id)

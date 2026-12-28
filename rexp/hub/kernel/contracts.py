@@ -753,6 +753,9 @@ class SubmitJobSpec:
     signal_before_end: str | None = None
     user: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
+    stage_id: str | None = None
+    stage_target_dir: str | None = None
+    inline_files: list[dict[str, Any]] | None = None
 
     def validate(self) -> "SubmitJobSpec":
         if self.job_kind not in VALID_JOB_KINDS:
@@ -821,6 +824,45 @@ class SubmitJobSpec:
                 raise ValueError(f"Invalid environment value for {key!r} (control characters are forbidden)")
             clean_env[key] = val_str
         self.extra_env = clean_env
+
+        from rexp.hub.job_staging import (
+            JobStageError,
+            validate_stage_id,
+            validate_stage_target_dir,
+        )
+
+        if self.stage_id is not None and str(self.stage_id).strip() != "":
+            try:
+                self.stage_id = validate_stage_id(self.stage_id)
+            except JobStageError as exc:
+                raise ValueError(str(exc)) from exc
+        else:
+            self.stage_id = None
+
+        if self.stage_target_dir is not None and str(self.stage_target_dir).strip() != "":
+            try:
+                self.stage_target_dir = validate_stage_target_dir(self.stage_target_dir)
+            except JobStageError as exc:
+                raise ValueError(str(exc)) from exc
+        else:
+            self.stage_target_dir = None
+
+        if self.inline_files is not None:
+            if not isinstance(self.inline_files, list) or len(self.inline_files) == 0:
+                raise ValueError("inlineFiles must be a non-empty list of file objects")
+            normalized_inline: list[dict[str, Any]] = []
+            for idx, entry in enumerate(self.inline_files):
+                if not isinstance(entry, Mapping):
+                    raise ValueError(f"inlineFiles[{idx}] must be a JSON object")
+                normalized_inline.append(dict(entry))
+            self.inline_files = normalized_inline
+
+        if self.stage_id is not None and self.inline_files is not None:
+            raise ValueError("Cannot specify both stageId and inlineFiles in the same job submission")
+        if self.job_kind == "interactive" and (
+            self.stage_id is not None or self.inline_files is not None or self.stage_target_dir is not None
+        ):
+            raise ValueError("File staging (stageId/inlineFiles) is not supported for interactive jobs")
         return self
 
     @classmethod
@@ -879,11 +921,14 @@ class SubmitJobSpec:
             signal_before_end=pick("signal_before_end", "signalBeforeEnd"),
             user=pick("user"),
             extra_env=dict(raw_extra_env),
+            stage_id=pick("stage_id", "stageId"),
+            stage_target_dir=pick("stage_target_dir", "stageTargetDir"),
+            inline_files=pick("inline_files", "inlineFiles"),
         )
         return spec.validate()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "jobKind": self.job_kind,
             "name": self.name,
             "command": self.command,
@@ -904,7 +949,12 @@ class SubmitJobSpec:
             "signalBeforeEnd": self.signal_before_end,
             "user": self.user,
             "extraEnv": dict(self.extra_env),
+            "stageId": self.stage_id,
+            "stageTargetDir": self.stage_target_dir,
         }
+        if self.inline_files is not None:
+            out["inlineFileCount"] = len(self.inline_files)
+        return out
 
 
 # ---------------------------------------------------------------------------

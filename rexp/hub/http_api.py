@@ -14,6 +14,7 @@ import signal
 import socket
 import ssl
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Mapping
@@ -24,6 +25,12 @@ from rexp.hub.kernel.contracts import err_envelope, parse_strict_bool, parse_str
 from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
 from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
+from rexp.hub.plugins.modules.jobs import (
+    STAGE_DOWNLOAD_TOKEN_RE,
+    check_stage_head,
+    get_stage_store,
+    handle_stage_download,
+)
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
 from rexp.version import __version__
@@ -42,6 +49,10 @@ _MAX_CONNECTIONS = 256
 _MAX_CHUNKED_TRAILER_LINES = 32
 _MAX_CHUNKED_TRAILER_BYTES = 16384
 _MAX_SUBMIT_BODY_BYTES = 80 * 1024 * 1024
+_STAGE_BINARY_CONTENT_TYPES = frozenset({"application/gzip", "application/x-tar", "application/octet-stream"})
+_STAGE_DOWNLOAD_PATH_RE = re.compile(r"^/api/plugins/jobs/stages/([^/]+)/download$")
+_STAGE_HEAD_PATH_RE = re.compile(r"^/api/plugins/jobs/stages/([^/]+)$")
+_STAGE_STREAM_CHUNK_BYTES = 65536
 _SINGLETON_SECURITY_HEADERS = (
     "Host",
     "Origin",
@@ -841,7 +852,7 @@ def make_hub_server(
                 raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
             return parsed_host
 
-        def _check_kernel_security(self) -> None:
+        def _check_kernel_security(self, norm_path: str = "") -> None:
             """Enforce Host allowlist (DNS rebinding) + CSRF Origin/Sec-Fetch-Site/Content-Type."""
             parsed_host = self._check_host_allowlist()
             if self.command in _SAFE_HTTP_METHODS:
@@ -868,12 +879,106 @@ def make_hub_server(
             if has_body:
                 ct_raw = (self.headers.get("Content-Type") or "").strip()
                 media_type = ct_raw.split(";", 1)[0].strip().lower()
-                if media_type != "application/json":
+                allow_binary = self.command == "POST" and norm_path == "/api/plugins/jobs/stage"
+                if media_type != "application/json" and not (
+                    allow_binary and media_type in _STAGE_BINARY_CONTENT_TYPES
+                ):
                     raise RouteError(
                         415,
                         "Unsupported Media Type: expected application/json",
                         code="UNSUPPORTED_MEDIA_TYPE",
                     )
+
+        def _stream_binary_body_to_file(self, dst_path: Path, *, max_size: int) -> int:
+            """Stream a binary HTTP request body (chunked or Content-Length) directly to disk."""
+            te_vals = self.headers.get_all("Transfer-Encoding") or []
+            total = 0
+            with open(dst_path, "wb") as out_f:
+                if te_vals:
+                    while True:
+                        line = self.rfile.readline(65536)
+                        if not line:
+                            self.close_connection = True
+                            raise _BadFramingError("Incomplete chunked body")
+                        if not line.endswith(b"\r\n"):
+                            self.close_connection = True
+                            raise _BadFramingError("Invalid chunked framing")
+                        size_token = line[:-2].split(b";", 1)[0].strip()
+                        if not _CHUNK_SIZE_RE.fullmatch(size_token):
+                            self.close_connection = True
+                            raise _BadFramingError("Invalid chunk size")
+                        chunk_len = int(size_token, 16)
+                        if chunk_len == 0:
+                            trailer_lines = 0
+                            trailer_bytes = 0
+                            while True:
+                                trailer = self.rfile.readline(4096)
+                                if not trailer:
+                                    self.close_connection = True
+                                    raise _BadFramingError("Incomplete chunked trailer")
+                                if trailer == b"\r\n":
+                                    break
+                                if not trailer.endswith(b"\r\n"):
+                                    self.close_connection = True
+                                    raise _BadFramingError("Invalid chunked trailer")
+                                trailer_lines += 1
+                                trailer_bytes += len(trailer)
+                                if (
+                                    trailer_lines > _MAX_CHUNKED_TRAILER_LINES
+                                    or trailer_bytes > _MAX_CHUNKED_TRAILER_BYTES
+                                ):
+                                    self.close_connection = True
+                                    raise _BadFramingError("Chunked trailers exceed safety limits")
+                            break
+                        if total + chunk_len > max_size:
+                            self.close_connection = True
+                            raise RouteError(
+                                413,
+                                f"Stage archive exceeds maximum size ({max_size} bytes)",
+                                code="STAGE_TOO_LARGE",
+                            )
+                        rem = chunk_len
+                        while rem > 0:
+                            piece = self.rfile.read(min(rem, _STAGE_STREAM_CHUNK_BYTES))
+                            if not piece:
+                                self.close_connection = True
+                                raise _BadFramingError("Incomplete request body")
+                            out_f.write(piece)
+                            rem -= len(piece)
+                            total += len(piece)
+                        crlf = self._read_exact(2)
+                        if crlf != b"\r\n":
+                            self.close_connection = True
+                            raise _BadFramingError("Invalid chunk terminator")
+                    self._body_consumed = True
+                    return total
+
+                cl_vals = self.headers.get_all("Content-Length") or []
+                if not cl_vals:
+                    self._body_consumed = True
+                    return 0
+                size = int(cl_vals[0].strip())
+                if size < 0:
+                    self.close_connection = True
+                    raise _BadFramingError("Invalid request size")
+                if size > max_size:
+                    self.close_connection = True
+                    raise RouteError(
+                        413,
+                        f"Stage archive exceeds maximum size ({max_size} bytes)",
+                        code="STAGE_TOO_LARGE",
+                    )
+                rem = size
+                while rem > 0:
+                    piece = self.rfile.read(min(rem, _STAGE_STREAM_CHUNK_BYTES))
+                    if not piece:
+                        self.close_connection = True
+                        raise _BadFramingError("Incomplete request body")
+                    out_f.write(piece)
+                    rem -= len(piece)
+                    total += len(piece)
+                self._body_consumed = True
+                return total
 
         def _read_raw_body(self, max_size: int = 1024 * 1024) -> bytes:
             te_vals = self.headers.get_all("Transfer-Encoding") or []
@@ -944,7 +1049,11 @@ def make_hub_server(
             if self.command not in ("POST", "PUT", "PATCH", "DELETE"):
                 self._drain_unread_body_or_close()
                 return {}
-            max_size = _MAX_SUBMIT_BODY_BYTES if clean_path.endswith("/submit") else 1024 * 1024
+            max_size = (
+                _MAX_SUBMIT_BODY_BYTES
+                if (clean_path.endswith("/submit") or clean_path == "/api/plugins/jobs/stage")
+                else 1024 * 1024
+            )
             raw = self._read_raw_body(max_size=max_size)
             if not raw:
                 return {}
@@ -1149,7 +1258,135 @@ def make_hub_server(
 
                 # Open Micro-Kernel unified routes (`/api/me`, `/api/plugins*`, `/api/ai/*`, `/api/preemption/*`, `/mcp`)
                 if is_kernel_route:
-                    self._check_kernel_security()
+                    self._check_kernel_security(norm_path)
+
+                    # Dual-auth raw stage archive download: `GET/HEAD /api/plugins/jobs/stages/:stageId/download`
+                    m_stage_dl = (
+                        _STAGE_DOWNLOAD_PATH_RE.fullmatch(norm_path)
+                        if self.command in ("GET", "HEAD")
+                        else None
+                    )
+                    if m_stage_dl is not None:
+                        self._drain_unread_body_or_close()
+                        dl_stage_id = m_stage_dl.group(1)
+                        raw_stage_tok: str | None = None
+                        auth_hdr_raw = str(self.headers.get("Authorization") or "").strip()
+                        if auth_hdr_raw.startswith("Bearer "):
+                            cand_tok = auth_hdr_raw[7:].strip()
+                            if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
+                                raw_stage_tok = cand_tok
+                        if raw_stage_tok is None and query.get("token"):
+                            raw_stage_tok = str(query.get("token") or "").strip() or None
+
+                        dl_auth_ctx = None
+                        token_valid = False
+                        if raw_stage_tok:
+                            if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                                self.respond(
+                                    404,
+                                    err_envelope("NOT_FOUND", f"Not found: {self.command} {norm_path}", status=404),
+                                )
+                                return
+                            try:
+                                token_valid = get_stage_store(hub_kernel).verify_download_token(
+                                    raw_stage_tok, dl_stage_id
+                                )
+                            except Exception:
+                                token_valid = False
+                            if not token_valid:
+                                self.respond(
+                                    401,
+                                    err_envelope("UNAUTHORIZED", "Invalid or expired stage download token", status=401),
+                                    close_connection=self.close_connection,
+                                )
+                                return
+                        else:
+                            dl_auth_ctx = authenticate_hub_request(
+                                hub_kernel.plugin_host,
+                                self.headers,
+                                remote_addr=self._remote_addr(),
+                                hub_store=store,
+                            )
+                            if dl_auth_ctx is None:
+                                self.respond(
+                                    401,
+                                    err_envelope("UNAUTHORIZED", "Unauthorized", status=401),
+                                    close_connection=self.close_connection,
+                                )
+                                return
+                        if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                            self.respond(
+                                404,
+                                err_envelope("NOT_FOUND", f"Not found: {self.command} {norm_path}", status=404),
+                            )
+                            return
+                        blob_path, stage_meta = handle_stage_download(
+                            hub_kernel,
+                            dl_stage_id,
+                            auth_user=dl_auth_ctx,
+                            raw_token=raw_stage_tok if token_valid else None,
+                        )
+                        blob_size = int(blob_path.stat().st_size)
+                        self._headers_sent = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/gzip")
+                        self.send_header("Content-Length", str(blob_size))
+                        self.send_header("X-REXP-Stage-Sha256", str(stage_meta["stageId"]))
+                        self.send_header("Cache-Control", "private, no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        if self.close_connection:
+                            self.send_header("Connection", "close")
+                        self.end_headers()
+                        if self.command != "HEAD":
+                            with open(blob_path, "rb") as bf:
+                                while True:
+                                    chunk = bf.read(_STAGE_STREAM_CHUNK_BYTES)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                        self.wfile.flush()
+                        return
+
+                    # Zero-upload pre-check: `HEAD /api/plugins/jobs/stages/:stageId`
+                    m_stage_head = (
+                        _STAGE_HEAD_PATH_RE.fullmatch(norm_path)
+                        if self.command == "HEAD"
+                        else None
+                    )
+                    if m_stage_head is not None:
+                        self._drain_unread_body_or_close()
+                        auth_ctx = authenticate_hub_request(
+                            hub_kernel.plugin_host,
+                            self.headers,
+                            remote_addr=self._remote_addr(),
+                            hub_store=store,
+                        )
+                        if auth_ctx is None:
+                            self.respond(
+                                401,
+                                err_envelope("UNAUTHORIZED", "Unauthorized", status=401),
+                                close_connection=self.close_connection,
+                            )
+                            return
+                        if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                            self.respond(
+                                404,
+                                err_envelope("NOT_FOUND", f"Not found: HEAD {norm_path}", status=404),
+                            )
+                            return
+                        stage_meta = check_stage_head(hub_kernel, m_stage_head.group(1), auth_user=auth_ctx)
+                        self._headers_sent = True
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("X-REXP-Stage-Sha256", str(stage_meta["stageId"]))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        if self.close_connection:
+                            self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.flush()
+                        return
+
                     auth_ctx = authenticate_hub_request(
                         hub_kernel.plugin_host,
                         self.headers,
@@ -1164,6 +1401,67 @@ def make_hub_server(
                             close_connection=self.close_connection,
                         )
                         return
+
+                    # Streaming binary upload: `POST /api/plugins/jobs/stage`
+                    ct_media = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if (
+                        self.command == "POST"
+                        and norm_path == "/api/plugins/jobs/stage"
+                        and ct_media in _STAGE_BINARY_CONTENT_TYPES
+                    ):
+                        if getattr(auth_ctx, "role", None) == "viewer":
+                            self._drain_unread_body_or_close()
+                            raise RouteError(403, "Write access denied for viewer role", code="FORBIDDEN")
+                        if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                            self._drain_unread_body_or_close()
+                            self.respond(
+                                404,
+                                err_envelope("NOT_FOUND", f"Not found: POST {norm_path}", status=404),
+                            )
+                            return
+                        stage_store = get_stage_store(hub_kernel)
+                        stage_store.tmp_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_fd, tmp_name = tempfile.mkstemp(
+                            prefix=".http-stage.",
+                            suffix=".tmp",
+                            dir=str(stage_store.tmp_dir),
+                        )
+                        os.close(tmp_fd)
+                        tmp_path = Path(tmp_name)
+                        try:
+                            self._stream_binary_body_to_file(tmp_path, max_size=stage_store.max_stage_bytes)
+                            req_meta = {
+                                "scheme": self._effective_scheme(),
+                                "port": getattr(self.server, "server_port", None),
+                                "remoteAddr": self._remote_addr(),
+                                "_raw_archive_path": str(tmp_path),
+                            }
+                            handled, payload = hub_kernel.router.dispatch(
+                                "POST",
+                                raw_norm_path,
+                                query=query,
+                                body={},
+                                headers=dict(self.headers.items()),
+                                user=auth_ctx,
+                                meta=req_meta,
+                            )
+                        finally:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        if not handled:
+                            self.respond(
+                                404,
+                                err_envelope("NOT_FOUND", f"Not found: POST {norm_path}", status=404),
+                            )
+                            return
+                        if isinstance(payload, HttpResponse):
+                            self.respond_http_response(payload)
+                            return
+                        self.respond(200, payload if isinstance(payload, dict) else {"data": payload})
+                        return
+
                     if norm_path == "/mcp":
                         if self.command == "POST":
                             raw_body = self._read_raw_body()
@@ -1341,6 +1639,7 @@ def make_hub_server(
             super().server_close()
 
     server = HubHTTPServer((bind_host, port), Handler)
+    hub_kernel.set_runtime_bind(scheme="http", host=bind_host, port=int(server.server_port))
     server._hub_store = store  # type: ignore[attr-defined]
     server._hub_service = service  # type: ignore[attr-defined]
     server._hub_kernel = hub_kernel  # type: ignore[attr-defined]
@@ -1388,6 +1687,12 @@ def serve_hub(
                 server.socket,
                 server_side=True,
                 do_handshake_on_connect=False,
+            )
+            server._hub_kernel.set_runtime_bind(
+                scheme="https",
+                host=clean_host,
+                port=int(server.server_port),
+                insecure_tls=not verify_tls,
             )
         _warn_if_insecure_exposure(clean_host, server.server_port, server._hub_kernel)
         if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):

@@ -250,6 +250,41 @@ def _sort_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
     )
 
 
+def _build_inode_usage(total_inodes: int, used_inodes: int, avail_inodes: int) -> dict[str, int | float] | None:
+    total_i = int(total_inodes)
+    if total_i <= 0:
+        return None
+    used_i = max(0, int(used_inodes))
+    avail_i = max(0, int(avail_inodes))
+    used_pct = round(used_i * 100.0 / total_i, 2)
+    return {
+        "totalInodes": total_i,
+        "usedInodes": used_i,
+        "availInodes": avail_i,
+        "usedPct": used_pct,
+    }
+
+
+def _is_inode_exhausted(inode_usage: Mapping[str, Any] | None) -> bool:
+    if not isinstance(inode_usage, Mapping):
+        return False
+    total_i = int(inode_usage.get("totalInodes") or 0)
+    if total_i <= 0:
+        return False
+    avail_i = int(inode_usage.get("availInodes") or 0)
+    used_pct = float(inode_usage.get("usedPct") or 0.0)
+    return avail_i <= 0 or used_pct >= 99.5
+
+
+def _inode_exhausted_warning(inode_usage: Mapping[str, Any] | None) -> str:
+    if not _is_inode_exhausted(inode_usage) or not isinstance(inode_usage, Mapping):
+        return ""
+    avail_i = int(inode_usage.get("availInodes") or 0)
+    used_pct = float(inode_usage.get("usedPct") or 0.0)
+    pct_text = f"{int(round(used_pct))}%" if abs(used_pct - round(used_pct)) < 1e-6 else f"{used_pct:.2f}%"
+    return f"Inode quota exhausted ({pct_text} used, {avail_i} free inodes); writes will fail with ENOSPC"
+
+
 def _probe_local_mount(
     mount_path: str,
     *,
@@ -362,6 +397,21 @@ def _probe_local_mount(
     except OSError:
         disk_usage = None
 
+    inode_usage: dict[str, int | float] | None = None
+    if hasattr(os, "statvfs"):
+        try:
+            st = os.statvfs(root_real)
+            total_i = int(st.f_files)
+            if total_i > 0:
+                free_i = int(st.f_ffree)
+                avail_i = int(st.f_favail)
+                used_i = max(0, total_i - free_i)
+                inode_usage = _build_inode_usage(total_i, used_i, avail_i)
+        except OSError:
+            inode_usage = None
+    inode_exhausted = _is_inode_exhausted(inode_usage)
+    inode_warning = _inode_exhausted_warning(inode_usage)
+
     target_real = root_real
     if clean_subpath:
         target_candidate = os.path.join(root_real, *clean_subpath.split("/"))
@@ -385,6 +435,9 @@ def _probe_local_mount(
                 "truncated": False,
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
+                "inodeUsage": inode_usage,
+                "inodeExhausted": inode_exhausted,
+                "warning": inode_warning,
                 "checkedAt": checked_at,
                 "error": "Subpath resolves outside zone mount path or into a hidden directory",
                 "subpathEscaped": True,
@@ -402,6 +455,9 @@ def _probe_local_mount(
                 "truncated": False,
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
+                "inodeUsage": inode_usage,
+                "inodeExhausted": inode_exhausted,
+                "warning": inode_warning,
                 "checkedAt": checked_at,
                 "error": str(exc),
             }
@@ -416,6 +472,9 @@ def _probe_local_mount(
                 "truncated": False,
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
+                "inodeUsage": inode_usage,
+                "inodeExhausted": inode_exhausted,
+                "warning": inode_warning,
                 "checkedAt": checked_at,
                 "error": f"Subpath not found or not a directory: {clean_subpath}",
             }
@@ -450,6 +509,9 @@ def _probe_local_mount(
             "truncated": False,
             "subpath": clean_subpath,
             "diskUsage": disk_usage,
+            "inodeUsage": inode_usage,
+            "inodeExhausted": inode_exhausted,
+            "warning": inode_warning,
             "checkedAt": checked_at,
             "error": str(exc),
         }
@@ -469,6 +531,9 @@ def _probe_local_mount(
         "truncated": truncated,
         "subpath": clean_subpath,
         "diskUsage": disk_usage,
+        "inodeUsage": inode_usage,
+        "inodeExhausted": inode_exhausted,
+        "warning": inode_warning,
         "checkedAt": checked_at,
         "error": "",
     }
@@ -526,11 +591,23 @@ def _build_remote_probe_command(
         "if ($i ~ /^([0-9]+%|-)$/ && $(i-3) ~ /^[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-1) ~ /^[0-9]+$/) "
         f'{{printf "{pfx}DF=%s %s %s\\n", $(i-3), $(i-2), $(i-1); exit}}}}\''
     )
+    df_inodes_dot_cmd = (
+        "df -i -P -- . 2>/dev/null | awk '"
+        "NR==2 {for (i=4; i<=NF; i++) "
+        "if ($i ~ /^([0-9]+%|-)$/ && $(i-3) ~ /^[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-1) ~ /^[0-9]+$/) "
+        f'{{printf "{pfx}INODES=%s %s %s\\n", $(i-3), $(i-2), $(i-1); exit}}}}\''
+    )
     df_rp_cmd = (
         "df -B1 -P -- \"$rp/\" 2>/dev/null | awk '"
         "NR==2 {for (i=4; i<=NF; i++) "
         "if ($i ~ /^([0-9]+%|-)$/ && $(i-3) ~ /^[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-1) ~ /^[0-9]+$/) "
         f'{{printf "{pfx}DF=%s %s %s\\n", $(i-3), $(i-2), $(i-1); exit}}}}\''
+    )
+    df_inodes_rp_cmd = (
+        "df -i -P -- \"$rp/\" 2>/dev/null | awk '"
+        "NR==2 {for (i=4; i<=NF; i++) "
+        "if ($i ~ /^([0-9]+%|-)$/ && $(i-3) ~ /^[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-1) ~ /^[0-9]+$/) "
+        f'{{printf "{pfx}INODES=%s %s %s\\n", $(i-3), $(i-2), $(i-1); exit}}}}\''
     )
     ls_dot_cmd = (
         f"ls -1F -- . 2>/dev/null | awk -v lim={limit} "
@@ -551,6 +628,7 @@ def _build_remote_probe_command(
             f"    printf '%s%s\\n' '{pfx}REALROOT=' \"$rp\"; "
             f"    case \"$rp\" in {forbidden_pat}) echo '{pfx}FORBIDDEN_ROOT=1'; exit 0 ;; esac; "
             f"    {df_dot_cmd}; "
+            f"    {df_inodes_dot_cmd}; "
             f"    {ls_dot_cmd}; "
             "  ); "
             f"else echo '{pfx}EXISTS=0'; fi"
@@ -572,6 +650,7 @@ def _build_remote_probe_command(
         f"      {forbidden_pat}) echo '{pfx}FORBIDDEN_ROOT=1'; ;; "
         "      *) "
         f"        {df_rp_cmd}; "
+        f"        {df_inodes_rp_cmd}; "
         "        if [ -d \"$t\" ]; then "
         "          ( "
         f"            cd -P -- \"$t\" 2>/dev/null || {{ echo '{pfx}SUBPATH_EXISTS=0'; exit 0; }}; "
@@ -660,6 +739,7 @@ def _probe_remote_mount(
     subpath_exists_marker: str | None = None
     subpath_escape_marker: str | None = None
     disk_usage: dict[str, int] | None = None
+    inode_usage: dict[str, int | float] | None = None
     total_marker: int | None = None
     raw_entries: list[dict[str, str]] = []
     pfx_len = len(marker_prefix)
@@ -689,6 +769,10 @@ def _probe_remote_mount(
                         "usedBytes": int(parts[1]),
                         "availBytes": int(parts[2]),
                     }
+            elif rest.startswith("INODES="):
+                parts = rest.split("=", 1)[1].strip().split()
+                if len(parts) == 3 and all(p.isdigit() for p in parts):
+                    inode_usage = _build_inode_usage(int(parts[0]), int(parts[1]), int(parts[2]))
             elif rest.startswith("TOTAL="):
                 raw_tot = rest.split("=", 1)[1].strip()
                 if raw_tot.isdigit():
@@ -766,6 +850,9 @@ def _probe_remote_mount(
                 "error": f"Resolved mount path is forbidden: {exc}",
             }
 
+    inode_exhausted = _is_inode_exhausted(inode_usage)
+    inode_warning = _inode_exhausted_warning(inode_usage)
+
     if clean_subpath:
         if realroot_marker and realtarget_marker:
             norm_rr = posixpath.normpath(realroot_marker)
@@ -787,6 +874,9 @@ def _probe_remote_mount(
                 "truncated": False,
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
+                "inodeUsage": inode_usage,
+                "inodeExhausted": inode_exhausted,
+                "warning": inode_warning,
                 "checkedAt": checked_at,
                 "error": "Subpath resolves outside zone mount path or into a hidden directory",
                 "subpathEscaped": True,
@@ -802,6 +892,9 @@ def _probe_remote_mount(
                 "truncated": False,
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
+                "inodeUsage": inode_usage,
+                "inodeExhausted": inode_exhausted,
+                "warning": inode_warning,
                 "checkedAt": checked_at,
                 "error": f"Subpath not found or not a directory: {clean_subpath}",
             }
@@ -821,6 +914,9 @@ def _probe_remote_mount(
         "truncated": truncated,
         "subpath": clean_subpath,
         "diskUsage": disk_usage,
+        "inodeUsage": inode_usage,
+        "inodeExhausted": inode_exhausted,
+        "warning": inode_warning,
         "checkedAt": checked_at,
         "error": "",
     }
@@ -1199,12 +1295,27 @@ class ZonesModulePlugin:
                 "usedBytes": int(raw_du.get("usedBytes") or 0),
                 "availBytes": int(raw_du.get("availBytes") or 0),
             }
+        raw_iu = probe_result.get("inodeUsage")
+        inode_usage: dict[str, int | float] | None = None
+        if isinstance(raw_iu, Mapping):
+            inode_usage = _build_inode_usage(
+                int(raw_iu.get("totalInodes") or 0),
+                int(raw_iu.get("usedInodes") or 0),
+                int(raw_iu.get("availInodes") or 0),
+            )
+        inode_exhausted = _is_inode_exhausted(inode_usage)
+        warning = str(probe_result.get("warning") or "")
+        if not warning and inode_exhausted:
+            warning = _inode_exhausted_warning(inode_usage)
         return {
             "zone": str(spec["zone"]),
             "label": str(spec.get("label") or spec["zone"]),
             "mountPath": mount_path,
             "subpath": str(probe_result.get("subpath") or ""),
             "diskUsage": disk_usage,
+            "inodeUsage": inode_usage,
+            "inodeExhausted": inode_exhausted,
+            "warning": warning,
             "config": {
                 "mountPath": mount_path,
                 "probeNode": spec.get("probeNode"),

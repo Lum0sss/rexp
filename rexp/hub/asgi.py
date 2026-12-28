@@ -2,7 +2,7 @@
 
 Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 - Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
-  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 26 unified micro-kernel tools
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 27 unified micro-kernel tools
   with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
 - Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
   `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
@@ -19,7 +19,9 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import json
 import logging
+import os
 from pathlib import Path, PureWindowsPath
+import tempfile
 import time
 from typing import Any, AsyncIterator, Mapping, Optional
 from urllib.parse import parse_qs, quote, unquote
@@ -45,6 +47,10 @@ from rexp.hub.http_api import (
     _SAFE_HTTP_METHODS,
     _SECRET_TRACE_RE,
     _SINGLETON_SECURITY_HEADERS,
+    _STAGE_BINARY_CONTENT_TYPES,
+    _STAGE_DOWNLOAD_PATH_RE,
+    _STAGE_HEAD_PATH_RE,
+    _STAGE_STREAM_CHUNK_BYTES,
     _WIN_DRIVE_RE,
     HubApi,
     _collect_allowed_hosts,
@@ -68,6 +74,12 @@ from rexp.hub.plugins.modules.ai_mcp import (
     execute_mcp_tool,
     get_mcp_tool_annotations_dict,
     get_mcp_tool_description,
+)
+from rexp.hub.plugins.modules.jobs import (
+    STAGE_DOWNLOAD_TOKEN_RE,
+    check_stage_head,
+    get_stage_store,
+    handle_stage_download,
 )
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
@@ -276,6 +288,9 @@ def build_kernel_fastmcp(
         workdir: Optional[str] = None,
         signal_before_end: Optional[str] = None,
         extra_env: Optional[dict[str, str]] = None,
+        stage_id: Optional[str] = None,
+        stage_target_dir: Optional[str] = None,
+        inline_files: Optional[list[dict[str, Any]]] = None,
     ) -> CallToolResult:
         return await _invoke(
             "slurm_submit_job",
@@ -297,6 +312,28 @@ def build_kernel_fastmcp(
                 "workdir": workdir,
                 "signal_before_end": signal_before_end,
                 "extra_env": extra_env,
+                "stageId": stage_id,
+                "stageTargetDir": stage_target_dir,
+                "inlineFiles": inline_files,
+            },
+        )
+
+    @fastmcp.tool(
+        name="slurm_stage_files",
+        description=_description_for("slurm_stage_files"),
+        annotations=_annotations_for("slurm_stage_files"),
+    )
+    async def slurm_stage_files(
+        files: list[dict[str, Any]],
+        label: Optional[str] = None,
+        ttlSeconds: Optional[int] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_stage_files",
+            {
+                "files": files,
+                "label": label,
+                "ttlSeconds": ttlSeconds,
             },
         )
 
@@ -774,6 +811,9 @@ def create_hub_asgi_app(
                 hub_store.close()
             raise
 
+    if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 and hub_kernel.runtime_port is None:
+        hub_kernel.set_runtime_bind(scheme="http", host=bind_host, port=port)
+
     auth_context_var: ContextVar[AuthContext | None] = ContextVar("rexp_asgi_auth_ctx", default=None)
     fastmcp = build_kernel_fastmcp(hub_kernel, auth_context_var=auth_context_var)
     mcp_starlette_app = fastmcp.streamable_http_app()
@@ -807,6 +847,7 @@ def create_hub_asgi_app(
         headers: _AsgiHeaders,
         check_csrf: bool = False,
         require_json_if_body: bool = False,
+        allow_binary_content_types: bool = False,
     ) -> tuple[str, int | None]:
         for low_hdr in _SINGLETON_LOWER:
             if headers.count(low_hdr) > 1:
@@ -857,7 +898,9 @@ def create_hub_asgi_app(
             if has_body:
                 ct_raw = (headers.get("content-type") or "").strip()
                 media_type = ct_raw.split(";", 1)[0].strip().lower()
-                if media_type != "application/json":
+                if media_type != "application/json" and not (
+                    allow_binary_content_types and media_type in _STAGE_BINARY_CONTENT_TYPES
+                ):
                     raise RouteError(
                         415,
                         "Unsupported Media Type: expected application/json",
@@ -1216,11 +1259,18 @@ def create_hub_asgi_app(
         _, _, norm_path, raw_norm_path = _paths_from_scope(request.scope)
 
         try:
+            ct_media = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            is_stage_binary_upload = (
+                method == "POST"
+                and norm_path == "/api/plugins/jobs/stage"
+                and ct_media in _STAGE_BINARY_CONTENT_TYPES
+            )
             _check_security(
                 request.scope,
                 headers=headers,
                 check_csrf=(method != "OPTIONS"),
                 require_json_if_body=(method in ("POST", "PUT", "PATCH", "DELETE")),
+                allow_binary_content_types=is_stage_binary_upload,
             )
 
             if method == "OPTIONS" and norm_path.startswith("/api/"):
@@ -1235,7 +1285,11 @@ def create_hub_asgi_app(
             async def _read_json_obj() -> dict[str, Any]:
                 if method not in ("POST", "PUT", "PATCH", "DELETE"):
                     return {}
-                max_size = _MAX_SUBMIT_BODY_BYTES if norm_path.endswith("/submit") else _MAX_JSON_BODY_BYTES
+                max_size = (
+                    _MAX_SUBMIT_BODY_BYTES
+                    if (norm_path.endswith("/submit") or norm_path == "/api/plugins/jobs/stage")
+                    else _MAX_JSON_BODY_BYTES
+                )
                 raw_cl = (headers.get("content-length") or "").strip()
                 if raw_cl.isdigit() and int(raw_cl) > max_size:
                     raise RouteError(413, "Payload Too Large", code="PAYLOAD_TOO_LARGE")
@@ -1271,18 +1325,227 @@ def create_hub_asgi_app(
                 or norm_path.startswith("/api/preemption/")
             )
             if is_kernel_route:
+                # Dual-auth raw stage archive download: `GET/HEAD /api/plugins/jobs/stages/:stageId/download`
+                m_stage_dl = (
+                    _STAGE_DOWNLOAD_PATH_RE.fullmatch(norm_path)
+                    if method in ("GET", "HEAD")
+                    else None
+                )
+                if m_stage_dl is not None:
+                    dl_stage_id = m_stage_dl.group(1)
+                    raw_stage_tok: str | None = None
+                    auth_hdr_raw = str(headers.get("authorization") or "").strip()
+                    if auth_hdr_raw.startswith("Bearer "):
+                        cand_tok = auth_hdr_raw[7:].strip()
+                        if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
+                            raw_stage_tok = cand_tok
+                    if raw_stage_tok is None and query.get("token"):
+                        raw_stage_tok = str(query.get("token") or "").strip() or None
+
+                    dl_auth_ctx: AuthContext | None = None
+                    token_valid = False
+                    if raw_stage_tok:
+                        if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                            return _json_resp(
+                                404,
+                                err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404),
+                            )
+                        try:
+                            token_valid = await anyio.to_thread.run_sync(
+                                lambda: get_stage_store(hub_kernel).verify_download_token(
+                                    raw_stage_tok, dl_stage_id
+                                )
+                            )
+                        except Exception:
+                            token_valid = False
+                        if not token_valid:
+                            return _json_resp(
+                                401,
+                                err_envelope("UNAUTHORIZED", "Invalid or expired stage download token", status=401),
+                            )
+                    else:
+                        dl_auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
+                        if dl_auth_ctx is None:
+                            return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                    if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                        return _json_resp(
+                            404,
+                            err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404),
+                        )
+                    blob_path, stage_meta = await anyio.to_thread.run_sync(
+                        lambda: handle_stage_download(
+                            hub_kernel,
+                            dl_stage_id,
+                            auth_user=dl_auth_ctx,
+                            raw_token=raw_stage_tok if token_valid else None,
+                        )
+                    )
+                    blob_size = int(blob_path.stat().st_size)
+                    dl_headers = {
+                        "Content-Length": str(blob_size),
+                        "X-REXP-Stage-Sha256": str(stage_meta["stageId"]),
+                        "Cache-Control": "private, no-store",
+                        "X-Content-Type-Options": "nosniff",
+                    }
+                    if method == "HEAD":
+                        return Response(
+                            content=b"",
+                            status_code=200,
+                            media_type="application/gzip",
+                            headers=dl_headers,
+                        )
+
+                    async def _stream_stage_blob() -> AsyncIterator[bytes]:
+                        fh = await anyio.to_thread.run_sync(lambda: open(blob_path, "rb"))
+                        try:
+                            while True:
+                                chunk = await anyio.to_thread.run_sync(fh.read, _STAGE_STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                yield chunk
+                        finally:
+                            await anyio.to_thread.run_sync(fh.close)
+
+                    return StreamingResponse(
+                        _stream_stage_blob(),
+                        status_code=200,
+                        media_type="application/gzip",
+                        headers=dl_headers,
+                    )
+
+                # Zero-upload pre-check: `HEAD /api/plugins/jobs/stages/:stageId`
+                m_stage_head = (
+                    _STAGE_HEAD_PATH_RE.fullmatch(norm_path)
+                    if method == "HEAD"
+                    else None
+                )
+                if m_stage_head is not None:
+                    auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
+                    if auth_ctx is None:
+                        return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
+                    if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                        return _json_resp(
+                            404,
+                            err_envelope("NOT_FOUND", f"Not found: HEAD {norm_path}", status=404),
+                        )
+                    stage_meta = await anyio.to_thread.run_sync(
+                        lambda: check_stage_head(hub_kernel, m_stage_head.group(1), auth_user=auth_ctx)
+                    )
+                    return Response(
+                        content=b"",
+                        status_code=200,
+                        headers={
+                            "Content-Length": "0",
+                            "X-REXP-Stage-Sha256": str(stage_meta["stageId"]),
+                            "Cache-Control": "no-store",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
+
                 auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
                 if auth_ctx is None:
                     return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
-                body = await _read_json_obj()
-                dispatch_method = "GET" if method == "HEAD" else method
+
                 server_info = request.scope.get("server")
-                server_port = server_info[1] if isinstance(server_info, (tuple, list)) and len(server_info) >= 2 else port
-                req_meta = {
-                    "scheme": _effective_scheme(request.scope, headers, remote_addr),
+                server_port = (
+                    server_info[1]
+                    if isinstance(server_info, (tuple, list)) and len(server_info) >= 2
+                    else port
+                )
+                eff_scheme = _effective_scheme(request.scope, headers, remote_addr)
+                if (
+                    isinstance(server_port, int)
+                    and not isinstance(server_port, bool)
+                    and 1 <= server_port <= 65535
+                    and hub_kernel.runtime_port != server_port
+                ):
+                    hub_kernel.set_runtime_bind(
+                        scheme=eff_scheme,
+                        host=bind_host,
+                        port=server_port,
+                        insecure_tls=bool(hub_kernel.runtime_insecure_tls),
+                    )
+                req_meta: dict[str, Any] = {
+                    "scheme": eff_scheme,
                     "port": server_port,
                     "remoteAddr": remote_addr,
                 }
+
+                # Streaming binary upload: `POST /api/plugins/jobs/stage`
+                if is_stage_binary_upload:
+                    if getattr(auth_ctx, "role", None) == "viewer":
+                        raise RouteError(403, "Write access denied for viewer role", code="FORBIDDEN")
+                    if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                        return _json_resp(
+                            404,
+                            err_envelope("NOT_FOUND", f"Not found: POST {norm_path}", status=404),
+                        )
+                    stage_store = await anyio.to_thread.run_sync(get_stage_store, hub_kernel)
+                    max_stage = int(stage_store.max_stage_bytes)
+                    raw_cl = (headers.get("content-length") or "").strip()
+                    if raw_cl.isdigit() and int(raw_cl) > max_stage:
+                        raise RouteError(
+                            413,
+                            f"Stage archive exceeds maximum size ({max_stage} bytes)",
+                            code="STAGE_TOO_LARGE",
+                        )
+
+                    def _alloc_tmp() -> Path:
+                        stage_store.tmp_dir.mkdir(parents=True, exist_ok=True)
+                        fd, name = tempfile.mkstemp(
+                            prefix=".asgi-stage.",
+                            suffix=".tmp",
+                            dir=str(stage_store.tmp_dir),
+                        )
+                        os.close(fd)
+                        return Path(name)
+
+                    tmp_path = await anyio.to_thread.run_sync(_alloc_tmp)
+                    try:
+                        fh = await anyio.to_thread.run_sync(lambda: open(tmp_path, "wb"))
+                        total = 0
+                        try:
+                            async for chunk in request.stream():
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > max_stage:
+                                    raise RouteError(
+                                        413,
+                                        f"Stage archive exceeds maximum size ({max_stage} bytes)",
+                                        code="STAGE_TOO_LARGE",
+                                    )
+                                await anyio.to_thread.run_sync(fh.write, chunk)
+                        finally:
+                            await anyio.to_thread.run_sync(fh.close)
+                        req_meta["_raw_archive_path"] = str(tmp_path)
+                        handled, payload = await anyio.to_thread.run_sync(
+                            lambda: hub_kernel.router.dispatch(
+                                "POST",
+                                raw_norm_path,
+                                query=query,
+                                body={},
+                                headers=headers,
+                                user=auth_ctx,
+                                meta=req_meta,
+                            )
+                        )
+                    finally:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if not handled:
+                        return _json_resp(
+                            404,
+                            err_envelope("NOT_FOUND", f"Not found: POST {norm_path}", status=404),
+                        )
+                    if isinstance(payload, HttpResponse):
+                        return _http_response_to_fastapi(payload, head_only=False)
+                    return _json_resp(200, payload if isinstance(payload, dict) else {"data": payload})
+
+                body = await _read_json_obj()
+                dispatch_method = "GET" if method == "HEAD" else method
                 handled, payload = await anyio.to_thread.run_sync(
                     lambda: hub_kernel.router.dispatch(
                         dispatch_method,
@@ -1455,6 +1718,12 @@ def serve_hub_asgi(
         monitoring_mode=monitoring_mode,
         standby_grace_s=standby_grace_s,
         allowed_hosts=allowed_hosts,
+    )
+    app.state.hub_kernel.set_runtime_bind(
+        scheme="https" if cert else "http",
+        host=clean_host,
+        port=port,
+        insecure_tls=bool(cert and not verify_tls),
     )
     _warn_if_insecure_exposure(clean_host, port, app.state.hub_kernel)
     uvicorn.run(
