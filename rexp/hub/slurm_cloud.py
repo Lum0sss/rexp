@@ -87,7 +87,7 @@ _PRIVILEGED_ATOMIC_WRITE_PY = (
     "        f.flush()\n"
     "        os.fsync(f.fileno())\n"
     "    os.chmod(tmp, mode)\n"
-    "    if hasattr(os, 'chown'):\n"
+    "    if hasattr(os, 'chown') and hasattr(os, 'geteuid') and os.geteuid() == 0:\n"
     "        os.chown(tmp, 0, 0)\n"
     "    os.replace(tmp, str(dest))\n"
     "    tmp = None\n"
