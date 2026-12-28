@@ -47,7 +47,9 @@ function splitWatts(w: number): { value: string; unit: string } {
  */
 export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summary: ClusterSummary | undefined }) {
   // One aggregation for the whole fleet — the exact `nodeAgg` the cards, rows and drawer use, so
-  // "空闲 / 总数 / 故障屏蔽" can never disagree between the band and the cards below it.
+  // "空闲 / 总数 / 故障屏蔽" can never disagree between the band and the cards below it. Busy and
+  // average compute use the Hub's pmon-aware rule (lib/fleet `isGpuBusy` / `effectiveGpuUtil`),
+  // so `busy` equals the Hub's `summary.activeGpus` for the same cards.
   const derived = useMemo(() => {
     let utilSum = 0;
     let count = 0;
@@ -107,7 +109,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
             ? "暂无 GPU"
             : `${idle > 0 ? "可立即分配" : "可用卡均已占用"}${excludedCount > 0 ? `，${excludedCount} 张故障屏蔽` : ""}`
         }
-        title="无进程、算力 ≤ 5%、显存 ≤ 500 MiB 且未被排除的 GPU；故障屏蔽卡不计入总数"
+        title="无计算进程、进程级 SM/显存带宽 ≤ 5%、显存 ≤ 500 MiB 且未被排除的 GPU；故障屏蔽卡不计入总数"
       />
       <Stat
         icon={Activity}
@@ -120,7 +122,7 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
             : `${active} / ${total} 张忙碌`
         }
         captionClass={derived.zombie + derived.rogue > 0 ? "text-warn" : undefined}
-        title="可用 GPU 的平均利用率；忙碌 = 利用率 ≥ 30% 或有计算进程；僵尸 = 占显存但 30 分钟无算力；野进程 = 未经 Slurm 占卡"
+        title="可用 GPU 的平均算力（取进程级 SM/显存带宽，无 pmon 时取设备利用率）；忙碌 = 有计算进程或进程 SM/显存带宽 ≥ 30%；僵尸 = 占显存但 30 分钟无算力；野进程 = 未经 Slurm 占卡"
       />
       <Stat
         icon={HardDrive}

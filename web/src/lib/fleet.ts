@@ -49,11 +49,23 @@ export function zoneMeta(zoneId: string): ZoneMeta | undefined {
 /**
  * The suffix shown after a zone's generic label: the Hub-configured name (`zoneLabels[zoneId]`,
  * trimmed) when there is one, else the built-in tier (`""` for Zone A / B in the public build).
+ * Configured names are looked up by the id as given, then its canonical zone (`zoneOfTag`); the cloud
+ * zone also answers to its Slurm partition spelling, so a Hub configured with
+ * `zoneLabels: { "zone-cloud": … }` names `cloud` too (`cloud` wins when both are set). The built-in
+ * tier belongs to the id as given only (`zoneLabel` canonicalises first; the storage strip compares
+ * against the raw id's tier).
  */
 export function zoneDisplayTier(zoneId: ZoneId | string, zoneLabels?: ZoneLabels | null): string {
-  if (zoneLabels && typeof zoneLabels === "object" && Object.prototype.hasOwnProperty.call(zoneLabels, zoneId)) {
-    const custom = cleanZoneText(zoneLabels[zoneId]);
-    if (custom) return custom;
+  const canonical = zoneOfTag(zoneId);
+  if (zoneLabels && typeof zoneLabels === "object") {
+    const keys = new Set<string>([zoneId]);
+    if (canonical === "cloud") for (const k of CLOUD_LABEL_KEYS) keys.add(k);
+    else if (canonical) keys.add(canonical);
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(zoneLabels, key)) continue;
+      const custom = cleanZoneText(zoneLabels[key]);
+      if (custom) return custom;
+    }
   }
   return zoneMeta(zoneId)?.tier ?? "";
 }
@@ -90,22 +102,29 @@ export function isZoneId(z: unknown): z is ZoneId {
   return typeof z === "string" && ZONE_IDS.has(z);
 }
 
+/** `zoneLabels` keys that name the cloud zone, in lookup order (see `zoneDisplayTier`). */
+const CLOUD_LABEL_KEYS = ["cloud", "zone-cloud"] as const;
+
 /**
- * Slurm spellings of the cloud zone: the `zone-cloud` partition a Hub attaches cloud instances to
- * (`rexp/hub/slurm_cloud.py` DEFAULT_CLOUD_PARTITION) and the bare `cloud` feature every attached
- * node carries (also the only cloud marker when an admin picks a custom partition).
+ * Cloud zone taxonomy, same as the Hub's `zones.is_cloud_zone_id`: the bare `cloud` feature every
+ * attached node carries, the `zone-cloud` partition a Hub attaches cloud instances to
+ * (`rexp/hub/slurm_cloud.py` DEFAULT_CLOUD_PARTITION), and any `cloud-*` / `zone-cloud-*`
+ * variant (`zone-cloud-v2`, `cloud-autodl`).
  */
-const CLOUD_ZONE_TAGS: ReadonlySet<string> = new Set(["zone-cloud", "cloud"]);
+function isCloudZoneTag(t: string): boolean {
+  return t === "cloud" || t === "zone-cloud" || t.startsWith("cloud-") || t.startsWith("zone-cloud-");
+}
 
 /**
  * The zone a Slurm partition / feature tag (or a node's `zone` field) names: `zone-a` / `zone-b` /
- * `zone-c` verbatim, `zone-cloud` / `cloud` → `cloud`; anything else (`gpu`, `zone-x`) → null.
- * Case-insensitive and trimmed.
+ * `zone-c` verbatim, the cloud spellings (`isCloudZoneTag`) → `cloud`; anything else (`gpu`,
+ * `zone-x`, `zone-cloudy`) → null. Case-insensitive and trimmed; trailing `*` (sinfo's default
+ * partition marker, `zone-a*`) is ignored.
  */
 export function zoneOfTag(tag: unknown): ZoneId | null {
   if (typeof tag !== "string") return null;
-  const t = tag.trim().toLowerCase();
-  if (CLOUD_ZONE_TAGS.has(t)) return "cloud";
+  const t = tag.trim().replace(/\*+$/, "").toLowerCase();
+  if (isCloudZoneTag(t)) return "cloud";
   return t.startsWith("zone-") && isZoneId(t) ? t : null;
 }
 
@@ -179,12 +198,15 @@ export function gpuTypeLabel(t: string): string {
 /**
  * Slurm GRES type key for an nvidia-smi name (or a GRES type), matching the lab's convention:
  * "NVIDIA GeForce RTX 4080 SUPER" → "rtx4080s", "Tesla V100-SXM2-16GB" → "v100",
- * "NVIDIA H100 80GB HBM3" → "h100", "a100_80g" → "a100". Memory size and packaging (SXM / PCIe /
- * NVL / HBM) are dropped; a model whose name ends in "G" without a separator ("A10G") is kept.
+ * "NVIDIA H100 80GB HBM3" → "h100", "a100_80g" → "a100", "NVIDIA RTX PRO 6000 Blackwell Server
+ * Edition" / "rtx_pro_6000" → "rtxpro6000". Memory size, packaging (SXM / PCIe / NVL / HBM) and
+ * edition words (Blackwell / Max-Q / Server / Workstation Edition) are dropped; a model whose name
+ * ends in "G" without a separator ("A10G") is kept.
  */
 export function gpuTypeKey(name: string): string {
   return ` ${name} `
     .replace(/\b(?:NVIDIA|GeForce|Tesla|Quadro)\b/gi, " ")
+    .replace(/\b(?:Server|Workstation)\s+Edition\b|\bBlackwell\b|\bMax-Q\b/gi, " ")
     .replace(/[-_\s](?:SXM\d*|PCIe|NVL|NVLink)(?![A-Za-z0-9])/gi, " ")
     .replace(/[-_\s]\d{1,3}\s*G(?:i?B)?(?![A-Za-z0-9])/gi, " ")
     .replace(/\bHBM\d*e?\b/gi, " ")
@@ -248,7 +270,10 @@ export function isPerTypeFeature(f: string): boolean {
   return k === "fp16" || k === "bf16" || k === "fp8" || k === "fp4" || k === "fp64" || /^vram\d+g$/.test(k);
 }
 
-/** Same table the hub ships as `capabilities.gpuTypeFeatures` (used when an older hub omits it). */
+/**
+ * Same table the hub ships as `capabilities.gpuTypeFeatures` (used when an older hub omits it),
+ * keyed by GRES type as the Hub spells it (`rtx_pro_6000`, see `rexp/hub/slurm_cloud.py`).
+ */
 const KNOWN_TYPE_FEATURES: Record<string, string[]> = {
   v100: ["fp16", "vram32g"],
   rtx2080ti: ["fp16", "vram22g"],
@@ -257,9 +282,16 @@ const KNOWN_TYPE_FEATURES: Record<string, string[]> = {
   rtx4080s: ["fp16", "bf16", "fp8", "vram32g"],
   rtx4090: ["fp16", "bf16", "fp8", "vram24g"],
   rtx5090: ["fp16", "bf16", "fp8", "fp4", "vram32g"],
+  rtx_pro_6000: ["fp16", "bf16", "fp8", "fp4", "vram96g"],
   a100: ["fp16", "bf16", "vram80g"],
   h100: ["fp16", "bf16", "fp8", "vram80g"],
+  bw1000: ["fp16", "bf16", "vram64g"],
 };
+
+/** `KNOWN_TYPE_FEATURES` by model key (`gpuTypeKey`): `rtx_pro_6000` also answers nvidia-smi's long name. */
+const KNOWN_BY_KEY: ReadonlyMap<string, { name: string; features: string[] }> = new Map(
+  Object.entries(KNOWN_TYPE_FEATURES).map(([name, features]) => [gpuTypeKey(name), { name, features }])
+);
 
 /** Precision by architecture when a model is not in the table (no VRAM claim: it varies by SKU). */
 function archFeatures(key: string): string[] | null {
@@ -312,13 +344,16 @@ export function gpuTypeFeatures(type: string, table?: Record<string, string[]> |
       if (memCompatible(mem, t, lowered)) return lowered;
     }
   }
-  const known = KNOWN_TYPE_FEATURES[key];
-  if (known && memCompatible(mem, key, known)) return known;
+  const known = KNOWN_BY_KEY.get(key);
+  if (known && memCompatible(mem, known.name, known.features)) return known.features;
   // Same model, other memory SKU: keep the precision tags, take the VRAM tier from the suffix.
-  const precision = known ? known.filter((f) => !VRAM_TAG_RE.test(f)) : archFeatures(key);
+  const precision = known ? known.features.filter((f) => !VRAM_TAG_RE.test(f)) : archFeatures(key);
   if (!precision) return null;
   return mem !== null ? [...precision, `vram${mem}g`] : precision;
 }
+
+/** A GPU model tag (`rtx4090`, `a100`, `rtx_pro_6000`). */
+const MODEL_TAG_RE = /^(?:rtx|gtx|tesla|[avhlb])(?:_?pro_?)?\d/;
 
 export function featureLabel(f: string): string {
   const k = f.toLowerCase();
@@ -330,7 +365,7 @@ export function featureLabel(f: string): string {
   if (vram) return `${vram[1]}G 显存`;
   const zone = zoneOfTag(k);
   if (zone) return zoneMeta(zone)?.label ?? k;
-  if (/^(rtx|gtx|tesla|[avhlb])\d/.test(k)) return gpuTypeLabel(k);
+  if (MODEL_TAG_RE.test(k)) return gpuTypeLabel(k);
   return f;
 }
 
@@ -346,7 +381,7 @@ export function featureKind(f: string): FeatureKind {
   if (/^vram\d+g$/.test(k)) return "vram";
   // `zone-*` partitions plus the bare `cloud` feature: the zone is shown on its own, never as a tag pill.
   if (k.startsWith("zone-") || zoneOfTag(k) !== null) return "zone";
-  if (/^(rtx|gtx|tesla|[avhlb])\d/.test(k)) return "model";
+  if (MODEL_TAG_RE.test(k)) return "model";
   return "other";
 }
 
@@ -431,6 +466,49 @@ export function slurmToPhysical(
     }
     return s;
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Compute activity: one rule for the matrix, node / fleet aggregates and the summary carry
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The Hub's `compute_summary` busy bound (percent). */
+export const GPU_BUSY_PCT = 30;
+
+const finiteNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+type GpuActivity = Pick<GpuMetric, "util" | "pmonAvailable" | "pmonSmPct" | "pmonMemPct" | "processes">;
+
+/**
+ * Compute utilisation a card is drawn and averaged with (0..100), with the precedence of the Hub's
+ * `store._is_gpu_stalling_now`: process-level pmon first, device-level `util` only without it.
+ * - pmon SM / memory-controller readings → the higher of the two;
+ * - pmon collected, nothing numeric and no process on the card → 0. Device `util` is never trusted
+ *   there: R595 reports 100 % on an idle RTX PRO 6000 Blackwell;
+ * - otherwise (older Hub, collector without pmon, an occupied card pmon did not sample) → `util`.
+ */
+export function effectiveGpuUtil(g: GpuActivity): number {
+  const sm = finiteNum(g.pmonSmPct);
+  const mem = finiteNum(g.pmonMemPct);
+  let pct: number;
+  if (sm !== null || mem !== null) pct = Math.max(sm ?? 0, mem ?? 0);
+  else if (g.pmonAvailable === true && (g.processes?.length ?? 0) === 0) pct = 0;
+  else pct = finiteNum(g.util) ?? 0;
+  return Math.max(0, Math.min(100, pct));
+}
+
+/**
+ * Busy, exactly as the Hub's `compute_summary` counts `activeGpus`: a compute process on the card,
+ * pmon SM or memory-controller activity ≥ 30 %, or (only without pmon, and only while the Hub does
+ * not call the card idle) device `util` ≥ 30 %.
+ */
+export function isGpuBusy(g: GpuActivity & Pick<GpuMetric, "idleSince">): boolean {
+  if ((g.processes?.length ?? 0) > 0) return true;
+  const sm = finiteNum(g.pmonSmPct);
+  const mem = finiteNum(g.pmonMemPct);
+  if ((sm !== null && sm >= GPU_BUSY_PCT) || (mem !== null && mem >= GPU_BUSY_PCT)) return true;
+  const util = finiteNum(g.util);
+  return !g.pmonAvailable && (g.idleSince === null || g.idleSince === undefined) && util !== null && util >= GPU_BUSY_PCT;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

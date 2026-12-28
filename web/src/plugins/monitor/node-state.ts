@@ -1,7 +1,15 @@
 // Node live state + GPU view model. Pure logic (no React / icon imports): unit-tested under plain
 // Node (web/test/node-state.test.ts). Icons for each state live in ./node-status-icons.ts.
 import type { DotTone } from "../../components/ui/StatusDot";
-import { gpuRole, normalizeSlurmStates, SLURM_ALERT_STATES, SLURM_DOWN_STATES, type GpuMask } from "../../lib/fleet";
+import {
+  effectiveGpuUtil,
+  gpuRole,
+  isGpuBusy,
+  normalizeSlurmStates,
+  SLURM_ALERT_STATES,
+  SLURM_DOWN_STATES,
+  type GpuMask,
+} from "../../lib/fleet";
 import { formatDuration, isNodeStale, percentOf, TEMP_HOT_C, TEMP_WARM_C } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import type { ExternalThreshold, GpuMetric, NodeSnapshot } from "../../types";
@@ -183,8 +191,9 @@ export function isOffline(status: NodeStatus): boolean {
 // ─────────────────────────────────────────────────────────────────────────────
 // GPU view model — the matrix encoding
 //   fill height  = VRAM occupancy (memUsed / memTotal; a nearly full card is nearly fully filled)
-//   fill colour  = compute utilisation, 5 steps (step 0 = VRAM held but compute idle)
-//   dashed green = idle (backend rule: no process, util ≤ 5 %, VRAM ≤ 500 MiB)
+//   fill colour  = compute utilisation (`effectiveGpuUtil`: process-level pmon SM / memory-controller,
+//                  device util only without pmon), 5 steps (step 0 = VRAM held but compute idle)
+//   dashed green = idle (backend rule: no compute process, pmon activity ≤ 5 %, VRAM ≤ 500 MiB)
 //   dashed grey  = light-occupied (external process within the availability threshold, schedulable)
 //   amber edge   = VRAM ≥ 90 %           flame = core ≥ 82 °C
 // ─────────────────────────────────────────────────────────────────────────────
@@ -243,7 +252,7 @@ export interface GpuView {
 }
 
 export function gpuView(g: GpuMetric): GpuView {
-  const util = Math.max(0, Math.min(100, Math.round(g.util ?? 0)));
+  const util = Math.round(effectiveGpuUtil(g));
   const memPct = Math.round(percentOf(g.memUsedMiB, g.memTotalMiB) * 10) / 10;
   const tempC = g.tempC === null || g.tempC === undefined ? null : Math.round(g.tempC);
   const role = gpuRole(g);
@@ -275,10 +284,9 @@ export function gpuView(g: GpuMetric): GpuView {
   };
 }
 
-/** Same rule as the backend summary: busy = util ≥ 30 % or has compute processes. */
-export function isGpuBusy(g: GpuMetric): boolean {
-  return (g.util ?? 0) >= 30 || (g.processes?.length ?? 0) > 0;
-}
+// The busy / utilisation rules live in lib/fleet.ts (shared with the summary carry in
+// lib/snapshot-merge.ts); re-exported here for the monitor views.
+export { effectiveGpuUtil, isGpuBusy };
 
 /** Short state word for a GPU, used by the peek header and the drawer sub-line. */
 export function gpuStateWord(v: GpuView): string {
@@ -293,8 +301,34 @@ export function gpuStateWord(v: GpuView): string {
   return LEVEL_LABEL[v.level];
 }
 
+/** Hub default compute bound (`contracts.DEFAULT_EXTERNAL_MAX_SM_PCT` / `_MAX_MEM_PCT`), percent. */
+const DEFAULT_EXTERNAL_MAX_PCT = 5;
+
 /** Hub defaults (`contracts.DEFAULT_EXTERNAL_*`), used when an older hub sends no threshold. */
-export const DEFAULT_EXTERNAL_THRESHOLD: ExternalThreshold = { freeMemMiB: 16384, freeMemPct: 75, maxUtil: 5 };
+export const DEFAULT_EXTERNAL_THRESHOLD: ExternalThreshold = {
+  freeMemMiB: 16384,
+  freeMemPct: 75,
+  maxUtil: DEFAULT_EXTERNAL_MAX_PCT,
+  maxSmPct: DEFAULT_EXTERNAL_MAX_PCT,
+  maxMemPct: DEFAULT_EXTERNAL_MAX_PCT,
+};
+
+const pctBound = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : null);
+
+/**
+ * The compute half of the threshold. Current Hubs judge per-process pmon SM (`maxSmPct`) and
+ * memory-controller activity (`maxMemPct`); a Hub that sends only `maxUtil` predates pmon and
+ * judged device-level utilisation, so its bound reads as 算力.
+ */
+function computeBoundText(th: ExternalThreshold): string {
+  const legacy = pctBound(th.maxUtil);
+  const smSent = pctBound(th.maxSmPct);
+  const memSent = pctBound(th.maxMemPct);
+  if (smSent === null && memSent === null) return `算力 ≤ ${legacy ?? DEFAULT_EXTERNAL_MAX_PCT}%`;
+  const sm = smSent ?? legacy ?? DEFAULT_EXTERNAL_MAX_PCT;
+  const mem = memSent ?? DEFAULT_EXTERNAL_MAX_PCT;
+  return sm === mem ? `进程 SM/显存带宽 ≤ ${sm}%` : `进程 SM ≤ ${sm}% 且显存带宽 ≤ ${mem}%`;
+}
 
 /**
  * The external-process availability threshold in words, same branches as the hub's
@@ -305,11 +339,11 @@ export function externalThresholdText(t: ExternalThreshold | null | undefined): 
   const th = t ?? DEFAULT_EXTERNAL_THRESHOLD;
   const mib = typeof th.freeMemMiB === "number" && th.freeMemMiB > 0 ? th.freeMemMiB : null;
   const pct = typeof th.freeMemPct === "number" && th.freeMemPct > 0 ? th.freeMemPct : null;
-  const util = Number.isFinite(th.maxUtil) ? Math.max(0, th.maxUtil) : DEFAULT_EXTERNAL_THRESHOLD.maxUtil;
+  const compute = computeBoundText(th);
   const gib = mib !== null ? `${Math.round((mib / 1024) * 10) / 10} GiB` : "";
-  if (mib !== null && pct !== null) return `剩余显存 ≥ ${gib}（总显存 ≤ ${gib} 的卡按剩余 ≥ ${pct}%）且算力 ≤ ${util}%`;
-  if (mib !== null) return `剩余显存 ≥ ${gib} 且算力 ≤ ${util}%`;
-  if (pct !== null) return `剩余显存 ≥ ${pct}% 且算力 ≤ ${util}%`;
+  if (mib !== null && pct !== null) return `剩余显存 ≥ ${gib}（总显存 ≤ ${gib} 的卡按剩余 ≥ ${pct}%）且${compute}`;
+  if (mib !== null) return `剩余显存 ≥ ${gib} 且${compute}`;
+  if (pct !== null) return `剩余显存 ≥ ${pct}% 且${compute}`;
   return "已关闭（任何外部进程都会触发单卡 Drain）";
 }
 
@@ -457,7 +491,7 @@ export function nodeAgg(gpus: GpuMetric[]): NodeAgg {
       maxFreeMiB = role.freeMiB;
     }
     if (isGpuBusy(g)) busy += 1;
-    utilSum += g.util ?? 0;
+    utilSum += effectiveGpuUtil(g);
     utilCount += 1;
     if (g.tempC !== null && g.tempC !== undefined) {
       if (g.tempC >= TEMP_HOT_C) hot += 1;

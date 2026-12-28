@@ -290,6 +290,23 @@ test("canAttachToSlurm: only GPU-running, not-yet-attached instances on a Hub wi
   assert.equal(canAttachToSlurm({ ...RUNNING_GPU, mock: true }, null, ON), false);
 });
 
+test("移出 Slurm 撤销 is offered exactly where 接入 Slurm would be (CloudPage: canAttachToSlurm(inst, null, slurm))", () => {
+  // After a detach the instance has no attachment (null): undo = the row's own attach rule, so a
+  // detach on an instance that cannot be re-attached never offers a broken 撤销.
+  const undo = (inst, slurm) => canAttachToSlurm(inst, null, slurm);
+  assert.equal(undo(RUNNING_GPU, ON), true, "GPU-running instance on a Hub that allows attaching");
+  assert.equal(undo({ ...RUNNING_GPU, status: "shutdown" }, ON), false, "off");
+  assert.equal(undo({ ...RUNNING_GPU, startMode: "non_gpu", nonGpuMode: true }, ON), false, "no-GPU mode");
+  assert.equal(undo({ ...RUNNING_GPU, status: "failed" }, ON), false, "failed");
+  assert.equal(undo({ ...RUNNING_GPU, status: "stopping" }, ON), false, "transition");
+  assert.equal(undo(RUNNING_GPU, { enabled: false, mock: false }), false, "cloud-to-Slurm switched off: detach works, undo does not");
+  assert.equal(undo(RUNNING_GPU, null), false, "older Hub");
+  assert.equal(undo({ ...RUNNING_GPU, mock: true }, ON), false, "a demo instance on a real Hub");
+  assert.equal(undo({ ...RUNNING_GPU, mock: true }, { enabled: true, mock: true }), true, "a demo instance on the mock Hub");
+  // A detach is still offered on those rows (any active attachment), only the 撤销 is not.
+  assert.equal(canDetachFromSlurm({ ...MOCK_ATT, status: "attached" }), true);
+});
+
 test("canDetachFromSlurm: any active attachment, even with the feature switched off", () => {
   assert.equal(canDetachFromSlurm({ status: "attached" }), true);
   assert.equal(canDetachFromSlurm({ status: "attaching" }), true);

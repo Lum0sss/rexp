@@ -25,6 +25,7 @@ from rexp.hub.kernel.contracts import (
     is_safe_remote_log_path,
     ok_envelope,
     parse_external_threshold_policy,
+    parse_finite_float,
     parse_min_free_vram_gb,
     parse_strict_bool,
     parse_strict_int,
@@ -61,6 +62,8 @@ GPU_TYPE_FEATURES: dict[str, list[str]] = {
     "rtx4090": ["fp16", "bf16", "fp8", "vram24g"],
     "rtx4090d": ["fp16", "bf16", "fp8", "vram24g"],
     "rtx5090": ["fp16", "bf16", "fp8", "fp4", "vram32g"],
+    "rtx_pro_6000": ["fp16", "bf16", "fp8", "fp4", "vram96g"],
+    "bw1000": ["fp16", "bf16", "vram64g"],
     "l40s": ["fp16", "bf16", "fp8", "vram48g"],
     "a100": ["fp16", "bf16", "vram80g"],
     "a100_40g": ["fp16", "bf16", "vram40g"],
@@ -713,6 +716,9 @@ def get_or_create_drain_guard(
     ssh_runner: Any = None,
     external_threshold: ExternalThresholdPolicy | None = None,
     external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    busy_mem_mib: float | None = None,
+    busy_sm_pct: float | None = None,
+    busy_mem_pct: float | None = None,
 ) -> SingleGpuDrainGuard:
     """Return a persistent SingleGpuDrainGuard per `(store, sched)` so debounce state survives across sweeps."""
     eff_policy = external_threshold
@@ -733,6 +739,28 @@ def get_or_create_drain_guard(
             if isinstance(cand_ov, Mapping):
                 eff_overrides = cand_ov
 
+    eff_busy_mem = parse_finite_float(busy_mem_mib)
+    if eff_busy_mem is None and hasattr(store, "get_idle_thresholds"):
+        try:
+            _, store_idle_mem = store.get_idle_thresholds()
+            eff_busy_mem = parse_finite_float(store_idle_mem)
+        except Exception:
+            eff_busy_mem = None
+    if eff_busy_mem is None:
+        eff_busy_mem = 500.0
+
+    eff_busy_sm = parse_finite_float(busy_sm_pct)
+    if eff_busy_sm is None and isinstance(eff_policy, ExternalThresholdPolicy):
+        eff_busy_sm = parse_finite_float(eff_policy.max_sm_pct)
+    if eff_busy_sm is None:
+        eff_busy_sm = 5.0
+
+    eff_busy_mem_pct = parse_finite_float(busy_mem_pct)
+    if eff_busy_mem_pct is None and isinstance(eff_policy, ExternalThresholdPolicy):
+        eff_busy_mem_pct = parse_finite_float(eff_policy.max_mem_pct)
+    if eff_busy_mem_pct is None:
+        eff_busy_mem_pct = 5.0
+
     with _DRAIN_GUARD_CACHE_LOCK:
         cached = _DRAIN_GUARD_CACHE.get(store)
         if cached is not None and cached[0] is sched:
@@ -741,10 +769,18 @@ def get_or_create_drain_guard(
                 guard.ssh_runner = ssh_runner
             if eff_policy is not None or eff_overrides is not None:
                 guard.set_external_threshold(eff_policy, eff_overrides)
+            guard.set_busy_thresholds(
+                busy_mem_mib=eff_busy_mem,
+                busy_sm_pct=eff_busy_sm,
+                busy_mem_pct=eff_busy_mem_pct,
+            )
             return guard
         guard = SingleGpuDrainGuard(
             sched,
             ssh_runner=ssh_runner,
+            busy_mem_mib=eff_busy_mem,
+            busy_sm_pct=eff_busy_sm,
+            busy_mem_pct=eff_busy_mem_pct,
             external_threshold=eff_policy,
             external_threshold_overrides=eff_overrides,
         )
@@ -766,6 +802,9 @@ def run_drain_guard_reconcile(
     exempt_pids_by_node: Mapping[str, set[int]] | None = None,
     external_threshold: ExternalThresholdPolicy | None = None,
     external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    busy_mem_mib: float | None = None,
+    busy_sm_pct: float | None = None,
+    busy_mem_pct: float | None = None,
 ) -> dict[str, Any]:
     """Run one SingleGpuDrainGuard sweep with persistent per-store debounce state."""
     guard = get_or_create_drain_guard(
@@ -774,6 +813,9 @@ def run_drain_guard_reconcile(
         ssh_runner=ssh_runner,
         external_threshold=external_threshold,
         external_threshold_overrides=external_threshold_overrides,
+        busy_mem_mib=busy_mem_mib,
+        busy_sm_pct=busy_sm_pct,
+        busy_mem_pct=busy_mem_pct,
     )
     return guard.reconcile_all(
         store,
@@ -1712,8 +1754,24 @@ class JobsModulePlugin:
             jobs_cfg = ctx.get_plugin_config() if hasattr(ctx, "get_plugin_config") else {}
             if not isinstance(jobs_cfg, Mapping):
                 jobs_cfg = {}
+            mon_cfg = (
+                ctx.registry.get_plugin_config("modules", "monitor")
+                if hasattr(ctx, "registry") and hasattr(ctx.registry, "get_plugin_config")
+                else {}
+            )
+            if not isinstance(mon_cfg, Mapping):
+                mon_cfg = {}
             ext_policy = parse_external_threshold_policy(jobs_cfg)
             ext_overrides = extract_external_threshold_overrides(jobs_cfg)
+            cfg_busy_mem = parse_finite_float(
+                jobs_cfg.get("busyMemMiB", jobs_cfg.get("busy_mem_mib", mon_cfg.get("idleMemMiBThreshold")))
+            )
+            cfg_busy_sm = parse_finite_float(
+                jobs_cfg.get("busySmPct", jobs_cfg.get("busy_sm_pct"))
+            )
+            cfg_busy_mem_pct = parse_finite_float(
+                jobs_cfg.get("busyMemPct", jobs_cfg.get("busy_mem_pct"))
+            )
             res = run_drain_guard_reconcile(
                 ctx.store,
                 sched,
@@ -1723,6 +1781,9 @@ class JobsModulePlugin:
                 exempt_pids_by_node=exempt_pids,
                 external_threshold=ext_policy,
                 external_threshold_overrides=ext_overrides,
+                busy_mem_mib=cfg_busy_mem,
+                busy_sm_pct=cfg_busy_sm,
+                busy_mem_pct=cfg_busy_mem_pct,
             )
             if res.get("ok") is False:
                 raise RouteError(

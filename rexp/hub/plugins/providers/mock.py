@@ -24,7 +24,9 @@ from rexp.hub.plugins.providers.scnet import (
     _validate_hpc_ident,
 )
 from rexp.hub.slurm_cloud import (
+    CloudSlurmConflictError,
     DEFAULT_CLOUD_PARTITION,
+    _ACTIVE_SLURM_JOB_STATES,
     infer_slurm_gpu_type,
     sanitize_cloud_node_name,
     validate_cloud_instance_id,
@@ -345,19 +347,20 @@ class MockProvider:
         ctx.store.update_processes(
             "node-flagship",
             [
-                {"gpuUuid": "GPU-FL-0", "pid": 20101, "name": "python3", "user": "bob", "usedMiB": 21600},
-                {"gpuUuid": "GPU-FL-1", "pid": 20109, "name": "python3", "user": "dave", "usedMiB": 22400},
-                {"gpuUuid": "GPU-FL-2", "pid": 20102, "name": "python3", "user": "bob", "usedMiB": 28400},
+                {"gpuUuid": "GPU-FL-0", "pid": 20101, "name": "python3", "user": "bob", "usedMiB": 21600, "smPct": 91.0, "memPct": 68.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-FL-1", "pid": 20109, "name": "python3", "user": "dave", "usedMiB": 22400, "smPct": 0.0, "memPct": 0.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-FL-2", "pid": 20102, "name": "python3", "user": "bob", "usedMiB": 28400, "smPct": 95.0, "memPct": 72.0, "pmonType": "C"},
             ],
             now_ms=now,
+            pmon_available=True,
         )
         ctx.store.update_gpus(
             "node-flagship",
             [
-                {"index": 0, "uuid": "GPU-FL-0", "name": "RTX 4090", "util": wave(0, 91, 6), "memUsedMiB": 21600, "memTotalMiB": 24576, "powerW": 385, "powerLimitW": 450, "tempC": 72, "fanPct": 78, "clockGrMHz": 2520, "pstate": "P0"},
-                {"index": 1, "uuid": "GPU-FL-1", "name": "RTX 4090", "util": 0, "memUsedMiB": 22400, "memTotalMiB": 24576, "powerW": 42, "powerLimitW": 450, "tempC": 44, "fanPct": 35, "clockGrMHz": 210, "pstate": "P8", "stalledSince": stalled_since},
-                {"index": 2, "uuid": "GPU-FL-2", "name": "RTX 5090", "util": wave(2, 95, 4), "memUsedMiB": 28400, "memTotalMiB": 32768, "powerW": 495, "powerLimitW": 575, "tempC": 74, "fanPct": 82, "clockGrMHz": 2610, "pstate": "P0"},
-                {"index": 3, "uuid": "GPU-FL-3", "name": "RTX 5090", "util": 0, "memUsedMiB": 12, "memTotalMiB": 32768, "powerW": 22, "powerLimitW": 575, "tempC": 33, "fanPct": 30, "clockGrMHz": 210, "pstate": "P8"},
+                {"index": 0, "uuid": "GPU-FL-0", "name": "RTX 4090", "util": wave(0, 91, 6), "memUsedMiB": 21600, "memTotalMiB": 24576, "powerW": 385, "powerLimitW": 450, "tempC": 72, "fanPct": 78, "clockGrMHz": 2520, "pstate": "P0", "pmonAvailable": True},
+                {"index": 1, "uuid": "GPU-FL-1", "name": "RTX 4090", "util": 0, "memUsedMiB": 22400, "memTotalMiB": 24576, "powerW": 42, "powerLimitW": 450, "tempC": 44, "fanPct": 35, "clockGrMHz": 210, "pstate": "P8", "stalledSince": stalled_since, "pmonAvailable": True},
+                {"index": 2, "uuid": "GPU-FL-2", "name": "RTX 5090", "util": wave(2, 95, 4), "memUsedMiB": 28400, "memTotalMiB": 32768, "powerW": 495, "powerLimitW": 575, "tempC": 74, "fanPct": 82, "clockGrMHz": 2610, "pstate": "P0", "pmonAvailable": True},
+                {"index": 3, "uuid": "GPU-FL-3", "name": "RTX 5090", "util": 0, "memUsedMiB": 12, "memTotalMiB": 32768, "powerW": 22, "powerLimitW": 575, "tempC": 33, "fanPct": 30, "clockGrMHz": 210, "pstate": "P8", "pmonAvailable": True},
             ],
             now_ms=now,
         )
@@ -384,14 +387,15 @@ class MockProvider:
         ctx.store.update_processes(
             "node-main",
             [
-                {"gpuUuid": "GPU-M8-0", "pid": 10801, "name": "torchrun", "user": "alice", "usedMiB": 21400},
-                {"gpuUuid": "GPU-M8-1", "pid": 10802, "name": "torchrun", "user": "alice", "usedMiB": 21200},
-                {"gpuUuid": "GPU-M8-2", "pid": 10803, "name": "torchrun", "user": "alice", "usedMiB": 19600},
-                {"gpuUuid": "GPU-M8-3", "pid": 10804, "name": "torchrun", "user": "alice", "usedMiB": 19400},
-                {"gpuUuid": "GPU-M8-5", "pid": 18204, "name": "python3", "user": "alice", "usedMiB": 18200},
-                {"gpuUuid": "GPU-M8-7", "pid": 18299, "name": "jupyter", "user": "carol", "usedMiB": 2048},
+                {"gpuUuid": "GPU-M8-0", "pid": 10801, "name": "torchrun", "user": "alice", "usedMiB": 21400, "smPct": 89.0, "memPct": 64.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-M8-1", "pid": 10802, "name": "torchrun", "user": "alice", "usedMiB": 21200, "smPct": 89.0, "memPct": 64.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-M8-2", "pid": 10803, "name": "torchrun", "user": "alice", "usedMiB": 19600, "smPct": 89.0, "memPct": 64.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-M8-3", "pid": 10804, "name": "torchrun", "user": "alice", "usedMiB": 19400, "smPct": 89.0, "memPct": 64.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-M8-5", "pid": 18204, "name": "python3", "user": "alice", "usedMiB": 18200, "smPct": 88.0, "memPct": 62.0, "pmonType": "C"},
+                {"gpuUuid": "GPU-M8-7", "pid": 18299, "name": "jupyter", "user": "carol", "usedMiB": 2048, "smPct": 0.0, "memPct": 0.0, "pmonType": "C"},
             ],
             now_ms=now,
+            pmon_available=True,
         )
         main_gpus = []
         for i in range(8):
@@ -411,6 +415,7 @@ class MockProvider:
                     "fanPct": 90 if busy else 45,
                     "clockGrMHz": 1695 if busy else 210,
                     "pstate": "P2" if busy else "P8",
+                    "pmonAvailable": True,
                 }
             )
         ctx.store.update_gpus("node-main", main_gpus, now_ms=now)
@@ -451,14 +456,15 @@ class MockProvider:
         # 3. node-mixed-a: GPU 0 broken V100 (excluded), GPU 1 RTX 4080 SUPER 32G
         ctx.store.update_processes(
             "node-mixed-a",
-            [{"gpuUuid": "GPU-MIXED-4080S", "pid": 13138, "name": "python3", "user": "researcher", "usedMiB": 24100}],
+            [{"gpuUuid": "GPU-MIXED-4080S", "pid": 13138, "name": "python3", "user": "researcher", "usedMiB": 24100, "smPct": 82.0, "memPct": 58.0, "pmonType": "C"}],
             now_ms=now,
+            pmon_available=True,
         )
         ctx.store.update_gpus(
             "node-mixed-a",
             [
-                {"index": 0, "uuid": "GPU-MIXED-V100-FAULT", "name": "Tesla V100-SXM2-16GB", "util": 0, "memUsedMiB": 0, "memTotalMiB": 16384, "powerW": 32, "powerLimitW": 300, "tempC": 41, "fanPct": None, "clockGrMHz": 135, "pstate": "P8"},
-                {"index": 1, "uuid": "GPU-MIXED-4080S", "name": "RTX 4080 SUPER", "util": wave(1, 82, 8), "memUsedMiB": 24100, "memTotalMiB": 32760, "powerW": 288, "powerLimitW": 320, "tempC": 68, "fanPct": 62, "clockGrMHz": 2550, "pstate": "P2"},
+                {"index": 0, "uuid": "GPU-MIXED-V100-FAULT", "name": "Tesla V100-SXM2-16GB", "util": 0, "memUsedMiB": 0, "memTotalMiB": 16384, "powerW": 32, "powerLimitW": 300, "tempC": 41, "fanPct": None, "clockGrMHz": 135, "pstate": "P8", "pmonAvailable": True},
+                {"index": 1, "uuid": "GPU-MIXED-4080S", "name": "RTX 4080 SUPER", "util": wave(1, 82, 8), "memUsedMiB": 24100, "memTotalMiB": 32760, "powerW": 288, "powerLimitW": 320, "tempC": 68, "fanPct": 62, "clockGrMHz": 2550, "pstate": "P2", "pmonAvailable": True},
             ],
             now_ms=now,
         )
@@ -488,11 +494,11 @@ class MockProvider:
         )
 
         # 4. Win11 Zone-B workstation: 1x RTX 3090 idle
-        ctx.store.update_processes("node-win-b", [], now_ms=now)
+        ctx.store.update_processes("node-win-b", [], now_ms=now, pmon_available=True)
         ctx.store.update_gpus(
             "node-win-b",
             [
-                {"index": 0, "uuid": "GPU-WIN-0", "name": "RTX 3090", "util": 1, "memUsedMiB": 420, "memTotalMiB": 24576, "powerW": 26, "powerLimitW": 350, "tempC": 36, "fanPct": 32, "clockGrMHz": 210, "pstate": "P8"},
+                {"index": 0, "uuid": "GPU-WIN-0", "name": "RTX 3090", "util": 1, "memUsedMiB": 420, "memTotalMiB": 24576, "powerW": 26, "powerLimitW": 350, "tempC": 36, "fanPct": 32, "clockGrMHz": 210, "pstate": "P8", "pmonAvailable": True},
             ],
             now_ms=now,
         )
@@ -551,6 +557,39 @@ class MockProvider:
         rows.sort(key=lambda r: int(r.get("updatedAtMs") or 0), reverse=True)
         return rows
 
+    @staticmethod
+    def _ensure_mock_node_no_active_jobs(ctx: Any, node_name: str, *, force: bool = False) -> None:
+        if force or ctx is None:
+            return
+        _overlay, jobs = MockProvider._scheduler_overlay(ctx)
+        active = []
+        for job in jobs:
+            st = str(job.get("state") or "").strip().lower()
+            if st not in _ACTIVE_SLURM_JOB_STATES:
+                continue
+            nodes = set(str(n) for n in (job.get("nodeList") or []) if n)
+            if job.get("batchHost"):
+                nodes.add(str(job["batchHost"]))
+            if job.get("nodes"):
+                nodes.update(t.strip() for t in str(job["nodes"]).split(",") if t.strip())
+            if node_name in nodes:
+                active.append(
+                    {
+                        "jobId": str(job.get("jobId") or ""),
+                        "name": str(job.get("name") or ""),
+                        "user": str(job.get("user") or ""),
+                        "state": st,
+                    }
+                )
+        if active:
+            raise CloudSlurmConflictError(
+                f"Refusing to disrupt Slurm node {node_name!r} while {len(active)} active job(s) are running; "
+                "pass force=true to override",
+                code="NODE_HAS_ACTIVE_JOBS",
+                http_status=409,
+                details={"nodeName": node_name, "activeJobs": active},
+            )
+
     def mock_slurm_attach(
         self,
         ctx: Any,
@@ -568,6 +607,7 @@ class MockProvider:
         ssh_user: str | None = None,
         allow_non_running: bool = False,
         allow_non_gpu: bool = False,
+        force: bool = False,
         created_by: str = "admin",
     ) -> dict[str, Any]:
         clean_prov = validate_cloud_provider(provider)
@@ -620,6 +660,18 @@ class MockProvider:
 
         now = int(time.time() * 1000)
         key = (clean_prov, clean_id)
+        with self._lock:
+            prev_check = self._slurm_attachments.get(key)
+            prev_active_node = (
+                str(prev_check.get("nodeName") or "")
+                if prev_check is not None and prev_check.get("status") in ("attached", "attaching")
+                else ""
+            )
+        if prev_active_node:
+            self._ensure_mock_node_no_active_jobs(ctx, prev_active_node, force=force)
+        if clean_node != prev_active_node:
+            self._ensure_mock_node_no_active_jobs(ctx, clean_node, force=force)
+
         old_node_to_remove: str | None = None
         with self._lock:
             for other_key, other_rec in self._slurm_attachments.items():
@@ -654,6 +706,7 @@ class MockProvider:
                 "gpuCount": eff_gpu_count,
                 "status": "attached",
                 "tunnelPid": 40000 + (local_port % 1000),
+                "externalTunnel": False,
                 "attachedAtMs": now,
                 "updatedAtMs": now,
                 "lastError": "",
@@ -692,6 +745,7 @@ class MockProvider:
                     "capabilities": self.capabilities,
                 }
             )
+            ctx.store.update_processes(clean_node, [], now_ms=now, pmon_available=True)
             if eff_gpu_count > 0:
                 vram_mib = 98304 if eff_gpu_type == "rtx_pro_6000" else (65536 if eff_gpu_type == "bw1000" else 24576)
                 mock_gpus = [
@@ -708,6 +762,7 @@ class MockProvider:
                         "fanPct": 30,
                         "clockGrMHz": 210,
                         "pstate": "P8",
+                        "pmonAvailable": True,
                     }
                     for idx in range(eff_gpu_count)
                 ]
@@ -728,7 +783,103 @@ class MockProvider:
             )
         return {"ok": True, "mock": True, "attachment": dict(record)}
 
-    def mock_slurm_detach(self, ctx: Any, provider: str, instance_id: str) -> dict[str, Any]:
+    def mock_slurm_adopt(
+        self,
+        ctx: Any,
+        provider: str,
+        instance_id: str,
+        *,
+        node_name: str,
+        local_port: int,
+        partition: str | None = None,
+        gpu_type: str | None = None,
+        gpu_count: int | None = None,
+        jump_host: str | None = None,
+        ssh_host: str | None = None,
+        ssh_port: int | None = None,
+        ssh_user: str | None = None,
+        tunnel_pid: int | None = None,
+        external_tunnel: bool = True,
+        created_by: str = "admin",
+    ) -> dict[str, Any]:
+        clean_prov = validate_cloud_provider(provider)
+        clean_id = validate_cloud_instance_id(instance_id)
+        clean_node = sanitize_cloud_node_name(clean_prov, clean_id, custom_name=node_name)
+        clean_part = validate_slurm_ident(partition or DEFAULT_CLOUD_PARTITION, label="partition")
+        clean_lport = parse_strict_int(local_port, "localPort")
+        if not (1 <= clean_lport <= 65535):
+            raise ValueError(f"localPort out of range (1..65535): {clean_lport}")
+        eff_host = validate_ssh_host(str(ssh_host).strip(), "host") if str(ssh_host or "").strip() else ""
+        eff_port = parse_strict_int(ssh_port if ssh_port is not None else 22, "port", default=22)
+        if not (1 <= eff_port <= 65535):
+            raise ValueError(f"SSH port out of range (1..65535): {eff_port}")
+        eff_user = validate_ssh_user(str(ssh_user or "root").strip() or "root", "user")
+        eff_jump = validate_ssh_jump_host(str(jump_host).strip(), "jumpHost") if str(jump_host or "").strip() else ""
+        eff_gpu_count = parse_strict_int(gpu_count if gpu_count is not None else 0, "gpuCount", default=0)
+        eff_gpu_type = validate_slurm_gpu_type(gpu_type) if str(gpu_type or "").strip() else ""
+        clean_pid = parse_strict_int(tunnel_pid, "tunnelPid") if tunnel_pid is not None else None
+        if clean_pid is not None and clean_pid <= 1:
+            raise ValueError(f"tunnelPid must be > 1, got {clean_pid}")
+
+        now = int(time.time() * 1000)
+        key = (clean_prov, clean_id)
+        with self._lock:
+            for other_key, other_rec in self._slurm_attachments.items():
+                if (
+                    other_key != key
+                    and other_rec.get("status") in ("attached", "attaching")
+                    and other_rec.get("nodeName") == clean_node
+                ):
+                    raise ValueError(f"Node name {clean_node!r} is already attached in mock mode")
+            record = {
+                "provider": clean_prov,
+                "instanceId": clean_id,
+                "nodeName": clean_node,
+                "partition": clean_part,
+                "localPort": clean_lport,
+                "sshHost": eff_host,
+                "sshPort": eff_port,
+                "sshUser": eff_user,
+                "jumpHost": eff_jump,
+                "gpuType": eff_gpu_type,
+                "gpuCount": eff_gpu_count,
+                "status": "attached",
+                "tunnelPid": clean_pid,
+                "externalTunnel": bool(external_tunnel),
+                "attachedAtMs": now,
+                "updatedAtMs": now,
+                "lastError": "",
+                "createdBy": str(created_by or "admin"),
+                "mock": True,
+            }
+            self._slurm_attachments[key] = record
+            self._slurm_node_ids.add(clean_node)
+
+        if ctx is not None and ctx.store.get_node(clean_node) is None:
+            feats = [clean_part, "cloud", clean_prov, *([eff_gpu_type] if eff_gpu_type else [])]
+            ctx.upsert_node(
+                {
+                    "id": clean_node,
+                    "provider": self.id,
+                    "name": clean_node,
+                    "group": f"Cloud / {clean_prov.upper()}",
+                    "region": clean_prov,
+                    "zone": clean_part,
+                    "status": "running",
+                    "os": "linux",
+                    "accelerator": "dcu" if eff_gpu_type == "bw1000" else ("nvidia" if eff_gpu_count > 0 else "none"),
+                    "noGpu": eff_gpu_count <= 0,
+                    "protected": False,
+                    "ssh": {"alias": clean_node, "commandHint": f"ssh {clean_node}"},
+                    "slurmNode": clean_node,
+                    "features": feats,
+                    "tags": ["cloud", clean_prov, "slurm-attached", "mock"],
+                    "capabilities": self.capabilities,
+                }
+            )
+        return {"ok": True, "mock": True, "adopted": True, "attachment": dict(record)}
+
+    def mock_slurm_detach(self, ctx: Any, provider: str, instance_id: str, *, force: bool = False) -> dict[str, Any]:
         clean_prov = validate_cloud_provider(provider)
         clean_id = validate_cloud_instance_id(instance_id)
         key = (clean_prov, clean_id)
@@ -738,6 +889,11 @@ class MockProvider:
             if existing is None or existing.get("status") == "detached":
                 raise KeyError(f"Mock cloud Slurm attachment not found: {clean_prov}/{clean_id}")
             node_name = str(existing["nodeName"])
+        self._ensure_mock_node_no_active_jobs(ctx, node_name, force=force)
+        with self._lock:
+            existing = self._slurm_attachments.get(key)
+            if existing is None or existing.get("status") == "detached":
+                raise KeyError(f"Mock cloud Slurm attachment not found: {clean_prov}/{clean_id}")
             updated = dict(existing)
             updated["status"] = "detached"
             updated["tunnelPid"] = None
@@ -757,7 +913,7 @@ class MockProvider:
             "instanceId": clean_id,
             "nodeName": node_name,
             "attachment": dict(updated),
-            "cleaned": {"nodeRemoved": True, "slurmReloaded": True},
+            "cleaned": {"nodeRemoved": True, "slurmReloaded": True, "remoteCleaned": True},
         }
 
     def get_mock_scnet_hpc_clusters(self, *, cluster_id: str | None = None) -> dict[str, Any]:

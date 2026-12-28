@@ -467,7 +467,7 @@ class TestGrayBoxStateAndOS(unittest.TestCase):
             ],
             now_ms=now_ms,
         )
-        store.update_processes("node-mixed-a", [], now_ms=now_ms)
+        store.update_processes("node-mixed-a", [], now_ms=now_ms, pmon_available=True)
 
         st_light, res_light = _http_json(self.port, "POST", "/api/plugins/jobs/drain-guard/reconcile", {})
         self.assertEqual(st_light, 200, res_light)
@@ -481,7 +481,7 @@ class TestGrayBoxStateAndOS(unittest.TestCase):
             ],
             now_ms=now_ms,
         )
-        store.update_processes("node-mixed-a", [], now_ms=now_ms)
+        store.update_processes("node-mixed-a", [], now_ms=now_ms, pmon_available=True)
 
         st, res = _http_json(self.port, "POST", "/api/plugins/jobs/drain-guard/reconcile", {})
         self.assertEqual(st, 200, res)

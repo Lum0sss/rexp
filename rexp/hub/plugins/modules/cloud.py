@@ -12,6 +12,7 @@ from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.providers.scnet import _validate_efile_path, _validate_hpc_ident
 from rexp.hub.slurm_cloud import (
+    CloudSlurmConflictError,
     CloudSlurmManager,
     DEFAULT_CLOUD_PARTITION,
     validate_cloud_instance_id,
@@ -74,6 +75,8 @@ def _infer_cloud_slurm_db_path(ctx: Any, cfg: Mapping[str, Any]) -> str:
 def _translate_cloud_slurm_error(exc: Exception) -> RouteError:
     if isinstance(exc, RouteError):
         return exc
+    if isinstance(exc, CloudSlurmConflictError):
+        return RouteError(exc.http_status, str(exc), code=exc.code, details=exc.details)
     if isinstance(exc, ValueError):
         return RouteError(400, str(exc), code="INVALID_PARAMETER")
     if isinstance(exc, KeyError):
@@ -88,6 +91,15 @@ def _extract_opt(body: Mapping[str, Any], camel: str, *aliases: str) -> Any:
         if key in body and body[key] is not None:
             return body[key]
     return None
+
+
+def _opt_str(body: Mapping[str, Any], camel: str, *aliases: str) -> str | None:
+    """Extract an optional string field, normalizing empty/whitespace-only strings to `None`."""
+    raw = _extract_opt(body, camel, *aliases)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
 
 
 def _translate_scnet_error(exc: Exception) -> RouteError:
@@ -126,6 +138,7 @@ class CloudModulePlugin:
         self._slurm_lock = threading.Lock()
         self._reconfig_lock = threading.RLock()
         self._ctx: Any = None
+        self._manifest_unsub: Any = None
 
     def _is_module_enabled(self, ctx: Any) -> bool:
         host = getattr(ctx, "host", None)
@@ -136,7 +149,41 @@ class CloudModulePlugin:
                 return True
         return True
 
+    def _subscribe_manifest_reload(self, ctx: Any) -> None:
+        event_bus = getattr(ctx, "event_bus", None)
+        if event_bus is None or not hasattr(event_bus, "on"):
+            return
+        with self._slurm_lock:
+            if self._manifest_unsub is not None:
+                return
+
+            def _on_manifest_reloaded(_payload: Any) -> None:
+                try:
+                    self.reload_manifest(ctx)
+                except Exception as exc:
+                    _LOG.warning("Failed to refresh CloudSlurmManager on manifest reload: %s", exc)
+
+            self._manifest_unsub = event_bus.on("manifest:reloaded", _on_manifest_reloaded)
+
+    def _unsubscribe_manifest_reload(self) -> None:
+        with self._slurm_lock:
+            unsub = self._manifest_unsub
+            self._manifest_unsub = None
+        if unsub is not None:
+            try:
+                unsub()
+            except Exception:
+                pass
+
+    def start(self, ctx: Any) -> None:
+        """Start/re-enable hook invoked outside PluginHost locks when the cloud module becomes enabled."""
+        self._ctx = ctx
+        self._subscribe_manifest_reload(ctx)
+        if self._is_module_enabled(ctx):
+            self.sync_slurm_manager(ctx, create_if_disabled=False)
+
     def stop(self) -> None:
+        self._unsubscribe_manifest_reload()
         with self._slurm_lock:
             mgr = self._slurm_manager
             if self._explicit_slurm_manager is None:
@@ -190,7 +237,11 @@ class CloudModulePlugin:
     ) -> CloudSlurmManager | None:
         """Synchronize the managed `CloudSlurmManager` with current manifest config & module enabled state."""
         if self._explicit_slurm_manager is not None:
-            if self._is_module_enabled(ctx) and self._explicit_slurm_manager.enabled:
+            if (
+                self._is_module_enabled(ctx)
+                and self._explicit_slurm_manager.enabled
+                and not self._explicit_slurm_manager.is_op_active_on_current_thread()
+            ):
                 self._explicit_slurm_manager.start()
             return self._explicit_slurm_manager
 
@@ -201,6 +252,8 @@ class CloudModulePlugin:
         fp = _slurm_cloud_config_fingerprint(sc_cfg, db_path)
 
         with self._slurm_lock:
+            if self._slurm_manager is not None and self._slurm_manager.is_op_active_on_current_thread():
+                return self._slurm_manager
             if mod_enabled and self._slurm_manager is not None and self._slurm_cfg_fingerprint == fp:
                 return self._slurm_manager
             if not mod_enabled and self._slurm_manager is None:
@@ -215,6 +268,8 @@ class CloudModulePlugin:
 
             old_mgr: CloudSlurmManager | None = None
             with self._slurm_lock:
+                if self._slurm_manager is not None and self._slurm_manager.is_op_active_on_current_thread():
+                    return self._slurm_manager
                 if not mod_enabled:
                     old_mgr = self._slurm_manager
                     self._slurm_manager = None
@@ -283,6 +338,40 @@ class CloudModulePlugin:
             return "mock", mock_prov
         return "manager", self._get_or_create_slurm_manager(ctx)
 
+    def _check_active_jobs_before_power_off(
+        self,
+        ctx: Any,
+        *,
+        provider: str,
+        instance_id: str,
+        force: bool = False,
+    ) -> None:
+        """Guard against powering off/releasing a cloud instance currently running active Slurm jobs."""
+        if force:
+            return
+        try:
+            clean_id = validate_cloud_instance_id(instance_id)
+        except ValueError:
+            return
+        mode, backend = self._resolve_slurm_backend(ctx)
+        if mode == "mock":
+            active_att = next(
+                (
+                    rec
+                    for rec in backend.list_mock_slurm_attachments(include_detached=False)
+                    if rec.get("provider") == provider
+                    and rec.get("instanceId") == clean_id
+                    and rec.get("status") in ("attached", "attaching")
+                ),
+                None,
+            )
+            if active_att is not None:
+                backend._ensure_mock_node_no_active_jobs(ctx, str(active_att["nodeName"]), force=False)
+            return
+        att = backend.get_attachment(provider, clean_id)
+        if att is not None and att.get("status") in ("attached", "attaching"):
+            backend._ensure_no_active_jobs(str(att["nodeName"]), force=False)
+
     def _auto_detach_on_power_action(
         self,
         ctx: Any,
@@ -292,7 +381,7 @@ class CloudModulePlugin:
         instance_id: str,
         action: str,
     ) -> tuple[dict[str, Any] | None, str]:
-        """Auto-detach an attached Slurm cloud node when powered off, switched to non-GPU, or released."""
+        """Auto-detach an attached Slurm cloud node once cloud-side off/non_gpu/release has succeeded."""
         try:
             clean_id = validate_cloud_instance_id(instance_id)
         except ValueError:
@@ -312,7 +401,7 @@ class CloudModulePlugin:
                 )
                 if active is None:
                     return None, ""
-                det_res = backend.mock_slurm_detach(ctx, provider, clean_id)
+                det_res = backend.mock_slurm_detach(ctx, provider, clean_id, force=True)
             else:
                 att = backend.get_attachment(provider, clean_id)
                 if att is None or att.get("status") not in ("attached", "attaching"):
@@ -322,6 +411,7 @@ class CloudModulePlugin:
                     clean_id,
                     reason=f"power_action:{action}",
                     ignore_missing=True,
+                    force=True,
                 )
         except Exception as exc:
             _LOG.warning(
@@ -547,28 +637,20 @@ class CloudModulePlugin:
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             try:
                 inst_id = validate_cloud_instance_id(req["params"]["instanceId"])
-                raw_node_name = _extract_opt(body, "nodeName", "node_name")
-                node_name = str(raw_node_name).strip() if raw_node_name is not None else None
-                raw_partition = _extract_opt(body, "partition")
-                partition = str(raw_partition).strip() if raw_partition is not None else None
-                raw_gpu_type = _extract_opt(body, "gpuType", "gpu_type")
-                gpu_type = str(raw_gpu_type).strip() if raw_gpu_type is not None else None
+                node_name = _opt_str(body, "nodeName", "node_name")
+                partition = _opt_str(body, "partition")
+                gpu_type = _opt_str(body, "gpuType", "gpu_type")
                 raw_gpu_count = _extract_opt(body, "gpuCount", "gpu_count")
                 gpu_count = parse_strict_int(raw_gpu_count, "gpuCount") if raw_gpu_count is not None else None
-                raw_jump = _extract_opt(body, "jumpHost", "jump_host")
-                jump_host = str(raw_jump).strip() if raw_jump is not None else None
-                raw_key = _extract_opt(body, "sshKey", "ssh_key")
-                ssh_key = str(raw_key).strip() if raw_key is not None else None
+                jump_host = _opt_str(body, "jumpHost", "jump_host")
+                ssh_key = _opt_str(body, "sshKey", "ssh_key")
                 if ssh_key:
                     ssh_key = validate_ssh_identity_path(ssh_key, "sshKey")
-                raw_host = _extract_opt(body, "host", "sshHost", "ssh_host")
-                ssh_host = str(raw_host).strip() if raw_host is not None else None
+                ssh_host = _opt_str(body, "host", "sshHost", "ssh_host")
                 raw_port = _extract_opt(body, "port", "sshPort", "ssh_port")
                 ssh_port = parse_strict_int(raw_port, "port") if raw_port is not None else None
-                raw_user = _extract_opt(body, "user", "sshUser", "ssh_user")
-                ssh_user = str(raw_user).strip() if raw_user is not None else None
-                raw_cluster_id = _extract_opt(body, "clusterId", "cluster_id")
-                cluster_id = str(raw_cluster_id).strip() if raw_cluster_id is not None else None
+                ssh_user = _opt_str(body, "user", "sshUser", "ssh_user")
+                cluster_id = _opt_str(body, "clusterId", "cluster_id")
                 force_attach = _parse_strict_json_bool(_extract_opt(body, "force"), "force", default=False)
                 allow_non_running = force_attach or _parse_strict_json_bool(
                     _extract_opt(body, "allowNonRunning", "allow_non_running"),
@@ -602,6 +684,7 @@ class CloudModulePlugin:
                         ssh_user=ssh_user,
                         allow_non_running=allow_non_running,
                         allow_non_gpu=allow_non_gpu,
+                        force=force_attach,
                         created_by=actor,
                     )
                 else:
@@ -611,21 +694,30 @@ class CloudModulePlugin:
                             "Cloud Slurm provisioning is disabled; configure plugins.modules.cloud.slurmCloud.enabled=true",
                             code="CLOUD_SLURM_DISABLED",
                         )
-                    gpu_name = str(_extract_opt(body, "gpuName", "gpu_name") or "").strip()
-                    region = str(_extract_opt(body, "region") or "").strip()
+                    gpu_name = _opt_str(body, "gpuName", "gpu_name") or ""
+                    region = _opt_str(body, "region") or ""
                     prov = ctx.get_provider(pid)
                     found: Mapping[str, Any] | None = None
                     if prov is not None and hasattr(prov, "is_configured") and prov.is_configured():
                         try:
                             listed = prov.list_instances()
-                            candidate = next(
-                                (i for i in (listed.get("instances") or []) if str(i.get("id") or "") == inst_id),
-                                None,
-                            )
-                            if isinstance(candidate, Mapping):
-                                found = candidate
-                        except Exception:
-                            found = None
+                        except Exception as list_exc:
+                            if not (allow_non_running and allow_non_gpu):
+                                raise RuntimeError(
+                                    f"Failed to verify instance running state from {pid} provider: {list_exc}"
+                                ) from list_exc
+                            listed = {}
+                        if isinstance(listed, Mapping) and listed.get("error"):
+                            if not (allow_non_running and allow_non_gpu):
+                                raise RuntimeError(
+                                    f"Failed to verify instance running state from {pid} provider: {listed['error']}"
+                                )
+                        candidate = next(
+                            (i for i in ((listed.get("instances") or []) if isinstance(listed, Mapping) else []) if str(i.get("id") or "") == inst_id),
+                            None,
+                        )
+                        if isinstance(candidate, Mapping):
+                            found = candidate
 
                         if found is not None:
                             inst_status = str(found.get("status") or "").strip().lower()
@@ -644,11 +736,11 @@ class CloudModulePlugin:
                                 )
                             f_ssh = found.get("ssh") if isinstance(found.get("ssh"), Mapping) else {}
                             if not ssh_host and f_ssh.get("host"):
-                                ssh_host = str(f_ssh["host"]).strip()
+                                ssh_host = str(f_ssh["host"]).strip() or None
                             if ssh_port is None and f_ssh.get("port"):
                                 ssh_port = parse_strict_int(f_ssh["port"], "port")
                             if not ssh_user and f_ssh.get("user"):
-                                ssh_user = str(f_ssh["user"]).strip()
+                                ssh_user = str(f_ssh["user"]).strip() or None
                             if not gpu_name and found.get("gpuName"):
                                 gpu_name = str(found["gpuName"]).strip()
                             if gpu_count is None and found.get("gpuCount") is not None:
@@ -656,7 +748,7 @@ class CloudModulePlugin:
                             if not region and found.get("region"):
                                 region = str(found["region"]).strip()
                             if not cluster_id and found.get("clusterId"):
-                                cluster_id = str(found["clusterId"]).strip()
+                                cluster_id = str(found["clusterId"]).strip() or None
 
                         if not ssh_host and hasattr(prov, "get_ssh_info"):
                             try:
@@ -666,11 +758,11 @@ class CloudModulePlugin:
                                     ssh_res = prov.get_ssh_info(inst_id)
                                 g_ssh = ssh_res.get("ssh") if isinstance(ssh_res, Mapping) and isinstance(ssh_res.get("ssh"), Mapping) else {}
                                 if not ssh_host and g_ssh.get("host"):
-                                    ssh_host = str(g_ssh["host"]).strip()
+                                    ssh_host = str(g_ssh["host"]).strip() or None
                                 if ssh_port is None and g_ssh.get("port"):
                                     ssh_port = parse_strict_int(g_ssh["port"], "port")
                                 if not ssh_user and g_ssh.get("user"):
-                                    ssh_user = str(g_ssh["user"]).strip()
+                                    ssh_user = str(g_ssh["user"]).strip() or None
                             except Exception:
                                 pass
                     if not ssh_host:
@@ -690,6 +782,7 @@ class CloudModulePlugin:
                         ssh_key=ssh_key,
                         region=region,
                         created_by=actor,
+                        force=force_attach,
                     )
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
@@ -716,6 +809,112 @@ class CloudModulePlugin:
             )
             return result
 
+        def slurm_adopt_instance(req: dict[str, Any]) -> dict[str, Any]:
+            user = _require_admin(req)
+            pid = str(req["params"]["provider"] or "").strip().lower()
+            if pid not in CLOUD_PROVIDER_IDS:
+                raise RouteError(404, f"Unknown cloud provider: {pid}", code="NOT_FOUND")
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            try:
+                inst_id = validate_cloud_instance_id(req["params"]["instanceId"])
+                node_name = _opt_str(body, "nodeName", "node_name")
+                if not node_name:
+                    raise ValueError("nodeName is required for slurm-adopt")
+                raw_local_port = _extract_opt(body, "localPort", "local_port")
+                if raw_local_port is None:
+                    raise ValueError("localPort is required for slurm-adopt")
+                local_port = parse_strict_int(raw_local_port, "localPort")
+                partition = _opt_str(body, "partition")
+                gpu_type = _opt_str(body, "gpuType", "gpu_type")
+                gpu_name = _opt_str(body, "gpuName", "gpu_name") or ""
+                raw_gpu_count = _extract_opt(body, "gpuCount", "gpu_count")
+                gpu_count = parse_strict_int(raw_gpu_count, "gpuCount") if raw_gpu_count is not None else 0
+                jump_host = _opt_str(body, "jumpHost", "jump_host") or ""
+                ssh_host = _opt_str(body, "sshHost", "ssh_host", "host") or ""
+                raw_ssh_port = _extract_opt(body, "sshPort", "ssh_port", "port")
+                ssh_port = parse_strict_int(raw_ssh_port, "sshPort") if raw_ssh_port is not None else 22
+                ssh_user = _opt_str(body, "sshUser", "ssh_user", "user") or "root"
+                raw_pid = _extract_opt(body, "tunnelPid", "tunnel_pid")
+                tunnel_pid = parse_strict_int(raw_pid, "tunnelPid") if raw_pid is not None else None
+                external_tunnel = _parse_strict_json_bool(
+                    _extract_opt(body, "externalTunnel", "external_tunnel"),
+                    "externalTunnel",
+                    default=True,
+                )
+                region = _opt_str(body, "region") or ""
+            except Exception as exc:
+                raise _translate_cloud_slurm_error(exc) from exc
+
+            actor = str(getattr(user, "user_id", "admin") or "admin")
+            mode, backend = self._resolve_slurm_backend(ctx)
+            try:
+                if mode == "mock":
+                    result = backend.mock_slurm_adopt(
+                        ctx,
+                        pid,
+                        inst_id,
+                        node_name=node_name,
+                        local_port=local_port,
+                        partition=partition,
+                        gpu_type=gpu_type,
+                        gpu_count=gpu_count,
+                        jump_host=jump_host,
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        ssh_user=ssh_user,
+                        tunnel_pid=tunnel_pid,
+                        external_tunnel=external_tunnel,
+                        created_by=actor,
+                    )
+                else:
+                    if not backend.enabled:
+                        raise RouteError(
+                            503,
+                            "Cloud Slurm provisioning is disabled; configure plugins.modules.cloud.slurmCloud.enabled=true",
+                            code="CLOUD_SLURM_DISABLED",
+                        )
+                    result = backend.adopt(
+                        provider=pid,
+                        instance_id=inst_id,
+                        node_name=node_name,
+                        local_port=local_port,
+                        partition=partition,
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        ssh_user=ssh_user,
+                        jump_host=jump_host,
+                        gpu_name=gpu_name,
+                        gpu_type=gpu_type,
+                        gpu_count=gpu_count,
+                        tunnel_pid=tunnel_pid,
+                        external_tunnel=external_tunnel,
+                        region=region,
+                        created_by=actor,
+                    )
+            except Exception as exc:
+                raise _translate_cloud_slurm_error(exc) from exc
+
+            att = result.get("attachment") or {}
+            att_node = str(att.get("nodeName") or node_name)
+            att_part = str(att.get("partition") or partition or DEFAULT_CLOUD_PARTITION)
+            self._record_cloud_slurm_audit(
+                ctx,
+                user=user,
+                action="cloud.slurm.adopt",
+                level="info",
+                provider=pid,
+                instance_id=inst_id,
+                node_name=att_node,
+                message=f"Adopted running cloud Slurm node {att_node} ({pid}/{inst_id}, {att_part}) by {actor}",
+                detail={
+                    "partition": att_part,
+                    "localPort": att.get("localPort"),
+                    "externalTunnel": bool(att.get("externalTunnel")),
+                    "mock": mode == "mock",
+                },
+            )
+            return result
+
         def slurm_detach_instance(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_admin(req)
             pid = str(req["params"]["provider"] or "").strip().lower()
@@ -730,6 +929,7 @@ class CloudModulePlugin:
                 )
             try:
                 inst_id = validate_cloud_instance_id(req["params"]["instanceId"])
+                force_detach = _parse_strict_json_bool(_extract_opt(body, "force"), "force", default=False)
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
 
@@ -737,7 +937,7 @@ class CloudModulePlugin:
             mode, backend = self._resolve_slurm_backend(ctx)
             try:
                 if mode == "mock":
-                    result = backend.mock_slurm_detach(ctx, pid, inst_id)
+                    result = backend.mock_slurm_detach(ctx, pid, inst_id, force=force_detach)
                 else:
                     if not backend.enabled and backend.get_attachment(pid, inst_id) is None:
                         raise RouteError(
@@ -745,7 +945,7 @@ class CloudModulePlugin:
                             "Cloud Slurm provisioning is disabled",
                             code="CLOUD_SLURM_DISABLED",
                         )
-                    result = backend.detach(pid, inst_id, reason="manual")
+                    result = backend.detach(pid, inst_id, reason="manual", force=force_detach)
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
 
@@ -760,7 +960,7 @@ class CloudModulePlugin:
                 instance_id=inst_id,
                 node_name=att_node,
                 message=f"Detached cloud instance {pid}/{inst_id} from Slurm node {att_node} by {actor}",
-                detail={"mock": mode == "mock"},
+                detail={"mock": mode == "mock", "force": force_detach},
             )
             return result
 
@@ -828,6 +1028,17 @@ class CloudModulePlugin:
                         "Releasing a cloud instance permanently destroys it; pass confirm=true explicitly",
                         code="CONFIRMATION_REQUIRED",
                     )
+            try:
+                force_power = _parse_strict_json_bool(_extract_opt(body, "force"), "force", default=False)
+                if action in _DETACH_TRIGGER_POWER_ACTIONS:
+                    self._check_active_jobs_before_power_off(
+                        ctx,
+                        provider=pid,
+                        instance_id=inst_id,
+                        force=force_power,
+                    )
+            except Exception as exc:
+                raise _translate_cloud_slurm_error(exc) from exc
             try:
                 if pid == "scnet":
                     save_env = parse_strict_bool(body.get("saveEnv"), "saveEnv", default=False)
@@ -1299,19 +1510,11 @@ class CloudModulePlugin:
         router.get("/api/plugins/cloud/:provider/instances/:instanceId/ssh", get_ssh)
         router.post("/api/plugins/cloud/:provider/instances/:instanceId/power", power_instance)
         router.post("/api/plugins/cloud/:provider/instances/:instanceId/slurm-attach", slurm_attach_instance)
+        router.post("/api/plugins/cloud/:provider/instances/:instanceId/slurm-adopt", slurm_adopt_instance)
         router.post("/api/plugins/cloud/:provider/instances/:instanceId/slurm-detach", slurm_detach_instance)
 
         self._ctx = ctx
-        event_bus = getattr(ctx, "event_bus", None)
-        if event_bus is not None and hasattr(event_bus, "on"):
-            def _on_plugin_status(_payload: Any) -> None:
-                try:
-                    self.reload_manifest(ctx)
-                except Exception as exc:
-                    _LOG.warning("Failed to refresh CloudSlurmManager on manifest/status update: %s", exc)
-
-            event_bus.on("plugin:status", _on_plugin_status)
-
-        # Start background Cloud-to-Slurm reconciler ONLY when the cloud module itself is enabled
+        # Subscribe to dedicated lock-free `manifest:reloaded` event and start reconciler ONLY when module is enabled
         if self._is_module_enabled(ctx):
+            self._subscribe_manifest_reload(ctx)
             self.sync_slurm_manager(ctx, create_if_disabled=False)

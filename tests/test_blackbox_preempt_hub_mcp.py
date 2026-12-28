@@ -452,21 +452,50 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                         ],
                         now_ms=now_ms,
                     )
+                    # 1. Fail-closed without pmon (pmon_available=False, no smPct/memPct):
+                    # GPU 0 (managed borrower PID 42424) stays exempt; GPU 1 (wild PID 99999) MUST fail-closed & drain!
                     store.update_processes(
                         "node-borrow-a",
                         [
                             {"gpuUuid": "GPU-BORR-0", "pid": 42424, "name": "python", "usedMemoryMiB": 12000, "user": "borrower"},
-                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser", "smPct": 75.0, "memPct": 40.0},
+                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser"},
                         ],
                         now_ms=now_ms,
+                        pmon_available=False,
                     )
 
                     guard = SingleGpuDrainGuard(sched)
-                    res = guard.reconcile_all(
+                    res_no_pmon = guard.reconcile_all(
                         store,
                         require_fresh=True,
                         max_stale_ms=30_000,
                         now_ms=now_ms + 1000,
+                        exempt_pids_by_node={"node-borrow-a": {42424}},
+                    )
+                    self.assertTrue(res_no_pmon["ok"])
+                    node_res_np = res_no_pmon["results"][0]
+                    drained_np = [a["slurmIndex"] for a in node_res_np["actions"] if a["action"] == "drain"]
+                    self.assertNotIn(0, drained_np)
+                    self.assertEqual(node_res_np["gpuOwners"]["0"]["source"], "preempt_borrower")
+                    self.assertIn(1, drained_np)
+
+                    # 2. Resume GPU 1, then verify active pmon (smPct=75, memPct=40, pmon_available=True) ALSO drains GPU 1
+                    # while keeping borrower GPU 0 exempt!
+                    sched.resume_gpu("node-borrow-a", 1)
+                    store.update_processes(
+                        "node-borrow-a",
+                        [
+                            {"gpuUuid": "GPU-BORR-0", "pid": 42424, "name": "python", "usedMemoryMiB": 12000, "user": "borrower", "smPct": 88.0, "memPct": 50.0},
+                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser", "smPct": 75.0, "memPct": 40.0},
+                        ],
+                        now_ms=now_ms + 2000,
+                        pmon_available=True,
+                    )
+                    res = guard.reconcile_all(
+                        store,
+                        require_fresh=True,
+                        max_stale_ms=30_000,
+                        now_ms=now_ms + 2500,
                         exempt_pids_by_node={"node-borrow-a": {42424}},
                     )
                     self.assertTrue(res["ok"])

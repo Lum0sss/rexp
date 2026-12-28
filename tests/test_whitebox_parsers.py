@@ -372,13 +372,100 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         self.assertEqual(win_procs[0]["smPct"], 62.0)
         self.assertEqual(win_procs[0]["memPct"], 40.0)
 
-        # 6. Probe command builders for Linux & Windows
-        cmd_lin = build_compute_apps_probe_cmd(" -i 1,2", is_windows=False)
-        self.assertIn("nvidia-smi -i 1,2 pmon -c 1 -s u", cmd_lin)
-        self.assertIn(_PMON_MARKER, cmd_lin)
-        cmd_win = build_compute_apps_probe_cmd("", is_windows=True)
-        self.assertIn("nvidia-smi pmon -c 1 -s u", cmd_win)
+        # 6. Probe command builders for Linux & Windows: `-i` MUST come AFTER `pmon` (never `nvidia-smi -i ... pmon`)!
+        cmd_lin = build_compute_apps_probe_cmd([1, 2], is_windows=False)
+        self.assertIn("nvidia-smi -i 1,2 --query-compute-apps=", cmd_lin)
+        self.assertIn("nvidia-smi pmon -i 1,2 -c 1 -s u", cmd_lin)
+        self.assertNotIn("nvidia-smi -i 1,2 pmon", cmd_lin)
+        self.assertIn(f"'{_PMON_MARKER}':$pmon_rc", cmd_lin)
+        # Legacy string form also normalizes `-i` after `pmon`
+        cmd_lin_str = build_compute_apps_probe_cmd(" -i 1,2", is_windows=False)
+        self.assertIn("nvidia-smi pmon -i 1,2 -c 1 -s u", cmd_lin_str)
+        self.assertNotIn("nvidia-smi -i 1,2 pmon", cmd_lin_str)
+
+        cmd_win = build_compute_apps_probe_cmd([1], is_windows=True)
+        self.assertIn("nvidia-smi -i 1 --query-compute-apps=", cmd_win)
+        self.assertIn("nvidia-smi pmon -i 1 -c 1 -s u", cmd_win)
+        self.assertNotIn("nvidia-smi -i 1 pmon", cmd_win)
+        self.assertIn("REXP_PMON_FAILED", cmd_win)
         self.assertIn(_PMON_MARKER, cmd_win)
+
+        # 7. Explicit pmon exit code marker (`---REXP-PMON---:0` vs `---REXP-PMON---:255` & `REXP_PMON_FAILED`)
+        combined_rc0 = (
+            "GPU-1, 18204, /usr/bin/python3, 4096\n"
+            "---REXP-PS---:0\n"
+            "18204 alice\n"
+            f"{_PMON_MARKER}:0\n"
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+            "    1       18204      C     85     67      0      0      0      0  python3\n"
+        )
+        p_rc0, apps_rc0, _, pm_rc0, avail_rc0 = parse_combined_compute_apps_and_pmon(
+            combined_rc0, uuid_to_index={"GPU-1": 1}
+        )
+        self.assertEqual(apps_rc0, 0)
+        self.assertTrue(avail_rc0)
+        self.assertEqual(pm_rc0[(1, 18204)]["smPct"], 85.0)
+        self.assertEqual(p_rc0[0]["smPct"], 85.0)
+
+        combined_rc255 = (
+            "GPU-1, 18204, /usr/bin/python3, 4096\n"
+            "---REXP-PS---:0\n"
+            "18204 alice\n"
+            f"{_PMON_MARKER}:255\n"
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+        )
+        p_rc255, apps_rc255, _, pm_rc255, avail_rc255 = parse_combined_compute_apps_and_pmon(
+            combined_rc255, uuid_to_index={"GPU-1": 1}
+        )
+        self.assertEqual(apps_rc255, 0)
+        self.assertFalse(avail_rc255)
+        self.assertEqual(pm_rc255, {})
+        self.assertNotIn("smPct", p_rc255[0])
+
+        combined_win_fail = (
+            "GPU-WIN-0, 9876, C:\\venv\\python.exe, [N/A]\r\n"
+            f"{_PMON_MARKER} \r\n"
+            "REXP_PMON_FAILED\r\n"
+        )
+        _, _, _, pm_wf, avail_wf = parse_combined_compute_apps_and_pmon(
+            combined_win_fail, uuid_to_index={"GPU-WIN-0": 0}
+        )
+        self.assertFalse(avail_wf)
+        self.assertEqual(pm_wf, {})
+
+        # 8. Real Windows WDDM raw output: Taskmgr.exe / WUDFHost.exe / dwm.exe (C+G) vs python.exe (C+G)
+        from rexp.hub.plugins.schedulers.drain_guard import _is_windows_wddm_gui_proc
+
+        raw_win_wddm = (
+            "GPU-WIN-0, 1200, C:\\Windows\\System32\\Taskmgr.exe, [N/A]\r\n"
+            "GPU-WIN-0, 1400, C:\\Windows\\System32\\WUDFHost.exe, [N/A]\r\n"
+            "GPU-WIN-0, 2080, C:\\Windows\\System32\\dwm.exe, [N/A]\r\n"
+            "GPU-WIN-0, 8836, C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe, [N/A]\r\n"
+            "GPU-WIN-0, 9876, C:\\venv\\python.exe, [N/A]\r\n"
+            "GPU-WIN-0, 4444, [Insufficient Permissions], [N/A]\r\n"
+            f"{_PMON_MARKER} \r\n"
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\r\n"
+            "# Idx           #    C/G      %      %      %      %      %      %  name\r\n"
+            "    0        1200    C+G      8      3      0      0      0      0  Taskmgr.exe\r\n"
+            "    0        1400    C+G      0      0      0      0      0      0  WUDFHost.exe\r\n"
+            "    0        2080    C+G     12      5      0      0      0      0  dwm.exe\r\n"
+            "    0        8836    C+G     14      6      0      0      0      0  chrome.exe\r\n"
+            "    0        9876    C+G     65     38      0      0      0      0  python.exe\r\n"
+            "    0        4444    C+G     58     30      0      0      0      0  [Insufficient Permissions]\r\n"
+        )
+        wddm_procs, _, _, _, wddm_avail = parse_combined_compute_apps_and_pmon(
+            raw_win_wddm, uuid_to_index={"GPU-WIN-0": 0}
+        )
+        self.assertTrue(wddm_avail)
+        w_by_pid = {p["pid"]: p for p in wddm_procs}
+        self.assertEqual(w_by_pid[1200]["fullName"], r"C:\Windows\System32\Taskmgr.exe")
+        self.assertTrue(_is_windows_wddm_gui_proc(w_by_pid[1200]))
+        self.assertTrue(_is_windows_wddm_gui_proc(w_by_pid[1400]))
+        self.assertTrue(_is_windows_wddm_gui_proc(w_by_pid[2080]))
+        self.assertTrue(_is_windows_wddm_gui_proc(w_by_pid[8836]))
+        self.assertFalse(_is_windows_wddm_gui_proc(w_by_pid[9876]))
+        self.assertFalse(_is_windows_wddm_gui_proc(w_by_pid[4444]))
 
     def test_health_probe_excluded_before_nvml_pcie_norm_v100_and_throttle_0xe8(self) -> None:
         self.assertEqual(normalize_pcie_bus_id("0000:86:00.0"), "00000000:86:00.0")
@@ -985,10 +1072,11 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         self.assertEqual(drained_calls, [], f"Windows desktop GUI noise should not drain: {res_idle}")
 
         # Light-occupied Windows compute (6200 MiB used / 24576 MiB total => 18376 MiB >= 16384 MiB free)
-        # is tolerated under the default availability threshold (external_light, no drain).
+        # with healthy pmon confirming 0% compute is tolerated under the default availability threshold.
         win_light_gpu = [{
             "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 6200, "memTotalMiB": 24576,
-            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None}],
+            "pmonAvailable": True,
+            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None, "smPct": 0.0, "memPct": 0.0}],
         }]
         res_light = w_guard.reconcile_node("win-ws", gpus=win_light_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
         self.assertEqual(drained_calls, [], f"Light-occupied Windows GPU should not drain under default threshold: {res_light}")
@@ -999,7 +1087,8 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         # Heavy external Windows compute (10000 MiB used => 14576 MiB < 16384 MiB free) MUST drain!
         win_heavy_gpu = [{
             "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 10000, "memTotalMiB": 24576,
-            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None}],
+            "pmonAvailable": True,
+            "processes": [{"pid": 9999, "name": r"C:\venv\python.exe", "memMiB": None, "smPct": 0.0, "memPct": 0.0}],
         }]
         w_guard.reconcile_node("win-ws", gpus=win_heavy_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")
         self.assertEqual(len(drained_calls), 1)

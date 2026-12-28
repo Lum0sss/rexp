@@ -581,6 +581,7 @@ jobs:
       contains(inputs.jobs, 'package')
     needs: [frontend-build]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 

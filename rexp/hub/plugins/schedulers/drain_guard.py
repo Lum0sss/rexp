@@ -51,11 +51,14 @@ HARDWARE_FAULT_PREFIX = "hardware_fault:"
 PROTECTED_DRAIN_PREFIXES = (MANUAL_EXCLUDE_PREFIX, HARDWARE_FAULT_PREFIX)
 
 # Windows WDDM desktop/browser processes that always appear in nvidia-smi with [N/A] VRAM
+# (intentionally excludes `[insufficient permissions]`, which is checked separately for compute activity!)
 _WIN_WDDM_DESKTOP_BASE_NAMES = frozenset({
     "dwm.exe",
     "csrss.exe",
     "logonui.exe",
     "explorer.exe",
+    "taskmgr.exe",
+    "wudfhost.exe",
     "shellexperiencehost.exe",
     "startmenuexperiencehost.exe",
     "shellhost.exe",
@@ -80,32 +83,48 @@ _WIN_WDDM_DESKTOP_BASE_NAMES = frozenset({
     "chatgpt.exe",
     "copilotapp.exe",
     "copilotapphost.exe",
-    "[insufficient permissions]",
 })
 _WIN_WDDM_BUSY_MEM_MIB = 4096.0
 
 
 def _is_windows_wddm_gui_proc(proc: Mapping[str, Any]) -> bool:
-    """Return True if a Windows WDDM process entry is benign desktop/GUI noise."""
+    """Return True if a Windows WDDM process entry is benign desktop/GUI noise.
+
+    Checks BOTH `fullName` (full Windows path from `parse_compute_apps_output`) and `name`:
+    - Any process holding >500 MiB VRAM (`usedMiB` / `memMiB`) is NEVER ignored.
+    - Explicit system/desktop/browser whitelist entries (excluding `[Insufficient Permissions]`)
+      are exempt when `usedMiB <= 500`, even if Windows WDDM reports `C+G` transient rendering spikes.
+    - `[Insufficient Permissions]` is ignored ONLY when both `usedMiB <= 500` AND `pmon` `smPct`/`memPct <= 5%`.
+    - Unknown processes outside the desktop whitelist (e.g. `python.exe`, `ollama.exe`) are NEVER ignored.
+    """
     raw_mem = proc.get("usedMiB")
     if raw_mem is None:
         raw_mem = proc.get("memMiB")
     mem = parse_finite_float(raw_mem)
     if mem is not None and mem > 500.0:
         return False
-    pmon_type = {p.strip() for p in str(proc.get("pmonType") or "").upper().split("+") if p.strip()}
-    if "C" in pmon_type:
-        sm = parse_finite_float(proc.get("smPct"))
-        dram = parse_finite_float(proc.get("memPct"))
+
+    raw_full = str(proc.get("fullName") or "").strip()
+    raw_name = str(proc.get("name") or "").strip()
+    full_path = raw_full or raw_name
+    low_full = full_path.replace("/", "\\").lower()
+    base = (raw_name or full_path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+    if (
+        base in _WIN_WDDM_DESKTOP_BASE_NAMES
+        or low_full.startswith("c:\\windows\\")
+        or "\\windowsapps\\" in low_full
+        or "\\systemapps\\" in low_full
+    ):
+        return True
+
+    if base in ("", "[insufficient permissions]") or low_full == "[insufficient permissions]":
+        sm = parse_finite_float(proc.get("smPct") if "smPct" in proc else proc.get("sm_pct"))
+        dram = parse_finite_float(proc.get("memPct") if "memPct" in proc else proc.get("mem_pct"))
         if (sm is not None and sm > 5.0) or (dram is not None and dram > 5.0):
             return False
-    raw_name = str(proc.get("name") or "").strip()
-    base = raw_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if not base or base in _WIN_WDDM_DESKTOP_BASE_NAMES:
         return True
-    low = raw_name.lower()
-    if low.startswith("c:\\windows\\") or "\\windowsapps\\" in low:
-        return True
+
     return False
 _STANDBY_CHANNEL_STATES = frozenset({"", "idle", "standby", "stopped", "paused", "missing"})
 
@@ -192,6 +211,22 @@ class SingleGpuDrainGuard:
                     for k, v in external_threshold_overrides.items()
                     if isinstance(v, Mapping)
                 }
+
+    def set_busy_thresholds(
+        self,
+        *,
+        busy_mem_mib: float | None = None,
+        busy_sm_pct: float | None = None,
+        busy_mem_pct: float | None = None,
+    ) -> None:
+        """Update busy detection thresholds atomically under `_state_lock`."""
+        with self._state_lock:
+            if busy_mem_mib is not None:
+                self.busy_mem_mib = max(0.0, float(busy_mem_mib))
+            if busy_sm_pct is not None:
+                self.busy_sm_pct = max(0.0, float(busy_sm_pct))
+            if busy_mem_pct is not None:
+                self.busy_mem_pct = max(0.0, float(busy_mem_pct))
 
     def _policy_for_node(self, node_name: str, *, node_id: str | None = None) -> ExternalThresholdPolicy:
         with self._state_lock:
@@ -314,8 +349,8 @@ class SingleGpuDrainGuard:
         if excluded_gpus and not healthy_idxs:
             procs: list[dict[str, Any]] = []
         else:
-            idx_flag = f" -i {','.join(str(i) for i in healthy_idxs)}" if (excluded_gpus and healthy_idxs) else ""
-            proc_cmd = build_compute_apps_probe_cmd(idx_flag, is_windows=is_windows)
+            target_indices = healthy_idxs if (excluded_gpus and healthy_idxs) else None
+            proc_cmd = build_compute_apps_probe_cmd(target_indices, is_windows=is_windows)
             proc_res = self.ssh_runner.exec(ssh, proc_cmd, timeout_s=10.0)
             if proc_res.get("returncode") == -1:
                 return None
@@ -338,8 +373,27 @@ class SingleGpuDrainGuard:
                         return None
 
         node_id = str(node["id"])
-        store.update_processes(node_id, procs, now_ms=now_ms, pmon_available=pmon_available)
-        store.update_gpus(node_id, gpus, now_ms=now_ms)
+        # Preserve node/store configured idle thresholds instead of resetting to 5/500 on standby probe!
+        if hasattr(store, "get_idle_thresholds"):
+            idle_util_th, idle_mem_th = store.get_idle_thresholds(node_id)
+            store.update_processes(
+                node_id,
+                procs,
+                idle_util_threshold=idle_util_th,
+                idle_mem_mib_threshold=idle_mem_th,
+                now_ms=now_ms,
+                pmon_available=pmon_available,
+            )
+            store.update_gpus(
+                node_id,
+                gpus,
+                idle_util_threshold=idle_util_th,
+                idle_mem_mib_threshold=idle_mem_th,
+                now_ms=now_ms,
+            )
+        else:
+            store.update_processes(node_id, procs, now_ms=now_ms, pmon_available=pmon_available)
+            store.update_gpus(node_id, gpus, now_ms=now_ms)
         if hasattr(store, "get_node_gpus"):
             return store.get_node_gpus(node_id, now_ms=now_ms)
         if hasattr(store, "get_node"):
@@ -499,7 +553,20 @@ class SingleGpuDrainGuard:
             else:
                 procs = non_exempt_procs
                 node_policy = self._policy_for_node(node_name, node_id=node_id)
-                ext_sm_active, ext_dram_active = aggregate_process_compute_activity(procs)
+                gpu_pmon_avail = bool(gpu.get("pmonAvailable")) or any(
+                    isinstance(p, Mapping)
+                    and (
+                        (p.get("smPct") is not None)
+                        or (p.get("memPct") is not None)
+                        or (p.get("sm_pct") is not None)
+                        or (p.get("mem_pct") is not None)
+                    )
+                    for p in procs
+                )
+                ext_sm_active, ext_dram_active = aggregate_process_compute_activity(
+                    procs,
+                    pmon_available=gpu_pmon_avail,
+                )
                 eval_res = evaluate_external_gpu_threshold(
                     gpu.get("memUsedMiB"),
                     gpu.get("memTotalMiB"),
@@ -511,7 +578,7 @@ class SingleGpuDrainGuard:
                     dram_active=ext_dram_active,
                     busy_sm_pct=self.busy_sm_pct,
                     busy_mem_pct=self.busy_mem_pct,
-                    pmon_available=bool(gpu.get("pmonAvailable")),
+                    pmon_available=gpu_pmon_avail,
                 )
                 ext_status = eval_res["status"]
                 if ext_status == "external":

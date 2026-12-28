@@ -10,6 +10,7 @@ import {
   gpuFreeMiB,
   gpuRole,
   gpuTypeFeatures,
+  gpuTypeKey,
   isZoneId,
   nodeZone,
   normalizeZoneLabels,
@@ -222,6 +223,22 @@ test("zone-cloud: cloud instances attached to Slurm are filed under 云端, neve
   assert.equal(zoneOfTag(undefined), null);
   assert.equal(zoneOfTag(42), null);
 
+  // Same taxonomy as the Hub's zones.is_cloud_zone_id: cloud-* / zone-cloud-* variants, sinfo `*`.
+  assert.equal(zoneOfTag("zone-cloud-v2"), "cloud");
+  assert.equal(zoneOfTag("cloud-autodl"), "cloud");
+  assert.equal(zoneOfTag("Zone-Cloud-SCNet"), "cloud", "case-insensitive");
+  assert.equal(zoneOfTag("zone-cloud*"), "cloud", "sinfo default-partition marker");
+  assert.equal(zoneOfTag("cloud*"), "cloud");
+  assert.equal(zoneOfTag("zone-a*"), "zone-a");
+  assert.equal(zoneOfTag("zone-cloudy"), null, "look-alike");
+  assert.equal(zoneOfTag("cloudx"), null, "look-alike");
+  assert.equal(zoneOfTag("*"), null);
+  assert.equal(partitionZone(["zone-cloud-v2*"]), "cloud", "a custom cloud partition is never Zone A");
+  assert.equal(nodeZone({ zone: "zone-cloud-v2", provider: "static-ssh", features: [] }), "cloud");
+  assert.equal(nodeZone({ provider: "static-ssh", features: ["fp16", "cloud-autodl"] }), "cloud");
+  assert.equal(featureKind("cloud-autodl"), "zone");
+  assert.equal(featureLabel("zone-cloud-v2"), "云端");
+
   // Tags: the cloud spellings read as the zone (shown on its own, never as a capability pill).
   assert.equal(featureLabel("zone-cloud"), "云端");
   assert.equal(featureLabel("cloud"), "云端");
@@ -255,6 +272,37 @@ test("zones: Zone A / B ship no room names; a Hub injects them through zoneLabel
   assert.equal(zoneDisplayTier("zone-a", { "zone-a": "x".repeat(80) }).length, 64, "same cap as the Hub");
   assert.equal(zoneLabel("lab-x", { "lab-x": "Annex" }), "lab-x（Annex）", "unknown ids keep their id");
   assert.equal(zoneLabel("lab-x"), "lab-x");
+});
+
+test("zoneDisplayTier: the cloud zone also answers to the zone-cloud key a live Hub configures", () => {
+  assert.equal(zoneDisplayTier("cloud", { "zone-cloud": "云端弹性" }), "云端弹性");
+  assert.equal(zoneDisplayTier("cloud", { cloud: "Burst", "zone-cloud": "云端弹性" }), "Burst", "cloud wins when both are set");
+  assert.equal(zoneDisplayTier("cloud", { cloud: "  ", "zone-cloud": "云端弹性" }), "云端弹性", "a blank cloud name falls through");
+  assert.equal(zoneDisplayTier("zone-cloud", { cloud: "Burst" }), "Burst", "the partition spelling reads the zone's name");
+  assert.equal(zoneDisplayTier("zone-cloud-v2", { "zone-cloud-v2": "V2" }), "V2", "an exact key wins");
+  assert.equal(zoneDisplayTier("cloud", {}), "按量计费", "built-in tier without a configured name");
+  assert.equal(zoneDisplayTier("zone-cloud", { "zone-a": "A" }), "", "an alias id never borrows the built-in tier");
+  assert.equal(zoneLabel("zone-cloud"), "云端（按量计费）", "zoneLabel canonicalises first");
+  assert.equal(zoneDisplayTier("zone-a", { "zone-cloud": "云端弹性" }), "", "never leaks into other zones");
+  assert.equal(zoneLabel("cloud", { "zone-cloud": "云端弹性" }), "云端（云端弹性）");
+  assert.equal(zoneLabel("zone-cloud-v2", { "zone-cloud": "云端弹性" }), "云端（云端弹性）");
+});
+
+test("gpuTypeFeatures: RTX PRO 6000 Blackwell and the SCNet accelerator card are known models", () => {
+  const pro6000 = ["fp16", "bf16", "fp8", "fp4", "vram96g"];
+  assert.deepEqual(gpuTypeFeatures("rtx_pro_6000"), pro6000, "the Hub's GRES type spelling");
+  assert.deepEqual(gpuTypeFeatures("NVIDIA RTX PRO 6000 Blackwell Server Edition"), pro6000, "nvidia-smi name");
+  assert.deepEqual(gpuTypeFeatures("NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"), pro6000);
+  assert.equal(gpuTypeKey("NVIDIA RTX PRO 6000 Blackwell Server Edition"), gpuTypeKey("rtx_pro_6000"));
+  assert.equal(featureKind("rtx_pro_6000"), "model");
+  assert.equal(featureLabel("rtx_pro_6000"), "RTX PRO 6000");
+  // The SCNet card's name is built from char codes (it is masked in some tool output).
+  const scnetCard = String.fromCharCode(98, 119) + "1000";
+  assert.deepEqual(gpuTypeFeatures(scnetCard), ["fp16", "bf16", "vram64g"]);
+  assert.deepEqual(gpuTypeFeatures(scnetCard.toUpperCase()), ["fp16", "bf16", "vram64g"]);
+  // Existing keys keep resolving exactly as before.
+  assert.deepEqual(gpuTypeFeatures("rtx4090"), ["fp16", "bf16", "fp8", "vram24g"]);
+  assert.deepEqual(gpuTypeFeatures("NVIDIA GeForce RTX 4080 SUPER"), ["fp16", "bf16", "fp8", "vram32g"]);
 });
 
 test("normalizeZoneLabels / zoneLabelsKey: sanitised and order-independent", () => {

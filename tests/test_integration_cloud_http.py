@@ -4,11 +4,13 @@ from __future__ import annotations
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import socket
 import threading
 import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from rexp.hub.plugins.providers._http import http_json_request
 from rexp.hub.plugins.providers.autodl import AutoDLProvider
 from rexp.hub.plugins.providers.mornai import MornAIProvider
 from rexp.hub.plugins.providers.scnet import SCNetProvider, sign_scnet_request
@@ -163,6 +165,13 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
             self.assertEqual(ng_inst["hourlyPrice"], 0.1)
             self.assertEqual(ng_inst["gpuHourlyPrice"], 8.7)
 
+            # Pro instance parses ssh_command into structured {host, port, user, commandHint}!
+            pro_inst = next(i for i in res["instances"] if i["id"] == "pro-1")
+            self.assertEqual(pro_inst["ssh"]["host"], "pro.example")
+            self.assertEqual(pro_inst["ssh"]["port"], 22000)
+            self.assertEqual(pro_inst["ssh"]["user"], "root")
+            self.assertEqual(pro_inst["ssh"]["commandHint"], "ssh -p 22000 root@pro.example")
+
             # Standard expiry does NOT block Pro instances!
             state["fail_standard"] = True
             res_partial = prov.list_instances()
@@ -279,6 +288,7 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
         valid_jwt_202 = _make_jwt(base_exp + 1_000)
         shutdown_ev = threading.Event()
         counts = {
+            "tokens": 0,
             "center_101": 0,
             "list_101": 0,
             "list_202": 0,
@@ -315,6 +325,13 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
                 base_url = f"http://127.0.0.1:{server_box[0].server_port}"
 
                 if path == "/api/user/v3/tokens" and self.command == "POST":
+                    with lock:
+                        counts["tokens"] += 1
+                        tok_attempt = counts["tokens"]
+                    if tok_attempt == 1:
+                        # Transient timeout on idempotent /api/user/v3/tokens -> MUST retry once & succeed!
+                        shutdown_ev.wait(timeout=0.9)
+                        return
                     self._send_json(
                         200,
                         {
@@ -464,11 +481,12 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
                 retry_backoff_s=0.05,
             )
 
-            # 1. GET transient RemoteDisconnected (center_101) AND GET transient timeout (list_101)
-            # BOTH retry once and succeed!
+            # 1. Idempotent POST /api/user/v3/tokens transient timeout, GET RemoteDisconnected (center_101),
+            # AND GET transient timeout (list_101) ALL retry once and succeed!
             res1 = prov.list_instances()
             self.assertEqual({i["id"] for i in res1["instances"]}, {"nb-101", "nb-202"})
             self.assertNotIn("regionErrors", res1)
+            self.assertEqual(counts["tokens"], 2)
             self.assertEqual(counts["center_101"], 2)
             self.assertEqual(counts["list_101"], 2)
 
@@ -542,6 +560,248 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
                 prov.get_wallet()
         finally:
             srv.close()
+
+    def test_shared_http_tls_no_retry_and_autodl_mornai_resilience(self) -> None:
+        # 1. Non-transient TLS error (hitting a real plain-HTTP socket over https:// -> ssl.SSLError)
+        # MUST fail fast with RuntimeError and ZERO retries even when idempotent=True!
+        tls_accepts = {"count": 0}
+        tls_stop = threading.Event()
+        raw_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw_srv.bind(("127.0.0.1", 0))
+        raw_srv.listen(4)
+        raw_srv.settimeout(0.2)
+        tls_port = raw_srv.getsockname()[1]
+
+        def _plain_tcp_loop() -> None:
+            while not tls_stop.is_set():
+                try:
+                    conn, _ = raw_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                tls_accepts["count"] += 1
+                try:
+                    conn.recv(256)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+        t_tls = threading.Thread(target=_plain_tcp_loop, daemon=True)
+        t_tls.start()
+        try:
+            with self.assertRaises(RuntimeError) as cm_tls:
+                http_json_request(
+                    f"https://127.0.0.1:{tls_port}/tls-check",
+                    method="GET",
+                    timeout_s=1.0,
+                    idempotent=True,
+                    retries=2,
+                    retry_backoff_s=0.02,
+                    provider_label="SCNet",
+                )
+            self.assertIn("tls/ssl", str(cm_tls.exception).lower())
+            self.assertEqual(tls_accepts["count"], 1, "TLS/SSL error must NEVER be retried!")
+        finally:
+            tls_stop.set()
+            raw_srv.close()
+            t_tls.join(timeout=2.0)
+
+        # 2. AutoDL read endpoints (POST /api/v1/instance, POST /pro/list, GET /wallet) retry ONCE on timeout/503,
+        # while power_off / release NEVER retry; Pro ssh_command with flags parses cleanly into {host, port, user}!
+        shutdown_ev = threading.Event()
+        counts = {
+            "std_list": 0,
+            "pro_list": 0,
+            "wallet": 0,
+            "std_power": 0,
+            "pro_release": 0,
+            "mornai_list": 0,
+            "mornai_power": 0,
+        }
+        lock = threading.Lock()
+
+        class _CloudResilienceHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _handle(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                if cl > 0:
+                    self.rfile.read(cl)
+                path = urlsplit(self.path).path
+
+                if path == "/api/v1/instance" and self.command == "POST":
+                    with lock:
+                        counts["std_list"] += 1
+                        attempt = counts["std_list"]
+                    if attempt == 1:
+                        shutdown_ev.wait(timeout=0.9)
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "code": "Success",
+                            "data": {
+                                "max_page": 1,
+                                "list": [
+                                    {
+                                        "uuid": "std-retry-1",
+                                        "machine_alias": "rtx4090-1",
+                                        "status": "running",
+                                        "gpu_name": "RTX 4090",
+                                        "req_gpu_amount": 1,
+                                        "proxy_host": "std.autodl.example:24001",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/dev/instance/pro/list" and self.command == "POST":
+                    with lock:
+                        counts["pro_list"] += 1
+                        attempt = counts["pro_list"]
+                    if attempt == 1:
+                        self._send_json(503, {"code": "Busy", "msg": "transient"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "code": "Success",
+                            "data": {
+                                "max_page": 1,
+                                "list": [
+                                    {
+                                        "instance_uuid": "pro-retry-1",
+                                        "name": "pro-b200",
+                                        "data_center": "dc-east",
+                                        "status": "running",
+                                        "gpu_name": "RTX PRO 6000",
+                                        "gpu_count": 1,
+                                        "ssh_command": "ssh -o StrictHostKeyChecking=no alice@pro-east.example -p 31234",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/wallet" and self.command == "GET":
+                    with lock:
+                        counts["wallet"] += 1
+                        attempt = counts["wallet"]
+                    if attempt == 1:
+                        self.close_connection = True
+                        return
+                    self._send_json(200, {"code": "Success", "data": {"assets": 50000}})
+                    return
+
+                if path == "/api/v1/instance/power_off" and self.command == "POST":
+                    with lock:
+                        counts["std_power"] += 1
+                    shutdown_ev.wait(timeout=0.9)
+                    return
+
+                if path == "/api/v1/dev/instance/pro/release" and self.command == "POST":
+                    with lock:
+                        counts["pro_release"] += 1
+                    self._send_json(503, {"code": "Busy", "msg": "gateway error"})
+                    return
+
+                if path == "/api/v1/instances" and self.command == "GET":
+                    with lock:
+                        counts["mornai_list"] += 1
+                        attempt = counts["mornai_list"]
+                    if attempt == 1:
+                        shutdown_ev.wait(timeout=0.9)
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "data": [{"id": "m-retry-1", "name": "m1", "price": 2.0, "sshHost": "m.example", "sshPort": 2222}],
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/instances/m-retry-1/off" and self.command == "POST":
+                    with lock:
+                        counts["mornai_power"] += 1
+                    self._send_json(503, {"ok": False, "error": "gateway"})
+                    return
+
+                self._send_json(404, {"code": "NotFound"})
+
+            do_GET = _handle
+            do_POST = _handle
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CloudResilienceHandler)
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            autodl = AutoDLProvider(
+                web_token="wt",
+                dev_token="dt",
+                www_base=base_url,
+                dev_base=base_url,
+                timeout_s=0.35,
+                retries=1,
+                retry_backoff_s=0.05,
+            )
+            listed = autodl.list_instances()
+            self.assertEqual({i["id"] for i in listed["instances"]}, {"std-retry-1", "pro-retry-1"})
+            self.assertEqual(counts["std_list"], 2)
+            self.assertEqual(counts["pro_list"], 2)
+            pro_i = next(i for i in listed["instances"] if i["id"] == "pro-retry-1")
+            self.assertEqual(pro_i["ssh"]["host"], "pro-east.example")
+            self.assertEqual(pro_i["ssh"]["port"], 31234)
+            self.assertEqual(pro_i["ssh"]["user"], "alice")
+
+            self.assertEqual(autodl.get_wallet()["balance"], 50.0)
+            self.assertEqual(counts["wallet"], 2)
+
+            # Mutating power_off / release MUST NEVER retry!
+            with self.assertRaises(RuntimeError):
+                autodl.power_action("std-retry-1", "off", tier="standard")
+            self.assertEqual(counts["std_power"], 1)
+
+            with self.assertRaises(RuntimeError):
+                autodl.power_action("pro-retry-1", "release", tier="pro")
+            self.assertEqual(counts["pro_release"], 1)
+
+            # MornAI GET retries once, POST power NEVER retries!
+            mornai = MornAIProvider(
+                token="mtok",
+                base_url=base_url,
+                timeout_s=0.35,
+                retries=1,
+                retry_backoff_s=0.05,
+            )
+            m_res = mornai.list_instances()
+            self.assertEqual([i["id"] for i in m_res["instances"]], ["m-retry-1"])
+            self.assertEqual(counts["mornai_list"], 2)
+
+            with self.assertRaises(RuntimeError):
+                mornai.power_action("m-retry-1", "off")
+            self.assertEqual(counts["mornai_power"], 1)
+        finally:
+            shutdown_ev.set()
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3.0)
 
 
 if __name__ == "__main__":

@@ -528,6 +528,35 @@ async function pageJson(page, url) {
 }
 
 /**
+ * Cleanup for a cloud-to-Slurm run that bailed out mid-way: closes the 移出 confirm if it is still open
+ * (dismissing sends nothing), then POSTs the same strict `{ confirm: true }` detach the dialog sends,
+ * straight from the page (the Hub session applies). Best effort, never throws.
+ */
+async function detachCloudSlurmLeftover(page, tag, detachPath) {
+  const dlg = page.locator('[data-testid="cloud-slurm-detach-dialog"]');
+  if (await dlg.isVisible().catch(() => false)) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await dlg.waitFor({ state: "hidden", timeout: 3_000 }).catch(() => {});
+  }
+  const status = await page
+    .evaluate(async (u) => {
+      try {
+        const r = await fetch(u, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: true }),
+        });
+        return r.status;
+      } catch {
+        return 0;
+      }
+    }, detachPath)
+    .catch(() => 0);
+  notes.push(`note ${tag}: cloud-to-Slurm run stopped before its own 移出 Slurm, cleanup detach sent (HTTP ${status})`);
+}
+
+/**
  * Cloud → Slurm round trip on the mock's running GPU instance: 接入 Slurm (only on GPU-running rows)
  * → the Slurm 已接入 strip names node, zone-cloud and the tunnel port → (`full`) the node is filed
  * under 云端 on the Monitor, never Zone A, and dismissing the 移出 confirm sends nothing → 移出 Slurm
@@ -558,131 +587,141 @@ async function checkCloudSlurm(page, tag, viewport, { full = false, shots = "" }
 
   // 接入 Slurm: one POST, the strip appears with the Hub's node name / partition / port.
   const attachPath = `/api/plugins/cloud/${MOCK_SLURM_PROVIDER}/instances/${MOCK_SLURM_INSTANCE}/slurm-attach`;
-  await attachBtn.scrollIntoViewIfNeeded().catch(() => {});
-  const attachRes = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === attachPath, { timeout: 15_000 });
-  await attachBtn.click();
-  const res = await attachRes.catch(() => null);
-  const body = res ? await res.json().catch(() => null) : null;
-  const att = (body && body.attachment) || {};
-  const node = String(att.nodeName || "");
-  const port = String(att.localPort || "");
-  check(
-    Boolean(res) && res.status() === 200 && Boolean(body) && body.ok === true && Boolean(node) && att.partition === "zone-cloud" && /^\d+$/.test(port),
-    `${tag}: 接入 Slurm POSTs once and the Hub attaches (HTTP ${res ? res.status() : "?"}, ${node} / ${att.partition} / ${port})`
-  );
-  const attached = await seen(page, `${row} [data-testid="cloud-slurm-badge"][data-status="attached"]`, 10_000);
-  const badgeText = attached ? (await badge.innerText()).replace(/\s+/g, " ").trim() : "";
-  check(
-    attached && badgeText.includes("Slurm 已接入") && Boolean(node) && badgeText.includes(node) && badgeText.includes("zone-cloud") && badgeText.includes(port),
-    `${tag}: the Slurm 已接入 strip names node, partition and tunnel port (${badgeText})`
-  );
-  check((await attachBtn.count()) === 0 && (await detachBtn.count()) === 1, `${tag}: 接入 Slurm turns into 移出 Slurm on the same row`);
-  await closeToasts(page);
-  await page.mouse.move(5, 5);
-  await noInnerOverflow(page, `${row}, ${row} [data-testid="cloud-slurm-badge"]`, `${tag} attached instance row`);
-  if (viewport < 1024) {
-    await insideViewport(page, `${row} [data-testid="cloud-slurm-badge"]`, viewport, `${tag} Slurm strip`);
-    await insideViewport(page, `${row} [data-testid="cloud-slurm-detach"]`, viewport, `${tag} 移出 Slurm button`);
-  }
-  await noHorizontalOverflow(page, `${tag} cloud (Slurm attached)`);
-  await zeroIdleGpu(page, `${tag} cloud (Slurm attached)`);
-  if (viewport >= 1024) {
-    await elementShot(page, row, `${shots}-cloud-slurm-row.png`);
-    await toTop(page);
-    await shot(page, `${shots}-cloud-slurm.png`, true);
-  } else {
-    await elementShot(page, row, `${shots}-cloud-slurm-390.png`);
-  }
+  const detachPath = `/api/plugins/cloud/${MOCK_SLURM_PROVIDER}/instances/${MOCK_SLURM_INSTANCE}/slurm-detach`;
+  // Set once 接入 Slurm is clicked, cleared once the confirmed 移出 Slurm answers 200. Any early return
+  // or throw in between still detaches in `finally`, so a desktop failure never leaves the mock
+  // attached and cascades into the mobile pass (接入 Slurm would not be offered there).
+  let attachedInRun = false;
+  try {
+    await attachBtn.scrollIntoViewIfNeeded().catch(() => {});
+    const attachRes = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === attachPath, { timeout: 15_000 });
+    attachedInRun = true;
+    await attachBtn.click();
+    const res = await attachRes.catch(() => null);
+    const body = res ? await res.json().catch(() => null) : null;
+    const att = (body && body.attachment) || {};
+    const node = String(att.nodeName || "");
+    const port = String(att.localPort || "");
+    check(
+      Boolean(res) && res.status() === 200 && Boolean(body) && body.ok === true && Boolean(node) && att.partition === "zone-cloud" && /^\d+$/.test(port),
+      `${tag}: 接入 Slurm POSTs once and the Hub attaches (HTTP ${res ? res.status() : "?"}, ${node} / ${att.partition} / ${port})`
+    );
+    const attached = await seen(page, `${row} [data-testid="cloud-slurm-badge"][data-status="attached"]`, 10_000);
+    const badgeText = attached ? (await badge.innerText()).replace(/\s+/g, " ").trim() : "";
+    check(
+      attached && badgeText.includes("Slurm 已接入") && Boolean(node) && badgeText.includes(node) && badgeText.includes("zone-cloud") && badgeText.includes(port),
+      `${tag}: the Slurm 已接入 strip names node, partition and tunnel port (${badgeText})`
+    );
+    check((await attachBtn.count()) === 0 && (await detachBtn.count()) === 1, `${tag}: 接入 Slurm turns into 移出 Slurm on the same row`);
+    await closeToasts(page);
+    await page.mouse.move(5, 5);
+    await noInnerOverflow(page, `${row}, ${row} [data-testid="cloud-slurm-badge"]`, `${tag} attached instance row`);
+    if (viewport < 1024) {
+      await insideViewport(page, `${row} [data-testid="cloud-slurm-badge"]`, viewport, `${tag} Slurm strip`);
+      await insideViewport(page, `${row} [data-testid="cloud-slurm-detach"]`, viewport, `${tag} 移出 Slurm button`);
+    }
+    await noHorizontalOverflow(page, `${tag} cloud (Slurm attached)`);
+    await zeroIdleGpu(page, `${tag} cloud (Slurm attached)`);
+    if (viewport >= 1024) {
+      await elementShot(page, row, `${shots}-cloud-slurm-row.png`);
+      await toTop(page);
+      await shot(page, `${shots}-cloud-slurm.png`, true);
+    } else {
+      await elementShot(page, row, `${shots}-cloud-slurm-390.png`);
+    }
 
-  if (full && node) {
-    // The attached node is a fleet card filed under 云端 (zone-cloud → cloud), never under Zone A.
-    await nav(page, 0);
-    const card = `[data-node-id="${node}"]`;
-    const inFleet = await seen(page, card, 15_000);
-    const zoneRadio = (needle) => page.locator('[role="radiogroup"][aria-label="按区域筛选"] [role="radio"]', { hasText: needle }).first();
-    let inZoneA = -1;
-    let inCloud = -1;
-    if (inFleet) {
-      await zoneRadio("Zone A").click();
-      await page.waitForTimeout(700);
-      inZoneA = await page.locator(card).count();
-      await zoneRadio("云端").click();
-      await page.waitForTimeout(700);
-      inCloud = await page.locator(card).count();
-      await page.locator('[role="radiogroup"][aria-label="按区域筛选"] [role="radio"]').first().click();
+    if (full && node) {
+      // The attached node is a fleet card filed under 云端 (zone-cloud → cloud), never under Zone A.
+      await nav(page, 0);
+      const card = `[data-node-id="${node}"]`;
+      const inFleet = await seen(page, card, 15_000);
+      const zoneRadio = (needle) => page.locator('[role="radiogroup"][aria-label="按区域筛选"] [role="radio"]', { hasText: needle }).first();
+      let inZoneA = -1;
+      let inCloud = -1;
+      if (inFleet) {
+        await zoneRadio("Zone A").click();
+        await page.waitForTimeout(700);
+        inZoneA = await page.locator(card).count();
+        await zoneRadio("云端").click();
+        await page.waitForTimeout(700);
+        inCloud = await page.locator(card).count();
+        await page.locator('[role="radiogroup"][aria-label="按区域筛选"] [role="radio"]').first().click();
+        await page.waitForTimeout(400);
+      }
+      check(inFleet && inZoneA === 0 && inCloud >= 1, `${tag}: the zone-cloud node is filed under 云端, not Zone A (fleet ${inFleet}, Zone A ${inZoneA}, 云端 ${inCloud})`);
+      await nav(page, 3);
+      check(await seen(page, `${row} [data-testid="cloud-slurm-badge"][data-status="attached"]`, 15_000), `${tag}: the strip survives a page reload (GET ${CLOUD_SLURM_LIST})`);
       await page.waitForTimeout(400);
     }
-    check(inFleet && inZoneA === 0 && inCloud >= 1, `${tag}: the zone-cloud node is filed under 云端, not Zone A (fleet ${inFleet}, Zone A ${inZoneA}, 云端 ${inCloud})`);
-    await nav(page, 3);
-    check(await seen(page, `${row} [data-testid="cloud-slurm-badge"][data-status="attached"]`, 15_000), `${tag}: the strip survives a page reload (GET ${CLOUD_SLURM_LIST})`);
-    await page.waitForTimeout(400);
-  }
 
-  const detachPath = `/api/plugins/cloud/${MOCK_SLURM_PROVIDER}/instances/${MOCK_SLURM_INSTANCE}/slurm-detach`;
-  const dlg = page.locator('[data-testid="cloud-slurm-detach-dialog"]');
-  if (full) {
-    // 移出 Slurm asks first: dismissing the dialog must send nothing and keep the node attached.
-    let posts = 0;
-    const onReq = (r) => {
-      if (r.method() === "POST" && new URL(r.url()).pathname === detachPath) posts += 1;
-    };
-    page.on("request", onReq);
+    const dlg = page.locator('[data-testid="cloud-slurm-detach-dialog"]');
+    if (full) {
+      // 移出 Slurm asks first: dismissing the dialog must send nothing and keep the node attached.
+      let posts = 0;
+      const onReq = (r) => {
+        if (r.method() === "POST" && new URL(r.url()).pathname === detachPath) posts += 1;
+      };
+      page.on("request", onReq);
+      await detachBtn.click();
+      const asked = await dlg.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+      const dlgText = asked ? (await dlg.innerText()).replace(/\s+/g, " ") : "";
+      check(
+        asked && dlgText.includes(node) && dlgText.includes("SSH 隧道") && dlgText.includes("zone-cloud") && dlgText.includes("不会关机"),
+        `${tag}: 移出 Slurm asks first, naming the tunnel, node, partition and 不会关机 (${dlgText.slice(0, 96)})`
+      );
+      if (asked) {
+        await dialogA11y(page, "移出 Slurm", `${tag} 移出 Slurm dialog`);
+        await noMiddleDot(page, `${tag} 移出 Slurm dialog`);
+        await page.waitForTimeout(400);
+        await elementShot(page, '[data-testid="cloud-slurm-detach-dialog"]', `${shots}-cloud-slurm-detach-dialog.png`);
+        await dlg.getByRole("button", { name: "保留" }).click();
+        await dlg.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+      }
+      await page.waitForTimeout(300);
+      page.off("request", onReq);
+      check(posts === 0 && (await badge.count()) === 1, `${tag}: dismissing 移出 Slurm sends nothing and the node stays attached (${posts} POST, badges ${await badge.count()})`);
+      await scrollUnlocked(page, `${tag} 移出 Slurm dialog dismissed`);
+    }
+
+    // Confirmed 移出 Slurm: `confirm: true` on the wire, then the row is back to 接入 Slurm.
     await detachBtn.click();
     const asked = await dlg.waitFor({ timeout: 5_000 }).then(() => true, () => false);
-    const dlgText = asked ? (await dlg.innerText()).replace(/\s+/g, " ") : "";
-    check(
-      asked && dlgText.includes(node) && dlgText.includes("SSH 隧道") && dlgText.includes("zone-cloud") && dlgText.includes("不会关机"),
-      `${tag}: 移出 Slurm asks first, naming the tunnel, node, partition and 不会关机 (${dlgText.slice(0, 96)})`
-    );
-    if (asked) {
-      await dialogA11y(page, "移出 Slurm", `${tag} 移出 Slurm dialog`);
-      await noMiddleDot(page, `${tag} 移出 Slurm dialog`);
+    check(asked, `${tag}: 移出 Slurm opens the confirm dialog`);
+    if (!asked) return false;
+    if (viewport < 1024) {
       await page.waitForTimeout(400);
-      await elementShot(page, '[data-testid="cloud-slurm-detach-dialog"]', `${shots}-cloud-slurm-detach-dialog.png`);
-      await dlg.getByRole("button", { name: "保留" }).click();
-      await dlg.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+      await overlayFits(page, '[data-testid="cloud-slurm-detach-dialog"]', `${tag} 移出 Slurm dialog`);
+      await insideViewport(page, '[data-testid="cloud-slurm-detach-dialog"]', viewport, `${tag} 移出 Slurm dialog panel`);
+      await insideViewport(page, '[data-testid="cloud-slurm-detach-confirm"]', viewport, `${tag} 移出 Slurm confirm button`);
+      await noMiddleDot(page, `${tag} 移出 Slurm dialog`);
     }
-    await page.waitForTimeout(300);
-    page.off("request", onReq);
-    check(posts === 0 && (await badge.count()) === 1, `${tag}: dismissing 移出 Slurm sends nothing and the node stays attached (${posts} POST, badges ${await badge.count()})`);
-    await scrollUnlocked(page, `${tag} 移出 Slurm dialog dismissed`);
-  }
+    const dReq = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === detachPath, { timeout: 10_000 });
+    const dRes = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === detachPath, { timeout: 15_000 });
+    await dlg.locator('[data-testid="cloud-slurm-detach-confirm"]').click();
+    const dBody = await dReq.then((r) => r.postDataJSON(), () => null);
+    const dStatus = await dRes.then((r) => r.status(), () => 0);
+    check(dStatus === 200 && Boolean(dBody) && dBody.confirm === true, `${tag}: 移出 Slurm POSTs confirm: true (HTTP ${dStatus}, ${JSON.stringify(dBody)})`);
+    if (dStatus === 200) attachedInRun = false;
+    const gone = await page
+      .waitForSelector(`${row} [data-testid="cloud-slurm-badge"]`, { state: "detached", timeout: 10_000 })
+      .then(() => true, () => false);
+    const back = await seen(page, `${row} [data-testid="cloud-slurm-attach"]`, 10_000);
+    check(gone && back, `${tag}: the strip is gone and 接入 Slurm is back (gone ${gone}, button ${back})`);
+    await dlg.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+    await scrollUnlocked(page, `${tag} 移出 Slurm dialog closed`);
+    await closeToasts(page);
 
-  // Confirmed 移出 Slurm: `confirm: true` on the wire, then the row is back to 接入 Slurm.
-  await detachBtn.click();
-  const asked = await dlg.waitFor({ timeout: 5_000 }).then(() => true, () => false);
-  check(asked, `${tag}: 移出 Slurm opens the confirm dialog`);
-  if (!asked) return false;
-  if (viewport < 1024) {
-    await page.waitForTimeout(400);
-    await overlayFits(page, '[data-testid="cloud-slurm-detach-dialog"]', `${tag} 移出 Slurm dialog`);
-    await insideViewport(page, '[data-testid="cloud-slurm-detach-dialog"]', viewport, `${tag} 移出 Slurm dialog panel`);
-    await insideViewport(page, '[data-testid="cloud-slurm-detach-confirm"]', viewport, `${tag} 移出 Slurm confirm button`);
-    await noMiddleDot(page, `${tag} 移出 Slurm dialog`);
+    // Leave the mock as found: no active attachment, no node card.
+    const after = await pageJson(page, CLOUD_SLURM_LIST);
+    const snap = await pageJson(page, "/api/plugins/monitor/snapshot");
+    const leftAttachment = Boolean(after) && after.attachments.some((a) => a.instanceId === MOCK_SLURM_INSTANCE && a.status !== "detached");
+    const leftNode = Boolean(snap) && Array.isArray(snap.nodes) && snap.nodes.some((n) => n.id === node);
+    check(Boolean(after) && Boolean(snap) && !leftAttachment && !leftNode, `${tag}: mock left clean (attachment ${leftAttachment}, node card ${leftNode})`);
+    await noHorizontalOverflow(page, `${tag} cloud (Slurm detached)`);
+    return true;
+  } finally {
+    if (attachedInRun) await detachCloudSlurmLeftover(page, tag, detachPath);
   }
-  const dReq = page.waitForRequest((r) => r.method() === "POST" && new URL(r.url()).pathname === detachPath, { timeout: 10_000 });
-  const dRes = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === detachPath, { timeout: 15_000 });
-  await dlg.locator('[data-testid="cloud-slurm-detach-confirm"]').click();
-  const dBody = await dReq.then((r) => r.postDataJSON(), () => null);
-  const dStatus = await dRes.then((r) => r.status(), () => 0);
-  check(dStatus === 200 && Boolean(dBody) && dBody.confirm === true, `${tag}: 移出 Slurm POSTs confirm: true (HTTP ${dStatus}, ${JSON.stringify(dBody)})`);
-  const gone = await page
-    .waitForSelector(`${row} [data-testid="cloud-slurm-badge"]`, { state: "detached", timeout: 10_000 })
-    .then(() => true, () => false);
-  const back = await seen(page, `${row} [data-testid="cloud-slurm-attach"]`, 10_000);
-  check(gone && back, `${tag}: the strip is gone and 接入 Slurm is back (gone ${gone}, button ${back})`);
-  await dlg.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
-  await scrollUnlocked(page, `${tag} 移出 Slurm dialog closed`);
-  await closeToasts(page);
-
-  // Leave the mock as found: no active attachment, no node card.
-  const after = await pageJson(page, CLOUD_SLURM_LIST);
-  const snap = await pageJson(page, "/api/plugins/monitor/snapshot");
-  const leftAttachment = Boolean(after) && after.attachments.some((a) => a.instanceId === MOCK_SLURM_INSTANCE && a.status !== "detached");
-  const leftNode = Boolean(snap) && Array.isArray(snap.nodes) && snap.nodes.some((n) => n.id === node);
-  check(Boolean(after) && Boolean(snap) && !leftAttachment && !leftNode, `${tag}: mock left clean (attachment ${leftAttachment}, node card ${leftNode})`);
-  await noHorizontalOverflow(page, `${tag} cloud (Slurm detached)`);
-  return true;
 }
 
 async function toTop(page) {

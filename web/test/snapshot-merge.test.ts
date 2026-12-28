@@ -161,6 +161,35 @@ test("carried cards are added back into the hub summary with the hub's rules", (
   assert.equal(s.maxTempC, 71);
 });
 
+test("a carried idle RTX PRO 6000 (R595 util 100 %, pmon 0) is idle, never active", () => {
+  const pro6000 = gpu(0, {
+    name: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    util: 100,
+    memUsedMiB: 0,
+    memTotalMiB: 97887,
+    memFreeMiB: 97887,
+    processes: [],
+    idleSince: T0 - 60_000,
+    pmonAvailable: true,
+    pmonSmPct: 0,
+    pmonMemPct: 0,
+  });
+  const prev = snap(T0, [node("a", [pro6000])]);
+  const next = snap(T0 + 1500, [node("a", [])], { summary: summary() });
+  const s = mergeSnapshot(prev, next).summary;
+  assert.equal(s.totalGpus, 1);
+  assert.equal(s.activeGpus, 0, "device util is never read while pmon reports no activity");
+  assert.equal(s.idleGpus, 1);
+
+  // Same Hub rule for the other branches: pmon ≥ 30 % is active, no pmon falls back to util.
+  const mixed = addGpusToSummary(summary(), [
+    gpu(0, { util: 100, idleSince: null, pmonAvailable: true, pmonSmPct: 0, pmonMemPct: 45 }),
+    gpu(1, { util: 90, idleSince: null }),
+    gpu(2, { util: 90, idleSince: T0, pmonAvailable: false }),
+  ]);
+  assert.equal(mixed.activeGpus, 2, "pmon memory-controller 45 % and a legacy util 90 % card; the Hub-idle card is not active");
+});
+
 test("older hubs without optional summary counters stay without them", () => {
   const base = summary();
   delete base.excludedGpus;

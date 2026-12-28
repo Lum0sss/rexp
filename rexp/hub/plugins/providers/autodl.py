@@ -7,26 +7,29 @@ normalizes bill currencies, and enforces strict `http(s)://` URL validation.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
+import shlex
 import threading
 from typing import Any, Callable, Mapping
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+
+from rexp.hub.plugins.providers._http import (
+    DEFAULT_IDEMPOTENT_RETRIES,
+    DEFAULT_RETRY_BACKOFF_S,
+    http_json_request,
+    validate_http_url,
+)
 
 AUTODL_WWW = "https://www.autodl.com"
 AUTODL_DEV = "https://api.autodl.com"
 _MAX_PAGES = 10
 _MAX_TIER_CACHE = 4096
+_SSH_FLAGS_WITH_ARG = frozenset({"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-m", "-O", "-o", "-Q", "-R", "-S", "-W", "-w"})
 
 
 def _validate_http_url(url: str) -> str:
-    parsed = urlsplit(str(url or "").strip())
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"AutoDL URL must use http:// or https:// scheme: {url!r}")
-    return str(url).strip()
+    return validate_http_url(url, provider_label="AutoDL")
 
 
 def _split_host_port(raw_host: str, fallback_port: Any = 22) -> tuple[str, int]:
@@ -46,6 +49,108 @@ def _split_host_port(raw_host: str, fallback_port: Any = 22) -> tuple[str, int]:
     return host, port if (1 <= port <= 65535) else 22
 
 
+def _parse_pro_ssh_command(
+    ssh_command: str,
+    *,
+    fallback_host: str = "",
+    fallback_port: Any = 22,
+    fallback_user: str = "root",
+    has_password: bool = False,
+) -> dict[str, Any]:
+    """Parse AutoDL Pro `ssh_command` (e.g. `ssh -p 22000 root@pro.example`) into structured SSH fields."""
+    raw_cmd = str(ssh_command or "").strip()
+    host = ""
+    port: int | None = None
+    user = str(fallback_user or "root").strip() or "root"
+
+    if raw_cmd:
+        try:
+            tokens = shlex.split(raw_cmd)
+        except ValueError:
+            tokens = raw_cmd.split()
+        idx = 1 if (tokens and tokens[0].lower().endswith("ssh")) else 0
+        target_found = False
+        explicit_port = False
+
+        def _apply_target(raw_target: str) -> None:
+            nonlocal host, port, user
+            target = raw_target.strip()
+            if not target:
+                return
+            if "@" in target:
+                u_part, h_part = target.rsplit("@", 1)
+                if u_part.strip():
+                    user = u_part.strip()
+                parsed_h, parsed_p = _split_host_port(h_part, port if port is not None else 22)
+                host = parsed_h
+                if not explicit_port:
+                    port = parsed_p
+            else:
+                parsed_h, parsed_p = _split_host_port(target, port if port is not None else 22)
+                host = parsed_h
+                if not explicit_port:
+                    port = parsed_p
+
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                if not target_found and idx < len(tokens):
+                    _apply_target(tokens[idx])
+                    target_found = True
+                break
+            if tok == "-p" and idx + 1 < len(tokens):
+                p_str = tokens[idx + 1].strip()
+                if p_str.isdigit() and 1 <= int(p_str) <= 65535:
+                    port = int(p_str)
+                    explicit_port = True
+                idx += 2
+                continue
+            if tok.startswith("-p") and len(tok) > 2 and tok[2:].isdigit():
+                p_val = int(tok[2:])
+                if 1 <= p_val <= 65535:
+                    port = p_val
+                    explicit_port = True
+                idx += 1
+                continue
+            if tok == "-l" and idx + 1 < len(tokens):
+                u_str = tokens[idx + 1].strip()
+                if u_str:
+                    user = u_str
+                idx += 2
+                continue
+            if tok in _SSH_FLAGS_WITH_ARG:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if target_found:
+                # Subsequent non-option token starts a remote command; stop scanning.
+                break
+            _apply_target(tok)
+            target_found = True
+            idx += 1
+
+    if not host and fallback_host:
+        fb_h, fb_p = _split_host_port(fallback_host, fallback_port)
+        host = fb_h
+        if port is None:
+            port = fb_p
+
+    eff_port = port if (host and port is not None) else (22 if host else None)
+    cmd_hint = raw_cmd or (f"ssh -p {eff_port} {user}@{host}" if (host and eff_port != 22) else (f"ssh {user}@{host}" if host else ""))
+    out: dict[str, Any] = {
+        "host": host or None,
+        "port": eff_port,
+        "user": user if host else None,
+        "commandHint": cmd_hint,
+    }
+    if has_password:
+        out["hasPassword"] = True
+    return out
+
+
 def _default_http_json(
     url: str,
     *,
@@ -53,27 +158,21 @@ def _default_http_json(
     headers: Mapping[str, str] | None = None,
     body: Any = None,
     timeout_s: float = 25.0,
+    idempotent: bool = False,
+    retries: int = DEFAULT_IDEMPOTENT_RETRIES,
+    retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
 ) -> dict[str, Any]:
-    safe_url = _validate_http_url(url)
-    req_headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
-    payload = json.dumps(body).encode("utf-8") if body is not None else None
-    req = Request(safe_url, data=payload, headers=req_headers, method=method)
-    try:
-        with urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if not raw.strip():
-                return {}
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise RuntimeError("AutoDL returned non-object JSON payload")
-            return parsed
-    except HTTPError as exc:
-        err_text = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"AutoDL HTTP {exc.code}: {err_text}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"AutoDL network error: {exc.reason}") from exc
-    except ValueError as exc:
-        raise RuntimeError(f"AutoDL invalid JSON response: {exc}") from exc
+    return http_json_request(
+        url,
+        method=method,
+        headers=headers,
+        body=body,
+        timeout_s=timeout_s,
+        idempotent=idempotent,
+        retries=retries,
+        retry_backoff_s=retry_backoff_s,
+        provider_label="AutoDL",
+    )
 
 
 class AutoDLProvider:
@@ -104,6 +203,8 @@ class AutoDLProvider:
         dev_base: str | None = None,
         timeout_s: float = 25.0,
         non_gpu_price: float = 0.1,
+        retries: int = DEFAULT_IDEMPOTENT_RETRIES,
+        retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
         http_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._explicit_web_token = web_token
@@ -113,6 +214,9 @@ class AutoDLProvider:
         self.app_version = app_version
         self.timeout_s = timeout_s
         self.default_non_gpu_price = max(0.0, float(non_gpu_price))
+        self.retries = max(0, int(retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._custom_http = http_client is not None
         self._http = http_client or _default_http_json
         self._cfg: dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -187,13 +291,35 @@ class AutoDLProvider:
             "message": "" if (has_web or has_dev) else "未配置 AUTODL_WEB_TOKEN / AUTODL_DEV_TOKEN，已静默待机",
         }
 
-    def _call(self, base: str, path: str, *, method: str = "GET", body: Any = None, token: str = "", extra_headers: Mapping[str, str] | None = None) -> Any:
+    def _call(
+        self,
+        base: str,
+        path: str,
+        *,
+        method: str = "GET",
+        body: Any = None,
+        token: str = "",
+        extra_headers: Mapping[str, str] | None = None,
+        idempotent: bool = False,
+    ) -> Any:
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = token
         if extra_headers:
             headers.update(extra_headers)
-        res = self._http(f"{base}{path}", method=method, headers=headers, body=body, timeout_s=self.timeout_s)
+        if self._custom_http:
+            res = self._http(f"{base}{path}", method=method, headers=headers, body=body, timeout_s=self.timeout_s)
+        else:
+            res = _default_http_json(
+                f"{base}{path}",
+                method=method,
+                headers=headers,
+                body=body,
+                timeout_s=self.timeout_s,
+                idempotent=idempotent,
+                retries=self.retries,
+                retry_backoff_s=self.retry_backoff_s,
+            )
         code = res.get("code")
         if code != "Success":
             raise RuntimeError(f"AutoDL {path}: {res.get('msg') or code}")
@@ -221,6 +347,7 @@ class AutoDLProvider:
                         body={"page_index": cur_page, "page_size": eff_page_size},
                         token=web_tok,
                         extra_headers={"AppVersion": self._app_version()},
+                        idempotent=True,
                     )
                     rows = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
                     added = 0
@@ -291,6 +418,7 @@ class AutoDLProvider:
                         method="POST",
                         body={"page_index": cur_page, "page_size": eff_page_size},
                         token=dev_tok,
+                        idempotent=True,
                     )
                     rows = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
                     added = 0
@@ -310,6 +438,13 @@ class AutoDLProvider:
                             or r.get("gpu_type")
                             or ""
                         ).strip()
+                        pro_ssh = _parse_pro_ssh_command(
+                            str(r.get("ssh_command") or ""),
+                            fallback_host=str(r.get("proxy_host") or r.get("ssh_host") or ""),
+                            fallback_port=r.get("ssh_port") or 22,
+                            fallback_user=str(r.get("ssh_user") or "root"),
+                            has_password=bool(r.get("root_password") or r.get("ssh_password")),
+                        )
                         instances.append(
                             {
                                 "id": inst_id,
@@ -323,7 +458,7 @@ class AutoDLProvider:
                                 "startMode": pro_start_mode,
                                 "nonGpuMode": pro_start_mode.lower() == "non_gpu",
                                 "currency": "CNY",
-                                "ssh": {"commandHint": str(r.get("ssh_command") or "")},
+                                "ssh": pro_ssh,
                             }
                         )
                     max_page = int(data.get("max_page") or 1) if isinstance(data, Mapping) else 1
@@ -345,7 +480,13 @@ class AutoDLProvider:
         if not dev_tok:
             return {"configured": False, "provider": self.id, "message": "AUTODL_DEV_TOKEN not configured"}
         qs = urlencode({"instance_uuid": str(instance_uuid)})
-        data = self._call(self._dev_base, f"/api/v1/dev/instance/pro/status?{qs}", method="GET", token=dev_tok)
+        data = self._call(
+            self._dev_base,
+            f"/api/v1/dev/instance/pro/status?{qs}",
+            method="GET",
+            token=dev_tok,
+            idempotent=True,
+        )
         return {"configured": True, "provider": self.id, "instanceUuid": instance_uuid, "status": data}
 
     def get_wallet(self) -> dict[str, Any]:
@@ -358,6 +499,7 @@ class AutoDLProvider:
             method="GET",
             token=web_tok,
             extra_headers={"AppVersion": self._app_version()},
+            idempotent=True,
         )
         raw_assets = (data or {}).get("assets") if isinstance(data, Mapping) else 0
         assets_milli = float(raw_assets) if (isinstance(raw_assets, (int, float)) and not isinstance(raw_assets, bool)) else 0.0
@@ -384,6 +526,7 @@ class AutoDLProvider:
             body=body,
             token=web_tok,
             extra_headers={"AppVersion": self._app_version()},
+            idempotent=True,
         )
         raw_rows = data.get("list") if isinstance(data, Mapping) else []
         normalized: list[dict[str, Any]] = []

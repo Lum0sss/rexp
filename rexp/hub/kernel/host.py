@@ -821,6 +821,7 @@ class PluginHost:
 
     def reload_manifest(self) -> dict[str, Any]:
         """Hot-reload YAML plugin manifest and synchronize auth, schedulers, monitoring, providers, collectors & modules."""
+        modules_to_start: list[tuple[str, Any]] = []
         with self._reload_lock:
             manifest_status = self.registry.reload()
             manifest = self.registry.get_manifest()
@@ -854,6 +855,10 @@ class PluginHost:
                             if was_enabled and not now_enabled:
                                 modules_to_stop.append((pid, entry["plugin"]))
                                 entry["status"] = "disabled"
+                            elif not was_enabled and now_enabled:
+                                entry["status"] = "running"
+                                if started:
+                                    modules_to_start.append((pid, entry["plugin"]))
                             elif not now_enabled:
                                 entry["status"] = "disabled"
                             elif entry["status"] == "disabled":
@@ -925,8 +930,18 @@ class PluginHost:
             self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace)
 
             self._sync_all_collectors()
-            self.event_bus.emit("plugin:status", self.get_plugin_statuses())
-            return manifest_status
+            plugin_statuses = self.get_plugin_statuses()
+
+        # Invoke re-enabled module start hooks and emit events strictly outside self._reload_lock
+        for mid, plugin in modules_to_start:
+            try:
+                if hasattr(plugin, "start"):
+                    plugin.start(PluginContext(self, "modules", mid))
+            except Exception as exc:
+                _LOG.warning("Module '%s' start hook failed on reload_manifest: %s", mid, exc)
+        self.event_bus.emit("manifest:reloaded", manifest_status)
+        self.event_bus.emit("plugin:status", plugin_statuses)
+        return manifest_status
 
     def reload_provider(self, provider_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1183,6 +1198,7 @@ class PluginHost:
         target_enabled = bool(enabled)
 
         module_to_stop: Any = None
+        module_to_start: tuple[str, Any] | None = None
         provider_to_stop: tuple[str, Any] | None = None
         provider_to_start: tuple[str, Any] | None = None
         sync_collectors = False
@@ -1213,8 +1229,11 @@ class PluginHost:
                 if not target_enabled:
                     entry["status"] = "disabled"
                     module_to_stop = entry["plugin"]
-                elif entry["status"] == "disabled":
-                    entry["status"] = "running"
+                else:
+                    if entry["status"] == "disabled":
+                        entry["status"] = "running"
+                    if not was_enabled and self._started:
+                        module_to_start = (pid, entry["plugin"])
             elif cat == "providers":
                 if was_enabled and not target_enabled:
                     entry["status"] = "disabled"
@@ -1244,6 +1263,13 @@ class PluginHost:
                 module_to_stop.stop()
             except Exception:
                 pass
+        if module_to_start is not None:
+            m_id, m_plugin = module_to_start
+            if hasattr(m_plugin, "start"):
+                try:
+                    m_plugin.start(PluginContext(self, "modules", m_id))
+                except Exception as exc:
+                    _LOG.warning("Module '%s' start hook failed on set_enabled: %s", m_id, exc)
         if provider_to_stop is not None:
             p_id, plugin = provider_to_stop
             with self._get_provider_lock(p_id):
@@ -1274,6 +1300,11 @@ class PluginHost:
             self._sync_all_collectors()
         if refresh_schedulers:
             self._refresh_schedulers()
+        if cat == "modules":
+            self.event_bus.emit(
+                "manifest:reloaded",
+                {"source": "set_enabled", "category": cat, "pluginId": pid, "enabled": target_enabled},
+            )
         self.event_bus.emit("plugin:status", self.get_plugin_statuses())
         return target_enabled
 

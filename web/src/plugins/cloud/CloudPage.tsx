@@ -148,6 +148,23 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     setSlurmBusyIds((prev) => toggled(prev, key, on));
   }, []);
 
+  // Per-instance action mutex (provider:id), checked synchronously: power / release and 接入 /
+  // 移出 Slurm never overlap on one instance. The row disables its buttons too, but a toast's 撤销
+  // can fire while another action on the same instance is still running.
+  const opsRef = useRef<Set<string>>(new Set());
+  const beginOp = useCallback((inst: CloudInstance): boolean => {
+    const key = instKey(inst);
+    if (opsRef.current.has(key)) {
+      toast.push({ tone: "info", text: `${inst.name} 有操作进行中`, detail: "请等当前操作完成后再试" });
+      return false;
+    }
+    opsRef.current.add(key);
+    return true;
+  }, []);
+  const endOp = useCallback((inst: CloudInstance) => {
+    opsRef.current.delete(instKey(inst));
+  }, []);
+
   const load = useCallback(async () => {
     if (!mountedRef.current) return;
     const seq = ++reqSeqRef.current;
@@ -220,6 +237,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       const key = instKey(inst);
       // `inst` is the row as it was when clicked: its phase is the pre-action phase the undo returns to.
       const prevPhase = phaseOfInstance(inst);
+      if (!beginOp(inst)) return;
       setBusy(key, true);
       try {
         const res = await api.cloudPower(String(inst.provider), inst.id, action, { clusterId: inst.clusterId, tier: inst.tier });
@@ -246,15 +264,17 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         toast.push({ tone: "crit", text: `${inst.name} ${ACTION_TEXT[action]}失败`, detail: errorText(err) });
       } finally {
         setBusy(key, false);
+        endOp(inst);
       }
     },
-    [capsById, load, setBusy]
+    [beginOp, capsById, endOp, load, setBusy]
   );
 
   const confirmRelease = async () => {
     const inst = releaseTarget;
     if (!inst) return;
     const key = instKey(inst);
+    if (!beginOp(inst)) return;
     setBusy(key, true);
     try {
       // Irreversible: the hub refuses release without an explicit confirm flag.
@@ -272,6 +292,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       toast.push({ tone: "crit", text: `释放 ${inst.name} 失败`, detail: errorText(err) });
     } finally {
       setBusy(key, false);
+      endOp(inst);
     }
   };
 
@@ -298,10 +319,14 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   }, []);
 
+  /** The Hub's cloud partition (an admin may configure one other than `zone-cloud`). */
+  const slurmDefaultPartition = slurm?.partition;
+
   /** Admin 接入 Slurm: the badge shows the Hub's answer at once, then the list + fleet snapshot reload. */
   const attachSlurm = useCallback(
     async (inst: CloudInstance, payload: CloudSlurmAttachPayload = {}) => {
       const key = instKey(inst);
+      if (!beginOp(inst)) return;
       setSlurmBusy(key, true);
       try {
         const res = await api.attachCloudSlurm(String(inst.provider), inst.id, payload);
@@ -316,7 +341,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             : {
                 tone: "ok",
                 text: `${meta.label}：${node}`,
-                detail: `分区 ${slurmPartitionOf(att, payload.partition)}${port ? `，隧道端口 ${port}` : ""}；立即可在作业选卡中选用`,
+                detail: `分区 ${slurmPartitionOf(att, payload.partition ?? slurmDefaultPartition)}${port ? `，隧道端口 ${port}` : ""}；立即可在作业选卡中选用`,
               }
         );
         // The new node card comes from the fleet snapshot: refresh it now instead of waiting for SSE.
@@ -325,19 +350,25 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         toast.push({ tone: "crit", text: `${inst.name} 接入 Slurm 失败`, detail: errorText(err) });
       } finally {
         setSlurmBusy(key, false);
+        endOp(inst);
       }
     },
-    [load, refreshSnapshot, setSlurmBusy]
+    [beginOp, endOp, load, refreshSnapshot, setSlurmBusy, slurmDefaultPartition]
   );
 
   /** Only after the dialog's explicit confirmation: dismissing it never reaches this. */
   const confirmDetach = async () => {
     const target = detachTarget;
     if (!target) return;
-    const { inst, att } = target;
-    const key = instKey(inst);
-    // Undo = attach again under the same name and partition (only while the Hub still allows attaching).
-    const canUndo = slurm?.enabled === true;
+    const { inst: asked, att } = target;
+    const key = instKey(asked);
+    // The row as listed now (it may have been shut down while the dialog was open).
+    const inst = instances.find((i) => instKey(i) === key) ?? asked;
+    // Undo = attach again under the same name and partition, offered only where 接入 Slurm itself
+    // would be (same pure rule as the row button): never on an off / no-GPU / failed instance, nor
+    // once the Hub stops allowing attaches.
+    const canUndo = canAttachToSlurm(inst, null, slurm);
+    if (!beginOp(inst)) return;
     setSlurmBusy(key, true);
     try {
       const res = await api.detachCloudSlurm(String(inst.provider), inst.id);
@@ -349,7 +380,9 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       toast.push({
         tone: "ok",
         text: `已移出 Slurm：${node}`,
-        detail: "SSH 隧道已停止，节点已移除；云实例仍在运行并计费",
+        detail: inBillingLane(phaseOfInstance(inst))
+          ? "SSH 隧道已停止，节点已移除；云实例仍在运行并计费"
+          : "SSH 隧道已停止，节点已移除；云实例的开关机状态不变",
         action: canUndo
           ? { label: "撤销", run: () => void attachSlurm(inst, { nodeName: att.nodeName, partition: att.partition }) }
           : undefined,
@@ -359,6 +392,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       toast.push({ tone: "crit", text: `${att.nodeName || inst.name} 移出 Slurm 失败`, detail: errorText(err) });
     } finally {
       setSlurmBusy(key, false);
+      endOp(inst);
     }
   };
 
@@ -945,8 +979,20 @@ function InstanceRow({
   // AutoDL Pro rejects `non_gpu` with HTTP 400: never offer it there.
   const canNonGpu = canNonGpuOf(caps, inst);
   const canRelease = caps?.release !== false;
-  const blockedWhy = locked ? "模拟实例不可操作" : !configured ? "未配置该厂商的访问凭据" : busy ? "处理中…" : null;
+  // One action at a time per instance: power / release never run alongside 接入 / 移出 Slurm.
+  const rowBusy = busy || slurmBusy;
+  const blockedWhy = locked
+    ? "模拟实例不可操作"
+    : !configured
+      ? "未配置该厂商的访问凭据"
+      : slurmBusy
+        ? "Slurm 操作进行中…"
+        : busy
+          ? "处理中…"
+          : null;
   const disabled = blockedWhy !== null;
+  // A power / release in flight blocks the Slurm buttons too (their own in-flight text wins).
+  const slurmBlockedWhy = busy && !slurmBusy ? "开关机 / 释放处理中，稍后再操作 Slurm" : null;
   const showLookup = live && !locked && !listedCmd && !lookup?.cmd;
 
   return (
@@ -1070,21 +1116,22 @@ function InstanceRow({
       </div>
 
       {isAdmin ? (
-        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end" aria-busy={busy || slurmBusy || undefined}>
+        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end" aria-busy={rowBusy || undefined}>
           {/* 接入 / 移出 Slurm toggle in one place; billing actions follow. */}
           {canAttachSlurm && (
             <Button
               size="xs"
               variant="secondary"
               icon={Network}
-              iconClassName={slurmBusy ? "opacity-40" : undefined}
-              disabled={slurmBusy}
+              iconClassName={rowBusy ? "opacity-40" : undefined}
+              disabled={rowBusy}
               onClick={() => onAttachSlurm(inst)}
               data-testid="cloud-slurm-attach"
               title={
                 slurmBusy
                   ? "正在接入 Slurm…"
-                  : `注册为 Slurm 节点（分区 ${slurmPartitionOf(slurmAtt, slurmPartition)}）：立即出现在节点监控与作业选卡，云实例计费不变`
+                  : (slurmBlockedWhy ??
+                    `注册为 Slurm 节点（分区 ${slurmPartitionOf(slurmAtt, slurmPartition)}）：立即出现在节点监控与作业选卡，云实例计费不变`)
               }
             >
               {slurmBusy ? "接入中…" : slurmAttachLabel(slurmAtt)}
@@ -1095,12 +1142,14 @@ function InstanceRow({
               size="xs"
               variant="ghost"
               icon={Unplug}
-              iconClassName={slurmBusy ? "opacity-40" : undefined}
-              disabled={slurmBusy}
+              iconClassName={rowBusy ? "opacity-40" : undefined}
+              disabled={rowBusy}
               onClick={() => onDetachSlurm(inst, slurmAtt)}
               data-testid="cloud-slurm-detach"
               className="ring-1 ring-inset ring-line"
-              title={slurmBusy ? "处理中…" : "停止 SSH 隧道，把节点移出 Slurm 与节点监控（需确认，不会关机）"}
+              title={
+                slurmBusy ? "处理中…" : (slurmBlockedWhy ?? "停止 SSH 隧道，把节点移出 Slurm 与节点监控（需确认，不会关机）")
+              }
             >
               {slurmBusy ? "处理中…" : "移出 Slurm"}
             </Button>
@@ -1111,7 +1160,7 @@ function InstanceRow({
                 size="xs"
                 variant="secondary"
                 icon={Play}
-                iconClassName={busy ? "opacity-40" : undefined}
+                iconClassName={rowBusy ? "opacity-40" : undefined}
                 disabled={disabled}
                 onClick={() => onPower(inst, "on")}
                 title={blockedWhy ?? "开机（开始计费）"}
@@ -1123,7 +1172,7 @@ function InstanceRow({
                 size="xs"
                 variant="secondary"
                 icon={Power}
-                iconClassName={busy ? "opacity-40" : undefined}
+                iconClassName={rowBusy ? "opacity-40" : undefined}
                 disabled={disabled || phase === "transition"}
                 onClick={() => onPower(inst, "off")}
                 title={blockedWhy ?? (phase === "transition" ? "状态切换中，稍后再操作" : "关机（停止 GPU 计费，可撤销）")}
@@ -1136,7 +1185,7 @@ function InstanceRow({
               size="xs"
               variant="ghost"
               icon={Cpu}
-              iconClassName={busy ? "opacity-40" : undefined}
+              iconClassName={rowBusy ? "opacity-40" : undefined}
               disabled={disabled}
               onClick={() => onPower(inst, "non_gpu")}
               title={blockedWhy ?? "无卡模式开机：只开 CPU，用于拷数据 / 装环境，按无卡价格计费"}
@@ -1150,7 +1199,7 @@ function InstanceRow({
               size="xs"
               variant="danger"
               icon={Trash2}
-              iconClassName={busy ? "opacity-40" : undefined}
+              iconClassName={rowBusy ? "opacity-40" : undefined}
               disabled={disabled}
               onClick={() => onRelease(inst)}
               title={blockedWhy ?? "释放实例（需二次确认，不可恢复）"}

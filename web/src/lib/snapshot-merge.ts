@@ -1,4 +1,5 @@
 import type { ClusterSummary, GpuMetric, MonitorSnapshot, NodeSnapshot } from "../types";
+import { isGpuBusy } from "./fleet";
 
 /**
  * Snapshot merge for the shell (GET refreshes + SSE frames).
@@ -93,8 +94,8 @@ export function addGpusToSummary(summary: ClusterSummary, gpus: readonly GpuMetr
       continue;
     }
     s.totalGpus += 1;
-    const util = finite(g.util);
-    if ((util !== null && util >= 30) || (g.processes?.length ?? 0) > 0) s.activeGpus += 1;
+    // pmon-aware: an idle card whose driver reports device util 100 % is not active.
+    if (isGpuBusy(g)) s.activeGpus += 1;
     if (g.idleSince !== null && g.idleSince !== undefined && !g.drained) s.idleGpus += 1;
     if (g.stalled) stalled += 1;
     if (g.drained) drained += 1;

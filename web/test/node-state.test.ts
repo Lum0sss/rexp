@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import {
   attentionReasons,
   deriveNodeStatus,
+  effectiveGpuUtil,
   externalThresholdText,
   gpuStateWord,
   gpuView,
   hasLiveVramTelemetry,
+  isGpuBusy,
   isMuted,
   nodeAgg,
   slurmAlert,
@@ -233,8 +235,103 @@ test("hasLiveVramTelemetry: only live hosts with a reported VRAM total count for
 });
 
 test("externalThresholdText spells out the hub's availability threshold branches", () => {
-  assert.equal(externalThresholdText(undefined), "剩余显存 ≥ 16 GiB（总显存 ≤ 16 GiB 的卡按剩余 ≥ 75%）且算力 ≤ 5%");
+  assert.equal(
+    externalThresholdText(undefined),
+    "剩余显存 ≥ 16 GiB（总显存 ≤ 16 GiB 的卡按剩余 ≥ 75%）且进程 SM/显存带宽 ≤ 5%",
+    "Hub defaults: SM and memory-controller bounds are both 5"
+  );
+  // Current Hubs: per-process pmon SM / memory-controller bounds.
+  assert.equal(
+    externalThresholdText({ freeMemMiB: 8192, freeMemPct: null, maxUtil: 10, maxSmPct: 10, maxMemPct: 10 }),
+    "剩余显存 ≥ 8 GiB 且进程 SM/显存带宽 ≤ 10%",
+    "equal bounds read as one"
+  );
+  assert.equal(
+    externalThresholdText({ freeMemMiB: 0, freeMemPct: 60, maxUtil: 10, maxSmPct: 10, maxMemPct: 20 }),
+    "剩余显存 ≥ 60% 且进程 SM ≤ 10% 且显存带宽 ≤ 20%",
+    "different bounds are spelled out apart"
+  );
+  assert.equal(
+    externalThresholdText({ freeMemMiB: 8192, freeMemPct: null, maxUtil: 7, maxMemPct: 5 }),
+    "剩余显存 ≥ 8 GiB 且进程 SM ≤ 7% 且显存带宽 ≤ 5%",
+    "maxUtil is the legacy alias of maxSmPct"
+  );
+  // Older Hubs (only maxUtil): judged device-level utilisation before pmon existed.
   assert.equal(externalThresholdText({ freeMemMiB: 8192, freeMemPct: null, maxUtil: 10 }), "剩余显存 ≥ 8 GiB 且算力 ≤ 10%");
   assert.equal(externalThresholdText({ freeMemMiB: 0, freeMemPct: 60, maxUtil: 5 }), "剩余显存 ≥ 60% 且算力 ≤ 5%");
-  assert.match(externalThresholdText({ freeMemMiB: null, freeMemPct: null, maxUtil: 5 }), /^已关闭/);
+  assert.match(externalThresholdText({ freeMemMiB: null, freeMemPct: null, maxUtil: 5, maxSmPct: 5, maxMemPct: 5 }), /^已关闭/);
+});
+
+// ── Process-level pmon vs device-level util (RTX PRO 6000 Blackwell, R595) ────
+
+/** Idle RTX PRO 6000 on driver R595: device util stuck at 100 %, pmon says nothing runs. */
+const pro6000Idle = (index, extra = {}) =>
+  gpu(index, {
+    name: "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    util: 100,
+    memUsedMiB: 0,
+    memTotalMiB: 97887,
+    processes: [],
+    idleSince: NOW - 120_000,
+    pmonAvailable: true,
+    pmonSmPct: 0,
+    pmonMemPct: 0,
+    ...extra,
+  });
+
+test("an idle R595 RTX PRO 6000 reporting util 100 % is idle, not busy, and draws 0 % compute", () => {
+  const g = pro6000Idle(0);
+  assert.equal(isGpuBusy(g), false);
+  assert.equal(effectiveGpuUtil(g), 0);
+  const v = gpuView(g);
+  assert.equal(v.idle, true);
+  assert.equal(v.busy, false);
+  assert.equal(v.util, 0, "never the device-level 100 %");
+  assert.equal(v.level, 0);
+  assert.equal(gpuStateWord(v), "空闲");
+
+  const agg = nodeAgg([g]);
+  assert.equal(agg.idle, 1);
+  assert.equal(agg.busy, 0);
+  assert.equal(agg.avgUtil, 0);
+
+  // pmon runs but sent no numbers for an empty card: still 0, never device util.
+  const bare = pro6000Idle(1, { pmonSmPct: null, pmonMemPct: undefined });
+  assert.equal(effectiveGpuUtil(bare), 0);
+  assert.equal(isGpuBusy(bare), false);
+});
+
+test("pmon activity drives busy and the compute colour; device util is the fallback only without pmon", () => {
+  // A process whose pmon SM is 45 % (memory controller 12 %): busy at 45 %, whatever util says.
+  const proc = { gpuUuid: "GPU-0", pid: 4242, name: "python", user: "alice", usedMiB: 30_000, smPct: 45, memPct: 12, pmonType: "C" };
+  const working = pro6000Idle(0, { idleSince: null, memUsedMiB: 30_000, processes: [proc], pmonSmPct: 45, pmonMemPct: 12 });
+  assert.equal(isGpuBusy(working), true);
+  const v = gpuView(working);
+  assert.equal(v.util, 45);
+  assert.equal(v.level, 2);
+  assert.equal(v.busy, true);
+
+  // The Hub's active rule also counts pmon ≥ 30 % on its own (e.g. a pmon-only process row).
+  assert.equal(isGpuBusy(pro6000Idle(1, { idleSince: null, pmonSmPct: 45 })), true);
+  assert.equal(isGpuBusy(pro6000Idle(1, { idleSince: null, pmonSmPct: 5, pmonMemPct: 31 })), true, "memory-controller bound");
+  assert.equal(isGpuBusy(pro6000Idle(1, { idleSince: null, pmonSmPct: 29, pmonMemPct: 29 })), false);
+  assert.equal(effectiveGpuUtil(pro6000Idle(1, { pmonSmPct: 12, pmonMemPct: 64 })), 64, "the higher of SM / memory controller");
+
+  // No pmon (older Hub or collector): device util, and the Hub's idle verdict wins over a stale util.
+  const legacyBusy = gpu(2, { util: 80, idleSince: null, pmonAvailable: false });
+  assert.equal(isGpuBusy(legacyBusy), true);
+  assert.equal(gpuView(legacyBusy).util, 80);
+  assert.equal(isGpuBusy(gpu(3, { util: 80, idleSince: null })), true, "older Hub without pmon fields");
+  const legacyIdle = gpu(4, { util: 100, idleSince: NOW - 60_000, pmonAvailable: false });
+  assert.equal(isGpuBusy(legacyIdle), false, "Hub calls it idle: util alone never makes it busy");
+  assert.equal(isGpuBusy(gpu(5, { util: 29, idleSince: null })), false);
+  assert.equal(isGpuBusy(gpu(6, { util: 0, processes: [proc] })), true, "a compute process is always busy");
+
+  // pmon available but this occupied card was not sampled: device util, as the Hub's stall rule does.
+  assert.equal(effectiveGpuUtil(pro6000Idle(7, { idleSince: null, processes: [{ ...proc, smPct: null, memPct: null }], pmonSmPct: null, pmonMemPct: null, util: 73 })), 73);
+
+  // Mixed node: the band's busy count equals the Hub's activeGpus for the same cards.
+  const agg = nodeAgg([pro6000Idle(0), working, legacyIdle]);
+  assert.equal(agg.busy, 1);
+  assert.equal(agg.avgUtil, (0 + 45 + 100) / 3, "a legacy card without pmon keeps its device util");
 });

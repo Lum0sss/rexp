@@ -1278,16 +1278,21 @@ def parse_finite_float(raw: Any) -> float | None:
 
 def aggregate_process_compute_activity(
     processes: Sequence[Mapping[str, Any]],
+    *,
+    pmon_available: bool | None = None,
 ) -> tuple[float | None, float | None]:
     """Aggregate per-process `pmon` `(max_sm_pct, max_mem_pct)` across non-exempt GPU processes.
 
     Returns:
-    - `(0.0, 0.0)` when `processes` is empty.
+    - `(None, None)` when `processes` is empty and `pmon_available is False` (unverified compute).
+    - `(0.0, 0.0)` when `processes` is empty and `pmon_available` is True/unspecified.
     - `(None, None)` when processes exist without numeric `pmon` SM/MEM readings.
     - `(float("nan"), ...)` for any axis carrying an explicitly malformed non-numeric/bool reading,
       causing `evaluate_external_gpu_threshold` to fail closed.
     """
     if not processes:
+        if pmon_available is False:
+            return (None, None)
         return (0.0, 0.0)
     max_sm: float | None = None
     max_mem: float | None = None
@@ -1432,6 +1437,16 @@ def evaluate_external_gpu_threshold(
     signals (`has_procs`, `mem_used_mib`, and `pmon` `sm_active` / `dram_active`)
     participate in classification.
 
+    Three-state signal contract:
+    1. Truly idle (`has_procs=False`, valid `mem_used_mib <= busy_mem_mib`, no active/invalid
+       `sm_active`/`dram_active`) -> always `idle`, even if device-level `util == 100`.
+    2. Occupied with `pmon_available=False` and no explicit valid `sm_active`/`dram_active`
+       reading -> strictly Fail-Closed `external` (never exempts as `light_occupied`).
+    3. Occupied with `pmon_available=True` (or explicit valid `sm_active`/`dram_active`):
+       when `pmon` is healthy and emits `-` (`None`) for an idle process in the 1s window,
+       effective compute activity is `0.0`; resolves to `light_occupied` iff free VRAM and
+       `max_sm_pct`/`max_mem_pct` thresholds all pass.
+
     Fail-safe guarantees:
     - Unknown/non-positive `memTotalMiB <= 0` NEVER exempts an occupied GPU (`external`).
     - Missing, bool, non-numeric, or non-finite `mem_used_mib` fails closed (`external`).
@@ -1439,7 +1454,7 @@ def evaluate_external_gpu_threshold(
     - Process-level `sm_active > policy.max_sm_pct` or `dram_active > policy.max_mem_pct`
       always resolves to `external`.
     """
-    _ = (util, busy_util, pmon_available)
+    _ = (util, busy_util)
     eff_policy = policy if policy is not None else ExternalThresholdPolicy()
 
     used = parse_finite_float(mem_used_mib)
@@ -1485,9 +1500,9 @@ def evaluate_external_gpu_threshold(
             "dramActive": dram,
         }
 
-    max_sm_val = parse_finite_float(eff_policy.max_sm_pct)
-    max_mem_val = parse_finite_float(eff_policy.max_mem_pct)
-    if max_sm_val is None or max_mem_val is None:
+    # Fail-closed: occupied GPU with unavailable pmon and no explicit valid process-level reading
+    has_valid_compute_signal = bool(pmon_available) or (sm is not None) or (dram is not None)
+    if not has_valid_compute_signal:
         return {
             "status": "external",
             "freeMiB": free_mib,
@@ -1495,13 +1510,28 @@ def evaluate_external_gpu_threshold(
             "smActive": sm,
             "dramActive": dram,
         }
-    if (sm is not None and sm > max_sm_val) or (dram is not None and dram > max_mem_val):
+
+    # Healthy pmon channel emitting `-` (`None`) for an idle process represents 0.0% compute in that window
+    eff_sm: float | None = (0.0 if sm is None else sm) if pmon_available else sm
+    eff_dram: float | None = (0.0 if dram is None else dram) if pmon_available else dram
+
+    max_sm_val = parse_finite_float(eff_policy.max_sm_pct)
+    max_mem_val = parse_finite_float(eff_policy.max_mem_pct)
+    if max_sm_val is None or max_mem_val is None:
         return {
             "status": "external",
             "freeMiB": free_mib,
             "freePct": free_pct,
-            "smActive": sm,
-            "dramActive": dram,
+            "smActive": eff_sm,
+            "dramActive": eff_dram,
+        }
+    if (eff_sm is not None and eff_sm > max_sm_val) or (eff_dram is not None and eff_dram > max_mem_val):
+        return {
+            "status": "external",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": eff_sm,
+            "dramActive": eff_dram,
         }
 
     req_mib_val = parse_finite_float(eff_policy.free_mem_mib)
@@ -1513,8 +1543,8 @@ def evaluate_external_gpu_threshold(
             "status": "external",
             "freeMiB": free_mib,
             "freePct": free_pct,
-            "smActive": sm,
-            "dramActive": dram,
+            "smActive": eff_sm,
+            "dramActive": eff_dram,
         }
 
     req_mib = req_mib_val if (req_mib_val is not None and req_mib_val > 0.0) else 0.0
@@ -1536,8 +1566,8 @@ def evaluate_external_gpu_threshold(
         "status": "light_occupied" if passed else "external",
         "freeMiB": free_mib,
         "freePct": free_pct,
-        "smActive": sm,
-        "dramActive": dram,
+        "smActive": eff_sm,
+        "dramActive": eff_dram,
     }
 
 

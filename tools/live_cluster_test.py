@@ -606,7 +606,7 @@ class LiveClusterRunner:
             if st != 404:
                 raise BlackBoxFailure(f"Deleted MCP session returned {st}, expected 404")
 
-            return f"16 MCP tools + slurm_job_logs(job {job_id}) + 202/204/404 session lifecycle verified"
+            return f"{len(tools)} MCP tools + slurm_job_logs(job {job_id}) + 202/204/404 session lifecycle verified"
         finally:
             conn.close()
 
@@ -937,7 +937,7 @@ class LiveClusterRunner:
         checks: list[tuple[str, Callable[[], str | None]]] = [
             ("http11_keepalive_head_options", self.check_http11_keepalive),
             ("http_framing_and_security", self.check_http_framing_and_security),
-            ("mcp_16_tools_lifecycle", self.check_mcp_full_lifecycle),
+            ("mcp_tools_lifecycle", self.check_mcp_full_lifecycle),
             ("jobs_capabilities_interactive_logs", self.check_jobs_and_capabilities),
             ("sse_stream_ping_and_standby", self.check_sse_and_standby),
             ("hub_client_blackbox", self.check_hub_client),

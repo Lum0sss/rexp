@@ -29,6 +29,15 @@ export interface GpuProcess {
   fullName?: string;
   user?: string;
   usedMiB: number;
+  /**
+   * Per-process `nvidia-smi pmon` readings (percent): SM activity and memory-controller (DRAM
+   * bandwidth) activity. Null = pmon listed the process without a numeric sample; absent on Hubs
+   * / collectors without pmon.
+   */
+  smPct?: number | null;
+  memPct?: number | null;
+  /** pmon process type: `C` (compute), `G` (graphics) or `C+G`. */
+  pmonType?: string;
 }
 
 /**
@@ -65,6 +74,16 @@ export interface GpuMetric {
   clockGrMHz: number | null;
   processes?: GpuProcess[];
   idleSince: number | null;
+  /**
+   * The Hub collects per-process `nvidia-smi pmon` for this card. When true, compute activity
+   * comes from `pmonSmPct` / `pmonMemPct`, never from device-level `util` (some drivers, e.g.
+   * R595 on RTX PRO 6000 Blackwell, report `util` 100 % on an idle card). Absent on older Hubs.
+   */
+  pmonAvailable?: boolean;
+  /** Highest per-process pmon SM % on the card (0 when pmon runs and no process is active). */
+  pmonSmPct?: number | null;
+  /** Highest per-process pmon memory-controller (DRAM bandwidth) % on the card. */
+  pmonMemPct?: number | null;
   /** NVIDIA performance state, e.g. "P0" / "P8". */
   pstate?: string | null;
   /** Slurm GRES index (null for statically masked GPUs that Slurm does not manage). */
@@ -265,14 +284,18 @@ export interface ClusterSummary {
 
 /**
  * External-process availability threshold (`plugins.modules.jobs.externalFreeMemMiB` /
- * `externalFreeMemPct` / `externalMaxUtil`). A card held only by external processes stays
- * schedulable when its compute ≤ `maxUtil` % and its free VRAM ≥ `freeMemMiB` (cards whose total
- * VRAM ≤ `freeMemMiB` use free ≥ `freeMemPct` % instead). A null / 0 bound is switched off.
+ * `externalFreeMemPct` / `externalMaxSmPct` / `externalMaxMemPct`). A card held only by external
+ * processes stays schedulable when their pmon SM ≤ `maxSmPct` %, their memory-controller activity
+ * ≤ `maxMemPct` % and its free VRAM ≥ `freeMemMiB` (cards whose total VRAM ≤ `freeMemMiB` use
+ * free ≥ `freeMemPct` % instead). A null / 0 VRAM bound is switched off.
  */
 export interface ExternalThreshold {
   freeMemMiB: number | null;
   freeMemPct: number | null;
+  /** Legacy alias of `maxSmPct` (older Hubs send only this one). */
   maxUtil: number;
+  maxSmPct?: number;
+  maxMemPct?: number;
 }
 
 export interface MonitoringState {
