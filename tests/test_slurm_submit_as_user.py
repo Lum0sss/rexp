@@ -104,7 +104,7 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
                     "  schedulers:",
                     "    slurm:",
                     "      enabled: true",
-                    "      submitAsUser: true",
+                    "      # Omit submitAsUser: defaults to true automatically under forward-auth",
                 ]
             ),
             encoding="utf-8",

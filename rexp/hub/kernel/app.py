@@ -355,12 +355,18 @@ def create_hub_kernel(
             plugin_host.register_preemption(preempt_plugin, enabled=True)
         else:
             slurm_cfg = registry.get_plugin_config("schedulers", "slurm")
+            manifest = registry.get_manifest()
+            auth_strategy = str((manifest.get("auth") or {}).get("strategy") or "none").strip().lower()
+            raw_submit_as_user = slurm_cfg.get("submitAsUser")
+            submit_as_user = (
+                bool(raw_submit_as_user) if raw_submit_as_user is not None else (auth_strategy != "none")
+            )
             plugin_host.register_scheduler(
                 SlurmSchedulerPlugin(
                     log_dir=slurm_cfg.get("logDir"),
                     history_days=int(slurm_cfg.get("historyDays", 7)),
                     extra_log_roots=slurm_cfg.get("extraLogRoots"),
-                    submit_as_user=bool(slurm_cfg.get("submitAsUser", False)),
+                    submit_as_user=submit_as_user,
                     sudo_bin=str(slurm_cfg.get("sudoBin") or "sudo"),
                 )
             )
