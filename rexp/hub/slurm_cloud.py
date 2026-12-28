@@ -1136,7 +1136,7 @@ def render_remote_bootstrap_script(
             sudoers_b64 = base64.b64encode(sudoers_text.encode("utf-8")).decode("ascii")
             lines.extend(
                 [
-                    "if ! command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
+                    "if ! grep -qE '^NoNewPrivs:[[:space:]]*1$' /proc/self/status 2>/dev/null && ! command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
                     "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1 "
                     "|| (apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1) "
                     "|| true; fi",

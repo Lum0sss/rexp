@@ -1210,6 +1210,18 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             mi_payload = json.loads(mi_doc["result"]["content"][0]["text"])
             self.assertTrue(mi_payload["ok"])
             self.assertEqual(len(mi_payload["details"]["stageId"]), 64)
+
+            # 7. DELETE /api/plugins/jobs/stages/:stageId succeeds for owner/admin (regression: _require_writer returns user)
+            conn.request("DELETE", f"/api/plugins/jobs/stages/{bin_sha}")
+            r_del = conn.getresponse()
+            del_doc = json.loads(r_del.read())
+            self.assertEqual(r_del.status, 200, del_doc)
+            self.assertTrue(del_doc.get("ok") and del_doc.get("deleted"), del_doc)
+
+            conn.request("HEAD", f"/api/plugins/jobs/stages/{bin_sha}")
+            r_gone = conn.getresponse()
+            r_gone.read()
+            self.assertEqual(r_gone.status, 404)
         finally:
             conn.close()
 

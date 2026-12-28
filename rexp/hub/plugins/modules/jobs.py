@@ -113,17 +113,19 @@ def _require_authenticated(req: dict[str, Any]) -> Any:
     return user
 
 
-def _require_admin(req: dict[str, Any]) -> None:
+def _require_admin(req: dict[str, Any]) -> Any:
     user = _require_authenticated(req)
     if getattr(user, "role", None) != "admin":
         raise RouteError(403, "Admin role required", code="FORBIDDEN")
+    return user
 
 
-def _require_writer(req: dict[str, Any]) -> None:
+def _require_writer(req: dict[str, Any]) -> Any:
     """Allow write actions for non-viewer authenticated callers (default `none` is admin)."""
     user = _require_authenticated(req)
     if getattr(user, "role", None) == "viewer":
         raise RouteError(403, "Write access denied for viewer role", code="FORBIDDEN")
+    return user
 
 
 def _is_fault_only_gpu_type(gtype: str, total_count: int, drained_gpus: list[dict[str, Any]]) -> bool:
