@@ -688,7 +688,8 @@ jobs:
       inputs.jobs == '' ||
       inputs.jobs == 'all' ||
       contains(inputs.jobs, 'package')
-    needs: [python-tests, python-310-check, frontend-build, ui-smoke, blackbox-e2e]
+    # Run in parallel with `ui-smoke` (Playwright screenshots) so wheel packaging is not blocked by visual capture.
+    needs: [python-tests, python-310-check, frontend-build, blackbox-e2e]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
