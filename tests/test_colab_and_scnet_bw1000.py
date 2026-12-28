@@ -3361,11 +3361,241 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 self.assertEqual(len(lines2), 2)
                 self.assertIn("-d 0,2", lines2[1])
 
-                # Synthetic placeholder for card 1 from Poll 2 must NOT corrupt known_real_gpu_indices
-                self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 2])
+                # Synthetic placeholder for card 1 from Poll 2 must NOT shrink monotonic known_real_gpu_indices (P1-22)
+                self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 1, 2])
             finally:
                 ssh_runner2.stop_all()
                 store2.close()
+
+        # 5. P1-22 regression: transient omission in filtered `-d` output NEVER permanently shrinks known GPUs,
+        #    and `_seen_real_gpu_indices` persists across TelemetryStore SQLite restarts!
+        with tempfile.TemporaryDirectory() as tmp3:
+            tmp_path3 = Path(tmp3)
+            db_path3 = tmp_path3 / "telemetry_monotonic.db"
+            argv_log3 = tmp_path3 / "dcu_mono_argv.log"
+            mode_file3 = tmp_path3 / "mode.txt"
+            mode_file3.write_text("full", encoding="utf-8")
+            fake_ssh_py3 = tmp_path3 / "_fake_dcu_mono_ssh.py"
+            fake_ssh_py3.write_text(
+                "import json, pathlib, sys\n"
+                "cmdline = ' '.join(sys.argv[1:])\n"
+                f"with pathlib.Path({str(argv_log3)!r}).open('a', encoding='utf-8') as f:\n"
+                "    f.write(cmdline + '\\n')\n"
+                f"mode = pathlib.Path({str(mode_file3)!r}).read_text(encoding='utf-8').strip()\n"
+                f"all_cards = {all_cards_payload!r}\n"
+                "if mode == 'omit_card2':\n"
+                "    print(json.dumps({'card0': all_cards['card0']}))\n"
+                "elif '-d 0,2' in cmdline:\n"
+                "    print(json.dumps({'card0': all_cards['card0'], 'card2': all_cards['card2']}))\n"
+                "else:\n"
+                "    print(json.dumps(all_cards))\n"
+                "print('---REXP-PS---:0')\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                ssh_shim3 = tmp_path3 / "dcu_mono_ssh.cmd"
+                ssh_shim3.write_text(f'@echo off\r\n"{sys.executable}" "{fake_ssh_py3}" %*\r\n', encoding="utf-8")
+            else:
+                ssh_shim3 = tmp_path3 / "dcu_mono_ssh"
+                ssh_shim3.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_ssh_py3}" "$@"\n', encoding="utf-8")
+                ssh_shim3.chmod(0o755)
+
+            node_spec3 = {
+                "id": "node-bw-mono",
+                "name": "BW1000 Monotonic",
+                "provider": "static-ssh",
+                "accelerator": "dcu",
+                "excludedGpus": [1],
+                "excludedGpuReasons": {"1": "bad_hbm"},
+                "ssh": {"host": "198.51.100.69", "user": "tester"},
+            }
+            store3 = TelemetryStore(sqlite_path=db_path3, event_bus=EventBus())
+            ssh_runner3 = SshRunner(binary=str(ssh_shim3))
+            host3 = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store3,
+                ssh_runner=ssh_runner3,
+            )
+            node3 = store3.upsert_node(node_spec3)
+            ctx3 = PluginContext(host3, "collectors", "hygon-dcu")
+            coll3 = HygonDcuCollector()
+            try:
+                # Poll 1: full discovery sees cards 0, 1, 2
+                coll3.poll_once(node3, ctx3)
+                self.assertEqual(store3.get_known_real_gpu_indices("node-bw-mono"), [0, 1, 2])
+
+                # Poll 2: card 2 transiently drops from `-d 0,2` output -> only card 0 returned
+                mode_file3.write_text("omit_card2", encoding="utf-8")
+                g_drop, _ = coll3.poll_once(node3, ctx3)
+                self.assertEqual([g["index"] for g in g_drop], [0, 1])
+                # Monotonic set STILL retains [0, 1, 2]!
+                self.assertEqual(store3.get_known_real_gpu_indices("node-bw-mono"), [0, 1, 2])
+
+                # Poll 3: next command MUST STILL include `-d 0,2` so card 2 recovers immediately!
+                mode_file3.write_text("normal", encoding="utf-8")
+                g_rec, _ = coll3.poll_once(node3, ctx3)
+                self.assertEqual([g["index"] for g in g_rec], [0, 1, 2])
+                argv_lines3 = argv_log3.read_text(encoding="utf-8").splitlines()
+                self.assertIn("-d 0,2", argv_lines3[-1])
+            finally:
+                ssh_runner3.stop_all()
+                store3.close()
+
+            # Reload fresh TelemetryStore from same SQLite DB -> persisted monotonic set survives restart!
+            store3_reloaded = TelemetryStore(sqlite_path=db_path3, event_bus=EventBus())
+            try:
+                store3_reloaded.upsert_node(node_spec3)
+                self.assertEqual(store3_reloaded.get_known_real_gpu_indices("node-bw-mono"), [0, 1, 2])
+            finally:
+                store3_reloaded.close()
+
+    def test_p1_9_and_p1_13_colab_logs_ownership_and_composite_account_session_key(self) -> None:
+        """P1-9 & P1-13 regressions: non-admin cannot read another user's Colab job logs (403); same-named sessions across accounts are keyed by (account, session) and cannot be hijacked."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_x = root / "cfg-x"
+            cfg_y = root / "cfg-y"
+            _write_oauth_token(cfg_x, ccu_balance=80.0, burn_rate=1.0)
+            _write_oauth_token(cfg_y, ccu_balance=80.0, burn_rate=1.0)
+            fake_bin = _write_fake_colab_cli(root)
+
+            prov = ColabProvider(
+                binary=str(fake_bin),
+                accounts={
+                    "acct-x": {"configDir": str(cfg_x), "maxConcurrency": 2},
+                    "acct-y": {"configDir": str(cfg_y), "maxConcurrency": 2},
+                },
+                default_account="acct-x",
+            )
+            db_path = root / "colab_composite.db"
+
+            # Seed a legacy single-PK SQLite DB first to verify seamless migration to composite (account, session_name) PK!
+            legacy_conn = sqlite3.connect(str(db_path))
+            legacy_conn.executescript(
+                """
+                CREATE TABLE colab_session_owners (
+                    session_name TEXT PRIMARY KEY,
+                    account TEXT NOT NULL,
+                    created_by TEXT,
+                    created_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO colab_session_owners (session_name, account, created_by, created_at_ms)
+                VALUES ('legacy-sess', 'acct-x', 'writer-bob', 1000);
+                """
+            )
+            legacy_conn.commit()
+            legacy_conn.close()
+
+            sched = ColabScheduler(prov, db_path=db_path, auto_start=False)
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            bob = _writer_user("writer-bob")
+            carol = _writer_user("writer-carol")
+            viewer = AuthContext(
+                user_id="viewer-dave",
+                name="viewer-dave",
+                role="viewer",
+                strategy="forward-auth",
+                authenticated=True,
+            )
+            admin = _admin_user()
+            try:
+                # Migrated legacy row preserved under (acct-x, legacy-sess)
+                leg_st = sched.get_session_state("legacy-sess", account="acct-x")
+                self.assertEqual(leg_st["createdBy"], "writer-bob")
+                self.assertEqual(leg_st["account"], "acct-x")
+
+                # 1. P1-9: Colab job logs enforce owner-or-admin check
+                _, bob_job = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={"mode": "ephemeral", "command": "print('bob-secret-log')", "account": "acct-x"},
+                    user=bob,
+                )
+                bob_jid = bob_job["job"]["jobId"]
+                sched.wait_for_job(bob_jid, timeout_s=10.0)
+
+                # Non-owner writer (carol) and viewer (dave) MUST get 403 FORBIDDEN on bob's job logs
+                for non_owner in (carol, viewer):
+                    with self.assertRaises(RouteError) as err_log:
+                        router.dispatch("GET", f"/api/plugins/colab/jobs/{bob_jid}/logs", user=non_owner)
+                    self.assertEqual(err_log.exception.status, 403, non_owner.user_id)
+                    self.assertEqual(err_log.exception.code, "FORBIDDEN", non_owner.user_id)
+
+                # Owner bob and admin CAN read bob's job logs -> 200
+                _, bob_logs = router.dispatch("GET", f"/api/plugins/colab/jobs/{bob_jid}/logs", user=bob)
+                self.assertEqual(bob_logs["jobId"], bob_jid)
+                _, adm_logs = router.dispatch("GET", f"/api/plugins/colab/jobs/{bob_jid}/logs", user=admin)
+                self.assertEqual(adm_logs["jobId"], bob_jid)
+
+                # 2. P1-13: Same session name on two different accounts MUST NOT overwrite ownership or allow cross-account stop!
+                _, sx = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "shared-sess", "gpu": "T4", "account": "acct-x"},
+                    user=bob,
+                )
+                self.assertEqual(sx["name"], "shared-sess")
+                self.assertEqual(sx["account"], "acct-x")
+
+                _, sy = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={"name": "shared-sess", "gpu": "T4", "account": "acct-y"},
+                    user=carol,
+                )
+                self.assertEqual(sy["name"], "shared-sess")
+                self.assertEqual(sy["account"], "acct-y")
+
+                # Verify both (acct-x, shared-sess) and (acct-y, shared-sess) keep distinct owners!
+                st_x = sched.get_session_state("shared-sess", account="acct-x")
+                st_y = sched.get_session_state("shared-sess", account="acct-y")
+                self.assertEqual(st_x["createdBy"], "writer-bob")
+                self.assertEqual(st_y["createdBy"], "writer-carol")
+
+                # Carol tries to stop Bob's session on acct-x using her identically-named session -> MUST return 403 FORBIDDEN!
+                with self.assertRaises(RouteError) as cross_stop_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/sessions/shared-sess/stop",
+                        body={"confirm": True, "account": "acct-x"},
+                        user=carol,
+                    )
+                self.assertEqual(cross_stop_err.exception.status, 403)
+                self.assertEqual(cross_stop_err.exception.code, "FORBIDDEN")
+
+                # Bob's session on acct-x is STILL alive and owned by Bob!
+                active_x = prov.list_active_sessions_for_account(account="acct-x")
+                self.assertTrue(any(s["name"] == "shared-sess" for s in active_x))
+                self.assertEqual(sched.get_session_state("shared-sess", account="acct-x")["createdBy"], "writer-bob")
+
+                # Carol CAN stop her own session on acct-y without affecting Bob's session on acct-x
+                _, stop_y = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions/shared-sess/stop",
+                    body={"confirm": True, "account": "acct-y"},
+                    user=carol,
+                )
+                self.assertEqual(stop_y["account"], "acct-y")
+                active_x_after = prov.list_active_sessions_for_account(account="acct-x")
+                self.assertTrue(any(s["name"] == "shared-sess" for s in active_x_after))
+            finally:
+                sched.close()
+                store.close()
 
 
 if __name__ == "__main__":

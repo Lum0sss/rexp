@@ -6,22 +6,26 @@
 #   sudo bash install-preempt-node.sh \
 #       --gate-lib /path/to/librexp_gpu_gate-linux-x86_64.so \
 #       [--gate-sha256 <expected_sha256>] \
-#       [--hook-dir /usr/local/lib/rexp] \
+#       [--hook-dir /etc/slurm/rexp-preempt] \
 #       [--enabled-gpus 0,1,2,3] \
 #       [--excluded-gpus 5] \
 #       [--borrow-user <posix_user>]
-#   sudo bash install-preempt-node.sh --uninstall
+#   sudo bash install-preempt-node.sh --uninstall [--hook-dir /etc/slurm/rexp-preempt]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HOOK_DIR=""
+HOOK_DIR="/etc/slurm/rexp-preempt"
+REXP_HOOK_MARKER="# REXP-PREEMPT-HOOK"
 SLURM_CONF="${SLURM_CONF:-/etc/slurm/slurm.conf}"
 REXP_BIN="${REXP_BIN:-$(command -v rexp 2>/dev/null || echo /usr/local/bin/rexp)}"
-GATE_DST="/usr/local/lib/rexp/librexp_gpu_gate.so"
-CONF_DIR="/etc/rexp"
+GATE_DST="${GATE_DST:-/usr/local/lib/rexp/librexp_gpu_gate.so}"
+CONF_DIR="${CONF_DIR:-/etc/rexp}"
 CONF_FILE="${CONF_DIR}/preempt.yaml"
-UNIT_DST="/etc/systemd/system/rexp-preemptd.service"
+UNIT_DST="${UNIT_DST:-/etc/systemd/system/rexp-preemptd.service}"
+RUNTIME_DIR="${RUNTIME_DIR:-/run/rexp-preempt}"
+STATE_DIR="${STATE_DIR:-/var/lib/rexp-preempt}"
+LOG_DIR="${LOG_DIR:-/var/log/rexp-preempt}"
 
 UNINSTALL=0
 GATE_SRC=""
@@ -45,32 +49,63 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ -z "$HOOK_DIR" ] && [ -f "$SLURM_CONF" ]; then
-    EXISTING_PROLOG="$(awk -F= '/^[[:space:]]*Prolog[[:space:]]*=/{val=$2; sub(/#.*/, "", val); gsub(/^[[:space:]]+|[[:space:]]+$/, "", val); print val; exit}' "$SLURM_CONF" 2>/dev/null || true)"
-    if [ -n "$EXISTING_PROLOG" ]; then
-        CAND_DIR="$(dirname "$EXISTING_PROLOG")"
-        if [ -n "$CAND_DIR" ] && [ "$CAND_DIR" != "." ] && [ "$CAND_DIR" != "/" ]; then
-            HOOK_DIR="$CAND_DIR"
-        fi
-    fi
+if [ -z "$HOOK_DIR" ] || [ "$HOOK_DIR" = "/" ] || [ "$HOOK_DIR" = "." ]; then
+    echo "ERROR: invalid --hook-dir: '${HOOK_DIR}'" >&2
+    exit 2
 fi
-if [ -z "$HOOK_DIR" ]; then
-    HOOK_DIR="/etc/slurm/rexp-preempt"
-fi
+HOOK_DIR="${HOOK_DIR%/}"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "ERROR: must run as root" >&2
     exit 1
 fi
 
+_is_rexp_hook_file() {
+    local path="$1"
+    [ -f "$path" ] && [ ! -L "$path" ] && grep -qF "$REXP_HOOK_MARKER" "$path" 2>/dev/null
+}
+
+_slurm_conf_references_hooks() {
+    local conf="$1"
+    local hdir="$2"
+    [ -f "$conf" ] || return 1
+    awk -v hdir="$hdir" '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*(Prolog|Epilog|TaskProlog)[[:space:]]*=/ {
+            line = $0
+            sub(/#.*/, "", line)
+            sub(/^[^=]*=/, "", line)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            if (index(line, hdir "/") > 0 || line == hdir) {
+                found = 1
+                exit 0
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$conf"
+}
+
 if [ "$UNINSTALL" -eq 1 ]; then
+    if _slurm_conf_references_hooks "$SLURM_CONF" "$HOOK_DIR"; then
+        echo "ERROR: ${SLURM_CONF} still actively references hooks under ${HOOK_DIR}. Remove Prolog/Epilog/TaskProlog entries and run 'scontrol reconfigure' before uninstalling." >&2
+        exit 1
+    fi
     systemctl disable --now rexp-preemptd.service 2>/dev/null || true
     rm -f "$UNIT_DST"
-    rm -f "$HOOK_DIR/task_prolog.sh" "$HOOK_DIR/prolog.sh" "$HOOK_DIR/epilog.sh"
+    for hook_name in task_prolog.sh prolog.sh epilog.sh; do
+        hook_path="${HOOK_DIR}/${hook_name}"
+        if [ -e "$hook_path" ] || [ -L "$hook_path" ]; then
+            if _is_rexp_hook_file "$hook_path"; then
+                rm -f "$hook_path"
+            else
+                echo "WARNING: refusing to delete non-REXP hook file ${hook_path} (missing '${REXP_HOOK_MARKER}' marker)" >&2
+            fi
+        fi
+    done
     rmdir "$HOOK_DIR" 2>/dev/null || true
     systemctl daemon-reload
-    echo "Uninstalled rexp-preemptd service and Slurm hooks from ${HOOK_DIR}."
-    echo "Remember to remove Prolog/Epilog/TaskProlog entries from ${SLURM_CONF} and run: scontrol reconfigure"
+    echo "Uninstalled rexp-preemptd service and REXP Slurm hooks from ${HOOK_DIR}."
+    echo "Remember to verify ${SLURM_CONF} and run: scontrol reconfigure"
     exit 0
 fi
 
@@ -90,12 +125,33 @@ if ! printf '%s' "$REG_HELP" | grep -q -- '--timeout'; then
     exit 1
 fi
 
+# Pre-check target hook paths BEFORE installing anything so we never partially clobber third-party site hooks
+for hook_name in task_prolog.sh prolog.sh epilog.sh; do
+    dst_path="${HOOK_DIR}/${hook_name}"
+    if [ -e "$dst_path" ] || [ -L "$dst_path" ]; then
+        if ! _is_rexp_hook_file "$dst_path"; then
+            echo "ERROR: refusing to overwrite non-REXP hook file at ${dst_path} (missing '${REXP_HOOK_MARKER}' marker)" >&2
+            exit 1
+        fi
+    fi
+done
+
 _install_hook_atomic() {
     local src="$1"
     local dst="$2"
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        if ! _is_rexp_hook_file "$dst"; then
+            echo "ERROR: refusing to overwrite non-REXP hook file at ${dst} (missing '${REXP_HOOK_MARKER}' marker)" >&2
+            exit 1
+        fi
+    fi
     local tmp_file
     tmp_file="$(mktemp "${dst}.tmp.XXXXXX")"
-    cp "$src" "$tmp_file"
+    if grep -qF "$REXP_HOOK_MARKER" "$src" 2>/dev/null; then
+        cp "$src" "$tmp_file"
+    else
+        awk -v marker="$REXP_HOOK_MARKER" 'NR==1 { print; print marker; next } { print }' "$src" > "$tmp_file"
+    fi
     chmod 0755 "$tmp_file"
     mv -f "$tmp_file" "$dst"
 }
@@ -126,7 +182,7 @@ _install_hook_atomic "$SCRIPT_DIR/prolog.sh" "$HOOK_DIR/prolog.sh"
 _install_hook_atomic "$SCRIPT_DIR/epilog.sh" "$HOOK_DIR/epilog.sh"
 
 # 3. Generate /etc/rexp/preempt.yaml if absent
-mkdir -p "$CONF_DIR" /run/rexp-preempt /var/lib/rexp-preempt /var/log/rexp-preempt
+mkdir -p "$CONF_DIR" "$RUNTIME_DIR" "$STATE_DIR" "$LOG_DIR"
 if [ ! -f "$CONF_FILE" ]; then
     {
         echo "# REXP Event-Driven Transparent GPU Borrowing Configuration"
@@ -142,9 +198,9 @@ if [ ! -f "$CONF_FILE" ]; then
         echo "mem_multiplier: 1.5"
         echo "cuda_checkpoint_bin: ${CUDA_CKPT_BIN}"
         echo "gate_lib_path: ${GATE_DST}"
-        echo "runtime_dir: /run/rexp-preempt"
-        echo "state_db_path: /var/lib/rexp-preempt/state.db"
-        echo "borrow_log_dir: /var/log/rexp-preempt"
+        echo "runtime_dir: ${RUNTIME_DIR}"
+        echo "state_db_path: ${STATE_DIR}/state.db"
+        echo "borrow_log_dir: ${LOG_DIR}"
         echo "use_systemd_scope: true"
         if [ -n "$BORROW_USER" ]; then
             echo "default_borrow_user: \"${BORROW_USER}\""
@@ -153,13 +209,22 @@ if [ ! -f "$CONF_FILE" ]; then
     chmod 0644 "$CONF_FILE"
 fi
 
-# 4. Install and enable systemd service
-install -m 0644 "$SCRIPT_DIR/rexp-preemptd.service" "$UNIT_DST"
+# 4. Install and enable systemd service (render configured REXP_BIN & CONF_FILE)
+mkdir -p "$(dirname "$UNIT_DST")"
+awk -v bin="$REXP_BIN" -v cfg="$CONF_FILE" '
+    /^ExecStart=/ {
+        print "ExecStart=" bin " preempt daemon --config " cfg
+        next
+    }
+    { print }
+' "$SCRIPT_DIR/rexp-preemptd.service" > "${UNIT_DST}.tmp"
+chmod 0644 "${UNIT_DST}.tmp"
+mv -f "${UNIT_DST}.tmp" "$UNIT_DST"
 systemctl daemon-reload
 systemctl enable --now rexp-preemptd.service
 
 echo "Installed rexp-preemptd successfully."
-echo "Add the following lines to /etc/slurm/slurm.conf (after backing up slurm.conf) and run 'scontrol reconfigure':"
+echo "Add the following lines to ${SLURM_CONF} (after backing up slurm.conf) and run 'scontrol reconfigure':"
 echo "  Prolog=${HOOK_DIR}/prolog.sh"
 echo "  Epilog=${HOOK_DIR}/epilog.sh"
 echo "  TaskProlog=${HOOK_DIR}/task_prolog.sh"

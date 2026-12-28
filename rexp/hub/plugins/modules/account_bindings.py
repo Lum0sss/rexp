@@ -27,12 +27,16 @@ from typing import Any, Mapping
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.schedulers.slurm import _HUB_PROTECTED_USERS, resolve_local_os_user
 from rexp.hub.store import (
+    FORBIDDEN_UIDS,
+    MAX_NON_SYSTEM_UID,
     MIN_NON_SYSTEM_UID,
+    _ASCII_DIGITS_RE,
     AccountBindingError,
     validate_api_key_name,
     validate_auth_provider,
     validate_hub_username,
     validate_node_id,
+    validate_non_system_uid,
     validate_posix_username,
 )
 
@@ -90,8 +94,13 @@ def _inspect_hub_uid(
     """Check whether `uid` (or `server_username`) is ready, missing, or conflicting on the Hub OS."""
     safe_uid = uid if (isinstance(uid, int) and not isinstance(uid, bool)) else None
     clean_server = str(server_username or "").strip()
+    uid_out_of_range = safe_uid is not None and (
+        safe_uid < MIN_NON_SYSTEM_UID
+        or safe_uid > MAX_NON_SYSTEM_UID
+        or safe_uid in FORBIDDEN_UIDS
+    )
     if pwd is None:
-        if safe_uid is not None and safe_uid < 1000:
+        if uid_out_of_range:
             return {
                 "hubStatus": "conflict",
                 "hubLocalUser": None,
@@ -105,7 +114,7 @@ def _inspect_hub_uid(
                 "suggestedPlaceholder": None,
                 "createCommand": None,
             }
-        has_valid_uid = safe_uid is not None and safe_uid >= 1000
+        has_valid_uid = safe_uid is not None and not uid_out_of_range
         return {
             "hubStatus": "unknown",
             "hubLocalUser": None,
@@ -121,7 +130,13 @@ def _inspect_hub_uid(
     current_os = resolve_local_os_user()
 
     def _is_conflicting_local_account(local_uid: int, local_name: str) -> bool:
-        if local_uid < 1000 or not local_name or local_name.lower() in _HUB_PROTECTED_USERS:
+        if (
+            local_uid < MIN_NON_SYSTEM_UID
+            or local_uid > MAX_NON_SYSTEM_UID
+            or local_uid in FORBIDDEN_UIDS
+            or not local_name
+            or local_name.lower() in _HUB_PROTECTED_USERS
+        ):
             return True
         if current_os and local_name == current_os:
             # Hub's own service user binding themselves is only valid for admins
@@ -135,18 +150,18 @@ def _inspect_hub_uid(
 
     entry = None
     if safe_uid is not None:
+        if uid_out_of_range:
+            return {
+                "hubStatus": "conflict",
+                "hubLocalUser": None,
+                "suggestedPlaceholder": None,
+                "createCommand": None,
+            }
         try:
             entry = pwd.getpwuid(safe_uid)
-        except KeyError:
+        except (KeyError, OverflowError):
             entry = None
         if entry is None:
-            if safe_uid < 1000:
-                return {
-                    "hubStatus": "conflict",
-                    "hubLocalUser": None,
-                    "suggestedPlaceholder": None,
-                    "createCommand": None,
-                }
             placeholder = f"rexp_u{safe_uid}"
             return {
                 "hubStatus": "missing",
@@ -156,11 +171,11 @@ def _inspect_hub_uid(
             }
         local_name = str(entry.pw_name or "").strip()
         local_uid = int(entry.pw_uid)
-        if safe_uid < 1000 or _is_conflicting_local_account(local_uid, local_name):
+        if _is_conflicting_local_account(local_uid, local_name):
             return {
                 "hubStatus": "conflict",
                 "hubLocalUser": local_name,
-                "suggestedPlaceholder": None if safe_uid < 1000 else f"rexp_u{safe_uid}",
+                "suggestedPlaceholder": f"rexp_u{safe_uid}",
                 "createCommand": None,
             }
         return {
@@ -261,13 +276,10 @@ def _extra_privileged_usernames(ctx: Any) -> set[str]:
 def _parse_optional_uid(raw: Any) -> int | None:
     if raw is None:
         return None
-    if type(raw) is not int or raw < MIN_NON_SYSTEM_UID:
-        raise RouteError(
-            400,
-            f"uid must be a non-system Linux UID (>= {MIN_NON_SYSTEM_UID})",
-            code="INVALID_UID",
-        )
-    return raw
+    try:
+        return validate_non_system_uid(raw, allow_string=False)
+    except AccountBindingError as exc:
+        raise RouteError(exc.status, str(exc), code=exc.code) from exc
 
 
 class AccountBindingsModulePlugin:
@@ -772,10 +784,10 @@ class AccountBindingsModulePlugin:
                         f"Linux user '{clean_server}' not found on local node '{clean_node}'",
                         code="NODE_USER_NOT_FOUND",
                     )
-                try:
-                    uid_val = int((proc.stdout or "").strip())
-                except ValueError as exc:
-                    raise RouteError(502, f"Unexpected id -u output: {proc.stdout!r}", code="PROBE_FAILED") from exc
+                raw_uid_str = (proc.stdout or "").strip()
+                if not _ASCII_DIGITS_RE.fullmatch(raw_uid_str):
+                    raise RouteError(502, f"Unexpected id -u output: {proc.stdout!r}", code="PROBE_FAILED")
+                uid_val = int(raw_uid_str)
             elif ssh_cfg and getattr(ctx, "ssh_runner", None) is not None:
                 try:
                     res = ctx.ssh_runner.exec(ssh_cfg, f"id -u {shlex.quote(clean_server)}", timeout_s=10.0)
@@ -804,10 +816,11 @@ class AccountBindingsModulePlugin:
                             code="NODE_USER_NOT_FOUND",
                         )
                     raise RouteError(503, f"SSH UID probe error on '{clean_node}': {err_msg}", code="PROBE_FAILED")
-                try:
-                    uid_val = int(raw_stdout.strip().splitlines()[-1].strip())
-                except (ValueError, IndexError) as exc:
-                    raise RouteError(502, "Unexpected id -u output from remote node", code="PROBE_FAILED") from exc
+                lines_out = raw_stdout.strip().splitlines()
+                raw_uid_str = lines_out[-1].strip() if lines_out else ""
+                if not _ASCII_DIGITS_RE.fullmatch(raw_uid_str):
+                    raise RouteError(502, "Unexpected id -u output from remote node", code="PROBE_FAILED")
+                uid_val = int(raw_uid_str)
             else:
                 raise RouteError(
                     400,
@@ -815,12 +828,14 @@ class AccountBindingsModulePlugin:
                     code="NODE_UNREACHABLE",
                 )
 
-            if uid_val is None or uid_val < MIN_NON_SYSTEM_UID:
+            try:
+                uid_val = validate_non_system_uid(uid_val, allow_string=False)
+            except AccountBindingError as exc:
                 raise RouteError(
                     400,
-                    f"Refused system or root UID ({uid_val}); uid must be >= {MIN_NON_SYSTEM_UID}",
+                    f"Refused invalid or system UID ({uid_val}): {exc}",
                     code="INVALID_UID",
-                )
+                ) from exc
 
             return {
                 "ok": True,

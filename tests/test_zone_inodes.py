@@ -89,6 +89,22 @@ def _install_inode_ssh_shim(bin_dir: Path) -> Path:
         "    sys.stdout.write(f'{pfx}REALROOT=/mnt/no-inodes-marker\\n')\n"
         "    sys.stdout.write(f'{pfx}TOTAL=0\\n')\n"
         "    sys.exit(0)\n"
+        "if '/mnt/huge-995-many-free' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/huge-995-many-free\\n')\n"
+        "    sys.stdout.write(f'{pfx}INODES=10000000 9950000 50000\\n')\n"
+        "    sys.stdout.write(f'{pfx}READONLY=0\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=0\\n')\n"
+        "    sys.exit(0)\n"
+        "if '/mnt/ro-squashfs' in full:\n"
+        "    sys.stdout.write(f'{pfx}MOUNTED=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}EXISTS=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}REALROOT=/mnt/ro-squashfs\\n')\n"
+        "    sys.stdout.write(f'{pfx}INODES=50000 50000 0\\n')\n"
+        "    sys.stdout.write(f'{pfx}READONLY=1\\n')\n"
+        "    sys.stdout.write(f'{pfx}TOTAL=0\\n')\n"
+        "    sys.exit(0)\n"
         "sys.stderr.write('unexpected mount path\\n')\n"
         "sys.exit(1)\n",
         encoding="utf-8",
@@ -139,6 +155,22 @@ class TestZoneInodeHelpersAndCommand(unittest.TestCase):
         reserved_full = _build_inode_usage(1000, 900, 0)
         self.assertTrue(_is_inode_exhausted(reserved_full))
 
+        # P2-18: >= 99.5% used with >= 10000 free inodes MUST NOT false-alarm as exhausted!
+        huge_many_free = _build_inode_usage(10_000_000, 9_950_000, 50_000)
+        self.assertEqual(huge_many_free["usedPct"], 99.5)
+        self.assertFalse(_is_inode_exhausted(huge_many_free))
+        self.assertEqual(_inode_exhausted_warning(huge_many_free), "")
+
+        # Boundary: 99.5% with 9999 free inodes -> exhausted; with 10000 free inodes -> NOT exhausted
+        at_9999 = _build_inode_usage(2_000_000, 1_990_001, 9_999)
+        self.assertTrue(_is_inode_exhausted(at_9999))
+        at_10000 = _build_inode_usage(2_000_000, 1_990_000, 10_000)
+        self.assertFalse(_is_inode_exhausted(at_10000))
+
+        # P2-18: Read-only mount reporting IFree=0 MUST NOT false-alarm!
+        self.assertFalse(_is_inode_exhausted(full, read_only=True))
+        self.assertEqual(_inode_exhausted_warning(full, read_only=True), "")
+
         self.assertFalse(_is_inode_exhausted(None))
         self.assertEqual(_inode_exhausted_warning(None), "")
 
@@ -149,8 +181,10 @@ class TestZoneInodeHelpersAndCommand(unittest.TestCase):
 
         self.assertIn("df -i -P -- .", cmd_root)
         self.assertIn(f"{pfx}INODES=%s %s %s", cmd_root)
+        self.assertIn(f"{pfx}READONLY=1", cmd_root)
         self.assertIn('df -i -P -- "$rp/"', cmd_sub)
         self.assertIn(f"{pfx}INODES=%s %s %s", cmd_sub)
+        self.assertIn(f"{pfx}READONLY=1", cmd_sub)
 
         bash_bin = shutil.which("bash")
         if bash_bin:
@@ -196,6 +230,10 @@ class TestZoneInodeProbesAndHttpReport(unittest.TestCase):
         self.ssh_target = {"host": "198.51.100.42", "user": "tester", "port": 22}
 
     def tearDown(self) -> None:
+        try:
+            self.runner.stop_all()
+        except Exception:
+            pass
         self._td.cleanup()
 
     def test_probe_remote_mount_parses_inodes_and_detects_exhaustion(self) -> None:
@@ -257,6 +295,21 @@ class TestZoneInodeProbesAndHttpReport(unittest.TestCase):
         self.assertIsNone(res_none["inodeUsage"])
         self.assertFalse(res_none["inodeExhausted"])
         self.assertEqual(res_none["warning"], "")
+
+        # 6. P2-18: Large filesystem at 99.5% with 50,000 free inodes -> NOT exhausted
+        res_huge = _probe_remote_mount(self.runner, self.ssh_target, "/mnt/huge-995-many-free")
+        self.assertEqual(res_huge["inodeUsage"]["usedPct"], 99.5)
+        self.assertEqual(res_huge["inodeUsage"]["availInodes"], 50000)
+        self.assertFalse(res_huge["readOnly"])
+        self.assertFalse(res_huge["inodeExhausted"])
+        self.assertEqual(res_huge["warning"], "")
+
+        # 7. P2-18: Read-only filesystem reporting IFree=0 -> readOnly=True, inodeExhausted=False, zero warning!
+        res_ro = _probe_remote_mount(self.runner, self.ssh_target, "/mnt/ro-squashfs")
+        self.assertEqual(res_ro["inodeUsage"]["availInodes"], 0)
+        self.assertTrue(res_ro["readOnly"])
+        self.assertFalse(res_ro["inodeExhausted"])
+        self.assertEqual(res_ro["warning"], "")
 
     def test_probe_local_mount_reports_statvfs_inodes(self) -> None:
         local_dir = self.root / "local_zone"
@@ -322,6 +375,11 @@ class TestZoneInodeProbesAndHttpReport(unittest.TestCase):
                                 "mountPath": "/mnt/normal-fs",
                                 "probeNode": "node-remote-1",
                             },
+                            "zone-ro": {
+                                "label": "Read-Only Archive Zone",
+                                "mountPath": "/mnt/ro-squashfs",
+                                "probeNode": "node-remote-1",
+                            },
                         },
                     }
                 },
@@ -333,6 +391,7 @@ class TestZoneInodeProbesAndHttpReport(unittest.TestCase):
             0,
             kernel_config=kernel_cfg,
             monitoring_mode="on-demand",
+            sqlite_path=":memory:",
             sse_coalesce_ms=50,
             sse_heartbeat_ms=250,
         )
@@ -369,10 +428,16 @@ class TestZoneInodeProbesAndHttpReport(unittest.TestCase):
             self.assertFalse(z_ok["inodeExhausted"])
             self.assertEqual(z_ok["inodeUsage"]["availInodes"], 987655)
             self.assertEqual(z_ok["warning"], "")
+
+            z_ro = by_zone["zone-ro"]
+            self.assertEqual(z_ro["health"], "healthy")
+            self.assertTrue(z_ro["readOnly"])
+            self.assertFalse(z_ro["inodeExhausted"])
+            self.assertEqual(z_ro["warning"], "")
         finally:
             server.shutdown()
-            server.server_close()
             thread.join(timeout=3.0)
+            server.server_close()
 
 
 if __name__ == "__main__":

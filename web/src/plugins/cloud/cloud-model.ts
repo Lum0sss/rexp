@@ -3,6 +3,7 @@ import type {
   Capabilities,
   CloudInstance,
   CloudPowerAction,
+  CloudProviderStatus,
   CloudRegionErrors,
   CloudSlurmAttachment,
   CloudSlurmAttachmentsResponse,
@@ -11,6 +12,30 @@ import type {
 } from "../../types";
 
 export const PROVIDER_SHORT: Record<string, string> = { autodl: "AutoDL", scnet: "SCNet", mornai: "MornAI" };
+
+/** disabled: switched off in Hub plugin config; ready: credentials present; standby: no credentials, silent. */
+export type ProviderState = "disabled" | "ready" | "standby";
+
+const PROVIDER_STATE_TEXT: Record<ProviderState, { label: string; detail: string }> = {
+  disabled: { label: "已停用", detail: "该供应商已在 Hub 插件配置中停用，不会发起任何请求" },
+  ready: { label: "已接入", detail: "已接入" },
+  standby: { label: "未配置，待机", detail: "未配置访问凭据，插件静默待机，不会发起任何请求" },
+};
+
+/**
+ * Card status of a provider. `label` / `detail` are always the fixed Chinese copy of the state;
+ * the Hub's raw (English) `message` is only returned as `title`, for a tooltip, never as body text.
+ */
+export function providerStatusMeta(p: Pick<CloudProviderStatus, "enabled" | "configured" | "message">): {
+  state: ProviderState;
+  label: string;
+  detail: string;
+  title: string | undefined;
+} {
+  const state: ProviderState = !p.enabled ? "disabled" : p.configured ? "ready" : "standby";
+  const raw = typeof p.message === "string" ? clip(p.message, 300) : "";
+  return { state, ...PROVIDER_STATE_TEXT[state], title: raw || undefined };
+}
 
 /**
  * billing    full GPU instance running (GPU price applies)

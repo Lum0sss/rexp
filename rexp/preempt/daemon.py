@@ -12,8 +12,11 @@ Implements:
 """
 from __future__ import annotations
 
+import concurrent.futures
+import errno
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -42,6 +45,12 @@ from rexp.hub.kernel.contracts import (
     validate_job_name,
     validate_log_path,
     validate_workdir,
+)
+from rexp.hub.store import (
+    FORBIDDEN_SYSTEM_SERVER_USERNAMES,
+    FORBIDDEN_UIDS,
+    MAX_NON_SYSTEM_UID,
+    MIN_NON_SYSTEM_UID,
 )
 from rexp.preempt.gate_build import find_gate_library
 from rexp.preempt.guard import (
@@ -83,6 +92,33 @@ _GATE_REJECT_LOG_INTERVAL_S = 5.0
 _SAFE_SHM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SLURM_CGROUP_JOB_RE = re.compile(r"/job_([A-Za-z0-9_.-]+)(?:/|$)")
 _SHELL_COMMS = frozenset({"sh", "bash", "dash", "zsh", "systemd-run", "setpriv"})
+_TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "ECONNABORTED", None),
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EWOULDBLOCK", None),
+        getattr(errno, "EINTR", None),
+    )
+    if e is not None
+)
+
+
+def _is_allowed_borrow_uid(uid: int) -> bool:
+    """Return True iff `uid` is a valid non-system Linux UID (1000..4294967294, excluding 65534/4294967295)."""
+    return (
+        isinstance(uid, int)
+        and not isinstance(uid, bool)
+        and MIN_NON_SYSTEM_UID <= uid <= MAX_NON_SYSTEM_UID
+        and uid not in FORBIDDEN_UIDS
+    )
+
+
+def _is_slurm_cgroup_text(text: str) -> bool:
+    """Return True if `/proc/<pid>/cgroup` text indicates membership in a Slurm job cgroup."""
+    return bool(_SLURM_CGROUP_JOB_RE.search(text) or "slurmstepd" in text)
 
 
 def _now_ms() -> int:
@@ -287,8 +323,29 @@ def _read_host_boot_id() -> str:
         return ""
 
 
-def _collect_borrow_env_pids(borrow_id: str, *, proc_root: Path = Path("/proc")) -> list[int]:
-    """Return all live non-zombie PIDs carrying `REXP_BORROW_ID=<borrow_id>` in `/proc/<pid>/environ`."""
+def _read_entry_uid(entry: Path) -> int | None:
+    try:
+        for line in (entry / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split(":", 1)[1].split()
+                if parts:
+                    return int(parts[0])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _collect_borrow_env_pids(
+    borrow_id: str,
+    *,
+    expected_uid: int | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[int]:
+    """Return live non-zombie PIDs carrying `REXP_BORROW_ID=<borrow_id>` in `/proc/<pid>/environ`.
+
+    Excludes any process whose `/proc/<pid>/cgroup` belongs to a Slurm job cgroup (`job_<id>` /
+    `slurmstepd`) AND, when `expected_uid` is provided, excludes any process whose real UID != `expected_uid`.
+    """
     clean_id = str(borrow_id or "").strip()
     if not clean_id:
         return []
@@ -315,6 +372,16 @@ def _collect_borrow_env_pids(borrow_id: str, *, proc_root: Path = Path("/proc"))
             fields = stat_txt[rparen + 2 :].split()
             if not fields or fields[0] == "Z":
                 continue
+            try:
+                cg_txt = (entry / "cgroup").read_text(encoding="utf-8", errors="replace")
+                if _is_slurm_cgroup_text(cg_txt):
+                    continue
+            except OSError:
+                pass
+            if expected_uid is not None:
+                proc_uid = _read_entry_uid(entry)
+                if proc_uid is None or proc_uid != int(expected_uid):
+                    continue
             env_raw = (entry / "environ").read_bytes()
             if marker in env_raw.split(b"\x00"):
                 found.append(p)
@@ -324,7 +391,7 @@ def _collect_borrow_env_pids(borrow_id: str, *, proc_root: Path = Path("/proc"))
 
 
 def _pgid_has_borrow_member(pgid: int, borrow_id: str) -> bool:
-    """Return True iff at least one live process in `pgid` carries `REXP_BORROW_ID=<borrow_id>`."""
+    """Return True iff at least one live non-Slurm process in `pgid` carries `REXP_BORROW_ID=<borrow_id>`."""
     if sys.platform != "linux" or pgid <= 1 or not borrow_id:
         return False
     marker = f"REXP_BORROW_ID={borrow_id}".encode("utf-8", errors="ignore")
@@ -344,6 +411,12 @@ def _pgid_has_borrow_member(pgid: int, borrow_id: str) -> bool:
             fields = stat_txt[rparen + 2 :].split()
             if len(fields) < 3 or int(fields[2]) != pgid:
                 continue
+            try:
+                cg_txt = (entry / "cgroup").read_text(encoding="utf-8", errors="replace")
+                if _is_slurm_cgroup_text(cg_txt):
+                    continue
+            except OSError:
+                pass
             env_raw = (entry / "environ").read_bytes()
             if marker in env_raw.split(b"\x00"):
                 return True
@@ -1161,11 +1234,13 @@ class PreemptStateDB:
 
 def control_request(socket_path: str | Path, payload: Mapping[str, Any], *, timeout_s: float = 30.0) -> dict[str, Any]:
     """Send one JSON-line request to `rexp-preemptd`'s `control.sock` and decode the JSON reply."""
+    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
     if not hasattr(socket, "AF_UNIX"):
         raise RuntimeError("Unix domain sockets are unavailable on this platform")
     sock_str = str(socket_path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(timeout_s)
+        sock.settimeout(float(timeout_s))
         sock.connect(sock_str)
         raw = (json.dumps(dict(payload), ensure_ascii=False) + "\n").encode("utf-8")
         sock.sendall(raw)
@@ -1478,6 +1553,14 @@ class PreemptDaemon:
             except FileNotFoundError:
                 pass
 
+        pid_path = ctrl_path.parent / "rexp-preemptd.pid"
+        try:
+            tmp_pid = ctrl_path.parent / f".rexp-preemptd.pid.{os.getpid()}.tmp"
+            tmp_pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            os.replace(str(tmp_pid), str(pid_path))
+        except OSError:
+            pass
+
         self._gate_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._gate_sock.bind(str(gate_path))
         os.chmod(str(gate_path), 0o666)
@@ -1501,6 +1584,12 @@ class PreemptDaemon:
     def stop(self) -> None:
         self._stop_event.set()
         self._running = False
+        # Unlink control.sock immediately at the start of stop() so new clients never hit a
+        # stale ECONNREFUSED window while shutdown reclaim is running.
+        try:
+            self.config.control_socket_path.unlink()
+        except OSError:
+            pass
         for sock in (self._gate_sock, self._ctrl_sock):
             if sock is not None:
                 try:
@@ -1509,13 +1598,25 @@ class PreemptDaemon:
                     pass
         self._gate_sock = None
         self._ctrl_sock = None
+        # Join poll thread cleanly (no premature truncation!) BEFORE taking the shutdown reclaim
+        # snapshot so an in-flight lend/checkpoint finishes before stop() reclaims GPUs and closes DB.
+        poll_threads: list[threading.Thread] = []
+        other_threads: list[threading.Thread] = []
         for t in self._threads:
+            if t.name == "rexp-preempt-poll":
+                poll_threads.append(t)
+            else:
+                other_threads.append(t)
+        for t in other_threads:
             if t.is_alive():
-                t.join(timeout=3.0)
+                t.join(timeout=5.0)
+        for t in poll_threads:
+            if t.is_alive() and t is not threading.current_thread():
+                t.join()
         self._threads = []
-        # Symmetrically reclaim all BORROWED_FROM_OWNER / checkpointed owner GPUs so borrowers
-        # are terminated (respecting #53 suspend-before-kill) and live Slurm owners are restored
-        # (shm reset to REXP_STATE_ACTIVE, checkpointed=0) BEFORE removing sockets.
+        # Symmetrically reclaim all BORROWED_FROM_OWNER / checkpointed owner GPUs in parallel
+        # so borrowers are terminated (respecting #53 suspend-before-kill) and live Slurm owners
+        # are restored (shm reset to REXP_STATE_ACTIVE, checkpointed=0) within TimeoutStopSec.
         with self._lock:
             owner_reclaim_gpus = sorted(
                 {
@@ -1529,7 +1630,8 @@ class PreemptDaemon:
                     if owner.lent or owner.checkpointed
                 }
             )
-        for g_idx in owner_reclaim_gpus:
+
+        def _reclaim_one_owner_gpu(g_idx: int) -> None:
             try:
                 self.reclaim_gpu(
                     g_idx,
@@ -1539,6 +1641,16 @@ class PreemptDaemon:
                 )
             except Exception:
                 _LOG.exception("Failed to reclaim lent/checkpointed owner on GPU %d during stop()", g_idx)
+
+        if len(owner_reclaim_gpus) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(owner_reclaim_gpus)) as pool:
+                futs = [pool.submit(_reclaim_one_owner_gpu, g_idx) for g_idx in owner_reclaim_gpus]
+                for fut in futs:
+                    fut.result()
+        else:
+            for g_idx in owner_reclaim_gpus:
+                _reclaim_one_owner_gpu(g_idx)
+
         # Cleanly terminate active BORROWED_FROM_FREE borrowers (respecting #53 suspend-before-kill)
         # so stopping rexp-preemptd NEVER leaves orphaned borrowers colliding with future Slurm jobs.
         with self._lock:
@@ -1547,9 +1659,10 @@ class PreemptDaemon:
                 for g_idx, sm in self._machines.items()
                 if sm.state == GpuPreemptState.BORROWED_FROM_FREE and g_idx in self._active_borrow_by_gpu
             ]
-        for g_idx, bid in free_borrowed:
+
+        def _cleanup_one_free_gpu(g_idx: int, bid: str | None) -> None:
             if not bid:
-                continue
+                return
             try:
                 with self._get_gpu_lock(g_idx):
                     with self._lock:
@@ -1562,7 +1675,7 @@ class PreemptDaemon:
                             and job is not None
                         )
                     if not still_free or job is None:
-                        continue
+                        return
                     self._terminate_borrower_locked(job, suspend_before_kill=True, gpu_index=g_idx)
                     now = _now_ms()
                     with self._lock:
@@ -1585,6 +1698,16 @@ class PreemptDaemon:
                             sm.state = GpuPreemptState.IDLE_FREE
             except Exception:
                 _LOG.exception("Failed to clean up BORROWED_FROM_FREE borrower %s on GPU %d during stop()", bid, g_idx)
+
+        if len(free_borrowed) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(free_borrowed)) as pool:
+                futs = [pool.submit(_cleanup_one_free_gpu, g_idx, bid) for g_idx, bid in free_borrowed]
+                for fut in futs:
+                    fut.result()
+        else:
+            for g_idx, bid in free_borrowed:
+                _cleanup_one_free_gpu(g_idx, bid)
+
         for fh in list(self._log_handles.values()):
             try:
                 fh.close()
@@ -1597,6 +1720,11 @@ class PreemptDaemon:
             except OSError:
                 pass
         self.db.close()
+        pid_path = self.config.control_socket_path.parent / "rexp-preemptd.pid"
+        try:
+            pid_path.unlink()
+        except OSError:
+            pass
 
     def serve_forever(self) -> None:
         self.start()
@@ -1637,7 +1765,14 @@ class PreemptDaemon:
                 conn, _ = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._stop_event.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    _LOG.warning("Transient accept() error on gate.sock (errno=%s): %s; retrying", exc.errno, exc)
+                    self._stop_event.wait(0.05)
+                    continue
+                _LOG.error("Fatal accept() error on gate.sock (errno=%s): %s", exc.errno, exc)
                 break
             if not self._gate_sem.acquire(blocking=False):
                 try:
@@ -1815,7 +1950,14 @@ class PreemptDaemon:
                 conn, _ = sock.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._stop_event.is_set():
+                    break
+                if exc.errno in _TRANSIENT_ACCEPT_ERRNOS:
+                    _LOG.warning("Transient accept() error on control.sock (errno=%s): %s; retrying", exc.errno, exc)
+                    self._stop_event.wait(0.05)
+                    continue
+                _LOG.error("Fatal accept() error on control.sock (errno=%s): %s", exc.errno, exc)
                 break
             threading.Thread(
                 target=self._handle_control_connection,
@@ -2517,33 +2659,54 @@ class PreemptDaemon:
     # ------------------------------------------------------------------
 
     def _resolve_borrow_posix_account(self, job_user: str, *, effective_uid: int | None = None) -> Any:
-        """Resolve a valid non-root POSIX account when daemon runs as root (fail-closed)."""
+        """Resolve a valid non-system POSIX account (1000 <= uid <= 4294967294, excluding 65534) fail-closed."""
+        cand = str(job_user or "").strip()
+        if not self.config.allow_root_borrow and cand and cand.lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+            raise PermissionError(
+                f"Refused to execute borrow job as privileged/system user {cand!r}"
+            )
         euid = effective_uid if effective_uid is not None else (os.geteuid() if hasattr(os, "geteuid") else None)
         if euid != 0 or self.config.allow_root_borrow:
             return None
         import pwd
 
         pw = None
-        cand = str(job_user or "").strip()
         if cand:
             try:
                 entry = pwd.getpwnam(cand)
-                if int(entry.pw_uid) != 0:
-                    pw = entry
             except KeyError:
-                pw = None
+                entry = None
+            if entry is not None:
+                entry_uid = int(entry.pw_uid)
+                if not _is_allowed_borrow_uid(entry_uid) or str(entry.pw_name or "").lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+                    raise PermissionError(
+                        f"Refused to execute borrow job as system/invalid UID {entry_uid} ({entry.pw_name}); "
+                        f"uid must be in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}] (excluding 65534)"
+                    )
+                pw = entry
         if pw is None:
             fallback = str(self.config.default_borrow_user or "").strip()
             if fallback:
+                if fallback.lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+                    raise PermissionError(
+                        f"Refused to execute borrow job as privileged/system default_borrow_user {fallback!r}"
+                    )
                 try:
                     entry = pwd.getpwnam(fallback)
-                    if int(entry.pw_uid) != 0:
-                        pw = entry
                 except KeyError:
-                    pw = None
-        if pw is None or int(pw.pw_uid) == 0:
+                    entry = None
+                if entry is not None:
+                    entry_uid = int(entry.pw_uid)
+                    if not _is_allowed_borrow_uid(entry_uid) or str(entry.pw_name or "").lower() in FORBIDDEN_SYSTEM_SERVER_USERNAMES:
+                        raise PermissionError(
+                            f"Refused to execute borrow job as system/invalid UID {entry_uid} ({entry.pw_name}); "
+                            f"uid must be in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}] (excluding 65534)"
+                        )
+                    pw = entry
+        if pw is None or not _is_allowed_borrow_uid(int(pw.pw_uid)):
             raise PermissionError(
-                "Refused to execute borrow job as root; configure a valid non-root POSIX user"
+                f"Refused to execute borrow job without a valid non-system POSIX user "
+                f"(uid in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}], excluding 65534)"
             )
         return pw
 
@@ -3286,8 +3449,21 @@ class PreemptDaemon:
         )
 
         # Snapshot ALL managed borrower PIDs BEFORE issuing any kill so children that called
-        # setsid()/setpgid() (separate PGID from job.pgid) are also cleanly terminated.
-        managed_pids: set[int] = set(_collect_borrow_env_pids(job.borrow_id))
+        # setsid()/setpgid() (separate PGID from job.pgid) are also cleanly terminated,
+        # while filtering out foreign UIDs and Slurm job cgroups (P1-18).
+        expected_uid: int | None = None
+        if root_verified and job.pid:
+            expected_uid = _read_proc_uid(int(job.pid))
+        if expected_uid is None and job.user and sys.platform == "linux":
+            try:
+                import pwd
+
+                expected_uid = int(pwd.getpwnam(job.user).pw_uid)
+            except (KeyError, ImportError):
+                expected_uid = None
+        if expected_uid is None and hasattr(os, "geteuid") and os.geteuid() != 0:
+            expected_uid = int(os.geteuid())
+        managed_pids: set[int] = set(_collect_borrow_env_pids(job.borrow_id, expected_uid=expected_uid))
         if root_verified or pgid_verified:
             managed_pids.update(
                 _collect_process_tree_pids(
@@ -3425,6 +3601,8 @@ class PreemptDaemon:
             return False
 
     def _maybe_dispatch_for_free_gpu_locked(self, gpu_index: int) -> bool:
+        if self._stop_event.is_set():
+            return False
         if not self._platform_check["eligible"] or not self._has_probed:
             return False
         with self._lock:
@@ -3438,6 +3616,8 @@ class PreemptDaemon:
         # Refresh live nvidia-smi processes before checking GPU occupancy so a just-frozen or
         # just-cancelled borrower PID never blocks immediate epilog resume / next dispatch!
         self._refresh_probe_now()
+        if self._stop_event.is_set():
+            return False
         with self._lock:
             sm = self._ensure_gpu_slot_locked(gpu_index)
             if sm.state != GpuPreemptState.IDLE_FREE:
@@ -3454,7 +3634,7 @@ class PreemptDaemon:
 
         with self._lock:
             sm = self._ensure_gpu_slot_locked(gpu_index)
-            if sm.state != GpuPreemptState.IDLE_FREE or gpu_index in self._owners:
+            if self._stop_event.is_set() or sm.state != GpuPreemptState.IDLE_FREE or gpu_index in self._owners:
                 if self._active_borrow_by_gpu.get(gpu_index) == job.borrow_id:
                     self._active_borrow_by_gpu.pop(gpu_index, None)
                 if not was_frozen:
@@ -3581,11 +3761,15 @@ class PreemptDaemon:
         return gpu_used
 
     def _try_lend_owner_gpu_locked(self, gpu_index: int, owner: OwnerRecord) -> bool:
+        if self._stop_event.is_set():
+            return False
         if not self._platform_check["eligible"]:
             return False
         # Always refresh live nvidia-smi processes before lending so previously frozen borrowers
         # from an earlier reclaim cycle do not leave stale PIDs in `_live_procs`!
         self._refresh_probe_now()
+        if self._stop_event.is_set():
+            return False
         with self._lock:
             sm = self._ensure_gpu_slot_locked(gpu_index)
             if sm.state != GpuPreemptState.OWNER_ACTIVE or owner.lent:
@@ -3751,6 +3935,10 @@ class PreemptDaemon:
             sm = self._ensure_gpu_slot_locked(gpu_index)
             sm.transition(GpuPreemptState.BORROWED_FROM_OWNER, reason=f"owner_idle_lent:{owner.job_id}")
 
+        if self._stop_event.is_set():
+            self.reclaim_gpu(gpu_index, reason="daemon_shutdown", trigger="daemon_shutdown")
+            return False
+
         job, was_frozen = self._claim_next_borrower_for_gpu(gpu_index)
         if job is None:
             # Nobody waiting anymore — restore owner immediately
@@ -3793,6 +3981,8 @@ class PreemptDaemon:
 
     def poll_once(self) -> None:
         """Execute one deterministic poll/reap/idle-check/dispatch pass."""
+        if self._stop_event.is_set():
+            return
         gpus, procs, probe_ok = self.gpu_probe.probe()
         procs_by_gpu: dict[int, list[dict[str, Any]]] = {}
         if probe_ok:
@@ -3828,8 +4018,12 @@ class PreemptDaemon:
         now_mono = time.monotonic()
 
         for g_idx in gpu_indices:
+            if self._stop_event.is_set():
+                break
             try:
                 with self._get_gpu_lock(g_idx):
+                    if self._stop_event.is_set():
+                        break
                     with self._lock:
                         sm = self._ensure_gpu_slot_locked(g_idx)
                         active_bid = self._active_borrow_by_gpu.get(g_idx)
@@ -3975,7 +4169,7 @@ class PreemptDaemon:
                             self._try_lend_owner_gpu_locked(g_idx, owner)
 
                     # 4. Dispatch waiting borrowers on IDLE_FREE GPUs (State A)
-                    if sm.state == GpuPreemptState.IDLE_FREE:
+                    if not self._stop_event.is_set() and sm.state == GpuPreemptState.IDLE_FREE:
                         self._maybe_dispatch_for_free_gpu_locked(g_idx)
             except Exception:
                 _LOG.exception("Preempt poll_once failed for GPU %d; continuing with remaining GPUs", g_idx)

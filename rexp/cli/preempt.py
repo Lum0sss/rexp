@@ -1,7 +1,9 @@
 """CLI subcommands for `rexp preempt` (node daemon, Slurm hooks, borrow jobs, gate build)."""
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -12,6 +14,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from rexp.core.process import is_process_alive
 from rexp.preempt.daemon import PreemptDaemon, control_request
 from rexp.preempt.gate_build import DEFAULT_GATE_LIB_PATH, compile_gate_library
 from rexp.preempt.models import PreemptConfig
@@ -42,11 +45,63 @@ def _emit_json_error(code: str, error: str) -> None:
     typer.echo(json.dumps({"ok": False, "code": str(code), "error": str(error)}, ensure_ascii=False))
 
 
-def _classify_control_error(exc: BaseException) -> str:
-    """Classify a control-socket exception into TIMEOUT_ERROR (live daemon busy) vs TRANSPORT_ERROR (dead/unreachable)."""
+def _validate_timeout(timeout_s: float, *, json_output: bool = False) -> float:
+    """Validate that a CLI `--timeout` value is strictly positive and finite (exit 2 on violation)."""
+    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        msg = f"Invalid --timeout value: must be > 0, got {timeout_s!r}"
+        if json_output:
+            _emit_json_error("INVALID_ARGS", msg)
+        else:
+            typer.echo(msg, err=True)
+        raise typer.Exit(code=2)
+    return float(timeout_s)
+
+
+def _is_daemon_pid_confirmed_dead(socket_path: str | Path | None) -> bool:
+    """Return True ONLY when the daemon PID recorded alongside `socket_path` is confirmed no longer alive."""
+    if not socket_path:
+        return False
+    pid_file = Path(socket_path).parent / "rexp-preemptd.pid"
+    if not pid_file.is_file():
+        return False
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+        pid = int(raw)
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    return not is_process_alive(pid)
+
+
+def _classify_control_error(
+    exc: BaseException,
+    *,
+    socket_path: str | Path | None = None,
+    daemon_alive: bool | None = None,
+) -> str:
+    """Classify a control-socket exception into TIMEOUT_ERROR (live/uncertain daemon) vs TRANSPORT_ERROR (confirmed dead).
+
+    ONLY `FileNotFoundError` (`ENOENT`) or `ConnectionRefusedError` (`ECONNREFUSED`) when the daemon PID
+    is confirmed dead are classified as `TRANSPORT_ERROR`. Timeouts, `BlockingIOError` (`EAGAIN`), and
+    `ConnectionRefusedError` while the daemon is alive (or unconfirmed) return `TIMEOUT_ERROR` (fail-closed).
+    """
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return "TIMEOUT_ERROR"
-    return "TRANSPORT_ERROR"
+    if isinstance(exc, BlockingIOError):
+        return "TIMEOUT_ERROR"
+    err_no = getattr(exc, "errno", None)
+    if err_no in (errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+        return "TIMEOUT_ERROR"
+    if isinstance(exc, FileNotFoundError) or err_no == errno.ENOENT:
+        return "TRANSPORT_ERROR"
+    if isinstance(exc, ConnectionRefusedError) or err_no == errno.ECONNREFUSED:
+        if daemon_alive is False:
+            return "TRANSPORT_ERROR"
+        if daemon_alive is True:
+            return "TIMEOUT_ERROR"
+        return "TRANSPORT_ERROR" if _is_daemon_pid_confirmed_dead(socket_path) else "TIMEOUT_ERROR"
+    return "TIMEOUT_ERROR"
 
 
 def _call_daemon(
@@ -56,11 +111,13 @@ def _call_daemon(
     timeout_s: float = 30.0,
     json_output: bool = False,
 ) -> dict:
+    if isinstance(timeout_s, bool) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
     sock = _resolve_socket(socket_path)
     try:
         resp = control_request(sock, payload, timeout_s=timeout_s)
     except (TimeoutError, socket.timeout) as exc:
-        code = _classify_control_error(exc)
+        code = _classify_control_error(exc, socket_path=sock)
         msg = f"Timed out waiting for rexp-preemptd at {sock} after {timeout_s}s: {exc}"
         if json_output:
             _emit_json_error(code, msg)
@@ -68,7 +125,7 @@ def _call_daemon(
             typer.echo(msg, err=True)
         raise typer.Exit(code=1) from exc
     except OSError as exc:
-        code = _classify_control_error(exc)
+        code = _classify_control_error(exc, socket_path=sock)
         msg = f"Failed to contact rexp-preemptd at {sock}: {exc}"
         if json_output:
             _emit_json_error(code, msg)
@@ -76,7 +133,7 @@ def _call_daemon(
             typer.echo(msg, err=True)
         raise typer.Exit(code=1) from exc
     except Exception as exc:
-        code = _classify_control_error(exc)
+        code = _classify_control_error(exc, socket_path=sock)
         msg = f"Failed to contact rexp-preemptd at {sock}: {exc}"
         if json_output:
             _emit_json_error(code, msg)
@@ -185,10 +242,11 @@ def cmd_reclaim(
     json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Synchronously reclaim a borrowed GPU (freeze/evict borrower & restore owner if lent)."""
+    valid_timeout = _validate_timeout(timeout, json_output=json_output)
     resp = _call_daemon(
         socket_path,
         {"action": "RECLAIM", "gpu_index": gpu, "reason": reason, "trigger": trigger},
-        timeout_s=timeout,
+        timeout_s=valid_timeout,
         json_output=json_output,
     )
     data = resp.get("data") or {}
@@ -223,6 +281,7 @@ def cmd_release(
     json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Release an owner registration on a GPU (called by Slurm Epilog or Hub)."""
+    valid_timeout = _validate_timeout(timeout, json_output=json_output)
     if trigger is not None:
         eff_trigger = trigger
     elif os.environ.get("SLURM_JOB_GPUS") and job_id and os.environ.get("SLURM_JOB_ID") == job_id:
@@ -232,7 +291,7 @@ def cmd_release(
     resp = _call_daemon(
         socket_path,
         {"action": "RELEASE", "gpu_index": gpu, "job_id": job_id, "trigger": eff_trigger},
-        timeout_s=timeout,
+        timeout_s=valid_timeout,
         json_output=json_output,
     )
     data = resp.get("data") or {}
@@ -269,6 +328,7 @@ def cmd_register_owner(
     json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
     """Register a Slurm owner job and create its read-only gate shm file (or reserve multi-GPU allocations)."""
+    valid_timeout = _validate_timeout(timeout, json_output=json_output)
     eff_uid = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
     resp = _call_daemon(
         socket_path,
@@ -282,7 +342,7 @@ def cmd_register_owner(
             "nnodes": nnodes,
             "reserved_only": reserved_only,
         },
-        timeout_s=timeout,
+        timeout_s=valid_timeout,
         json_output=json_output,
     )
     data = resp.get("data") or {}

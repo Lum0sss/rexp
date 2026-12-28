@@ -71,6 +71,7 @@ from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_
 from rexp.hub.plugins.modules.ai_mcp import (
     JSONRPC_PARSE_ERROR,
     MCP_SERVER_NAME,
+    _reject_non_finite_float,
     execute_mcp_tool,
     get_mcp_tool_annotations_dict,
     get_mcp_tool_description,
@@ -312,9 +313,9 @@ def build_kernel_fastmcp(
                 "workdir": workdir,
                 "signal_before_end": signal_before_end,
                 "extra_env": extra_env,
-                "stageId": stage_id,
-                "stageTargetDir": stage_target_dir,
-                "inlineFiles": inline_files,
+                "stage_id": stage_id,
+                "stage_target_dir": stage_target_dir,
+                "inline_files": inline_files,
             },
         )
 
@@ -1030,7 +1031,11 @@ def create_hub_asgi_app(
                         await resp(scope, receive, send)
                         return
                     try:
-                        json.loads(buffered_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                        json.loads(
+                            buffered_body.decode("utf-8"),
+                            parse_constant=_reject_json_constant,
+                            parse_float=_reject_non_finite_float,
+                        )
                     except (UnicodeDecodeError, ValueError) as exc:
                         resp = _json_resp(
                             400,
@@ -1313,7 +1318,11 @@ def create_hub_asgi_app(
                         "Unsupported Media Type: expected application/json",
                         code="UNSUPPORTED_MEDIA_TYPE",
                     )
-                parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                parsed = json.loads(
+                    raw_body.decode("utf-8"),
+                    parse_constant=_reject_json_constant,
+                    parse_float=_reject_non_finite_float,
+                )
                 if not isinstance(parsed, dict):
                     raise ValueError("Request body must be a JSON object")
                 return parsed
@@ -1339,8 +1348,6 @@ def create_hub_asgi_app(
                         cand_tok = auth_hdr_raw[7:].strip()
                         if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
                             raw_stage_tok = cand_tok
-                    if raw_stage_tok is None and query.get("token"):
-                        raw_stage_tok = str(query.get("token") or "").strip() or None
 
                     dl_auth_ctx: AuthContext | None = None
                     token_valid = False
@@ -1734,4 +1741,5 @@ def serve_hub_asgi(
         ssl_keyfile=key,
         log_level=log_level,
         access_log=False,
+        proxy_headers=False,
     )

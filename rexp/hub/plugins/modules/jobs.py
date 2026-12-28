@@ -12,6 +12,7 @@ try:
 except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 import re
+import secrets
 import shutil
 import socket
 import tempfile
@@ -24,6 +25,7 @@ from rexp.hub.job_staging import (
     DEFAULT_STAGE_TTL_S,
     JobStageError,
     JobStageStore,
+    StageDownloadServer,
     build_staged_job_command,
     validate_stage_id,
 )
@@ -294,8 +296,21 @@ def _allowed_log_roots(ctx: Any, sched: Any) -> list[str]:
     return build_allowed_log_roots(log_dir=str(log_dir), extra_log_roots=extra)
 
 
+_SHARED_TEMP_LOG_ROOTS = frozenset({"/", "/tmp", "/var/tmp", "/private/tmp"})
+
+
+def _is_shared_temp_root(norm_path: str | None) -> bool:
+    if not norm_path:
+        return True
+    return norm_path.lower() in _SHARED_TEMP_LOG_ROOTS
+
+
 def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Return `(protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots)` for Hub log isolation."""
+    """Return `(protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots)` for Hub log isolation.
+
+    Dynamically discovers runtime `stageDir`, `telemetry.db`, and Colab workdir (P1-10) so custom
+    locations under `/tmp` or `/scratch` are always protected against confused-deputy log read/write.
+    """
     log_dir = getattr(sched, "log_dir", None) or resolve_default_slurm_log_dir()
     explicit_admin_roots: list[str] = []
     if log_dir:
@@ -305,6 +320,22 @@ def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str],
     hub_dir: str | Path | None = None
     extra_hub_dirs: list[str | Path] = []
     extra_protected_files: list[str | Path] = []
+    explicit_stage_dirs: list[Path] = []
+
+    def _add_db_path(raw_db: Any) -> None:
+        nonlocal hub_dir
+        if not raw_db or str(raw_db) == ":memory:":
+            return
+        db_p = Path(str(raw_db)).expanduser()
+        extra_protected_files.append(db_p)
+        extra_protected_files.append(Path(f"{db_p}-wal"))
+        extra_protected_files.append(Path(f"{db_p}-shm"))
+        parent_norm = _normalize_dir_for_compare(db_p.parent)
+        if not _is_shared_temp_root(parent_norm):
+            extra_hub_dirs.append(db_p.parent)
+            if hub_dir is None:
+                hub_dir = db_p.parent
+
     get_hub_store = getattr(ctx, "get_hub_store", None)
     if callable(get_hub_store):
         try:
@@ -314,18 +345,69 @@ def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str],
         if hs is not None:
             raw_hd = getattr(hs, "hub_dir", None)
             if raw_hd:
-                hub_dir = raw_hd
-                extra_hub_dirs.append(raw_hd)
-            raw_db = getattr(hs, "db_path", None)
-            if raw_db and str(raw_db) != ":memory:":
-                db_p = Path(str(raw_db))
-                extra_protected_files.append(db_p)
-                extra_hub_dirs.append(db_p.parent)
-                if hub_dir is None:
-                    hub_dir = db_p.parent
+                hd_norm = _normalize_dir_for_compare(raw_hd)
+                if not _is_shared_temp_root(hd_norm):
+                    hub_dir = raw_hd
+                    extra_hub_dirs.append(raw_hd)
+            _add_db_path(getattr(hs, "db_path", None))
+
+    # P1-10: Protect runtime TelemetryStore SQLite database path (`telemetry.db`)
+    host, registry = _extract_host_and_registry(ctx)
+    tel_store = getattr(ctx, "store", None) or (getattr(host, "store", None) if host is not None else None)
+    if tel_store is not None:
+        _add_db_path(getattr(tel_store, "sqlite_path", None))
+
+    # P1-10: Protect runtime `stageDir` (configured via jobs module OR active cached JobStageStore)
+    jobs_cfg = _jobs_module_config(ctx)
+    raw_stage_dir = str(jobs_cfg.get("stageDir") or jobs_cfg.get("stage_dir") or "").strip()
+    if raw_stage_dir:
+        explicit_stage_dirs.append(Path(raw_stage_dir).expanduser())
+    if host is not None:
+        with _STAGE_STORES_LOCK:
+            cached_st = _STAGE_STORES_BY_HOST.get(host)
+        if cached_st is not None:
+            cached_store = cached_st[1]
+            explicit_stage_dirs.append(cached_store.stage_dir)
+            _add_db_path(cached_store.db_path)
+            extra_protected_files.append(cached_store.stage_dir / ".stage_hmac_key")
+
+    for sd_path in explicit_stage_dirs:
+        sd_norm = _normalize_dir_for_compare(sd_path)
+        if not _is_shared_temp_root(sd_norm):
+            extra_hub_dirs.append(sd_path)
+        extra_protected_files.append(sd_path / ".stage_hmac_key")
+        extra_protected_files.append(sd_path / "stages.db")
+        extra_protected_files.append(sd_path / "stages.db-wal")
+        extra_protected_files.append(sd_path / "stages.db-shm")
+
+    # P1-10: Protect runtime Colab workdir (holds temporary scripts & session artifacts)
+    colab_work_dirs: list[str | Path] = []
+    if host is not None and isinstance(getattr(host, "modules", None), Mapping):
+        colab_entry = host.modules.get("colab")
+        colab_plugin = colab_entry.get("plugin") if isinstance(colab_entry, Mapping) else None
+        if colab_plugin is not None:
+            raw_exp_wd = getattr(colab_plugin, "_explicit_work_dir", None)
+            if raw_exp_wd:
+                colab_work_dirs.append(raw_exp_wd)
+            runner = getattr(colab_plugin, "_runner", None)
+            raw_run_wd = getattr(runner, "_work_dir", None) if runner is not None else None
+            if raw_run_wd:
+                colab_work_dirs.append(raw_run_wd)
+    if registry is not None and hasattr(registry, "get_plugin_config"):
+        try:
+            colab_cfg = registry.get_plugin_config("modules", "colab") or {}
+            if isinstance(colab_cfg, Mapping):
+                cfg_cwd = str(colab_cfg.get("workDir") or colab_cfg.get("work_dir") or "").strip()
+                if cfg_cwd:
+                    colab_work_dirs.append(Path(cfg_cwd).expanduser())
+        except Exception:
+            pass
+    for cwd_item in colab_work_dirs:
+        cwd_norm = _normalize_dir_for_compare(cwd_item)
+        if not _is_shared_temp_root(cwd_norm):
+            extra_hub_dirs.append(cwd_item)
 
     config_path: str | Path | None = None
-    registry = getattr(ctx, "registry", None)
     if registry is not None:
         raw_cp = getattr(registry, "config_path", None)
         if raw_cp:
@@ -352,7 +434,7 @@ def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str],
         *((Path(str(d)) / "job-stages") for d in extra_hub_dirs),
     ):
         norm = _normalize_dir_for_compare(cand)
-        if norm and norm != "/" and norm not in hub_state_dirs:
+        if norm and not _is_shared_temp_root(norm) and norm not in hub_state_dirs:
             hub_state_dirs.append(norm)
     protected_files: list[str] = []
     for pf_cand in (config_path, *extra_protected_files):
@@ -361,7 +443,23 @@ def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str],
             if norm_cp and norm_cp not in protected_files:
                 protected_files.append(norm_cp)
     for sd in list(hub_state_dirs):
-        for fname in ("plugins.yaml", "hub.db", "config.json", "stages.db", ".stage_hmac_key"):
+        for fname in (
+            "plugins.yaml",
+            "hub.db",
+            "hub.db-wal",
+            "hub.db-shm",
+            "telemetry.db",
+            "telemetry.db-wal",
+            "telemetry.db-shm",
+            "cloud_slurm.db",
+            "cloud_slurm.db-wal",
+            "cloud_slurm.db-shm",
+            "config.json",
+            "stages.db",
+            "stages.db-wal",
+            "stages.db-shm",
+            ".stage_hmac_key",
+        ):
             fnorm = _normalize_dir_for_compare(f"{sd.rstrip('/')}/{fname}")
             if fnorm and fnorm not in protected_files:
                 protected_files.append(fnorm)
@@ -391,6 +489,10 @@ def _is_hub_sensitive_log_path(
 STAGE_DOWNLOAD_TOKEN_RE = re.compile(r"^[0-9a-f]{64}\.[0-9]+\.[0-9a-f]{64}$")
 _STAGE_STORES_LOCK = threading.RLock()
 _STAGE_STORES_BY_HOST: "weakref.WeakKeyDictionary[Any, tuple[tuple[str, int, int], JobStageStore, Path | None]]" = (
+    weakref.WeakKeyDictionary()
+)
+_STAGE_SERVERS_LOCK = threading.RLock()
+_STAGE_SERVERS_BY_HOST: "weakref.WeakKeyDictionary[Any, tuple[tuple[str, int], StageDownloadServer]]" = (
     weakref.WeakKeyDictionary()
 )
 
@@ -535,6 +637,125 @@ def close_stage_store_for_host(host: Any) -> None:
             shutil.rmtree(owned_tmp, ignore_errors=True)
 
 
+def get_stage_download_server(ctx_or_kernel: Any) -> StageDownloadServer | None:
+    """Return the active dedicated `StageDownloadServer` for the Hub host, or `None`."""
+    host, _ = _extract_host_and_registry(ctx_or_kernel)
+    if host is None:
+        return None
+    with _STAGE_SERVERS_LOCK:
+        cached = _STAGE_SERVERS_BY_HOST.get(host)
+    return cached[1] if cached is not None else None
+
+
+def ensure_stage_download_server(
+    ctx_or_kernel: Any,
+    *,
+    force: bool = False,
+) -> StageDownloadServer | None:
+    """Start (or return) the dedicated stage-only download listener when configured or cloud Slurm needs it (P0-1)."""
+    host, registry = _extract_host_and_registry(ctx_or_kernel)
+    if host is None:
+        return None
+    if hasattr(host, "is_module_enabled"):
+        try:
+            if not host.is_module_enabled("jobs"):
+                close_stage_download_server_for_host(host)
+                return None
+        except Exception:
+            pass
+
+    jobs_cfg = _jobs_module_config(ctx_or_kernel)
+    listen_host = str(jobs_cfg.get("stageListenHost") or jobs_cfg.get("stage_listen_host") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        listen_port = parse_strict_int(
+            jobs_cfg.get("stageListenPort", jobs_cfg.get("stage_listen_port")),
+            "stageListenPort",
+            default=0,
+        )
+    except ValueError:
+        listen_port = 0
+    if listen_port < 0 or listen_port > 65535:
+        listen_port = 0
+
+    cloud_needs_listener = False
+    if registry is not None and hasattr(registry, "get_plugin_config"):
+        try:
+            raw_cc = registry.get_plugin_config("modules", "cloud") or {}
+            sc_cfg = raw_cc.get("slurmCloud") if isinstance(raw_cc, Mapping) and isinstance(raw_cc.get("slurmCloud"), Mapping) else {}
+            if bool(sc_cfg.get("enabled", False)):
+                fwd_port = parse_strict_int(sc_cfg.get("hubStageForwardPort"), "hubStageForwardPort", default=0)
+                if fwd_port > 0:
+                    cloud_needs_listener = True
+        except Exception:
+            pass
+
+    should_run = bool(force or listen_port > 0 or cloud_needs_listener)
+    cfg_key = (listen_host, listen_port)
+
+    with _STAGE_SERVERS_LOCK:
+        cached = _STAGE_SERVERS_BY_HOST.get(host)
+        if not should_run:
+            return cached[1] if cached is not None else None
+        if cached is not None:
+            cached_key, cached_srv = cached
+            if cached_key == cfg_key and not getattr(cached_srv, "_stopped", False):
+                return cached_srv
+            _STAGE_SERVERS_BY_HOST.pop(host, None)
+            try:
+                cached_srv.stop()
+            except Exception:
+                pass
+
+        host_ref = weakref.ref(host)
+
+        def _store_getter() -> JobStageStore:
+            h = host_ref()
+            if h is None:
+                raise RuntimeError("Hub host has been garbage-collected")
+            return get_stage_store(h)
+
+        def _is_enabled() -> bool:
+            h = host_ref()
+            if h is None:
+                return False
+            if hasattr(h, "is_module_enabled"):
+                return bool(h.is_module_enabled("jobs"))
+            return True
+
+        srv = StageDownloadServer(
+            _store_getter,
+            host=listen_host,
+            port=listen_port,
+            is_enabled=_is_enabled,
+        )
+        srv.start()
+        _STAGE_SERVERS_BY_HOST[host] = (cfg_key, srv)
+        host.stage_download_host = srv.host  # type: ignore[attr-defined]
+        host.stage_download_port = srv.port  # type: ignore[attr-defined]
+        host.stage_download_server = srv  # type: ignore[attr-defined]
+        return srv
+
+
+def close_stage_download_server_for_host(host: Any) -> None:
+    """Stop and clean up any dedicated `StageDownloadServer` bound to `host`."""
+    if host is None:
+        return
+    with _STAGE_SERVERS_LOCK:
+        cached = _STAGE_SERVERS_BY_HOST.pop(host, None)
+    if cached is not None:
+        _, srv = cached
+        try:
+            srv.stop()
+        except Exception:
+            pass
+    for attr in ("stage_download_host", "stage_download_port", "stage_download_server"):
+        if hasattr(host, attr):
+            try:
+                setattr(host, attr, None)
+            except Exception:
+                pass
+
+
 def _translate_stage_error(exc: Exception) -> RouteError:
     if isinstance(exc, RouteError):
         return exc
@@ -546,7 +767,7 @@ def _translate_stage_error(exc: Exception) -> RouteError:
 
 
 def check_stage_head(ctx_or_kernel: Any, stage_id: str, *, auth_user: Any) -> dict[str, Any]:
-    """Verify caller auth, stage existence & ownership, refresh TTL, and return stage metadata."""
+    """Verify caller auth, stage existence & ownership, refresh TTL, and return stage metadata (404 for non-owners)."""
     if auth_user is None:
         raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
     try:
@@ -554,16 +775,16 @@ def check_stage_head(ctx_or_kernel: Any, stage_id: str, *, auth_user: Any) -> di
     except JobStageError as exc:
         raise _translate_stage_error(exc) from exc
     stage_store = get_stage_store(ctx_or_kernel)
-    meta = stage_store.get_stage(clean_id)
+    caller_id, _, is_admin = caller_identity(auth_user)
+    owner_filter = None if is_admin else caller_id
+    if not is_admin and not owner_filter:
+        raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
+    meta = stage_store.get_stage(clean_id, owner=owner_filter)
     if meta is None:
         raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
-    caller_id, _, is_admin = caller_identity(auth_user)
-    owner = str(meta.get("createdBy") or "").strip()
-    if not is_admin and (not owner or owner != caller_id):
-        raise RouteError(403, "Only an admin or the stage owner can access this stage", code="FORBIDDEN")
-    if not stage_store.stage_exists(clean_id):
+    if not stage_store.stage_exists(clean_id, owner=owner_filter):
         raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
-    refreshed = stage_store.get_stage(clean_id)
+    refreshed = stage_store.get_stage(clean_id, owner=owner_filter)
     return refreshed if refreshed is not None else meta
 
 
@@ -574,38 +795,98 @@ def handle_stage_download(
     auth_user: Any = None,
     raw_token: str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Authorize stage download via scoped HMAC token OR authenticated owner/admin, returning `(blob_path, meta)`."""
+    """Authorize stage download via scoped HMAC token OR authenticated owner/admin (404 for non-owners)."""
     try:
         clean_id = validate_stage_id(stage_id)
     except JobStageError as exc:
         raise _translate_stage_error(exc) from exc
     stage_store = get_stage_store(ctx_or_kernel)
 
+    owner_filter: str | None = None
     token_ok = bool(raw_token and stage_store.verify_download_token(raw_token, clean_id))
     if not token_ok:
         if auth_user is None:
             raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
-        meta = stage_store.get_stage(clean_id)
+        caller_id, _, is_admin = caller_identity(auth_user)
+        owner_filter = None if is_admin else caller_id
+        if not is_admin and not owner_filter:
+            raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
+        meta = stage_store.get_stage(clean_id, owner=owner_filter)
         if meta is None:
             raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
-        caller_id, _, is_admin = caller_identity(auth_user)
-        owner = str(meta.get("createdBy") or "").strip()
-        if not is_admin and (not owner or owner != caller_id):
-            raise RouteError(403, "Only an admin or the stage owner can download this stage", code="FORBIDDEN")
 
     blob_path = stage_store.get_stage_blob_path(clean_id)
-    meta = stage_store.get_stage(clean_id)
+    meta = stage_store.get_stage(clean_id, owner=owner_filter)
     if blob_path is None or meta is None:
         raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
     return blob_path, meta
+
+
+def _is_cloud_stage_target(
+    ctx: Any,
+    *,
+    cloud_cfg: Mapping[str, Any],
+    partition: str | None = None,
+    nodelist: Sequence[str] | str | None = None,
+) -> tuple[bool, bool]:
+    """Return `(is_cloud_target, is_local_hub_only)` for target `partition` / `nodelist`."""
+    cloud_part = str(cloud_cfg.get("partition") or "zone-cloud").strip().rstrip("*").lower()
+    req_part = str(partition or "").strip().rstrip("*").lower()
+
+    req_nodes: list[str] = []
+    if isinstance(nodelist, str):
+        req_nodes = [n.strip() for n in nodelist.split(",") if n.strip()]
+    elif isinstance(nodelist, (list, tuple, set)):
+        req_nodes = [str(n).strip() for n in nodelist if str(n).strip()]
+
+    store = getattr(ctx, "store", None)
+
+    def _node_is_cloud(nname: str) -> bool:
+        low = nname.lower()
+        if low.startswith("cloud-"):
+            return True
+        if store is not None:
+            sn = _find_store_node_for_slurm(store, nname)
+            if isinstance(sn, Mapping):
+                if str(sn.get("provider") or "").strip().lower() == "cloud-slurm":
+                    return True
+                if str(sn.get("zone") or "").strip().rstrip("*").lower() == cloud_part:
+                    return True
+                tags = [str(t).strip().lower() for t in (sn.get("tags") or ())]
+                feats = [str(f).strip().lower() for f in (sn.get("features") or ())]
+                if "cloud" in tags or "cloud" in feats or cloud_part in feats:
+                    return True
+        return False
+
+    if req_part and req_part == cloud_part:
+        return True, False
+    if req_nodes and any(_node_is_cloud(n) for n in req_nodes):
+        return True, False
+
+    is_local_only = False
+    if req_nodes:
+        is_local_only = all(
+            _is_local_node_name(n, _find_store_node_for_slurm(store, n) if store is not None else None)
+            for n in req_nodes
+        )
+    return False, is_local_only
 
 
 def _resolve_stage_candidate_urls(
     ctx: Any,
     *,
     req_meta: Mapping[str, Any] | None = None,
+    partition: str | None = None,
+    nodelist: Sequence[str] | str | None = None,
 ) -> list[str]:
-    """Build ordered, deduplicated candidate Hub base URLs reachable from cloud & local compute nodes."""
+    """Build ordered, partition/nodelist-aware candidate Hub base URLs (P1-6).
+
+    - Cloud jobs (`zone-cloud` or cloud nodes): include `http://127.0.0.1:<hubStageForwardPort>` FIRST
+      (routed over SSH tunnel to the dedicated StageDownloadServer), then `stageBaseUrl`.
+    - Non-cloud jobs: put configured `stageBaseUrl` FIRST, NEVER include cloud tunnel port or
+      loopback `127.0.0.1` when `stageBaseUrl` or non-loopback controller address is configured,
+      and NEVER emit an arbitrary hardcoded `127.0.0.1:8765` fallback!
+    """
     host, registry = _extract_host_and_registry(ctx)
     jobs_cfg = _jobs_module_config(ctx)
     req_meta = req_meta or {}
@@ -632,7 +913,6 @@ def _resolve_stage_candidate_urls(
         if clean and clean not in urls:
             urls.append(clean)
 
-    # 1. Cloud reverse SSH tunnel port FIRST (for AutoDL/cloud containers via `127.0.0.1:<fwd_port>`)
     cloud_cfg: Mapping[str, Any] = {}
     if registry is not None and hasattr(registry, "get_plugin_config"):
         try:
@@ -642,44 +922,78 @@ def _resolve_stage_candidate_urls(
         except Exception:
             pass
 
-    fwd_port = 0
-    if host is not None and isinstance(getattr(host, "modules", None), Mapping):
-        cloud_entry = host.modules.get("cloud")
-        cloud_plugin = cloud_entry.get("plugin") if isinstance(cloud_entry, Mapping) else None
-        mgr = getattr(cloud_plugin, "_slurm_manager", None) if cloud_plugin is not None else None
-        if mgr is not None and hasattr(mgr, "effective_hub_stage_forward_port"):
-            try:
-                fwd_port = int(mgr.effective_hub_stage_forward_port() or 0)
-            except Exception:
-                fwd_port = 0
-    if fwd_port <= 0 and cloud_cfg:
-        try:
-            cfg_fwd = parse_strict_int(cloud_cfg.get("hubStageForwardPort"), "hubStageForwardPort", default=0)
-            cfg_loc = parse_strict_int(cloud_cfg.get("hubLocalPort"), "hubLocalPort", default=0)
-            if cfg_fwd > 0 and cfg_loc > 0:
-                fwd_port = cfg_fwd
-        except ValueError:
-            pass
-    if fwd_port > 0:
-        _add(f"{rt_scheme}://127.0.0.1:{fwd_port}")
+    is_cloud_target, is_local_hub_only = _is_cloud_stage_target(
+        ctx,
+        cloud_cfg=cloud_cfg,
+        partition=partition,
+        nodelist=nodelist,
+    )
 
-    # 2. Explicit admin-configured stageBaseUrl
     explicit_base = str(jobs_cfg.get("stageBaseUrl") or jobs_cfg.get("stage_base_url") or "").strip()
-    if explicit_base:
-        for part in re.split(r"[\s,]+", explicit_base):
-            if part.strip():
-                _add(part.strip())
+    explicit_urls = [p.strip() for p in re.split(r"[\s,]+", explicit_base) if p.strip()] if explicit_base else []
 
-    # 3. Bound Hub server loopback / controllerIp URL
+    if is_cloud_target:
+        # Cloud reverse SSH tunnel port FIRST (always HTTP to dedicated StageDownloadServer inside SSH tunnel)
+        fwd_port = 0
+        if host is not None and isinstance(getattr(host, "modules", None), Mapping):
+            cloud_entry = host.modules.get("cloud")
+            cloud_plugin = cloud_entry.get("plugin") if isinstance(cloud_entry, Mapping) else None
+            mgr = getattr(cloud_plugin, "_slurm_manager", None) if cloud_plugin is not None else None
+            if mgr is not None and hasattr(mgr, "effective_hub_stage_forward_port"):
+                try:
+                    fwd_port = int(mgr.effective_hub_stage_forward_port() or 0)
+                except Exception:
+                    fwd_port = 0
+        if fwd_port <= 0 and cloud_cfg:
+            try:
+                cfg_fwd = parse_strict_int(cloud_cfg.get("hubStageForwardPort"), "hubStageForwardPort", default=0)
+                cfg_loc = parse_strict_int(cloud_cfg.get("hubLocalPort"), "hubLocalPort", default=0)
+                stage_srv = get_stage_download_server(ctx)
+                if cfg_fwd > 0 and (
+                    cfg_loc > 0
+                    or stage_srv is not None
+                    or bool(cloud_cfg.get("enabled", False))
+                ):
+                    fwd_port = cfg_fwd
+            except ValueError:
+                pass
+        if fwd_port > 0:
+            _add(f"http://127.0.0.1:{fwd_port}")
+
+        for u in explicit_urls:
+            _add(u)
+
+        if rt_port is not None:
+            ctrl_ip = str(cloud_cfg.get("controllerIp") or "").strip()
+            if ctrl_ip and rt_host not in ("127.0.0.1", "localhost", "::1"):
+                ctrl_bind = f"[{ctrl_ip}]" if ":" in ctrl_ip else ctrl_ip
+                _add(f"{rt_scheme}://{ctrl_bind}:{rt_port}")
+        return urls
+
+    # Non-cloud target: put explicit admin-configured stageBaseUrl FIRST (NO 127.0.0.1 leakage!)
+    for u in explicit_urls:
+        _add(u)
+    if urls:
+        return urls
+
+    # No explicit stageBaseUrl: prefer non-loopback reachable Hub endpoint
     if rt_port is not None:
-        _add(f"{rt_scheme}://127.0.0.1:{rt_port}")
         ctrl_ip = str(cloud_cfg.get("controllerIp") or "").strip()
         if ctrl_ip and rt_host not in ("127.0.0.1", "localhost", "::1"):
             ctrl_bind = f"[{ctrl_ip}]" if ":" in ctrl_ip else ctrl_ip
             _add(f"{rt_scheme}://{ctrl_bind}:{rt_port}")
+        if rt_host and rt_host not in ("0.0.0.0", "::", "127.0.0.1", "localhost", "::1"):
+            rt_bind = f"[{rt_host}]" if ":" in rt_host else rt_host
+            _add(f"{rt_scheme}://{rt_bind}:{rt_port}")
 
+    # Only fall back to bound loopback when targeting the Hub host itself or in single-node local Hub mode
+    # (NEVER emit an unconfigured hardcoded `http://127.0.0.1:8765`!)
     if not urls:
-        _add("http://127.0.0.1:8765")
+        stage_srv = get_stage_download_server(ctx)
+        if stage_srv is not None and is_local_hub_only:
+            _add(stage_srv.base_url)
+        elif rt_port is not None and (is_local_hub_only or rt_host in ("", "127.0.0.1", "localhost", "::1")):
+            _add(f"{rt_scheme}://127.0.0.1:{rt_port}")
     return urls
 
 
@@ -820,16 +1134,6 @@ def _verify_slurm_job_ownership(
         if meta_user is None and detail_user is None and job_uid is None:
             raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
 
-        if job_uid is not None and job_uid < 1000:
-            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-        if job_uid_local_uid is not None and job_uid_local_uid < 1000:
-            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-        if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
-            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-        for src_user in (meta_user, detail_user):
-            if src_user is not None and not _is_safe_local_account_name(src_user):
-                raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-
         bindings = _list_caller_bindings(ctx, auth_user)
         allowed_users: set[str] = set()
         allowed_uids: set[int] = set()
@@ -854,6 +1158,48 @@ def _verify_slurm_job_ownership(
                             allowed_uids.add(b_uid)
                 else:
                     allowed_uids.add(b_uid)
+
+        # P2-15: When `submitAsUser=False`, Hub submits all jobs under the Hub service OS account
+        # (`current_os_user` / `current_os_uid`) and records the authenticated Hub caller in `job_meta.user`.
+        # Trust stored `meta_user` against the caller's allowed identities when live Slurm detail reports
+        # the Hub service OS account, while still failing closed if `meta_user` is missing or mismatched!
+        if not submit_as_user and meta_user is not None:
+            if not _is_safe_local_account_name(meta_user) or meta_user not in allowed_users:
+                raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+            current_os_uid: int | None = None
+            if pwd is not None and current_os_user:
+                try:
+                    current_os_uid = int(pwd.getpwnam(current_os_user).pw_uid)
+                except KeyError:
+                    current_os_uid = None
+            if current_os_uid is None and hasattr(os, "geteuid"):
+                try:
+                    current_os_uid = int(os.geteuid())
+                except OSError:
+                    current_os_uid = None
+            detail_user_is_hub = bool(current_os_user and detail_user == current_os_user)
+            detail_uid_is_hub = bool(current_os_uid is not None and job_uid is not None and job_uid == current_os_uid)
+            if detail_user is not None and not detail_user_is_hub:
+                if not _is_safe_local_account_name(detail_user) or detail_user not in allowed_users:
+                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+            if job_uid is not None and not detail_uid_is_hub:
+                if job_uid < 1000 or (job_uid_local_uid is not None and job_uid_local_uid < 1000):
+                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
+                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                if job_uid not in allowed_uids and (job_uid_user is None or job_uid_user not in allowed_users):
+                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+            return cancel_user, eff_detail
+
+        if job_uid is not None and job_uid < 1000:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if job_uid_local_uid is not None and job_uid_local_uid < 1000:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        for src_user in (meta_user, detail_user):
+            if src_user is not None and not _is_safe_local_account_name(src_user):
+                raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
 
         # Require consistent ownership match across all present job identity sources
         if meta_user is not None and meta_user not in allowed_users:
@@ -1241,11 +1587,13 @@ def _resolve_submission_user(
                 code="FORBIDDEN_USER_SPOOF",
             )
 
-    target_user = (
-        explicit_user
-        if admin_override
-        else (resolved_hub_user or resolved_os_user or explicit_user or auth_user)
-    )
+    # P2-15: NEVER trust untrusted `body["user"]` from non-admins even when `submitAsUser=False`!
+    if admin_override:
+        target_user = explicit_user
+    elif submit_as_user:
+        target_user = resolved_hub_user or resolved_os_user or explicit_user or auth_user
+    else:
+        target_user = resolved_os_user or auth_user
     if submit_as_user:
         low_target = target_user.lower()
         if low_target == "root":
@@ -1467,7 +1815,14 @@ class JobsModulePlugin:
     def __init__(self) -> None:
         self._bound_host: Any = None
 
+    def start(self, ctx: Any) -> None:
+        host_ref, _ = _extract_host_and_registry(ctx)
+        if host_ref is not None:
+            self._bound_host = host_ref
+        ensure_stage_download_server(ctx)
+
     def stop(self) -> None:
+        close_stage_download_server_for_host(self._bound_host)
         close_stage_store_for_host(self._bound_host)
 
     def register_routes(self, router: Any, ctx: Any) -> None:
@@ -1742,6 +2097,14 @@ class JobsModulePlugin:
                 raise RouteError(400, "stream must be 'stdout' or 'stderr'", code="INVALID_STREAM")
 
             if getattr(sched, "supports_in_memory_logs", False) and hasattr(sched, "read_job_logs"):
+                if is_auth_enforced_non_admin(req.get("user")):
+                    _verify_slurm_job_ownership(
+                        ctx,
+                        sched,
+                        req.get("user"),
+                        job_id,
+                        require_cancel_user=False,
+                    )
                 return sched.read_job_logs(job_id, lines=lines, stream=stream)
 
             if not sched.is_available():
@@ -1751,12 +2114,14 @@ class JobsModulePlugin:
             live_detail = sched.get_job_detail(job_id) if hasattr(sched, "get_job_detail") else None
             stored_meta = ctx.store.get_job_meta(job_id)
             sacct_detail = None
+            non_admin_caller = is_auth_enforced_non_admin(req.get("user"))
             needs_sacct = (
                 not live_detail
                 and (
                     not stored_meta
                     or not stored_meta.get("node")
                     or not (stored_meta.get(stream) or stored_meta.get("stdout"))
+                    or (non_admin_caller and not stored_meta.get("user"))
                 )
             )
             if needs_sacct:
@@ -1823,6 +2188,19 @@ class JobsModulePlugin:
                     code="FORBIDDEN_LOG_PATH",
                 )
 
+            # P1-9: Uniform job ownership check for ALL non-admin callers regardless of log path
+            # (`/tmp`, `/scratch`, `extraLogRoots`, or `workdir`)!
+            if non_admin_caller:
+                _verify_slurm_job_ownership(
+                    ctx,
+                    sched,
+                    req.get("user"),
+                    job_id,
+                    meta=stored_meta or {},
+                    detail=live_detail or sacct_detail,
+                    require_cancel_user=False,
+                )
+
             # Remote-first ordering when target_node is explicitly non-local and SSH is configured
             if not is_local and store_node and store_node.get("ssh"):
                 effective_remote_roots = allowed_roots
@@ -1838,16 +2216,6 @@ class JobsModulePlugin:
                             403,
                             f"Refused to read log path outside allowed roots: {target_path}",
                             code="FORBIDDEN_LOG_PATH",
-                        )
-                    if is_auth_enforced_non_admin(req.get("user")):
-                        _verify_slurm_job_ownership(
-                            ctx,
-                            sched,
-                            req.get("user"),
-                            job_id,
-                            meta=stored_meta or {},
-                            detail=live_detail,
-                            require_cancel_user=False,
                         )
                     effective_remote_roots = [safe_wd]
                 cmd = build_safe_remote_log_tail_cmd(target_path, lines, allowed_roots=effective_remote_roots)
@@ -1933,16 +2301,6 @@ class JobsModulePlugin:
                         403,
                         f"Refused to read log path outside allowed roots: {target_path}",
                         code="FORBIDDEN_LOG_PATH",
-                    )
-                if is_auth_enforced_non_admin(req.get("user")):
-                    _verify_slurm_job_ownership(
-                        ctx,
-                        sched,
-                        req.get("user"),
-                        job_id,
-                        meta=stored_meta or {},
-                        detail=live_detail,
-                        require_cancel_user=False,
                     )
 
             p_local = Path(target_path)
@@ -2083,15 +2441,20 @@ class JobsModulePlugin:
             except JobStageError as exc:
                 raise _translate_stage_error(exc) from exc
             stage_store = get_stage_store(ctx)
-            meta = stage_store.get_stage(clean_id)
+            caller_id, _, is_admin = caller_identity(user)
+            owner_filter = None if is_admin else caller_id
+            if not is_admin and not owner_filter:
+                raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
+            meta = stage_store.get_stage(clean_id, owner=owner_filter)
             if meta is None:
                 raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
-            caller_id, _, is_admin = caller_identity(user)
-            owner = str(meta.get("createdBy") or "").strip()
-            if not is_admin and (not owner or owner != caller_id):
-                raise RouteError(403, "Only an admin or the stage owner can delete this stage", code="FORBIDDEN")
-            deleted = stage_store.delete_stage(clean_id)
-            return {"ok": True, "stageId": clean_id, "deleted": bool(deleted)}
+            try:
+                deleted = stage_store.delete_stage(clean_id, owner=owner_filter)
+            except JobStageError as exc:
+                raise _translate_stage_error(exc) from exc
+            if not deleted:
+                raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
+            return {"ok": True, "stageId": clean_id, "deleted": True}
 
         def submit_job(req: dict[str, Any]) -> dict[str, Any]:
             _require_writer(req)
@@ -2139,6 +2502,7 @@ class JobsModulePlugin:
 
                 caller_id, _, is_admin = caller_identity(caller)
                 eff_creator = caller_id or "local-admin"
+                pending_pin_id: str | None = None
                 if spec.inline_files is not None:
                     stage_store = get_stage_store(ctx)
                     staged = stage_store.stage_files(
@@ -2152,24 +2516,27 @@ class JobsModulePlugin:
                     spec.inline_files = None
                 elif spec.stage_id is not None:
                     stage_store = get_stage_store(ctx)
-                    stage_meta = stage_store.get_stage(spec.stage_id)
+                    owner_filter = None if is_admin else caller_id
+                    if not is_admin and not owner_filter:
+                        raise RouteError(404, f"Stage not found: {spec.stage_id}", code="STAGE_NOT_FOUND")
+                    stage_meta = stage_store.get_stage(spec.stage_id, owner=owner_filter)
                     if stage_meta is None:
                         raise RouteError(404, f"Stage not found: {spec.stage_id}", code="STAGE_NOT_FOUND")
-                    stage_owner = str(stage_meta.get("createdBy") or "").strip()
-                    if not is_admin and (not stage_owner or stage_owner != caller_id):
-                        raise RouteError(
-                            403,
-                            "Only an admin or the stage owner can submit this stage",
-                            code="FORBIDDEN",
-                        )
                     effective_stage_id = spec.stage_id
 
                 if effective_stage_id is not None and stage_store is not None:
+                    # P2-13: Pin stage BEFORE sbatch so concurrent DELETE or GC cannot evict blob mid-submit
+                    pending_pin_id = f"pending:{secrets.token_hex(12)}"
+                    if not stage_store.pin_stage_for_job(effective_stage_id, pending_pin_id):
+                        pending_pin_id = None
+                        raise RouteError(404, f"Stage not found: {effective_stage_id}", code="STAGE_NOT_FOUND")
                     token_ttl = max(86400, min(int(stage_store.default_ttl_s), 7 * 86400))
                     stage_token = stage_store.issue_download_token(effective_stage_id, ttl_s=token_ttl)
                     stage_urls = _resolve_stage_candidate_urls(
                         ctx,
                         req_meta=req.get("meta") if isinstance(req.get("meta"), Mapping) else None,
+                        partition=spec.partition,
+                        nodelist=spec.nodelist,
                     )
                     spec.stage_id = effective_stage_id
                     spec.command = build_staged_job_command(
@@ -2190,7 +2557,15 @@ class JobsModulePlugin:
                     if insecure_tls:
                         spec.extra_env["REXP_STAGE_INSECURE_TLS"] = "1"
 
-                result = sched.submit_job(spec)
+                try:
+                    result = sched.submit_job(spec)
+                except Exception:
+                    if pending_pin_id is not None and stage_store is not None:
+                        try:
+                            stage_store.unpin_job(pending_pin_id)
+                        except Exception:
+                            pass
+                    raise
             except RouteError:
                 raise
             except JobStageError as exc:
@@ -2204,10 +2579,9 @@ class JobsModulePlugin:
             details = result.get("details") if isinstance(result.get("details"), dict) else {}
             if effective_stage_id is not None and stage_store is not None:
                 if job_id:
-                    try:
-                        stage_store.pin_stage_for_job(effective_stage_id, job_id)
-                    except Exception:
-                        pass
+                    stage_store.pin_stage_for_job(effective_stage_id, job_id)
+                if pending_pin_id is not None:
+                    stage_store.unpin_job(pending_pin_id)
                 if not isinstance(result.get("details"), dict):
                     result["details"] = details
                 details["stageId"] = effective_stage_id

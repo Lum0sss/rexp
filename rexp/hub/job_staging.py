@@ -16,6 +16,7 @@ from fnmatch import fnmatch
 import gzip
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -24,21 +25,27 @@ import posixpath
 import re
 import secrets
 import shlex
+import socket
 import sqlite3
 import stat
 import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, BinaryIO, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 import zlib
 
 DEFAULT_MAX_STAGE_BYTES = 256 * 1024 * 1024  # 256 MiB compressed archive limit
 DEFAULT_MAX_UNPACKED_BYTES = 1024 * 1024 * 1024  # 1 GiB unpacked limit
 DEFAULT_MAX_STAGE_FILES = 10_000
+MIN_STAGE_TTL_S = 60
+MAX_STAGE_TTL_S = 30 * 86400  # 2,592,000 seconds (30 days)
 DEFAULT_STAGE_TTL_S = 7 * 86400  # 7 days
 DEFAULT_MAX_REF_RETENTION_S = 30 * 86400  # 30 days max queue retention when active_job_ids is omitted
 STAGE_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_STAGE_DOWNLOAD_TOKEN_RE = re.compile(r"^[0-9a-f]{64}\.[0-9]+\.[0-9a-f]{64}$")
+_STAGE_ONLY_DOWNLOAD_PATH_RE = re.compile(r"^/api/plugins/jobs/stages/([0-9a-f]{64})/download$")
 
 DEFAULT_STAGE_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -115,6 +122,25 @@ def validate_stage_id(raw_id: Any) -> str:
     if not STAGE_ID_RE.fullmatch(clean):
         raise JobStageError(f"Invalid stageId: {raw_id!r}", code="INVALID_STAGE_ID")
     return clean
+
+
+def validate_stage_ttl(raw_ttl: Any, *, default: int = DEFAULT_STAGE_TTL_S) -> int:
+    """Strictly validate stage TTL in seconds within `[MIN_STAGE_TTL_S, MAX_STAGE_TTL_S]`."""
+    if raw_ttl is None:
+        return int(default)
+    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+        raise JobStageError(
+            f"ttlSeconds must be an integer between {MIN_STAGE_TTL_S} and {MAX_STAGE_TTL_S}",
+            code="INVALID_TTL",
+            http_status=400,
+        )
+    if raw_ttl < MIN_STAGE_TTL_S or raw_ttl > MAX_STAGE_TTL_S:
+        raise JobStageError(
+            f"ttlSeconds {raw_ttl} out of allowed range ({MIN_STAGE_TTL_S}..{MAX_STAGE_TTL_S})",
+            code="INVALID_TTL",
+            http_status=400,
+        )
+    return int(raw_ttl)
 
 
 def validate_stage_relpath(raw_path: str) -> str:
@@ -328,102 +354,355 @@ def build_deterministic_tar_gz(
     return _write_deterministic_tar_gz_entries(prepared)
 
 
+class _BoundedStreamReader:
+    """Strictly bounds total uncompressed bytes read from a gzip stream (blocks PAX/GNU header memory bombs).
+
+    Maintains a small trailing window so `tarfile`'s end-of-archive offset can be re-inspected
+    in O(1) without rewinding `gzip.GzipFile`.
+    """
+
+    _TAIL_WINDOW_BYTES = 4096
+
+    def __init__(self, stream: BinaryIO, *, limit: int, max_unpacked_bytes: int) -> None:
+        self._stream = stream
+        self._limit = max(1024, int(limit))
+        self._max_unpacked_bytes = int(max_unpacked_bytes)
+        self._pos = 0
+        self._total_read = 0
+        self._tail_start = 0
+        self._tail = bytearray()
+        self._replay = b""
+
+    def _raise_limit(self) -> None:
+        raise JobStageError(
+            f"Unpacked archive size exceeds limit ({self._max_unpacked_bytes} bytes)",
+            code="STAGE_UNPACKED_TOO_LARGE",
+            http_status=413,
+        )
+
+    def _append_tail(self, data: bytes) -> None:
+        if not data:
+            return
+        self._tail.extend(data)
+        overflow = len(self._tail) - self._TAIL_WINDOW_BYTES
+        if overflow > 0:
+            del self._tail[:overflow]
+            self._tail_start += overflow
+
+    def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        parts: list[bytes] = []
+        remaining_req = -1 if (n is None or n < 0) else int(n)
+
+        if self._replay:
+            if remaining_req < 0 or remaining_req >= len(self._replay):
+                take = self._replay
+                self._replay = b""
+            else:
+                take = self._replay[:remaining_req]
+                self._replay = self._replay[remaining_req:]
+            parts.append(take)
+            self._pos += len(take)
+            if remaining_req >= 0:
+                remaining_req -= len(take)
+                if remaining_req == 0:
+                    return take
+
+        while True:
+            budget = self._limit - self._total_read
+            if budget < 0:
+                self._raise_limit()
+            if remaining_req < 0:
+                to_read = min(_CHUNK_BYTES, budget + 1)
+            else:
+                if remaining_req == 0:
+                    break
+                to_read = min(remaining_req, _CHUNK_BYTES, budget + 1)
+            chunk = self._stream.read(to_read)
+            if not chunk:
+                break
+            self._total_read += len(chunk)
+            if self._total_read > self._limit:
+                self._raise_limit()
+            self._pos += len(chunk)
+            self._append_tail(chunk)
+            parts.append(chunk)
+            if remaining_req >= 0:
+                remaining_req -= len(chunk)
+                if remaining_req <= 0:
+                    break
+
+        if not parts:
+            return b""
+        if len(parts) == 1:
+            return parts[0]
+        return b"".join(parts)
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            target = int(offset)
+        elif whence == 1:
+            target = self._pos + int(offset)
+        else:
+            raise JobStageError("Unsupported seek whence in tar stream", code="INVALID_ARCHIVE")
+        if target < 0:
+            raise JobStageError("Negative seek in tar stream", code="INVALID_ARCHIVE")
+        if target == self._pos:
+            return self._pos
+        if target > self._pos:
+            to_skip = target - self._pos
+            while to_skip > 0:
+                step = min(to_skip, _CHUNK_BYTES)
+                chunk = self.read(step)
+                if not chunk:
+                    break
+                to_skip -= len(chunk)
+            return self._pos
+        # Small backward seek served from bounded in-memory tail window
+        tail_end = self._tail_start + len(self._tail)
+        if self._tail_start <= target <= tail_end:
+            self._replay = bytes(self._tail[target - self._tail_start :])
+            self._pos = target
+            return self._pos
+        raise JobStageError("Invalid non-sequential tar stream", code="INVALID_ARCHIVE")
+
+
+class _HashingWriter:
+    """Pass-through binary writer computing SHA-256 and exact byte count in one streaming pass."""
+
+    def __init__(self, target: BinaryIO) -> None:
+        self._target = target
+        self._hasher = hashlib.sha256()
+        self.size_bytes = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        buf = bytes(data)
+        written = self._target.write(buf)
+        if written:
+            self._hasher.update(buf[:written])
+            self.size_bytes += written
+        return written
+
+    def flush(self) -> None:
+        self._target.flush()
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
+class _CountingMemberReader:
+    """Streaming wrapper over a tar member's fileobj enforcing unpacked budget and computing file SHA-256."""
+
+    def __init__(
+        self,
+        source: BinaryIO,
+        *,
+        remaining_budget: int,
+        max_unpacked_bytes: int,
+    ) -> None:
+        self._source = source
+        self._remaining_budget = remaining_budget
+        self._max_unpacked_bytes = max_unpacked_bytes
+        self._hasher = hashlib.sha256()
+        self.bytes_read = 0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self._source.read(_CHUNK_BYTES if (n is None or n < 0) else min(int(n), _CHUNK_BYTES))
+        if not chunk:
+            return b""
+        self.bytes_read += len(chunk)
+        if self.bytes_read > self._remaining_budget:
+            raise JobStageError(
+                f"Unpacked archive size exceeds limit ({self._max_unpacked_bytes} bytes)",
+                code="STAGE_UNPACKED_TOO_LARGE",
+                http_status=413,
+            )
+        self._hasher.update(chunk)
+        return chunk
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+
+def _compute_stream_read_limit(max_unpacked_bytes: int, max_files: int) -> int:
+    """Compute bounded total uncompressed stream limit (file payloads + strictly bounded tar header/padding overhead)."""
+    overhead_cap = min(max(max_unpacked_bytes // 4, 32768), max(max_files * 1024, 65536), 2 * 1024 * 1024)
+    return int(max_unpacked_bytes) + int(overhead_cap)
+
+
 def _inspect_tar_stream(
     stream: BinaryIO,
     *,
     max_unpacked_bytes: int,
     max_files: int,
-) -> list[dict[str, Any]]:
+    repack_out_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], str | None, int | None]:
     seen_paths: set[str] = set()
     manifest: list[dict[str, Any]] = []
     total_unpacked = 0
     file_count = 0
     entry_count = 0
     max_entries_total = max(max_files * 2, max_files + 1024)
+    stream_limit = _compute_stream_read_limit(max_unpacked_bytes, max_files)
+
+    out_fh: BinaryIO | None = None
+    hash_writer: _HashingWriter | None = None
+    out_gz: gzip.GzipFile | None = None
+    out_tf: tarfile.TarFile | None = None
 
     try:
-        with tarfile.open(fileobj=stream, mode="r:gz") as tf:
-            for member in tf:
-                entry_count += 1
-                if entry_count > max_entries_total:
-                    raise JobStageError(
-                        f"Archive contains too many entries (> {max_entries_total})",
-                        code="TOO_MANY_STAGE_FILES",
-                        http_status=413,
-                    )
-                if member.issym() or member.islnk():
-                    raise JobStageError(
-                        f"Symlink/hardlink member is forbidden in staged archive: {member.name!r}",
-                        code="UNSAFE_ARCHIVE_MEMBER",
-                    )
-                if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
-                    raise JobStageError(
-                        f"Device/FIFO member is forbidden in staged archive: {member.name!r}",
-                        code="UNSAFE_ARCHIVE_MEMBER",
-                    )
-                if member.isdir():
-                    _validate_stage_dir_member_name(member.name)
-                    continue
-                if not member.isfile():
-                    raise JobStageError(
-                        f"Unsupported tar member type ({member.type!r}) for {member.name!r}",
-                        code="UNSAFE_ARCHIVE_MEMBER",
-                    )
+        if repack_out_path is not None:
+            out_fh = open(repack_out_path, "wb")
+            hash_writer = _HashingWriter(out_fh)
+            out_gz = gzip.GzipFile(filename="", mode="wb", fileobj=hash_writer, compresslevel=6, mtime=0)
+            out_tf = tarfile.open(fileobj=out_gz, mode="w", format=tarfile.PAX_FORMAT)
 
-                rel = validate_stage_relpath(member.name)
-                if rel in seen_paths:
-                    raise JobStageError(f"Duplicate file path in archive: {rel!r}", code="DUPLICATE_STAGE_PATH")
-                seen_paths.add(rel)
+        with gzip.GzipFile(fileobj=stream, mode="rb") as gz_in:
+            bounded = _BoundedStreamReader(
+                gz_in,
+                limit=stream_limit,
+                max_unpacked_bytes=max_unpacked_bytes,
+            )
+            with tarfile.open(fileobj=bounded, mode="r:") as tf:
+                for member in tf:
+                    entry_count += 1
+                    if entry_count > max_entries_total:
+                        raise JobStageError(
+                            f"Archive contains too many entries (> {max_entries_total})",
+                            code="TOO_MANY_STAGE_FILES",
+                            http_status=413,
+                        )
+                    if member.issym() or member.islnk():
+                        raise JobStageError(
+                            f"Symlink/hardlink member is forbidden in staged archive: {member.name!r}",
+                            code="UNSAFE_ARCHIVE_MEMBER",
+                        )
+                    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                        raise JobStageError(
+                            f"Device/FIFO member is forbidden in staged archive: {member.name!r}",
+                            code="UNSAFE_ARCHIVE_MEMBER",
+                        )
+                    if member.isdir():
+                        _validate_stage_dir_member_name(member.name)
+                        continue
+                    if not member.isfile():
+                        raise JobStageError(
+                            f"Unsupported tar member type ({member.type!r}) for {member.name!r}",
+                            code="UNSAFE_ARCHIVE_MEMBER",
+                        )
 
-                file_count += 1
-                if file_count > max_files:
-                    raise JobStageError(
-                        f"Archive file count exceeds limit ({max_files})",
-                        code="TOO_MANY_STAGE_FILES",
-                        http_status=413,
-                    )
-                if member.size < 0 or (total_unpacked + member.size) > max_unpacked_bytes:
-                    raise JobStageError(
-                        f"Unpacked archive size exceeds limit ({max_unpacked_bytes} bytes)",
-                        code="STAGE_UNPACKED_TOO_LARGE",
-                        http_status=413,
-                    )
+                    rel = validate_stage_relpath(member.name)
+                    if rel in seen_paths:
+                        raise JobStageError(f"Duplicate file path in archive: {rel!r}", code="DUPLICATE_STAGE_PATH")
+                    seen_paths.add(rel)
 
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise JobStageError(f"Failed to read archive member {rel!r}", code="INVALID_ARCHIVE")
-                fhash = hashlib.sha256()
-                actual_size = 0
-                while True:
-                    chunk = extracted.read(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    actual_size += len(chunk)
-                    total_unpacked += len(chunk)
-                    if total_unpacked > max_unpacked_bytes:
+                    file_count += 1
+                    if file_count > max_files:
+                        raise JobStageError(
+                            f"Archive file count exceeds limit ({max_files})",
+                            code="TOO_MANY_STAGE_FILES",
+                            http_status=413,
+                        )
+                    if member.size < 0 or (total_unpacked + member.size) > max_unpacked_bytes:
                         raise JobStageError(
                             f"Unpacked archive size exceeds limit ({max_unpacked_bytes} bytes)",
                             code="STAGE_UNPACKED_TOO_LARGE",
                             http_status=413,
                         )
-                    fhash.update(chunk)
-                manifest.append(
-                    {
-                        "path": rel,
-                        "size": actual_size,
-                        "sha256": fhash.hexdigest(),
-                    }
-                )
+
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise JobStageError(f"Failed to read archive member {rel!r}", code="INVALID_ARCHIVE")
+                    reader = _CountingMemberReader(
+                        extracted,
+                        remaining_budget=max_unpacked_bytes - total_unpacked,
+                        max_unpacked_bytes=max_unpacked_bytes,
+                    )
+                    if out_tf is not None:
+                        # Strip special bits (setuid/setgid/sticky) and world-writable bit; ensure owner read
+                        safe_mode = (int(member.mode) & 0o775) | 0o400
+                        clean_info = tarfile.TarInfo(name=rel)
+                        clean_info.size = int(member.size)
+                        clean_info.mode = safe_mode
+                        clean_info.mtime = 0
+                        clean_info.uid = 0
+                        clean_info.gid = 0
+                        clean_info.uname = ""
+                        clean_info.gname = ""
+                        clean_info.type = tarfile.REGTYPE
+                        out_tf.addfile(clean_info, fileobj=reader)
+                    else:
+                        while True:
+                            chunk = reader.read(_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                    actual_size = reader.bytes_read
+                    if actual_size != int(member.size):
+                        raise JobStageError(
+                            f"Truncated archive member {rel!r}: expected {member.size} bytes, got {actual_size}",
+                            code="INVALID_ARCHIVE",
+                        )
+                    total_unpacked += actual_size
+                    manifest.append(
+                        {
+                            "path": rel,
+                            "size": actual_size,
+                            "sha256": reader.hexdigest(),
+                        }
+                    )
+
+                # Close Python tarfile vs GNU tar parser differential (P1-8):
+                # Python's tarfile silently stops on a mid-archive bad-checksum header instead of raising,
+                # whereas GNU tar may skip the bad block and extract hidden trailing entries!
+                # Verify that EVERY byte from `tf.offset` to true gzip EOF is strictly NUL (`\x00`).
+                bounded.seek(tf.offset)
+                while True:
+                    tail_chunk = bounded.read(_CHUNK_BYTES)
+                    if not tail_chunk:
+                        break
+                    if tail_chunk.strip(b"\x00"):
+                        raise JobStageError(
+                            "Archive contains invalid tar header or unexpected trailing non-zero data",
+                            code="INVALID_ARCHIVE",
+                        )
+
+        if out_tf is not None:
+            out_tf.close()
+            out_tf = None
+        if out_gz is not None:
+            out_gz.close()
+            out_gz = None
+        if out_fh is not None:
+            out_fh.flush()
+            try:
+                os.fsync(out_fh.fileno())
+            except OSError:
+                pass
+            out_fh.close()
+            out_fh = None
     except JobStageError:
         raise
     except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
         raise JobStageError(f"Invalid or corrupt .tar.gz archive: {exc}", code="INVALID_ARCHIVE") from exc
+    finally:
+        for handle in (out_tf, out_gz, out_fh):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     if file_count == 0:
         raise JobStageError("Archive contains no regular files", code="EMPTY_STAGE")
 
     manifest.sort(key=lambda item: item["path"])
-    return manifest
+    if hash_writer is not None:
+        return manifest, hash_writer.hexdigest(), hash_writer.size_bytes
+    return manifest, None, None
 
 
 def validate_and_inspect_tar_gz(
@@ -446,7 +725,7 @@ def validate_and_inspect_tar_gz(
                 http_status=413,
             )
         archive_sha = hashlib.sha256(raw).hexdigest()
-        manifest = _inspect_tar_stream(
+        manifest, _, _ = _inspect_tar_stream(
             io.BytesIO(raw),
             max_unpacked_bytes=max_unpacked_bytes,
             max_files=max_files,
@@ -475,7 +754,7 @@ def validate_and_inspect_tar_gz(
             if size_bytes <= 0:
                 raise JobStageError("Archive is empty", code="EMPTY_ARCHIVE")
             fh.seek(0)
-            manifest = _inspect_tar_stream(
+            manifest, _, _ = _inspect_tar_stream(
                 fh,
                 max_unpacked_bytes=max_unpacked_bytes,
                 max_files=max_files,
@@ -701,7 +980,7 @@ class JobStageStore:
         self.max_stage_bytes = max(1024, int(max_stage_bytes))
         self.max_unpacked_bytes = max(1024, int(max_unpacked_bytes))
         self.max_files = max(1, int(max_files))
-        self.default_ttl_s = max(60, int(default_ttl_s))
+        self.default_ttl_s = validate_stage_ttl(default_ttl_s, default=DEFAULT_STAGE_TTL_S)
 
         self._lock = threading.RLock()
         self._hmac_key = self._load_or_create_hmac_key()
@@ -730,6 +1009,15 @@ class JobStageStore:
                     ON job_stages (expires_at);
                 CREATE INDEX IF NOT EXISTS idx_job_stages_creator
                     ON job_stages (created_by, created_at DESC);
+                CREATE TABLE IF NOT EXISTS stage_owners (
+                    stage_id TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (stage_id, owner)
+                );
+                CREATE INDEX IF NOT EXISTS idx_stage_owners_owner
+                    ON stage_owners (owner, created_at DESC);
                 CREATE TABLE IF NOT EXISTS stage_job_refs (
                     stage_id TEXT NOT NULL,
                     job_id TEXT NOT NULL,
@@ -738,6 +1026,10 @@ class JobStageStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_stage_job_refs_job
                     ON stage_job_refs (job_id);
+                INSERT OR IGNORE INTO stage_owners (stage_id, owner, label, created_at)
+                SELECT stage_id, created_by, label, created_at
+                FROM job_stages
+                WHERE created_by != '';
                 """
             )
             self._conn.commit()
@@ -795,7 +1087,14 @@ class JobStageStore:
         return self.blobs_dir / f"{stage_id}.tar.gz"
 
     @staticmethod
-    def _row_to_public_dict(row: sqlite3.Row, *, deduplicated: bool | None = None) -> dict[str, Any]:
+    def _row_to_public_dict(
+        row: sqlite3.Row,
+        *,
+        deduplicated: bool | None = None,
+        owner_override: str | None = None,
+        label_override: str | None = None,
+        created_at_override: int | None = None,
+    ) -> dict[str, Any]:
         try:
             files = json.loads(row["files_json"] or "[]")
             if not isinstance(files, list):
@@ -807,15 +1106,45 @@ class JobStageStore:
             "sha256": str(row["sha256"]),
             "sizeBytes": int(row["size_bytes"]),
             "fileCount": int(row["file_count"]),
-            "label": str(row["label"] or ""),
-            "createdBy": str(row["created_by"] or ""),
-            "createdAt": int(row["created_at"]),
+            "label": str(row["label"] or "") if label_override is None else str(label_override),
+            "createdBy": str(row["created_by"] or "") if owner_override is None else str(owner_override),
+            "createdAt": int(row["created_at"]) if created_at_override is None else int(created_at_override),
             "expiresAt": int(row["expires_at"]),
             "files": files,
         }
         if deduplicated is not None:
             out["deduplicated"] = bool(deduplicated)
         return out
+
+    def _upsert_stage_owner_locked(
+        self,
+        stage_id: str,
+        owner: str,
+        label: str,
+        now: int,
+    ) -> tuple[str, int]:
+        """Add or refresh an owner entry in `stage_owners`, returning `(effective_label, effective_created_at)`."""
+        existing_own = self._conn.execute(
+            "SELECT label, created_at FROM stage_owners WHERE stage_id = ? AND owner = ?",
+            (stage_id, owner),
+        ).fetchone()
+        if existing_own is not None:
+            eff_label = str(existing_own["label"] or "") or label
+            eff_created = int(existing_own["created_at"])
+            if eff_label != str(existing_own["label"] or ""):
+                self._conn.execute(
+                    "UPDATE stage_owners SET label = ? WHERE stage_id = ? AND owner = ?",
+                    (eff_label, stage_id, owner),
+                )
+            return eff_label, eff_created
+        self._conn.execute(
+            """
+            INSERT INTO stage_owners (stage_id, owner, label, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (stage_id, owner, label, now),
+        )
+        return label, now
 
     def stage_archive_file(
         self,
@@ -829,160 +1158,222 @@ class JobStageStore:
         src_path = Path(tmp_archive_path)
         clean_label = _sanitize_label(label)
         clean_creator = str(created_by or "unknown").strip()[:128] or "unknown"
+        eff_ttl = validate_stage_ttl(ttl_s, default=self.default_ttl_s)
 
-        archive_sha, size_bytes, manifest = validate_and_inspect_tar_gz(
-            src_path,
-            max_stage_bytes=self.max_stage_bytes,
-            max_unpacked_bytes=self.max_unpacked_bytes,
-            max_files=self.max_files,
-        )
+        if not src_path.is_file():
+            raise JobStageError(f"Archive file not found: {src_path}", code="ARCHIVE_NOT_FOUND")
 
-        if expected_sha256:
-            exp = validate_stage_id(expected_sha256.strip().lower())
-            if not hmac.compare_digest(archive_sha, exp):
+        # Validate raw uploaded archive size & optional transport SHA-256, then stream-validate & repack
+        # into a clean deterministic `.tar.gz` (stripping special bits & eliminating tar parser differentials).
+        raw_hasher = hashlib.sha256()
+        raw_size = 0
+        repack_tmp: str | None = None
+        try:
+            with open(src_path, "rb") as sf:
+                while True:
+                    chunk = sf.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    raw_size += len(chunk)
+                    if raw_size > self.max_stage_bytes:
+                        raise JobStageError(
+                            f"Archive size exceeds limit ({self.max_stage_bytes} bytes)",
+                            code="STAGE_TOO_LARGE",
+                            http_status=413,
+                        )
+                    raw_hasher.update(chunk)
+                if raw_size <= 0:
+                    raise JobStageError("Archive is empty", code="EMPTY_ARCHIVE")
+                raw_sha = raw_hasher.hexdigest()
+                if expected_sha256:
+                    exp = validate_stage_id(expected_sha256.strip().lower())
+                    if not hmac.compare_digest(raw_sha, exp):
+                        raise JobStageError(
+                            f"Archive SHA-256 mismatch: expected {exp}, got {raw_sha}",
+                            code="SHA256_MISMATCH",
+                        )
+
+                self.tmp_dir.mkdir(parents=True, exist_ok=True)
+                fd_tmp, repack_tmp = tempfile.mkstemp(
+                    prefix=f".repack.{raw_sha[:12]}.",
+                    suffix=".tmp",
+                    dir=str(self.tmp_dir),
+                )
+                os.close(fd_tmp)
+                sf.seek(0)
+                manifest, repacked_sha, repacked_size = _inspect_tar_stream(
+                    sf,
+                    max_unpacked_bytes=self.max_unpacked_bytes,
+                    max_files=self.max_files,
+                    repack_out_path=Path(repack_tmp),
+                )
+            if repacked_sha is None or repacked_size is None:
+                raise JobStageError("Failed to repack staged archive", code="INVALID_ARCHIVE")
+            if repacked_size > self.max_stage_bytes:
                 raise JobStageError(
-                    f"Archive SHA-256 mismatch: expected {exp}, got {archive_sha}",
-                    code="SHA256_MISMATCH",
+                    f"Repacked archive size {repacked_size} exceeds limit ({self.max_stage_bytes} bytes)",
+                    code="STAGE_TOO_LARGE",
+                    http_status=413,
                 )
 
-        now = int(time.time())
-        eff_ttl = max(60, int(ttl_s if ttl_s is not None else self.default_ttl_s))
-        new_expires = now + eff_ttl
-        blob_path = self._blob_path_for(archive_sha)
-        files_json = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
+            archive_sha = repacked_sha
+            size_bytes = repacked_size
+            now = int(time.time())
+            new_expires = now + eff_ttl
+            blob_path = self._blob_path_for(archive_sha)
+            files_json = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
 
-        with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM job_stages WHERE stage_id = ?",
-                (archive_sha,),
-            ).fetchone()
-            blob_exists = blob_path.is_file()
-            if existing is not None and blob_exists and int(existing["expires_at"]) > now:
-                merged_exp = max(int(existing["expires_at"]), new_expires)
-                merged_label = str(existing["label"] or "") or clean_label
-                self._conn.execute(
-                    "UPDATE job_stages SET expires_at = ?, label = ? WHERE stage_id = ?",
-                    (merged_exp, merged_label, archive_sha),
-                )
-                self._conn.commit()
-                refreshed = self._conn.execute(
+            with self._lock:
+                existing = self._conn.execute(
                     "SELECT * FROM job_stages WHERE stage_id = ?",
                     (archive_sha,),
                 ).fetchone()
-                return self._row_to_public_dict(refreshed, deduplicated=True)
+                blob_exists = blob_path.is_file()
+                if (
+                    existing is not None
+                    and blob_exists
+                    and (int(existing["expires_at"]) > now or self._has_active_ref_locked(archive_sha))
+                ):
+                    merged_exp = max(int(existing["expires_at"]), new_expires)
+                    self._conn.execute(
+                        "UPDATE job_stages SET expires_at = ? WHERE stage_id = ?",
+                        (merged_exp, archive_sha),
+                    )
+                    own_label, own_created = self._upsert_stage_owner_locked(
+                        archive_sha, clean_creator, clean_label, now
+                    )
+                    self._conn.commit()
+                    refreshed = self._conn.execute(
+                        "SELECT * FROM job_stages WHERE stage_id = ?",
+                        (archive_sha,),
+                    ).fetchone()
+                    return self._row_to_public_dict(
+                        refreshed,
+                        deduplicated=True,
+                        owner_override=clean_creator,
+                        label_override=own_label,
+                        created_at_override=own_created,
+                    )
 
-            # Atomically stage blob via same-filesystem `.tmp` dir before `os.replace`
-            tmp_dst: str | None = None
-            try:
-                self.tmp_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    dir=str(self.tmp_dir),
-                    prefix=f".{archive_sha[:12]}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as tf:
-                    tmp_dst = tf.name
-                    with open(src_path, "rb") as sf:
-                        while True:
-                            chunk = sf.read(_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            tf.write(chunk)
-                    tf.flush()
-                    try:
-                        os.fsync(tf.fileno())
-                    except OSError:
-                        pass
                 if os.name != "nt":
                     try:
-                        os.chmod(tmp_dst, 0o600)
+                        os.chmod(repack_tmp, 0o600)
                     except OSError:
                         pass
+
+                created_new_blob = not blob_exists
                 try:
-                    os.replace(tmp_dst, str(blob_path))
-                    tmp_dst = None
+                    os.replace(repack_tmp, str(blob_path))
+                    repack_tmp = None
                 except OSError:
                     # On Windows, concurrent os.replace on identical content-addressed blob can race;
                     # if destination blob is already present with matching byte size, treat as committed.
                     if blob_path.is_file() and blob_path.stat().st_size == size_bytes:
-                        pass
+                        created_new_blob = False
                     else:
                         raise
-            finally:
-                if tmp_dst is not None:
+
+                # TOCTOU-safe concurrent insert: rollback newly written blob if DB commit fails (P2-12)
+                deduplicated = False
+                try:
                     try:
-                        os.unlink(tmp_dst)
-                    except OSError:
+                        cur = self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO job_stages (
+                                stage_id, sha256, size_bytes, file_count, label,
+                                created_by, created_at, expires_at, files_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                archive_sha,
+                                archive_sha,
+                                size_bytes,
+                                len(manifest),
+                                clean_label,
+                                clean_creator,
+                                now,
+                                new_expires,
+                                files_json,
+                            ),
+                        )
+                        inserted = cur.rowcount > 0
+                    except sqlite3.IntegrityError:
+                        inserted = False
+
+                    if not inserted:
+                        raced = self._conn.execute(
+                            "SELECT * FROM job_stages WHERE stage_id = ?",
+                            (archive_sha,),
+                        ).fetchone()
+                        if raced is not None and (
+                            int(raced["expires_at"]) > now or self._has_active_ref_locked(archive_sha)
+                        ):
+                            merged_exp = max(int(raced["expires_at"]), new_expires)
+                            self._conn.execute(
+                                "UPDATE job_stages SET expires_at = ? WHERE stage_id = ?",
+                                (merged_exp, archive_sha),
+                            )
+                            deduplicated = True
+                        else:
+                            # Expired stage replaced fresh: clear stale owners from previous lifecycle
+                            self._conn.execute(
+                                "DELETE FROM stage_owners WHERE stage_id = ?",
+                                (archive_sha,),
+                            )
+                            self._conn.execute(
+                                """
+                                UPDATE job_stages SET
+                                    sha256 = ?, size_bytes = ?, file_count = ?, label = ?,
+                                    created_by = ?, created_at = ?, expires_at = ?, files_json = ?
+                                WHERE stage_id = ?
+                                """,
+                                (
+                                    archive_sha,
+                                    size_bytes,
+                                    len(manifest),
+                                    clean_label,
+                                    clean_creator,
+                                    now,
+                                    new_expires,
+                                    files_json,
+                                    archive_sha,
+                                ),
+                            )
+                            deduplicated = False
+
+                    own_label, own_created = self._upsert_stage_owner_locked(
+                        archive_sha, clean_creator, clean_label, now
+                    )
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
                         pass
+                    if created_new_blob:
+                        try:
+                            blob_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
 
-            # TOCTOU-safe concurrent insert: INSERT OR IGNORE detects a simultaneous uploader cleanly
-            deduplicated = False
-            try:
-                cur = self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO job_stages (
-                        stage_id, sha256, size_bytes, file_count, label,
-                        created_by, created_at, expires_at, files_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        archive_sha,
-                        archive_sha,
-                        size_bytes,
-                        len(manifest),
-                        clean_label,
-                        clean_creator,
-                        now,
-                        new_expires,
-                        files_json,
-                    ),
-                )
-                inserted = cur.rowcount > 0
-            except sqlite3.IntegrityError:
-                inserted = False
-
-            if not inserted:
-                raced = self._conn.execute(
+                row = self._conn.execute(
                     "SELECT * FROM job_stages WHERE stage_id = ?",
                     (archive_sha,),
                 ).fetchone()
-                if raced is not None and int(raced["expires_at"]) > now:
-                    merged_exp = max(int(raced["expires_at"]), new_expires)
-                    merged_label = str(raced["label"] or "") or clean_label
-                    self._conn.execute(
-                        "UPDATE job_stages SET expires_at = ?, label = ? WHERE stage_id = ?",
-                        (merged_exp, merged_label, archive_sha),
-                    )
-                    deduplicated = True
-                else:
-                    self._conn.execute(
-                        """
-                        UPDATE job_stages SET
-                            sha256 = ?, size_bytes = ?, file_count = ?, label = ?,
-                            created_by = ?, created_at = ?, expires_at = ?, files_json = ?
-                        WHERE stage_id = ?
-                        """,
-                        (
-                            archive_sha,
-                            size_bytes,
-                            len(manifest),
-                            clean_label,
-                            clean_creator,
-                            now,
-                            new_expires,
-                            files_json,
-                            archive_sha,
-                        ),
-                    )
-                    deduplicated = False
-
-            self._conn.commit()
-            row = self._conn.execute(
-                "SELECT * FROM job_stages WHERE stage_id = ?",
-                (archive_sha,),
-            ).fetchone()
-            return self._row_to_public_dict(row, deduplicated=deduplicated)
+                return self._row_to_public_dict(
+                    row,
+                    deduplicated=deduplicated,
+                    owner_override=clean_creator,
+                    label_override=own_label,
+                    created_at_override=own_created,
+                )
+        finally:
+            if repack_tmp is not None:
+                try:
+                    os.unlink(repack_tmp)
+                except OSError:
+                    pass
 
     def stage_archive_bytes(
         self,
@@ -993,6 +1384,7 @@ class JobStageStore:
         expected_sha256: str = "",
         ttl_s: int | None = None,
     ) -> dict[str, Any]:
+        validate_stage_ttl(ttl_s, default=self.default_ttl_s)
         if not isinstance(raw, (bytes, bytearray, memoryview)):
             raise JobStageError("Archive payload must be bytes", code="INVALID_ARCHIVE")
         raw_bytes = bytes(raw)
@@ -1058,15 +1450,22 @@ class JobStageStore:
         ).fetchone()
         return row is not None
 
-    def stage_exists(self, stage_id: str, *, extend_ttl_s: int | None = None) -> bool:
-        """Zero-upload pre-check: returns True if live stage + blob exist, refreshing `expires_at` on hit."""
+    def stage_exists(
+        self,
+        stage_id: str,
+        *,
+        owner: str | None = None,
+        extend_ttl_s: int | None = None,
+    ) -> bool:
+        """Zero-upload pre-check: returns True if live stage + blob exist (scoped to `owner` when set), refreshing TTL."""
         if not isinstance(stage_id, str):
             return False
         clean_id = stage_id.strip()
         if not STAGE_ID_RE.fullmatch(clean_id):
             return False
         now = int(time.time())
-        eff_ttl = max(60, int(extend_ttl_s if extend_ttl_s is not None else self.default_ttl_s))
+        eff_ttl = validate_stage_ttl(extend_ttl_s, default=self.default_ttl_s)
+        clean_owner = str(owner).strip() if owner is not None else None
         with self._lock:
             row = self._conn.execute(
                 "SELECT expires_at FROM job_stages WHERE stage_id = ?",
@@ -1076,6 +1475,13 @@ class JobStageStore:
                 return False
             if int(row["expires_at"]) <= now and not self._has_active_ref_locked(clean_id):
                 return False
+            if clean_owner is not None:
+                own_row = self._conn.execute(
+                    "SELECT 1 FROM stage_owners WHERE stage_id = ? AND owner = ?",
+                    (clean_id, clean_owner),
+                ).fetchone()
+                if own_row is None:
+                    return False
             if not self._blob_path_for(clean_id).is_file():
                 return False
             new_exp = max(int(row["expires_at"]), now + eff_ttl)
@@ -1131,9 +1537,16 @@ class JobStageStore:
             ).fetchall()
         return [str(r["job_id"]) for r in rows]
 
-    def get_stage(self, stage_id: str, *, include_expired: bool = False) -> dict[str, Any] | None:
+    def get_stage(
+        self,
+        stage_id: str,
+        *,
+        owner: str | None = None,
+        include_expired: bool = False,
+    ) -> dict[str, Any] | None:
         clean_id = validate_stage_id(stage_id)
         now = int(time.time())
+        clean_owner = str(owner).strip() if owner is not None else None
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM job_stages WHERE stage_id = ?",
@@ -1143,8 +1556,23 @@ class JobStageStore:
                 return None
             if not include_expired and int(row["expires_at"]) <= now and not self._has_active_ref_locked(clean_id):
                 return None
+            own_row = None
+            if clean_owner is not None:
+                own_row = self._conn.execute(
+                    "SELECT owner, label, created_at FROM stage_owners WHERE stage_id = ? AND owner = ?",
+                    (clean_id, clean_owner),
+                ).fetchone()
+                if own_row is None:
+                    return None
         if not self._blob_path_for(clean_id).is_file():
             return None
+        if own_row is not None:
+            return self._row_to_public_dict(
+                row,
+                owner_override=str(own_row["owner"]),
+                label_override=str(own_row["label"] or ""),
+                created_at_override=int(own_row["created_at"]),
+            )
         return self._row_to_public_dict(row)
 
     def get_stage_blob_path(self, stage_id: str) -> Path | None:
@@ -1171,31 +1599,111 @@ class JobStageStore:
         include_expired: bool = False,
     ) -> list[dict[str, Any]]:
         now = int(time.time())
-        clauses: list[str] = []
-        params: list[Any] = []
-        if created_by is not None and str(created_by).strip():
-            clauses.append("created_by = ?")
-            params.append(str(created_by).strip())
-        if not include_expired:
-            clauses.append("(expires_at > ? OR EXISTS (SELECT 1 FROM stage_job_refs r WHERE r.stage_id = job_stages.stage_id))")
-            params.append(now)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        clean_owner = str(created_by).strip() if created_by is not None and str(created_by).strip() else None
         with self._lock:
+            if clean_owner is not None:
+                clauses = ["o.owner = ?"]
+                params: list[Any] = [clean_owner]
+                if not include_expired:
+                    clauses.append(
+                        "(s.expires_at > ? OR EXISTS (SELECT 1 FROM stage_job_refs r WHERE r.stage_id = s.stage_id))"
+                    )
+                    params.append(now)
+                where_sql = f"WHERE {' AND '.join(clauses)}"
+                rows = self._conn.execute(
+                    f"""
+                    SELECT s.*, o.owner AS own_owner, o.label AS own_label, o.created_at AS own_created_at
+                    FROM job_stages s
+                    INNER JOIN stage_owners o ON o.stage_id = s.stage_id
+                    {where_sql}
+                    ORDER BY o.created_at DESC, s.stage_id ASC
+                    """,
+                    params,
+                ).fetchall()
+                out: list[dict[str, Any]] = []
+                for row in rows:
+                    if not self._blob_path_for(str(row["stage_id"])).is_file():
+                        continue
+                    out.append(
+                        self._row_to_public_dict(
+                            row,
+                            owner_override=str(row["own_owner"]),
+                            label_override=str(row["own_label"] or ""),
+                            created_at_override=int(row["own_created_at"]),
+                        )
+                    )
+                return out
+
+            clauses = []
+            params = []
+            if not include_expired:
+                clauses.append(
+                    "(expires_at > ? OR EXISTS (SELECT 1 FROM stage_job_refs r WHERE r.stage_id = job_stages.stage_id))"
+                )
+                params.append(now)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = self._conn.execute(
                 f"SELECT * FROM job_stages {where_sql} ORDER BY created_at DESC, stage_id ASC",
                 params,
             ).fetchall()
-        out: list[dict[str, Any]] = []
+        out = []
         for row in rows:
             if not self._blob_path_for(str(row["stage_id"])).is_file():
                 continue
             out.append(self._row_to_public_dict(row))
         return out
 
-    def delete_stage(self, stage_id: str) -> bool:
+    def delete_stage(
+        self,
+        stage_id: str,
+        *,
+        owner: str | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Delete a stage (or remove caller's ownership when shared); refuses with 409 STAGE_IN_USE if pinned."""
         clean_id = validate_stage_id(stage_id)
         blob_path = self._blob_path_for(clean_id)
+        clean_owner = str(owner).strip() if owner is not None else None
         with self._lock:
+            if clean_owner is not None:
+                own_row = self._conn.execute(
+                    "SELECT 1 FROM stage_owners WHERE stage_id = ? AND owner = ?",
+                    (clean_id, clean_owner),
+                ).fetchone()
+                if own_row is None:
+                    return False
+                other_owners = self._conn.execute(
+                    "SELECT owner, label, created_at FROM stage_owners WHERE stage_id = ? AND owner != ? ORDER BY created_at ASC",
+                    (clean_id, clean_owner),
+                ).fetchall()
+                if other_owners:
+                    # Detach ONLY caller's ownership; preserve shared blob & other owners' access
+                    self._conn.execute(
+                        "DELETE FROM stage_owners WHERE stage_id = ? AND owner = ?",
+                        (clean_id, clean_owner),
+                    )
+                    next_own = other_owners[0]
+                    self._conn.execute(
+                        "UPDATE job_stages SET created_by = ?, label = ? WHERE stage_id = ? AND created_by = ?",
+                        (str(next_own["owner"]), str(next_own["label"] or ""), clean_id, clean_owner),
+                    )
+                    self._conn.commit()
+                    return True
+
+            pinned_rows = self._conn.execute(
+                "SELECT job_id FROM stage_job_refs WHERE stage_id = ? ORDER BY created_at ASC, job_id ASC",
+                (clean_id,),
+            ).fetchall()
+            if pinned_rows and not force:
+                pinned_jobs = [str(r["job_id"]) for r in pinned_rows]
+                raise JobStageError(
+                    f"Stage {clean_id} is pinned by active job(s): {', '.join(pinned_jobs[:5])}",
+                    code="STAGE_IN_USE",
+                    http_status=409,
+                    details={"stageId": clean_id, "pinnedJobs": pinned_jobs},
+                )
+
+            self._conn.execute("DELETE FROM stage_owners WHERE stage_id = ?", (clean_id,))
             self._conn.execute("DELETE FROM stage_job_refs WHERE stage_id = ?", (clean_id,))
             cur = self._conn.execute("DELETE FROM job_stages WHERE stage_id = ?", (clean_id,))
             self._conn.commit()
@@ -1218,7 +1726,7 @@ class JobStageStore:
         max_ref_retention_s: int = DEFAULT_MAX_REF_RETENTION_S,
         min_ref_age_s: float = 0.0,
     ) -> int:
-        """Garbage-collect expired stages while preserving any stage pinned by active/pending jobs."""
+        """Garbage-collect expired stages & orphan blobs while preserving any stage pinned by active/pending jobs."""
         cutoff = int(time.time()) if now is None else int(now)
         grace_age = max(0.0, float(min_ref_age_s))
         with self._lock:
@@ -1262,6 +1770,10 @@ class JobStageStore:
             if expired_ids:
                 placeholders = ",".join("?" for _ in expired_ids)
                 self._conn.execute(
+                    f"DELETE FROM stage_owners WHERE stage_id IN ({placeholders})",
+                    expired_ids,
+                )
+                self._conn.execute(
                     f"DELETE FROM stage_job_refs WHERE stage_id IN ({placeholders})",
                     expired_ids,
                 )
@@ -1276,6 +1788,25 @@ class JobStageStore:
                     self._blob_path_for(sid).unlink(missing_ok=True)
                 except OSError:
                     pass
+
+            # Sweep orphan `.tar.gz` blobs without matching `job_stages` DB rows (P2-12)
+            live_ids = {
+                str(r["stage_id"])
+                for r in self._conn.execute("SELECT stage_id FROM job_stages").fetchall()
+            }
+            try:
+                if self.blobs_dir.is_dir():
+                    for entry in self.blobs_dir.iterdir():
+                        if entry.name.endswith(".tar.gz") and entry.is_file():
+                            cand_id = entry.name[:-7]
+                            if STAGE_ID_RE.fullmatch(cand_id) and cand_id not in live_ids:
+                                try:
+                                    entry.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+            except OSError:
+                pass
+
             # Sweep stale temporary files older than 1 hour from both `.tmp/` and `blobs/`
             stale_tmp_cutoff = cutoff - 3600
             for scan_dir in (self.tmp_dir, self.blobs_dir):
@@ -1331,19 +1862,276 @@ class JobStageStore:
         return hmac.compare_digest(tok_mac.lower(), expected_mac)
 
 
+class StageDownloadServer(ThreadingHTTPServer):
+    """Dedicated hardened HTTP listener serving ONLY HMAC-authenticated stage `.tar.gz` downloads.
+
+    Security invariants (P0-1):
+    - Accepts ONLY `GET` and `HEAD` on `/api/plugins/jobs/stages/<64hex>/download`.
+    - Returns `404 NOT_FOUND` for EVERY other path (`/api/*`, `/api/v1/*`, `/mcp`, `/events`, `/`, etc.).
+    - Authenticates EXCLUSIVELY via a single `Authorization: Bearer <stage_id>.<exp>.<mac>` header
+      verified by `stage_store.verify_download_token`.
+    - Completely ignores `X-Forwarded-*`, `Remote-*`, `X-Auth-Request-*`, `?token=`, API keys,
+      and `auth.strategy == "none"`.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(
+        self,
+        stage_store: JobStageStore | Callable[[], JobStageStore],
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        is_enabled: Callable[[], bool] | None = None,
+        max_connections: int = 64,
+    ) -> None:
+        clean_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
+        if clean_host.startswith("[") and clean_host.endswith("]"):
+            clean_host = clean_host[1:-1]
+        self._bind_host = clean_host
+        self.address_family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
+        self._stage_store_ref = stage_store
+        self._is_enabled_fn = is_enabled
+        self._conn_sem = threading.BoundedSemaphore(max(4, int(max_connections)))
+        self._sock_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._lifecycle_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+        parent_srv = self
+
+        class _StageOnlyHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            server_version = "REXP-Stage"
+            sys_version = ""
+            timeout = 30.0
+
+            def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json_err(self, status: int, code: str, message: str) -> None:
+                body = json.dumps(
+                    {
+                        "ok": False,
+                        "error": message,
+                        "errorDetail": {"code": code, "message": message},
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.close_connection = True
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                self.wfile.flush()
+
+            def _handle(self) -> None:
+                self.close_connection = True
+                raw_path = urlsplit(self.path).path
+                m = _STAGE_ONLY_DOWNLOAD_PATH_RE.fullmatch(raw_path)
+                if m is None:
+                    self._send_json_err(404, "NOT_FOUND", "Not found")
+                    return
+                if self.command not in ("GET", "HEAD"):
+                    self._send_json_err(405, "METHOD_NOT_ALLOWED", "Method not allowed")
+                    return
+                if parent_srv._is_enabled_fn is not None:
+                    try:
+                        if not parent_srv._is_enabled_fn():
+                            self._send_json_err(404, "NOT_FOUND", "Not found")
+                            return
+                    except Exception:
+                        self._send_json_err(404, "NOT_FOUND", "Not found")
+                        return
+
+                stage_id = m.group(1)
+                auth_vals = self.headers.get_all("Authorization") or []
+                if len(auth_vals) != 1:
+                    self._send_json_err(401, "UNAUTHORIZED", "Missing or invalid stage download token")
+                    return
+                raw_auth = str(auth_vals[0] or "").strip()
+                if not raw_auth.startswith("Bearer "):
+                    self._send_json_err(401, "UNAUTHORIZED", "Missing or invalid stage download token")
+                    return
+                token = raw_auth[7:].strip()
+                if not _STAGE_DOWNLOAD_TOKEN_RE.fullmatch(token):
+                    self._send_json_err(401, "UNAUTHORIZED", "Invalid stage download token")
+                    return
+
+                try:
+                    store = parent_srv._get_store()
+                    valid = store.verify_download_token(token, stage_id)
+                except Exception:
+                    valid = False
+                if not valid:
+                    self._send_json_err(401, "UNAUTHORIZED", "Invalid or expired stage download token")
+                    return
+
+                blob_path = store.get_stage_blob_path(stage_id)
+                if blob_path is None or not blob_path.is_file():
+                    self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
+                    return
+
+                try:
+                    blob_size = int(blob_path.stat().st_size)
+                except OSError:
+                    self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(blob_size))
+                self.send_header("X-REXP-Stage-Sha256", stage_id)
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD":
+                    with open(blob_path, "rb") as bf:
+                        while True:
+                            chunk = bf.read(_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                self.wfile.flush()
+
+            do_GET = _handle
+            do_HEAD = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+            do_DELETE = _handle
+            do_OPTIONS = _handle
+
+        super().__init__((clean_host, int(port)), _StageOnlyHandler)
+
+    def _get_store(self) -> JobStageStore:
+        ref = self._stage_store_ref
+        return ref() if callable(ref) else ref
+
+    @property
+    def host(self) -> str:
+        return self._bind_host
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        if ":" in self._bind_host:
+            return f"http://[{self._bind_host}]:{self.port}"
+        return f"http://{self._bind_host}:{self.port}"
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                msg = b'{"ok":false,"error":"Too many connections"}'
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(msg)}\r\n\r\n".encode("ascii")
+                    + msg
+                )
+            except OSError:
+                pass
+            finally:
+                try:
+                    request.close()
+                except OSError:
+                    pass
+            return
+        with self._sock_lock:
+            self._active_sockets.add(request)
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._sock_lock:
+                self._active_sockets.discard(request)
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._sock_lock:
+                self._active_sockets.discard(request)
+            self._conn_sem.release()
+
+    def start(self) -> None:
+        with self._lifecycle_lock:
+            if self._stopped:
+                raise RuntimeError("StageDownloadServer has already been stopped")
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(
+                target=self.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                name=f"rexp-stage-dl-{self.port}",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+
+    def stop(self) -> None:
+        with self._lifecycle_lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            t = self._thread
+            self._thread = None
+        try:
+            self.shutdown()
+        except Exception:
+            pass
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=3.0)
+        with self._sock_lock:
+            open_socks = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in open_socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            self.server_close()
+        except Exception:
+            pass
+
+
 def build_staged_job_command(
     *,
     user_command: str,
     stage_id: str,
     stage_target_dir: str | None = None,
 ) -> str:
-    """Wrap `user_command` in a pure POSIX `/bin/sh` content-addressed pull + cache + SHA-256 verify bootstrap.
+    """Wrap `user_command` in a hardened pure POSIX `/bin/sh` pull + cache + SHA-256 verify bootstrap.
 
-    Environment contract expected by the wrapper:
-    - `REXP_STAGE_URLS`: space- or comma-separated candidate Hub base URLs
-    - `REXP_STAGE_TOKEN`: scoped HMAC download token (passed via `curl -K -` stdin so it NEVER appears in `ps` argv)
-    - `REXP_STAGE_SHA256`: expected archive SHA-256 (defaults to `stage_id`)
-    - `REXP_STAGE_INSECURE_TLS`: optional `"1"` to pass `-k` to `curl` for self-signed TLS
+    Security invariants (P0-3):
+    - Sets `umask 077` before creating any cache/workdir/temp artifact.
+    - Prefers per-user private NVMe dir `/root/autodl-tmp/rexp-users/${_rexp_uid}` or `$HOME/.cache/rexp-stages`
+      before falling back to `${TMPDIR:-/tmp}/.rexp-stage-cache-${_rexp_uid}`.
+    - Verifies cache dir is an owner-owned, non-symlink `0700` directory (fail-closed on `0777` or symlink).
+    - Places `.lock` inside verified `0700` cache dir and rejects symlinked lock/cache files.
+    - Creates default workdir atomically via `mktemp -d` (`0700`, unpredictable) and verifies ownership/mode.
+    - Copies verified archive into a private temp file inside `0700` workdir, re-verifies `sha256sum` on that
+      private copy immediately before `tar -xzf`, then removes the temp copy before executing `user_command`.
     """
     clean_stage_id = validate_stage_id(stage_id)
     clean_target_dir = validate_stage_target_dir(stage_target_dir)
@@ -1353,29 +2141,68 @@ def build_staged_job_command(
     q_stage_id = shlex.quote(clean_stage_id)
     if clean_target_dir is not None:
         q_target = shlex.quote(clean_target_dir)
-        work_dir_block = f"_rexp_work_dir={q_target}"
+        work_dir_block = (
+            f"_rexp_work_dir={q_target}\n"
+            'mkdir -m 0700 -p "$_rexp_work_dir" || exit 1\n'
+            'if [ ! -d "$_rexp_work_dir" ] || [ -L "$_rexp_work_dir" ] || [ ! -O "$_rexp_work_dir" ]; then\n'
+            '  echo "[rexp-stage] ERROR: unsafe stageTargetDir: ${_rexp_work_dir}" >&2\n'
+            '  exit 1\n'
+            'fi'
+        )
     else:
         work_dir_block = (
-            'if [ -d /root/autodl-tmp ] && [ -w /root/autodl-tmp ]; then\n'
-            '  _rexp_work_dir="/root/autodl-tmp/rexp-jobs/${_rexp_uid}/${SLURM_JOB_ID:-$$}"\n'
+            'if [ -n "${SLURM_TMPDIR:-}" ] && [ -d "$SLURM_TMPDIR" ] && [ ! -L "$SLURM_TMPDIR" ] && [ -O "$SLURM_TMPDIR" ] && [ -w "$SLURM_TMPDIR" ]; then\n'
+            '  _rexp_work_base="$SLURM_TMPDIR"\n'
+            'elif [ -d "$_rexp_nvme_user_dir" ] && [ ! -L "$_rexp_nvme_user_dir" ] && [ -O "$_rexp_nvme_user_dir" ] && [ -w "$_rexp_nvme_user_dir" ]; then\n'
+            '  _rexp_work_base="$_rexp_nvme_user_dir"\n'
             'else\n'
-            '  _rexp_work_dir="${TMPDIR:-/tmp}/rexp-jobs-${_rexp_uid}/${SLURM_JOB_ID:-$$}"\n'
-            'fi'
+            '  _rexp_work_base="${TMPDIR:-/tmp}"\n'
+            'fi\n'
+            '_rexp_work_dir="$(mktemp -d "${_rexp_work_base}/rexp-job-${SLURM_JOB_ID:-$$}.XXXXXX")" || exit 1\n'
+            'chmod 0700 "$_rexp_work_dir" || exit 1\n'
+            '_rexp_verify_private_dir "$_rexp_work_dir" || exit 1'
         )
 
     return (
+        'umask 077\n'
         f"_rexp_stage_id={q_stage_id}\n"
         '_rexp_expect_sha="${REXP_STAGE_SHA256:-$_rexp_stage_id}"\n'
         '_rexp_uid="${USER:-$(id -u 2>/dev/null || echo user)}"\n'
-        'if [ -d /root/autodl-tmp ] && [ -w /root/autodl-tmp ]; then\n'
-        '  _rexp_cache_dir="/root/autodl-tmp/.rexp-stage-cache-${_rexp_uid}"\n'
+        '_rexp_nvme_user_dir="/root/autodl-tmp/rexp-users/${_rexp_uid}"\n'
+        '_rexp_verify_private_dir() {\n'
+        '  _d="$1"\n'
+        '  if [ ! -d "$_d" ] || [ -L "$_d" ] || [ ! -O "$_d" ]; then\n'
+        '    echo "[rexp-stage] ERROR: unsafe non-private directory: ${_d}" >&2\n'
+        '    return 1\n'
+        '  fi\n'
+        '  _perm="$(stat -c \'%a\' "$_d" 2>/dev/null || stat -f \'%Lp\' "$_d" 2>/dev/null || true)"\n'
+        '  if [ "$_perm" != "700" ]; then\n'
+        '    echo "[rexp-stage] ERROR: directory ${_d} must have mode 0700 (got ${_perm:-unknown})" >&2\n'
+        '    return 1\n'
+        '  fi\n'
+        '  return 0\n'
+        '}\n'
+        'if [ -d "$_rexp_nvme_user_dir" ] && [ ! -L "$_rexp_nvme_user_dir" ] && [ -O "$_rexp_nvme_user_dir" ] && [ -w "$_rexp_nvme_user_dir" ]; then\n'
+        '  _rexp_cache_dir="${_rexp_nvme_user_dir}/.rexp-stage-cache"\n'
+        'elif [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ ! -L "$HOME" ] && [ -O "$HOME" ] && [ -w "$HOME" ]; then\n'
+        '  _rexp_cache_dir="${HOME}/.cache/rexp-stages"\n'
         'else\n'
         '  _rexp_cache_dir="${TMPDIR:-/tmp}/.rexp-stage-cache-${_rexp_uid}"\n'
         'fi\n'
-        'mkdir -p "$_rexp_cache_dir" || exit 1\n'
+        'mkdir -m 0700 -p "$_rexp_cache_dir" || exit 1\n'
+        '_rexp_verify_private_dir "$_rexp_cache_dir" || exit 1\n'
         '_rexp_cached_tgz="${_rexp_cache_dir}/${_rexp_expect_sha}.tar.gz"\n'
+        '_rexp_lock_file="${_rexp_cache_dir}/${_rexp_expect_sha}.tar.gz.lock"\n'
+        'if [ -L "$_rexp_cached_tgz" ]; then\n'
+        '  echo "[rexp-stage] ERROR: symlinked cache file refused: ${_rexp_cached_tgz}" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'if [ -L "$_rexp_lock_file" ]; then\n'
+        '  echo "[rexp-stage] ERROR: symlinked lock file refused: ${_rexp_lock_file}" >&2\n'
+        '  exit 1\n'
+        'fi\n'
         '_rexp_need_dl=1\n'
-        'if [ -f "$_rexp_cached_tgz" ]; then\n'
+        'if [ -f "$_rexp_cached_tgz" ] && [ ! -L "$_rexp_cached_tgz" ]; then\n'
         '  _rexp_got_sha="$(sha256sum "$_rexp_cached_tgz" 2>/dev/null)"\n'
         '  _rexp_got_sha="${_rexp_got_sha%% *}"\n'
         '  if [ "$_rexp_got_sha" = "$_rexp_expect_sha" ]; then\n'
@@ -1386,6 +2213,10 @@ def build_staged_job_command(
         'fi\n'
         'if [ "$_rexp_need_dl" -eq 1 ]; then\n'
         '  _rexp_ensure_cached() {\n'
+        '    if [ -L "$_rexp_cached_tgz" ]; then\n'
+        '      echo "[rexp-stage] ERROR: symlinked cache file refused: ${_rexp_cached_tgz}" >&2\n'
+        '      return 1\n'
+        '    fi\n'
         '    if [ -f "$_rexp_cached_tgz" ]; then\n'
         '      _rexp_got_sha="$(sha256sum "$_rexp_cached_tgz" 2>/dev/null)"\n'
         '      _rexp_got_sha="${_rexp_got_sha%% *}"\n'
@@ -1402,7 +2233,7 @@ def build_staged_job_command(
         '    _rexp_dl_ok=0\n'
         '    _rexp_tls_flag=""\n'
         '    if [ "${REXP_STAGE_INSECURE_TLS:-0}" = "1" ]; then _rexp_tls_flag="-k"; fi\n'
-        '    _rexp_tmp_tgz="$(mktemp "${_rexp_cache_dir}/.tmp.XXXXXX" 2>/dev/null || printf \'%s/.tmp.%s\' "$_rexp_cache_dir" "$$")"\n'
+        '    _rexp_tmp_tgz=""\n'
         '    _rexp_urls="${REXP_STAGE_URLS:-}"\n'
         '    while [ -n "$_rexp_urls" ]; do\n'
         '      case "$_rexp_urls" in\n'
@@ -1417,6 +2248,7 @@ def build_staged_job_command(
         '      [ -n "$_rexp_base" ] || continue\n'
         '      case "$_rexp_base" in *\'"\'*|*\'\\\'*) continue ;; esac\n'
         '      rm -f "$_rexp_tmp_tgz"\n'
+        '      _rexp_tmp_tgz="$(mktemp "${_rexp_cache_dir}/.tmp.XXXXXX")" || return 1\n'
         '      if {\n'
         '        printf \'url = "%s/api/plugins/jobs/stages/%s/download"\\n\' "$_rexp_base" "$_rexp_stage_id"\n'
         '        if [ -n "${REXP_STAGE_TOKEN:-}" ]; then\n'
@@ -1442,16 +2274,34 @@ def build_staged_job_command(
         '    fi\n'
         '    return 0\n'
         '  }\n'
+        '  if [ -L "$_rexp_lock_file" ]; then\n'
+        '    echo "[rexp-stage] ERROR: symlinked lock file refused: ${_rexp_lock_file}" >&2\n'
+        '    exit 1\n'
+        '  fi\n'
         '  if command -v flock >/dev/null 2>&1; then\n'
-        '    ( flock 9 || exit 1; _rexp_ensure_cached ) 9>"${_rexp_cached_tgz}.lock" || exit 1\n'
+        '    ( flock 9 || exit 1; _rexp_ensure_cached ) 9>"$_rexp_lock_file" || exit 1\n'
         '  else\n'
         '    _rexp_ensure_cached || exit 1\n'
         '  fi\n'
         '  unset -f _rexp_ensure_cached\n'
         'fi\n'
         f"{work_dir_block}\n"
-        'mkdir -p "$_rexp_work_dir" || exit 1\n'
-        'tar -xzf "$_rexp_cached_tgz" -C "$_rexp_work_dir" || exit 1\n'
+        'if [ -L "$_rexp_cached_tgz" ] || [ ! -f "$_rexp_cached_tgz" ]; then\n'
+        '  echo "[rexp-stage] ERROR: cached stage archive missing or symlinked" >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        '_rexp_private_tgz="$(mktemp "${_rexp_work_dir}/.rexp-stage-unpack.XXXXXX")" || exit 1\n'
+        'cp -f "$_rexp_cached_tgz" "$_rexp_private_tgz" || { rm -f "$_rexp_private_tgz"; exit 1; }\n'
+        '_rexp_unpack_sha="$(sha256sum "$_rexp_private_tgz" 2>/dev/null)"\n'
+        '_rexp_unpack_sha="${_rexp_unpack_sha%% *}"\n'
+        'if [ "$_rexp_unpack_sha" != "$_rexp_expect_sha" ]; then\n'
+        '  echo "[rexp-stage] ERROR: private stage copy SHA-256 mismatch (expected ${_rexp_expect_sha}, got ${_rexp_unpack_sha})" >&2\n'
+        '  rm -f "$_rexp_private_tgz"\n'
+        '  exit 1\n'
+        'fi\n'
+        'tar -xzf "$_rexp_private_tgz" -C "$_rexp_work_dir" || { rm -f "$_rexp_private_tgz"; exit 1; }\n'
+        'rm -f "$_rexp_private_tgz"\n'
+        'unset -f _rexp_verify_private_dir\n'
         'unset REXP_STAGE_TOKEN\n'
         'export REXP_STAGED_DIR="$_rexp_work_dir"\n'
         'cd "$_rexp_work_dir" || exit 1\n'

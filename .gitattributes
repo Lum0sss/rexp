@@ -1,0 +1,4 @@
+# Enforce LF line endings for POSIX shell scripts and systemd service units
+# so Windows checkouts never introduce CRLF into Linux cluster hooks.
+*.sh text eol=lf
+*.service text eol=lf

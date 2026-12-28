@@ -51,6 +51,7 @@ import {
   noGpuHourlyOf,
   phaseOfInstance,
   PROVIDER_SHORT,
+  providerStatusMeta,
   regionErrorList,
   scaleTotals,
   slurmAttachLabel,
@@ -729,7 +730,9 @@ function ProviderCard({
   const listError = state?.error?.trim() || "";
   const regionErrors = regionErrorList(state?.regionErrors);
   const walletError = (wallet?.error || "").trim();
-  const statusTone: DotTone = !p.enabled ? "off" : listError ? "crit" : regionErrors.length || walletError ? "warn" : p.configured ? "ok" : "standby";
+  const status = providerStatusMeta(p);
+  const statusTone: DotTone =
+    status.state === "disabled" ? "off" : listError ? "crit" : regionErrors.length || walletError ? "warn" : status.state === "ready" ? "ok" : "standby";
   const balance =
     p.configured && wallet && !walletError && wallet.balance !== null && wallet.balance !== undefined
       ? money(wallet.balance, wallet.currency)
@@ -746,8 +749,12 @@ function ProviderCard({
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-ink" title={p.name}>
           {PROVIDER_SHORT[String(p.id)] ?? p.name ?? String(p.id)}
         </span>
-        <span className={cn("ml-auto shrink-0 text-[11px] font-medium", p.configured ? "text-ok" : "text-ink-3")}>
-          {!p.enabled ? "已停用" : p.configured ? "已接入" : "未配置，待机"}
+        <span
+          data-testid="provider-state"
+          data-state={status.state}
+          className={cn("ml-auto shrink-0 text-[11px] font-medium", status.state === "ready" ? "text-ok" : "text-ink-3")}
+        >
+          {status.label}
         </span>
       </header>
 
@@ -764,12 +771,12 @@ function ProviderCard({
         </Readout>
       </div>
 
-      <p className="mt-2.5 line-clamp-2 min-h-[2.4em] text-[11px] leading-[1.2] text-ink-3" title={p.message}>
-        {p.configured
-          ? capTags.length
-            ? `支持 ${capTags.join("、")}`
-            : "已接入"
-          : p.message || "未配置访问凭据，插件静默待机，不会发起任何请求"}
+      <p
+        data-testid="provider-detail"
+        className="mt-2.5 line-clamp-2 min-h-[2.4em] text-[11px] leading-[1.2] text-ink-3"
+        title={status.title}
+      >
+        {status.state === "ready" && capTags.length ? `支持 ${capTags.join("、")}` : status.detail}
       </p>
 
       {(listError || regionErrors.length > 0 || walletError) && (

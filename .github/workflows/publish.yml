@@ -83,10 +83,13 @@ jobs:
             tests/test_integration_kernel_io.py \
             tests/test_integration_cloud_http.py \
             tests/test_integration_preempt_gate_and_daemon.py \
+            tests/test_graybox_state_and_os.py \
             tests/test_blackbox_http_mcp_slurm.py \
             tests/test_blackbox_preempt_hub_mcp.py \
+            tests/test_preempt_complex_scenarios.py \
             tests/test_account_bindings.py \
             tests/test_api_keys.py \
+            tests/test_free_vram_threshold.py \
             tests/test_zone_storage_and_asgi.py \
             tests/test_colab_and_scnet_bw1000.py \
             tests/test_cloud_slurm_attach.py \

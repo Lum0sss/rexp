@@ -1322,6 +1322,231 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertNotIn("inlineFiles", d_spec)
         self.assertNotIn("SECRET_SHOULD_NOT_APPEAR", json.dumps(d_spec))
 
+    def test_p1_5_p1_6_p1_9_p1_10_p2_15_jobs_security_hardening(self) -> None:
+        slurm = self.kernel.plugin_host.get_active_scheduler()
+        assert isinstance(slurm, SlurmSchedulerPlugin)
+        store = self.kernel.plugin_host.store
+
+        # ------------------------------------------------------------------
+        # 1. P1-9: Uniform job log ownership check across /tmp, extraLogRoots, and workdir!
+        # ------------------------------------------------------------------
+        extra_log_dir = self.root / "p19_logs"
+        extra_log_dir.mkdir(parents=True, exist_ok=True)
+        alice_log = extra_log_dir / "rexp-slurm-8930.out"
+        alice_log.write_text("ALICE_PRIVATE_TMP_LOG\n", encoding="utf-8")
+        orig_extra = list(slurm.extra_log_roots)
+        slurm.extra_log_roots = [extra_log_dir.as_posix()]
+        try:
+            store.save_job_meta("8930", user="alice_kss", stdout=alice_log.as_posix())
+            # Owner alice -> 200
+            st_a, b_a = self._call("GET", "/api/plugins/jobs/8930/logs", "alice")
+            self.assertEqual(st_a, 200, b_a)
+            self.assertIn("ALICE_PRIVATE_TMP_LOG", b_a["content"])
+            # Other writer bob -> 403 FORBIDDEN (even though log is inside allowed root!)
+            st_b, b_b = self._call("GET", "/api/plugins/jobs/8930/logs", "bob")
+            self.assertEqual(st_b, 403, b_b)
+            self.assertEqual(b_b["errorDetail"]["code"], "FORBIDDEN")
+            # Viewer charlie -> 403 FORBIDDEN
+            st_v, b_v = self._call_with_groups("GET", "/api/plugins/jobs/8930/logs", "viewer_u", groups="viewers")
+            self.assertEqual(st_v, 403, b_v)
+            self.assertEqual(b_v["errorDetail"]["code"], "FORBIDDEN")
+            # Admin -> 200
+            st_adm, b_adm = self._call_with_groups("GET", "/api/plugins/jobs/8930/logs", "admin_user", groups="admin")
+            self.assertEqual(st_adm, 200, b_adm)
+            self.assertIn("ALICE_PRIVATE_TMP_LOG", b_adm["content"])
+        finally:
+            slurm.extra_log_roots = orig_extra
+
+        # ------------------------------------------------------------------
+        # 2. P1-10: Dynamic runtime stageDir + telemetry.db + Colab workdir protected even under /tmp!
+        # ------------------------------------------------------------------
+        custom_stage_dir = "/tmp/rexp-custom-stage-p110"
+        custom_colab_dir = "/tmp/rexp-custom-colab-p110"
+        orig_log_dir = slurm.log_dir
+        orig_tel_db = getattr(store, "sqlite_path", None)
+        self.kernel.registry.set_plugin_config("modules", "jobs", {"stageDir": custom_stage_dir}, persist=False)
+        self.kernel.registry.set_plugin_config("modules", "colab", {"workDir": custom_colab_dir}, persist=False)
+        try:
+            slurm.log_dir = "/tmp"
+            store.sqlite_path = Path("/tmp/rexp-custom-tel-p110/telemetry.db")
+            for forbidden_target in (
+                f"{custom_stage_dir}/.stage_hmac_key",
+                f"{custom_stage_dir}/stages.db",
+                "/tmp/rexp-custom-tel-p110/telemetry.db",
+                f"{custom_colab_dir}/session.py",
+            ):
+                st_sub, b_sub = self._call(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    "alice",
+                    {"name": "p110-atk", "command": "echo hi", "outputPath": forbidden_target},
+                )
+                self.assertEqual(st_sub, 400, f"submit target={forbidden_target} -> {st_sub} {b_sub}")
+                self.assertEqual(b_sub["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+
+                store.save_job_meta("8940", user="alice_kss", stdout=forbidden_target)
+                st_rd, b_rd = self._call("GET", "/api/plugins/jobs/8940/logs", "alice")
+                self.assertEqual(st_rd, 403, f"log read target={forbidden_target} -> {st_rd} {b_rd}")
+                self.assertEqual(b_rd["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+        finally:
+            slurm.log_dir = orig_log_dir
+            store.sqlite_path = orig_tel_db
+            self.kernel.registry.set_plugin_config("modules", "jobs", {"stageDir": ""}, persist=False)
+            self.kernel.registry.set_plugin_config("modules", "colab", {"workDir": ""}, persist=False)
+
+        # ------------------------------------------------------------------
+        # 3. P1-5: Multi-owner stage deduplication & 404 (no 403 oracle!) for non-owners over HTTP routes!
+        # ------------------------------------------------------------------
+        st_a1, b_a1 = self._call(
+            "POST",
+            "/api/plugins/jobs/stage",
+            "alice",
+            {"label": "alice-private", "files": [{"path": "run.py", "content": "print('shared-p15')\n"}]},
+        )
+        self.assertEqual(st_a1, 200, b_a1)
+        sid = b_a1["stageId"]
+        self.assertEqual(b_a1["createdBy"], "alice")
+
+        # Bob uploads identical files -> deduplicated=True, createdBy='bob', label='bob-private'
+        st_b1, b_b1 = self._call(
+            "POST",
+            "/api/plugins/jobs/stage",
+            "bob",
+            {"label": "bob-private", "files": [{"path": "run.py", "content": "print('shared-p15')\n"}]},
+        )
+        self.assertEqual(st_b1, 200, b_b1)
+        self.assertTrue(b_b1["deduplicated"])
+        self.assertEqual(b_b1["stageId"], sid)
+        self.assertEqual(b_b1["createdBy"], "bob")
+        self.assertEqual(b_b1["label"], "bob-private")
+
+        # Non-owner charlie gets 404 STAGE_NOT_FOUND (NEVER 403 existence oracle!) on GET, DELETE, and submit!
+        st_c_get, b_c_get = self._call("GET", f"/api/plugins/jobs/stages/{sid}", "charlie")
+        self.assertEqual(st_c_get, 404, b_c_get)
+        self.assertEqual(b_c_get["errorDetail"]["code"], "STAGE_NOT_FOUND")
+
+        st_c_del, b_c_del = self._call("DELETE", f"/api/plugins/jobs/stages/{sid}", "charlie")
+        self.assertEqual(st_c_del, 404, b_c_del)
+        self.assertEqual(b_c_del["errorDetail"]["code"], "STAGE_NOT_FOUND")
+
+        self.hub_store.upsert_user_node_binding(username="charlie", node_id="kss", server_username="charlie_kss")
+        st_c_sub, b_c_sub = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "charlie",
+            {"name": "steal-stage", "command": "python run.py", "stageId": sid},
+        )
+        self.assertEqual(st_c_sub, 404, b_c_sub)
+        self.assertEqual(b_c_sub["errorDetail"]["code"], "STAGE_NOT_FOUND")
+
+        # Alice deletes her ownership -> Bob STILL sees & can access the stage!
+        st_a_del, b_a_del = self._call("DELETE", f"/api/plugins/jobs/stages/{sid}", "alice")
+        self.assertEqual(st_a_del, 200, b_a_del)
+        st_a_gone, _ = self._call("GET", f"/api/plugins/jobs/stages/{sid}", "alice")
+        self.assertEqual(st_a_gone, 404)
+        st_b_still, b_b_still = self._call("GET", f"/api/plugins/jobs/stages/{sid}", "bob")
+        self.assertEqual(st_b_still, 200, b_b_still)
+        self.assertEqual(b_b_still["stage"]["createdBy"], "bob")
+
+        # ------------------------------------------------------------------
+        # 4. P1-6: Partition/nodelist-aware stage candidate URLs (no 127.0.0.1 leak on non-cloud!)
+        # ------------------------------------------------------------------
+        self.kernel.registry.set_plugin_config(
+            "modules",
+            "jobs",
+            {"stageBaseUrl": "https://hub.example.org:8800"},
+            persist=False,
+        )
+        self.kernel.registry.set_plugin_config(
+            "modules",
+            "cloud",
+            {"slurmCloud": {"enabled": True, "partition": "zone-cloud", "hubStageForwardPort": 16800, "hubLocalPort": 0}},
+            persist=False,
+        )
+        try:
+            non_cloud_urls = jobs_mod._resolve_stage_candidate_urls(self.kernel, partition="zone-a")
+            self.assertEqual(non_cloud_urls, ["https://hub.example.org:8800"])
+            self.assertFalse(any("127.0.0.1" in u for u in non_cloud_urls))
+
+            cloud_urls = jobs_mod._resolve_stage_candidate_urls(self.kernel, partition="zone-cloud")
+            self.assertEqual(cloud_urls[0], "http://127.0.0.1:16800")
+            self.assertIn("https://hub.example.org:8800", cloud_urls)
+
+            # Without stageBaseUrl and without bound runtime_port: non-cloud MUST NOT emit hardcoded 127.0.0.1:8765!
+            self.kernel.registry.set_plugin_config("modules", "jobs", {"stageBaseUrl": ""}, persist=False)
+            unconfigured_urls = jobs_mod._resolve_stage_candidate_urls(self.kernel, partition="zone-a")
+            self.assertFalse(any("127.0.0.1:8765" in u for u in unconfigured_urls))
+        finally:
+            self.kernel.registry.set_plugin_config("modules", "jobs", {"stageBaseUrl": ""}, persist=False)
+            self.kernel.registry.set_plugin_config("modules", "cloud", {"slurmCloud": {"enabled": False}}, persist=False)
+
+        # ------------------------------------------------------------------
+        # 5. P2-15: submitAsUser=False ignores untrusted body["user"] from non-admin
+        #    AND allows caller to report/read logs on their own job running under Hub OS account!
+        # ------------------------------------------------------------------
+        orig_submit_as_user = slurm.submit_as_user
+        slurm.submit_as_user = False
+        fake_pwd = _FakePwd({"hubowner": 1000, "alice": 1500, "alice_kss": 2101, "bob": 1501, "bob_kss": 2102})
+        orig_get_detail = slurm.get_job_detail
+        orig_jobs_pwd = jobs_mod.pwd
+        orig_slurm_pwd = slurm_mod.pwd
+        orig_jobs_os_user = jobs_mod.resolve_local_os_user
+        orig_slurm_os_user = slurm_mod.resolve_local_os_user
+        try:
+            jobs_mod.pwd = fake_pwd  # type: ignore[assignment]
+            slurm_mod.pwd = fake_pwd  # type: ignore[assignment]
+            jobs_mod.resolve_local_os_user = lambda: "hubowner"
+            slurm_mod.resolve_local_os_user = lambda: "hubowner"
+
+            # Alice passes untrusted `user: "bob"` -> MUST be ignored!
+            st_p215, b_p215 = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {"name": "p215-job", "command": "echo ok", "user": "bob"},
+            )
+            self.assertEqual(st_p215, 200, b_p215)
+            jid_p215 = str(b_p215["jobId"])
+            saved_meta = store.get_job_meta(jid_p215)
+            self.assertIsNotNone(saved_meta)
+            assert saved_meta is not None
+            self.assertNotEqual(saved_meta.get("user"), "bob")
+            self.assertIn(saved_meta.get("user"), ("alice", "alice_kss"))
+
+            # Live Slurm squeue reports the job running under Hub service OS user `hubowner` (uid 1000)
+            slurm.get_job_detail = lambda _jid: {
+                "jobId": jid_p215,
+                "user": "hubowner",
+                "userId": 1000,
+                "state": "running",
+            }
+            # Alice CAN report progress on her own running job!
+            st_r_a, b_r_a = self._call(
+                "POST",
+                f"/api/plugins/jobs/{jid_p215}/report",
+                "alice",
+                {"progress": 42, "stage": "train"},
+            )
+            self.assertEqual(st_r_a, 200, b_r_a)
+            self.assertEqual(b_r_a["data"]["progress"], 42.0)
+
+            # Bob CANNOT report progress on Alice's job!
+            st_r_b, b_r_b = self._call(
+                "POST",
+                f"/api/plugins/jobs/{jid_p215}/report",
+                "bob",
+                {"progress": 99, "stage": "hijack"},
+            )
+            self.assertEqual(st_r_b, 403, b_r_b)
+            self.assertEqual(b_r_b["errorDetail"]["code"], "FORBIDDEN")
+        finally:
+            jobs_mod.pwd = orig_jobs_pwd
+            slurm_mod.pwd = orig_slurm_pwd
+            jobs_mod.resolve_local_os_user = orig_jobs_os_user
+            slurm_mod.resolve_local_os_user = orig_slurm_os_user
+            slurm.get_job_detail = orig_get_detail
+            slurm.submit_as_user = orig_submit_as_user
+
 
 if __name__ == "__main__":
     unittest.main()

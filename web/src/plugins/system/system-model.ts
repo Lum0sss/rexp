@@ -38,6 +38,23 @@ export function staticHostsView(user: RoleHolder): StaticHostsView {
 /** The binding wildcard: one Linux account on every node. Never a node of its own. */
 export const ALL_NODES = "*";
 
+/** Mirrors the Hub's `MIN_NON_SYSTEM_UID`: `PUT /bindings` and the UID probe refuse lower UIDs (400 `INVALID_UID`). */
+export const MIN_BINDING_UID = 1000;
+
+/** Placeholder / tooltip copy for the UID field, kept in step with `MIN_BINDING_UID`. */
+export const BINDING_UID_HINT = `>= ${MIN_BINDING_UID}，推荐 2000+`;
+
+/** The optional UID field: blank → `null` (no UID); otherwise a whole number the Hub will accept. */
+export function parseBindingUid(text: string): { ok: true; uid: number | null } | { ok: false; error: string } {
+  const t = text.trim();
+  if (!t) return { ok: true, uid: null };
+  const n = Number(t);
+  if (!Number.isInteger(n) || n < MIN_BINDING_UID) {
+    return { ok: false, error: `UID 必须是 >= ${MIN_BINDING_UID} 的整数（非系统账号），推荐 2000+` };
+  }
+  return { ok: true, uid: n };
+}
+
 export interface BindingNodeOption {
   /** What a binding stores as `nodeId`: the Slurm node name, else the Hub node id. */
   id: string;

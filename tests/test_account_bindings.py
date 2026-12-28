@@ -971,28 +971,61 @@ class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
         from rexp.hub.kernel.app import create_hub_kernel
         from rexp.hub.kernel.contracts import AuthContext
         from rexp.hub.kernel.host import RouteError
-        from rexp.hub.store import MIN_NON_SYSTEM_UID
+        from rexp.hub.store import MAX_NON_SYSTEM_UID, MIN_NON_SYSTEM_UID, validate_non_system_uid
 
         self.assertEqual(MIN_NON_SYSTEM_UID, 1000)
+        self.assertEqual(MAX_NON_SYSTEM_UID, 4294967294)
         store = HubStore(self.root / "sys-uid-hub")
         try:
-            # 1. HubStore.upsert_user_node_binding rejects UID 0, 1, 500, 999 with 400 INVALID_UID
-            for bad_uid in (-1, 0, 1, 500, 999):
+            # 1. HubStore.upsert_user_node_binding & set_binding reject system/nobody/overflow/non-int UIDs (P2-7)
+            bad_uids: tuple[object, ...] = (
+                -1,
+                0,
+                1,
+                500,
+                999,
+                65534,
+                4294967295,
+                2**40,
+                2**64,
+                True,
+                False,
+                1000.0,
+                "1_000",
+                "1000",
+            )
+            for bad_uid in bad_uids:
                 with self.assertRaises(AccountBindingError) as cm:
                     store.upsert_user_node_binding(
                         "alice",
                         "node-a",
                         "alice_remote",
-                        uid=bad_uid,
+                        uid=bad_uid,  # type: ignore[arg-type]
                     )
-                self.assertEqual(cm.exception.status, 400, f"uid={bad_uid}")
-                self.assertEqual(cm.exception.code, "INVALID_UID", f"uid={bad_uid}")
+                self.assertEqual(cm.exception.status, 400, f"upsert uid={bad_uid!r}")
+                self.assertEqual(cm.exception.code, "INVALID_UID", f"upsert uid={bad_uid!r}")
 
-            # UID >= 1000 succeeds
+                with self.assertRaises(AccountBindingError) as cm_set:
+                    store.set_binding("alice", "node-a", "inst-a", bad_uid)  # type: ignore[arg-type]
+                self.assertEqual(cm_set.exception.status, 400, f"set_binding uid={bad_uid!r}")
+                self.assertEqual(cm_set.exception.code, "INVALID_UID", f"set_binding uid={bad_uid!r}")
+
+            # Strict ASCII digits check on validate_non_system_uid(allow_string=True)
+            for bad_str in ("1_000", "+1000", " 1000", "65534", "4294967295", str(2**40), "0", "999"):
+                with self.assertRaises(AccountBindingError, msg=f"bad_str={bad_str!r}"):
+                    validate_non_system_uid(bad_str, allow_string=True)
+            self.assertEqual(validate_non_system_uid("1000", allow_string=True), 1000)
+            self.assertEqual(validate_non_system_uid("4294967294", allow_string=True), 4294967294)
+
+            # Valid boundary UIDs succeed (1000 and 4294967294)
             ok_row = store.upsert_user_node_binding("alice", "node-a", "alice_remote", uid=1000)
             self.assertEqual(ok_row["uid"], 1000)
+            ok_max = store.upsert_user_node_binding("alice", "node-max", "alice_max", uid=4294967294)
+            self.assertEqual(ok_max["uid"], 4294967294)
+            ok_set = store.set_binding("bob_set", "node-set", "inst-set", 2000)
+            self.assertEqual(ok_set["uid"], 2000)
 
-            # 2. probe-uid over REAL SshRunner executable shim rejects remote UID < 1000 with 400 INVALID_UID
+            # 2. probe-uid & PUT /api/plugins/auth/bindings over REAL SshRunner executable shim reject bad/overflow/underscore UIDs
             shim_py = self.root / "_fake_probe_ssh.py"
             shim_py.write_text(
                 "import sys\n"
@@ -1001,6 +1034,14 @@ class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
                 "    print('500')\n"
                 "elif 'sys_999' in cmd:\n"
                 "    print('999')\n"
+                "elif 'uid_nobody' in cmd:\n"
+                "    print('65534')\n"
+                "elif 'uid_u32max' in cmd:\n"
+                "    print('4294967295')\n"
+                "elif 'uid_huge' in cmd:\n"
+                "    print(str(2**40))\n"
+                "elif 'uid_under' in cmd:\n"
+                "    print('1_000')\n"
                 "elif 'ok_2101' in cmd:\n"
                 "    print('2101')\n"
                 "else:\n"
@@ -1054,7 +1095,23 @@ class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
                     strategy="forward-auth",
                     authenticated=True,
                 )
-                for sys_srv in ("sys_500", "sys_999"):
+                for bad_route_uid in (0, 999, 65534, 4294967295, 2**40, 2**64, True, 1000.5, "1_000"):
+                    with self.assertRaises(RouteError) as put_err:
+                        kernel.router.dispatch(
+                            "PUT",
+                            "/api/plugins/auth/bindings",
+                            body={
+                                "username": "alice",
+                                "nodeId": "node-probe",
+                                "serverUsername": "alice_r",
+                                "uid": bad_route_uid,
+                            },
+                            user=admin,
+                        )
+                    self.assertEqual(put_err.exception.status, 400, f"PUT uid={bad_route_uid!r}")
+                    self.assertEqual(put_err.exception.code, "INVALID_UID", f"PUT uid={bad_route_uid!r}")
+
+                for sys_srv in ("sys_500", "sys_999", "uid_nobody", "uid_u32max", "uid_huge"):
                     with self.assertRaises(RouteError) as probe_err:
                         kernel.router.dispatch(
                             "POST",
@@ -1064,6 +1121,17 @@ class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
                         )
                     self.assertEqual(probe_err.exception.status, 400, sys_srv)
                     self.assertEqual(probe_err.exception.code, "INVALID_UID", sys_srv)
+
+                # Underscore `1_000` in remote id -u stdout MUST be rejected as non-ASCII-digits (502 PROBE_FAILED)
+                with self.assertRaises(RouteError) as under_err:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/auth/bindings/probe-uid",
+                        body={"nodeId": "node-probe", "serverUsername": "uid_under"},
+                        user=admin,
+                    )
+                self.assertEqual(under_err.exception.status, 502)
+                self.assertEqual(under_err.exception.code, "PROBE_FAILED")
 
                 handled, ok_probe = kernel.router.dispatch(
                     "POST",

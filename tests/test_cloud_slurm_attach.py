@@ -22,6 +22,7 @@ from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS, execute_mcp_tool
 from rexp.hub.slurm_cloud import (
     CloudSlurmConflictError,
+    CloudSlurmError,
     CloudSlurmManager,
     CommandResult,
     SshTunnelHandle,
@@ -44,6 +45,7 @@ from rexp.hub.slurm_cloud import (
     upsert_gres_conf_node,
     upsert_managed_block,
     upsert_slurm_conf_node,
+    validate_container_root_users,
     validate_slurm_gpu_type,
     validate_sync_users,
 )
@@ -59,6 +61,21 @@ class _FakeTunnelHandle:
 
     def stop(self) -> None:
         self.stopped = True
+
+
+class _IdleTestScheduler:
+    """Minimal available scheduler double reporting zero active jobs for non-Slurm test hosts."""
+
+    id = "slurm"
+
+    def is_available(self) -> bool:
+        return True
+
+    def list_jobs(self) -> list[dict]:
+        return []
+
+    def list_nodes(self) -> list[dict]:
+        return []
 
 
 class TestCloudSlurmPureHelpers(unittest.TestCase):
@@ -380,6 +397,7 @@ class TestCloudSlurmManagerLifecycle(unittest.TestCase):
             registry=kernel.registry,
             telemetry_store=kernel.store,
             plugin_host=kernel.plugin_host,
+            scheduler=_IdleTestScheduler(),
             cmd_runner=fake_cmd_runner,
             tcp_prober=lambda _h, _p, _t: tcp_reachable,
             port_prober=lambda _ip, _port: True,
@@ -572,9 +590,13 @@ class TestCloudSlurmManagerLifecycle(unittest.TestCase):
             base_runner = mgr._cmd_runner
 
             def _missing_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
-                if "test -x /usr/sbin/slurmd" in " ".join(argv):
+                joined = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in joined:
                     env["commands"].append((list(argv), input_text))
                     return CommandResult(0, stdout="MISSING\n")
+                if "mktemp -d -t rexp-slurm-debs.XXXXXX" in joined:
+                    env["commands"].append((list(argv), input_text))
+                    return CommandResult(0, stdout="/tmp/rexp-slurm-debs.Ab12Cd\n")
                 return base_runner(argv, input_text=input_text, input_bytes=input_bytes, timeout_s=timeout_s)
 
             mgr._cmd_runner = _missing_runner
@@ -589,17 +611,22 @@ class TestCloudSlurmManagerLifecycle(unittest.TestCase):
                 )
                 self.assertTrue(res["ok"])
                 cmd_strings = [" ".join(a) for a, _ in env["commands"]]
+                mk_cmds = [c for c in cmd_strings if "mktemp -d -t rexp-slurm-debs.XXXXXX" in c]
+                self.assertEqual(len(mk_cmds), 1)
+                self.assertIn("chmod 0700", mk_cmds[0])
                 scp_cmds = [a for a, _ in env["commands"] if a and a[0] == "scp"]
                 self.assertEqual(len(scp_cmds), 1)
                 self.assertIn("BatchMode=yes", scp_cmds[0])
                 self.assertIn("ConnectTimeout=15", scp_cmds[0])
                 self.assertIn("--", scp_cmds[0])
+                self.assertIn("cloud-autodl-fresh-node-1:/tmp/rexp-slurm-debs.Ab12Cd/", scp_cmds[0])
                 self.assertTrue(any("slurm-26.11.deb" in c for c in cmd_strings))
-                install_cmds = [c for c in cmd_strings if "dpkg -i /tmp/rexp-slurm-debs/*.deb" in c]
+                install_cmds = [c for c in cmd_strings if "dpkg -i /tmp/rexp-slurm-debs.Ab12Cd/*.deb" in c]
                 self.assertEqual(len(install_cmds), 1)
                 self.assertIn("DEBIAN_FRONTEND=noninteractive", install_cmds[0])
-                self.assertIn("rm -rf /tmp/rexp-slurm-debs", install_cmds[0])
+                self.assertIn("rm -rf /tmp/rexp-slurm-debs.Ab12Cd", install_cmds[0])
                 self.assertIn("test -x /usr/sbin/slurmd", install_cmds[0])
+                self.assertFalse(any("/tmp/rexp-slurm-debs/" in c for c in cmd_strings))
             finally:
                 mgr.stop()
                 env["kernel"].stop()
@@ -1099,20 +1126,20 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
     def test_unreadable_slurm_conf_atomic_sudo_install_and_slurm_key_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            sudo_calls: list[tuple[list[str], str | None]] = []
+            sudo_calls: list[tuple[list[str], str | None, str | Path | None]] = []
 
-            def _sudo_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+            def _sudo_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0, cwd=None):
                 av = list(argv)
-                sudo_calls.append((av, input_text))
+                sudo_calls.append((av, input_text, cwd))
                 if av[:3] == ["sudo", "-n", "cat"]:
                     return CommandResult(0, stdout="ClusterName=rexp\nNodeName=lan1 CPUs=8 State=UNKNOWN\n")
-                if av[:4] == ["sudo", "-n", "python3", "-c"]:
-                    # Execute the real atomic writer snippet locally with sys.executable to prove real same-dir rename!
-                    real_script = av[4]
-                    real_dest = av[5]
-                    real_mode = av[6]
+                if av[:5] == ["sudo", "-n", "python3", "-I", "-c"]:
+                    # Execute the real atomic writer snippet locally with sys.executable -I to prove real same-dir rename!
+                    real_script = av[5]
+                    real_dest = av[6]
+                    real_mode = av[7]
                     proc = subprocess.run(
-                        [sys.executable, "-c", real_script, real_dest, real_mode],
+                        [sys.executable, "-I", "-c", real_script, real_dest, real_mode],
                         input=(input_text or "").encode("utf-8"),
                         capture_output=True,
                         timeout=10.0,
@@ -1198,14 +1225,15 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 self.assertEqual(target_conf.read_text(encoding="utf-8"), "NodeName=cloud-test CPUs=8\n")
                 # Zero leftover .tmp files in destination directory
                 self.assertEqual(list(tmp_path.glob("*.tmp")), [])
-                py_writes = [(av, inp) for av, inp in sudo_calls if av[:4] == ["sudo", "-n", "python3", "-c"]]
+                py_writes = [(av, inp, cw) for av, inp, cw in sudo_calls if av[:5] == ["sudo", "-n", "python3", "-I", "-c"]]
                 self.assertEqual(len(py_writes), 1)
-                self.assertEqual(py_writes[0][0][4], _PRIVILEGED_ATOMIC_WRITE_PY)
-                self.assertEqual(py_writes[0][0][5], str(target_conf))
-                self.assertEqual(py_writes[0][0][6], "0644")
+                self.assertEqual(py_writes[0][0][5], _PRIVILEGED_ATOMIC_WRITE_PY)
+                self.assertEqual(py_writes[0][0][6], str(target_conf))
+                self.assertEqual(py_writes[0][0][7], "0644")
                 self.assertEqual(py_writes[0][1], "NodeName=cloud-test CPUs=8\n")
+                self.assertEqual(py_writes[0][2], "/")
                 # NEVER uses sudo tee or cross-filesystem sudo install
-                self.assertFalse(any("tee" in av or "install" in av for av, _ in sudo_calls))
+                self.assertFalse(any("tee" in av or "install" in av for av, _, _ in sudo_calls))
 
                 # Also verify explicit privilegedWriteBin helper option
                 mgr_helper = CloudSlurmManager(
@@ -1223,7 +1251,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                         mode=0o644,
                         allow_sudo=True,
                     )
-                    helper_calls = [av for av, _ in sudo_calls if "/usr/local/sbin/rexp-atomic-write" in av]
+                    helper_calls = [av for av, _, _ in sudo_calls if "/usr/local/sbin/rexp-atomic-write" in av]
                     self.assertEqual(len(helper_calls), 1)
                     self.assertEqual(
                         helper_calls[0],
@@ -1334,6 +1362,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 registry=kernel.registry,
                 telemetry_store=kernel.store,
                 plugin_host=kernel.plugin_host,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -1562,6 +1591,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 slurm_key_path=slurm_key,
                 reconcile_interval_s=0.0,
                 use_sudo=False,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -1680,6 +1710,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 auto_attach_backoff_base_s=60.0,
                 reconcile_interval_s=0.05,
                 use_sudo=False,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -1950,6 +1981,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 registry=kernel.registry,
                 telemetry_store=kernel.store,
                 plugin_host=kernel.plugin_host,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_ok_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -2169,6 +2201,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 cluster_name="wrong-cluster",
                 reconcile_interval_s=0.0,
                 use_sudo=False,
+                scheduler=stub_sched,
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -2391,6 +2424,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 slurm_key_path=slurm_key,
                 reconcile_interval_s=0.0,
                 use_sudo=False,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -2565,6 +2599,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 registry=kernel1.registry,
                 telemetry_store=kernel1.store,
                 plugin_host=kernel1.plugin_host,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -2713,6 +2748,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 registry=kernel2.registry,
                 telemetry_store=kernel2.store,
                 plugin_host=kernel2.plugin_host,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -2944,6 +2980,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 gres_conf_path=gres_conf,
                 slurm_key_path=slurm_key,
                 use_sudo=False,
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -3024,6 +3061,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                     "useSudo": False,
                 },
                 db_path=tmp_path / "cloud_force_jump.db",
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=_failing_tcp_prober,
                 port_prober=lambda _ip, _port: True,
@@ -3057,16 +3095,22 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             build_container_bootstrap_script,
         )
 
-        # 1. Registry defaults match Milestone 3 Part 2 contract
+        # 1. Registry defaults match hardened P0-2 / P0-1 contract (grantContainerRoot=False + containerRootUsers=[])
         sc_defaults = DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["cloud"]["slurmCloud"]
-        self.assertIs(sc_defaults["grantContainerRoot"], True)
+        self.assertIs(sc_defaults["grantContainerRoot"], False)
+        self.assertEqual(sc_defaults["containerRootUsers"], [])
         self.assertEqual(sc_defaults["hubStageForwardPort"], 16800)
         self.assertEqual(sc_defaults["hubLocalHost"], "127.0.0.1")
         self.assertEqual(sc_defaults["hubLocalPort"], 0)
         self.assertEqual(DEFAULT_HUB_STAGE_FORWARD_PORT, 16800)
         self.assertIs(build_container_bootstrap_script, render_remote_bootstrap_script)
 
-        # 2. grant_container_root=True (default): sudoers, usermod, chmod /root & autodl-tmp, symlinks
+        jobs_defaults = DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["jobs"]
+        self.assertEqual(jobs_defaults["stageListenHost"], "127.0.0.1")
+        self.assertEqual(jobs_defaults["stageListenPort"], 0)
+
+        # 2. Default grant_container_root=False emits ZERO sudoers lines, ZERO usermod, ZERO 1777,
+        #    and creates per-user 0700 private NVMe dirs under /root/autodl-tmp/rexp-users/<uname>!
         topo = parse_slurmd_c_topology(
             "NodeName=x CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000"
         )
@@ -3080,21 +3124,59 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
         )
         gc = render_container_gres_conf("cloud-autodl-root", "rtx4090", 1)
 
+        script_default = build_container_bootstrap_script(
+            node_name="cloud-autodl-root",
+            container_cgroup_conf=cg,
+            container_slurm_conf=sc,
+            container_gres_conf=gc,
+            sync_users=[("rexp_arc", 2101), ("rexp_bob", 2102)],
+        )
+        self.assertIn("useradd -m -u 2101 -s /bin/bash rexp_arc", script_default)
+        self.assertIn('mkdir -m 0700 -p "/root/autodl-tmp/rexp-users/rexp_arc"', script_default)
+        self.assertIn('ln -sfn "/root/autodl-tmp/rexp-users/rexp_arc" "/home/rexp_arc/autodl-tmp"', script_default)
+        for forbidden in (
+            "usermod -aG",
+            "chmod 1777 /root/autodl-tmp",
+            "/etc/sudoers.d/rexp-cloud-users",
+            "--no-install-recommends sudo",
+            "NOPASSWD: ALL",
+        ):
+            self.assertNotIn(forbidden, script_default, f"default bootstrap must not emit {forbidden!r}")
+
+        # 3. grant_container_root=True with empty container_root_users STILL emits ZERO sudoers lines!
+        script_root_empty = build_container_bootstrap_script(
+            node_name="cloud-autodl-root",
+            container_cgroup_conf=cg,
+            container_slurm_conf=sc,
+            container_gres_conf=gc,
+            sync_users=[("rexp_arc", 2101), ("rexp_bob", 2102)],
+            grant_container_root=True,
+            container_root_users=[],
+        )
+        self.assertNotIn("/etc/sudoers.d/rexp-cloud-users", script_root_empty)
+        self.assertNotIn("usermod -aG", script_root_empty)
+        self.assertIn("REXP_CONTAINER_ROOT_STATUS=no_allowed_users", script_root_empty)
+
+        # 4. grant_container_root=True with explicit container_root_users=["rexp_arc"] puts ONLY rexp_arc
+        #    (NEVER non-listed rexp_bob!) in sudoers & usermod, AND includes NoNewPrivs guard!
         script_root = build_container_bootstrap_script(
             node_name="cloud-autodl-root",
             container_cgroup_conf=cg,
             container_slurm_conf=sc,
             container_gres_conf=gc,
-            sync_users=[("alice", 2101), ("root", 0), ("slurm", 999), ("bob", 2102)],
+            sync_users=[("rexp_arc", 2101), ("root", 0), ("slurm", 999), ("rexp_bob", 2102)],
+            grant_container_root=True,
+            container_root_users=["rexp_arc"],
         )
-        self.assertIn('usermod -aG "$g" alice', script_root)
-        self.assertIn('usermod -aG "$g" bob', script_root)
+        self.assertIn('usermod -aG "$g" rexp_arc', script_root)
+        self.assertNotIn('usermod -aG "$g" rexp_bob', script_root)
         self.assertNotIn('usermod -aG "$g" root', script_root)
         self.assertNotIn('usermod -aG "$g" slurm', script_root)
         self.assertIn("chmod 0755 /root 2>/dev/null || true", script_root)
-        self.assertIn("chmod 1777 /root/autodl-tmp 2>/dev/null || true", script_root)
-        self.assertIn('ln -sfn /root/autodl-tmp "/home/alice/autodl-tmp"', script_root)
-        self.assertIn('ln -sfn /root/autodl-fs "/home/alice/autodl-fs"', script_root)
+        self.assertNotIn("chmod 1777 /root/autodl-tmp", script_root)
+        self.assertIn("NoNewPrivs:", script_root)
+        self.assertIn("REXP_CONTAINER_ROOT_STATUS=blocked_no_new_privs", script_root)
+        self.assertIn("REXP_CONTAINER_ROOT_STATUS=granted", script_root)
         self.assertIn("apt-get install -y -qq --no-install-recommends sudo", script_root)
         self.assertIn("chmod 0440 /etc/sudoers.d/.rexp-cloud-users.tmp", script_root)
         self.assertIn("visudo -cf /etc/sudoers.d/.rexp-cloud-users.tmp", script_root)
@@ -3107,33 +3189,55 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
         self.assertIsNotNone(m_sudo)
         assert m_sudo is not None
         decoded_sudoers = base64.b64decode(m_sudo.group(1)).decode("utf-8")
-        self.assertEqual(
-            decoded_sudoers,
-            "alice ALL=(ALL:ALL) NOPASSWD: ALL\nbob ALL=(ALL:ALL) NOPASSWD: ALL\n",
-        )
+        self.assertEqual(decoded_sudoers, "rexp_arc ALL=(ALL:ALL) NOPASSWD: ALL\n")
+        self.assertNotIn("rexp_bob", decoded_sudoers)
 
-        # 3. grant_container_root=False emits NONE of the root/sudo/chmod/symlink directives
-        script_no_root = build_container_bootstrap_script(
-            node_name="cloud-autodl-root",
-            container_cgroup_conf=cg,
-            container_slurm_conf=sc,
-            container_gres_conf=gc,
-            sync_users=[("alice", 2101), ("bob", 2102)],
-            grant_container_root=False,
-        )
-        self.assertIn("useradd -m -u 2101 -s /bin/bash alice", script_no_root)
-        for forbidden in (
-            "usermod -aG",
-            "chmod 0755 /root",
-            "chmod 1777 /root/autodl-tmp",
-            "/etc/sudoers.d/rexp-cloud-users",
-            "--no-install-recommends sudo",
-            "/home/alice/autodl-tmp",
-            "/home/alice/autodl-fs",
-        ):
-            self.assertNotIn(forbidden, script_no_root, f"grant_container_root=False must not emit {forbidden!r}")
+        # Invalid/system entries in containerRootUsers are rejected fail-closed
+        with self.assertRaises(ValueError):
+            validate_container_root_users(["root"])
+        with self.assertRaises(ValueError):
+            validate_container_root_users("rexp_arc")  # type: ignore[arg-type]
 
-        # 4. build_ssh_tunnel_argv reverse tunnel for Hub job staging
+        # P2-2: Verify NoNewPrivs=1 vs NoNewPrivs=0 branch execution in real POSIX sh/bash when available
+        sh_bin = shutil.which("bash") or shutil.which("sh")
+        if sh_bin:
+            with tempfile.TemporaryDirectory() as nnp_tmp:
+                st1 = Path(nnp_tmp) / "status_1"
+                st0 = Path(nnp_tmp) / "status_0"
+                st1.write_text("Name:\tsh\nNoNewPrivs:\t1\nSeccomp:\t2\n", encoding="utf-8")
+                st0.write_text("Name:\tsh\nNoNewPrivs:\t0\nSeccomp:\t0\n", encoding="utf-8")
+                guard_snippet = (
+                    "_REXP_NO_NEW_PRIVS=0\n"
+                    'if grep -qE \'^NoNewPrivs:[[:space:]]*1$\' "${REXP_PROC_STATUS:-/proc/self/status}" 2>/dev/null; then\n'
+                    "  _REXP_NO_NEW_PRIVS=1\n"
+                    "fi\n"
+                    'if [ "$_REXP_NO_NEW_PRIVS" = "1" ]; then\n'
+                    '  echo "REXP_CONTAINER_ROOT_STATUS=blocked_no_new_privs"\n'
+                    "else\n"
+                    '  echo "REXP_CONTAINER_ROOT_STATUS=allowed"\n'
+                    "fi\n"
+                )
+                r_nnp1 = subprocess.run(
+                    [sh_bin, "-c", guard_snippet],
+                    env={**os.environ, "REXP_PROC_STATUS": str(st1)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_nnp1.returncode, 0, r_nnp1.stderr)
+                self.assertIn("REXP_CONTAINER_ROOT_STATUS=blocked_no_new_privs", r_nnp1.stdout)
+
+                r_nnp0 = subprocess.run(
+                    [sh_bin, "-c", guard_snippet],
+                    env={**os.environ, "REXP_PROC_STATUS": str(st0)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_nnp0.returncode, 0, r_nnp0.stderr)
+                self.assertIn("REXP_CONTAINER_ROOT_STATUS=allowed", r_nnp0.stdout)
+
+        # 5. build_ssh_tunnel_argv reverse tunnel for Hub job staging
         argv_stage = build_ssh_tunnel_argv(
             ssh_config_path="/tmp/config.hub",
             controller_ip="198.51.100.10",
@@ -3221,6 +3325,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                     "useSudo": False,
                 },
                 db_path=tmp_path / "cloud_m3.db",
+                scheduler=_IdleTestScheduler(),
                 cmd_runner=_runner,
                 tcp_prober=lambda _h, _p, _t: True,
                 port_prober=lambda _ip, _port: True,
@@ -3257,16 +3362,282 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             finally:
                 mgr.stop()
 
-            # Default config (hubLocalPort=0) disables staging forward cleanly
+            # Default config (grantContainerRoot=False, hubLocalPort=0) disables root & standalone staging forward cleanly
             mgr_def = CloudSlurmManager.from_config({"enabled": True}, db_path=":memory:")
             try:
-                self.assertIs(mgr_def.grant_container_root, True)
+                self.assertIs(mgr_def.grant_container_root, False)
+                self.assertEqual(mgr_def.container_root_users, ())
                 self.assertEqual(mgr_def.hub_stage_forward_port, 16800)
                 self.assertEqual(mgr_def.hub_local_host, "127.0.0.1")
                 self.assertEqual(mgr_def.hub_local_port, 0)
                 self.assertEqual(mgr_def.effective_hub_stage_forward_port(), 0)
             finally:
                 mgr_def.stop()
+
+    def test_p0_1_p1_1_p1_2_p1_3_p1_4_cloud_slurm_security_hardening(self) -> None:
+        import http.client
+        from rexp.hub.plugins.modules.jobs import get_stage_download_server, get_stage_store
+
+        # P1-4: forceJumpHost=True with empty jumpHost MUST fail at __init__ AND from_config!
+        with self.assertRaises(ValueError):
+            CloudSlurmManager(enabled=True, force_jump_host=True, jump_host="")
+        with self.assertRaises(ValueError):
+            CloudSlurmManager.from_config({"enabled": True, "forceJumpHost": True, "jumpHost": ""})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            slurm_conf = tmp_path / "slurm.conf"
+            gres_conf = tmp_path / "gres.conf"
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_conf.write_text("ClusterName=rexp-sec\n", encoding="utf-8")
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg.write_text("", encoding="utf-8")
+            slurm_key.write_bytes(b"secret-cluster-slurm-key-01234567")
+
+            hub_store = HubStore(tmp_path / "hub")
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                hub_store=hub_store,
+                config_dict={
+                    "plugins": {
+                        "providers": {"static-ssh": {"enabled": False}, "slurm-nodes": {"enabled": False}, "mock": {"enabled": False}},
+                    }
+                },
+            )
+            kernel.set_runtime_bind(scheme="http", host="127.0.0.1", port=8800)
+
+            sched_state: dict[str, object] = {
+                "available": True,
+                "raise_err": False,
+                "jobs_seq": [],
+                "jobs": [],
+                "calls": 0,
+            }
+
+            class _ControllableScheduler:
+                id = "slurm"
+
+                def is_available(self) -> bool:
+                    return bool(sched_state["available"])
+
+                def list_jobs(self) -> list[dict]:
+                    sched_state["calls"] = int(sched_state["calls"]) + 1
+                    if sched_state["raise_err"]:
+                        raise RuntimeError("squeue timed out")
+                    seq = sched_state["jobs_seq"]
+                    if isinstance(seq, list) and seq:
+                        return list(seq.pop(0))
+                    return list(sched_state["jobs"])  # type: ignore[arg-type]
+
+                def list_nodes(self) -> list[dict]:
+                    return []
+
+            commands: list[tuple[list[str], str | None]] = []
+            boot_fail = {"mode": None}
+
+            def _runner(argv, *, input_text=None, timeout_s=30.0):
+                av = list(argv)
+                commands.append((av, input_text))
+                joined = " ".join(av)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout="NodeName=x CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000\n",
+                    )
+                if av[-2:] == ["sh", "-s"]:
+                    if boot_fail["mode"] == "rc1":
+                        return CommandResult(1, stderr="UID conflict for user alice")
+                    if boot_fail["mode"] == "timeout":
+                        raise subprocess.TimeoutExpired(av, timeout_s)
+                    return CommandResult(0, stdout="REXP_CONTAINER_ROOT_STATUS=disabled\n55111\n")
+                return CommandResult(0, stdout="")
+
+            tunnels: list[_FakeTunnelHandle] = []
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=tmp_path / "cloud_sec.db",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                jump_host="campus-jump",
+                force_jump_host=True,
+                hub_stage_forward_port=16800,
+                hub_local_host="127.0.0.1",
+                hub_local_port=8800,  # Intentionally misconfigured to main Hub port; MUST route via StageDownloadServer!
+                reconcile_interval_s=0.0,
+                use_sudo=False,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                scheduler=_ControllableScheduler(),
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: (tunnels.append(_FakeTunnelHandle(list(argv), pid=68000 + len(tunnels))) or tunnels[-1]),
+            )
+            try:
+                # 1. P1-1: list_jobs() raising MUST fail-closed (503 ACTIVE_JOB_CHECK_FAILED) with ZERO remote commands!
+                sched_state["raise_err"] = True
+                commands.clear()
+                with self.assertRaises(CloudSlurmError) as cm_503_att:
+                    mgr.attach(
+                        provider="autodl",
+                        instance_id="inst-sec-1",
+                        node_name="cloud-sec-1",
+                        ssh_host="sec1.example.invalid",
+                        ssh_port=22001,
+                        gpu_name="RTX 4090",
+                        gpu_count=1,
+                    )
+                self.assertEqual(cm_503_att.exception.http_status, 503)
+                self.assertEqual(cm_503_att.exception.code, "ACTIVE_JOB_CHECK_FAILED")
+                self.assertEqual(commands, [], "Failed active-job check MUST NOT emit any remote command!")
+                sched_state["raise_err"] = False
+
+                # 2. P1-3: Bootstrap failure (rc=1) AND timeout MUST trigger remote `rm -f /etc/slurm/slurm.key` cleanup!
+                for fail_mode in ("rc1", "timeout"):
+                    boot_fail["mode"] = fail_mode
+                    commands.clear()
+                    with self.assertRaises((RuntimeError, subprocess.TimeoutExpired)):
+                        mgr.attach(
+                            provider="autodl",
+                            instance_id="inst-sec-1",
+                            node_name="cloud-sec-1",
+                            ssh_host="sec1.example.invalid",
+                            ssh_port=22001,
+                            gpu_name="RTX 4090",
+                            gpu_count=1,
+                        )
+                    boot_cmds = [inp for av, inp in commands if av[-2:] == ["sh", "-s"] and inp]
+                    self.assertEqual(len(boot_cmds), 1)
+                    self.assertIn("trap 'if [ \"$_REXP_KEY_OK\" != \"1\" ]; then rm -f /etc/slurm/slurm.key; fi' EXIT", boot_cmds[0])
+                    cleanup_cmds = [" ".join(av) for av, _ in commands if any("rm -f" in tok and "/etc/slurm/slurm.key" in tok for tok in av)]
+                    self.assertGreaterEqual(len(cleanup_cmds), 1, f"Missing remote slurm.key cleanup on {fail_mode}")
+                boot_fail["mode"] = None
+
+                # 3. P0-1: Successful attach routes `-R 127.0.0.1:16800:...` EXCLUSIVELY to dedicated StageDownloadServer
+                #    (NEVER main Hub port 8800!), and StageDownloadServer rejects /api/me & /mcp with 404!
+                commands.clear()
+                res_ok = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-sec-1",
+                    node_name="cloud-sec-1",
+                    ssh_host="sec1.example.invalid",
+                    ssh_port=22001,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res_ok["ok"])
+                stage_srv = get_stage_download_server(kernel.plugin_host)
+                self.assertIsNotNone(stage_srv)
+                assert stage_srv is not None
+                self.assertNotEqual(stage_srv.port, 8800)
+                self.assertIn(f"127.0.0.1:16800:127.0.0.1:{stage_srv.port}", res_ok["tunnelArgv"])
+                self.assertNotIn("127.0.0.1:16800:127.0.0.1:8800", res_ok["tunnelArgv"])
+
+                stage_store = get_stage_store(kernel.plugin_host)
+                rec = stage_store.stage_files([{"path": "p.py", "content": "print(1)\n"}], created_by="alice")
+                tok = stage_store.issue_download_token(rec["stageId"], ttl_s=300)
+                c_bad = http.client.HTTPConnection("127.0.0.1", stage_srv.port, timeout=5.0)
+                try:
+                    c_bad.request("GET", "/api/me", headers={"X-Forwarded-User": "evil", "X-Forwarded-Groups": "admin"})
+                    self.assertEqual(c_bad.getresponse().status, 404)
+                finally:
+                    c_bad.close()
+                c_ok = http.client.HTTPConnection("127.0.0.1", stage_srv.port, timeout=5.0)
+                try:
+                    c_ok.request(
+                        "GET",
+                        f"/api/plugins/jobs/stages/{rec['stageId']}/download",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    r_dl = c_ok.getresponse()
+                    r_dl.read()
+                    self.assertEqual(r_dl.status, 200)
+                finally:
+                    c_ok.close()
+
+                # 4. P1-2: Re-attach of already-attached node drains FIRST, then aborts with 409 + RESUME
+                #    if a job races in before cutover (never stopping live tunnel or restarting slurmd!)
+                commands.clear()
+                sched_state["jobs_seq"] = [
+                    [],  # Check #1 (before DRAIN): empty
+                    [{"jobId": "777", "name": "raced-job", "user": "alice", "state": "running", "nodeList": ["cloud-sec-1"]}],  # Check #2 (after DRAIN, before cutover): job raced in!
+                ]
+                with self.assertRaises(CloudSlurmConflictError) as cm_409_race:
+                    mgr.attach(
+                        provider="autodl",
+                        instance_id="inst-sec-1",
+                        node_name="cloud-sec-1",
+                        ssh_host="sec1.example.invalid",
+                        ssh_port=22001,
+                        gpu_name="RTX 4090",
+                        gpu_count=1,
+                    )
+                self.assertEqual(cm_409_race.exception.http_status, 409)
+                self.assertEqual(cm_409_race.exception.code, "NODE_HAS_ACTIVE_JOBS")
+                # VERY FIRST command MUST be scontrol update State=DRAIN!
+                self.assertEqual(
+                    commands[0][0],
+                    ["scontrol", "update", "NodeName=cloud-sec-1", "State=DRAIN", "Reason=rexp_cloud_reconfigure"],
+                )
+                # Bootstrap (`sh -s`) MUST NOT have been invoked, live tunnel stayed running, and RESUME was emitted!
+                self.assertFalse(any(av[-2:] == ["sh", "-s"] for av, _ in commands))
+                self.assertFalse(tunnels[0].stopped)
+                self.assertTrue(
+                    any(av == ["scontrol", "update", "NodeName=cloud-sec-1", "State=RESUME"] for av, _ in commands)
+                )
+
+                # 5. P1-1 & P2-11: SUSPENDED job blocks detach with 409; scheduler error blocks detach with 503 & 0 remote cmds!
+                sched_state["jobs_seq"] = []
+                sched_state["jobs"] = [
+                    {"jobId": "888", "name": "paused-job", "user": "alice", "state": "suspended", "nodeList": ["cloud-sec-1"]}
+                ]
+                with self.assertRaises(CloudSlurmConflictError) as cm_susp:
+                    mgr.detach("autodl", "inst-sec-1")
+                self.assertEqual(cm_susp.exception.http_status, 409)
+
+                sched_state["jobs"] = []
+                sched_state["raise_err"] = True
+                commands.clear()
+                with self.assertRaises(CloudSlurmError) as cm_503_det:
+                    mgr.detach("autodl", "inst-sec-1")
+                self.assertEqual(cm_503_det.exception.http_status, 503)
+                self.assertEqual(cm_503_det.exception.code, "ACTIVE_JOB_CHECK_FAILED")
+                self.assertEqual(commands, [])
+                sched_state["raise_err"] = False
+
+                # 6. P1-4: adopt() with empty jump_host MUST inherit self.jump_host & emit descriptor WITH jumpHost!
+                adopt_res = mgr.adopt(
+                    provider="autodl",
+                    instance_id="inst-adopt-jump",
+                    node_name="cloud-adopt-jump",
+                    local_port=16840,
+                    ssh_host="adopt.example.invalid",
+                    ssh_port=22040,
+                    jump_host="",  # Explicitly empty -> must inherit campus-jump!
+                    gpu_type="rtx4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(adopt_res["ok"])
+                self.assertEqual(adopt_res["attachment"]["jumpHost"], "campus-jump")
+                adopted_node = kernel.store.get_node("cloud-adopt-jump")
+                self.assertIsNotNone(adopted_node)
+                assert adopted_node is not None
+                self.assertEqual(adopted_node["ssh"].get("jumpHost"), "campus-jump")
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
 
 
 if __name__ == "__main__":

@@ -2,13 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ALL_NODES,
+  BINDING_UID_HINT,
   bindingNodeName,
   bindingNodeOptionsFromKey,
   bindingNodeOptionsKey,
   bindingProbeNodeId,
   canManageStaticHosts,
+  MIN_BINDING_UID,
   nodeOverview,
   nodeOverviewKey,
+  parseBindingUid,
   resolveBindingNodeOptions,
   shouldFetchStaticHosts,
   staticHostsView,
@@ -214,4 +217,22 @@ test("nodeOverviewKey: stable across frames that change nothing visible", () => 
   assert.equal(one, two);
   const down = nodeOverviewKey(nodeOverview([node("n1", { channels: { gpu: { state: "reconnecting", error: "", at: NOW } } })], NOW, false));
   assert.notEqual(one, down);
+});
+
+test("parseBindingUid: blank is no UID; only whole numbers >= the Hub's MIN_NON_SYSTEM_UID pass", () => {
+  assert.equal(MIN_BINDING_UID, 1000, "must match rexp/hub/store.py MIN_NON_SYSTEM_UID");
+  assert.deepEqual(parseBindingUid(""), { ok: true, uid: null });
+  assert.deepEqual(parseBindingUid("   "), { ok: true, uid: null });
+  assert.deepEqual(parseBindingUid("1000"), { ok: true, uid: 1000 });
+  assert.deepEqual(parseBindingUid(" 2001 "), { ok: true, uid: 2001 });
+  for (const bad of ["0", "1", "999", "-2000", "2000.5", "abc", "NaN"]) {
+    const res = parseBindingUid(bad);
+    assert.equal(res.ok, false, bad);
+    assert.match(res.ok ? "" : res.error, />= 1000/, bad);
+  }
+});
+
+test("BINDING_UID_HINT states the server floor, not only the recommendation", () => {
+  assert.match(BINDING_UID_HINT, />= 1000/);
+  assert.match(BINDING_UID_HINT, /2000\+/);
 });

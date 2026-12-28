@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from rexp.core.process import is_process_alive
+
 
 def _runtime_root_from_executable() -> Path:
     # Typical layout: /opt/rexp-lab/runtime/bin/python -> runtime_root = /opt/rexp-lab
@@ -178,7 +180,8 @@ def restart_node_daemon(*, runtime_dir: str | Path | None = None) -> dict:
                 os.kill(old_pid, signal.SIGTERM)
                 for _ in range(40):
                     time.sleep(0.25)
-                    os.kill(old_pid, 0)
+                    if not is_process_alive(old_pid):
+                        break
         except (OSError, ValueError):
             pass
     log_path = data_dir / ".platform" / "node-daemon.log"

@@ -28,6 +28,8 @@ from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_
 from rexp.hub.plugins.modules.jobs import (
     STAGE_DOWNLOAD_TOKEN_RE,
     check_stage_head,
+    close_stage_download_server_for_host,
+    ensure_stage_download_server,
     get_stage_store,
     handle_stage_download,
 )
@@ -1275,8 +1277,6 @@ def make_hub_server(
                             cand_tok = auth_hdr_raw[7:].strip()
                             if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
                                 raw_stage_tok = cand_tok
-                        if raw_stage_tok is None and query.get("token"):
-                            raw_stage_tok = str(query.get("token") or "").strip() or None
 
                         dl_auth_ctx = None
                         token_valid = False
@@ -1613,6 +1613,10 @@ def make_hub_server(
 
         def server_close(self) -> None:
             try:
+                close_stage_download_server_for_host(hub_kernel.plugin_host)
+            except Exception:
+                pass
+            try:
                 hub_kernel.stop()
             except Exception:
                 pass
@@ -1640,9 +1644,11 @@ def make_hub_server(
 
     server = HubHTTPServer((bind_host, port), Handler)
     hub_kernel.set_runtime_bind(scheme="http", host=bind_host, port=int(server.server_port))
+    stage_dl_server = ensure_stage_download_server(hub_kernel)
     server._hub_store = store  # type: ignore[attr-defined]
     server._hub_service = service  # type: ignore[attr-defined]
     server._hub_kernel = hub_kernel  # type: ignore[attr-defined]
+    server._stage_download_server = stage_dl_server  # type: ignore[attr-defined]
     return server
 
 

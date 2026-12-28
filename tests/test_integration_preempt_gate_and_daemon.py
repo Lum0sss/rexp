@@ -1302,12 +1302,44 @@ class TestPreemptGateAndDaemonIntegration(unittest.TestCase):
                 srv.close()
                 t_slow.join(timeout=2.0)
 
-            # Part 2: Genuine stale AF_UNIX socket (bound & closed without unlinking) -> ConnectionRefused -> TRANSPORT_ERROR -> clean orphans & exit 0!
+            # Part 2a (P1-17): Stale AF_UNIX socket with LIVE daemon PID -> ConnectionRefused MUST classify as TIMEOUT_ERROR (exit 1, ZERO SIGKILL)!
             stale_sock = tmp / "stale.sock"
             dead_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             dead_srv.bind(str(stale_sock))
             dead_srv.listen(1)
             dead_srv.close()
+            stale_pid_file = tmp / "rexp-preemptd.pid"
+            stale_pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            sys_log.unlink(missing_ok=True)
+
+            p_alive_refused = subprocess.run(
+                ["bash", str(hook_dir / "prolog.sh")],
+                env={
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                    "REXP_BIN": str(rexp_wrapper),
+                    "REXP_PREEMPT_CONTROL_SOCK": str(stale_sock),
+                    "SLURM_JOB_ID": "9901",
+                    "SLURM_JOB_GPUS": "0",
+                    "SLURM_JOB_UID": str(os.getuid()),
+                    "SLURM_NNODES": "1",
+                },
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_alive_refused.returncode, 1, p_alive_refused.stderr)
+            self.assertIn("TIMEOUT_ERROR", p_alive_refused.stderr)
+            self.assertFalse(
+                sys_log.exists() and "SIGKILL" in sys_log.read_text(encoding="utf-8"),
+                "prolog.sh MUST NOT SIGKILL borrowers on ECONNREFUSED while daemon PID is alive!",
+            )
+
+            # Part 2b: Genuine stale AF_UNIX socket with CONFIRMED DEAD daemon PID -> TRANSPORT_ERROR -> clean orphans & exit 0!
+            p_exited = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
+            p_exited.wait(timeout=5.0)
+            stale_pid_file.write_text(f"{p_exited.pid}\n", encoding="utf-8")
             sys_log.unlink(missing_ok=True)
 
             p_stale = subprocess.run(

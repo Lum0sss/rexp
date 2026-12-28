@@ -23,7 +23,10 @@ from rexp.hub.job_staging import (
     DEFAULT_STAGE_TTL_S,
     JobStageError,
     JobStageStore,
+    MAX_STAGE_TTL_S,
+    MIN_STAGE_TTL_S,
     STAGE_ID_RE,
+    StageDownloadServer,
     build_deterministic_tar_gz,
     build_staged_job_command,
     pack_local_path_to_tar_gz,
@@ -400,17 +403,19 @@ class TestJobStageStoreAndHmacTokens(unittest.TestCase):
                 self.assertNotIn("blobPath", rec1)
                 self.assertNotIn(str(stage_dir), json.dumps(rec1))
 
-                # Re-staging same content (reversed order) deduplicates cleanly
+                # Re-staging same content (reversed order) deduplicates cleanly AND records Bob's own ownership/metadata (P1-5)
                 rec2 = store.stage_files(
                     [
                         {"path": "./cfg/a.json", "content": '{"k":1}\n'},
                         {"path": "run.sh", "content": "#!/bin/sh\necho hi\n", "mode": 0o755},
                     ],
                     created_by="bob",
-                    label="ignored-when-existing-label-present",
+                    label="bob-own-label",
                 )
                 self.assertTrue(rec2["deduplicated"])
                 self.assertEqual(rec2["stageId"], rec1["stageId"])
+                self.assertEqual(rec2["createdBy"], "bob")
+                self.assertEqual(rec2["label"], "bob-own-label")
 
                 # Blob exists on disk and matches SHA-256
                 blob = store.get_stage_blob_path(rec1["stageId"])
@@ -440,11 +445,14 @@ class TestJobStageStoreAndHmacTokens(unittest.TestCase):
                 self.assertFalse(rec_b["deduplicated"])
                 self.assertEqual(rec_b["stageId"], sha_b)
 
-                # list_stages filtering
+                # list_stages filtering (multi-owner: Bob sees BOTH his deduplicated copy of rec1 AND sha_b!)
                 all_stages = store.list_stages()
                 self.assertEqual({s["stageId"] for s in all_stages}, {rec1["stageId"], sha_b})
                 bob_stages = store.list_stages(created_by="bob")
-                self.assertEqual([s["stageId"] for s in bob_stages], [sha_b])
+                self.assertEqual({s["stageId"] for s in bob_stages}, {rec1["stageId"], sha_b})
+                bob_rec1 = next(s for s in bob_stages if s["stageId"] == rec1["stageId"])
+                self.assertEqual(bob_rec1["createdBy"], "bob")
+                self.assertEqual(bob_rec1["label"], "bob-own-label")
 
                 # delete_stage removes DB row + blob
                 self.assertTrue(store.delete_stage(sha_b))
@@ -459,6 +467,257 @@ class TestJobStageStoreAndHmacTokens(unittest.TestCase):
                 self.assertIsNone(store.get_stage(rec1["stageId"], include_expired=True))
                 self.assertFalse(blob.exists())
             finally:
+                store.close()
+
+    def test_p1_5_multi_owner_isolation_p2_12_ttl_bounds_orphans_and_p2_13_pin_delete_409(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage_dir = Path(tmp) / "stages"
+            store = JobStageStore(stage_dir)
+            try:
+                files = [{"path": "train.py", "content": "print('shared')\n"}]
+                rec_a = store.stage_files(files, created_by="alice", label="alice-secret-label")
+                sid = rec_a["stageId"]
+                self.assertEqual(rec_a["createdBy"], "alice")
+                self.assertEqual(rec_a["label"], "alice-secret-label")
+
+                # Bob uploads identical content -> sees his OWN createdBy/label, NEVER Alice's!
+                rec_b = store.stage_files(files, created_by="bob", label="bob-label")
+                self.assertTrue(rec_b["deduplicated"])
+                self.assertEqual(rec_b["stageId"], sid)
+                self.assertEqual(rec_b["createdBy"], "bob")
+                self.assertEqual(rec_b["label"], "bob-label")
+
+                # Non-owner Charlie gets None / False (zero existence oracle)
+                self.assertIsNone(store.get_stage(sid, owner="charlie"))
+                self.assertFalse(store.stage_exists(sid, owner="charlie"))
+                self.assertFalse(store.delete_stage(sid, owner="charlie"))
+
+                # Alice deletes her ownership -> Bob STILL has full access and blob remains!
+                self.assertTrue(store.delete_stage(sid, owner="alice"))
+                self.assertIsNone(store.get_stage(sid, owner="alice"))
+                bob_view = store.get_stage(sid, owner="bob")
+                self.assertIsNotNone(bob_view)
+                assert bob_view is not None
+                self.assertEqual(bob_view["createdBy"], "bob")
+                self.assertEqual(bob_view["label"], "bob-label")
+                self.assertIsNotNone(store.get_stage_blob_path(sid))
+
+                # P2-13: Pin stage to an active job -> deleting last owner OR admin delete raises 409 STAGE_IN_USE!
+                self.assertTrue(store.pin_stage_for_job(sid, "slurm-9001"))
+                with self.assertRaises(JobStageError) as cm_bob_pin:
+                    store.delete_stage(sid, owner="bob")
+                self.assertEqual(cm_bob_pin.exception.code, "STAGE_IN_USE")
+                self.assertEqual(cm_bob_pin.exception.http_status, 409)
+
+                with self.assertRaises(JobStageError) as cm_adm_pin:
+                    store.delete_stage(sid)
+                self.assertEqual(cm_adm_pin.exception.code, "STAGE_IN_USE")
+                self.assertEqual(cm_adm_pin.exception.http_status, 409)
+
+                # Unpin job -> now Bob (last owner) can delete cleanly and blob is removed
+                self.assertEqual(store.unpin_job("slurm-9001"), 1)
+                self.assertTrue(store.delete_stage(sid, owner="bob"))
+                self.assertIsNone(store.get_stage(sid))
+                self.assertIsNone(store.get_stage_blob_path(sid))
+
+                # P2-12: TTL strictly bounded to [60, 2592000]; overflow 10**19 rejected BEFORE writing blob
+                for bad_ttl in (0, 59, -10, MAX_STAGE_TTL_S + 1, 10**19, True):
+                    with self.subTest(bad_ttl=bad_ttl):
+                        with self.assertRaises(JobStageError) as cm_ttl:
+                            store.stage_files(files, created_by="alice", ttl_s=bad_ttl)  # type: ignore[arg-type]
+                        self.assertEqual(cm_ttl.exception.code, "INVALID_TTL")
+                        self.assertEqual(cm_ttl.exception.http_status, 400)
+                self.assertEqual(list(store.blobs_dir.iterdir()), [])
+                self.assertEqual(MIN_STAGE_TTL_S, 60)
+                self.assertEqual(MAX_STAGE_TTL_S, 2592000)
+
+                # P2-12: Orphan blob on disk without DB row is swept during cleanup_expired()
+                orphan_id = "e" * 64
+                orphan_blob = store.blobs_dir / f"{orphan_id}.tar.gz"
+                orphan_blob.write_bytes(b"orphan-bytes")
+                store.cleanup_expired()
+                self.assertFalse(orphan_blob.exists())
+            finally:
+                store.close()
+
+    def test_p1_7_pax_memory_bomb_p1_8_bad_header_differential_and_p2_14_setuid_repack(self) -> None:
+        import tracemalloc
+
+        # 1. P1-7: 64 MiB PAX comment bomb (~65 KiB compressed) must fail with STAGE_UNPACKED_TOO_LARGE & < 8 MiB RAM
+        pax_buf = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=pax_buf, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                ti = tarfile.TarInfo("ok.txt")
+                ti.size = 2
+                ti.pax_headers = {"comment": "A" * (64 * 1024 * 1024)}
+                tf.addfile(ti, io.BytesIO(b"hi"))
+        pax_bomb = pax_buf.getvalue()
+        self.assertLess(len(pax_bomb), 128 * 1024)
+
+        tracemalloc.start()
+        try:
+            with self.assertRaises(JobStageError) as cm_pax:
+                validate_and_inspect_tar_gz(pax_bomb, max_unpacked_bytes=1024 * 1024)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(cm_pax.exception.code, "STAGE_UNPACKED_TOO_LARGE")
+        self.assertEqual(cm_pax.exception.http_status, 413)
+        self.assertLess(peak, 8 * 1024 * 1024, f"PAX bomb peak RAM too high: {peak / (1024 * 1024):.2f} MiB")
+
+        # 2. P1-8: Bad-checksum header hiding trailing symlink/file MUST fail with INVALID_ARCHIVE
+        b1 = io.BytesIO()
+        with tarfile.open(fileobj=b1, mode="w") as tf:
+            ti = tarfile.TarInfo("legit.py")
+            ti.size = 7
+            tf.addfile(ti, io.BytesIO(b"print()\n"[:7]))
+        body1 = b1.getvalue()[:1024]  # exact header + 1 data block, no zero trailer
+        bad_hdr = bytearray(512)
+        bad_hdr[0:7] = b"bad.txt"
+        bad_hdr[148:156] = b"0000000\x00"  # invalid checksum
+        b2 = io.BytesIO()
+        with tarfile.open(fileobj=b2, mode="w") as tf:
+            ti_sym = tarfile.TarInfo("evil_link")
+            ti_sym.type = tarfile.SYMTYPE
+            ti_sym.linkname = "/etc/passwd"
+            tf.addfile(ti_sym)
+        crafted_bad_hdr = body1 + bytes(bad_hdr) + b2.getvalue()
+        gz_bad = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=gz_bad, mtime=0) as gz:
+            gz.write(crafted_bad_hdr)
+
+        with self.assertRaises(JobStageError) as cm_bad_hdr:
+            validate_and_inspect_tar_gz(gz_bad.getvalue())
+        self.assertEqual(cm_bad_hdr.exception.code, "INVALID_ARCHIVE")
+
+        # Also hidden member placed after two zero EOF blocks MUST fail with INVALID_ARCHIVE
+        crafted_after_eof = body1 + (b"\x00" * 1024) + b2.getvalue()
+        gz_after_eof = io.BytesIO()
+        with gzip.GzipFile(filename="", mode="wb", fileobj=gz_after_eof, mtime=0) as gz:
+            gz.write(crafted_after_eof)
+        with self.assertRaises(JobStageError) as cm_after_eof:
+            validate_and_inspect_tar_gz(gz_after_eof.getvalue())
+        self.assertEqual(cm_after_eof.exception.code, "INVALID_ARCHIVE")
+
+        # 3. P2-14: Raw uploaded archive with setuid/setgid/sticky/world-write bits is repacked cleanly
+        def _add_suid(tf: tarfile.TarFile) -> None:
+            data = b"#!/bin/sh\necho hi\n"
+            ti = tarfile.TarInfo("run.sh")
+            ti.size = len(data)
+            ti.mode = 0o6777  # setuid + setgid + world-write
+            ti.uid = 1234
+            ti.gid = 5678
+            ti.mtime = 1700000000
+            tf.addfile(ti, io.BytesIO(data))
+
+        suid_tgz = _make_raw_tar_gz(_add_suid)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStageStore(Path(tmp) / "stages")
+            try:
+                rec = store.stage_archive_bytes(suid_tgz, created_by="alice", label="suid-clean")
+                blob = store.get_stage_blob_path(rec["stageId"])
+                self.assertIsNotNone(blob)
+                assert blob is not None
+                with tarfile.open(blob, mode="r:gz") as tf:
+                    members = tf.getmembers()
+                    self.assertEqual(len(members), 1)
+                    self.assertEqual(members[0].name, "run.sh")
+                    self.assertEqual(members[0].mode & 0o7002, 0)
+                    self.assertEqual(members[0].mode, 0o775)
+                    self.assertEqual(members[0].uid, 0)
+                    self.assertEqual(members[0].gid, 0)
+                    self.assertEqual(members[0].mtime, 0)
+            finally:
+                store.close()
+
+    def test_p0_1_stage_download_server_strict_routes_and_bearer_only_auth(self) -> None:
+        import http.client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStageStore(Path(tmp) / "stages")
+            srv = StageDownloadServer(store, host="127.0.0.1", port=0)
+            srv.start()
+            try:
+                self.assertEqual(srv.host, "127.0.0.1")
+                self.assertGreater(srv.port, 0)
+                self.assertEqual(srv.base_url, f"http://127.0.0.1:{srv.port}")
+
+                rec = store.stage_files([{"path": "m.py", "content": "print('stage-only')\n"}], created_by="alice")
+                sid = rec["stageId"]
+                tok = store.issue_download_token(sid, ttl_s=600)
+                expected_blob = store.get_stage_blob_path(sid).read_bytes()
+
+                spoof_headers = {
+                    "X-Forwarded-User": "evil",
+                    "X-Forwarded-Groups": "admin",
+                    "X-Auth-Request-User": "admin",
+                    "X-Auth-Request-Groups": "admin",
+                    "Remote-User": "root",
+                }
+
+                # Every non-download path MUST return 404 NOT_FOUND regardless of method or proxy headers
+                for method, path in (
+                    ("GET", "/"),
+                    ("GET", "/api/me"),
+                    ("GET", "/api/v1/hub/overview"),
+                    ("GET", "/events"),
+                    ("GET", "/api/plugins/jobs/stages"),
+                    ("GET", f"/api/plugins/jobs/stages/{sid}"),
+                    ("POST", "/mcp"),
+                    ("GET", "/api/plugins/jobs/stages/not-a-sha/download"),
+                ):
+                    with self.subTest(method=method, path=path):
+                        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
+                        try:
+                            conn.request(method, path, body=b"{}" if method == "POST" else None, headers=spoof_headers)
+                            resp = conn.getresponse()
+                            body = json.loads(resp.read())
+                            self.assertEqual(resp.status, 404, body)
+                            self.assertEqual(body["errorDetail"]["code"], "NOT_FOUND")
+                        finally:
+                            conn.close()
+
+                # Missing token, query-string ?token=, and bad Bearer token MUST return 401
+                for path, hdrs in (
+                    (f"/api/plugins/jobs/stages/{sid}/download", spoof_headers),
+                    (f"/api/plugins/jobs/stages/{sid}/download?token={tok}", spoof_headers),
+                    (f"/api/plugins/jobs/stages/{sid}/download", {**spoof_headers, "Authorization": "Bearer wrong"}),
+                    (
+                        f"/api/plugins/jobs/stages/{sid}/download",
+                        {**spoof_headers, "Authorization": f"Bearer {tok[:-1]}{'0' if tok[-1] != '0' else '1'}"},
+                    ),
+                ):
+                    with self.subTest(unauth_path=path):
+                        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
+                        try:
+                            conn.request("GET", path, headers=hdrs)
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 401)
+                        finally:
+                            conn.close()
+
+                # Valid HMAC Bearer token succeeds on HEAD and GET with exact tarball & SHA-256 header
+                for method in ("HEAD", "GET"):
+                    conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5.0)
+                    try:
+                        conn.request(
+                            method,
+                            f"/api/plugins/jobs/stages/{sid}/download",
+                            headers={"Authorization": f"Bearer {tok}"},
+                        )
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.getheader("X-REXP-Stage-Sha256"), sid)
+                        if method == "HEAD":
+                            self.assertEqual(data, b"")
+                        else:
+                            self.assertEqual(data, expected_blob)
+                    finally:
+                        conn.close()
+            finally:
+                srv.stop()
                 store.close()
 
     def test_hmac_download_token_scope_tamper_expiry_and_persistence(self) -> None:
@@ -646,16 +905,22 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
             stage_target_dir="/root/autodl-tmp/custom-work",
         )
 
-        # Must use curl -K - (never pass token as CLI arg), unset token before user command, zero python dependency
+        # Must use umask 077, private 0700 dir verification, mktemp -d workdir, private copy re-verify, curl -K -
+        self.assertTrue(script_auto.startswith("umask 077\n"))
+        self.assertIn("_rexp_verify_private_dir()", script_auto)
+        self.assertIn('mkdir -m 0700 -p "$_rexp_cache_dir"', script_auto)
+        self.assertIn('mktemp -d "${_rexp_work_base}/rexp-job-', script_auto)
+        self.assertIn('_rexp_private_tgz="$(mktemp "${_rexp_work_dir}/.rexp-stage-unpack.XXXXXX")"', script_auto)
+        self.assertIn('tar -xzf "$_rexp_private_tgz" -C "$_rexp_work_dir"', script_auto)
         self.assertIn("curl -fsSL", script_auto)
         self.assertIn("-K -", script_auto)
         self.assertIn("Authorization: Bearer", script_auto)
         self.assertNotIn("Authorization: Bearer $REXP_STAGE_TOKEN", script_auto)
         self.assertIn("unset REXP_STAGE_TOKEN", script_auto)
         self.assertIn('export REXP_STAGED_DIR="$_rexp_work_dir"', script_auto)
-        self.assertIn("/root/autodl-tmp", script_auto)
+        self.assertIn("/root/autodl-tmp/rexp-users/", script_auto)
         self.assertIn("command -v flock", script_auto)
-        self.assertIn('( flock 9 || exit 1; _rexp_ensure_cached ) 9>"${_rexp_cached_tgz}.lock"', script_auto)
+        self.assertIn('( flock 9 || exit 1; _rexp_ensure_cached ) 9>"$_rexp_lock_file"', script_auto)
         self.assertIn("unset -f _rexp_ensure_cached", script_auto)
         self.assertNotIn("python3", script_auto)
         self.assertIn("_rexp_work_dir=/root/autodl-tmp/custom-work", script_explicit)
@@ -740,6 +1005,8 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
             try:
                 cache_tmp = tmp_path / "node_tmp"
                 cache_tmp.mkdir()
+                home_1 = cache_tmp / "home"
+                home_1.mkdir()
                 work_dir_1 = tmp_path / "work_1"
                 script_1 = build_staged_job_command(
                     user_command='printf "TOKEN=%s|DIR=%s|MSG=%s\\n" "${REXP_STAGE_TOKEN:-UNSET}" "$REXP_STAGED_DIR" "$(sh ./run.sh)"',
@@ -748,6 +1015,7 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                 )
 
                 env_base = os.environ.copy()
+                env_base["HOME"] = str(home_1)
                 env_base["TMPDIR"] = str(cache_tmp)
                 env_base["USER"] = "stageuser"
                 env_base["REXP_STAGE_URLS"] = f"http://127.0.0.1:1, http://127.0.0.1:{port}/"
@@ -766,6 +1034,25 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                 self.assertEqual(state["downloads"], 1)
                 self.assertEqual(state["last_auth"], f"Bearer {token}")
                 self.assertIn(f"TOKEN=UNSET|DIR={work_dir_1}|MSG=STAGED_OK_42", res1.stdout)
+                cache_dir_1 = home_1 / ".cache" / "rexp-stages"
+                self.assertEqual(os.stat(cache_dir_1).st_mode & 0o777, 0o700)
+
+                # 1b. Default auto workdir uses atomic 0700 mktemp -d (P0-3)
+                script_auto_wd = build_staged_job_command(
+                    user_command='printf "%s\\n" "$REXP_STAGED_DIR"',
+                    stage_id=stage_id,
+                )
+                res_auto = subprocess.run(
+                    ["/bin/sh", "-c", script_auto_wd],
+                    env=env_base,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_auto.returncode, 0, msg=f"stderr={res_auto.stderr}")
+                created_wd = Path(res_auto.stdout.strip())
+                self.assertTrue(created_wd.is_dir())
+                self.assertEqual(os.stat(created_wd).st_mode & 0o777, 0o700)
 
                 # 2. Warm cache hit -> zero network transfer (downloads stays 1) even if Hub URL is unreachable
                 work_dir_2 = tmp_path / "work_2"
@@ -790,8 +1077,10 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                 # 3. Tampered archive -> SHA-256 mismatch -> fails closed exit 1, user command never executes
                 tamper_tmp = tmp_path / "tamper_tmp"
                 tamper_tmp.mkdir()
+                (tamper_tmp / "home").mkdir()
                 state["tamper"] = True
                 env_tamper = dict(env_base)
+                env_tamper["HOME"] = str(tamper_tmp / "home")
                 env_tamper["TMPDIR"] = str(tamper_tmp)
                 env_tamper["REXP_STAGE_URLS"] = f"http://127.0.0.1:{port}"
                 script_tamper = build_staged_job_command(
@@ -814,7 +1103,9 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                 state["tamper"] = False
                 auth_tmp = tmp_path / "auth_tmp"
                 auth_tmp.mkdir()
+                (auth_tmp / "home").mkdir()
                 env_bad_tok = dict(env_base)
+                env_bad_tok["HOME"] = str(auth_tmp / "home")
                 env_bad_tok["TMPDIR"] = str(auth_tmp)
                 env_bad_tok["REXP_STAGE_URLS"] = f"http://127.0.0.1:{port}"
                 env_bad_tok["REXP_STAGE_TOKEN"] = f"{stage_id}.9999999999.{'0' * 64}"
@@ -828,10 +1119,56 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                 self.assertNotEqual(res4.returncode, 0)
                 self.assertNotIn("SHOULD_NOT_RUN", res4.stdout)
 
+                # 4b. P0-3 fail-closed: pre-created 0777 cache dir MUST abort before running user command!
+                hijack_tmp = tmp_path / "hijack_tmp"
+                hijack_tmp.mkdir()
+                bad_cache = hijack_tmp / ".rexp-stage-cache-stageuser"
+                bad_cache.mkdir()
+                os.chmod(bad_cache, 0o777)
+                env_hijack = dict(env_base)
+                env_hijack["HOME"] = ""
+                env_hijack["TMPDIR"] = str(hijack_tmp)
+                env_hijack["REXP_STAGE_URLS"] = f"http://127.0.0.1:{port}"
+                res_bad_mode = subprocess.run(
+                    ["/bin/sh", "-c", script_tamper],
+                    env=env_hijack,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(res_bad_mode.returncode, 0)
+                self.assertNotIn("SHOULD_NOT_RUN", res_bad_mode.stdout)
+                self.assertIn("0700", res_bad_mode.stderr)
+
+                # 4c. P0-3 fail-closed: symlinked lock path inside 0700 cache dir MUST abort!
+                sym_tmp = tmp_path / "sym_tmp"
+                sym_tmp.mkdir()
+                sym_cache = sym_tmp / ".rexp-stage-cache-stageuser"
+                sym_cache.mkdir(mode=0o700)
+                os.chmod(sym_cache, 0o700)
+                victim_file = sym_tmp / "victim.txt"
+                victim_file.write_text("DO_NOT_TRUNCATE\n", encoding="utf-8")
+                os.symlink(str(victim_file), str(sym_cache / f"{stage_id}.tar.gz.lock"))
+                env_sym = dict(env_base)
+                env_sym["HOME"] = ""
+                env_sym["TMPDIR"] = str(sym_tmp)
+                env_sym["REXP_STAGE_URLS"] = f"http://127.0.0.1:{port}"
+                res_sym = subprocess.run(
+                    ["/bin/sh", "-c", script_tamper],
+                    env=env_sym,
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(res_sym.returncode, 0)
+                self.assertNotIn("SHOULD_NOT_RUN", res_sym.stdout)
+                self.assertEqual(victim_file.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE\n")
+
                 # 5. Concurrent cold start on same node: flock serializes downloads so 4 siblings perform only 1 HTTP fetch
                 if shutil.which("flock"):
                     race_tmp = tmp_path / "race_tmp"
                     race_tmp.mkdir()
+                    (race_tmp / "home").mkdir()
                     with state_lock:
                         before_downloads = state["downloads"]
                         state["delay_s"] = 0.25
@@ -845,6 +1182,7 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
                                 stage_target_dir=str(wdir),
                             )
                             env_r = dict(env_base)
+                            env_r["HOME"] = str(race_tmp / "home")
                             env_r["TMPDIR"] = str(race_tmp)
                             env_r["REXP_STAGE_URLS"] = f"http://127.0.0.1:{port}"
                             procs.append(

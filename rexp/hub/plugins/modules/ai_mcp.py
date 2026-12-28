@@ -46,6 +46,23 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {token}")
 
 
+def _reject_non_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON number not allowed: {token}")
+    return val
+
+
+def _contains_non_finite_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_contains_non_finite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_non_finite_float(v) for v in obj)
+    return False
+
+
 _SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
 _HOSTNAME_HOST_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[A-Za-z0-9])(?::(\d{1,5}))?$")
@@ -462,19 +479,19 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "additionalProperties": {"type": "string"},
                     "description": "Optional non-privileged environment variables for the job.",
                 },
-                "stageId": {
+                "stage_id": {
                     "type": "string",
                     "minLength": 64,
                     "maxLength": 64,
-                    "description": "Optional content-addressed SHA-256 stageId from slurm_stage_files.",
+                    "description": "Optional content-addressed SHA-256 stage_id from slurm_stage_files.",
                 },
-                "stageTargetDir": {
+                "stage_target_dir": {
                     "type": "string",
                     "minLength": 2,
                     "maxLength": 512,
                     "description": "Optional absolute POSIX extraction directory on the compute node.",
                 },
-                "inlineFiles": {
+                "inline_files": {
                     "type": "array",
                     "items": {"type": "object"},
                     "minItems": 1,
@@ -493,7 +510,7 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "summary": "暂存脚本/配置文件到 Hub 内容寻址缓存并返回可复用的 SHA-256 stageId。",
         "description": (
             "Stage one or more inline script/config files into the Hub content-addressed staging cache "
-            "and return a deduplicated SHA-256 stageId that can be passed to `slurm_submit_job(stageId=...)` "
+            "and return a deduplicated SHA-256 stageId that can be passed to `slurm_submit_job(stage_id=...)` "
             "for automatic pull & verification on local or cloud compute nodes."
         ),
         "inputSchema": {
@@ -1279,7 +1296,7 @@ def _render_dynamic_skill_markdown(
         "   - **Precision / Interconnect**: `features` (e.g. `[\"bf16\", \"fp8\"]`, `[\"nvlink\"]`) and `enforce_nvlink: true` for multi-GPU NVLink training.",
         "   - **Exclusions**: `exclude_nodes` or `exclude_features` (e.g. `[\"v100\"]`) to avoid unsuitable hardware.",
         "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
-        "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache and reuse `stageId` across submissions, or pass `inlineFiles` (and optional `stageTargetDir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
+        "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache and reuse `stage_id` across submissions, or pass `inline_files` (and optional `stage_target_dir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
         "3. Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
         "",
         "## Hardware-Fault, Availability Threshold & Single-GPU Drain Protection",
@@ -1996,7 +2013,11 @@ class AiMcpModulePlugin:
                         body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, "Empty JSON-RPC request body"),
                     )
                 try:
-                    parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                    parsed = json.loads(
+                        raw_body.decode("utf-8"),
+                        parse_constant=_reject_json_constant,
+                        parse_float=_reject_non_finite_float,
+                    )
                 except (UnicodeDecodeError, ValueError) as exc:
                     return HttpResponse(
                         status=400,
@@ -2004,6 +2025,11 @@ class AiMcpModulePlugin:
                     )
             else:
                 parsed = req.get("body")
+                if _contains_non_finite_float(parsed):
+                    return HttpResponse(
+                        status=400,
+                        body=_jsonrpc_err(None, JSONRPC_PARSE_ERROR, "Parse error: Non-finite JSON number not allowed"),
+                    )
 
             if isinstance(parsed, list):
                 if not parsed:

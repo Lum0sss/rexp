@@ -1304,6 +1304,67 @@ class TestApiKeys(unittest.TestCase):
                     )
                     self.assertEqual(r_cancel_alias.status_code, 200, r_cancel_alias.text)
                     self.assertEqual(r_cancel_alias.json()["data"]["node"], "node-flagship")
+
+                    # 5. P1-12 & P2-15: Multi-node distinct bindings without `node` -> 400 NODE_REQUIRED;
+                    #    unbound user when bindings active -> 403 NO_NODE_BINDING;
+                    #    bound user CANNOT cancel/read logs of a job owned by bare login name (no mixing!)
+                    store.upsert_user_node_binding("alice", "node-main", "alice_main_posix")
+                    r_ambig = client.post(
+                        "/api/preemption/borrow",
+                        headers=fwd_alice,
+                        json={"name": "ambig-borrow", "command": "echo ambig"},
+                    )
+                    self.assertEqual(r_ambig.status_code, 400, r_ambig.text)
+                    self.assertEqual(r_ambig.json()["errorDetail"]["code"], "NODE_REQUIRED")
+
+                    # Specifying node="node-main" resolves to alice_main_posix -> 200
+                    r_explicit_main = client.post(
+                        "/api/preemption/borrow",
+                        headers=fwd_alice,
+                        json={"name": "main-borrow", "command": "echo main", "node": "node-main", "gpuIndex": 4},
+                    )
+                    self.assertEqual(r_explicit_main.status_code, 200, r_explicit_main.text)
+                    main_job_data = r_explicit_main.json()["data"]
+                    self.assertEqual((main_job_data.get("job") or {}).get("user"), "alice_main_posix")
+                    main_bid = main_job_data["borrowId"]
+
+                    # Owner alice can read logs & cancel her bound job on node-main
+                    self.assertEqual(
+                        client.get(f"/api/preemption/borrow/{main_bid}/logs", headers=fwd_alice).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.post(f"/api/preemption/borrow/{main_bid}/cancel", headers=fwd_alice, json={}).status_code,
+                        200,
+                    )
+
+                    # Unbound user `charlie` when bindings are active -> fail-closed 403 NO_NODE_BINDING!
+                    fwd_charlie = {
+                        "x-rexp-proxy-secret": proxy_secret,
+                        "remote-user": "charlie",
+                        "remote-groups": "writers",
+                    }
+                    r_unbound = client.post(
+                        "/api/preemption/borrow",
+                        headers=fwd_charlie,
+                        json={"name": "unbound-borrow", "command": "echo nope", "node": "node-flagship", "gpuIndex": 3},
+                    )
+                    self.assertEqual(r_unbound.status_code, 403, r_unbound.text)
+                    self.assertEqual(r_unbound.json()["errorDetail"]["code"], "NO_NODE_BINDING")
+
+                    # P2-15: Alice now has bindings (alice_posix on flagship, alice_main_posix on main);
+                    # she MUST NOT be allowed to read logs or cancel a job owned by bare login name 'alice' on node-flagship!
+                    r_alice_bare_logs = client.get(
+                        f"/api/preemption/borrow/{alice_bid}/logs",
+                        headers=fwd_alice,
+                    )
+                    self.assertEqual(r_alice_bare_logs.status_code, 403, r_alice_bare_logs.text)
+                    r_alice_bare_cancel = client.post(
+                        f"/api/preemption/borrow/{alice_bid}/cancel",
+                        headers=fwd_alice,
+                        json={},
+                    )
+                    self.assertEqual(r_alice_bare_cancel.status_code, 403, r_alice_bare_cancel.text)
             finally:
                 kernel.stop()
                 store.close()

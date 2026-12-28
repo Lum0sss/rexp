@@ -22,6 +22,7 @@ import copy
 from dataclasses import dataclass
 import fnmatch
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -71,10 +72,13 @@ REAL_MEMORY_FLOOR_MIB = 1024
 ALLOWED_CLOUD_PROVIDERS = frozenset({"autodl", "scnet", "mornai"})
 _ACTIVE_CLOUD_STATUSES = frozenset({"running", "starting", "booting", "creating", "pending", "restarting"})
 _ACTIVE_ATTACHMENT_STATUSES = ("attached", "attaching")
-_ACTIVE_SLURM_JOB_STATES = frozenset({"running", "preparing", "completing", "verifying", "configuring", "stage_out"})
+_ACTIVE_SLURM_JOB_STATES = frozenset(
+    {"running", "preparing", "completing", "verifying", "configuring", "stage_out", "suspended"}
+)
 _FORBIDDEN_BIN_CHARS = frozenset(";|&$`'\"<>()[]{}\n\r\t\x00")
 _FORBIDDEN_SSH_KEY_CHARS = frozenset("'\"#\n\r\t\x00")
 _CLUSTER_NAME_LINE_RE = re.compile(r"(?m)^\s*ClusterName\s*=\s*([^\s#]+)")
+_REMOTE_TEMP_DIR_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 _PRIVILEGED_ATOMIC_WRITE_PY = (
     "import os, pathlib, sys, tempfile\n"
     "dest = pathlib.Path(sys.argv[1])\n"
@@ -92,6 +96,15 @@ _PRIVILEGED_ATOMIC_WRITE_PY = (
     "        os.chown(tmp, 0, 0)\n"
     "    os.replace(tmp, str(dest))\n"
     "    tmp = None\n"
+    "    if hasattr(os, 'O_DIRECTORY'):\n"
+    "        try:\n"
+    "            dfd = os.open(str(dest.parent), os.O_RDONLY | os.O_DIRECTORY)\n"
+    "            try:\n"
+    "                os.fsync(dfd)\n"
+    "            finally:\n"
+    "                os.close(dfd)\n"
+    "        except OSError:\n"
+    "            pass\n"
     "finally:\n"
     "    if tmp is not None:\n"
     "        try:\n"
@@ -116,6 +129,27 @@ class CloudSlurmConflictError(RuntimeError):
         self.code = str(code)
         self.http_status = int(http_status)
         self.details = dict(details or {})
+
+
+class CloudSlurmError(CloudSlurmConflictError):
+    """Structured Cloud-to-Slurm operational error (e.g., 503 ACTIVE_JOB_CHECK_FAILED)."""
+
+    def __init__(
+        self,
+        http_status_or_message: int | str,
+        message: str | None = None,
+        *,
+        code: str = "CLOUD_SLURM_ERROR",
+        http_status: int = 502,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        if isinstance(http_status_or_message, int) and not isinstance(http_status_or_message, bool):
+            eff_status = int(http_status_or_message)
+            eff_msg = str(message or "")
+        else:
+            eff_status = int(http_status)
+            eff_msg = str(http_status_or_message)
+        super().__init__(eff_msg, code=code, http_status=eff_status, details=details)
 
 _NODE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
 _GPU_TYPE_RE = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -186,17 +220,23 @@ def default_cmd_runner(
     input_text: str | None = None,
     input_bytes: bytes | None = None,
     timeout_s: float = 60.0,
+    cwd: str | Path | None = None,
 ) -> CommandResult:
     """Execute a subprocess command strictly with `shell=False`."""
     if not argv or not all(isinstance(a, str) and a != "" for a in argv):
         raise ValueError(f"Invalid command argv: {argv!r}")
+    run_kw: dict[str, Any] = {
+        "capture_output": True,
+        "timeout": timeout_s,
+        "shell": False,
+    }
+    if cwd is not None:
+        run_kw["cwd"] = str(cwd)
     if input_bytes is not None:
         proc = subprocess.run(
             list(argv),
             input=input_bytes,
-            capture_output=True,
-            timeout=timeout_s,
-            shell=False,
+            **run_kw,
         )
         return CommandResult(
             returncode=int(proc.returncode),
@@ -206,12 +246,10 @@ def default_cmd_runner(
     proc_t = subprocess.run(
         list(argv),
         input=input_text,
-        capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout_s,
-        shell=False,
+        **run_kw,
     )
     return CommandResult(
         returncode=int(proc_t.returncode),
@@ -944,8 +982,10 @@ def build_ssh_tunnel_argv(
         raise ValueError("Tunnel ports must be in 1..65535")
     if not (0 <= hsport <= 65535 and 0 <= hlport <= 65535):
         raise ValueError("Hub staging tunnel ports must be in 0..65535")
-    if hsport > 0 and hlport > 0 and hsport == cport:
-        raise ValueError(f"hub_stage_forward_port ({hsport}) cannot collide with slurmctld_port ({cport})")
+    if hsport > 0 and hlport > 0 and hsport in (cport, dport):
+        raise ValueError(
+            f"hub_stage_forward_port ({hsport}) cannot collide with slurmctld_port ({cport}) or slurmd_port ({dport})"
+        )
     clean_hub_host = validate_controller_ip(str(hub_local_host or "127.0.0.1").strip() or "127.0.0.1")
     bind_ip = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
     hub_bind = f"[{clean_hub_host}]" if ":" in clean_hub_host else clean_hub_host
@@ -1025,6 +1065,27 @@ def validate_sync_users(raw_users: Sequence[Any]) -> list[tuple[str, int | None]
     return out
 
 
+def validate_container_root_users(raw_users: Sequence[Any] | None) -> tuple[str, ...]:
+    """Strictly validate explicit POSIX usernames allowed container-local passwordless sudo (`containerRootUsers`)."""
+    if raw_users is None:
+        return ()
+    if isinstance(raw_users, (str, bytes, bytearray)) or not isinstance(raw_users, Sequence):
+        raise ValueError(f"containerRootUsers must be a list of POSIX usernames, got {type(raw_users).__name__}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_users:
+        if not isinstance(item, str):
+            raise ValueError(f"containerRootUsers entries must be strings, got {item!r}")
+        try:
+            clean = validate_posix_username(item, label="containerRootUser", forbid_system=True)
+        except AccountBindingError as exc:
+            raise ValueError(str(exc)) from exc
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return tuple(out)
+
+
 def render_remote_bootstrap_script(
     *,
     container_cgroup_conf: str,
@@ -1033,7 +1094,8 @@ def render_remote_bootstrap_script(
     node_name: str | None = None,
     sync_users: Sequence[tuple[str, int | None]] = (),
     slurm_key_b64: str | None = None,
-    grant_container_root: bool = True,
+    grant_container_root: bool = False,
+    container_root_users: Sequence[str] = (),
 ) -> str:
     """Render deterministic POSIX shell script fed to `ssh ... sh -s` via stdin (zero argv injection)."""
     if node_name is not None and str(node_name).strip() != "":
@@ -1047,9 +1109,12 @@ def render_remote_bootstrap_script(
     cgroup_b64 = base64.b64encode(container_cgroup_conf.encode("utf-8")).decode("ascii")
     slurm_b64 = base64.b64encode(container_slurm_conf.encode("utf-8")).decode("ascii")
     gres_b64 = base64.b64encode(container_gres_conf.encode("utf-8")).decode("ascii")
+    validated_root_users = validate_container_root_users(container_root_users)
 
     lines = [
         "set -eu",
+        "_REXP_KEY_OK=0",
+        "trap 'if [ \"$_REXP_KEY_OK\" != \"1\" ]; then rm -f /etc/slurm/slurm.key; fi' EXIT",
         "if ! id -u slurm >/dev/null 2>&1; then",
         "    useradd -r -M -g slurm -s /usr/sbin/nologin slurm 2>/dev/null || useradd -r -M -s /usr/sbin/nologin slurm || true",
         "fi",
@@ -1107,52 +1172,84 @@ def render_remote_bootstrap_script(
                 ]
             )
 
-    if grant_container_root:
+    # Per-user private 0700 NVMe workspaces under /root/autodl-tmp/rexp-users/<uname> (ZERO 1777 hijack risk)
+    if validated_users:
         lines.extend(
             [
-                "chmod 0755 /root 2>/dev/null || true",
-                "if [ -d /root/autodl-tmp ]; then chmod 1777 /root/autodl-tmp 2>/dev/null || true; fi",
+                "if [ -d /root/autodl-tmp ]; then",
+                "    chmod 0711 /root 2>/dev/null || true",
+                "    chmod 0711 /root/autodl-tmp 2>/dev/null || true",
+                "    mkdir -p /root/autodl-tmp/rexp-users",
+                "    chmod 0711 /root/autodl-tmp/rexp-users 2>/dev/null || true",
             ]
         )
         for uname, _uid_val in validated_users:
             q_user = shlex.quote(uname)
             lines.extend(
                 [
-                    f'for g in root sudo video; do getent group "$g" >/dev/null 2>&1 && usermod -aG "$g" {q_user} || true; done',
+                    f'    mkdir -m 0700 -p "/root/autodl-tmp/rexp-users/{uname}"',
+                    f'    chown {q_user}:{q_user} "/root/autodl-tmp/rexp-users/{uname}" 2>/dev/null || true',
+                    f'    chmod 0700 "/root/autodl-tmp/rexp-users/{uname}" 2>/dev/null || true',
                     (
-                        f'if [ -d /root/autodl-tmp ] && [ ! -d "/home/{uname}/autodl-tmp" -o -L "/home/{uname}/autodl-tmp" ]; then '
-                        f'ln -sfn /root/autodl-tmp "/home/{uname}/autodl-tmp"; '
+                        f'    if [ ! -d "/home/{uname}/autodl-tmp" -o -L "/home/{uname}/autodl-tmp" ]; then '
+                        f'ln -sfn "/root/autodl-tmp/rexp-users/{uname}" "/home/{uname}/autodl-tmp"; '
                         f'chown -h {q_user}:{q_user} "/home/{uname}/autodl-tmp" 2>/dev/null || true; fi'
-                    ),
-                    (
-                        f'if [ -d /root/autodl-fs ] && [ ! -d "/home/{uname}/autodl-fs" -o -L "/home/{uname}/autodl-fs" ]; then '
-                        f'ln -sfn /root/autodl-fs "/home/{uname}/autodl-fs"; '
-                        f'chown -h {q_user}:{q_user} "/home/{uname}/autodl-fs" 2>/dev/null || true; fi'
                     ),
                 ]
             )
-        if validated_users:
-            sudoers_text = "".join(f"{uname} ALL=(ALL:ALL) NOPASSWD: ALL\n" for uname, _ in validated_users)
+        lines.append("fi")
+
+    if grant_container_root:
+        lines.append("chmod 0755 /root 2>/dev/null || true")
+        for uname, _uid_val in validated_users:
+            q_user = shlex.quote(uname)
+            lines.append(
+                f'if [ -d /root/autodl-fs ] && [ ! -d "/home/{uname}/autodl-fs" -o -L "/home/{uname}/autodl-fs" ]; then '
+                f'ln -sfn /root/autodl-fs "/home/{uname}/autodl-fs"; '
+                f'chown -h {q_user}:{q_user} "/home/{uname}/autodl-fs" 2>/dev/null || true; fi'
+            )
+        # P0-2: NEVER bulk-grant passwordless sudo to all sync_users; grant ONLY to explicit `containerRootUsers`!
+        if validated_root_users:
+            for uname in validated_root_users:
+                q_user = shlex.quote(uname)
+                lines.append(
+                    f'for g in root sudo video; do getent group "$g" >/dev/null 2>&1 && usermod -aG "$g" {q_user} 2>/dev/null || true; done'
+                )
+            sudoers_text = "".join(f"{uname} ALL=(ALL:ALL) NOPASSWD: ALL\n" for uname in validated_root_users)
             sudoers_b64 = base64.b64encode(sudoers_text.encode("utf-8")).decode("ascii")
             lines.extend(
                 [
-                    "if ! grep -qE '^NoNewPrivs:[[:space:]]*1$' /proc/self/status 2>/dev/null && ! command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
+                    "_REXP_NO_NEW_PRIVS=0",
+                    'if grep -qE \'^NoNewPrivs:[[:space:]]*1$\' "${REXP_PROC_STATUS:-/proc/self/status}" 2>/dev/null; then',
+                    "    _REXP_NO_NEW_PRIVS=1",
+                    "fi",
+                    'if [ "$_REXP_NO_NEW_PRIVS" = "1" ]; then',
+                    '    echo "REXP_CONTAINER_ROOT_STATUS=blocked_no_new_privs"',
+                    "else",
+                    "    if ! command -v sudo >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then "
                     "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1 "
                     "|| (apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null 2>&1) "
                     "|| true; fi",
-                    "if command -v sudo >/dev/null 2>&1; then mkdir -p /etc/sudoers.d; fi",
-                    "if [ -d /etc/sudoers.d ]; then",
-                    f"    rm -f /etc/sudoers.d/.rexp-cloud-users.tmp && (umask 0077; printf '%s' {shlex.quote(sudoers_b64)} | base64 -d > /etc/sudoers.d/.rexp-cloud-users.tmp)",
-                    "    chown root:root /etc/sudoers.d/.rexp-cloud-users.tmp",
-                    "    chmod 0440 /etc/sudoers.d/.rexp-cloud-users.tmp",
-                    "    if ! command -v visudo >/dev/null 2>&1 || visudo -cf /etc/sudoers.d/.rexp-cloud-users.tmp >/dev/null 2>&1; then",
-                    "        mv -f /etc/sudoers.d/.rexp-cloud-users.tmp /etc/sudoers.d/rexp-cloud-users",
+                    "    if command -v sudo >/dev/null 2>&1; then",
+                    "        mkdir -p /etc/sudoers.d",
+                    f"        rm -f /etc/sudoers.d/.rexp-cloud-users.tmp && (umask 0077; printf '%s' {shlex.quote(sudoers_b64)} | base64 -d > /etc/sudoers.d/.rexp-cloud-users.tmp)",
+                    "        chown root:root /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    "        chmod 0440 /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    "        if ! command -v visudo >/dev/null 2>&1 || visudo -cf /etc/sudoers.d/.rexp-cloud-users.tmp >/dev/null 2>&1; then",
+                    "            mv -f /etc/sudoers.d/.rexp-cloud-users.tmp /etc/sudoers.d/rexp-cloud-users",
+                    '            echo "REXP_CONTAINER_ROOT_STATUS=granted"',
+                    "        else",
+                    "            rm -f /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    '            echo "REXP_CONTAINER_ROOT_STATUS=visudo_failed"',
+                    "        fi",
                     "    else",
-                    "        rm -f /etc/sudoers.d/.rexp-cloud-users.tmp",
+                    '        echo "REXP_CONTAINER_ROOT_STATUS=sudo_missing"',
                     "    fi",
                     "fi",
                 ]
             )
+        else:
+            lines.append('echo "REXP_CONTAINER_ROOT_STATUS=no_allowed_users"')
 
     q_node = shlex.quote(clean_node)
     lines.extend(
@@ -1190,6 +1287,7 @@ def render_remote_bootstrap_script(
             '    kill "$SLURMD_PID" >/dev/null 2>&1 || true',
             "    exit 1",
             "fi",
+            "_REXP_KEY_OK=1",
             'echo "$SLURMD_PID"',
         ]
     )
@@ -1681,7 +1779,8 @@ class CloudSlurmManager:
         ssh_key: str = "",
         jump_host: str = "",
         force_jump_host: bool = False,
-        grant_container_root: bool = True,
+        grant_container_root: bool = False,
+        container_root_users: Sequence[str] = (),
         hub_stage_forward_port: int = DEFAULT_HUB_STAGE_FORWARD_PORT,
         hub_local_host: str = "127.0.0.1",
         hub_local_port: int = 0,
@@ -1753,7 +1852,10 @@ class CloudSlurmManager:
         raw_jump_host = str(jump_host or "").strip()
         self.jump_host = validate_ssh_jump_host(raw_jump_host, "jumpHost") if raw_jump_host else ""
         self.force_jump_host = bool(force_jump_host)
+        if self.force_jump_host and not self.jump_host:
+            raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
         self.grant_container_root = bool(grant_container_root)
+        self.container_root_users = validate_container_root_users(container_root_users)
         self.hub_stage_forward_port = parse_strict_int(
             hub_stage_forward_port,
             "hubStageForwardPort",
@@ -1767,10 +1869,11 @@ class CloudSlurmManager:
         if (
             self.hub_stage_forward_port > 0
             and self.hub_local_port > 0
-            and self.hub_stage_forward_port == self.slurmctld_port
+            and self.hub_stage_forward_port in (self.slurmctld_port, self.slurmd_port)
         ):
             raise ValueError(
-                f"hubStageForwardPort ({self.hub_stage_forward_port}) cannot collide with slurmctldPort ({self.slurmctld_port})"
+                f"hubStageForwardPort ({self.hub_stage_forward_port}) cannot collide with "
+                f"slurmctldPort ({self.slurmctld_port}) or slurmdPort ({self.slurmd_port})"
             )
         self.hub_local_host = validate_controller_ip(str(hub_local_host or "127.0.0.1").strip() or "127.0.0.1")
 
@@ -1863,10 +1966,76 @@ class CloudSlurmManager:
         """Return True if the current thread currently holds `self._op_lock` inside a lifecycle op."""
         return bool(getattr(self._op_local, "depth", 0) > 0)
 
+    def _resolve_stage_tunnel_target(self, *, ensure_listener: bool = False) -> tuple[str, int]:
+        """Resolve `(local_host, local_port)` targeted by `-R 127.0.0.1:<hubStageForwardPort>:...`.
+
+        Security invariant (P0-1):
+        - When a Hub `plugin_host` is present, ALWAYS route through the dedicated `StageDownloadServer`
+          (even when `hubLocalPort` is `0` or misconfigured to the main Hub API port).
+        - NEVER forward the main Hub HTTP API port (`runtime_port`) into a cloud container.
+        """
+        if self.hub_stage_forward_port <= 0:
+            return "", 0
+
+        host = self._get_plugin_host()
+        if host is not None:
+            is_jobs_enabled = True
+            if hasattr(host, "is_module_enabled"):
+                try:
+                    is_jobs_enabled = bool(host.is_module_enabled("jobs"))
+                except Exception:
+                    is_jobs_enabled = True
+            if not is_jobs_enabled:
+                return "", 0
+
+            stage_port = getattr(host, "stage_download_port", None)
+            stage_host = str(getattr(host, "stage_download_host", None) or "127.0.0.1").strip() or "127.0.0.1"
+            if (not isinstance(stage_port, int) or isinstance(stage_port, bool) or stage_port <= 0) and ensure_listener:
+                try:
+                    from rexp.hub.plugins.modules.jobs import ensure_stage_download_server
+
+                    srv = ensure_stage_download_server(host, force=True)
+                    if srv is not None:
+                        stage_host = srv.host
+                        stage_port = srv.port
+                except Exception as exc:
+                    _LOG.warning("Failed to start dedicated StageDownloadServer for cloud tunnel: %s", exc)
+            if isinstance(stage_port, int) and not isinstance(stage_port, bool) and 1 <= stage_port <= 65535:
+                return stage_host, int(stage_port)
+
+            runtime_port = getattr(host, "runtime_port", None)
+            if self.hub_local_port > 0:
+                if runtime_port is not None and int(self.hub_local_port) == int(runtime_port):
+                    _LOG.warning(
+                        "Refusing to forward main Hub HTTP API port %s into cloud container without StageDownloadServer",
+                        runtime_port,
+                    )
+                    return "", 0
+                return self.hub_local_host, int(self.hub_local_port)
+            return "", 0
+
+        if self.hub_local_port > 0:
+            return self.hub_local_host, int(self.hub_local_port)
+        return "", 0
+
     def effective_hub_stage_forward_port(self) -> int:
         """Return active cloud-side reverse tunnel port for Hub job staging, or 0 when disabled."""
-        if self.hub_stage_forward_port > 0 and self.hub_local_port > 0:
+        if self.hub_stage_forward_port <= 0:
+            return 0
+        _target_host, target_port = self._resolve_stage_tunnel_target(ensure_listener=False)
+        if target_port > 0:
             return int(self.hub_stage_forward_port)
+        # Also report active when Hub plugin_host has jobs module enabled (listener auto-starts on attach)
+        host = self._get_plugin_host()
+        if host is not None:
+            is_jobs_enabled = True
+            if hasattr(host, "is_module_enabled"):
+                try:
+                    is_jobs_enabled = bool(host.is_module_enabled("jobs"))
+                except Exception:
+                    is_jobs_enabled = True
+            if is_jobs_enabled and self.enabled:
+                return int(self.hub_stage_forward_port)
         return 0
 
     def _enter_op_depth(self) -> None:
@@ -1882,6 +2051,7 @@ class CloudSlurmManager:
         *,
         db_path: str | Path = ":memory:",
         hub_ctx: Any = None,
+        scheduler: Any = None,
         cloud_instances_fetcher: Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
         cmd_runner: CmdRunner | None = None,
         tcp_prober: TcpProber | None = None,
@@ -1911,7 +2081,10 @@ class CloudSlurmManager:
         use_sudo = parse_strict_bool(c.get("useSudo"), "useSudo", default=True)
         force_jump_host = parse_strict_bool(c.get("forceJumpHost"), "forceJumpHost", default=False)
         grant_container_root = parse_strict_bool(
-            c.get("grantContainerRoot"), "grantContainerRoot", default=True
+            c.get("grantContainerRoot"), "grantContainerRoot", default=False
+        )
+        container_root_users = validate_container_root_users(
+            c.get("containerRootUsers") if "containerRootUsers" in c else ()
         )
         hub_stage_forward_port = parse_strict_int(
             c.get("hubStageForwardPort"),
@@ -1936,6 +2109,7 @@ class CloudSlurmManager:
             jump_host=str(c.get("jumpHost") or ""),
             force_jump_host=force_jump_host,
             grant_container_root=grant_container_root,
+            container_root_users=container_root_users,
             hub_stage_forward_port=hub_stage_forward_port,
             hub_local_host=hub_local_host,
             hub_local_port=hub_local_port,
@@ -1975,6 +2149,7 @@ class CloudSlurmManager:
             cluster_name=c["clusterName"] if c.get("clusterName") is not None else "rexp",
             hub_config_path=str(c.get("hubConfigPath") or ""),
             hub_ctx=hub_ctx,
+            scheduler=scheduler,
             cloud_instances_fetcher=cloud_instances_fetcher,
             cmd_runner=cmd_runner,
             tcp_prober=tcp_prober,
@@ -2078,21 +2253,51 @@ class CloudSlurmManager:
                 pass
         return None
 
-    def find_active_jobs_on_node(self, node_name: str) -> list[dict[str, Any]]:
-        """Return active Slurm jobs (`running`/`preparing`/`completing`) currently occupying `node_name`."""
+    def _check_active_jobs_for_node(self, node_name: str) -> list[dict[str, Any]]:
+        """Fail-closed query for active Slurm jobs (`running`/`preparing`/`completing`/`suspended`/...) on `node_name`.
+
+        Raises `CloudSlurmError(503, ..., code="ACTIVE_JOB_CHECK_FAILED")` whenever the scheduler is missing,
+        unavailable, or raises while listing jobs (P1-1).
+        """
         clean_node = str(node_name or "").strip()
         if not clean_node:
             return []
         sched = self._get_scheduler()
         if sched is None:
-            return []
+            raise CloudSlurmError(
+                503,
+                f"Cannot verify active jobs on Slurm node {clean_node!r}: scheduler unavailable; pass force=true to override",
+                code="ACTIVE_JOB_CHECK_FAILED",
+                details={"nodeName": clean_node},
+            )
         try:
-            if hasattr(sched, "is_available") and not sched.is_available():
-                return []
-            jobs = sched.list_jobs() or []
+            avail = sched.is_available() if hasattr(sched, "is_available") else True
+        except Exception as exc:
+            raise CloudSlurmError(
+                503,
+                f"Cannot verify active jobs on Slurm node {clean_node!r}: scheduler availability check failed ({exc}); pass force=true to override",
+                code="ACTIVE_JOB_CHECK_FAILED",
+                details={"nodeName": clean_node},
+            ) from exc
+        if not avail:
+            raise CloudSlurmError(
+                503,
+                f"Cannot verify active jobs on Slurm node {clean_node!r}: scheduler backend unavailable; pass force=true to override",
+                code="ACTIVE_JOB_CHECK_FAILED",
+                details={"nodeName": clean_node},
+            )
+        try:
+            jobs = sched.list_jobs()
         except Exception as exc:
             _LOG.warning("Failed to query scheduler jobs for active-job guard on %s: %s", clean_node, exc)
-            return []
+            raise CloudSlurmError(
+                503,
+                f"Cannot verify active jobs on Slurm node {clean_node!r}: scheduler list_jobs failed ({exc}); pass force=true to override",
+                code="ACTIVE_JOB_CHECK_FAILED",
+                details={"nodeName": clean_node},
+            ) from exc
+        if jobs is None:
+            jobs = []
 
         expand_fn: Callable[[str | None], list[str]] | None = None
         try:
@@ -2143,10 +2348,14 @@ class CloudSlurmManager:
                 )
         return active
 
+    def find_active_jobs_on_node(self, node_name: str) -> list[dict[str, Any]]:
+        """Return active Slurm jobs currently occupying `node_name` (fail-closed on scheduler errors)."""
+        return self._check_active_jobs_for_node(node_name)
+
     def _ensure_no_active_jobs(self, node_name: str, *, force: bool = False) -> None:
         if force:
             return
-        active = self.find_active_jobs_on_node(node_name)
+        active = self._check_active_jobs_for_node(node_name)
         if not active:
             return
         ids_summary = ", ".join(f"#{j['jobId']}({j['state']})" for j in active[:5] if j.get("jobId")) or str(len(active))
@@ -2301,13 +2510,23 @@ class CloudSlurmManager:
             if not (allow_sudo and self.use_sudo):
                 raise RuntimeError(f"Permission denied writing {path}: {exc}") from exc
 
-        # Same-directory POSIX atomic privileged write reading content strictly via stdin (zero /tmp, zero ENOENT window)
+        # Same-directory POSIX atomic privileged write reading content strictly via stdin
+        # Uses `python3 -I` + `cwd="/"` so local working-directory modules cannot be hijacked as root (P2-8).
         octal_mode = f"{int(mode) & 0o777:04o}"
         if self.privileged_write_bin:
             argv = [self.sudo_bin, "-n", self.privileged_write_bin, "--mode", octal_mode, "--", str(path)]
         else:
-            argv = [self.sudo_bin, "-n", self.python_bin, "-c", _PRIVILEGED_ATOMIC_WRITE_PY, str(path), octal_mode]
-        res = self._cmd_runner(argv, input_text=content, timeout_s=15.0)
+            argv = [self.sudo_bin, "-n", self.python_bin, "-I", "-c", _PRIVILEGED_ATOMIC_WRITE_PY, str(path), octal_mode]
+        runner_kw: dict[str, Any] = {"input_text": content, "timeout_s": 15.0}
+        try:
+            sig = inspect.signature(self._cmd_runner)
+            if "cwd" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                runner_kw["cwd"] = "/"
+        except (TypeError, ValueError):
+            pass
+        res = self._cmd_runner(argv, **runner_kw)
         if res.returncode != 0:
             raise RuntimeError(
                 f"Failed to atomically write {path} via privileged helper (rc={res.returncode}): {res.stderr.strip()}"
@@ -2537,23 +2756,37 @@ class CloudSlurmManager:
         feat_list = list(dict.fromkeys([*(features or ()), partition, "cloud", provider, *([gpu_type] if gpu_type else [])]))
         accel = "dcu" if gpu_type == "bw1000" else ("nvidia" if int(gpu_count or 0) > 0 else "none")
         no_gpu = int(gpu_count or 0) <= 0
+        eff_jump = str(jump_host or "").strip()
+        if self.force_jump_host and not eff_jump:
+            eff_jump = self.jump_host
+        if self.force_jump_host and not eff_jump:
+            raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
+
         if use_ssh_config_alias:
             ssh_desc: dict[str, Any] = {
                 "alias": node_name,
                 "configFile": str(self.ssh_config_path),
                 "commandHint": f"ssh -F {self.ssh_config_path} {node_name}",
             }
+            if eff_jump:
+                ssh_desc["jumpHost"] = eff_jump
         elif ssh_host:
             ssh_desc = {
                 "host": ssh_host,
                 "port": int(ssh_port or 22),
                 "user": str(ssh_user or "root"),
-                "commandHint": f"ssh -p {int(ssh_port or 22)} {ssh_user or 'root'}@{ssh_host}",
+                "commandHint": (
+                    f"ssh -J {eff_jump} -p {int(ssh_port or 22)} {ssh_user or 'root'}@{ssh_host}"
+                    if eff_jump
+                    else f"ssh -p {int(ssh_port or 22)} {ssh_user or 'root'}@{ssh_host}"
+                ),
             }
-            if jump_host:
-                ssh_desc["jumpHost"] = jump_host
+            if eff_jump:
+                ssh_desc["jumpHost"] = eff_jump
         else:
             ssh_desc = {"alias": node_name, "commandHint": f"ssh {node_name}"}
+            if eff_jump:
+                ssh_desc["jumpHost"] = eff_jump
 
         node_desc: dict[str, Any] = {
             "id": node_name,
@@ -2722,6 +2955,54 @@ class CloudSlurmManager:
             _LOG.warning("Best-effort remote slurmd teardown on %s failed: %s", node_name, exc)
             return False
 
+    @staticmethod
+    def _node_registered_in_slurm_conf(node_name: str, slurm_conf_text: str) -> bool:
+        clean_node = str(node_name or "").strip()
+        if not clean_node or not slurm_conf_text:
+            return False
+        return bool(re.search(rf"(?m)^\s*NodeName={re.escape(clean_node)}(?:\s|$)", _normalize_lf(slurm_conf_text)))
+
+    def _drain_slurm_node(self, node_name: str, *, reason: str = "rexp_cloud_reconfigure") -> None:
+        clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+        clean_reason = re.sub(r"[^A-Za-z0-9._:-]+", "_", str(reason or "rexp_cloud_reconfigure").strip()) or "rexp_cloud_reconfigure"
+        argv = [
+            self.scontrol_bin,
+            "update",
+            f"NodeName={clean_node}",
+            "State=DRAIN",
+            f"Reason={clean_reason}",
+        ]
+        if self.use_sudo:
+            argv = [self.sudo_bin, "-n", *argv]
+        res = self._cmd_runner(argv, timeout_s=20.0)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to drain Slurm node {clean_node} before reconfigure "
+                f"(rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+            )
+
+    def _resume_slurm_node(self, node_name: str) -> None:
+        clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+        argv = [
+            self.scontrol_bin,
+            "update",
+            f"NodeName={clean_node}",
+            "State=RESUME",
+        ]
+        if self.use_sudo:
+            argv = [self.sudo_bin, "-n", *argv]
+        try:
+            res = self._cmd_runner(argv, timeout_s=20.0)
+            if res.returncode != 0:
+                _LOG.warning(
+                    "Best-effort scontrol RESUME for %s exited rc=%s: %s",
+                    clean_node,
+                    res.returncode,
+                    res.stderr.strip() or res.stdout.strip(),
+                )
+        except Exception as exc:
+            _LOG.warning("Best-effort scontrol RESUME for %s failed: %s", clean_node, exc)
+
     def _reload_slurmctld(self) -> None:
         argv = [self.scontrol_bin, "reconfigure"]
         if self.use_sudo:
@@ -2765,9 +3046,25 @@ class CloudSlurmManager:
             raise RuntimeError(
                 f"/usr/sbin/slurmd is missing on {node_name} and debBundlePath is not configured or missing"
             )
-        mk = self._cmd_runner([*self._ssh_base_argv(node_name), "mkdir -p /tmp/rexp-slurm-debs"], timeout_s=30.0)
+        mk = self._cmd_runner(
+            [
+                *self._ssh_base_argv(node_name),
+                "d=$(mktemp -d -t rexp-slurm-debs.XXXXXX) && chmod 0700 \"$d\" && printf '%s\\n' \"$d\"",
+            ],
+            timeout_s=30.0,
+        )
         if mk.returncode != 0:
             raise RuntimeError(f"Failed to create remote deb staging dir on {node_name}: {mk.stderr.strip()}")
+        raw_lines = [ln.strip() for ln in (mk.stdout or "").splitlines() if ln.strip()]
+        remote_deb_dir = raw_lines[-1] if raw_lines else ""
+        if (
+            not remote_deb_dir
+            or ".." in remote_deb_dir.split("/")
+            or remote_deb_dir in ("/", "/tmp", "/var/tmp")
+            or not _REMOTE_TEMP_DIR_RE.fullmatch(remote_deb_dir)
+        ):
+            raise RuntimeError(f"Invalid remote mktemp deb staging dir on {node_name}: {remote_deb_dir!r}")
+        q_deb_dir = shlex.quote(remote_deb_dir)
         scp_opts = [
             self.scp_bin,
             "-F",
@@ -2782,25 +3079,29 @@ class CloudSlurmManager:
             deb_files = sorted(str(p) for p in self.deb_bundle_path.glob("*.deb"))
             if not deb_files:
                 raise RuntimeError(f"No .deb packages found in debBundlePath: {self.deb_bundle_path}")
-            scp_argv = [*scp_opts, *deb_files, f"{node_name}:/tmp/rexp-slurm-debs/"]
+            scp_argv = [*scp_opts, *deb_files, f"{node_name}:{remote_deb_dir}/"]
             install_cmd = (
-                "(dpkg -i /tmp/rexp-slurm-debs/*.deb || "
+                f"(dpkg -i {q_deb_dir}/*.deb || "
                 "(DEBIAN_FRONTEND=noninteractive apt-get update && "
                 "DEBIAN_FRONTEND=noninteractive apt-get install -f -y)); "
-                'rc=$?; rm -rf /tmp/rexp-slurm-debs; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
             )
         else:
-            scp_argv = [*scp_opts, str(self.deb_bundle_path), f"{node_name}:/tmp/rexp-slurm-debs/bundle"]
+            scp_argv = [*scp_opts, str(self.deb_bundle_path), f"{node_name}:{remote_deb_dir}/bundle"]
             install_cmd = (
-                "(cd /tmp/rexp-slurm-debs && "
+                f"(cd {q_deb_dir} && "
                 "(tar -xf bundle 2>/dev/null || mv bundle bundle.deb) && "
                 "(dpkg -i *.deb || "
                 "(DEBIAN_FRONTEND=noninteractive apt-get update && "
                 "DEBIAN_FRONTEND=noninteractive apt-get install -f -y))); "
-                'rc=$?; rm -rf /tmp/rexp-slurm-debs; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
             )
         scp_res = self._cmd_runner(scp_argv, timeout_s=180.0)
         if scp_res.returncode != 0:
+            try:
+                self._cmd_runner([*self._ssh_base_argv(node_name), f"rm -rf {q_deb_dir}"], timeout_s=15.0)
+            except Exception:
+                pass
             raise RuntimeError(f"Failed to upload Slurm deb bundle to {node_name}: {scp_res.stderr.strip()}")
         inst_res = self._cmd_runner([*self._ssh_base_argv(node_name), install_cmd], timeout_s=300.0)
         if inst_res.returncode != 0:
@@ -3119,7 +3420,12 @@ class CloudSlurmManager:
         if not (1 <= clean_ssh_port <= 65535):
             raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
         clean_ssh_user = validate_ssh_user(ssh_user or "root", "sshUser")
-        clean_jump = validate_ssh_jump_host(str(jump_host).strip(), "jumpHost") if str(jump_host or "").strip() else ""
+        raw_jump = str(jump_host or "").strip()
+        if not raw_jump and self.force_jump_host:
+            raw_jump = self.jump_host
+        clean_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
+        if self.force_jump_host and not clean_jump:
+            raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
         clean_gpu_count = parse_strict_int(gpu_count, "gpuCount", default=0)
         if clean_gpu_count < 0 or clean_gpu_count > 64:
             raise ValueError(f"gpuCount must be between 0 and 64, got {clean_gpu_count}")
@@ -3253,8 +3559,12 @@ class CloudSlurmManager:
         clean_ssh_key = validate_ssh_identity_path(raw_key, "sshKey") if raw_key else ""
 
         raw_jump = str(jump_host if jump_host is not None else self.jump_host or "").strip()
+        if not raw_jump and self.force_jump_host:
+            raw_jump = self.jump_host
         candidate_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
-        eff_force_jump = self.force_jump_host if force_jump_host is None else bool(force_jump_host)
+        eff_force_jump = bool(self.force_jump_host) if force_jump_host is None else bool(self.force_jump_host or force_jump_host)
+        if eff_force_jump and not candidate_jump:
+            raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
         if candidate_jump:
             if eff_force_jump:
                 effective_jump = candidate_jump
@@ -3316,6 +3626,7 @@ class CloudSlurmManager:
                 # ----------------------------------------------------------
                 preflight_tx = _AttachTransaction(f"preflight:{clean_provider}/{clean_inst_id}:{clean_node}")
                 orig_ssh_exists, orig_ssh_text = self._read_text_file_if_exists(self.ssh_config_path)
+                drained_nodes: list[str] = []
                 try:
                     # A1. Read Hub slurm.key & slurm.conf/gres.conf fail-closed + align ClusterName
                     slurm_key_b64 = self._read_slurm_key_b64()
@@ -3326,6 +3637,24 @@ class CloudSlurmManager:
                         self.gres_conf_path, allow_sudo=True
                     )
                     effective_cluster_name = self._resolve_effective_cluster_name(hub_slurm_text)
+
+                    # P1-2: Drain any already-registered node BEFORE remote SSH/scp/install so
+                    # no new Slurm job can be dispatched onto it during the preflight/install window!
+                    nodes_to_drain: list[str] = []
+                    if had_active_existing and old_node:
+                        nodes_to_drain.append(old_node)
+                    if (
+                        (had_active_existing or self._node_registered_in_slurm_conf(clean_node, hub_slurm_text))
+                        and clean_node not in nodes_to_drain
+                    ):
+                        nodes_to_drain.append(clean_node)
+                    for dn in nodes_to_drain:
+                        self._drain_slurm_node(dn, reason="rexp_cloud_reconfigure")
+                        drained_nodes.append(dn)
+                        preflight_tx.register_undo(
+                            f"resume_drained:{dn}",
+                            lambda target_n=dn: self._resume_slurm_node(target_n),
+                        )
 
                     # A2. Write SSH Host stanza (with exact snapshot restore on preflight failure)
                     ssh_block = render_ssh_config_block(
@@ -3373,6 +3702,15 @@ class CloudSlurmManager:
                             f"Container {clean_node} exposed {len(discovered_gpu_devices)} NVIDIA device(s) "
                             f"({discovered_gpu_devices}), fewer than requested gpu_count={clean_gpu_count}"
                         )
+
+                    # P1-2: Re-check active jobs right before cutover / stopping tunnel / restarting slurmd!
+                    # If a job raced in before DRAIN took effect (or scheduler became unavailable),
+                    # preflight_tx.rollback() resumes the drained node and preserves the live node untouched!
+                    if had_active_existing or drained_nodes:
+                        if old_node:
+                            self._ensure_no_active_jobs(old_node, force=force)
+                        if clean_node != old_node:
+                            self._ensure_no_active_jobs(clean_node, force=force)
                 except Exception as exc:
                     preflight_tx.rollback()
                     # If an active healthy attachment already existed, leave it 100% intact (zero disruption!).
@@ -3503,7 +3841,11 @@ class CloudSlurmManager:
                         sync_users=exec_users,
                         slurm_key_b64=slurm_key_b64,
                         grant_container_root=self.grant_container_root,
+                        container_root_users=self.container_root_users,
                     )
+                    # P1-3: Register idempotent remote slurmd + slurm.key cleanup BEFORE running bootstrap
+                    # so failure OR 90s SSH timeout ALWAYS cleans up `/etc/slurm/slurm.key` (runs before ssh_config undo!)
+                    tx.register_undo("remote_slurmd", lambda: self._teardown_remote_slurmd(clean_node))
                     boot_res = self._cmd_runner(
                         [*self._ssh_base_argv(clean_node), "sh", "-s"],
                         input_text=bootstrap_script,
@@ -3514,10 +3856,16 @@ class CloudSlurmManager:
                             f"Remote Slurm bootstrap failed on {clean_node}: "
                             f"{boot_res.stderr.strip() or boot_res.stdout.strip()}"
                         )
-                    # Register remote slurmd + slurm.key teardown immediately (runs BEFORE ssh_config undo!)
-                    tx.register_undo("remote_slurmd", lambda: self._teardown_remote_slurmd(clean_node))
+                    container_root_status = "disabled"
+                    m_root_st = re.search(
+                        r"(?m)^REXP_CONTAINER_ROOT_STATUS=([A-Za-z0-9_-]+)\s*$",
+                        str(boot_res.stdout or ""),
+                    )
+                    if m_root_st is not None:
+                        container_root_status = m_root_st.group(1)
 
                     # 4. Start bidirectional SSH tunnel supervisor and verify readiness before touching slurm.conf
+                    stage_target_host, stage_target_port = self._resolve_stage_tunnel_target(ensure_listener=True)
                     tunnel_argv = build_ssh_tunnel_argv(
                         ssh_bin=self.ssh_bin,
                         ssh_config_path=self.ssh_config_path,
@@ -3526,9 +3874,9 @@ class CloudSlurmManager:
                         node_name=clean_node,
                         slurmctld_port=self.slurmctld_port,
                         slurmd_port=self.slurmd_port,
-                        hub_stage_forward_port=self.hub_stage_forward_port,
-                        hub_local_host=self.hub_local_host,
-                        hub_local_port=self.hub_local_port,
+                        hub_stage_forward_port=self.hub_stage_forward_port if stage_target_port > 0 else 0,
+                        hub_local_host=stage_target_host or self.hub_local_host,
+                        hub_local_port=stage_target_port,
                     )
                     started_tunnel = self._start_tunnel(
                         tunnel_argv,
@@ -3607,8 +3955,10 @@ class CloudSlurmManager:
                     self._register_cloud_node_telemetry(node_desc, host_entry, update_hub_config=True)
                     tx.register_undo("cloud_node_telemetry", lambda: self._unregister_cloud_node_telemetry(clean_node))
 
-                    # 9. Reload slurmctld & slurm-nodes overlay
+                    # 9. Reload slurmctld & slurm-nodes overlay, and resume drained node if reconfigured
                     self._reload_slurmctld()
+                    if clean_node in drained_nodes:
+                        self._resume_slurm_node(clean_node)
 
                     now = _now_ms()
                     record = self._save_attachment_row(
@@ -3640,6 +3990,7 @@ class CloudSlurmManager:
                         "clusterName": effective_cluster_name,
                         "bindingsCopied": len(copied_users),
                         "tunnelArgv": tunnel_argv,
+                        "containerRootStatus": container_root_status,
                     }
                 except Exception as exc:
                     tx.rollback(on_slurm_reload=self._reload_slurmctld)
@@ -3879,6 +4230,7 @@ class CloudSlurmManager:
                         if stopped_old:
                             self._wait_port_free(self.controller_ip, local_port, timeout_s=2.0)
                     try:
+                        stage_target_host, stage_target_port = self._resolve_stage_tunnel_target(ensure_listener=True)
                         tunnel_argv = build_ssh_tunnel_argv(
                             ssh_bin=self.ssh_bin,
                             ssh_config_path=self.ssh_config_path,
@@ -3887,9 +4239,9 @@ class CloudSlurmManager:
                             node_name=node_name,
                             slurmctld_port=self.slurmctld_port,
                             slurmd_port=self.slurmd_port,
-                            hub_stage_forward_port=self.hub_stage_forward_port,
-                            hub_local_host=self.hub_local_host,
-                            hub_local_port=self.hub_local_port,
+                            hub_stage_forward_port=self.hub_stage_forward_port if stage_target_port > 0 else 0,
+                            hub_local_host=stage_target_host or self.hub_local_host,
+                            hub_local_port=stage_target_port,
                         )
                         handle = self._start_tunnel(
                             tunnel_argv,

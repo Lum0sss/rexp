@@ -265,7 +265,16 @@ def _build_inode_usage(total_inodes: int, used_inodes: int, avail_inodes: int) -
     }
 
 
-def _is_inode_exhausted(inode_usage: Mapping[str, Any] | None) -> bool:
+_INODE_EXHAUSTED_MAX_AVAIL = 10_000
+
+
+def _is_inode_exhausted(
+    inode_usage: Mapping[str, Any] | None,
+    *,
+    read_only: bool = False,
+) -> bool:
+    if read_only:
+        return False
     if not isinstance(inode_usage, Mapping):
         return False
     total_i = int(inode_usage.get("totalInodes") or 0)
@@ -273,11 +282,17 @@ def _is_inode_exhausted(inode_usage: Mapping[str, Any] | None) -> bool:
         return False
     avail_i = int(inode_usage.get("availInodes") or 0)
     used_pct = float(inode_usage.get("usedPct") or 0.0)
-    return avail_i <= 0 or used_pct >= 99.5
+    if avail_i <= 0:
+        return True
+    return used_pct >= 99.5 and avail_i < _INODE_EXHAUSTED_MAX_AVAIL
 
 
-def _inode_exhausted_warning(inode_usage: Mapping[str, Any] | None) -> str:
-    if not _is_inode_exhausted(inode_usage) or not isinstance(inode_usage, Mapping):
+def _inode_exhausted_warning(
+    inode_usage: Mapping[str, Any] | None,
+    *,
+    read_only: bool = False,
+) -> str:
+    if not _is_inode_exhausted(inode_usage, read_only=read_only) or not isinstance(inode_usage, Mapping):
         return ""
     avail_i = int(inode_usage.get("availInodes") or 0)
     used_pct = float(inode_usage.get("usedPct") or 0.0)
@@ -398,9 +413,13 @@ def _probe_local_mount(
         disk_usage = None
 
     inode_usage: dict[str, int | float] | None = None
+    read_only = False
     if hasattr(os, "statvfs"):
         try:
             st = os.statvfs(root_real)
+            st_rdonly = int(getattr(os, "ST_RDONLY", 1))
+            if hasattr(st, "f_flag") and (int(st.f_flag) & st_rdonly):
+                read_only = True
             total_i = int(st.f_files)
             if total_i > 0:
                 free_i = int(st.f_ffree)
@@ -409,8 +428,8 @@ def _probe_local_mount(
                 inode_usage = _build_inode_usage(total_i, used_i, avail_i)
         except OSError:
             inode_usage = None
-    inode_exhausted = _is_inode_exhausted(inode_usage)
-    inode_warning = _inode_exhausted_warning(inode_usage)
+    inode_exhausted = _is_inode_exhausted(inode_usage, read_only=read_only)
+    inode_warning = _inode_exhausted_warning(inode_usage, read_only=read_only)
 
     target_real = root_real
     if clean_subpath:
@@ -436,6 +455,7 @@ def _probe_local_mount(
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
                 "inodeUsage": inode_usage,
+                "readOnly": read_only,
                 "inodeExhausted": inode_exhausted,
                 "warning": inode_warning,
                 "checkedAt": checked_at,
@@ -456,6 +476,7 @@ def _probe_local_mount(
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
                 "inodeUsage": inode_usage,
+                "readOnly": read_only,
                 "inodeExhausted": inode_exhausted,
                 "warning": inode_warning,
                 "checkedAt": checked_at,
@@ -473,6 +494,7 @@ def _probe_local_mount(
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
                 "inodeUsage": inode_usage,
+                "readOnly": read_only,
                 "inodeExhausted": inode_exhausted,
                 "warning": inode_warning,
                 "checkedAt": checked_at,
@@ -510,6 +532,7 @@ def _probe_local_mount(
             "subpath": clean_subpath,
             "diskUsage": disk_usage,
             "inodeUsage": inode_usage,
+            "readOnly": read_only,
             "inodeExhausted": inode_exhausted,
             "warning": inode_warning,
             "checkedAt": checked_at,
@@ -532,6 +555,7 @@ def _probe_local_mount(
         "subpath": clean_subpath,
         "diskUsage": disk_usage,
         "inodeUsage": inode_usage,
+        "readOnly": read_only,
         "inodeExhausted": inode_exhausted,
         "warning": inode_warning,
         "checkedAt": checked_at,
@@ -609,6 +633,20 @@ def _build_remote_probe_command(
         "if ($i ~ /^([0-9]+%|-)$/ && $(i-3) ~ /^[0-9]+$/ && $(i-2) ~ /^[0-9]+$/ && $(i-1) ~ /^[0-9]+$/) "
         f'{{printf "{pfx}INODES=%s %s %s\\n", $(i-3), $(i-2), $(i-1); exit}}}}\''
     )
+    ro_check_cmd = (
+        "ro_opts=''; "
+        "if command -v findmnt >/dev/null 2>&1; then "
+        "  ro_opts=$(findmnt -n -o OPTIONS -T \"$rp\" 2>/dev/null | head -n 1 || true); "
+        "fi; "
+        "if [ -z \"$ro_opts\" ] && [ -r /proc/mounts ]; then "
+        "  ro_opts=$(awk -v p=\"$rp\" '"
+        "{mp=$2; gsub(/\\\\040/, \" \", mp); "
+        "if (p == mp || (mp == \"/\" ? 1 : index(p, mp \"/\") == 1)) "
+        "{if (length(mp) >= best_len) {best_len=length(mp); best_opts=$4}}} "
+        "END {print best_opts}' /proc/mounts 2>/dev/null || true); "
+        "fi; "
+        f"case \",$ro_opts,\" in *,ro,*) echo '{pfx}READONLY=1' ;; *) echo '{pfx}READONLY=0' ;; esac"
+    )
     ls_dot_cmd = (
         f"ls -1F -- . 2>/dev/null | awk -v lim={limit} "
         f'\'{{if ($0 != "" && substr($0,1,1) != ".") {{n++; if (n <= lim) print}}}} END {{printf "{pfx}TOTAL=%d\\n", n+0}}\''
@@ -629,6 +667,7 @@ def _build_remote_probe_command(
             f"    case \"$rp\" in {forbidden_pat}) echo '{pfx}FORBIDDEN_ROOT=1'; exit 0 ;; esac; "
             f"    {df_dot_cmd}; "
             f"    {df_inodes_dot_cmd}; "
+            f"    {ro_check_cmd}; "
             f"    {ls_dot_cmd}; "
             "  ); "
             f"else echo '{pfx}EXISTS=0'; fi"
@@ -651,6 +690,7 @@ def _build_remote_probe_command(
         "      *) "
         f"        {df_rp_cmd}; "
         f"        {df_inodes_rp_cmd}; "
+        f"        {ro_check_cmd}; "
         "        if [ -d \"$t\" ]; then "
         "          ( "
         f"            cd -P -- \"$t\" 2>/dev/null || {{ echo '{pfx}SUBPATH_EXISTS=0'; exit 0; }}; "
@@ -740,6 +780,7 @@ def _probe_remote_mount(
     subpath_escape_marker: str | None = None
     disk_usage: dict[str, int] | None = None
     inode_usage: dict[str, int | float] | None = None
+    readonly_marker: str | None = None
     total_marker: int | None = None
     raw_entries: list[dict[str, str]] = []
     pfx_len = len(marker_prefix)
@@ -773,6 +814,8 @@ def _probe_remote_mount(
                 parts = rest.split("=", 1)[1].strip().split()
                 if len(parts) == 3 and all(p.isdigit() for p in parts):
                     inode_usage = _build_inode_usage(int(parts[0]), int(parts[1]), int(parts[2]))
+            elif rest.startswith("READONLY="):
+                readonly_marker = rest.split("=", 1)[1].strip()
             elif rest.startswith("TOTAL="):
                 raw_tot = rest.split("=", 1)[1].strip()
                 if raw_tot.isdigit():
@@ -850,8 +893,9 @@ def _probe_remote_mount(
                 "error": f"Resolved mount path is forbidden: {exc}",
             }
 
-    inode_exhausted = _is_inode_exhausted(inode_usage)
-    inode_warning = _inode_exhausted_warning(inode_usage)
+    read_only = readonly_marker == "1"
+    inode_exhausted = _is_inode_exhausted(inode_usage, read_only=read_only)
+    inode_warning = _inode_exhausted_warning(inode_usage, read_only=read_only)
 
     if clean_subpath:
         if realroot_marker and realtarget_marker:
@@ -875,6 +919,7 @@ def _probe_remote_mount(
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
                 "inodeUsage": inode_usage,
+                "readOnly": read_only,
                 "inodeExhausted": inode_exhausted,
                 "warning": inode_warning,
                 "checkedAt": checked_at,
@@ -893,6 +938,7 @@ def _probe_remote_mount(
                 "subpath": clean_subpath,
                 "diskUsage": disk_usage,
                 "inodeUsage": inode_usage,
+                "readOnly": read_only,
                 "inodeExhausted": inode_exhausted,
                 "warning": inode_warning,
                 "checkedAt": checked_at,
@@ -915,6 +961,7 @@ def _probe_remote_mount(
         "subpath": clean_subpath,
         "diskUsage": disk_usage,
         "inodeUsage": inode_usage,
+        "readOnly": read_only,
         "inodeExhausted": inode_exhausted,
         "warning": inode_warning,
         "checkedAt": checked_at,
@@ -1303,10 +1350,11 @@ class ZonesModulePlugin:
                 int(raw_iu.get("usedInodes") or 0),
                 int(raw_iu.get("availInodes") or 0),
             )
-        inode_exhausted = _is_inode_exhausted(inode_usage)
+        read_only = bool(probe_result.get("readOnly", False))
+        inode_exhausted = _is_inode_exhausted(inode_usage, read_only=read_only)
         warning = str(probe_result.get("warning") or "")
         if not warning and inode_exhausted:
-            warning = _inode_exhausted_warning(inode_usage)
+            warning = _inode_exhausted_warning(inode_usage, read_only=read_only)
         return {
             "zone": str(spec["zone"]),
             "label": str(spec.get("label") or spec["zone"]),
@@ -1314,6 +1362,7 @@ class ZonesModulePlugin:
             "subpath": str(probe_result.get("subpath") or ""),
             "diskUsage": disk_usage,
             "inodeUsage": inode_usage,
+            "readOnly": read_only,
             "inodeExhausted": inode_exhausted,
             "warning": warning,
             "config": {

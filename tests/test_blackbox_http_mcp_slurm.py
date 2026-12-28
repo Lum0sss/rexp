@@ -1196,7 +1196,7 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                             "arguments": {
                                 "name": "mcp-inline-job",
                                 "command": "python inline.py",
-                                "inlineFiles": [{"path": "inline.py", "content": "print('INLINE_OK')\n"}],
+                                "inline_files": [{"path": "inline.py", "content": "print('INLINE_OK')\n"}],
                             },
                         },
                     }
@@ -1211,7 +1211,18 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.assertTrue(mi_payload["ok"])
             self.assertEqual(len(mi_payload["details"]["stageId"]), 64)
 
-            # 7. DELETE /api/plugins/jobs/stages/:stageId succeeds for owner/admin (regression: _require_writer returns user)
+            # 7. P2-13: DELETE pinned stage returns 409 STAGE_IN_USE; cancelling job unpins it -> DELETE returns 200!
+            conn.request("DELETE", f"/api/plugins/jobs/stages/{bin_sha}")
+            r_del_pinned = conn.getresponse()
+            del_pinned_doc = json.loads(r_del_pinned.read())
+            self.assertEqual(r_del_pinned.status, 409, del_pinned_doc)
+            self.assertEqual(del_pinned_doc["errorDetail"]["code"], "STAGE_IN_USE")
+
+            conn.request("POST", f"/api/plugins/jobs/{sub_jid}/cancel", body=b"{}", headers={"Content-Type": "application/json"})
+            r_cancel = conn.getresponse()
+            r_cancel.read()
+            self.assertEqual(r_cancel.status, 200)
+
             conn.request("DELETE", f"/api/plugins/jobs/stages/{bin_sha}")
             r_del = conn.getresponse()
             del_doc = json.loads(r_del.read())
@@ -1222,6 +1233,118 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             r_gone = conn.getresponse()
             r_gone.read()
             self.assertEqual(r_gone.status, 404)
+
+            # 8. P0-1 & P2-14: Dedicated StageDownloadServer wired to HubHTTPServer rejects /api/*, /mcp, ?token=
+            #    even under strategy=none & spoofed X-Forwarded-Groups: admin, and serves valid HMAC Bearer tokens!
+            from rexp.hub.plugins.modules.jobs import ensure_stage_download_server
+
+            stage_srv = ensure_stage_download_server(self.server._hub_kernel, force=True)
+            self.assertIsNotNone(stage_srv)
+            assert stage_srv is not None
+            self.assertNotEqual(stage_srv.port, self.port)
+
+            st_tok = stage_store.issue_download_token(stage_id, ttl_s=3600)
+            for method, bad_path in (("GET", "/api/me"), ("GET", "/api/v1/hub/overview"), ("POST", "/mcp")):
+                sc = http.client.HTTPConnection("127.0.0.1", stage_srv.port, timeout=5.0)
+                try:
+                    sc.request(
+                        method,
+                        bad_path,
+                        body=b"{}" if method == "POST" else None,
+                        headers={"X-Forwarded-User": "evil", "X-Forwarded-Groups": "admin"},
+                    )
+                    sr = sc.getresponse()
+                    sr.read()
+                    self.assertEqual(sr.status, 404, f"{method} {bad_path} on StageDownloadServer must be 404")
+                finally:
+                    sc.close()
+
+            sc_q = http.client.HTTPConnection("127.0.0.1", stage_srv.port, timeout=5.0)
+            try:
+                sc_q.request("GET", f"/api/plugins/jobs/stages/{stage_id}/download?token={st_tok}")
+                sr_q = sc_q.getresponse()
+                sr_q.read()
+                self.assertEqual(sr_q.status, 401)
+            finally:
+                sc_q.close()
+
+            sc_ok = http.client.HTTPConnection("127.0.0.1", stage_srv.port, timeout=5.0)
+            try:
+                sc_ok.request(
+                    "GET",
+                    f"/api/plugins/jobs/stages/{stage_id}/download",
+                    headers={"Authorization": f"Bearer {st_tok}"},
+                )
+                sr_ok = sc_ok.getresponse()
+                dl_ok = sr_ok.read()
+                self.assertEqual(sr_ok.status, 200)
+                self.assertEqual(sr_ok.getheader("X-REXP-Stage-Sha256"), stage_id)
+                self.assertEqual(hashlib.sha256(dl_ok).hexdigest(), stage_id)
+            finally:
+                sc_ok.close()
+
+            # 9. P2-14: Main Hub HTTP server under forward-auth ignores ?token= query string (returns 401!)
+            fa_yaml = self.root / "fa_stage.yaml"
+            fa_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {
+                            "auth": {
+                                "forward-auth": {
+                                    "enabled": True,
+                                    "trustProxyHeaders": True,
+                                    "trustedProxies": ["127.0.0.1/32"],
+                                    "sharedSecretHeader": "x-rexp-proxy-secret",
+                                    "sharedSecret": "fa-secret",
+                                    "writerGroups": ["writers"],
+                                }
+                            },
+                            "modules": {
+                                "jobs": {"enabled": True, "stageListenHost": "127.0.0.1", "stageListenPort": 0},
+                                "cloud": {"enabled": True, "slurmCloud": {"enabled": True, "hubStageForwardPort": 16800}},
+                            },
+                        },
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            fa_srv = make_hub_server(str(self.root / "fa-hub"), "127.0.0.1", 0, plugins_config_path=fa_yaml)
+            fa_thread = threading.Thread(target=fa_srv.serve_forever, daemon=True)
+            fa_thread.start()
+            try:
+                # Auto-started dedicated StageDownloadServer because slurmCloud.enabled=True & hubStageForwardPort=16800!
+                self.assertIsNotNone(fa_srv._stage_download_server)
+                fa_store = get_stage_store(fa_srv._hub_kernel)
+                fa_rec = fa_store.stage_files([{"path": "f.py", "content": "x=1\n"}], created_by="alice")
+                fa_sid = fa_rec["stageId"]
+                fa_tok = fa_store.issue_download_token(fa_sid, ttl_s=600)
+
+                fc = http.client.HTTPConnection("127.0.0.1", fa_srv.server_port, timeout=5.0)
+                try:
+                    # Query-string ?token= MUST be rejected with 401!
+                    fc.request("GET", f"/api/plugins/jobs/stages/{fa_sid}/download?token={fa_tok}")
+                    fr_q = fc.getresponse()
+                    fr_q.read()
+                    self.assertEqual(fr_q.status, 401)
+
+                    # Authorization: Bearer header succeeds with 200!
+                    fc.request(
+                        "GET",
+                        f"/api/plugins/jobs/stages/{fa_sid}/download",
+                        headers={"Authorization": f"Bearer {fa_tok}"},
+                    )
+                    fr_ok = fc.getresponse()
+                    fr_ok.read()
+                    self.assertEqual(fr_ok.status, 200)
+                finally:
+                    fc.close()
+            finally:
+                fa_srv.shutdown()
+                fa_srv.server_close()
+                fa_thread.join(timeout=3.0)
         finally:
             conn.close()
 

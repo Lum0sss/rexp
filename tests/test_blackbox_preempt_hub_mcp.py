@@ -337,11 +337,18 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 st, _, _ = _http_json(port, "GET", "/api/preemption/status")
                 self.assertEqual(st, 401)
 
-                # Viewer can read status & logs, forbidden on submit/cancel/reclaim
+                # Viewer can read status, but CANNOT read another user's borrow logs (P1-9 -> 403),
+                # and is forbidden on submit/cancel/reclaim
                 st, _, _ = _http_json(port, "GET", "/api/preemption/status", headers=viewer_h)
                 self.assertEqual(st, 200)
                 st, _, _ = _http_json(port, "GET", "/api/preemption/borrow/brw-mock-001/logs", headers=viewer_h)
-                self.assertEqual(st, 200)
+                self.assertEqual(st, 403)
+                # Writer (bob) also CANNOT read another user's borrow logs (brw-mock-001 belongs to researcher -> 403)
+                st, _, _ = _http_json(port, "GET", "/api/preemption/borrow/brw-mock-001/logs", headers=writer_h)
+                self.assertEqual(st, 403)
+                # Admin CAN read any borrow job's logs -> 200
+                st, _, adm_logs = _http_json(port, "GET", "/api/preemption/borrow/brw-mock-001/logs", headers=admin_h)
+                self.assertEqual(st, 200, adm_logs)
                 st, _, _ = _http_json(
                     port,
                     "POST",
@@ -363,7 +370,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 )
                 self.assertEqual(st, 403)
 
-                # Writer can submit & cancel, forbidden on admin-only reclaim
+                # Writer can submit, read OWN logs, & cancel; forbidden on admin-only reclaim
                 st, _, sub = _http_json(
                     port,
                     "POST",
@@ -375,6 +382,20 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 # Verify AuthContext.user_id attribution (NOT fallback "rexp"!)
                 self.assertEqual(sub["data"]["job"]["user"], "bob")
                 bid = sub["data"]["borrowId"]
+
+                # Owner bob CAN read own borrow job logs -> 200; non-owner viewer alice -> 403; admin -> 200
+                st_own_logs, _, own_logs = _http_json(
+                    port, "GET", f"/api/preemption/borrow/{bid}/logs", headers=writer_h
+                )
+                self.assertEqual(st_own_logs, 200, own_logs)
+                st_other_logs, _, _ = _http_json(
+                    port, "GET", f"/api/preemption/borrow/{bid}/logs", headers=viewer_h
+                )
+                self.assertEqual(st_other_logs, 403)
+                st_adm_own_logs, _, _ = _http_json(
+                    port, "GET", f"/api/preemption/borrow/{bid}/logs", headers=admin_h
+                )
+                self.assertEqual(st_adm_own_logs, 200)
 
                 # GET /api/plugins exposes running preemption_hooks
                 st_pl, _, pl = _http_json(port, "GET", "/api/plugins", headers=viewer_h)
@@ -702,8 +723,71 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     srv._hub_kernel,
                     auth_context_var=ContextVar("test_auth_ctx", default=None),
                 )
-                asgi_names = {tool.name for tool in asyncio.run(asgi_fastmcp.list_tools())}
+                asgi_tools = asyncio.run(asgi_fastmcp.list_tools())
+                asgi_by_name = {tool.name: tool for tool in asgi_tools}
+                asgi_names = set(asgi_by_name.keys())
                 self.assertEqual(stdio_names, asgi_names)
+
+                # P1-14: Assert EXACT inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP for ALL 27 tools!
+                st_tl, _, http_tl = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={"jsonrpc": "2.0", "id": 101, "method": "tools/list"},
+                )
+                self.assertEqual(st_tl, 200, http_tl)
+                http_by_name = {t["name"]: t for t in http_tl["result"]["tools"]}
+                self.assertEqual(set(http_by_name.keys()), expected_27)
+                for tname in sorted(expected_27):
+                    http_props = set((http_by_name[tname]["inputSchema"].get("properties") or {}).keys())
+                    asgi_props = set((asgi_by_name[tname].inputSchema.get("properties") or {}).keys())
+                    stdio_props = set((stdio_by_name[tname].inputSchema.get("properties") or {}).keys())
+                    self.assertEqual(http_props, asgi_props, f"HTTP vs ASGI properties mismatch for {tname}")
+                    self.assertEqual(http_props, stdio_props, f"HTTP vs Stdio properties mismatch for {tname}")
+
+                # Verify HTTP /mcp slurm_submit_job accepts snake_case inline_files/stage_id and rejects legacy camelCase stageId!
+                st_http_inline, _, http_inline_doc = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {
+                                "name": "http-snake-stage-job",
+                                "command": "python run.py",
+                                "inline_files": [{"path": "run.py", "content": "print('ok')\n"}],
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(st_http_inline, 200, http_inline_doc)
+                self.assertFalse(http_inline_doc["result"]["isError"], http_inline_doc)
+
+                st_http_bad_camel, _, http_bad_camel_doc = _http_json(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 103,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {
+                                "name": "http-bad-camel",
+                                "command": "python run.py",
+                                "stageId": "a" * 64,
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(st_http_bad_camel, 200, http_bad_camel_doc)
+                self.assertIn("error", http_bad_camel_doc)
+                self.assertEqual(http_bad_camel_doc["error"]["code"], -32602)
 
                 stdio_all = build_hub_mcp(base_url=base_url, include_legacy=True)
                 all_names = {tool.name for tool in asyncio.run(stdio_all.list_tools())}

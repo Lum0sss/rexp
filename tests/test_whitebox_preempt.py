@@ -6,7 +6,11 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 
 from rexp.preempt.guard import (
@@ -1277,9 +1281,57 @@ class TestM2BPreemptAndPackagingHardening(unittest.TestCase):
             srv_conn.close()
             srv.close()
 
-        self.assertEqual(_classify_control_error(ConnectionRefusedError("refused")), "TRANSPORT_ERROR")
+        # P1-17 error classification: ONLY ENOENT or ECONNREFUSED-with-confirmed-dead-PID -> TRANSPORT_ERROR;
+        # TimeoutError, BlockingIOError (EAGAIN), ConnectionResetError, and ECONNREFUSED-while-alive -> TIMEOUT_ERROR!
+        import errno as _errno
+
         self.assertEqual(_classify_control_error(FileNotFoundError("no sock")), "TRANSPORT_ERROR")
-        self.assertEqual(_classify_control_error(ConnectionResetError("reset")), "TRANSPORT_ERROR")
+        self.assertEqual(
+            _classify_control_error(ConnectionRefusedError("refused"), daemon_alive=False),
+            "TRANSPORT_ERROR",
+        )
+        self.assertEqual(
+            _classify_control_error(ConnectionRefusedError("refused"), daemon_alive=True),
+            "TIMEOUT_ERROR",
+        )
+        self.assertEqual(_classify_control_error(ConnectionRefusedError("refused")), "TIMEOUT_ERROR")
+        self.assertEqual(_classify_control_error(BlockingIOError(_errno.EAGAIN, "busy")), "TIMEOUT_ERROR")
+        self.assertEqual(_classify_control_error(OSError(_errno.EAGAIN, "eagain")), "TIMEOUT_ERROR")
+        self.assertEqual(_classify_control_error(ConnectionResetError("reset")), "TIMEOUT_ERROR")
+
+        # PID-file based dead vs alive classification for ECONNREFUSED
+        with tempfile.TemporaryDirectory() as pid_tmp_s:
+            pid_tmp = Path(pid_tmp_s)
+            fake_sock = pid_tmp / "control.sock"
+            pid_file = pid_tmp / "rexp-preemptd.pid"
+            # Live PID -> TIMEOUT_ERROR
+            pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            self.assertEqual(
+                _classify_control_error(ConnectionRefusedError("busy"), socket_path=fake_sock),
+                "TIMEOUT_ERROR",
+            )
+            # Dead PID (real exited subprocess) -> TRANSPORT_ERROR
+            p_dead = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
+            p_dead.wait(timeout=5.0)
+            pid_file.write_text(f"{p_dead.pid}\n", encoding="utf-8")
+            self.assertEqual(
+                _classify_control_error(ConnectionRefusedError("dead"), socket_path=fake_sock),
+                "TRANSPORT_ERROR",
+            )
+
+        # P1-17: control_request & CLI reject --timeout <= 0 (ValueError / exit code 2)
+        from rexp.preempt.daemon import control_request
+        from typer.testing import CliRunner
+        from rexp.cli.preempt import preempt_app
+
+        for bad_to in (0, -1, -0.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                control_request("/tmp/unused.sock", {"action": "PING"}, timeout_s=bad_to)
+        cli_runner = CliRunner()
+        for bad_arg in ("0", "-1"):
+            res_cli = cli_runner.invoke(preempt_app, ["reclaim", "--gpu", "0", "--timeout", bad_arg, "--json"])
+            self.assertEqual(res_cli.exit_code, 2, res_cli.output)
+            self.assertIn("INVALID_ARGS", res_cli.output)
 
         prolog_path = REPO_ROOT / "tools" / "slurm-preempt" / "prolog.sh"
         prolog_raw = prolog_path.read_bytes()
@@ -1303,10 +1355,22 @@ class TestM2BPreemptAndPackagingHardening(unittest.TestCase):
         self.assertIn("/tmp/pkg-smoke", pub_txt)
         self.assertNotIn("-o dist/librexp_gpu_gate", pub_txt)
 
-        # Static checks on rexp-preemptd.service & install-preempt-node.sh hardening
-        svc_txt = (REPO_ROOT / "tools" / "slurm-preempt" / "rexp-preemptd.service").read_text(encoding="utf-8")
+        # Static checks on rexp-preemptd.service & install-preempt-node.sh hardening (P1-16 & P1-20)
+        svc_path = REPO_ROOT / "tools" / "slurm-preempt" / "rexp-preemptd.service"
+        svc_raw = svc_path.read_bytes()
+        self.assertNotIn(b"\r\n", svc_raw)
+        svc_txt = svc_raw.decode("utf-8")
         self.assertIn("TimeoutStopSec=90", svc_txt)
-        inst_txt = (REPO_ROOT / "tools" / "slurm-preempt" / "install-preempt-node.sh").read_text(encoding="utf-8")
+        self.assertIn("KillMode=mixed", svc_txt)
+
+        inst_path = REPO_ROOT / "tools" / "slurm-preempt" / "install-preempt-node.sh"
+        inst_raw = inst_path.read_bytes()
+        self.assertNotIn(b"\r\n", inst_raw)
+        inst_txt = inst_raw.decode("utf-8")
+        self.assertIn('HOOK_DIR="/etc/slurm/rexp-preempt"', inst_txt)
+        self.assertIn("# REXP-PREEMPT-HOOK", inst_txt)
+        self.assertIn("_slurm_conf_references_hooks", inst_txt)
+        self.assertNotIn("EXISTING_PROLOG", inst_txt)
         self.assertIn("--hook-dir", inst_txt)
         self.assertIn("--trigger", inst_txt)
         self.assertIn("--timeout", inst_txt)
@@ -1344,6 +1408,436 @@ class TestM2BPreemptAndPackagingHardening(unittest.TestCase):
             self.assertIsNone(_safe_signal_target(os.getpid(), None, 1))
             self.assertIsNone(_safe_signal_target(p_259.pid, None, 0))
             self.assertIsNone(_safe_signal_target(p_259.pid, None, 1))
+
+        # 5. P2-17: node_lifecycle.py uses is_process_alive (NEVER raw os.kill(..., 0))
+        #    and process.py conservatively returns True if GetExitCodeProcess fails (== 0).
+        lifecycle_src = (REPO_ROOT / "rexp" / "server" / "node_lifecycle.py").read_text(encoding="utf-8")
+        self.assertIn("is_process_alive", lifecycle_src)
+        self.assertNotIn("os.kill(old_pid, 0)", lifecycle_src)
+        proc_src = (REPO_ROOT / "rexp" / "core" / "process.py").read_text(encoding="utf-8")
+        self.assertIn("if not k32.GetExitCodeProcess(q_handle, ctypes.byref(exit_code)):", proc_src)
+        self.assertNotIn("if not k32.GetExitCodeProcess(q_handle, ctypes.byref(exit_code)):\n                    return False", proc_src)
+
+    def test_p1_12_p1_18_p1_19_p1_20_p2_16_preempt_daemon_hardening(self) -> None:
+        """Regressions for P1-12 (daemon UID >= 1000), P1-18 (env-pid cgroup/UID filter), P1-19 (stop/poll race), P1-20 (parallel stop), P2-16 (transient accept OSError)."""
+        import errno as _errno
+        import socket as _sock
+        from rexp.preempt.daemon import (
+            PreemptDaemon,
+            _collect_borrow_env_pids,
+            _is_allowed_borrow_uid,
+        )
+        from rexp.preempt.models import OwnerRecord
+
+        # 1. P1-12: _is_allowed_borrow_uid & _resolve_borrow_posix_account enforce 1000..4294967294 excluding 65534 & system users
+        self.assertTrue(_is_allowed_borrow_uid(1000))
+        self.assertTrue(_is_allowed_borrow_uid(4294967294))
+        for bad_uid in (-1, 0, 1, 500, 999, 65534, 4294967295, 2**40, True, False):
+            self.assertFalse(_is_allowed_borrow_uid(bad_uid), f"uid={bad_uid!r}")  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            gate_dummy = tmp / "dummy"
+            gate_dummy.write_bytes(b"ok")
+            cfg = PreemptConfig(
+                node_id="wb-hard",
+                enabled_gpus=[0, 1, 2, 3],
+                runtime_dir=str(tmp / "run"),
+                state_db_path=str(tmp / "state.db"),
+                borrow_log_dir=str(tmp / "logs"),
+                cuda_checkpoint_bin=str(gate_dummy),
+                gate_lib_path=str(gate_dummy),
+                use_systemd_scope=False,
+            )
+            daemon = PreemptDaemon(cfg)
+            try:
+                # Rejects privileged/system usernames regardless of effective_uid
+                for sys_user in ("root", "slurm", "nobody", "daemon", "sshd"):
+                    with self.assertRaises(PermissionError, msg=f"user={sys_user}"):
+                        daemon._resolve_borrow_posix_account(sys_user, effective_uid=0)
+                    with self.assertRaises(PermissionError, msg=f"nonroot user={sys_user}"):
+                        daemon._resolve_borrow_posix_account(sys_user, effective_uid=1000)
+
+                # 2. P1-18: _collect_borrow_env_pids filters out Slurm job cgroups (job_<id> / slurmstepd) AND foreign UIDs
+                proc_root = tmp / "fake_proc"
+                proc_root.mkdir()
+
+                def _make_fake_proc(pid: int, *, uid: int, cgroup: str, env_bytes: bytes, state: str = "S") -> None:
+                    d = proc_root / str(pid)
+                    d.mkdir()
+                    (d / "stat").write_text(f"{pid} (python) {state} 1 {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 12345\n", encoding="utf-8")
+                    (d / "status").write_text(f"Name:\tpython\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n", encoding="utf-8")
+                    (d / "cgroup").write_text(cgroup, encoding="utf-8")
+                    (d / "environ").write_bytes(env_bytes)
+
+                marker_env = b"PATH=/usr/bin\x00REXP_BORROW_ID=brw-filter-1\x00"
+                _make_fake_proc(20001, uid=2000, cgroup="0::/system.slice/rexp-borrow-1.scope\n", env_bytes=marker_env)
+                _make_fake_proc(20002, uid=2000, cgroup="0::/system.slice/slurmstepd.scope/job_123/step_0\n", env_bytes=marker_env)
+                _make_fake_proc(20003, uid=2000, cgroup="0::/slurm/uid_2000/job_456\n", env_bytes=marker_env)
+                _make_fake_proc(20004, uid=3000, cgroup="0::/user.slice/user-3000.slice\n", env_bytes=marker_env)
+                _make_fake_proc(20005, uid=2000, cgroup="0::/user.slice/user-2000.slice\n", env_bytes=marker_env, state="Z")
+
+                # Slurm cgroup PIDs (20002, 20003) & zombie (20005) ALWAYS excluded; foreign UID (20004) excluded when expected_uid=2000
+                self.assertEqual(
+                    _collect_borrow_env_pids("brw-filter-1", expected_uid=2000, proc_root=proc_root),
+                    [20001],
+                )
+                # Without expected_uid, non-Slurm live PIDs (20001, 20004) are collected, still excluding Slurm cgroups!
+                self.assertEqual(
+                    _collect_borrow_env_pids("brw-filter-1", proc_root=proc_root),
+                    [20001, 20004],
+                )
+
+                # 3. P2-16: _serve_control_loop & _serve_gate_loop survive transient OSError (ECONNABORTED, EMFILE, EAGAIN) and keep accepting!
+                class _TransientAcceptSocket:
+                    def __init__(self, daemon_ref: PreemptDaemon) -> None:
+                        self.calls = 0
+                        self._daemon = daemon_ref
+                        self.transient_errors = [
+                            OSError(_errno.ECONNABORTED, "aborted"),
+                            OSError(_errno.EMFILE, "too many open files"),
+                            OSError(_errno.EAGAIN, "try again"),
+                        ]
+                        self.recovered = threading.Event()
+
+                    def accept(self):
+                        self.calls += 1
+                        if self.calls <= len(self.transient_errors):
+                            raise self.transient_errors[self.calls - 1]
+                        self.recovered.set()
+                        self._daemon._stop_event.set()
+                        raise _sock.timeout("done")
+
+                for loop_attr, sock_attr in (("_serve_control_loop", "_ctrl_sock"), ("_serve_gate_loop", "_gate_sock")):
+                    daemon._stop_event.clear()
+                    fake_sock = _TransientAcceptSocket(daemon)
+                    setattr(daemon, sock_attr, fake_sock)
+                    t_loop = threading.Thread(target=getattr(daemon, loop_attr), daemon=True)
+                    t_loop.start()
+                    t_loop.join(timeout=5.0)
+                    self.assertFalse(t_loop.is_alive(), f"{loop_attr} did not exit cleanly")
+                    self.assertTrue(fake_sock.recovered.is_set(), f"{loop_attr} broke out on transient OSError instead of retrying!")
+                    self.assertGreaterEqual(fake_sock.calls, 4)
+                    setattr(daemon, sock_attr, None)
+
+                # 4. P1-19 & P1-20: Parallel multi-GPU stop() reclaim completes in parallel (~1x delay, not 4x)
+                #    and restores all 4 lent/checkpointed owners; stop() also blocks lending when _stop_event is set!
+                daemon._stop_event.clear()
+
+                class _SlowRestoreCheckpoint:
+                    def __init__(self, delay_s: float) -> None:
+                        self.delay_s = delay_s
+                        self.restored: list[int] = []
+                        self._lk = threading.Lock()
+
+                    def is_available(self) -> bool:
+                        return True
+
+                    def get_state(self, pid: int) -> str:
+                        return "checkpointed"
+
+                    def suspend(self, pid: int) -> None:
+                        time.sleep(self.delay_s)
+
+                    def restore(self, pid: int) -> None:
+                        time.sleep(self.delay_s)
+                        with self._lk:
+                            self.restored.append(pid)
+
+                    def resume(self, pid: int) -> None:
+                        self.restore(pid)
+
+                    def unlock(self, pid: int) -> None:
+                        pass
+
+                slow_ckpt = _SlowRestoreCheckpoint(delay_s=0.35)
+                daemon.checkpoint = slow_ckpt  # type: ignore[assignment]
+                for g_i in range(4):
+                    shm_p = str(cfg.shm_dir / f"job_p20_{g_i}_gpu{g_i}.shm")
+                    create_shm_file(shm_p, state=REXP_STATE_LENT_OWNER, checkpointed=True, owner_pid=os.getpid(), generation=2, mode=0o644)
+                    owner_rec = OwnerRecord(
+                        gpu_index=g_i,
+                        job_id=f"p20-{g_i}",
+                        uid=1000,
+                        pid=os.getpid(),
+                        pid_starttime_ticks=None,
+                        shm_path=shm_p,
+                        lent=True,
+                        checkpointed=True,
+                    )
+                    daemon._owners[g_i] = owner_rec
+                    daemon._machines[g_i].state = GpuPreemptState.BORROWED_FROM_OWNER
+
+                # Verify control.sock is unlinked right at the start of stop() (BEFORE shutdown restore finishes!)
+                cfg.control_socket_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg.control_socket_path.write_text("sock-placeholder", encoding="utf-8")
+                ctrl_existed_during_restore: list[bool] = []
+                orig_restore = slow_ckpt.restore
+
+                def _tracking_restore(pid: int) -> None:
+                    ctrl_existed_during_restore.append(cfg.control_socket_path.exists())
+                    orig_restore(pid)
+
+                slow_ckpt.restore = _tracking_restore  # type: ignore[method-assign]
+
+                t0 = time.monotonic()
+                daemon.stop()
+                elapsed = time.monotonic() - t0
+                # control.sock MUST already have been unlinked BEFORE restore() ran (P1-17)!
+                self.assertEqual(ctrl_existed_during_restore, [False, False, False, False])
+                # Parallel reclaim of 4 GPUs x 0.35s should finish well under serial 1.4s (e.g. < 1.1s)
+                self.assertEqual(len(slow_ckpt.restored), 4, f"All 4 owners must be restored on stop(): {slow_ckpt.restored}")
+                self.assertLess(elapsed, 1.2, f"Expected parallel stop() reclaim (<1.2s), took {elapsed:.2f}s")
+                for g_i in range(4):
+                    self.assertFalse(daemon._owners[g_i].lent)
+                    self.assertFalse(daemon._owners[g_i].checkpointed)
+                    self.assertEqual(read_shm(daemon._owners[g_i].shm_path)["state"], REXP_STATE_ACTIVE)
+                # Once _stop_event is set, _try_lend_owner_gpu_locked & _maybe_dispatch_for_free_gpu_locked MUST return False!
+                self.assertFalse(daemon._try_lend_owner_gpu_locked(0, daemon._owners[0]))
+                self.assertFalse(daemon._maybe_dispatch_for_free_gpu_locked(0))
+
+                # 5. P1-19: stop() called while poll thread is blocked inside slow cuda-checkpoint suspend()
+                #    MUST join poll thread cleanly, leave ZERO owners lent/checkpointed, and NEVER launch borrower!
+                cfg2 = PreemptConfig(
+                    node_id="wb-stop-race",
+                    enabled_gpus=[0],
+                    runtime_dir=str(tmp / "run2"),
+                    state_db_path=str(tmp / "state2.db"),
+                    borrow_log_dir=str(tmp / "logs2"),
+                    cuda_checkpoint_bin=str(gate_dummy),
+                    gate_lib_path=str(gate_dummy),
+                    use_systemd_scope=False,
+                    meminfo_path=str(tmp / "meminfo2"),
+                    skip_gate_maps_check=True,
+                )
+                (tmp / "meminfo2").write_text("MemTotal: 131072000 kB\nMemAvailable: 98304000 kB\n", encoding="utf-8")
+                daemon2 = PreemptDaemon(cfg2)
+                try:
+                    suspend_entered = threading.Event()
+                    release_suspend = threading.Event()
+                    restored_race: list[int] = []
+
+                    class _BlockingLendCheckpoint:
+                        def is_available(self) -> bool:
+                            return True
+
+                        def get_state(self, pid: int) -> str:
+                            return "checkpointed"
+
+                        def suspend(self, pid: int) -> None:
+                            suspend_entered.set()
+                            release_suspend.wait(timeout=5.0)
+
+                        def restore(self, pid: int) -> None:
+                            restored_race.append(pid)
+
+                        def resume(self, pid: int) -> None:
+                            self.restore(pid)
+
+                        def unlock(self, pid: int) -> None:
+                            pass
+
+                    class _StaticProbe:
+                        def probe(self):
+                            return (
+                                [{"index": 0, "util": 0.0, "memUsedMiB": 1024, "memTotalMiB": 32768, "uuid": "GPU-RACE-0"}],
+                                [{"gpuIndex": 0, "pid": os.getpid(), "usedMemoryMiB": 1024}],
+                                True,
+                            )
+
+                    daemon2._platform_check = {"eligible": True, "reason": None}
+                    daemon2.checkpoint = _BlockingLendCheckpoint()  # type: ignore[assignment]
+                    daemon2.gpu_probe = _StaticProbe()  # type: ignore[assignment]
+                    shm_r = str(cfg2.shm_dir / "job_race_gpu0.shm")
+                    create_shm_file(shm_r, state=REXP_STATE_ACTIVE, checkpointed=False, owner_pid=os.getpid(), generation=1, mode=0o644)
+                    owner_r = OwnerRecord(
+                        gpu_index=0,
+                        job_id="race-1",
+                        uid=1000,
+                        pid=os.getpid(),
+                        pid_starttime_ticks=None,
+                        shm_path=shm_r,
+                        vram_mib=1024,
+                    )
+                    daemon2._owners[0] = owner_r
+                    daemon2._machines[0].state = GpuPreemptState.OWNER_ACTIVE
+                    from rexp.preempt.models import BorrowJobRecord, BorrowJobState
+
+                    daemon2._borrow_jobs["brw-race-1"] = BorrowJobRecord(
+                        borrow_id="brw-race-1",
+                        name="race-borr",
+                        node="wb-stop-race",
+                        gpu_index=0,
+                        state=BorrowJobState.QUEUED,
+                        command="echo should-not-run",
+                        workdir=str(tmp / "logs2"),
+                        log_path=str(tmp / "logs2" / "brw-race-1.log"),
+                        user="alice",
+                    )
+
+                    lend_results: list[bool] = []
+
+                    def _poll_worker() -> None:
+                        with daemon2._get_gpu_lock(0):
+                            lend_results.append(daemon2._try_lend_owner_gpu_locked(0, owner_r))
+
+                    poll_t = threading.Thread(target=_poll_worker, name="rexp-preempt-poll", daemon=True)
+                    daemon2._threads = [poll_t]
+                    poll_t.start()
+                    self.assertTrue(suspend_entered.wait(timeout=5.0), "Expected poll thread to enter cuda-checkpoint suspend()")
+
+                    # Call stop() concurrently while poll thread is mid-suspend; release suspend 0.2s later
+                    def _release_soon() -> None:
+                        time.sleep(0.2)
+                        release_suspend.set()
+
+                    threading.Thread(target=_release_soon, daemon=True).start()
+                    daemon2.stop()
+
+                    self.assertFalse(poll_t.is_alive(), "stop() must join rexp-preempt-poll cleanly")
+                    self.assertEqual(lend_results, [False])
+                    self.assertFalse(owner_r.lent, "Owner must NOT remain lent after stop()")
+                    self.assertFalse(owner_r.checkpointed, "Owner must NOT remain checkpointed after stop()")
+                    self.assertEqual(read_shm(shm_r)["state"], REXP_STATE_ACTIVE)
+                    self.assertNotIn(0, daemon2._active_borrow_by_gpu)
+                    self.assertEqual(daemon2._procs, {})
+                    self.assertIn(os.getpid(), restored_race)
+                finally:
+                    release_suspend.set()
+                    try:
+                        daemon2.db.close()
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    daemon.db.close()
+                except Exception:
+                    pass
+
+    @unittest.skipUnless(os.name == "posix", "Real bash install-preempt-node.sh E2E runs on POSIX")
+    def test_p1_16_install_preempt_node_protects_site_hooks_and_blocks_active_uninstall(self) -> None:
+        """P1-16 regression: install-preempt-node.sh refuses to overwrite/delete non-REXP site hooks and refuses --uninstall while slurm.conf references hooks."""
+        installer = REPO_ROOT / "tools" / "slurm-preempt" / "install-preempt-node.sh"
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            # Minimal real POSIX command shims for non-root CI sandbox (id=0, systemctl no-op, rexp --help stub)
+            for name, body in (
+                ("id", "#!/usr/bin/env bash\necho 0\n"),
+                ("systemctl", "#!/usr/bin/env bash\nexit 0\n"),
+                (
+                    "rexp",
+                    "#!/usr/bin/env bash\n"
+                    "echo '--trigger --timeout'\n"
+                    "exit 0\n",
+                ),
+            ):
+                p = fake_bin / name
+                p.write_text(body, encoding="utf-8")
+                os.chmod(p, 0o755)
+
+            gate_src = tmp / "librexp_gpu_gate.so"
+            gate_src.write_bytes(b"FAKE_GATE_SO")
+
+            site_dir = tmp / "site-hooks"
+            site_dir.mkdir()
+            site_prolog = site_dir / "prolog.sh"
+            site_prolog_bytes = b"#!/usr/bin/env bash\n# Site custom prolog (NOT REXP)\necho site-ok\n"
+            site_prolog.write_bytes(site_prolog_bytes)
+
+            slurm_conf = tmp / "slurm.conf"
+            slurm_conf.write_text(f"Prolog={site_prolog}\n", encoding="utf-8")
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "SLURM_CONF": str(slurm_conf),
+                "REXP_BIN": str(fake_bin / "rexp"),
+                "GATE_DST": str(tmp / "dst" / "librexp_gpu_gate.so"),
+                "CONF_DIR": str(tmp / "etc-rexp"),
+                "UNIT_DST": str(tmp / "systemd" / "rexp-preemptd.service"),
+                "RUNTIME_DIR": str(tmp / "run"),
+                "STATE_DIR": str(tmp / "state"),
+                "LOG_DIR": str(tmp / "log"),
+            }
+
+            # 1. Attempting to install into site_dir containing non-REXP prolog.sh MUST fail non-zero and leave bytes unchanged!
+            p_clobber = subprocess.run(
+                ["bash", str(installer), "--gate-lib", str(gate_src), "--hook-dir", str(site_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertNotEqual(p_clobber.returncode, 0, f"Must refuse overwriting non-REXP site hook: {p_clobber.stdout}")
+            self.assertEqual(site_prolog.read_bytes(), site_prolog_bytes)
+
+            # 2. Installing into dedicated REXP dir succeeds, stamps # REXP-PREEMPT-HOOK, and leaves site_prolog untouched!
+            rexp_hook_dir = tmp / "rexp-preempt-hooks"
+            p_ok = subprocess.run(
+                ["bash", str(installer), "--gate-lib", str(gate_src), "--hook-dir", str(rexp_hook_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            self.assertEqual(site_prolog.read_bytes(), site_prolog_bytes)
+            for fname in ("prolog.sh", "epilog.sh", "task_prolog.sh"):
+                txt = (rexp_hook_dir / fname).read_text(encoding="utf-8")
+                self.assertIn("# REXP-PREEMPT-HOOK", txt)
+
+            # Idempotent re-install into REXP-owned dir succeeds cleanly
+            p_idem = subprocess.run(
+                ["bash", str(installer), "--gate-lib", str(gate_src), "--hook-dir", str(rexp_hook_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_idem.returncode, 0, p_idem.stderr)
+
+            # 3. --uninstall MUST refuse if slurm.conf still actively references rexp_hook_dir!
+            slurm_conf.write_text(f"Prolog={rexp_hook_dir}/prolog.sh\n", encoding="utf-8")
+            p_refuse_uninst = subprocess.run(
+                ["bash", str(installer), "--uninstall", "--hook-dir", str(rexp_hook_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertNotEqual(p_refuse_uninst.returncode, 0, "Must refuse --uninstall while slurm.conf references hooks")
+            self.assertTrue((rexp_hook_dir / "prolog.sh").is_file())
+
+            # 4. --uninstall on site_dir (after removing slurm.conf reference) MUST NOT delete non-REXP site_prolog!
+            slurm_conf.write_text("# Prolog removed\n", encoding="utf-8")
+            p_uninst_site = subprocess.run(
+                ["bash", str(installer), "--uninstall", "--hook-dir", str(site_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_uninst_site.returncode, 0, p_uninst_site.stderr)
+            self.assertEqual(site_prolog.read_bytes(), site_prolog_bytes)
+
+            # 5. --uninstall on rexp_hook_dir (with no slurm.conf reference) cleanly removes REXP hooks
+            p_uninst_ok = subprocess.run(
+                ["bash", str(installer), "--uninstall", "--hook-dir", str(rexp_hook_dir)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_uninst_ok.returncode, 0, p_uninst_ok.stderr)
+            self.assertFalse((rexp_hook_dir / "prolog.sh").exists())
 
 
 class TestPreemptPrivacyAndLineEndings(unittest.TestCase):

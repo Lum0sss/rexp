@@ -43,7 +43,8 @@ def is_process_alive(pid: Optional[int]) -> bool:
             try:
                 exit_code = ctypes.c_uint32(0)
                 if not k32.GetExitCodeProcess(q_handle, ctypes.byref(exit_code)):
-                    return False
+                    # Conservatively treat API failure on an opened handle as alive (never falsely dead)
+                    return True
                 return int(exit_code.value) == 259  # STILL_ACTIVE
             finally:
                 k32.CloseHandle(q_handle)

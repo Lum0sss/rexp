@@ -18,6 +18,7 @@ import {
   normalizeSlurmAttachments,
   phaseOf,
   phaseOfInstance,
+  providerStatusMeta,
   regionErrorList,
   safeSshCommand,
   scaleTotals,
@@ -452,4 +453,27 @@ test("detachCloudSlurm: always sends the strict confirm: true", async () => {
   );
   stubFetch(400, { error: "Detaching a cloud instance from Slurm requires explicit confirm=true", errorDetail: { code: "CONFIRMATION_REQUIRED" } });
   await assert.rejects(detachCloudSlurm("autodl", "i-1"), (err) => err.code === "CONFIRMATION_REQUIRED");
+});
+
+test("providerStatusMeta: fixed state copy in the body, raw Hub message only as a tooltip", () => {
+  const off = providerStatusMeta({ enabled: false, configured: false, message: "disabled" });
+  assert.equal(off.state, "disabled");
+  assert.equal(off.label, "已停用");
+  assert.ok(!/disabled/i.test(off.label + off.detail), "no raw English in the visible copy");
+  assert.equal(off.title, "disabled");
+
+  const idle = providerStatusMeta({ enabled: true, configured: false, message: "AutoDL credentials not configured" });
+  assert.equal(idle.state, "standby");
+  assert.equal(idle.label, "未配置，待机");
+  assert.ok(!/credentials|configured/i.test(idle.label + idle.detail));
+  assert.equal(idle.title, "AutoDL credentials not configured");
+
+  const ready = providerStatusMeta({ enabled: true, configured: true });
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.label, "已接入");
+  assert.equal(ready.title, undefined, "no message, no tooltip");
+
+  assert.equal(providerStatusMeta({ enabled: false, configured: true }).state, "disabled", "disabled wins over configured");
+  assert.equal(providerStatusMeta({ enabled: true, configured: false, message: "   " }).title, undefined);
+  assert.equal(providerStatusMeta({ enabled: true, configured: false, message: "x".repeat(500) }).title?.length, 300);
 });

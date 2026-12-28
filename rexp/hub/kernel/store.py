@@ -198,6 +198,7 @@ class TelemetryStore:
         }
         self.zone_labels: dict[str, str] = sanitize_zone_labels(zone_labels)
         self._empty_gpu_poll_warn_mono: dict[str, float] = {}
+        self._seen_real_gpu_indices: dict[str, set[int]] = {}
 
         self.nodes: dict[str, dict[str, Any]] = {}
         self.runtime: dict[str, dict[str, Any]] = {}
@@ -220,6 +221,7 @@ class TelemetryStore:
         self._conn = sqlite3.connect(path_str, timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._load_seen_real_gpu_indices()
 
         self._rollup_stop = threading.Event()
         self._rollup_thread: threading.Thread | None = None
@@ -276,6 +278,75 @@ class TelemetryStore:
                     CREATE INDEX IF NOT EXISTS idx_job_meta_submitted ON job_meta (submitted_at);
                     """
                 )
+
+    def _load_seen_real_gpu_indices(self) -> None:
+        prefix = "seen_real_gpu_indices:"
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                rows = self._conn.execute(
+                    "SELECT key, value_json FROM plugin_kv WHERE plugin_id = 'telemetry' AND key LIKE ?",
+                    (f"{prefix}%",),
+                ).fetchall()
+            except sqlite3.Error:
+                return
+        loaded: dict[str, set[int]] = {}
+        for row in rows:
+            k = str(row["key"] or "")
+            if not k.startswith(prefix):
+                continue
+            nid = k[len(prefix):]
+            if not nid:
+                continue
+            try:
+                parsed = json.loads(row["value_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, list):
+                idxs = {
+                    int(v)
+                    for v in parsed
+                    if isinstance(v, int) and not isinstance(v, bool) and int(v) >= 0
+                }
+                if idxs:
+                    loaded[nid] = idxs
+        if loaded:
+            with self._lock:
+                for nid, idxs in loaded.items():
+                    self._seen_real_gpu_indices.setdefault(nid, set()).update(idxs)
+
+    def _persist_seen_real_gpu_indices(self, node_id: str, sorted_indices: list[int]) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at)
+                        VALUES ('telemetry', ?, ?, ?)
+                        ON CONFLICT(plugin_id, key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (f"seen_real_gpu_indices:{node_id}", json.dumps(sorted_indices), _now_ms()),
+                    )
+            except sqlite3.Error:
+                pass
+
+    def _delete_seen_real_gpu_indices(self, node_id: str) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "DELETE FROM plugin_kv WHERE plugin_id = 'telemetry' AND key = ?",
+                        (f"seen_real_gpu_indices:{node_id}",),
+                    )
+            except sqlite3.Error:
+                pass
 
     def start_rollup(self) -> None:
         with self._lock:
@@ -372,6 +443,8 @@ class TelemetryStore:
             for key in [k for k in self.stall_tracker if k[0] == node_id]:
                 self.stall_tracker.pop(key, None)
             self._empty_gpu_poll_warn_mono.pop(node_id, None)
+            self._seen_real_gpu_indices.pop(node_id, None)
+        self._delete_seen_real_gpu_indices(node_id)
         if self.event_bus:
             self.event_bus.emit("node:remove", {"nodeId": node_id})
 
@@ -385,9 +458,9 @@ class TelemetryStore:
             return copy.deepcopy(node) if node else None
 
     def get_known_real_gpu_indices(self, node_id: str) -> list[int]:
-        """Return sorted non-negative real GPU indices known for `node_id` (excluding synthetic excluded placeholders)."""
+        """Return sorted non-negative real GPU indices known for `node_id` (monotonic, excluding synthetic excluded placeholders)."""
         with self._lock:
-            known: set[int] = set()
+            known: set[int] = set(self._seen_real_gpu_indices.get(node_id, ()))
             rt = self.runtime.get(node_id)
             if isinstance(rt, Mapping):
                 for g in rt.get("gpus") or ():
@@ -953,12 +1026,16 @@ class TelemetryStore:
                             procs_by_idx.setdefault(gi, []).append(dict(p))
 
             out_gpus: list[dict[str, Any]] = []
+            seen_set = self._seen_real_gpu_indices.setdefault(node_id, set())
+            seen_before = len(seen_set)
             for raw_g in gpus:
                 g = dict(raw_g)
                 is_synthetic_excl = bool(g.pop("_syntheticExcluded", False))
                 idx = int(g["index"])
                 if is_synthetic_excl and idx in excluded_set:
                     g["_syntheticExcluded"] = True
+                elif not is_synthetic_excl and idx >= 0:
+                    seen_set.add(idx)
                 uuid = str(g.get("uuid") or "").strip()
                 if isinstance(g.get("processes"), list):
                     procs = [dict(p) for p in g["processes"]]
@@ -1062,7 +1139,10 @@ class TelemetryStore:
             rt["updatedAt"] = max(int(rt.get("updatedAt") or 0), now)
             self._append_history_point_locked(node_id, now)
             gpus_copy = copy.deepcopy(rt["gpus"])
+            persist_seen = sorted(seen_set) if len(seen_set) > seen_before else None
 
+        if persist_seen is not None:
+            self._persist_seen_real_gpu_indices(node_id, persist_seen)
         if self.event_bus:
             self.event_bus.emit("telemetry:gpu", {"nodeId": node_id, "gpus": gpus_copy, "ts": now})
 

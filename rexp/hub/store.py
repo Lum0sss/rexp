@@ -28,6 +28,9 @@ _AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _API_KEY_RAW_RE = re.compile(r"^rexp_[0-9a-f]{48}$")
 _LEGACY_LINKS_SETTING_KEY = "auth_legacy_links"
 MIN_NON_SYSTEM_UID = 1000
+MAX_NON_SYSTEM_UID = 4294967294  # 2**32 - 2 (excludes 4294967295 / (uid_t)-1)
+FORBIDDEN_UIDS: frozenset[int] = frozenset({65534, 4294967295})
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 FORBIDDEN_SYSTEM_SERVER_USERNAMES: frozenset[str] = frozenset({
     "root",
@@ -66,6 +69,37 @@ class AccountBindingError(ValueError):
         super().__init__(message)
         self.code = str(code)
         self.status = int(status)
+
+
+def validate_non_system_uid(raw: object, *, allow_string: bool = False) -> int:
+    """Validate a Linux non-system UID: 1000 <= uid <= 4294967294, excluding 65534 (nobody) and 4294967295.
+
+    Rejects booleans, floats, underscores (e.g. `1_000`), non-ASCII digits, system UIDs (< 1000),
+    `65534`, and values >= `2**32 - 1`.
+    """
+    if type(raw) is int:
+        uid = raw
+    elif allow_string and isinstance(raw, str):
+        if not _ASCII_DIGITS_RE.fullmatch(raw):
+            raise AccountBindingError(
+                f"uid must be strict ASCII digits in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}]",
+                code="INVALID_UID",
+                status=400,
+            )
+        uid = int(raw)
+    else:
+        raise AccountBindingError(
+            f"uid must be an integer in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}]",
+            code="INVALID_UID",
+            status=400,
+        )
+    if uid < MIN_NON_SYSTEM_UID or uid > MAX_NON_SYSTEM_UID or uid in FORBIDDEN_UIDS:
+        raise AccountBindingError(
+            f"uid must be a non-system Linux UID in [{MIN_NON_SYSTEM_UID}, {MAX_NON_SYSTEM_UID}] (excluding 65534)",
+            code="INVALID_UID",
+            status=400,
+        )
+    return uid
 
 
 def validate_hub_username(raw: object, *, label: str = "username") -> str:
@@ -641,6 +675,7 @@ class HubStore:
         return dict(row) if row else None
 
     def set_binding(self, username: str, node_id: str, node_instance_id: str, uid: int) -> dict:
+        clean_uid = validate_non_system_uid(uid, allow_string=False)
         now = now_iso()
         with self._lock:
             existing = self._conn.execute(
@@ -671,14 +706,14 @@ class HubStore:
                     server_username=excluded.server_username,
                     updated_at=excluded.updated_at
                 """,
-                (username, node_id, node_instance_id, uid, now, username, now),
+                (username, node_id, node_instance_id, clean_uid, now, username, now),
             )
             self._conn.commit()
         return {
             "username": username,
             "node_id": node_id,
             "node_instance_id": node_instance_id,
-            "uid": uid,
+            "uid": clean_uid,
             "verified_at": now,
         }
 
@@ -880,12 +915,7 @@ class HubStore:
         clean_provider = validate_auth_provider(auth_provider)
 
         if uid is not None:
-            if type(uid) is not int or uid < MIN_NON_SYSTEM_UID:
-                raise AccountBindingError(
-                    f"uid must be a non-system Linux UID (>= {MIN_NON_SYSTEM_UID})",
-                    code="INVALID_UID",
-                    status=400,
-                )
+            uid = validate_non_system_uid(uid, allow_string=False)
         clean_linked: str | None = None
         if linked_legacy_user is not None:
             if not isinstance(linked_legacy_user, str):
@@ -924,7 +954,8 @@ class HubStore:
                         if (
                             uid is None
                             and type(existing_row["uid"]) is int
-                            and existing_row["uid"] >= MIN_NON_SYSTEM_UID
+                            and MIN_NON_SYSTEM_UID <= existing_row["uid"] <= MAX_NON_SYSTEM_UID
+                            and existing_row["uid"] not in FORBIDDEN_UIDS
                         ):
                             stored_uid = existing_row["uid"]
 

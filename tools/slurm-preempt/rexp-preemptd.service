@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+KillMode=mixed
 ExecStart=/usr/local/bin/rexp preempt daemon --config /etc/rexp/preempt.yaml
 ExecStopPost=-/bin/rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock
 Restart=on-failure

@@ -19,7 +19,15 @@ import { Pill, type PillTone } from "../../components/ui/Pill";
 import { toast } from "../../components/ui/Toast";
 import { api, ApiError, errorText } from "../../lib/api";
 import type { AccountBinding, AuthUser, ProbeNodeUidResult } from "../../types";
-import { ALL_NODES, bindingNodeName, bindingProbeNodeId, type BindingNodeOption } from "./system-model";
+import {
+  ALL_NODES,
+  BINDING_UID_HINT,
+  bindingNodeName,
+  bindingProbeNodeId,
+  MIN_BINDING_UID,
+  parseBindingUid,
+  type BindingNodeOption,
+} from "./system-model";
 
 const NO_NODES: ReadonlyArray<BindingNodeOption> = Object.freeze([]);
 
@@ -163,15 +171,12 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
     const cleanServer = serverUsername.trim();
     if (!cleanUser || !cleanServer || saving) return;
 
-    let parsedUid: number | null = null;
-    if (uidText.trim()) {
-      const n = Number(uidText.trim());
-      if (!Number.isInteger(n) || n <= 0) {
-        toast.push({ tone: "crit", text: "UID 必须是大于 0 的整数" });
-        return;
-      }
-      parsedUid = n;
+    const uidParse = parseBindingUid(uidText);
+    if (!uidParse.ok) {
+      toast.push({ tone: "crit", text: uidParse.error });
+      return;
     }
+    const parsedUid = uidParse.uid;
 
     setSaving(true);
     try {
@@ -255,7 +260,7 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
                 data-testid="binding-username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="如 zhaoweibo"
+                placeholder="如 alice"
                 spellCheck={false}
                 autoComplete="off"
                 className={INPUT_CLS}
@@ -290,7 +295,7 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
                     setServerUsername(e.target.value);
                     setProbeResult(null);
                   }}
-                  placeholder="如 zwb"
+                  placeholder="如 alice"
                   spellCheck={false}
                   autoComplete="off"
                   className={INPUT_CLS}
@@ -314,10 +319,12 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
               <input
                 data-testid="binding-uid"
                 type="number"
-                min={1}
+                min={MIN_BINDING_UID}
+                step={1}
                 value={uidText}
                 onChange={(e) => setUidText(e.target.value)}
-                placeholder="推荐 2000+"
+                placeholder={BINDING_UID_HINT}
+                title={`服务端只接受非系统 UID（${BINDING_UID_HINT}）`}
                 className={`${INPUT_CLS} tabular-nums`}
               />
             </div>

@@ -2152,23 +2152,72 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(get_mcp_tool_description("nonexistent_tool"), "")
             self.assertEqual(get_mcp_tool_annotations_dict("nonexistent_tool"), {})
 
-            #    (b) ASGI POST /mcp rejects non-standard JSON NaN / Infinity / -Infinity with HTTP 400 -32700
+            #    (b) ASGI POST /mcp rejects non-standard JSON NaN / Infinity / -Infinity / 1e999 / -1e999 (incl. nested & batch) with HTTP 400 -32700
             mcp_hdrs = valid_admin + [
                 ("Content-Type", "application/json"),
                 ("Accept", "application/json, text/event-stream"),
             ]
-            for bad_json in (
+            bad_json_payloads = (
                 b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":NaN}}}',
                 b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":Infinity}}}',
                 b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":-Infinity}}}',
+                b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":1e999}}}',
+                b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":-1e999}}}',
+                b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"slurm_report_job","arguments":{"job_id":"1","metrics":{"nested":{"loss":1e999}}}}}',
+                b'[{"jsonrpc":"2.0","id":7,"method":"ping"},{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":-1e999}}}]',
                 b"\xff\xfe",
-            ):
+            )
+            for bad_json in bad_json_payloads:
                 st_nan, _, raw_nan = _raw_http_send(srv.port, "POST", "/mcp", mcp_hdrs, bad_json)
                 self.assertEqual(st_nan, 400, f"Expected 400 for {bad_json!r}, got {st_nan}: {raw_nan!r}")
                 parsed_nan = json.loads(raw_nan)
                 self.assertEqual(parsed_nan["jsonrpc"], "2.0")
                 self.assertIsNone(parsed_nan["id"])
                 self.assertEqual(parsed_nan["error"]["code"], -32700)
+
+            #    (b2) Exact 27-tool inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP (P1-14)
+            from rexp.hub.mcp import build_hub_mcp
+
+            stdio_27 = build_hub_mcp(base_url=f"http://127.0.0.1:{srv.port}", include_legacy=False)
+            http_prop_map = {
+                spec["name"]: set((spec["inputSchema"].get("properties") or {}).keys())
+                for spec in MCP_TOOL_SPECS
+            }
+            asgi_prop_map = {
+                tool.name: set((tool.inputSchema.get("properties") or {}).keys())
+                for tool in asyncio.run(app.state.fastmcp.list_tools())
+            }
+            stdio_prop_map = {
+                tool.name: set((tool.inputSchema.get("properties") or {}).keys())
+                for tool in asyncio.run(stdio_27.list_tools())
+            }
+            self.assertEqual(set(http_prop_map.keys()), set(asgi_prop_map.keys()))
+            self.assertEqual(set(http_prop_map.keys()), set(stdio_prop_map.keys()))
+            for tname in sorted(http_prop_map):
+                self.assertEqual(
+                    http_prop_map[tname],
+                    asgi_prop_map[tname],
+                    f"HTTP vs ASGI inputSchema properties mismatch for {tname}",
+                )
+                self.assertEqual(
+                    http_prop_map[tname],
+                    stdio_prop_map[tname],
+                    f"HTTP vs Stdio inputSchema properties mismatch for {tname}",
+                )
+            self.assertTrue({"stage_id", "stage_target_dir", "inline_files"} <= http_prop_map["slurm_submit_job"])
+            self.assertNotIn("stageId", http_prop_map["slurm_submit_job"])
+            self.assertNotIn("stageTargetDir", http_prop_map["slurm_submit_job"])
+            self.assertNotIn("inlineFiles", http_prop_map["slurm_submit_job"])
+            self.assertIn("ttlSeconds", http_prop_map["slurm_stage_files"])
+            self.assertIn("ttlSeconds", asgi_prop_map["slurm_stage_files"])
+            self.assertIn("ttlSeconds", stdio_prop_map["slurm_stage_files"])
+
+            st_sk, _, raw_sk = _raw_http_send(srv.port, "GET", "/api/ai/skill?format=json", valid_admin)
+            self.assertEqual(st_sk, 200, raw_sk)
+            sk_md = json.loads(raw_sk)["markdown"]
+            self.assertIn("stage_id", sk_md)
+            self.assertIn("inline_files", sk_md)
+            self.assertIn("stage_target_dir", sk_md)
 
             #    (c) ASGI unmatched-method POST /not-a-route returns REXP err_envelope (NOT FastAPI {"detail": ...})
             st_405, _, raw_405 = _raw_http_send(
@@ -2185,6 +2234,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertNotIn("detail", body_405)
 
             #    (d) Stdlib HTTP server (make_hub_server) ALSO rejects duplicate X-Forwarded-Proto with 400
+            #        AND rejects 1e999 / -1e999 (single, nested, batch) on POST /mcp with HTTP 400 -32700!
             http_srv = make_hub_server(
                 str(self.root / "hub-http-dup-proto"),
                 "127.0.0.1",
@@ -2202,6 +2252,20 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                     [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http")],
                 )
                 self.assertEqual(st_http_dup_proto, 400, raw_http_dup_proto)
+
+                for bad_json in bad_json_payloads:
+                    st_hnan, _, raw_hnan = _raw_http_send(
+                        http_srv.server_port,
+                        "POST",
+                        "/mcp",
+                        [("Content-Type", "application/json")],
+                        bad_json,
+                    )
+                    self.assertEqual(st_hnan, 400, f"stdlib /mcp expected 400 for {bad_json!r}, got {st_hnan}: {raw_hnan!r}")
+                    parsed_hnan = json.loads(raw_hnan)
+                    self.assertEqual(parsed_hnan["jsonrpc"], "2.0")
+                    self.assertIsNone(parsed_hnan["id"])
+                    self.assertEqual(parsed_hnan["error"]["code"], -32700)
             finally:
                 http_srv.shutdown()
                 http_srv.server_close()
@@ -2258,7 +2322,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(st_a_bin, 200, raw_a_bin)
             self.assertEqual(json.loads(raw_a_bin)["stageId"], tgz_sha)
 
-            # 7c. HEAD /api/plugins/jobs/stages/:stageId -> owner 200, bob_w 403, missing 404
+            # 7c. HEAD /api/plugins/jobs/stages/:stageId -> owner 200, non-owner bob_w 404 (no existence oracle), missing 404
             st_hd_ok, hd_hdrs, hd_body = _raw_http_send(
                 srv.port, "HEAD", f"/api/plugins/jobs/stages/{tgz_sha}", alice_writer
             )
@@ -2269,16 +2333,24 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             st_hd_bob, _, _ = _raw_http_send(
                 srv.port, "HEAD", f"/api/plugins/jobs/stages/{tgz_sha}", bob_writer
             )
-            self.assertEqual(st_hd_bob, 403)
+            self.assertEqual(st_hd_bob, 404)
 
             st_hd_nf, _, _ = _raw_http_send(
                 srv.port, "HEAD", f"/api/plugins/jobs/stages/{'f' * 64}", alice_writer
             )
             self.assertEqual(st_hd_nf, 404)
 
-            # 7d. Dual-auth GET /download: scoped HMAC Bearer token bypasses ForwardAuth; tampered token -> 401; bob_w -> 403!
+            # 7d. Dual-auth GET /download: scoped HMAC Bearer header bypasses ForwardAuth; ?token= query param REJECTED (401); tampered -> 401; non-owner bob_w -> 404!
             stage_store = get_stage_store(app.state.hub_kernel)
             hmac_tok = stage_store.issue_download_token(tgz_sha, ttl_s=3600)
+            st_dl_qs, _, _ = _raw_http_send(
+                srv.port,
+                "GET",
+                f"/api/plugins/jobs/stages/{tgz_sha}/download?token={hmac_tok}",
+                [],
+            )
+            self.assertEqual(st_dl_qs, 401, "Query-string ?token= must be rejected on ASGI stage download (P2-14)")
+
             st_dl_tok, dl_hdrs, dl_body = _raw_http_send(
                 srv.port,
                 "GET",
@@ -2304,7 +2376,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 f"/api/plugins/jobs/stages/{tgz_sha}/download",
                 bob_writer,
             )
-            self.assertEqual(st_dl_bob, 403)
+            self.assertEqual(st_dl_bob, 404)
 
             # 7e. FastMCP slurm_stage_files + slurm_submit_job(inline_files=...) over real ASGI `/mcp`!
             mcp_alice = alice_writer + [
@@ -2366,6 +2438,117 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertIn(fm_sub_payload["jobId"], stage_store.list_pinned_jobs(fm_sub_payload["details"]["stageId"]))
         finally:
             srv.stop()
+
+    def test_p1_15_serve_hub_asgi_disables_uvicorn_proxy_headers_and_blocks_forged_xff(self) -> None:
+        """P1-15 regression: serve_hub_asgi passes proxy_headers=False so forged X-Forwarded-For cannot spoof trustedProxies."""
+        import ast
+        import inspect
+        import uvicorn
+        from rexp.hub.asgi import serve_hub_asgi
+
+        # 1. Verify serve_hub_asgi passes proxy_headers=False explicitly to uvicorn.run(...)
+        src = inspect.getsource(serve_hub_asgi)
+        tree = ast.parse(src)
+        uvicorn_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "run"
+        ]
+        self.assertTrue(uvicorn_calls, "Expected uvicorn.run(...) call inside serve_hub_asgi")
+        has_proxy_headers_false = any(
+            kw.arg == "proxy_headers"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is False
+            for call in uvicorn_calls
+            for kw in call.keywords
+        )
+        self.assertTrue(
+            has_proxy_headers_false,
+            "serve_hub_asgi MUST pass proxy_headers=False to uvicorn.run(...)",
+        )
+
+        # 2. Real TCP Uvicorn server configured with proxy_headers=False and remote trustedProxies (198.51.100.10):
+        #    A local client connecting from 127.0.0.1 forging X-Forwarded-For: 198.51.100.10 MUST receive 401!
+        proxy_secret = "p1-15-proxy-secret"
+        fa_yaml = self.root / "p1-15-plugins.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["198.51.100.10"],
+                                "sharedSecret": proxy_secret,
+                                "adminGroups": ["admins"],
+                            }
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-p1-15",
+            mock_mode=True,
+            monitoring_mode="on-demand",
+            plugins_config_path=fa_yaml,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        cfg = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            log_level="critical",
+            access_log=False,
+            proxy_headers=False,
+        )
+        server = uvicorn.Server(cfg)
+        t = threading.Thread(target=server.run, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10.0
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(server.started, "Uvicorn server failed to start")
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            try:
+                conn.request(
+                    "GET",
+                    "/api/me",
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Forwarded-For": "198.51.100.10",
+                        "X-Forwarded-Proto": "https",
+                        "X-Rexp-Proxy-Secret": proxy_secret,
+                        "X-Auth-Request-User": "spoofed-admin",
+                        "X-Auth-Request-Groups": "admins",
+                    },
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(
+                    resp.status,
+                    401,
+                    f"Forged X-Forwarded-For MUST fail 401 when proxy_headers=False, got {resp.status}: {body!r}",
+                )
+            finally:
+                conn.close()
+        finally:
+            server.should_exit = True
+            t.join(timeout=10.0)
 
 
 if __name__ == "__main__":
