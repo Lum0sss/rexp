@@ -523,7 +523,7 @@ plugins:
   schedulers:
     slurm:
       enabled: true
-      submitAsUser: true          # 非 none 认证默认开启：按 user_node_bindings 解析成员 Linux 账号并通过 sudo -n -u 非 root 提交/取消作业（需配置 sudoers；显式 false 可关闭）
+      submitAsUser: true          # 非 none 认证默认开启：按 user_node_bindings 解析成员 Linux 账号（含 partition 范围筛选与按 uid 映射 Hub 本机占位号 rexp_u<uid>）并通过 sudo -n -u 非 root 提交/取消作业（需配置 sudoers；显式 false 可关闭）
       sudoBin: sudo               # 可选 sudo 可执行文件路径
   modules:
     monitor:

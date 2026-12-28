@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -339,6 +340,8 @@ def unwrap_slurm_number(val: Any, *, zero_is_none: bool = False) -> int | float 
         num = val
 
     if not isinstance(num, (int, float)) or isinstance(num, bool):
+        return None
+    if isinstance(num, float) and not math.isfinite(num):
         return None
     if num >= SLURM_NO_VAL:
         return None
@@ -746,6 +749,18 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
         batch_host_val = str(raw.get("batch_host") or "").strip() or None
         job_name = str(raw.get("name") or "")
         job_user = str(raw.get("user_name") or raw.get("user") or "")
+        raw_user_id = unwrap_slurm_number(raw.get("user_id"))
+        if isinstance(raw_user_id, int) and not isinstance(raw_user_id, bool) and raw_user_id >= 0:
+            job_user_id: int | None = raw_user_id
+        elif (
+            isinstance(raw_user_id, float)
+            and math.isfinite(raw_user_id)
+            and raw_user_id.is_integer()
+            and raw_user_id >= 0
+        ):
+            job_user_id = int(raw_user_id)
+        else:
+            job_user_id = None
         first_node = batch_host_val or (node_list[0] if node_list else "")
 
         raw_stdout_exp = str(raw.get("stdout_expanded") or "").replace("\\/", "/").strip()
@@ -778,6 +793,7 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "jobId": str(job_id),
                 "name": str(raw.get("name") or ""),
                 "user": str(raw.get("user_name") or raw.get("user") or ""),
+                "userId": job_user_id,
                 "account": str(raw.get("account") or ""),
                 "partition": str(raw.get("partition") or ""),
                 "qos": str(raw.get("qos") or ""),
@@ -1190,10 +1206,27 @@ def _extract_sbatch_job_id(stdout: str) -> str:
 
 _POSIX_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
+_HUB_PROTECTED_USERS = frozenset(
+    {
+        "root",
+        "ubuntu",
+        "debian",
+        "admin",
+        "slurm",
+        "munge",
+        "nobody",
+        "daemon",
+        "www-data",
+        "sync",
+        "bin",
+        "sys",
+    }
+)
+
 
 def _validate_sudo_target_user(raw: str | None) -> str:
     clean = str(raw or "").strip()
-    if not clean or clean.lower() in {"root", "local-admin"}:
+    if not clean or clean.lower() == "local-admin" or clean.lower() in _HUB_PROTECTED_USERS:
         raise ValueError(f"Refused unsafe Slurm target user: {raw!r}")
     if not _POSIX_USER_RE.fullmatch(clean):
         raise ValueError(f"Invalid POSIX username for Slurm sudo execution: {raw!r}")
@@ -1242,12 +1275,12 @@ class SlurmSchedulerPlugin:
         if not self.submit_as_user:
             return [], None
         clean = str(target_user or "").strip()
-        if not clean or clean.lower() == "local-admin":
-            return [], None
-        current_os = resolve_local_os_user()
-        if current_os and clean == current_os:
+        if not clean:
             return [], None
         validated = _validate_sudo_target_user(clean)
+        current_os = resolve_local_os_user()
+        if current_os and validated == current_os:
+            return [], None
         prefix = [self.sudo_bin, "-n", "-u", validated]
         if preserve_env_keys:
             clean_keys = sorted({str(k).strip() for k in preserve_env_keys if str(k).strip()})
@@ -1494,7 +1527,7 @@ class SlurmSchedulerPlugin:
         sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
         effective_log_dir = self.log_dir
         if eff_sudo_user and not spec.output_path and spec.workdir:
-            # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by arc)
+            # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by the Hub user)
             # is typically unwritable by the target user; write job logs inside their workdir.
             effective_log_dir = spec.workdir
         argv = build_sbatch_argv(spec, default_log_dir=effective_log_dir)
@@ -1564,15 +1597,71 @@ class SlurmSchedulerPlugin:
         spec.job_kind = "interactive"
         return self.submit_job(spec)
 
-    def cancel_job(self, job_id: str, *, user: str | None = None) -> dict[str, Any]:
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        user: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         clean_id = validate_job_id(job_id)
         if not self.is_available():
             raise RuntimeError("Slurm CLI (scancel) is not available on this host")
         target_user = str(user or "").strip() or None
+        job_detail = detail
         if not target_user and self.submit_as_user:
-            detail = self.get_job_detail(clean_id)
-            if detail and detail.get("user"):
-                target_user = str(detail["user"]).strip() or None
+            if job_detail is None:
+                job_detail = self.get_job_detail(clean_id)
+            if job_detail and job_detail.get("user"):
+                target_user = str(job_detail["user"]).strip() or None
+        if self.submit_as_user and pwd is not None and job_detail is not None:
+            current_os = resolve_local_os_user()
+            target_exists_locally = False
+            if target_user:
+                try:
+                    pwd.getpwnam(target_user)
+                    target_exists_locally = True
+                except KeyError:
+                    target_exists_locally = False
+            if not target_exists_locally:
+                raw_uid = job_detail.get("userId")
+                if raw_uid is None:
+                    raw_uid = job_detail.get("uid")
+                uid_val: int | None = None
+                if isinstance(raw_uid, int) and not isinstance(raw_uid, bool):
+                    uid_val = raw_uid
+                elif isinstance(raw_uid, float) and math.isfinite(raw_uid) and raw_uid.is_integer():
+                    uid_val = int(raw_uid)
+                elif isinstance(raw_uid, str):
+                    stripped_uid = raw_uid.strip()
+                    if stripped_uid and stripped_uid.isascii() and stripped_uid.isdigit():
+                        uid_val = int(stripped_uid)
+                if uid_val is not None:
+                    if uid_val < 1000:
+                        raise ValueError(
+                            f"Refused unsafe system UID fallback ({uid_val}) for Slurm cancel_job"
+                        )
+                    try:
+                        pw_entry = pwd.getpwuid(uid_val)
+                    except KeyError:
+                        pw_entry = None
+                    if pw_entry is not None:
+                        pw_name = str(pw_entry.pw_name or "").strip()
+                        pw_uid = int(pw_entry.pw_uid)
+                        if (
+                            not pw_name
+                            or pw_uid < 1000
+                            or pw_name.lower() in _HUB_PROTECTED_USERS
+                            or pw_name.lower() == "local-admin"
+                        ):
+                            raise ValueError(
+                                f"Refused UID fallback to protected Hub account {pw_name!r} (uid={uid_val})"
+                            )
+                        if current_os and pw_name == current_os:
+                            raise ValueError(
+                                f"Refused UID fallback to Hub service user {current_os!r} (uid={uid_val})"
+                            )
+                        target_user = pw_name
         sudo_prefix, _ = self._sudo_prefix(target_user)
         argv = [*sudo_prefix, "scancel", clean_id]
         res = self._run(argv)

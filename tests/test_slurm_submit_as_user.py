@@ -1,14 +1,38 @@
 """Unit and kernel-level tests for Slurm multi-user submission via `user_node_bindings` and `sudo -n -u`."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from rexp.hub.kernel.app import create_hub_kernel
-from rexp.hub.plugins.schedulers.slurm import SlurmSchedulerPlugin, SubmitJobSpec
+from rexp.hub.plugins.modules import account_bindings as account_bindings_mod
+from rexp.hub.plugins.modules import jobs as jobs_mod
+from rexp.hub.plugins.schedulers import slurm as slurm_mod
+from rexp.hub.plugins.schedulers.slurm import SlurmSchedulerPlugin, SubmitJobSpec, parse_squeue_json
 from rexp.hub.store import HubStore
+
+
+class _FakePwd:
+    """In-memory POSIX `pwd` double so UID/username resolution tests run identically on Windows and Linux."""
+
+    def __init__(self, entries: dict[str, int]) -> None:
+        self._by_name = {name: SimpleNamespace(pw_name=name, pw_uid=uid) for name, uid in entries.items()}
+        self._by_uid = {uid: SimpleNamespace(pw_name=name, pw_uid=uid) for name, uid in entries.items()}
+
+    def getpwnam(self, name: str) -> SimpleNamespace:
+        if name not in self._by_name:
+            raise KeyError(name)
+        return self._by_name[name]
+
+    def getpwuid(self, uid: int) -> SimpleNamespace:
+        if uid not in self._by_uid:
+            raise KeyError(uid)
+        return self._by_uid[uid]
 
 
 class SlurmSubmitAsUserUnitTests(unittest.TestCase):
@@ -61,10 +85,92 @@ class SlurmSubmitAsUserUnitTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             sched = SlurmSchedulerPlugin(runner=runner, log_dir=tmp, submit_as_user=True)
-            with self.assertRaises(ValueError):
-                sched.submit_job(SubmitJobSpec.from_dict({"name": "bad", "command": "id", "user": "root"}))
-            with self.assertRaises(ValueError):
-                sched.submit_job(SubmitJobSpec.from_dict({"name": "bad2", "command": "id", "user": "alice;rm"}))
+            for bad_user in ("root", "local-admin", "LOCAL-ADMIN", "ubuntu", "slurm", "munge", "alice;rm"):
+                with self.subTest(bad_user=bad_user):
+                    with self.assertRaises(ValueError):
+                        sched.submit_job(SubmitJobSpec.from_dict({"name": "bad", "command": "id", "user": bad_user}))
+                    with self.assertRaises(ValueError):
+                        sched.cancel_job("4242", user=bad_user)
+            # Even if Hub process itself runs as a protected user (e.g. root/ubuntu), still refuse!
+            with mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="ubuntu"):
+                with self.assertRaises(ValueError):
+                    sched.submit_job(SubmitJobSpec.from_dict({"name": "bad3", "command": "id", "user": "ubuntu"}))
+            with mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="root"):
+                with self.assertRaises(ValueError):
+                    sched.submit_job(SubmitJobSpec.from_dict({"name": "bad4", "command": "id", "user": "root"}))
+
+    def test_parse_squeue_json_handles_nan_inf_bool_and_non_integer_user_id(self) -> None:
+        payload = {
+            "jobs": [
+                {"job_id": 1, "name": "nan-uid", "user_name": "a", "user_id": float("nan"), "job_state": ["RUNNING"]},
+                {"job_id": 2, "name": "inf-uid", "user_name": "a", "user_id": float("inf"), "job_state": ["RUNNING"]},
+                {"job_id": 3, "name": "ninf-uid", "user_name": "a", "user_id": float("-inf"), "job_state": ["RUNNING"]},
+                {"job_id": 4, "name": "frac-uid", "user_name": "a", "user_id": 2102.5, "job_state": ["RUNNING"]},
+                {"job_id": 5, "name": "bool-uid", "user_name": "a", "user_id": True, "job_state": ["RUNNING"]},
+                {"job_id": 6, "name": "neg-uid", "user_name": "a", "user_id": -1, "job_state": ["RUNNING"]},
+                {
+                    "job_id": 7,
+                    "name": "wrapped-nan",
+                    "user_name": "a",
+                    "user_id": {"set": True, "infinite": False, "number": float("nan")},
+                    "job_state": ["RUNNING"],
+                },
+                {"job_id": 8, "name": "float-int", "user_name": "a", "user_id": 2102.0, "job_state": ["RUNNING"]},
+                {
+                    "job_id": 9,
+                    "name": "wrapped-int",
+                    "user_name": "a",
+                    "user_id": {"set": True, "infinite": False, "number": 2105},
+                    "job_state": ["RUNNING"],
+                },
+            ]
+        }
+        parsed = {j["jobId"]: j["userId"] for j in parse_squeue_json(payload)}
+        for bad_id in ("1", "2", "3", "4", "5", "6", "7"):
+            self.assertIsNone(parsed[bad_id], f"job {bad_id} should yield userId=None")
+        self.assertEqual(parsed["8"], 2102)
+        self.assertEqual(parsed["9"], 2105)
+
+    def test_cancel_job_rejects_hub_user_protected_uid_fallback_and_unicode_digits(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        fake_pwd = _FakePwd({"hubowner": 1000, "ubuntu": 1001, "slurm": 999, "rexp_u2102": 2102})
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = SlurmSchedulerPlugin(
+                runner=runner,
+                log_dir=tmp,
+                submit_as_user=True,
+                sudo_bin="/usr/bin/sudo",
+            )
+            with (
+                mock.patch.object(slurm_mod, "pwd", fake_pwd),
+                mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+            ):
+                # UID colliding with Hub service user must raise ValueError (never silently drop sudo!)
+                with self.assertRaises(ValueError):
+                    sched.cancel_job("5555", user="remote_mallory", detail={"user": "remote_mallory", "uid": 1000})
+                # UID colliding with protected Hub account must raise ValueError
+                with self.assertRaises(ValueError):
+                    sched.cancel_job("5555", user="remote_mallory", detail={"user": "remote_mallory", "uid": 1001})
+                # System UID < 1000 must raise ValueError
+                with self.assertRaises(ValueError):
+                    sched.cancel_job("5555", user="remote_mallory", detail={"user": "remote_mallory", "uid": 999})
+                self.assertEqual(calls, [])
+
+                # Unicode digits (Arabic-Indic and superscripts) must NOT be accepted as UID fallback
+                sched.cancel_job("5555", user="remote_alice", detail={"user": "remote_alice", "uid": "\u0662\u0661\u0660\u0662"})
+                self.assertEqual(calls[-1], ["/usr/bin/sudo", "-n", "-u", "remote_alice", "scancel", "5555"])
+
+                sched.cancel_job("5555", user="remote_alice", detail={"user": "remote_alice", "uid": "\u00b2\u00b9\u2070\u00b2"})
+                self.assertEqual(calls[-1], ["/usr/bin/sudo", "-n", "-u", "remote_alice", "scancel", "5555"])
+
+                # ASCII digits still fall back cleanly to safe placeholder rexp_u2102
+                sched.cancel_job("5555", user="remote_alice", detail={"user": "remote_alice", "uid": "2102"})
+                self.assertEqual(calls[-1], ["/usr/bin/sudo", "-n", "-u", "rexp_u2102", "scancel", "5555"])
 
     def test_submit_as_user_disabled_preserves_legacy_argv(self) -> None:
         calls: list[list[str]] = []
@@ -77,6 +183,53 @@ class SlurmSubmitAsUserUnitTests(unittest.TestCase):
             sched = SlurmSchedulerPlugin(runner=runner, log_dir=tmp, submit_as_user=False)
             sched.submit_job(SubmitJobSpec.from_dict({"name": "legacy", "command": "id", "user": "alice_linux"}))
             self.assertEqual(calls[0][0], "sbatch")
+
+    def test_cancel_job_falls_back_to_pwd_uid_when_remote_user_not_on_hub(self) -> None:
+        squeue_payload = json.dumps(
+            {
+                "jobs": [
+                    {
+                        "job_id": 5555,
+                        "name": "remote-exp",
+                        "user_name": "remote_alice",
+                        "user_id": 2102,
+                        "job_state": ["RUNNING"],
+                    }
+                ]
+            }
+        )
+        parsed = parse_squeue_json(json.loads(squeue_payload))
+        self.assertEqual(parsed[0]["userId"], 2102)
+
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            if "squeue" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=squeue_payload, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        fake_pwd = _FakePwd({"hubowner": 1000, "rexp_u2102": 2102})
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = SlurmSchedulerPlugin(
+                runner=runner,
+                log_dir=tmp,
+                submit_as_user=True,
+                sudo_bin="/usr/bin/sudo",
+            )
+            with (
+                mock.patch.object(slurm_mod, "pwd", fake_pwd),
+                mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+            ):
+                # 1. Auto-fetched detail via get_job_detail() resolves remote_alice -> uid 2102 -> rexp_u2102
+                sched.cancel_job("5555")
+                scancel_calls = [c for c in calls if "scancel" in c]
+                self.assertEqual(scancel_calls[-1], ["/usr/bin/sudo", "-n", "-u", "rexp_u2102", "scancel", "5555"])
+
+                # 2. Explicit user + detail with `uid` field also falls back to pwd.getpwuid(2102)
+                sched.cancel_job("5555", user="remote_alice", detail={"user": "remote_alice", "uid": 2102})
+                scancel_calls = [c for c in calls if "scancel" in c]
+                self.assertEqual(scancel_calls[-1], ["/usr/bin/sudo", "-n", "-u", "rexp_u2102", "scancel", "5555"])
 
 
 class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
@@ -217,14 +370,12 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertEqual(b_ok["details"]["submittedAs"], "alice_v100")
 
     def test_admin_probe_uid_and_hub_status(self) -> None:
-        from types import SimpleNamespace
-
         self.kernel.plugin_host.store.upsert_node(
             {
                 "id": "kss",
                 "name": "kss",
                 "provider": "static-ssh",
-                "ssh": {"host": "kss", "user": "arc"},
+                "ssh": {"host": "kss", "user": "hubowner"},
             }
         )
         orig_exec = self.kernel.plugin_host.ssh_runner.exec
@@ -261,6 +412,510 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertIn(res["hubStatus"], ("missing", "ok", "conflict", "unknown"))
         if res["hubStatus"] == "missing":
             self.assertIn("useradd -M -s /usr/sbin/nologin -u 2005 rexp_u2005", res["createCommand"])
+
+    def _call_with_groups(
+        self,
+        method: str,
+        path: str,
+        user: str,
+        *,
+        groups: str = "members",
+        body: dict | None = None,
+    ) -> tuple[int, dict]:
+        from rexp.hub.kernel.host import RouteError
+
+        headers = self._headers(user, groups=groups)
+        auth_ctx = self.kernel.plugin_host.authenticate(headers, remote_addr="127.0.0.1")
+        try:
+            handled, payload = self.kernel.router.dispatch(
+                method,
+                path,
+                headers=headers,
+                body=body or {},
+                user=auth_ctx,
+            )
+            self.assertTrue(handled)
+            return 200, payload
+        except RouteError as exc:
+            return exc.status, {"ok": False, "error": exc.message, "errorDetail": {"code": exc.code}}
+
+    def test_binding_uid_resolves_to_hub_placeholder_and_cancel_works(self) -> None:
+        fake_pwd = _FakePwd({"hubowner": 1000, "rexp_u2102": 2102})
+        self.hub_store.upsert_user_node_binding(
+            username="alice",
+            node_id="node-a",
+            server_username="alice_remote",
+            uid=2102,
+        )
+        with (
+            mock.patch.object(jobs_mod, "pwd", fake_pwd),
+            mock.patch.object(slurm_mod, "pwd", fake_pwd),
+            mock.patch.object(jobs_mod, "resolve_local_os_user", return_value="hubowner"),
+            mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+        ):
+            status, body = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {
+                    "name": "exp-uid",
+                    "command": "python run.py",
+                    "nodelist": ["node-a"],
+                    "workdir": "/home/alice_remote/proj",
+                },
+            )
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["details"]["submittedAs"], "rexp_u2102")
+            sbatch_calls = [c for c in self.calls if "sbatch" in c]
+            self.assertEqual(sbatch_calls[-1][:5], ["sudo", "-n", "-u", "rexp_u2102", "sbatch"])
+
+            # Bob cannot cancel Alice's placeholder-submitted job
+            bob_status, _ = self._call("POST", "/api/plugins/jobs/7788/cancel", "bob", {})
+            self.assertEqual(bob_status, 403)
+
+            # Alice can cancel her own job and scancel executes as rexp_u2102
+            alice_status, alice_body = self._call("POST", "/api/plugins/jobs/7788/cancel", "alice", {})
+            self.assertEqual(alice_status, 200, alice_body)
+            scancel_calls = [c for c in self.calls if "scancel" in c]
+            self.assertEqual(scancel_calls[-1], ["sudo", "-n", "-u", "rexp_u2102", "scancel", "7788"])
+
+    def test_missing_hub_placeholder_returns_409(self) -> None:
+        fake_pwd = _FakePwd({"hubowner": 1000})
+        self.hub_store.upsert_user_node_binding(
+            username="carol",
+            node_id="node-a",
+            server_username="carol_remote",
+            uid=2199,
+        )
+        with (
+            mock.patch.object(jobs_mod, "pwd", fake_pwd),
+            mock.patch.object(jobs_mod, "resolve_local_os_user", return_value="hubowner"),
+        ):
+            status, body = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "carol",
+                {"name": "exp-missing", "command": "id"},
+            )
+            self.assertEqual(status, 409, body)
+            self.assertEqual(body["errorDetail"]["code"], "HUB_UID_PLACEHOLDER_MISSING")
+            self.assertIn("sudo useradd -M -s /usr/sbin/nologin -u 2199 rexp_u2199", body["error"])
+
+    def test_partition_scoped_binding_resolution_prevents_false_ambiguity(self) -> None:
+        fake_pwd = _FakePwd({"hubowner": 1000, "rexp_u2102": 2102, "rexp_u3005": 3005})
+        store = self.kernel.plugin_host.store
+        store.upsert_node({"id": "node-a1", "name": "node-a1", "provider": "static-ssh", "zone": "zone-a"})
+        store.upsert_node({"id": "node-a2", "name": "node-a2", "provider": "static-ssh", "zone": "zone-a"})
+        store.upsert_node({"id": "node-c1", "name": "node-c1", "provider": "static-ssh", "zone": "zone-c"})
+
+        # Uniform UID across zone-a (even with differing remote usernames) + distinct account on zone-c
+        self.hub_store.upsert_user_node_binding(username="erin", node_id="node-a1", server_username="erin_a1", uid=2102)
+        self.hub_store.upsert_user_node_binding(username="erin", node_id="node-a2", server_username="erin_a2", uid=2102)
+        self.hub_store.upsert_user_node_binding(username="erin", node_id="node-c1", server_username="erin_c", uid=3005)
+
+        with (
+            mock.patch.object(jobs_mod, "pwd", fake_pwd),
+            mock.patch.object(slurm_mod, "pwd", fake_pwd),
+            mock.patch.object(jobs_mod, "resolve_local_os_user", return_value="hubowner"),
+            mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+        ):
+            # Without nodelist or partition, cross-zone bindings are ambiguous
+            st_ambig, b_ambig = self._call("POST", "/api/plugins/jobs/submit", "erin", {"name": "exp-a", "command": "id"})
+            self.assertEqual(st_ambig, 400, b_ambig)
+            self.assertEqual(b_ambig["errorDetail"]["code"], "AMBIGUOUS_NODE_BINDING")
+
+            # Scoping to partition zone-a resolves cleanly to rexp_u2102
+            st_za, b_za = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "erin",
+                {"name": "exp-za", "command": "id", "partition": "zone-a"},
+            )
+            self.assertEqual(st_za, 200, b_za)
+            self.assertEqual(b_za["details"]["submittedAs"], "rexp_u2102")
+            sbatch_calls = [c for c in self.calls if "sbatch" in c]
+            self.assertEqual(sbatch_calls[-1][:5], ["sudo", "-n", "-u", "rexp_u2102", "sbatch"])
+
+            # Scoping to partition zone-c resolves cleanly to rexp_u3005
+            st_zc, b_zc = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "erin",
+                {"name": "exp-zc", "command": "id", "partition": "zone-c"},
+            )
+            self.assertEqual(st_zc, 200, b_zc)
+            self.assertEqual(b_zc["details"]["submittedAs"], "rexp_u3005")
+
+            # Unknown partition falls back cleanly for single-binding users (alice)
+            st_fb, b_fb = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {"name": "exp-fb", "command": "id", "partition": "zone-unknown"},
+            )
+            self.assertEqual(st_fb, 200, b_fb)
+            self.assertEqual(b_fb["details"]["submittedAs"], "alice_kss")
+
+    def test_hub_owner_self_binding_ok_while_other_user_hub_uid_conflict_blocked(self) -> None:
+        fake_pwd = _FakePwd({"root": 0, "slurm": 999, "hubowner": 1000, "rexp_u2102": 2102})
+        self.hub_store.upsert_user_node_binding(
+            username="hubowner",
+            node_id="node-a",
+            server_username="hubowner",
+            uid=1000,
+        )
+        self.hub_store.upsert_user_node_binding(
+            username="mallory",
+            node_id="node-a",
+            server_username="mallory_remote",
+            uid=1000,
+        )
+        self.hub_store.upsert_user_node_binding(
+            username="sysuser",
+            node_id="node-a",
+            server_username="sys_remote",
+            uid=500,
+        )
+
+        with (
+            mock.patch.object(account_bindings_mod, "pwd", fake_pwd),
+            mock.patch.object(jobs_mod, "pwd", fake_pwd),
+            mock.patch.object(slurm_mod, "pwd", fake_pwd),
+            mock.patch.object(account_bindings_mod, "resolve_local_os_user", return_value="hubowner"),
+            mock.patch.object(jobs_mod, "resolve_local_os_user", return_value="hubowner"),
+            mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+        ):
+            # Direct _inspect_hub_uid unit assertions: require binding_is_admin=True for Hub owner self-binding
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(
+                    1000, "hubowner", binding_username="hubowner", binding_is_admin=True
+                )["hubStatus"],
+                "ok",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(
+                    1000, "hubowner", binding_username="hubowner", binding_is_admin=False
+                )["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(1000, "hubowner", binding_username="hubowner")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(1000, "mallory_remote", binding_username="mallory")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(1000, "hubowner", binding_username="mallory")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(1000, "mallory_remote")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(
+                    None, "hubowner", binding_username="hubowner", binding_is_admin=True
+                )["hubStatus"],
+                "ok",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(None, "hubowner", binding_username="hubowner")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(None, "hubowner", binding_username="mallory")["hubStatus"],
+                "conflict",
+            )
+            self.assertEqual(
+                account_bindings_mod._inspect_hub_uid(999, "slurm", binding_username="mallory")["hubStatus"],
+                "conflict",
+            )
+            # Even with binding_is_admin=True, protected Hub accounts (e.g. ubuntu) are NEVER ok
+            with (
+                mock.patch.object(account_bindings_mod, "pwd", _FakePwd({"ubuntu": 1000})),
+                mock.patch.object(account_bindings_mod, "resolve_local_os_user", return_value="ubuntu"),
+            ):
+                self.assertEqual(
+                    account_bindings_mod._inspect_hub_uid(
+                        1000, "ubuntu", binding_username="ubuntu", binding_is_admin=True
+                    )["hubStatus"],
+                    "conflict",
+                )
+            # pwd=None branch: reject uid < 1000 and bool uid, only suggest placeholder for uid >= 1000
+            with mock.patch.object(account_bindings_mod, "pwd", None):
+                low_res = account_bindings_mod._inspect_hub_uid(500, "sys_remote")
+                self.assertEqual(low_res["hubStatus"], "conflict")
+                self.assertIsNone(low_res["createCommand"])
+                bool_res = account_bindings_mod._inspect_hub_uid(True, "bool_remote")  # type: ignore[arg-type]
+                self.assertEqual(bool_res["hubStatus"], "unknown")
+                self.assertIsNone(bool_res["createCommand"])
+                ok_res = account_bindings_mod._inspect_hub_uid(2102, "alice_remote")
+                self.assertEqual(ok_res["hubStatus"], "unknown")
+                self.assertIn("rexp_u2102", ok_res["createCommand"] or "")
+
+            # Admin bindings listing reports hubStatus=ok for hubowner and hubStatus=conflict for mallory
+            st_list, b_list = self._call_with_groups("GET", "/api/plugins/auth/bindings", "hubowner", groups="admin")
+            self.assertEqual(st_list, 200, b_list)
+            by_user = {item["username"]: item for item in b_list["bindings"]}
+            self.assertEqual(by_user["hubowner"]["hubStatus"], "ok")
+            self.assertEqual(by_user["hubowner"]["hubLocalUser"], "hubowner")
+            self.assertEqual(by_user["mallory"]["hubStatus"], "conflict")
+            self.assertEqual(by_user["mallory"]["hubLocalUser"], "hubowner")
+
+            # Non-admin hubowner checking /bindings/me gets conflict (not ok)
+            st_me, b_me = self._call("GET", "/api/plugins/auth/bindings/me", "hubowner")
+            self.assertEqual(st_me, 200, b_me)
+            self.assertEqual(b_me["bindings"][0]["hubStatus"], "conflict")
+
+            # Hub owner (admin) submitting a job runs directly as hubowner without sudo
+            st_own, b_own = self._call_with_groups(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "hubowner",
+                groups="admin",
+                body={"name": "owner-job", "command": "id"},
+            )
+            self.assertEqual(st_own, 200, b_own)
+            sbatch_calls = [c for c in self.calls if "sbatch" in c]
+            self.assertEqual(sbatch_calls[-1][0], "sbatch")
+
+            # Non-admin user whose auth_user == current_os_user is REJECTED (403 FORBIDDEN_HUB_UID_CONFLICT)
+            st_nonadm_self, b_nonadm_self = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "hubowner",
+                {"name": "nonadm-owner", "command": "id"},
+            )
+            self.assertEqual(st_nonadm_self, 403, b_nonadm_self)
+            self.assertEqual(b_nonadm_self["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+            # Non-admin hubowner also cannot cancel Hub owner's job
+            st_nonadm_cancel, _ = self._call("POST", "/api/plugins/jobs/7788/cancel", "hubowner", {})
+            self.assertEqual(st_nonadm_cancel, 403)
+
+            # Non-admin user whose UID collides with Hub service user is blocked with 403 FORBIDDEN_HUB_UID_CONFLICT
+            st_conflict, b_conflict = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "mallory",
+                {"name": "hijack", "command": "id"},
+            )
+            self.assertEqual(st_conflict, 403, b_conflict)
+            self.assertEqual(b_conflict["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+            # Non-admin user with colliding Hub UID also cannot cancel Hub owner's job
+            st_cancel_hijack, _ = self._call("POST", "/api/plugins/jobs/7788/cancel", "mallory", {})
+            self.assertEqual(st_cancel_hijack, 403)
+
+            # Non-admin user with system UID (< 1000) is blocked with 403 FORBIDDEN_HUB_UID_CONFLICT
+            st_sys, b_sys = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "sysuser",
+                {"name": "sys-job", "command": "id"},
+            )
+            self.assertEqual(st_sys, 403, b_sys)
+            self.assertEqual(b_sys["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+            # Even admin explicit_user cannot target protected/system accounts (slurm, ubuntu, or <1000)
+            for bad_target in ("slurm", "ubuntu"):
+                st_adm_bad, b_adm_bad = self._call_with_groups(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    "hubowner",
+                    groups="admin",
+                    body={"name": "adm-bad", "command": "id", "user": bad_target},
+                )
+                self.assertEqual(st_adm_bad, 403, b_adm_bad)
+                self.assertEqual(b_adm_bad["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+            # Binding with uid=None targeting a protected user or <1000 local user is also blocked
+            fake_pwd_ext = _FakePwd({"root": 0, "sysacct": 500, "hubowner": 1000, "ubuntu": 1001})
+            self.hub_store.upsert_user_node_binding(
+                username="nouid_sys",
+                node_id="node-a",
+                server_username="sysacct",
+                uid=None,
+            )
+            with mock.patch.object(jobs_mod, "pwd", fake_pwd_ext):
+                st_nouid_sys, b_nouid_sys = self._call(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    "nouid_sys",
+                    {"name": "nouid-sys", "command": "id"},
+                )
+                self.assertEqual(st_nouid_sys, 403, b_nouid_sys)
+                self.assertEqual(b_nouid_sys["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+    def test_known_partition_without_binding_fails_closed_unless_wildcard(self) -> None:
+        store = self.kernel.plugin_host.store
+        store.upsert_node({"id": "node-a1", "name": "node-a1", "provider": "static-ssh", "zone": "zone-a"})
+        store.upsert_node({"id": "node-c1", "name": "node-c1", "provider": "static-ssh", "zone": "zone-c"})
+
+        # alice only has binding on "kss" (not in zone-c) and NO wildcard binding -> fail closed 403!
+        st_no, b_no = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "alice",
+            {"name": "exp-zc-deny", "command": "id", "partition": "zone-c"},
+        )
+        self.assertEqual(st_no, 403, b_no)
+        self.assertEqual(b_no["errorDetail"]["code"], "NO_NODE_BINDING")
+
+        # Adding a wildcard binding allows known partition without explicit per-node binding
+        with mock.patch.object(
+            jobs_mod,
+            "_list_caller_bindings",
+            return_value=[
+                {"node_id": "kss", "server_username": "alice_kss", "uid": None},
+                {"node_id": "*", "server_username": "alice_wild", "uid": None},
+            ],
+        ):
+            st_wc, b_wc = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {"name": "exp-zc-wild", "command": "id", "partition": "zone-c"},
+            )
+            self.assertEqual(st_wc, 200, b_wc)
+            self.assertEqual(b_wc["details"]["submittedAs"], "alice_wild")
+
+        # Unknown partition still falls back to all bindings for bob (who only has kss)
+        st_unk, b_unk = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "bob",
+            {"name": "exp-unk", "command": "id", "partition": "zone-nonexistent"},
+        )
+        self.assertEqual(st_unk, 200, b_unk)
+        self.assertEqual(b_unk["details"]["submittedAs"], "bob_kss")
+
+    def test_nodelist_camel_case_and_nodes_aliases_cannot_bypass_binding(self) -> None:
+        # alice only has binding on "kss", NOT on "node-secret"
+        for payload in (
+            {"name": "alias1", "command": "id", "nodeList": ["node-secret"]},
+            {"name": "alias2", "command": "id", "nodes": "node-secret"},
+            {"name": "alias3", "command": "id", "nodelist": None, "nodeList": ["node-secret"]},
+            {"name": "alias4", "command": "id", "nodelist": None, "nodeList": None, "nodes": ["node-secret"]},
+        ):
+            with self.subTest(payload=payload):
+                st, body = self._call("POST", "/api/plugins/jobs/submit", "alice", payload)
+                self.assertEqual(st, 403, body)
+                self.assertEqual(body["errorDetail"]["code"], "NO_NODE_BINDING")
+
+        # Valid bindings resolved cleanly via camelCase `nodeList` and `nodes` aliases
+        self.hub_store.upsert_user_node_binding(username="alice", node_id="v100", server_username="alice_v100")
+        st_nl, b_nl = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "alice",
+            {"name": "alias-ok1", "command": "id", "nodeList": ["v100"]},
+        )
+        self.assertEqual(st_nl, 200, b_nl)
+        self.assertEqual(b_nl["details"]["submittedAs"], "alice_v100")
+
+        st_nodes, b_nodes = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "alice",
+            {"name": "alias-ok2", "command": "id", "nodes": "v100"},
+        )
+        self.assertEqual(st_nodes, 200, b_nodes)
+        self.assertEqual(b_nodes["details"]["submittedAs"], "alice_v100")
+
+    def test_cancel_job_fail_closed_missing_identity_and_hub_uid_collision(self) -> None:
+        fake_pwd = _FakePwd({"hubowner": 1000, "alice": 1500, "alice_kss": 2101, "bob_kss": 2102})
+        slurm = self.kernel.plugin_host.get_active_scheduler()
+        assert isinstance(slurm, SlurmSchedulerPlugin)
+
+        with (
+            mock.patch.object(jobs_mod, "pwd", fake_pwd),
+            mock.patch.object(slurm_mod, "pwd", fake_pwd),
+            mock.patch.object(jobs_mod, "resolve_local_os_user", return_value="hubowner"),
+            mock.patch.object(slurm_mod, "resolve_local_os_user", return_value="hubowner"),
+        ):
+            # 1. Missing identity (no meta, no detail) must FAIL CLOSED with 403 (never invoke scancel!)
+            self.calls.clear()
+            st_missing, b_missing = self._call("POST", "/api/plugins/jobs/9901/cancel", "alice", {})
+            self.assertEqual(st_missing, 403, b_missing)
+            self.assertEqual([c for c in self.calls if "scancel" in c], [])
+
+            # 2. Mismatched sources: meta says alice_kss, live detail has Hub service UID 1000 -> 403!
+            self.kernel.plugin_host.store.save_job_meta("9902", user="alice_kss")
+            with mock.patch.object(
+                slurm,
+                "get_job_detail",
+                return_value={"jobId": "9902", "user": "alice_kss", "userId": 1000},
+            ):
+                st_hub_uid, b_hub_uid = self._call("POST", "/api/plugins/jobs/9902/cancel", "alice", {})
+                self.assertEqual(st_hub_uid, 403, b_hub_uid)
+                self.assertEqual([c for c in self.calls if "scancel" in c], [])
+
+            # 3. Mismatched sources: meta says alice_kss, live detail says bob_kss -> 403!
+            with mock.patch.object(
+                slurm,
+                "get_job_detail",
+                return_value={"jobId": "9902", "user": "bob_kss", "userId": 2102},
+            ):
+                st_mismatch, b_mismatch = self._call("POST", "/api/plugins/jobs/9902/cancel", "alice", {})
+                self.assertEqual(st_mismatch, 403, b_mismatch)
+                self.assertEqual([c for c in self.calls if "scancel" in c], [])
+
+            # 4. Unbound auth_user (`alice`) excluded when caller has explicit binding (`alice_kss`) -> 403!
+            with mock.patch.object(
+                slurm,
+                "get_job_detail",
+                return_value={"jobId": "9903", "user": "alice", "userId": 1500},
+            ):
+                st_unbound_auth, b_unbound_auth = self._call("POST", "/api/plugins/jobs/9903/cancel", "alice", {})
+                self.assertEqual(st_unbound_auth, 403, b_unbound_auth)
+                self.assertEqual([c for c in self.calls if "scancel" in c], [])
+
+    def test_local_admin_under_forward_auth_is_not_bypassed(self) -> None:
+        # Unbound forward-auth user literally named "local-admin" MUST NOT skip binding resolution
+        st_no, b_no = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "local-admin",
+            {"name": "la-unbound", "command": "id"},
+        )
+        self.assertEqual(st_no, 403, b_no)
+        self.assertEqual(b_no["errorDetail"]["code"], "NO_NODE_BINDING")
+
+        # Cannot spoof another user either
+        st_spoof, b_spoof = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "local-admin",
+            {"name": "la-spoof", "command": "id", "user": "alice_kss"},
+        )
+        self.assertEqual(st_spoof, 403, b_spoof)
+
+        # Even admin with user="local-admin" is refused
+        st_adm, b_adm = self._call_with_groups(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "local-admin",
+            groups="admin",
+            body={"name": "la-adm", "command": "id", "user": "local-admin"},
+        )
+        self.assertEqual(st_adm, 403, b_adm)
+        self.assertEqual(b_adm["errorDetail"]["code"], "FORBIDDEN_HUB_UID_CONFLICT")
+
+        # If forward-auth user "local-admin" has a legitimate binding, it submits via sudo as that bound user
+        self.hub_store.upsert_user_node_binding(username="local-admin", node_id="kss", server_username="real_user")
+        st_ok, b_ok = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "local-admin",
+            {"name": "la-bound", "command": "id"},
+        )
+        self.assertEqual(st_ok, 200, b_ok)
+        self.assertEqual(b_ok["details"]["submittedAs"], "real_user")
+        sbatch_calls = [c for c in self.calls if "sbatch" in c]
+        self.assertEqual(sbatch_calls[-1][:5], ["sudo", "-n", "-u", "real_user", "sbatch"])
 
 
 if __name__ == "__main__":

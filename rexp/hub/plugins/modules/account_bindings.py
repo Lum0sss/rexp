@@ -25,6 +25,7 @@ import subprocess
 from typing import Any, Mapping
 
 from rexp.hub.kernel.host import RouteError
+from rexp.hub.plugins.schedulers.slurm import _HUB_PROTECTED_USERS, resolve_local_os_user
 from rexp.hub.store import (
     AccountBindingError,
     validate_api_key_name,
@@ -78,61 +79,87 @@ def _extract_field(
     return False, None
 
 
-_HUB_PROTECTED_USERS = frozenset(
-    {
-        "root",
-        "arc",
-        "ubuntu",
-        "debian",
-        "admin",
-        "slurm",
-        "munge",
-        "nobody",
-        "daemon",
-        "www-data",
-        "sync",
-        "bin",
-        "sys",
-    }
-)
-
-
-def _inspect_hub_uid(uid: int | None, server_username: str) -> dict[str, Any]:
+def _inspect_hub_uid(
+    uid: int | None,
+    server_username: str,
+    *,
+    binding_username: str | None = None,
+    binding_is_admin: bool = False,
+) -> dict[str, Any]:
     """Check whether `uid` (or `server_username`) is ready, missing, or conflicting on the Hub OS."""
+    safe_uid = uid if (isinstance(uid, int) and not isinstance(uid, bool)) else None
+    clean_server = str(server_username or "").strip()
     if pwd is None:
+        if safe_uid is not None and safe_uid < 1000:
+            return {
+                "hubStatus": "conflict",
+                "hubLocalUser": None,
+                "suggestedPlaceholder": None,
+                "createCommand": None,
+            }
+        if safe_uid is None and clean_server.lower() in _HUB_PROTECTED_USERS:
+            return {
+                "hubStatus": "conflict",
+                "hubLocalUser": clean_server,
+                "suggestedPlaceholder": None,
+                "createCommand": None,
+            }
+        has_valid_uid = safe_uid is not None and safe_uid >= 1000
         return {
             "hubStatus": "unknown",
             "hubLocalUser": None,
-            "suggestedPlaceholder": f"rexp_u{uid}" if uid else None,
-            "createCommand": f"sudo useradd -M -s /usr/sbin/nologin -u {uid} rexp_u{uid}" if uid else None,
+            "suggestedPlaceholder": f"rexp_u{safe_uid}" if has_valid_uid else None,
+            "createCommand": (
+                f"sudo useradd -M -s /usr/sbin/nologin -u {safe_uid} rexp_u{safe_uid}"
+                if has_valid_uid
+                else None
+            ),
         }
+
+    clean_binding = str(binding_username or "").strip() or None
+    current_os = resolve_local_os_user()
+
+    def _is_conflicting_local_account(local_uid: int, local_name: str) -> bool:
+        if local_uid < 1000 or not local_name or local_name.lower() in _HUB_PROTECTED_USERS:
+            return True
+        if current_os and local_name == current_os:
+            # Hub's own service user binding themselves is only valid for admins
+            # (and never when current_os itself is a protected system account).
+            return not (
+                binding_is_admin
+                and clean_binding is not None
+                and clean_binding == current_os
+            )
+        return False
+
     entry = None
-    if uid is not None:
+    if safe_uid is not None:
         try:
-            entry = pwd.getpwuid(uid)
+            entry = pwd.getpwuid(safe_uid)
         except KeyError:
             entry = None
         if entry is None:
-            if uid < 1000:
+            if safe_uid < 1000:
                 return {
                     "hubStatus": "conflict",
                     "hubLocalUser": None,
-                    "suggestedPlaceholder": f"rexp_u{uid}",
+                    "suggestedPlaceholder": None,
                     "createCommand": None,
                 }
-            placeholder = f"rexp_u{uid}"
+            placeholder = f"rexp_u{safe_uid}"
             return {
                 "hubStatus": "missing",
                 "hubLocalUser": None,
                 "suggestedPlaceholder": placeholder,
-                "createCommand": f"sudo useradd -M -s /usr/sbin/nologin -u {uid} {placeholder}",
+                "createCommand": f"sudo useradd -M -s /usr/sbin/nologin -u {safe_uid} {placeholder}",
             }
         local_name = str(entry.pw_name or "").strip()
-        if uid < 1000 or local_name.lower() in _HUB_PROTECTED_USERS:
+        local_uid = int(entry.pw_uid)
+        if safe_uid < 1000 or _is_conflicting_local_account(local_uid, local_name):
             return {
                 "hubStatus": "conflict",
                 "hubLocalUser": local_name,
-                "suggestedPlaceholder": f"rexp_u{uid}",
+                "suggestedPlaceholder": None if safe_uid < 1000 else f"rexp_u{safe_uid}",
                 "createCommand": None,
             }
         return {
@@ -142,9 +169,16 @@ def _inspect_hub_uid(uid: int | None, server_username: str) -> dict[str, Any]:
             "createCommand": None,
         }
 
-    # No explicit UID recorded yet: check if server_username already exists locally on Hub.
+    # No explicit UID recorded yet: check protected names and whether server_username exists locally on Hub.
+    if clean_server.lower() in _HUB_PROTECTED_USERS:
+        return {
+            "hubStatus": "conflict",
+            "hubLocalUser": clean_server,
+            "suggestedPlaceholder": None,
+            "createCommand": None,
+        }
     try:
-        entry = pwd.getpwnam(server_username)
+        entry = pwd.getpwnam(clean_server)
     except KeyError:
         entry = None
     if entry is None:
@@ -156,7 +190,7 @@ def _inspect_hub_uid(uid: int | None, server_username: str) -> dict[str, Any]:
         }
     local_uid = int(entry.pw_uid)
     local_name = str(entry.pw_name or "").strip()
-    if local_uid < 1000 or local_name.lower() in _HUB_PROTECTED_USERS:
+    if _is_conflicting_local_account(local_uid, local_name):
         return {
             "hubStatus": "conflict",
             "hubLocalUser": local_name,
@@ -171,15 +205,26 @@ def _inspect_hub_uid(uid: int | None, server_username: str) -> dict[str, Any]:
     }
 
 
-def _serialize_binding(item: Mapping[str, Any]) -> dict[str, Any]:
+def _serialize_binding(
+    item: Mapping[str, Any],
+    *,
+    binding_is_admin: bool = False,
+) -> dict[str, Any]:
     uid_val = item.get("uid")
+    safe_uid = uid_val if (isinstance(uid_val, int) and not isinstance(uid_val, bool)) else None
     server_user = str(item["server_username"])
-    hub_info = _inspect_hub_uid(uid_val if isinstance(uid_val, int) else None, server_user)
+    binding_user = str(item.get("username") or "").strip() or None
+    hub_info = _inspect_hub_uid(
+        safe_uid,
+        server_user,
+        binding_username=binding_user,
+        binding_is_admin=binding_is_admin,
+    )
     return {
         "username": item["username"],
         "nodeId": item["node_id"],
         "serverUsername": server_user,
-        "uid": uid_val,
+        "uid": safe_uid,
         "authProvider": item.get("auth_provider") or "local",
         "linkedLegacyUser": item.get("linked_legacy_user"),
         "verifiedAt": item.get("verified_at") or "",
@@ -250,6 +295,7 @@ class AccountBindingsModulePlugin:
                 else all_user_bindings
             )
             legacy_link = hub_store.get_legacy_account_link(username)
+            caller_is_admin = getattr(user, "role", None) == "admin"
             payload: dict[str, Any] = {
                 "ok": True,
                 "username": username,
@@ -258,7 +304,7 @@ class AccountBindingsModulePlugin:
                 "defaultServerUsername": username,
                 "linkedLegacyUser": legacy_link["legacy_username"] if legacy_link else None,
                 "legacyLink": _serialize_legacy_link(legacy_link),
-                "bindings": [_serialize_binding(b) for b in visible_bindings],
+                "bindings": [_serialize_binding(b, binding_is_admin=caller_is_admin) for b in visible_bindings],
                 "nodeUsernames": _node_username_map(visible_bindings),
             }
             if node_filter is not None:
@@ -267,7 +313,8 @@ class AccountBindingsModulePlugin:
             return payload
 
         def list_all_bindings(req: dict[str, Any]) -> dict[str, Any]:
-            _require_admin(req)
+            actor = _require_admin(req)
+            actor_user = str(getattr(actor, "user_id", "") or "").strip()
             hub_store = _require_hub_store(ctx)
             query = req.get("query") or {}
 
@@ -306,7 +353,9 @@ class AccountBindingsModulePlugin:
                     },
                 )
                 entry["nodeUsernames"][item["node_id"]] = item["server_username"]
-                entry["bindings"].append(_serialize_binding(item))
+                entry["bindings"].append(
+                    _serialize_binding(item, binding_is_admin=bool(actor_user and uname == actor_user))
+                )
 
             if node_filter is None:
                 for uname, link in legacy_links.items():
@@ -318,7 +367,10 @@ class AccountBindingsModulePlugin:
                             "bindings": [],
                         }
 
-            serialized = [_serialize_binding(r) for r in rows]
+            serialized = [
+                _serialize_binding(r, binding_is_admin=bool(actor_user and r["username"] == actor_user))
+                for r in rows
+            ]
             return {
                 "ok": True,
                 "bindings": serialized,
@@ -399,9 +451,13 @@ class AccountBindingsModulePlugin:
                     "linkedLegacyUser": saved["linked_legacy_user"],
                 },
             )
+            actor_user = str(getattr(actor, "user_id", "") or "").strip()
             return {
                 "ok": True,
-                "binding": _serialize_binding(saved),
+                "binding": _serialize_binding(
+                    saved,
+                    binding_is_admin=bool(actor_user and saved["username"] == actor_user),
+                ),
                 "resolvedServerUsername": hub_store.resolve_node_username(
                     saved["username"], saved["node_id"]
                 ),
@@ -540,7 +596,7 @@ class AccountBindingsModulePlugin:
                 "legacyRole": result["legacy_role"],
                 "legacyServerUsername": result["legacy_server_username"],
                 "adoptedBindings": result["adopted_bindings"],
-                "bindings": [_serialize_binding(b) for b in result["bindings"]],
+                "bindings": [_serialize_binding(b, binding_is_admin=is_admin) for b in result["bindings"]],
                 "nodeUsernames": _node_username_map(result["bindings"]),
             }
 
@@ -637,16 +693,19 @@ class AccountBindingsModulePlugin:
             return {"ok": True, "revoked": True}
 
         def probe_node_uid(req: dict[str, Any]) -> dict[str, Any]:
-            _require_admin(req)
+            actor = _require_admin(req)
+            actor_user = str(getattr(actor, "user_id", "") or "").strip()
             body = req.get("body")
             if not isinstance(body, Mapping):
                 raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
             has_node, raw_node_id = _extract_field(body, "nodeId", "node_id")
             has_server, raw_server_user = _extract_field(body, "serverUsername", "server_username")
+            has_user, raw_username = _extract_field(body, "username")
             if not has_node or raw_node_id is None:
                 raise RouteError(400, "nodeId is required", code="INVALID_NODE_ID")
             if not has_server or raw_server_user is None:
                 raise RouteError(400, "serverUsername is required", code="INVALID_SERVER_USERNAME")
+            clean_binding_user: str | None = None
             try:
                 clean_node = validate_node_id(raw_node_id)
                 clean_server = validate_posix_username(
@@ -654,6 +713,8 @@ class AccountBindingsModulePlugin:
                     label="serverUsername",
                     forbid_system=True,
                 )
+                if has_user and raw_username is not None and str(raw_username).strip():
+                    clean_binding_user = validate_hub_username(raw_username, label="username")
             except AccountBindingError as exc:
                 raise RouteError(exc.status, str(exc), code=exc.code) from exc
 
@@ -745,7 +806,12 @@ class AccountBindingsModulePlugin:
                 "serverUsername": clean_server,
                 "uid": uid_val,
                 "source": source,
-                **_inspect_hub_uid(uid_val, clean_server),
+                **_inspect_hub_uid(
+                    uid_val,
+                    clean_server,
+                    binding_username=clean_binding_user,
+                    binding_is_admin=bool(actor_user and clean_binding_user == actor_user),
+                ),
             }
 
         router.get("/api/plugins/auth/bindings/me", get_my_bindings)

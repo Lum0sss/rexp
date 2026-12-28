@@ -4,10 +4,14 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import posixpath
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows
+    pwd = None  # type: ignore[assignment]
 import re
 import socket
 import threading
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import weakref
 
 from rexp.hub.kernel.contracts import (
@@ -30,6 +34,7 @@ from rexp.hub.kernel.contracts import (
     validate_slurm_ident,
 )
 from rexp.hub.kernel.host import RouteError
+from rexp.hub.plugins.modules.account_bindings import _HUB_PROTECTED_USERS
 from rexp.hub.plugins.schedulers.drain_guard import (
     HARDWARE_FAULT_PREFIX,
     MANUAL_EXCLUDE_PREFIX,
@@ -40,6 +45,7 @@ from rexp.hub.plugins.schedulers.slurm import (
     _expand_slurm_path_tokens,
     build_interactive_session_info,
     resolve_default_slurm_log_dir,
+    resolve_local_os_user,
 )
 
 # Known architecture capabilities per normalized Slurm gpuType for accurate
@@ -275,6 +281,113 @@ def _list_caller_bindings(ctx: Any, username: str) -> list[dict[str, Any]]:
         return []
 
 
+def _extract_binding_uid(binding: Mapping[str, Any]) -> int | None:
+    """Return recorded non-negative UID from a binding, ignoring None and negative sentinels (-1)."""
+    raw = binding.get("uid")
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if raw < 0:
+        return None
+    return raw
+
+
+def _store_nodes(ctx: Any) -> list[dict[str, Any]]:
+    store = getattr(ctx, "store", None)
+    if store is None:
+        return []
+    list_nodes = getattr(store, "list_nodes", None)
+    if not callable(list_nodes):
+        return []
+    try:
+        return [n for n in (list_nodes() or []) if isinstance(n, Mapping)]
+    except Exception:
+        return []
+
+
+def _node_ids_for_partition(ctx: Any, partition: str) -> set[str]:
+    """Return Hub node IDs / Slurm node names belonging to `partition` from `ctx.store`."""
+    target = str(partition or "").strip().rstrip("*").lower()
+    if not target:
+        return set()
+    matched: set[str] = set()
+    for n in _store_nodes(ctx):
+        hit = False
+        zone = str(n.get("zone") or "").strip().rstrip("*").lower()
+        if zone and zone == target:
+            hit = True
+        if not hit:
+            raw_parts = n.get("partitions")
+            if isinstance(raw_parts, (list, tuple, set)):
+                for p in raw_parts:
+                    if str(p or "").strip().rstrip("*").lower() == target:
+                        hit = True
+                        break
+        if not hit:
+            meta = n.get("meta")
+            if isinstance(meta, Mapping):
+                meta_parts = meta.get("partitions")
+                if isinstance(meta_parts, (list, tuple, set)):
+                    for p in meta_parts:
+                        if str(p or "").strip().rstrip("*").lower() == target:
+                            hit = True
+                            break
+        if not hit and target.startswith("zone-"):
+            for feat in n.get("features") or []:
+                if str(feat or "").strip().lower() == target:
+                    hit = True
+                    break
+        if hit:
+            nid = str(n.get("id") or "").strip()
+            if nid:
+                matched.add(nid)
+            sname = str(n.get("slurmNode") or "").strip()
+            if sname:
+                matched.add(sname)
+    return matched
+
+
+def _resolve_hub_local_user_for_uid(
+    uid: int,
+    *,
+    auth_user: str,
+    is_admin: bool,
+    current_os_user: str | None,
+) -> str | None:
+    """Resolve a recorded compute-node UID to the local Hub POSIX username (e.g. `rexp_u<uid>`)."""
+    if uid < 1000:
+        raise RouteError(
+            403,
+            f"Binding for user '{auth_user}' references protected system UID {uid}",
+            code="FORBIDDEN_HUB_UID_CONFLICT",
+        )
+    if pwd is None:
+        return None
+    try:
+        pw_entry = pwd.getpwuid(uid)
+    except KeyError as exc:
+        raise RouteError(
+            409,
+            f"Hub host is missing local placeholder account for UID {uid} "
+            f"(run: sudo useradd -M -s /usr/sbin/nologin -u {uid} rexp_u{uid})",
+            code="HUB_UID_PLACEHOLDER_MISSING",
+        ) from exc
+    hub_user = str(pw_entry.pw_name or "").strip()
+    hub_uid = int(pw_entry.pw_uid)
+    if not hub_user or hub_uid < 1000 or hub_user.lower() in _HUB_PROTECTED_USERS:
+        raise RouteError(
+            403,
+            f"UID {uid} resolves to protected account '{hub_user or uid}' on Hub host",
+            code="FORBIDDEN_HUB_UID_CONFLICT",
+        )
+    if current_os_user and hub_user == current_os_user and not is_admin:
+        raise RouteError(
+            403,
+            f"UID {uid} conflicts with Hub service user '{current_os_user}'",
+            code="FORBIDDEN_HUB_UID_CONFLICT",
+        )
+    return hub_user
+
+
 def _resolve_submission_user(
     ctx: Any,
     sched: Any,
@@ -284,80 +397,208 @@ def _resolve_submission_user(
     """Resolve `body['user']` from caller identity and `user_node_bindings`."""
     if caller is None:
         return
-    strategy = str(getattr(caller, "strategy", "none") or "none")
-    auth_user = str(getattr(caller, "user_id", "") or "").strip()
-    if strategy == "none" or not auth_user or auth_user == "local-admin":
+    strategy = str(getattr(caller, "strategy", "none") or "none").strip().lower()
+    if strategy == "none":
         return
+    auth_user = str(getattr(caller, "user_id", "") or "").strip()
+    if not auth_user:
+        raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
 
     submit_as_user = bool(getattr(sched, "submit_as_user", False))
     explicit_user = str(body.get("user") or "").strip()
     is_admin = getattr(caller, "role", None) == "admin"
+    admin_override = bool(is_admin and explicit_user)
 
     bindings = _list_caller_bindings(ctx, auth_user)
-    by_node = {
-        str(b.get("node_id") or "").strip(): str(b.get("server_username") or "").strip()
-        for b in bindings
-        if str(b.get("node_id") or "").strip() and str(b.get("server_username") or "").strip()
-    }
-    wildcard_user = by_node.get("*")
+    by_node: dict[str, dict[str, Any]] = {}
+    for b in bindings:
+        nid = str(b.get("node_id") or "").strip()
+        su = str(b.get("server_username") or "").strip()
+        if nid and su:
+            by_node[nid] = {
+                "node_id": nid,
+                "server_username": su,
+                "uid": _extract_binding_uid(b),
+            }
+    wildcard_binding = by_node.get("*")
 
-    raw_nodelist = body.get("nodelist")
-    if isinstance(raw_nodelist, str):
+    node_aliases: dict[str, set[str]] = {}
+    for n in _store_nodes(ctx):
+        nid = str(n.get("id") or "").strip()
+        sname = str(n.get("slurmNode") or "").strip()
+        if nid and sname and nid != sname:
+            node_aliases.setdefault(nid, set()).add(sname)
+            node_aliases.setdefault(sname, set()).add(nid)
+
+    # Read nodelist with the exact same alias priority as SubmitJobSpec.from_dict
+    raw_nodelist: Any = None
+    for key in ("nodelist", "nodeList", "nodes"):
+        if key in body and body[key] is not None:
+            raw_nodelist = body[key]
+            break
+    if raw_nodelist is None or raw_nodelist == "":
+        req_nodes: list[str] = []
+    elif isinstance(raw_nodelist, str):
         req_nodes = [n.strip() for n in raw_nodelist.split(",") if n.strip()]
-    elif isinstance(raw_nodelist, (list, tuple)):
+    elif isinstance(raw_nodelist, (list, tuple, set)):
         req_nodes = [str(n).strip() for n in raw_nodelist if str(n).strip()]
     else:
-        req_nodes = []
+        raise RouteError(
+            400,
+            f"Expected string or list of strings for nodelist, got {type(raw_nodelist).__name__}",
+            code="INVALID_JOB_SPEC",
+        )
+
+    raw_partition = body.get("partition")
+    req_partition = str(raw_partition).strip() if raw_partition is not None else ""
 
     resolved_os_user: str | None = None
+    resolved_uid: int | None = None
+    matched_server_users: set[str] = set()
+
     if req_nodes:
-        matched: list[str] = []
+        matched_bindings: list[dict[str, Any]] = []
         missing: list[str] = []
         for node in req_nodes:
-            u = by_node.get(node) or wildcard_user
-            if u:
-                matched.append(u)
+            entry = by_node.get(node)
+            if entry is None:
+                for alias in node_aliases.get(node, ()):
+                    if alias in by_node:
+                        entry = by_node[alias]
+                        break
+            if entry is None:
+                entry = wildcard_binding
+            if entry is not None:
+                matched_bindings.append(entry)
             else:
                 missing.append(node)
-        distinct = sorted(set(matched))
-        if len(distinct) > 1:
+
+        low_uids = [b["uid"] for b in matched_bindings if b["uid"] is not None and b["uid"] < 1000]
+        if low_uids and submit_as_user and not admin_override:
+            raise RouteError(
+                403,
+                f"Binding for user '{auth_user}' references protected system UID {low_uids[0]}",
+                code="FORBIDDEN_HUB_UID_CONFLICT",
+            )
+
+        distinct_users = sorted({b["server_username"] for b in matched_bindings if b["server_username"]})
+        distinct_uids = sorted({b["uid"] for b in matched_bindings if b["uid"] is not None and b["uid"] >= 1000})
+        all_have_uid = bool(matched_bindings) and all(
+            b["uid"] is not None and b["uid"] >= 1000 for b in matched_bindings
+        )
+        uniform_uid_resolves = bool(all_have_uid and len(distinct_uids) == 1 and submit_as_user and pwd is not None)
+
+        if len(distinct_uids) > 1:
             raise RouteError(
                 400,
-                f"Conflicting Linux account bindings for user '{auth_user}' across nodes {req_nodes}: {distinct}",
+                f"Conflicting Linux UID bindings for user '{auth_user}' across nodes {req_nodes}: {distinct_uids}",
                 code="AMBIGUOUS_NODE_BINDING",
             )
-        if missing and submit_as_user and not (is_admin and explicit_user):
+        if len(distinct_users) > 1 and not uniform_uid_resolves:
+            raise RouteError(
+                400,
+                f"Conflicting Linux account bindings for user '{auth_user}' across nodes {req_nodes}: {distinct_users}",
+                code="AMBIGUOUS_NODE_BINDING",
+            )
+        if missing and submit_as_user and not admin_override:
             raise RouteError(
                 403,
                 f"No Linux account binding configured for user '{auth_user}' on node(s): {', '.join(missing)}",
                 code="NO_NODE_BINDING",
             )
-        if distinct and not missing:
-            resolved_os_user = distinct[0]
+        if matched_bindings and not missing:
+            resolved_os_user = distinct_users[0] if distinct_users else None
+            resolved_uid = distinct_uids[0] if len(distinct_uids) == 1 else None
+            matched_server_users = set(distinct_users)
     else:
-        distinct = sorted({u for u in by_node.values() if u})
-        if len(distinct) == 1:
-            resolved_os_user = distinct[0]
-        elif len(distinct) > 1:
-            if wildcard_user:
-                resolved_os_user = wildcard_user
-            elif submit_as_user and not (is_admin and explicit_user):
-                raise RouteError(
-                    400,
-                    f"User '{auth_user}' has different Linux usernames across nodes; specify nodelist or unify bindings",
-                    code="AMBIGUOUS_NODE_BINDING",
+        partition_scoped = False
+        known_partition = False
+        candidate_bindings: list[dict[str, Any]] = []
+        if req_partition:
+            part_node_ids = _node_ids_for_partition(ctx, req_partition)
+            if part_node_ids:
+                known_partition = True
+                scoped = [b for nid, b in by_node.items() if nid != "*" and nid in part_node_ids]
+                if scoped:
+                    candidate_bindings = scoped
+                    partition_scoped = True
+                elif wildcard_binding is not None:
+                    candidate_bindings = [wildcard_binding]
+                    partition_scoped = True
+                else:
+                    candidate_bindings = []
+                    partition_scoped = True
+        if not known_partition and not candidate_bindings:
+            candidate_bindings = list(by_node.values())
+
+        if not candidate_bindings:
+            if submit_as_user and not admin_override:
+                msg = (
+                    f"No Linux account binding configured for user '{auth_user}' on partition '{req_partition}'"
+                    if known_partition
+                    else f"No Linux account binding configured for user '{auth_user}'"
                 )
-        elif submit_as_user and not (is_admin and explicit_user):
-            raise RouteError(
-                403,
-                f"No Linux account binding configured for user '{auth_user}'",
-                code="NO_NODE_BINDING",
-            )
+                raise RouteError(403, msg, code="NO_NODE_BINDING")
+        else:
+            distinct_users = sorted({b["server_username"] for b in candidate_bindings if b["server_username"]})
+            distinct_uids = sorted({b["uid"] for b in candidate_bindings if b["uid"] is not None and b["uid"] >= 1000})
+            low_uids = [b["uid"] for b in candidate_bindings if b["uid"] is not None and b["uid"] < 1000]
+            all_have_uid = all(b["uid"] is not None and b["uid"] >= 1000 for b in candidate_bindings)
+            uniform_uid_resolves = bool(all_have_uid and len(distinct_uids) == 1 and submit_as_user and pwd is not None)
+
+            is_ambiguous = len(distinct_uids) > 1 or (len(distinct_users) > 1 and not uniform_uid_resolves)
+            if is_ambiguous:
+                if not partition_scoped and wildcard_binding is not None:
+                    wc_uid = wildcard_binding["uid"]
+                    if wc_uid is not None and wc_uid < 1000 and submit_as_user and not admin_override:
+                        raise RouteError(
+                            403,
+                            f"Binding for user '{auth_user}' references protected system UID {wc_uid}",
+                            code="FORBIDDEN_HUB_UID_CONFLICT",
+                        )
+                    resolved_os_user = wildcard_binding["server_username"]
+                    resolved_uid = wc_uid if (wc_uid is not None and wc_uid >= 1000) else None
+                    matched_server_users = {resolved_os_user}
+                elif submit_as_user and not admin_override:
+                    raise RouteError(
+                        400,
+                        f"User '{auth_user}' has different Linux account bindings across nodes; specify nodelist or partition, or unify bindings",
+                        code="AMBIGUOUS_NODE_BINDING",
+                    )
+            else:
+                if low_uids and submit_as_user and not admin_override:
+                    raise RouteError(
+                        403,
+                        f"Binding for user '{auth_user}' references protected system UID {low_uids[0]}",
+                        code="FORBIDDEN_HUB_UID_CONFLICT",
+                    )
+                resolved_os_user = distinct_users[0] if distinct_users else None
+                resolved_uid = distinct_uids[0] if len(distinct_uids) == 1 else None
+                matched_server_users = set(distinct_users)
+
+    current_os_user = resolve_local_os_user() if submit_as_user else None
+    resolved_hub_user: str | None = None
+    if submit_as_user and not admin_override and resolved_uid is not None:
+        resolved_hub_user = _resolve_hub_local_user_for_uid(
+            resolved_uid,
+            auth_user=auth_user,
+            is_admin=is_admin,
+            current_os_user=current_os_user,
+        )
 
     if submit_as_user and explicit_user and not is_admin:
-        allowed_self = {auth_user}
+        allowed_self: set[str] = set()
+        if (
+            auth_user.lower() not in _HUB_PROTECTED_USERS
+            and auth_user.lower() != "local-admin"
+            and (not current_os_user or auth_user != current_os_user)
+        ):
+            allowed_self.add(auth_user)
+        allowed_self.update(matched_server_users)
         if resolved_os_user:
             allowed_self.add(resolved_os_user)
+        if resolved_hub_user:
+            allowed_self.add(resolved_hub_user)
         if explicit_user not in allowed_self:
             raise RouteError(
                 403,
@@ -365,9 +606,57 @@ def _resolve_submission_user(
                 code="FORBIDDEN_USER_SPOOF",
             )
 
-    target_user = explicit_user if (is_admin and explicit_user) else (resolved_os_user or explicit_user or auth_user)
-    if submit_as_user and target_user.lower() == "root":
-        raise RouteError(403, "Refused to submit Slurm job as root", code="FORBIDDEN_ROOT_USER")
+    target_user = (
+        explicit_user
+        if admin_override
+        else (resolved_hub_user or resolved_os_user or explicit_user or auth_user)
+    )
+    if submit_as_user:
+        low_target = target_user.lower()
+        if low_target == "root":
+            raise RouteError(403, "Refused to submit Slurm job as root", code="FORBIDDEN_ROOT_USER")
+        if low_target == "local-admin":
+            raise RouteError(
+                403,
+                "Refused to submit Slurm job as synthetic user 'local-admin'",
+                code="FORBIDDEN_HUB_UID_CONFLICT",
+            )
+        if low_target in _HUB_PROTECTED_USERS:
+            raise RouteError(
+                403,
+                f"Refused to submit Slurm job as protected account '{target_user}'",
+                code="FORBIDDEN_HUB_UID_CONFLICT",
+            )
+        if pwd is not None:
+            try:
+                target_pw = pwd.getpwnam(target_user)
+            except KeyError:
+                target_pw = None
+            if target_pw is not None:
+                target_pw_uid = int(target_pw.pw_uid)
+                target_pw_name = str(target_pw.pw_name or "").strip()
+                if (
+                    target_pw_uid < 1000
+                    or not target_pw_name
+                    or target_pw_name.lower() in _HUB_PROTECTED_USERS
+                ):
+                    raise RouteError(
+                        403,
+                        f"Refused to submit Slurm job as protected system account '{target_user}' (uid={target_pw_uid})",
+                        code="FORBIDDEN_HUB_UID_CONFLICT",
+                    )
+                if current_os_user and target_pw_name == current_os_user and not is_admin:
+                    raise RouteError(
+                        403,
+                        f"User '{auth_user}' cannot submit job as Hub service user '{current_os_user}'",
+                        code="FORBIDDEN_HUB_UID_CONFLICT",
+                    )
+        if current_os_user and target_user == current_os_user and not is_admin:
+            raise RouteError(
+                403,
+                f"User '{auth_user}' cannot submit job as Hub service user '{current_os_user}'",
+                code="FORBIDDEN_HUB_UID_CONFLICT",
+            )
     body["user"] = target_user
 
 
@@ -1055,24 +1344,177 @@ class JobsModulePlugin:
 
             meta = ctx.store.get_job_meta(job_id) or {}
             detail = sched.get_job_detail(job_id) if hasattr(sched, "get_job_detail") else None
-            job_os_user = str((meta.get("user") or (detail or {}).get("user") or "")).strip() or None
+            meta_user = str(meta.get("user") or "").strip() or None
+            detail_user = str((detail or {}).get("user") or "").strip() or None
+            job_os_user = detail_user or meta_user
+            raw_job_uid = (detail or {}).get("userId")
+            if raw_job_uid is None:
+                raw_job_uid = (detail or {}).get("uid")
+            job_uid: int | None = None
+            if isinstance(raw_job_uid, int) and not isinstance(raw_job_uid, bool):
+                job_uid = raw_job_uid
+            elif isinstance(raw_job_uid, float) and math.isfinite(raw_job_uid) and raw_job_uid.is_integer():
+                job_uid = int(raw_job_uid)
+            elif isinstance(raw_job_uid, str):
+                stripped_job_uid = raw_job_uid.strip()
+                if stripped_job_uid and stripped_job_uid.isascii() and stripped_job_uid.isdigit():
+                    job_uid = int(stripped_job_uid)
 
+            job_uid_user: str | None = None
+            job_uid_local_uid: int | None = None
+            if job_uid is not None and pwd is not None:
+                try:
+                    pw_job_entry = pwd.getpwuid(job_uid)
+                except KeyError:
+                    pw_job_entry = None
+                if pw_job_entry is not None:
+                    job_uid_user = str(pw_job_entry.pw_name or "").strip() or None
+                    job_uid_local_uid = int(pw_job_entry.pw_uid)
+
+            submit_as_user = bool(getattr(sched, "submit_as_user", False))
+            cancel_user = job_os_user or job_uid_user
             caller = req.get("user")
-            if caller is not None and getattr(caller, "strategy", "none") != "none" and getattr(caller, "role", None) != "admin":
+            caller_strategy = (
+                str(getattr(caller, "strategy", "none") or "none").strip().lower()
+                if caller is not None
+                else "none"
+            )
+            if caller is not None and caller_strategy != "none" and getattr(caller, "role", None) != "admin":
                 auth_user = str(getattr(caller, "user_id", "") or "").strip()
-                allowed_users = {auth_user}
-                for b in _list_caller_bindings(ctx, auth_user):
-                    su = str(b.get("server_username") or "").strip()
-                    if su:
-                        allowed_users.add(su)
-                if job_os_user and job_os_user not in allowed_users:
-                    raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                if not auth_user:
+                    raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+                current_os_user = resolve_local_os_user()
+
+                def _is_safe_non_admin_user(name: str | None) -> bool:
+                    clean = str(name or "").strip()
+                    if not clean:
+                        return False
+                    if clean.lower() in _HUB_PROTECTED_USERS or clean.lower() == "local-admin":
+                        return False
+                    if current_os_user and clean == current_os_user:
+                        return False
+                    return True
+
+                def _is_safe_local_account_name(name: str) -> bool:
+                    if not _is_safe_non_admin_user(name):
+                        return False
+                    if pwd is not None:
+                        try:
+                            entry = pwd.getpwnam(name)
+                        except KeyError:
+                            entry = None
+                        if entry is not None:
+                            pw_name = str(entry.pw_name or "").strip()
+                            if int(entry.pw_uid) < 1000 or not _is_safe_non_admin_user(pw_name):
+                                return False
+                    return True
+
+                if meta_user is None and detail_user is None and job_uid is None:
+                    if submit_as_user:
+                        raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
+                else:
+                    # Explicitly block non-admin cancellation of protected, system, or Hub service user jobs
+                    if job_uid is not None and job_uid < 1000:
+                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                    if job_uid_local_uid is not None and job_uid_local_uid < 1000:
+                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                    if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
+                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                    for src_user in (meta_user, detail_user):
+                        if src_user is not None and not _is_safe_local_account_name(src_user):
+                            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+
+                    bindings = _list_caller_bindings(ctx, auth_user)
+                    allowed_users: set[str] = set()
+                    allowed_uids: set[int] = set()
+                    if (not submit_as_user or not bindings) and _is_safe_local_account_name(auth_user):
+                        allowed_users.add(auth_user)
+                    for b in bindings:
+                        su = str(b.get("server_username") or "").strip()
+                        if su and _is_safe_local_account_name(su):
+                            allowed_users.add(su)
+                        b_uid = _extract_binding_uid(b)
+                        if b_uid is not None and b_uid >= 1000:
+                            if pwd is not None:
+                                try:
+                                    pw_entry = pwd.getpwuid(b_uid)
+                                except KeyError:
+                                    pw_entry = None
+                                if pw_entry is not None:
+                                    pw_name = str(pw_entry.pw_name or "").strip()
+                                    pw_uid = int(pw_entry.pw_uid)
+                                    if pw_uid >= 1000 and _is_safe_non_admin_user(pw_name):
+                                        allowed_users.add(pw_name)
+                                        allowed_uids.add(b_uid)
+                            else:
+                                allowed_uids.add(b_uid)
+
+                    # Require consistent ownership match across all present job identity sources
+                    if meta_user is not None and meta_user not in allowed_users:
+                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                    if detail_user is not None and detail_user not in allowed_users:
+                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+                    if job_uid is not None:
+                        if job_uid_user is not None:
+                            uid_matches = (job_uid in allowed_uids) or (job_uid_user in allowed_users)
+                            if uid_matches and pwd is not None:
+                                for src_user in (detail_user, meta_user):
+                                    if not src_user:
+                                        continue
+                                    try:
+                                        src_pw = pwd.getpwnam(src_user)
+                                    except KeyError:
+                                        src_pw = None
+                                    if src_pw is not None and int(src_pw.pw_uid) != job_uid:
+                                        uid_matches = False
+                                        break
+                        else:
+                            if job_uid in allowed_uids:
+                                uid_matches = True
+                            elif (meta_user is not None or detail_user is not None) and not allowed_uids:
+                                uid_matches = True
+                                if pwd is not None:
+                                    for src_user in (detail_user, meta_user):
+                                        if not src_user:
+                                            continue
+                                        try:
+                                            src_pw = pwd.getpwnam(src_user)
+                                        except KeyError:
+                                            src_pw = None
+                                        if src_pw is not None and int(src_pw.pw_uid) != job_uid:
+                                            uid_matches = False
+                                            break
+                            else:
+                                uid_matches = False
+                        if not uid_matches:
+                            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+
+                    if submit_as_user and not cancel_user and job_uid is not None:
+                        matching_su = sorted(
+                            {
+                                str(b.get("server_username") or "").strip()
+                                for b in bindings
+                                if _extract_binding_uid(b) == job_uid
+                                and _is_safe_local_account_name(str(b.get("server_username") or "").strip())
+                            }
+                        )
+                        if len(matching_su) == 1:
+                            cancel_user = matching_su[0]
+                    if submit_as_user and not cancel_user:
+                        raise RouteError(
+                            403,
+                            f"Cannot resolve target OS user to cancel job {job_id}",
+                            code="FORBIDDEN",
+                        )
 
             try:
                 try:
-                    result = sched.cancel_job(job_id, user=job_os_user)
+                    result = sched.cancel_job(job_id, user=cancel_user, detail=detail)
                 except TypeError:
-                    result = sched.cancel_job(job_id)
+                    try:
+                        result = sched.cancel_job(job_id, user=cancel_user)
+                    except TypeError:
+                        result = sched.cancel_job(job_id)
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
             except KeyError as exc:
