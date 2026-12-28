@@ -1150,10 +1150,13 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertEqual(st_log_root, 403, b_log_root)
         self.assertEqual(b_log_root["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
 
-        # Safe user workdir on disk: arbitrary filename is BLOCKED (403 FORBIDDEN_LOG_PATH),
-        # while exact auto-generated `rexp-slurm-<jobId>.out` is readable by owner alice & admin,
-        # and BLOCKED (403 FORBIDDEN) for non-owner bob!
-        alice_wd = self.root / "alice_safe_wd"
+        # Safe user workdir on disk OUTSIDE `/tmp` (since `/tmp` is an allowed log root on Linux!):
+        # arbitrary filename is BLOCKED (403 FORBIDDEN_LOG_PATH), while exact auto-generated
+        # `rexp-slurm-<jobId>.out` is readable by owner alice & admin, and BLOCKED (403 FORBIDDEN) for bob!
+        ext_tmp_base = "/var/tmp" if (os.name == "posix" and os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK)) else None
+        ext_td = tempfile.TemporaryDirectory(dir=ext_tmp_base, prefix="rexp-alice-wd-")
+        self.addCleanup(ext_td.cleanup)
+        alice_wd = Path(ext_td.name) / "alice_safe_wd"
         alice_wd.mkdir(parents=True, exist_ok=True)
         (alice_wd / "secret.txt").write_text("ALICE_PRIVATE_SECRET\n", encoding="utf-8")
         (alice_wd / "rexp-slurm-8913.out").write_text("ALICE_AUTO_LOG_LINE\n", encoding="utf-8")

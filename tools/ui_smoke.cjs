@@ -44,9 +44,9 @@
 // hub's mock SCNet region (`/api/plugins/cloud/scnet/*`): cluster picker, queue capacity bars,
 // jobs with a confirm-gated 取消 (dismiss sends nothing; the desktop round trip submits a job and
 // cancels it with `confirm: true`), the efile browser and the submit dialog's BW1000 ppn >= 15
-// guard, plus element review shots. The AI card asserts 26 MCP tools (13 read / 7 write / 6 admin),
-// incl. the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
-// "Available MCP Tools (26)".
+// guard, plus element review shots. The AI card asserts 27 MCP tools (13 read / 8 write / 6 admin),
+// incl. `slurm_stage_files` and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
+// "Available MCP Tools (27)".
 // Also covers cloud instance → Slurm node at 1440 and 390 against the mock's running GPU instance
 // (`autodl-mock-4090d`, `/api/plugins/cloud/slurm-attachments` + `…/slurm-attach` / `…/slurm-detach`):
 // 接入 Slurm only on GPU-running rows, the Slurm 已接入 strip (node name, zone-cloud, tunnel port), the
@@ -168,7 +168,7 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 13 && cells.write === 7 && cells.admin === 6, `${tag}: 26 tools as 13 read / 7 write / 6 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 13 && cells.write === 8 && cells.admin === 6, `${tag}: 27 tools as 13 read / 8 write / 6 admin cells (${JSON.stringify(cells)})`);
   const laneTools = async (tier) => (await page.locator(`[data-testid="ai-tool-tiers"] [data-tier-lane="${tier}"] button`).allInnerTexts()).map((t) => t.trim());
   const readTools = await laneTools("read");
   const writeTools = await laneTools("write");
@@ -2138,7 +2138,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (26)"), "live SKILL.md preview rendered (26 MCP tools)");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (27)"), "live SKILL.md preview rendered (27 MCP tools)");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   await checkApiKeys(page, "desktop", 1440);
