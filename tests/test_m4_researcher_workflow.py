@@ -2508,7 +2508,7 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                         "jobId": "9910",
                         "name": "no-uid-job",
                         "user": "alice_exec",
-                        "userId": os.geteuid(),
+                        "userId": None,
                         "state": "running",
                         "slurmStates": ["RUNNING"],
                         "partition": "zone-a",
