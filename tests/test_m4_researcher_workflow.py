@@ -1400,10 +1400,12 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
 
     def test_p0_2_strict_pending_helper_and_atomic_only_if_own_pending_cancel(self) -> None:
         # 1. Unit assertions for is_strictly_pending_slurm_job
+        # P1 backfill fix: Slurm's default sched/backfill writes a future estimated start timestamp
+        # into startTime on PENDING jobs, so strictly-pending MUST depend on canonical job_state only.
         for st in sorted(STRICT_PENDING_SLURM_STATES):
             self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": None}))
             self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": 0}))
-            self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": 1700000001}))
+            self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": int(time.time()) + 3600}))
 
         for bad_st in (
             "SUSPENDED",
@@ -1424,6 +1426,41 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
         self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": ["PENDING", "COMPLETING"], "state": "queued"}))
         self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [], "state": "queued"}))
         self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": [], "state": "running"}))
+
+        # Verify MockSlurm pending job 103 has a realistic backfill future startTime and still passes
+        # both PATCH /api/plugins/jobs/:id and own-PENDING cancel without confirm=True!
+        with tempfile.TemporaryDirectory() as tmp_bf:
+            bf_store = HubStore(Path(tmp_bf) / "hub.db")
+            bf_hub = _LocalTestHub(hub_store=bf_store)
+            try:
+                j103 = bf_hub.scheduler.get_job_detail("103")
+                self.assertIsNotNone(j103)
+                assert j103 is not None
+                self.assertIsInstance(j103.get("startTime"), int)
+                self.assertGreater(j103["startTime"], 0)
+                self.assertTrue(is_strictly_pending_slurm_job(j103))
+                ok_upd, upd_bf = bf_hub.router.dispatch(
+                    "PATCH",
+                    "/api/plugins/jobs/103",
+                    body={"timeLimit": "02:00:00"},
+                    user=ADMIN_USER,
+                )
+                self.assertTrue(ok_upd, upd_bf)
+                self.assertTrue(upd_bf.get("ok"), upd_bf)
+                # Switch 103 owner to admin and verify onlyIfOwnPending succeeds despite backfill startTime > 0
+                bf_hub.scheduler._jobs["103"]["user"] = "admin"
+                bf_hub.store.save_job_meta("103", user="admin", node="node-mixed-a")
+                ok_can, can_bf = bf_hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/103/cancel",
+                    body={"onlyIfOwnPending": True},
+                    user=ADMIN_USER,
+                )
+                self.assertTrue(ok_can, can_bf)
+                self.assertTrue(can_bf.get("ok"), can_bf)
+            finally:
+                bf_hub.close()
+                bf_store.close()
 
         # 2. MockSlurmSchedulerPlugin + JobsModulePlugin onlyIfOwnPending enforcement
         with tempfile.TemporaryDirectory() as tmp:
@@ -2158,6 +2195,54 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
             del store_ref
             del hub
             gc.collect()
+
+    def test_p2_2_async_single_flight_and_p2_4_patch_preserves_current_partition(self) -> None:
+        import asyncio
+        from rexp.hub.plugins.modules.jobs import JobWaitBroker
+
+        # 1. P2-2: 32 concurrent async waiters trigger exactly ONE slow sched.list_jobs() call
+        calls = 0
+
+        class _SlowSched:
+            def list_jobs(self):
+                nonlocal calls
+                calls += 1
+                time.sleep(0.15)
+                return [{"jobId": "701", "state": "running", "slurmStates": ["RUNNING"]}]
+
+        broker = JobWaitBroker(cache_ttl_s=0.5)
+        sched = _SlowSched()
+
+        async def _run_burst():
+            return await asyncio.gather(*(broker.list_active_jobs_async(sched) for _ in range(32)))
+
+        results = asyncio.run(_run_burst())
+        self.assertEqual(calls, 1, f"Expected single-flight 1 call for 32 async waiters, got {calls}")
+        self.assertEqual(len(results), 32)
+        self.assertTrue(all("701" in r for r in results))
+
+        # 2. P2-4: PATCH candidateNodes without partition preserves job's current non-default partition
+        with tempfile.TemporaryDirectory() as tmp:
+            store = HubStore(Path(tmp) / "hub.db")
+            hub = _LocalTestHub(hub_store=store)
+            try:
+                # Add dual-partition nodes belonging to both default zone-a* and non-default zone-gpu
+                for n_name in ("node-flagship", "node-main"):
+                    if n_name in hub.scheduler._nodes:
+                        hub.scheduler._nodes[n_name]["partitions"] = ["zone-a*", "zone-gpu"]
+                hub.scheduler._jobs["103"]["partition"] = "zone-gpu"
+                hub.scheduler._jobs["103"]["requiredNodes"] = "node-flagship"
+                ok_p, res_p = hub.router.dispatch(
+                    "PATCH",
+                    "/api/plugins/jobs/103",
+                    body={"candidateNodes": ["node-flagship", "node-main"]},
+                    user=ADMIN_USER,
+                )
+                self.assertTrue(ok_p, res_p)
+                self.assertEqual(hub.scheduler._jobs["103"]["partition"], "zone-gpu")
+            finally:
+                hub.close()
+                store.close()
 
 
 if __name__ == "__main__":

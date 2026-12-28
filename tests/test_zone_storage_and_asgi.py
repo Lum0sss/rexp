@@ -2608,34 +2608,61 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 }
 
             async def _exercise() -> None:
-                limits = httpx.Limits(max_connections=80, max_keepalive_connections=80)
-                async with httpx.AsyncClient(base_url=base_url, timeout=15.0, limits=limits) as client:
-                    # Launch 45 concurrent waits across 9 users (5 each -> 32 global slots active, 13 excess return 429)
-                    # Job 101 stays RUNNING in MockSlurm for the entire 4s window.
-                    wait_body = {
+                # Use raw async TCP connections for the 45 concurrent wait requests so closing them
+                # deterministically sends TCP FIN/RST across both Linux and Windows ProactorEventLoop
+                # (httpx task cancellation alone does not close pooled sockets promptly on Windows).
+                wait_body_bytes = json.dumps(
+                    {
                         "jobIds": ["101"],
-                        "timeoutSeconds": 4,
+                        "timeoutSeconds": 15,
                         "pollIntervalSeconds": 2,
                         "mode": "all",
                     }
+                ).encode("utf-8")
 
-                    async def _start_wait(i: int) -> httpx.Response:
-                        return await client.post(
-                            "/api/plugins/jobs/wait",
-                            json=wait_body,
-                            headers=_user_headers(i % 9),
-                        )
+                writers: list[asyncio.StreamWriter] = []
+                readers: list[asyncio.StreamReader] = []
 
-                    tasks = [asyncio.create_task(_start_wait(i)) for i in range(45)]
+                async def _open_and_send(i: int) -> tuple[int, asyncio.StreamReader, asyncio.StreamWriter]:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", srv.port)
+                    req_raw = (
+                        f"POST /api/plugins/jobs/wait HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"X-Rexp-Proxy-Secret: {proxy_secret}\r\n"
+                        f"X-Auth-Request-User: waiter-{i % 9}\r\n"
+                        f"X-Auth-Request-Groups: admins\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(wait_body_bytes)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("utf-8") + wait_body_bytes
+                    writer.write(req_raw)
+                    await writer.drain()
+                    return i, reader, writer
 
-                    # Wait briefly until excess requests have returned 429 and active slots hit cap (32)
-                    ready_deadline = time.monotonic() + 3.0
-                    while time.monotonic() < ready_deadline:
-                        done_count = sum(1 for t in tasks if t.done())
-                        if done_count >= 13 and broker._active_total >= 32:
-                            break
-                        await asyncio.sleep(0.05)
+                async def _read_status(reader: asyncio.StreamReader) -> int:
+                    status_line = await reader.readline()
+                    if not status_line:
+                        return 0
+                    parts = status_line.decode("latin1", errors="replace").split()
+                    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
 
+                opened = await asyncio.gather(*[_open_and_send(i) for i in range(45)])
+                for _, r, w in opened:
+                    readers.append(r)
+                    writers.append(w)
+
+                read_tasks = [asyncio.create_task(_read_status(r)) for r in readers]
+
+                # Wait briefly until excess requests have returned 429 and active slots hit cap (32)
+                ready_deadline = time.monotonic() + 4.0
+                while time.monotonic() < ready_deadline:
+                    done_count = sum(1 for t in read_tasks if t.done())
+                    if done_count >= 13 and broker._active_total >= 32:
+                        break
+                    await asyncio.sleep(0.05)
+
+                limits = httpx.Limits(max_connections=20, max_keepalive_connections=20)
+                async with httpx.AsyncClient(base_url=base_url, timeout=15.0, limits=limits) as client:
                     # 1. Verify GET /api/plugins/jobs/status stays fast (< 500ms) while all 32 waiters are active
                     probe_t0 = time.monotonic()
                     status_resp = await client.get("/api/plugins/jobs/status", headers=_user_headers(0))
@@ -2648,16 +2675,16 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                     )
 
                     # 2. Verify excess waiters received 429 TOO_MANY_REQUESTS
-                    done_tasks = [t for t in tasks if t.done()]
-                    pending_tasks = [t for t in tasks if not t.done()]
-                    statuses_done = [t.result().status_code for t in done_tasks]
+                    done_tasks = [t for t in read_tasks if t.done()]
+                    pending_indices = [idx for idx, t in enumerate(read_tasks) if not t.done()]
+                    statuses_done = [t.result() for t in done_tasks]
                     count_429 = sum(1 for s in statuses_done if s == 429)
                     self.assertEqual(
                         count_429,
                         13,
                         f"Expected 13 excess waiters to get 429 (45 - 32 global cap), got {count_429}; done={statuses_done}",
                     )
-                    self.assertEqual(len(pending_tasks), 32, f"Expected 32 active waits, got {len(pending_tasks)}")
+                    self.assertEqual(len(pending_indices), 32, f"Expected 32 active waits, got {len(pending_indices)}")
 
                     # 3. Verify FastMCP slurm_wait_jobs also shares the same broker (returns 429 isError while saturated)
                     mcp_resp = await client.post(
@@ -2686,23 +2713,29 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                     self.assertTrue(mcp_doc["result"]["isError"], mcp_doc)
                     self.assertIn("TOO_MANY_REQUESTS", mcp_doc["result"]["content"][0]["text"])
 
-                    # 4. Cancel all 32 active client wait tasks and verify slots are cleanly released well before 4s timeout
+                    # 4. Close all 32 active TCP sockets and verify slots are cleanly released well before the 15s timeout
                     cancel_t0 = time.monotonic()
-                    for t in pending_tasks:
-                        t.cancel()
-                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                    for w in writers:
+                        try:
+                            w.close()
+                        except Exception:
+                            pass
+                    for t in read_tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*read_tasks, return_exceptions=True)
 
-                    release_deadline = time.monotonic() + 2.5
+                    release_deadline = time.monotonic() + 3.0
                     while broker._active_total > 0 and time.monotonic() < release_deadline:
                         await asyncio.sleep(0.05)
                     release_elapsed = time.monotonic() - cancel_t0
                     self.assertEqual(
                         broker._active_total,
                         0,
-                        f"Waiter slots leaked after cancel: active_total={broker._active_total}, by_user={broker._active_by_user}",
+                        f"Waiter slots leaked after disconnect: active_total={broker._active_total}, by_user={broker._active_by_user}",
                     )
                     self.assertEqual(broker._active_by_user, {})
-                    self.assertLess(release_elapsed, 2.5, f"Cancelled waits took too long to release slots: {release_elapsed:.3f}s")
+                    self.assertLess(release_elapsed, 3.0, f"Disconnected waits took too long to release slots: {release_elapsed:.3f}s")
 
                     # 5. Fresh HTTP wait AND FastMCP slurm_wait_jobs succeed immediately after slot release!
                     fresh_http = await client.post(

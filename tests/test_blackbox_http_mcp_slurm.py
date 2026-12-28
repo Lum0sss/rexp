@@ -834,8 +834,8 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                 self.assertEqual(rem_body["content"], "REMOTE_SACCT_LOG_OK")
                 captured_cmds = ssh_log_file.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(captured_cmds), 1)
-                self.assertIn("-L", captured_cmds[0])
-                self.assertIn("readlink -f", captured_cmds[0])
+                self.assertIn("zlib.decompress", captured_cmds[0])
+                self.assertNotIn('tail -- "$rp"', captured_cmds[0])
                 # Verify job_meta.node was backfilled in SQLite!
                 self.assertEqual((store.get_job_meta("950") or {}).get("node"), "remote-gpu-a")
             finally:
@@ -932,6 +932,19 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
 
     def test_remote_log_tail_cmd_real_posix_sh_enforcement(self) -> None:
         """P0-1: Execute build_safe_remote_log_tail_cmd in a REAL POSIX sh process."""
+        from rexp.hub.kernel.contracts import _SAFE_REMOTE_LOG_TAIL_PY
+
+        # Structural security invariants checked unconditionally on every OS:
+        # zero path-reopen TOCTOU (`tail -- "$rp"`), fd-based dir_fd + O_NOFOLLOW + fstat + root privilege drop.
+        sample_cmd = build_safe_remote_log_tail_cmd("/tmp/rexp-slurm-1.out", 10, allowed_roots=["/tmp"], owner_uid=2100, require_owner_drop=True)
+        self.assertNotIn("\n", sample_cmd)
+        self.assertNotIn("tail -c", sample_cmd)
+        self.assertIn("O_NOFOLLOW", _SAFE_REMOTE_LOG_TAIL_PY)
+        self.assertIn("dir_fd=", _SAFE_REMOTE_LOG_TAIL_PY)
+        self.assertIn("os.fstat(", _SAFE_REMOTE_LOG_TAIL_PY)
+        self.assertIn("setgroups", _SAFE_REMOTE_LOG_TAIL_PY)
+        self.assertIn("setuid", _SAFE_REMOTE_LOG_TAIL_PY)
+
         sh_bin = shutil.which("sh")
         if not sh_bin:
             if os.name != "nt":
@@ -939,15 +952,19 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.skipTest("POSIX sh unavailable on this Windows host")
 
         probe = subprocess.run(
-            [sh_bin, "-c", "command -v readlink >/dev/null 2>&1 || command -v realpath >/dev/null 2>&1"],
+            [
+                sh_bin,
+                "-c",
+                'python3 -I -c "import os, sys; sys.exit(0 if hasattr(os, \'O_NOFOLLOW\') and os.open in getattr(os, \'supports_dir_fd\', set()) else 1)"',
+            ],
             capture_output=True,
             text=True,
             timeout=10,
         )
         if probe.returncode != 0:
             if os.name != "nt":
-                self.fail("readlink/realpath is required on non-Windows hosts")
-            self.skipTest("readlink/realpath unavailable in Windows sh")
+                self.fail("POSIX python3 with O_NOFOLLOW + dir_fd is required on non-Windows hosts")
+            self.skipTest("POSIX python3 with O_NOFOLLOW + dir_fd unavailable in Windows sh")
 
         def _to_posix(p: Path) -> str:
             if os.name != "nt":
@@ -1020,6 +1037,15 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.assertEqual(res_big.returncode, 0, res_big.stderr)
             self.assertLessEqual(len(res_big.stdout.encode("utf-8")), 128)
             self.assertIn("row-0199-", res_big.stdout)
+
+            # (f) Non-regular FIFO file inside allowed root MUST exit 44 without blocking/hanging!
+            if hasattr(os, "mkfifo"):
+                fifo_path = real_scratch / "rexp-slurm-fifo.out"
+                os.mkfifo(fifo_path)
+                cmd_fifo = build_safe_remote_log_tail_cmd(f"{scratch_link_posix}/rexp-slurm-fifo.out", 5, allowed_roots=roots)
+                res_fifo = subprocess.run([sh_bin, "-c", cmd_fifo], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res_fifo.returncode, 44, res_fifo.stderr)
+                self.assertIn("REXP_LOG_FORBIDDEN_TARGET", res_fifo.stderr)
 
     def test_ipv6_loopback_and_tls_when_available(self) -> None:
         # Test IPv6 [::1] binding if host supports IPv6 loopback

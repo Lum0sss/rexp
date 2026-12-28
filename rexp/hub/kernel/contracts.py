@@ -212,21 +212,15 @@ STRICT_PENDING_SLURM_STATES: frozenset[str] = frozenset(
 
 
 def is_strictly_pending_slurm_job(job: Mapping[str, Any]) -> bool:
-    """Return True iff `job` is strictly pending in Slurm and has not started running.
+    """Return True iff `job` is strictly pending in Slurm based on canonical job_state.
 
     Rejects `SUSPENDED`, `CONFIGURING`, `RUNNING`, `STAGE_OUT`, `SIGNALING`, `RESIZING`,
-    `COMPLETING`, `FAILED`, `COMPLETED`, `CANCELLED`, and any job with a positive `startTime`.
+    `COMPLETING`, `FAILED`, `COMPLETED`, `CANCELLED`, and mixed non-pending states.
+    Does NOT reject positive `startTime` because Slurm's default `sched/backfill` plugin
+    writes the estimated future start timestamp into `start_time` for pending jobs.
     """
     if not isinstance(job, Mapping):
         return False
-    raw_start = job.get("startTime")
-    if raw_start is not None and not isinstance(raw_start, bool):
-        try:
-            start_num = float(raw_start)
-            if math.isfinite(start_num) and start_num > 0:
-                return False
-        except (TypeError, ValueError):
-            pass
 
     raw_states = job.get("slurmStates")
     parsed_states: list[str] = []
@@ -656,16 +650,210 @@ def is_safe_remote_log_path(
     return False
 
 
+_REMOTE_LOG_OWNER_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,63}$")
+_REMOTE_LOG_FORBIDDEN_OWNERS = frozenset({"root", "slurm", "munge", "daemon", "bin", "sys", "nobody", "sshd"})
+
+_SAFE_REMOTE_LOG_TAIL_PY = """
+import errno, os, stat, sys
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
+target = sys.argv[1]
+n_lines = max(1, min(2000, int(sys.argv[2])))
+max_bytes = max(1, int(sys.argv[3]))
+raw_uid = sys.argv[4].strip()
+raw_users = [u.strip() for u in sys.argv[5].split(",") if u.strip()]
+require_drop = sys.argv[6] == "1"
+roots = sys.argv[7:]
+
+def die(msg, code):
+    sys.stderr.write(msg + "\\n")
+    sys.exit(code)
+
+expected_uid = None
+if raw_uid:
+    try:
+        u_val = int(raw_uid)
+        if u_val >= 1000:
+            expected_uid = u_val
+    except ValueError:
+        pass
+
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    drop_uid = None
+    drop_gid = None
+    if expected_uid is not None:
+        if pwd is not None:
+            try:
+                pw = pwd.getpwuid(expected_uid)
+                if pw.pw_uid >= 1000:
+                    drop_uid, drop_gid = pw.pw_uid, pw.pw_gid
+            except KeyError:
+                drop_uid, drop_gid = expected_uid, expected_uid
+        else:
+            drop_uid, drop_gid = expected_uid, expected_uid
+    if drop_uid is None and pwd is not None:
+        for uname in raw_users:
+            try:
+                pw = pwd.getpwnam(uname)
+                if pw.pw_uid >= 1000:
+                    drop_uid, drop_gid = pw.pw_uid, pw.pw_gid
+                    break
+            except KeyError:
+                continue
+    if drop_uid is None:
+        if require_drop or expected_uid is not None or raw_users:
+            die("REXP_LOG_FORBIDDEN_OWNER", 44)
+    else:
+        try:
+            if hasattr(os, "setgroups"):
+                os.setgroups([])
+            os.setgid(drop_gid)
+            os.setuid(drop_uid)
+        except OSError:
+            die("REXP_LOG_DROP_PRIV_FAILED", 44)
+
+if not target.startswith("/") or "\\x00" in target:
+    die("REXP_LOG_OUTSIDE_ROOTS", 44)
+t_parts = [p for p in target.split("/") if p]
+if not t_parts or any(p in (".", "..") for p in t_parts):
+    die("REXP_LOG_OUTSIDE_ROOTS", 44)
+t_norm = "/" + "/".join(t_parts)
+
+FORBIDDEN_PREFIXES = ("/etc/", "/proc/", "/sys/", "/boot/", "/dev/", "/var/lib/")
+def is_forbidden_real(rp):
+    rp_s = rp.rstrip("/") + "/"
+    if any(rp_s.startswith(pfx) for pfx in FORBIDDEN_PREFIXES):
+        return True
+    return "/.ssh/" in rp_s
+
+matched = None
+for r in roots:
+    r_parts = [p for p in r.split("/") if p]
+    if not r_parts or any(p in (".", "..") for p in r_parts):
+        continue
+    r_norm = "/" + "/".join(r_parts)
+    if t_norm.startswith(r_norm + "/"):
+        rel = t_parts[len(r_parts):]
+        if rel:
+            matched = (r_norm, rel)
+            break
+if matched is None:
+    die("REXP_LOG_OUTSIDE_ROOTS", 44)
+
+root_norm, rel_parts = matched
+if any(p == ".ssh" for p in rel_parts):
+    die("REXP_LOG_FORBIDDEN_TARGET", 44)
+if root_norm.startswith("/root/autodl-tmp/rexp-users/"):
+    try:
+        if os.path.islink(root_norm):
+            die("REXP_LOG_FORBIDDEN_SYMLINK REXP_LOG_OUTSIDE_ROOTS", 44)
+    except OSError:
+        pass
+try:
+    real_root = os.path.realpath(root_norm)
+except OSError:
+    die("REXP_LOG_RESOLVE_FAILED", 44)
+if not real_root or real_root == "/" or is_forbidden_real(real_root):
+    die("REXP_LOG_FORBIDDEN_TARGET", 44)
+
+if not (hasattr(os, "O_NOFOLLOW") and os.open in getattr(os, "supports_dir_fd", set())):
+    die("REXP_LOG_SAFE_READER_UNAVAILABLE", 44)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+cur_fd = -1
+file_fd = -1
+try:
+    try:
+        cur_fd = os.open(real_root, dir_flags)
+    except FileNotFoundError:
+        die("REXP_LOG_NOT_FOUND", 42)
+    except PermissionError:
+        die("REXP_LOG_UNREADABLE", 43)
+    except OSError:
+        die("REXP_LOG_RESOLVE_FAILED", 44)
+
+    for comp in rel_parts[:-1]:
+        try:
+            nxt = os.open(comp, dir_flags | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except FileNotFoundError:
+            die("REXP_LOG_NOT_FOUND", 42)
+        except PermissionError:
+            die("REXP_LOG_UNREADABLE", 43)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                die("REXP_LOG_FORBIDDEN_SYMLINK REXP_LOG_OUTSIDE_ROOTS", 44)
+            die("REXP_LOG_RESOLVE_FAILED", 44)
+        os.close(cur_fd)
+        cur_fd = nxt
+
+    leaf = rel_parts[-1]
+    leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        file_fd = os.open(leaf, leaf_flags, dir_fd=cur_fd)
+    except FileNotFoundError:
+        die("REXP_LOG_NOT_FOUND", 42)
+    except PermissionError:
+        die("REXP_LOG_UNREADABLE", 43)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            die("REXP_LOG_FORBIDDEN_SYMLINK", 44)
+        die("REXP_LOG_FORBIDDEN_TARGET", 44)
+
+    st = os.fstat(file_fd)
+    if not stat.S_ISREG(st.st_mode):
+        die("REXP_LOG_FORBIDDEN_TARGET", 44)
+
+    size = int(st.st_size)
+    if size > max_bytes:
+        os.lseek(file_fd, size - max_bytes, os.SEEK_SET)
+    chunks = []
+    rem = max_bytes
+    while rem > 0:
+        buf = os.read(file_fd, min(65536, rem))
+        if not buf:
+            break
+        chunks.append(buf)
+        rem -= len(buf)
+finally:
+    if file_fd >= 0:
+        os.close(file_fd)
+    if cur_fd >= 0:
+        os.close(cur_fd)
+
+data = b"".join(chunks)
+raw_lines = data.splitlines(keepends=True)
+sys.stdout.buffer.write(b"".join(raw_lines[-n_lines:]))
+""".strip()
+
+_SAFE_REMOTE_LOG_TAIL_PY_Z64 = __import__("base64").b64encode(
+    __import__("zlib").compress(_SAFE_REMOTE_LOG_TAIL_PY.encode("utf-8"), 9)
+).decode("ascii")
+
+
 def build_safe_remote_log_tail_cmd(
     target_path: str,
     lines: int,
     *,
     allowed_roots: Sequence[str],
     max_bytes: int = MAX_LOG_READ_BYTES,
+    owner_users: Sequence[str] | None = None,
+    owner_uid: int | None = None,
+    require_owner_drop: bool = False,
 ) -> str:
-    """Build a symlink-safe, root-confined, byte-bounded remote POSIX shell command to tail a Slurm log file.
+    """Build a zero-TOCTOU, fd-based, privilege-dropping remote POSIX command to tail a Slurm log file.
 
-    Exits 44 on symlink, outside-root, or forbidden resolved target, 42 when missing, 0 on success.
+    Security guarantees:
+    - When invoked as root (`euid == 0`, e.g. cloud container SSH), drops privileges via
+      `setgroups([]) + setgid + setuid` to the non-root job owner (`uid >= 1000`) BEFORE
+      opening any path; fails closed (exit 44 `REXP_LOG_FORBIDDEN_OWNER`) if drop is required
+      and no valid non-root owner resolves.
+    - Traverses every component below the allowed root using `dir_fd` + `O_NOFOLLOW` and opens
+      the leaf with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, checks `os.fstat(fd)` (`S_ISREG`),
+      and reads bounded bytes strictly from THAT SAME file descriptor (never re-opens by path).
+    - Exits 44 on symlink/escape/forbidden target/owner-drop failure, 43 on EACCES, 42 on ENOENT.
     """
     posix_roots: list[str] = []
     seen_roots: set[str] = set()
@@ -686,30 +874,51 @@ def build_safe_remote_log_tail_cmd(
     if not posix_roots:
         return 'echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44'
 
-    q_path = shlex.quote(target_path)
-    q_roots = " ".join(shlex.quote(r) for r in posix_roots)
+    clean_uid_str = ""
+    if owner_uid is not None and not isinstance(owner_uid, bool):
+        try:
+            u_int = int(owner_uid)
+            if u_int >= 1000:
+                clean_uid_str = str(u_int)
+        except (TypeError, ValueError):
+            clean_uid_str = ""
+
+    clean_users: list[str] = []
+    seen_users: set[str] = set()
+    for raw_u in owner_users or ():
+        u_s = str(raw_u or "").strip()
+        if (
+            u_s
+            and u_s not in seen_users
+            and u_s.lower() not in _REMOTE_LOG_FORBIDDEN_OWNERS
+            and _REMOTE_LOG_OWNER_USER_RE.fullmatch(u_s)
+        ):
+            seen_users.add(u_s)
+            clean_users.append(u_s)
+
     n = max(1, min(2000, int(lines)))
     mb = max(1, int(max_bytes))
+    args = [
+        shlex.quote(target_path),
+        shlex.quote(str(n)),
+        shlex.quote(str(mb)),
+        shlex.quote(clean_uid_str),
+        shlex.quote(",".join(clean_users)),
+        shlex.quote("1" if require_owner_drop else "0"),
+        *(shlex.quote(r) for r in posix_roots),
+    ]
+    q_path = shlex.quote(target_path)
     return (
         f"p={q_path}; "
-        'if [ -L "$p" ]; then echo "REXP_LOG_FORBIDDEN_SYMLINK" >&2; exit 44; fi; '
-        'if [ ! -f "$p" ]; then echo "REXP_LOG_NOT_FOUND" >&2; exit 42; fi; '
-        'rp=$(readlink -f -- "$p" 2>/dev/null || realpath -- "$p" 2>/dev/null) '
-        '|| { echo "REXP_LOG_RESOLVE_FAILED" >&2; exit 44; }; '
-        'if [ -z "$rp" ] || [ ! -f "$rp" ] || [ -L "$rp" ]; then echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44; fi; '
-        f"allowed=0; for r in {q_roots}; do "
-        'rr=$(readlink -f -- "$r" 2>/dev/null || realpath -- "$r" 2>/dev/null || true); '
-        'if [ -n "$rr" ] && [ "$rr" != "/" ]; then '
-        'rr=${rr%/}; '
-        'if [ "${rp#"$rr"/}" != "$rp" ]; then allowed=1; break; fi; '
-        'fi; done; '
-        'if [ "$allowed" -ne 1 ]; then echo "REXP_LOG_OUTSIDE_ROOTS" >&2; exit 44; fi; '
-        'case "$rp" in '
-        '/etc/*|/proc/*|/sys/*|/boot/*|/dev/*|/var/lib/*|*/.ssh/*) '
-        'echo "REXP_LOG_FORBIDDEN_TARGET" >&2; exit 44 ;; '
-        'esac; '
-        'if [ ! -r "$rp" ]; then echo "REXP_LOG_UNREADABLE" >&2; exit 43; fi; '
-        f'tail -c {mb} -- "$rp" | tail -n {n}'
+        f"B={_SAFE_REMOTE_LOG_TAIL_PY_Z64}; "
+        'PY=; '
+        'for cand in python3 /usr/bin/python3 /root/miniconda3/bin/python3 /opt/conda/bin/python3 /usr/local/bin/python3 python; do '
+        'cpath=$(command -v $cand 2>/dev/null || true); '
+        'if [ -n "$cpath" ] && "$cpath" -I -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
+        'PY=$cpath; break; fi; '
+        'done; '
+        'if [ -z "$PY" ]; then echo REXP_LOG_SAFE_READER_UNAVAILABLE >&2; exit 44; fi; '
+        f'exec "$PY" -I -c \'import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))\' "$B" "$p" {" ".join(args[1:])}'
     )
 
 

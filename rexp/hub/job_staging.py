@@ -285,7 +285,7 @@ def _write_deterministic_tar_gz_entries(
                         "path": rel,
                         "size": len(data),
                         "sha256": hashlib.sha256(data).hexdigest(),
-                        "md5": hashlib.md5(data).hexdigest(),
+                        "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
                     }
                 )
     return buf.getvalue(), manifest
@@ -509,7 +509,7 @@ class _CountingMemberReader:
         self._remaining_budget = remaining_budget
         self._max_unpacked_bytes = max_unpacked_bytes
         self._hasher = hashlib.sha256()
-        self._md5_hasher = hashlib.md5()
+        self._md5_hasher = hashlib.md5(usedforsecurity=False)
         self.bytes_read = 0
 
     def read(self, n: int = -1) -> bytes:

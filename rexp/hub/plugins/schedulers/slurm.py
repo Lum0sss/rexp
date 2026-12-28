@@ -2632,7 +2632,8 @@ class MockSlurmSchedulerPlugin:
                 "allocatedGpuIndicesByNode": {},
                 "submitTime": now - 300,
                 "eligibleTime": now - 300,
-                "startTime": None,
+                # Realistic Slurm sched/backfill future estimated start time on a PENDING job
+                "startTime": now + 1800,
                 "endTime": None,
                 "command": "python bench.py",
                 "submitLine": "sbatch --partition=zone-a --nodelist=node-mixed-a --gres=gpu:rtx4080s:1 --constraint=bf16",

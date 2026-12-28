@@ -3151,13 +3151,54 @@ _DEFAULT_WAIT_CACHE_TTL_S = 0.5
 
 
 class _InFlightWaitPoll:
-    __slots__ = ("event", "sched_id", "result", "error")
+    __slots__ = ("event", "sched_id", "result", "error", "_waiter_lock", "_async_waiters", "_done")
 
     def __init__(self, sched_id: int) -> None:
         self.event = threading.Event()
         self.sched_id = sched_id
         self.result: dict[str, dict[str, Any]] = {}
         self.error: Exception | None = None
+        self._waiter_lock = threading.Lock()
+        self._async_waiters: list[tuple[Any, Any]] = []
+        self._done = False
+
+    def _resolve_future(self, loop: Any, fut: Any) -> None:
+        def _set() -> None:
+            if fut.done():
+                return
+            if self.error is not None:
+                fut.set_exception(self.error)
+            else:
+                fut.set_result(dict(self.result))
+
+        try:
+            loop.call_soon_threadsafe(_set)
+        except RuntimeError:
+            pass
+
+    def add_async_waiter(self, loop: Any, fut: Any) -> None:
+        with self._waiter_lock:
+            if self._done:
+                self._resolve_future(loop, fut)
+            else:
+                self._async_waiters.append((loop, fut))
+
+    def finish(
+        self,
+        *,
+        result: dict[str, dict[str, Any]] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        with self._waiter_lock:
+            if result is not None:
+                self.result = result
+            self.error = error
+            self._done = True
+            waiters = list(self._async_waiters)
+            self._async_waiters.clear()
+        self.event.set()
+        for loop, fut in waiters:
+            self._resolve_future(loop, fut)
 
 
 class JobWaitBroker:
@@ -3260,21 +3301,73 @@ class JobWaitBroker:
                 for j in active_list
                 if isinstance(j, Mapping) and str(j.get("jobId") or "")
             }
-            own_flight.result = active_map
             with self._poll_lock:
                 self._cached_at = time.monotonic()
                 self._cached_sched_id = sched_id
                 self._cached_map = dict(active_map)
                 if self._inflight is own_flight:
                     self._inflight = None
-            own_flight.event.set()
+            own_flight.finish(result=active_map)
             return dict(active_map)
         except Exception as exc:
-            own_flight.error = exc
             with self._poll_lock:
                 if self._inflight is own_flight:
                     self._inflight = None
-            own_flight.event.set()
+            own_flight.finish(error=exc)
+            raise
+
+    async def list_active_jobs_async(self, sched: Any) -> dict[str, dict[str, Any]]:
+        """Async single-flight cached `sched.list_jobs()` — followers await on the event loop (0 worker threads)."""
+        import asyncio
+        import anyio
+
+        sched_id = id(sched)
+        now = time.monotonic()
+        flight_to_wait: _InFlightWaitPoll | None = None
+        own_flight: _InFlightWaitPoll | None = None
+
+        with self._poll_lock:
+            if (
+                self.cache_ttl_s > 0.0
+                and self._cached_sched_id == sched_id
+                and self._cached_at > 0.0
+                and (now - self._cached_at) < self.cache_ttl_s
+            ):
+                return dict(self._cached_map)
+            if self._inflight is not None and self._inflight.sched_id == sched_id:
+                flight_to_wait = self._inflight
+            else:
+                own_flight = _InFlightWaitPoll(sched_id)
+                self._inflight = own_flight
+
+        if flight_to_wait is not None:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            flight_to_wait.add_async_waiter(loop, fut)
+            return await fut
+
+        assert own_flight is not None
+        try:
+            active_list = await anyio.to_thread.run_sync(lambda: sched.list_jobs() or [])
+            active_map = {
+                str(j.get("jobId") or ""): dict(j)
+                for j in active_list
+                if isinstance(j, Mapping) and str(j.get("jobId") or "")
+            }
+            with self._poll_lock:
+                self._cached_at = time.monotonic()
+                self._cached_sched_id = sched_id
+                self._cached_map = dict(active_map)
+                if self._inflight is own_flight:
+                    self._inflight = None
+            own_flight.finish(result=active_map)
+            return dict(active_map)
+        except BaseException as exc:
+            err = exc if isinstance(exc, Exception) else RuntimeError(f"Wait poll cancelled: {exc}")
+            with self._poll_lock:
+                if self._inflight is own_flight:
+                    self._inflight = None
+            own_flight.finish(error=err)
             raise
 
 
@@ -3432,21 +3525,13 @@ def validate_wait_request(ctx: Any, sched: Any, req: Mapping[str, Any]) -> dict[
     }
 
 
-def poll_jobs_wait_once(
-    ctx: Any,
-    sched: Any,
+def _evaluate_wait_poll(
+    active_map: dict[str, dict[str, Any]],
     *,
     job_ids: Sequence[str],
     mode: str,
     completed_map: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]]]:
-    """Run one shared single-flight `list_jobs()` check; return `(satisfied, active_map)`."""
-    broker = get_job_wait_broker(ctx)
-    try:
-        active_map = broker.list_active_jobs(sched)
-    except Exception as exc:
-        raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
-
     done_count = 0
     remaining_count = 0
     for jid in job_ids:
@@ -3463,6 +3548,40 @@ def poll_jobs_wait_once(
     else:
         satisfied = remaining_count == 0
     return satisfied, active_map
+
+
+def poll_jobs_wait_once(
+    ctx: Any,
+    sched: Any,
+    *,
+    job_ids: Sequence[str],
+    mode: str,
+    completed_map: dict[str, dict[str, Any]] | None = None,
+) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """Run one shared single-flight `list_jobs()` check; return `(satisfied, active_map)`."""
+    broker = get_job_wait_broker(ctx)
+    try:
+        active_map = broker.list_active_jobs(sched)
+    except Exception as exc:
+        raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
+    return _evaluate_wait_poll(active_map, job_ids=job_ids, mode=mode, completed_map=completed_map)
+
+
+async def async_poll_jobs_wait_once(
+    ctx: Any,
+    sched: Any,
+    *,
+    job_ids: Sequence[str],
+    mode: str,
+    completed_map: dict[str, dict[str, Any]] | None = None,
+) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """Async single-flight `list_jobs()` check for ASGI waiters without blocking worker threads."""
+    broker = get_job_wait_broker(ctx)
+    try:
+        active_map = await broker.list_active_jobs_async(sched)
+    except Exception as exc:
+        raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
+    return _evaluate_wait_poll(active_map, job_ids=job_ids, mode=mode, completed_map=completed_map)
 
 
 def finalize_wait_result(
@@ -4043,24 +4162,45 @@ class JobsModulePlugin:
             owner_user = _pick_field("user")
             meta_user_val = str((stored_meta or {}).get("user") or "").strip() or None
             caller_id_log, _, is_admin_log = caller_identity(req.get("user"))
+            job_uid_for_log = _extract_job_uid(live_detail or sacct_detail)
+            if job_uid_for_log is None and owner_user:
+                m_ph = _REXP_UID_PLACEHOLDER_RE.fullmatch(owner_user)
+                if m_ph:
+                    job_uid_for_log = int(m_ph.group(1))
             log_owner_users: list[str] = []
             for raw_u in (owner_user, meta_user_val):
                 if raw_u and raw_u not in log_owner_users:
                     log_owner_users.append(raw_u)
-            if caller_id_log:
-                caller_ident_log = resolve_caller_identities(ctx, caller_id_log, node_name=target_node)
+            caller_ident_log = resolve_caller_identities(ctx, caller_id_log, node_name=target_node) if caller_id_log else None
+            if caller_ident_log is not None:
                 for raw_u in sorted(caller_ident_log["server_usernames"] | caller_ident_log["hub_placeholders"]):
                     if raw_u not in log_owner_users:
                         log_owner_users.append(raw_u)
-            if is_admin_log:
-                job_uid_for_log = _extract_job_uid(live_detail or sacct_detail)
-                if job_uid_for_log is None and owner_user:
-                    m_ph = _REXP_UID_PLACEHOLDER_RE.fullmatch(owner_user)
-                    if m_ph:
-                        job_uid_for_log = int(m_ph.group(1))
+                if job_uid_for_log is None and not is_admin_log and len(caller_ident_log["uids"]) == 1:
+                    job_uid_for_log = next(iter(caller_ident_log["uids"]))
+            if job_uid_for_log is not None:
                 for raw_u in sorted(_resolve_server_usernames_for_uid_on_node(ctx, job_uid_for_log, target_node)):
                     if raw_u not in log_owner_users:
                         log_owner_users.append(raw_u)
+
+            # Build strictly job-scoped non-root remote owner list for root privilege dropping over SSH
+            remote_owner_users: list[str] = []
+            if owner_user and not _REXP_UID_PLACEHOLDER_RE.fullmatch(owner_user):
+                remote_owner_users.append(owner_user)
+            if job_uid_for_log is not None:
+                for raw_u in sorted(_resolve_server_usernames_for_uid_on_node(ctx, job_uid_for_log, target_node)):
+                    if raw_u not in remote_owner_users:
+                        remote_owner_users.append(raw_u)
+            if meta_user_val and meta_user_val not in remote_owner_users:
+                remote_owner_users.append(meta_user_val)
+            if not is_admin_log and caller_ident_log is not None:
+                for raw_u in sorted(caller_ident_log["server_usernames"]):
+                    if raw_u not in remote_owner_users:
+                        remote_owner_users.append(raw_u)
+            is_explicit_root_job = (
+                (str(owner_user or "").strip().lower() == "root")
+                or (job_uid_for_log is not None and int(job_uid_for_log) == 0)
+            )
             allowed_roots = _allowed_log_roots(ctx, sched)
             protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots = _collect_hub_log_guards(ctx, sched)
             store_node = _find_store_node_for_slurm(ctx.store, target_node, ctx=ctx)
@@ -4111,7 +4251,20 @@ class JobsModulePlugin:
                             code="FORBIDDEN_LOG_PATH",
                         )
                     effective_remote_roots = [safe_wd]
-                cmd = build_safe_remote_log_tail_cmd(target_path, lines, allowed_roots=effective_remote_roots)
+                is_cloud_user_root = any(
+                    str(r or "").startswith("/root/autodl-tmp/rexp-users/") for r in effective_remote_roots
+                )
+                require_drop = (not is_explicit_root_job) and (
+                    is_cloud_user_root or non_admin_caller or bool(remote_owner_users) or (job_uid_for_log is not None and job_uid_for_log >= 1000)
+                )
+                cmd = build_safe_remote_log_tail_cmd(
+                    target_path,
+                    lines,
+                    allowed_roots=effective_remote_roots,
+                    owner_users=None if is_explicit_root_job else remote_owner_users,
+                    owner_uid=None if is_explicit_root_job else job_uid_for_log,
+                    require_owner_drop=require_drop,
+                )
                 res = ctx.ssh_runner.exec(store_node["ssh"], cmd, timeout_s=10.0)
                 if res.get("ok"):
                     raw_out = str(res.get("stdout") or "")
@@ -5271,10 +5424,23 @@ class JobsModulePlugin:
 
             if req_cand is not None and len(req_cand) > 0:
                 cand_base_ex = list(req_ex) if has_ex else [n for n in cur_ex if n not in set(req_cand)]
+                # P2-4: When PATCH omits `partition`, keep the job's current partition if all candidates belong to it
+                # rather than silently migrating the job to the cluster's default partition.
+                preferred_part = req_part
+                if not preferred_part:
+                    cur_part = str(job_info.get("partition") or "").strip().rstrip("*")
+                    if cur_part and slurm_nodes_cache:
+                        parts_map = {
+                            str(n.get("name") or "").strip(): set(_node_partitions_normalized(n)[0])
+                            for n in slurm_nodes_cache
+                            if isinstance(n, Mapping) and str(n.get("name") or "").strip()
+                        }
+                        if all(cur_part in parts_map.get(cn, set()) for cn in req_cand):
+                            preferred_part = cur_part
                 cand_part, _ = _expand_candidate_nodes(
                     sched,
                     req_cand,
-                    partition=req_part,
+                    partition=preferred_part,
                     exclude_nodes=cand_base_ex,
                     slurm_nodes=slurm_nodes_cache,
                 )

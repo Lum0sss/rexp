@@ -83,6 +83,7 @@ from rexp.hub.plugins.modules.ai_mcp import (
 from rexp.hub.plugins.modules.jobs import (
     STAGE_DOWNLOAD_TOKEN_RE,
     acquire_waiter_slot,
+    async_poll_jobs_wait_once,
     check_stage_head,
     finalize_wait_result,
     get_stage_store,
@@ -166,14 +167,12 @@ async def _async_wait_jobs(
         active_map: dict[str, dict[str, Any]] = dict(validated.get("active_map") or {})
 
         while True:
-            done, active_map = await anyio.to_thread.run_sync(
-                lambda: poll_jobs_wait_once(
-                    jobs_ctx,
-                    sched,
-                    job_ids=job_ids,
-                    mode=mode,
-                    completed_map=completed_map,
-                )
+            done, active_map = await async_poll_jobs_wait_once(
+                jobs_ctx,
+                sched,
+                job_ids=job_ids,
+                mode=mode,
+                completed_map=completed_map,
             )
             if done:
                 timed_out = False
