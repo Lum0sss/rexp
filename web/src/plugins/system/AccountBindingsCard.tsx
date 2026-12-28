@@ -377,7 +377,7 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
             <CircleMinus className="mt-px size-4 shrink-0 text-ink-4" />
             <span>
               {isAdmin
-                ? "还没有配置任何节点账号映射 · 在上方填写平台账号、目标节点与 Linux 用户名即可绑定"
+                ? "还没有配置任何节点账号映射，可在上方填写平台账号、目标节点与 Linux 用户名进行绑定"
                 : "管理员尚未为你绑定节点 Linux 账号"}
             </span>
           </div>
