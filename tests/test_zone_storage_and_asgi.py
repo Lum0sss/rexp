@@ -361,7 +361,7 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (19)", md)
+        self.assertIn("Available MCP Tools (24)", md)
         self.assertNotIn("水位", md)
         self.assertNotIn("watermark", md.lower())
         self.assertEqual(len(sk["capabilitiesSummary"]["zoneStorage"]), 3)
@@ -1182,7 +1182,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 19 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 24 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -1192,12 +1192,17 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 19, sorted(names))
+            self.assertEqual(len(tools), 24, sorted(names))
             self.assertIn("zone_storage_info", names)
             self.assertIn("zone_storage_update", names)
             self.assertIn("zone_storage_reset", names)
             self.assertIn("slurm_job_logs", names)
             self.assertIn("preemption_status", names)
+            self.assertIn("scnet_hpc_queues", names)
+            self.assertIn("scnet_hpc_jobs", names)
+            self.assertIn("scnet_hpc_submit", names)
+            self.assertIn("scnet_hpc_cancel", names)
+            self.assertIn("scnet_efile_ls", names)
             by_name = {t["name"]: t for t in tools}
             self.assertTrue(by_name["zone_storage_info"]["annotations"]["readOnlyHint"])
             self.assertTrue(by_name["slurm_cancel_job"]["annotations"]["destructiveHint"])

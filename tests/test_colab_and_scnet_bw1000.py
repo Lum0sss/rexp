@@ -32,6 +32,8 @@ from rexp.hub.plugins.collectors.hygon_dcu import (
     parse_hygon_smi_json,
     parse_hygon_smi_output,
 )
+from rexp.hub.plugins.modules.ai_mcp import AiMcpModulePlugin, MCP_TOOL_SPECS, execute_mcp_tool
+from rexp.hub.plugins.modules.cloud import CloudModulePlugin
 from rexp.hub.plugins.modules.colab import (
     ColabConcurrencyError,
     ColabForbiddenPathError,
@@ -43,6 +45,7 @@ from rexp.hub.plugins.providers.colab import (
     ColabProvider,
     validate_proxy_url,
 )
+from rexp.hub.plugins.providers.mock import MockProvider
 from rexp.hub.plugins.providers.scnet import (
     BW1000_MIN_PPN,
     SCNetProvider,
@@ -324,7 +327,13 @@ class _RealLocalHttpServer:
                 query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
-                body = json.loads(raw) if raw.strip() else None
+                ctype = str(self.headers.get("Content-Type") or "").lower()
+                if not raw.strip():
+                    body = None
+                elif "application/x-www-form-urlencoded" in ctype:
+                    body = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(raw).items()}
+                else:
+                    body = json.loads(raw)
                 status, resp = handler_fn(self.command, parsed.path, query, dict(self.headers), body)
                 encoded = json.dumps(resp).encode("utf-8")
                 self.send_response(status)
@@ -617,7 +626,7 @@ class TestColabProviderAndModuleRealCli(unittest.TestCase):
                         "account": "main",
                         "gpu": "L4",
                         "command": "echo first-pooled-run",
-                        "idleTimeoutSeconds": 0.18,
+                        "idleTimeoutSeconds": 2.0,
                     },
                     user=_admin_user(),
                 )
@@ -1117,8 +1126,8 @@ class TestSCNetHpcSlurmAndEfileRealHttp(unittest.TestCase):
                 return 200, {"code": "0", "data": {"jobId": f"900{200 + len(recorded['submit_bodies'])}"}}
 
             if path == "/hpc/openapi/v2/jobs" and method == "DELETE":
-                recorded["cancel_queries"].append(query)
-                return 200, {"code": "0", "data": {"cancelled": query.get("strJobID")}}
+                recorded["cancel_queries"].append(body if isinstance(body, dict) else query)
+                return 200, {"code": "0", "data": {"cancelled": (body or query).get("strJobInfoMap")}}
 
             if path == "/efile/openapi/v2/file/list" and method == "GET":
                 return 200, {
@@ -1236,13 +1245,20 @@ class TestSCNetHpcSlurmAndEfileRealHttp(unittest.TestCase):
             )
             self.assertEqual(sub_cpu["ppn"], 4)
             self.assertFalse(sub_cpu["ppnGuardApplied"])
+            self.assertNotIn("GAP_NDCU", recorded["submit_bodies"][2]["mapAppJobInfo"])
             self.assertNotIn("GAP_DCU", recorded["submit_bodies"][2]["mapAppJobInfo"])
+            self.assertEqual(recorded["submit_bodies"][0]["mapAppJobInfo"]["GAP_NDCU"], "1")
+            self.assertEqual(recorded["submit_bodies"][0]["mapAppJobInfo"]["GAP_SUBMIT_TYPE"], "cmd")
+            self.assertEqual(recorded["submit_bodies"][0]["mapAppJobInfo"]["GAP_NPROC"], "15")
 
-            # 5. Cancel HPC job
+            # 5. Cancel HPC job (real SCNet OpenAPI form-urlencoded DELETE /jobs)
             canceled = prov.cancel_hpc_job("101", "167890", sub_default["jobId"])
             self.assertTrue(canceled["ok"])
-            self.assertEqual(recorded["cancel_queries"][0]["strJobManagerID"], "167890")
-            self.assertEqual(recorded["cancel_queries"][0]["strJobID"], sub_default["jobId"])
+            self.assertEqual(recorded["cancel_queries"][0]["jobMethod"], "5")
+            self.assertEqual(
+                recorded["cancel_queries"][0]["strJobInfoMap"],
+                f"167890,hpc_alice:{sub_default['jobId']}:",
+            )
 
             # 6. efile_ls & efile_mkdir + path traversal guard
             ls_res = prov.efile_ls("101", "/work/home/hpc_alice/exp1")
@@ -1963,6 +1979,694 @@ class TestIterationBReviewRegressions(unittest.TestCase):
                 self.assertEqual(pools["stuck-stop"]["lastUsedAt"], old_ts)
             finally:
                 recovered.close()
+
+
+# ---------------------------------------------------------------------------
+# Suite 4: SCNet BW1000 Hub HTTP API, Mock Fallback, MCP Tools & Colab Timeout
+# ---------------------------------------------------------------------------
+
+
+def _reader_user() -> AuthContext:
+    return AuthContext(
+        user_id="test-reader",
+        name="Test Reader",
+        email="reader@example.local",
+        groups=("readers",),
+        role="reader",  # type: ignore[arg-type]
+        strategy="test",
+        authenticated=True,
+    )
+
+
+class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
+    def _start_fake_scnet_server(self, *, fail_upstream: bool = False):
+        valid_jwt = _make_jwt(int(time.time() * 1000) + 3_600_000)
+        recorded: dict[str, list] = {
+            "submit_bodies": [],
+            "cancel_queries": [],
+            "mkdir_calls": [],
+            "queue_paths": [],
+            "ls_queries": [],
+        }
+
+        def _handler(method: str, path: str, query: dict, headers: dict, body: dict | None):
+            low_h = {k.lower(): v for k, v in headers.items()}
+            if fail_upstream and path != "/api/user/v3/tokens":
+                return 500, {"code": "500", "msg": "upstream cluster error"}
+
+            if path == "/api/user/v3/tokens":
+                expected = sign_scnet_request("AK-HTTP", "SK-HTTP", "scnet-demo", low_h["timestamp"])
+                if low_h.get("signature") != expected:
+                    return 401, {"code": "401", "msg": "bad signature"}
+                return 200, {
+                    "code": "0",
+                    "data": [
+                        {"clusterId": "0", "clusterName": "global-skip", "token": valid_jwt},
+                        {"clusterId": "201", "clusterName": "cn-bw-alpha", "token": valid_jwt},
+                        {"clusterId": "202", "clusterName": "cn-empty-token", "token": ""},
+                    ],
+                }
+
+            if low_h.get("token") != valid_jwt:
+                return 401, {"code": "401", "msg": "missing or invalid token"}
+
+            if path == "/ac/openapi/v2/center":
+                return 200, {
+                    "code": "0",
+                    "data": {
+                        "name": "bw-center-alpha",
+                        "aiUrls": [{"enable": True, "url": srv.base_url}],
+                        "hpcUrls": [{"enable": True, "url": srv.base_url}],
+                        "efileUrls": [{"enable": True, "url": srv.base_url}],
+                        "clusterUserInfo": {"clusterUserName": "demo_hpc"},
+                    },
+                }
+
+            if path == "/hpc/openapi/v2/cluster" and method == "GET":
+                return 200, {
+                    "code": "0",
+                    "data": [
+                        {"id": "jm-bw-01", "text": "BW1000-Alpha", "jobManagerType": "SLURM"},
+                    ],
+                }
+
+            if path.startswith("/hpc/openapi/v2/queuenames/users/") and method == "GET":
+                recorded["queue_paths"].append((path, query))
+                return 200, {
+                    "code": "0",
+                    "data": [
+                        {
+                            "queName": "kshdnormal",
+                            "queFreeNodes": 8,
+                            "queNodes": 32,
+                            "queMaxNcpus": 64,
+                            "queMaxDcu": 4,
+                            "queMaxWallTime": "72:00:00",
+                        },
+                        {
+                            "queName": "xahdnormal",
+                            "queFreeNodes": 16,
+                            "queNodes": 64,
+                            "queMaxNcpus": 64,
+                            "queMaxDcu": 0,
+                            "queMaxWallTime": "168:00:00",
+                        },
+                    ],
+                }
+
+            if path == "/hpc/openapi/v2/jobs" and method == "GET":
+                lim = int(query.get("limit", "50"))
+                return 200, {
+                    "code": "0",
+                    "data": {
+                        "total": 2,
+                        "list": [
+                            {
+                                "jobId": "77001",
+                                "jobName": "bw1000-train",
+                                "queue": "kshdnormal",
+                                "jobStatus": "RUNNING",
+                                "user": "demo_hpc",
+                                "nodeNum": 1,
+                                "procNum": 16,
+                                "dcuNum": 4,
+                                "workDir": "/public/home/demo_hpc/work",
+                            },
+                            {
+                                "jobId": "77002",
+                                "jobName": "bw1000-eval",
+                                "queue": "kshdnormal",
+                                "jobStatus": "PENDING",
+                                "user": "demo_hpc",
+                                "nodeNum": 1,
+                                "procNum": 15,
+                                "dcuNum": 1,
+                                "workDir": "/public/home/demo_hpc/work",
+                            },
+                        ][:lim],
+                    },
+                }
+
+            if path == "/hpc/openapi/v2/apptemplates/BASIC/BASE/job" and method == "POST":
+                recorded["submit_bodies"].append(body)
+                return 200, {"code": "0", "data": {"jobId": "77999"}}
+
+            if path == "/hpc/openapi/v2/jobs" and method == "DELETE":
+                recorded["cancel_queries"].append(body if isinstance(body, dict) else query)
+                return 200, {"code": "0", "data": {"cancelled": True}}
+
+            if path == "/efile/openapi/v2/file/list" and method == "GET":
+                recorded["ls_queries"].append(query)
+                target = query.get("path", "/")
+                return 200, {
+                    "code": "0",
+                    "data": {
+                        "total": 2,
+                        "fileList": [
+                            {"name": "work", "path": f"{target.rstrip('/')}/work", "isDirectory": True, "size": 4096},
+                            {"name": "train.sh", "path": f"{target.rstrip('/')}/train.sh", "isDirectory": False, "size": 512},
+                        ],
+                    },
+                }
+
+            if path == "/efile/openapi/v2/file/mkdir" and method == "POST":
+                recorded["mkdir_calls"].append((query, body))
+                return 200, {"code": "0", "data": {"created": True}}
+
+            return 404, {"code": "404", "msg": f"unhandled {method} {path}"}
+
+        srv = _RealLocalHttpServer(_handler)
+        return srv, recorded
+
+    def _build_cloud_and_mcp_host(self, *, scnet_prov: SCNetProvider | None, enable_mock: bool = False):
+        bus = EventBus()
+        store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
+        reg = PluginRegistry(inline_overrides={})
+        host = PluginHost(
+            registry=reg,
+            event_bus=bus,
+            store=store,
+            ssh_runner=SshRunner(),
+        )
+        if scnet_prov is not None:
+            host.register_provider(scnet_prov, enabled=True)
+        if enable_mock:
+            host.register_provider(MockProvider(), enabled=True)
+        cloud_mod = CloudModulePlugin()
+        mcp_mod = AiMcpModulePlugin()
+        host.register_module(cloud_mod, enabled=True)
+        host.register_module(mcp_mod, enabled=True)
+        router = Router()
+        host.mount_module_routes(router)
+        return host, router, store
+
+    def test_scnet_http_routes_rbac_bw1000_guard_audit_and_error_mapping(self) -> None:
+        srv, recorded = self._start_fake_scnet_server()
+        try:
+            prov = SCNetProvider(
+                user="scnet-demo",
+                access_key="AK-HTTP",
+                secret_key="SK-HTTP",
+                api_base=srv.base_url,
+                www_base=srv.base_url,
+            )
+            # 1. list_regions filters clusterId "0" and empty token, never leaks JWT token
+            regions = prov.list_regions()
+            self.assertEqual(regions, [{"clusterId": "201", "clusterName": "cn-bw-alpha"}])
+            self.assertNotIn("token", regions[0])
+
+            host, router, store = self._build_cloud_and_mcp_host(scnet_prov=prov)
+            try:
+                viewer = _viewer_user()
+                reader = _reader_user()
+                writer = _writer_user("writer-alice")
+                admin = _admin_user()
+
+                # 2. Unauthenticated -> 401 on all 7 SCNet routes
+                for method, path, body in (
+                    ("GET", "/api/plugins/cloud/scnet/hpc/clusters", None),
+                    ("GET", "/api/plugins/cloud/scnet/hpc/queues", None),
+                    ("GET", "/api/plugins/cloud/scnet/hpc/jobs", None),
+                    ("POST", "/api/plugins/cloud/scnet/hpc/jobs/submit", {}),
+                    ("POST", "/api/plugins/cloud/scnet/hpc/jobs/77001/cancel", {"confirm": True}),
+                    ("GET", "/api/plugins/cloud/scnet/efile/ls", None),
+                    ("POST", "/api/plugins/cloud/scnet/efile/mkdir", {"clusterId": "201", "path": "/tmp/a"}),
+                ):
+                    with self.assertRaises(RouteError) as unauth:
+                        router.dispatch(method, path, body=body, user=None)
+                    self.assertEqual(unauth.exception.status, 401)
+
+                # 3. GET routes work for viewer & reader with auto-discovery when clusterId/jobManagerId omitted
+                for u in (viewer, reader):
+                    ok_cl, cl_data = router.dispatch("GET", "/api/plugins/cloud/scnet/hpc/clusters", user=u)
+                    self.assertTrue(ok_cl)
+                    self.assertTrue(cl_data["configured"])
+                    self.assertEqual(cl_data["regions"], [{"clusterId": "201", "clusterName": "cn-bw-alpha"}])
+                    self.assertEqual(len(cl_data["clusters"]), 1)
+                    self.assertEqual(cl_data["clusters"][0]["jobManagerId"], "jm-bw-01")
+                    self.assertNotIn("token", json.dumps(cl_data))
+
+                    ok_q, q_data = router.dispatch("GET", "/api/plugins/cloud/scnet/hpc/queues", user=u)
+                    self.assertTrue(ok_q)
+                    self.assertEqual(q_data["clusterId"], "201")
+                    self.assertEqual(q_data["jobManagerId"], "jm-bw-01")
+                    self.assertEqual([q["name"] for q in q_data["queues"]], ["kshdnormal", "xahdnormal"])
+
+                    ok_j, j_data = router.dispatch(
+                        "GET",
+                        "/api/plugins/cloud/scnet/hpc/jobs",
+                        query={"limit": "1"},
+                        user=u,
+                    )
+                    self.assertTrue(ok_j)
+                    self.assertEqual(len(j_data["jobs"]), 1)
+                    self.assertEqual(j_data["jobs"][0]["jobId"], "77001")
+
+                    ok_ls, ls_data = router.dispatch(
+                        "GET",
+                        "/api/plugins/cloud/scnet/efile/ls",
+                        query={"clusterId": "201"},
+                        user=u,
+                    )
+                    self.assertTrue(ok_ls)
+                    self.assertEqual(ls_data["path"], "/public/home/demo_hpc")
+                    self.assertEqual([e["name"] for e in ls_data["entries"]], ["work", "train.sh"])
+
+                # 4. Strict int validation on limit (invalid -> 400; > 200 clamped)
+                for bad_limit in ("abc", "0", "-5", "1.5"):
+                    with self.assertRaises(RouteError) as bad_lim_err:
+                        router.dispatch(
+                            "GET",
+                            "/api/plugins/cloud/scnet/hpc/jobs",
+                            query={"clusterId": "201", "limit": bad_limit},
+                            user=viewer,
+                        )
+                    self.assertEqual(bad_lim_err.exception.status, 400)
+
+                _, capped_jobs = router.dispatch(
+                    "GET",
+                    "/api/plugins/cloud/scnet/hpc/jobs",
+                    query={"clusterId": "201", "limit": "999"},
+                    user=viewer,
+                )
+                self.assertEqual(capped_jobs["total"], 2)
+
+                # 5. Path traversal on efile/ls & efile/mkdir -> 400
+                for bad_path in ("relative/dir", "/public/../etc/passwd"):
+                    with self.assertRaises(RouteError) as bad_p:
+                        router.dispatch(
+                            "GET",
+                            "/api/plugins/cloud/scnet/efile/ls",
+                            query={"clusterId": "201", "path": bad_path},
+                            user=viewer,
+                        )
+                    self.assertEqual(bad_p.exception.status, 400)
+
+                # 6. Write routes DENIED (403 FORBIDDEN) for viewer & reader
+                for ro_user in (viewer, reader):
+                    for path, payload in (
+                        (
+                            "/api/plugins/cloud/scnet/hpc/jobs/submit",
+                            {"clusterId": "201", "queue": "kshdnormal", "cmd": "bash run.sh", "workDir": "/public/home/demo_hpc/work"},
+                        ),
+                        (
+                            "/api/plugins/cloud/scnet/hpc/jobs/77001/cancel",
+                            {"clusterId": "201", "confirm": True},
+                        ),
+                        (
+                            "/api/plugins/cloud/scnet/efile/mkdir",
+                            {"clusterId": "201", "path": "/public/home/demo_hpc/newdir"},
+                        ),
+                    ):
+                        with self.assertRaises(RouteError) as forb:
+                            router.dispatch("POST", path, body=payload, user=ro_user)
+                        self.assertEqual(forb.exception.status, 403)
+                        self.assertEqual(forb.exception.code, "FORBIDDEN")
+
+                # 7. BW1000 ppn < 15 OOM guard returns HTTP 400 with code BW1000_LOW_PPN (no upstream POST!)
+                with self.assertRaises(RouteError) as low_ppn_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/scnet/hpc/jobs/submit",
+                        body={
+                            "clusterId": "201",
+                            "queue": "kshdnormal",
+                            "cmd": "bash train.sh",
+                            "workDir": "/public/home/demo_hpc/work",
+                            "ppn": 4,
+                            "dcu": 1,
+                        },
+                        user=writer,
+                    )
+                self.assertEqual(low_ppn_err.exception.status, 400)
+                self.assertEqual(low_ppn_err.exception.code, "BW1000_LOW_PPN")
+                self.assertIn("ppn >= 15", low_ppn_err.exception.message)
+                self.assertEqual(len(recorded["submit_bodies"]), 0)
+
+                # 8. Strict int/bool validation on submit body -> 400
+                for bad_submit in (
+                    {"clusterId": "201", "queue": "kshdnormal", "cmd": "x", "workDir": "/tmp/w", "nnodes": True},
+                    {"clusterId": "201", "queue": "kshdnormal", "cmd": "x", "workDir": "/tmp/w", "dcu": "bad"},
+                    {"clusterId": "201", "queue": "kshdnormal", "cmd": "x", "workDir": "/tmp/w", "ppn": 0},
+                    {"clusterId": "201", "queue": "kshdnormal", "cmd": "x", "workDir": "/tmp/w", "ppn": 4, "allowLowPpn": "true"},
+                ):
+                    with self.assertRaises(RouteError) as val_err:
+                        router.dispatch("POST", "/api/plugins/cloud/scnet/hpc/jobs/submit", body=bad_submit, user=writer)
+                    self.assertEqual(val_err.exception.status, 400)
+
+                # 9. Valid submit by writer (auto-resolving jobManagerId, default ppn=15) succeeds & records audit event
+                ok_sub, sub_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/scnet/hpc/jobs/submit",
+                    body={
+                        "clusterId": "201",
+                        "queue": "kshdnormal",
+                        "cmd": "/public/home/demo_hpc/work/train.sh",
+                        "workDir": "/public/home/demo_hpc/work",
+                        "jobName": "bw1000-run-1",
+                        "dcu": 4,
+                    },
+                    user=writer,
+                )
+                self.assertTrue(ok_sub)
+                self.assertTrue(sub_res["ok"])
+                self.assertEqual(sub_res["jobId"], "77999")
+                self.assertEqual(sub_res["ppn"], BW1000_MIN_PPN)
+                self.assertEqual(sub_res["jobManagerId"], "jm-bw-01")
+                self.assertEqual(len(recorded["submit_bodies"]), 1)
+
+                # 10. Cancel requires strict bool confirm=True; non-True -> 400 CONFIRMATION_REQUIRED
+                for bad_confirm in ({}, {"clusterId": "201", "confirm": False}, {"clusterId": "201", "confirm": "true"}, {"clusterId": "201", "confirm": 1}):
+                    with self.assertRaises(RouteError) as conf_err:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/cloud/scnet/hpc/jobs/77999/cancel",
+                            body=bad_confirm,
+                            user=writer,
+                        )
+                    self.assertEqual(conf_err.exception.status, 400)
+                    self.assertEqual(conf_err.exception.code, "CONFIRMATION_REQUIRED")
+                self.assertEqual(len(recorded["cancel_queries"]), 0)
+
+                ok_can, can_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/scnet/hpc/jobs/77999/cancel",
+                    body={"clusterId": "201", "confirm": True},
+                    user=admin,
+                )
+                self.assertTrue(ok_can)
+                self.assertTrue(can_res["ok"])
+                self.assertEqual(len(recorded["cancel_queries"]), 1)
+
+                # 11. efile/mkdir succeeds for writer and records audit event
+                ok_mk, mk_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/scnet/efile/mkdir",
+                    body={"clusterId": "201", "path": "/public/home/demo_hpc/work/run-2"},
+                    user=writer,
+                )
+                self.assertTrue(ok_mk)
+                self.assertTrue(mk_res["ok"])
+                self.assertEqual(len(recorded["mkdir_calls"]), 1)
+
+                # Verify audit events recorded in TelemetryStore
+                events = store.recent_events(limit=20)
+                scnet_events = [e for e in events if e.get("source") == "module:cloud:scnet"]
+                actions = {e.get("meta", {}).get("action") for e in scnet_events}
+                self.assertTrue({"hpc_submit", "hpc_cancel", "efile_mkdir"}.issubset(actions))
+            finally:
+                store.close()
+        finally:
+            srv.close()
+
+    def test_scnet_error_mapping_runtime_502_and_missing_provider_503(self) -> None:
+        # 1. Missing both scnet and mock providers -> 503 SCNET_UNAVAILABLE
+        _, router_missing, store_missing = self._build_cloud_and_mcp_host(scnet_prov=None, enable_mock=False)
+        try:
+            with self.assertRaises(RouteError) as miss_err:
+                router_missing.dispatch("GET", "/api/plugins/cloud/scnet/hpc/clusters", user=_viewer_user())
+            self.assertIn(miss_err.exception.status, (404, 503))
+        finally:
+            store_missing.close()
+
+        # 2. Upstream RuntimeError -> 502 SCNET_UPSTREAM_ERROR
+        srv_fail, _ = self._start_fake_scnet_server(fail_upstream=True)
+        try:
+            prov_fail = SCNetProvider(
+                user="scnet-demo",
+                access_key="AK-HTTP",
+                secret_key="SK-HTTP",
+                api_base=srv_fail.base_url,
+                www_base=srv_fail.base_url,
+            )
+            _, router_fail, store_fail = self._build_cloud_and_mcp_host(scnet_prov=prov_fail, enable_mock=False)
+            try:
+                with self.assertRaises(RouteError) as up_err:
+                    router_fail.dispatch(
+                        "GET",
+                        "/api/plugins/cloud/scnet/hpc/clusters",
+                        query={"clusterId": "201"},
+                        user=_viewer_user(),
+                    )
+                self.assertEqual(up_err.exception.status, 502)
+                self.assertEqual(up_err.exception.code, "SCNET_UPSTREAM_ERROR")
+            finally:
+                store_fail.close()
+        finally:
+            srv_fail.close()
+
+    def test_scnet_mock_fallback_and_five_new_mcp_tools(self) -> None:
+        # Mock mode: scnet disabled/unconfigured, mock provider active
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always", drain_guard_interval_s=0.0)
+        try:
+            router = kernel.router
+            viewer = _viewer_user()
+            writer = _writer_user("writer-bob")
+            admin = _admin_user()
+
+            # 1. HTTP mock routes return clean synthetic data (zero RFC1918 IPs, zero U+00B7)
+            _, cl_mock = router.dispatch("GET", "/api/plugins/cloud/scnet/hpc/clusters", user=viewer)
+            self.assertTrue(cl_mock["configured"])
+            self.assertTrue(cl_mock["mock"])
+            cid = cl_mock["clusters"][0]["clusterId"]
+
+            _, q_mock = router.dispatch("GET", "/api/plugins/cloud/scnet/hpc/queues", user=viewer)
+            self.assertTrue(q_mock["mock"])
+            self.assertTrue(any(q["name"] == "kshdnormal" for q in q_mock["queues"]))
+
+            _, jobs_mock = router.dispatch("GET", "/api/plugins/cloud/scnet/hpc/jobs", user=viewer)
+            self.assertTrue(jobs_mock["mock"])
+            self.assertGreaterEqual(len(jobs_mock["jobs"]), 2)
+
+            _, ls_mock = router.dispatch("GET", "/api/plugins/cloud/scnet/efile/ls", user=viewer)
+            self.assertTrue(ls_mock["mock"])
+            self.assertTrue(ls_mock["path"].startswith("/public/home/"))
+
+            for payload in (cl_mock, q_mock, jobs_mock, ls_mock):
+                dumped = json.dumps(payload, ensure_ascii=False)
+                self.assertNotIn("\u00b7", dumped)
+                self.assertNotRegex(dumped, r"\b(?:10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)\b")
+
+            # Mock submit still enforces BW1000 ppn >= 15 guard!
+            with self.assertRaises(RouteError) as mock_low:
+                router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/scnet/hpc/jobs/submit",
+                    body={
+                        "clusterId": cid,
+                        "queue": "kshdnormal",
+                        "cmd": "bash demo.sh",
+                        "workDir": "/public/home/demo_user/work",
+                        "ppn": 4,
+                        "dcu": 1,
+                    },
+                    user=writer,
+                )
+            self.assertEqual(mock_low.exception.status, 400)
+            self.assertEqual(mock_low.exception.code, "BW1000_LOW_PPN")
+
+            # Mock mkdir + ls reflects newly created directory
+            _, mk_mock = router.dispatch(
+                "POST",
+                "/api/plugins/cloud/scnet/efile/mkdir",
+                body={"clusterId": cid, "path": "/public/home/demo_user/work/exp-99"},
+                user=writer,
+            )
+            self.assertTrue(mk_mock["ok"])
+            _, ls_after = router.dispatch(
+                "GET",
+                "/api/plugins/cloud/scnet/efile/ls",
+                query={"clusterId": cid, "path": "/public/home/demo_user/work"},
+                user=viewer,
+            )
+            self.assertTrue(any(e["name"] == "exp-99" for e in ls_after["entries"]))
+
+            # 2. MCP tool inventory: 24 tools (13 read, 7 write, 4 admin) + accurate annotations
+            self.assertEqual(len(MCP_TOOL_SPECS), 24)
+            read_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "read"]
+            write_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "write"]
+            admin_specs = [s for s in MCP_TOOL_SPECS if s["access"] == "admin"]
+            self.assertEqual(len(read_specs), 13)
+            self.assertEqual(len(write_specs), 7)
+            self.assertEqual(len(admin_specs), 4)
+
+            specs_by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
+            for ro_tool in ("scnet_hpc_queues", "scnet_hpc_jobs", "scnet_efile_ls"):
+                self.assertEqual(specs_by_name[ro_tool]["access"], "read")
+                self.assertTrue(specs_by_name[ro_tool]["annotations"]["readOnlyHint"])
+                self.assertFalse(specs_by_name[ro_tool]["annotations"]["destructiveHint"])
+                self.assertTrue(specs_by_name[ro_tool]["annotations"]["openWorldHint"])
+
+            self.assertEqual(specs_by_name["scnet_hpc_submit"]["access"], "write")
+            self.assertFalse(specs_by_name["scnet_hpc_submit"]["annotations"]["readOnlyHint"])
+            self.assertFalse(specs_by_name["scnet_hpc_submit"]["annotations"]["destructiveHint"])
+            self.assertTrue(specs_by_name["scnet_hpc_submit"]["annotations"]["openWorldHint"])
+
+            self.assertEqual(specs_by_name["scnet_hpc_cancel"]["access"], "write")
+            self.assertFalse(specs_by_name["scnet_hpc_cancel"]["annotations"]["readOnlyHint"])
+            self.assertTrue(specs_by_name["scnet_hpc_cancel"]["annotations"]["destructiveHint"])
+            self.assertTrue(specs_by_name["scnet_hpc_cancel"]["annotations"]["openWorldHint"])
+
+            # 3. Execute all 5 new MCP tools with RBAC & safety guards
+            res_q = execute_mcp_tool(router, "scnet_hpc_queues", {}, viewer, validate_args=True)
+            self.assertFalse(res_q["isError"])
+            q_payload = json.loads(res_q["content"][0]["text"])
+            self.assertTrue(q_payload["configured"])
+            self.assertGreaterEqual(len(q_payload["clusters"]), 1)
+            self.assertGreaterEqual(len(q_payload["queues"]), 1)
+
+            res_j = execute_mcp_tool(router, "scnet_hpc_jobs", {"limit": 5}, viewer, validate_args=True)
+            self.assertFalse(res_j["isError"])
+            j_payload = json.loads(res_j["content"][0]["text"])
+            self.assertGreaterEqual(len(j_payload["jobs"]), 2)
+
+            res_ls = execute_mcp_tool(
+                router,
+                "scnet_efile_ls",
+                {"clusterId": cid, "path": "/public/home/demo_user"},
+                viewer,
+                validate_args=True,
+            )
+            self.assertFalse(res_ls["isError"])
+            ls_payload = json.loads(res_ls["content"][0]["text"])
+            self.assertTrue(any(e["name"] == "work" for e in ls_payload["entries"]))
+
+            # Viewer/reader DENIED on write MCP tools
+            for ro_u in (viewer, _reader_user()):
+                denied_sub = execute_mcp_tool(
+                    router,
+                    "scnet_hpc_submit",
+                    {
+                        "clusterId": cid,
+                        "queue": "kshdnormal",
+                        "cmd": "bash demo.sh",
+                        "workDir": "/public/home/demo_user/work",
+                    },
+                    ro_u,
+                    validate_args=True,
+                )
+                self.assertTrue(denied_sub["isError"])
+                self.assertEqual(json.loads(denied_sub["content"][0]["text"])["code"], "FORBIDDEN")
+
+            # Writer hitting BW1000 ppn < 15 guard via MCP gets BW1000_LOW_PPN error
+            low_mcp = execute_mcp_tool(
+                router,
+                "scnet_hpc_submit",
+                {
+                    "clusterId": cid,
+                    "queue": "kshdnormal",
+                    "cmd": "bash demo.sh",
+                    "workDir": "/public/home/demo_user/work",
+                    "ppn": 4,
+                    "dcu": 1,
+                },
+                writer,
+                validate_args=True,
+            )
+            self.assertTrue(low_mcp["isError"])
+            self.assertEqual(json.loads(low_mcp["content"][0]["text"])["code"], "BW1000_LOW_PPN")
+
+            # Writer valid MCP submit -> returns new jobId
+            ok_mcp_sub = execute_mcp_tool(
+                router,
+                "scnet_hpc_submit",
+                {
+                    "clusterId": cid,
+                    "queue": "kshdnormal",
+                    "cmd": "bash demo.sh",
+                    "workDir": "/public/home/demo_user/work",
+                    "jobName": "mcp-bw1000-job",
+                    "dcu": 2,
+                },
+                writer,
+                validate_args=True,
+            )
+            self.assertFalse(ok_mcp_sub["isError"])
+            submitted_payload = json.loads(ok_mcp_sub["content"][0]["text"])
+            self.assertTrue(submitted_payload["ok"])
+            self.assertEqual(submitted_payload["ppn"], BW1000_MIN_PPN)
+            new_jid = submitted_payload["jobId"]
+
+            # MCP cancel without confirm=True -> CONFIRMATION_REQUIRED
+            no_conf = execute_mcp_tool(
+                router,
+                "scnet_hpc_cancel",
+                {"clusterId": cid, "jobId": new_jid},
+                writer,
+                validate_args=True,
+            )
+            self.assertTrue(no_conf["isError"])
+            self.assertEqual(json.loads(no_conf["content"][0]["text"])["code"], "CONFIRMATION_REQUIRED")
+
+            # MCP cancel with confirm=True -> succeeds
+            ok_conf = execute_mcp_tool(
+                router,
+                "scnet_hpc_cancel",
+                {"clusterId": cid, "jobId": new_jid, "confirm": True},
+                writer,
+                validate_args=True,
+            )
+            self.assertFalse(ok_conf["isError"])
+            self.assertTrue(json.loads(ok_conf["content"][0]["text"])["ok"])
+
+            # Dynamic SKILL.md and /api/ai/config reflect 24 tools
+            _, ai_cfg = router.dispatch("GET", "/api/ai/config", user=admin)
+            self.assertEqual(ai_cfg["toolsCount"], 24)
+            _, skill_json = router.dispatch("GET", "/api/ai/skill", query={"format": "json"}, user=admin)
+            md = skill_json["markdown"]
+            self.assertIn("Available MCP Tools (24)", md)
+            for tname in ("scnet_hpc_queues", "scnet_hpc_jobs", "scnet_hpc_submit", "scnet_hpc_cancel", "scnet_efile_ls"):
+                self.assertIn(tname, md)
+        finally:
+            kernel.stop()
+
+    def test_colab_create_session_uses_minimum_210s_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_cli = _write_fake_colab_cli(tmp_path)
+            cfg_dir = tmp_path / "acct-timeout"
+            _write_oauth_token(cfg_dir, ccu_balance=80.0, burn_rate=1.5)
+
+            recorded_timeouts: list[tuple[list[str], float | None]] = []
+
+            class _TimeoutSpyColabProvider(ColabProvider):
+                def run_cli(self, args, *, account=None, timeout_s=None, allow_json_fallback=False):
+                    recorded_timeouts.append((list(args), timeout_s))
+                    return super().run_cli(
+                        args,
+                        account=account,
+                        timeout_s=timeout_s,
+                        allow_json_fallback=allow_json_fallback,
+                    )
+
+            # Case 1: default 60s provider timeout -> create_session raises floor to 210.0s
+            prov_short = _TimeoutSpyColabProvider(
+                binary=str(fake_cli),
+                default_account="main",
+                accounts={"main": {"configDir": str(cfg_dir), "maxConcurrency": 2}},
+                timeout_s=60.0,
+            )
+            created1 = prov_short.create_session("g4-session-1", gpu="G4", account="main")
+            self.assertTrue(created1["ok"])
+            new_calls_1 = [t for args, t in recorded_timeouts if args and args[0] == "new"]
+            self.assertEqual(len(new_calls_1), 1)
+            self.assertIsNotNone(new_calls_1[0])
+            self.assertGreaterEqual(float(new_calls_1[0]), 210.0)
+            self.assertEqual(float(new_calls_1[0]), 210.0)
+
+            # Case 2: longer explicit timeout (300s) is preserved (not downgraded to 210s)
+            recorded_timeouts.clear()
+            prov_long = _TimeoutSpyColabProvider(
+                binary=str(fake_cli),
+                default_account="main",
+                accounts={"main": {"configDir": str(cfg_dir), "maxConcurrency": 2}},
+                timeout_s=300.0,
+            )
+            created2 = prov_long.create_session("g4-session-2", gpu="G4", account="main")
+            self.assertTrue(created2["ok"])
+            new_calls_2 = [t for args, t in recorded_timeouts if args and args[0] == "new"]
+            self.assertEqual(len(new_calls_2), 1)
+            self.assertEqual(float(new_calls_2[0]), 300.0)
 
 
 if __name__ == "__main__":

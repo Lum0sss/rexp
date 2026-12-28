@@ -3,7 +3,7 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 19 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, and `zone_storage_*`) with strict
+- 24 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, `zone_storage_*`, and `scnet_*`) with strict
   viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
@@ -306,6 +306,103 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "scnet_hpc_queues",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "summary": "只读查询国家超算互联网 SCNet HPC/Slurm 区域集群与可用队列。",
+        "description": (
+            "Query read-only SCNet HPC/Slurm clusters and queues (freeNodes, totalNodes, maxCpus, maxDcu, maxWallTime). "
+            "Auto-discovers authorized regions and jobManagerId when omitted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clusterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet region clusterId (auto-discovered if omitted).",
+                },
+                "jobManagerId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet HPC jobManagerId (auto-resolved from first cluster if omitted).",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "scnet_hpc_jobs",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "summary": "只读查询国家超算互联网 SCNet HPC/Slurm 作业列表。",
+        "description": (
+            "List read-only SCNet HPC/Slurm jobs with state, queue, nodes, ppn, dcu, and workDir. "
+            "Defaults to the first authorized cluster when clusterId/jobManagerId are omitted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clusterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet region clusterId (defaults to first authorized cluster).",
+                },
+                "jobManagerId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet HPC jobManagerId (auto-resolved if omitted).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50,
+                    "description": "Maximum number of jobs to return (1-200).",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "scnet_efile_ls",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "summary": "只读浏览国家超算互联网 SCNet HPC 远端共享存储目录（efile）。",
+        "description": (
+            "List read-only entries in a remote SCNet HPC efile shared storage directory "
+            "(defaults to the region home directory when path is omitted)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clusterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "SCNet region clusterId.",
+                },
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Optional absolute POSIX path on SCNet efile storage.",
+                },
+            },
+            "required": ["clusterId"],
+            "additionalProperties": False,
+        },
+    },
     # ---- Write tools (non-viewer) ----
     {
         "name": "slurm_submit_job",
@@ -465,6 +562,141 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["borrow_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "scnet_hpc_submit",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "summary": "提交国家超算互联网 SCNet HPC/Slurm BW1000/DCU 作业（默认强制 ppn >= 15 防 OOM）。",
+        "description": (
+            "Submit an SCNet HPC/Slurm BW1000/DCU job via OpenAPI v2. "
+            "SAFETY GUARD: enforces ppn >= 15 by default for BW1000/DCU targets to prevent 4-core cgroup OOM "
+            "(pass allowLowPpn=true only to override explicitly)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clusterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "SCNet region clusterId.",
+                },
+                "queue": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Target SCNet HPC/Slurm queue name (e.g. 'kshdnormal').",
+                },
+                "cmd": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "Command or job script path to execute.",
+                },
+                "workDir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Absolute POSIX working directory on SCNet efile storage.",
+                },
+                "jobName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "default": "rexp-hpc-job",
+                    "description": "Optional HPC job name.",
+                },
+                "jobManagerId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet HPC jobManagerId (auto-resolved from clusterId if omitted).",
+                },
+                "nnodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 256,
+                    "default": 1,
+                    "description": "Number of compute nodes.",
+                },
+                "ppn": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 256,
+                    "description": "CPU cores per node (BW1000/DCU defaults to and enforces >= 15 unless allowLowPpn=true).",
+                },
+                "dcu": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 16,
+                    "default": 1,
+                    "description": "Number of DCU/GPU accelerators per node.",
+                },
+                "wallTime": {
+                    "type": "string",
+                    "minLength": 4,
+                    "maxLength": 32,
+                    "default": "02:00:00",
+                    "description": "Wall time limit (HH:MM:SS or D-HH:MM:SS).",
+                },
+                "acceleratorType": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional accelerator type hint (e.g. 'BW1000' or 'cpu').",
+                },
+                "allowLowPpn": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicitly override BW1000 ppn >= 15 OOM guard.",
+                },
+            },
+            "required": ["clusterId", "queue", "cmd", "workDir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "scnet_hpc_cancel",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+        "summary": "取消指定国家超算互联网 SCNet HPC/Slurm 作业（强制要求 confirm=true 二次确认）。",
+        "description": (
+            "Cancel an active SCNet HPC/Slurm job by jobId on clusterId. "
+            "SAFETY GUARD: MUST pass confirm=true after explicit user confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "clusterId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "SCNet region clusterId.",
+                },
+                "jobId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "SCNet HPC job ID to cancel.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Must be explicitly set to true after user confirmation.",
+                },
+                "jobManagerId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SCNet HPC jobManagerId (auto-resolved if omitted).",
+                },
+            },
+            "required": ["clusterId", "jobId"],
             "additionalProperties": False,
         },
     },
@@ -853,8 +1085,8 @@ def _render_dynamic_skill_markdown(
         "",
         "## Mandatory Safety Redlines",
         "",
-        "- **NO unconfirmed cancellation**: `slurm_cancel_job` and `preemption_cancel_borrow` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
-        "- **NO destructive cloud actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances` and `cloud_wallet` are read-only).",
+        "- **NO unconfirmed cancellation**: `slurm_cancel_job`, `preemption_cancel_borrow`, `scnet_hpc_cancel`, and `zone_storage_reset` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
+        "- **NO destructive cloud instance actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances`, `cloud_wallet`, `scnet_hpc_queues`, `scnet_hpc_jobs`, and `scnet_efile_ls` are read-only; `scnet_hpc_submit` enforces the BW1000 `ppn >= 15` cgroup OOM guard).",
         "- **Role boundaries**: Under `forward-auth`, `viewer` accounts may only invoke read-only tools; write tools require non-viewer roles; single-GPU Drain/Resume require `admin`.",
         "- **Zero secret / private-IP leakage**: Never write RFC1918 private IPs, SSH keys, or cloud API tokens into code, logs, or prompts.",
         "",
@@ -902,8 +1134,8 @@ def _render_dynamic_skill_markdown(
     lines.extend([
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
-        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`",
-        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required)",
+        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
+        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
         "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset`",
         "",
     ])
@@ -964,9 +1196,9 @@ def execute_mcp_tool(
 
     role = getattr(user, "role", "viewer")
     access = spec["access"]
-    if access == "write" and role == "viewer":
+    if access == "write" and role not in ("writer", "admin"):
         return _tool_result(
-            {"ok": False, "code": "FORBIDDEN", "error": f"Write access denied for viewer role on tool '{tool_name}'"},
+            {"ok": False, "code": "FORBIDDEN", "error": f"Write access denied for {role} role on tool '{tool_name}'"},
             is_error=True,
         )
     if access == "admin" and role != "admin":
@@ -1197,6 +1429,93 @@ def execute_mcp_tool(
                 )
             body = {"node": args_dict["node"]} if args_dict.get("node") else {}
             data = _dispatch_internal("POST", f"/api/preemption/borrow/{bid}/cancel", body=body)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "scnet_hpc_queues":
+            cl_query: dict[str, str] = {}
+            if args_dict.get("clusterId"):
+                cl_query["clusterId"] = str(args_dict["clusterId"]).strip()
+            clusters_res = _dispatch_internal(
+                "GET",
+                "/api/plugins/cloud/scnet/hpc/clusters",
+                query=cl_query or None,
+            )
+            if not clusters_res.get("configured"):
+                merged_unconf = dict(clusters_res)
+                merged_unconf.setdefault("queues", [])
+                return _tool_result(merged_unconf, is_error=False)
+            if not (clusters_res.get("clusters") or []) and not args_dict.get("jobManagerId"):
+                merged_empty = dict(clusters_res)
+                merged_empty.setdefault("queues", [])
+                return _tool_result(merged_empty, is_error=False)
+            q_params: dict[str, str] = {}
+            if args_dict.get("clusterId"):
+                q_params["clusterId"] = str(args_dict["clusterId"]).strip()
+            if args_dict.get("jobManagerId"):
+                q_params["jobManagerId"] = str(args_dict["jobManagerId"]).strip()
+            queues_res = _dispatch_internal(
+                "GET",
+                "/api/plugins/cloud/scnet/hpc/queues",
+                query=q_params or None,
+            )
+            merged = dict(queues_res)
+            merged.setdefault("regions", clusters_res.get("regions") or [])
+            merged.setdefault("clusters", clusters_res.get("clusters") or [])
+            return _tool_result(merged, is_error=False)
+
+        if tool_name == "scnet_hpc_jobs":
+            q_params = {}
+            if args_dict.get("clusterId"):
+                q_params["clusterId"] = str(args_dict["clusterId"]).strip()
+            if args_dict.get("jobManagerId"):
+                q_params["jobManagerId"] = str(args_dict["jobManagerId"]).strip()
+            if args_dict.get("limit") is not None:
+                q_params["limit"] = str(int(args_dict["limit"]))
+            data = _dispatch_internal(
+                "GET",
+                "/api/plugins/cloud/scnet/hpc/jobs",
+                query=q_params or None,
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "scnet_hpc_submit":
+            data = _dispatch_internal("POST", "/api/plugins/cloud/scnet/hpc/jobs/submit", body=args_dict)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "scnet_hpc_cancel":
+            if args_dict.get("confirm") is not True:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": "Refusing to cancel SCNet HPC job without explicit confirm=true",
+                    },
+                    is_error=True,
+                )
+            jid = str(args_dict["jobId"]).strip()
+            if not jid or "/" in jid or ".." in jid:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PARAMETER", "error": f"Invalid jobId: {jid!r}"},
+                    is_error=True,
+                )
+            cancel_body: dict[str, Any] = {
+                "clusterId": args_dict["clusterId"],
+                "confirm": True,
+            }
+            if args_dict.get("jobManagerId"):
+                cancel_body["jobManagerId"] = args_dict["jobManagerId"]
+            data = _dispatch_internal(
+                "POST",
+                f"/api/plugins/cloud/scnet/hpc/jobs/{quote(jid, safe='')}/cancel",
+                body=cancel_body,
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "scnet_efile_ls":
+            q_params = {"clusterId": str(args_dict["clusterId"]).strip()}
+            if args_dict.get("path"):
+                q_params["path"] = str(args_dict["path"]).strip()
+            data = _dispatch_internal("GET", "/api/plugins/cloud/scnet/efile/ls", query=q_params)
             return _tool_result(data, is_error=False)
 
         return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)

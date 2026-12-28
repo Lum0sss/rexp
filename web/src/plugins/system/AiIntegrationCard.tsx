@@ -68,7 +68,7 @@ const TIERS: TierMeta[] = [
   {
     key: "write",
     label: "写入需确认",
-    rule: "非查看者，取消作业须二次确认",
+    rule: "writer / 管理员，取消作业须二次确认",
     icon: PenLine,
     fill: "bg-warn/60",
     iconTone: "text-warn",
@@ -83,18 +83,19 @@ function tierOf(t: AiToolInfo): AiToolAccess {
   return t.access === "write" || t.access === "admin" ? t.access : "read";
 }
 
-/** Mirrors the hub: write = any non-viewer role, admin = admin only. Unknown user = no dimming. */
+/** Mirrors the hub: write = `writer` or `admin`, admin = admin only. Unknown user = no dimming. */
 function tierAllowed(tier: AiToolAccess, role: string | undefined): boolean | null {
   if (!role) return null;
   if (tier === "read") return true;
-  if (tier === "write") return role !== "viewer";
+  if (tier === "write") return role === "writer" || role === "admin";
   return role === "admin";
 }
 
 function roleText(role: string | undefined): string {
   if (role === "admin") return "你的角色：管理员，三层工具均可调用";
   if (role === "viewer") return "你的角色：查看者，仅只读工具可用";
-  if (role) return `你的角色：${role}，只读与写入工具可用`;
+  if (role === "writer") return "你的角色：writer，只读与写入工具可用";
+  if (role) return `你的角色：${role}，仅只读工具可用`;
   return "按 Hub 认证角色逐次校验";
 }
 
@@ -155,7 +156,8 @@ type LoadState =
 
 /**
  * "AI CLI 集成": where AI clients connect (the MCP endpoint, copy-ready), what they may do (every
- * tool the hub reports — 19 today: 10 read (incl. `zone_storage_info`) / 5 write / 4 admin (incl.
+ * tool the hub reports — 24 today: 13 read (incl. `zone_storage_info` and the SCNet `scnet_hpc_queues` /
+ * `scnet_hpc_jobs` / `scnet_efile_ls`) / 7 write (incl. `scnet_hpc_submit` / `scnet_hpc_cancel`) / 4 admin (incl.
  * `zone_storage_update` / `zone_storage_reset`) — as one cell each, grouped into the hub's three permission tiers, plus the actions that
  * are deliberately out of reach), and how to wire up each client (one snippet per client, copy
  * button always visible). The live SKILL.md is a collapsed preview — fetched only when opened.

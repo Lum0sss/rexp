@@ -38,6 +38,11 @@
 // 保存 → PUT, 撤销 → DELETE or PUT of the previous override, multi-level ?zone=&subpath= browsing with
 // the HuggingFace cache view, filter, breadcrumbs, empty folder and symlink, 恢复默认 → DELETE) and
 // leaves the Zone config as it found it. Nav order: 监控, 作业, 存储, 云端, 节点.
+// Also covers the SCNet BW1000 HPC / Slurm panel of the cloud page at 1440 and 390 against the
+// hub's mock SCNet region (`/api/plugins/cloud/scnet/*`): cluster picker, queue capacity bars,
+// jobs with a confirm-gated 取消 (dismiss sends nothing; the desktop round trip submits a job and
+// cancels it with `confirm: true`), the efile browser and the submit dialog's BW1000 ppn >= 15
+// guard, plus element review shots. The AI card asserts 24 MCP tools (13 read / 7 write / 4 admin).
 // Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
@@ -136,7 +141,15 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 10 && cells.write === 5 && cells.admin === 4, `${tag}: 19 tools as 10 read / 5 write / 4 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 13 && cells.write === 7 && cells.admin === 4, `${tag}: 24 tools as 13 read / 7 write / 4 admin cells (${JSON.stringify(cells)})`);
+  const laneTools = async (tier) => (await page.locator(`[data-testid="ai-tool-tiers"] [data-tier-lane="${tier}"] button`).allInnerTexts()).map((t) => t.trim());
+  const readTools = await laneTools("read");
+  const writeTools = await laneTools("write");
+  check(
+    ["scnet_hpc_queues", "scnet_hpc_jobs", "scnet_efile_ls"].every((n) => readTools.includes(n)) &&
+      ["scnet_hpc_submit", "scnet_hpc_cancel"].every((n) => writeTools.includes(n)),
+    `${tag}: SCNet HPC tools sit in the read / write tiers (read: ${readTools.filter((n) => n.startsWith("scnet_")).join(", ")}; write: ${writeTools.filter((n) => n.startsWith("scnet_")).join(", ")})`
+  );
   const adminLane = page.locator('[data-testid="ai-tool-tiers"] [data-tier-lane="admin"]');
   const adminTools = (await adminLane.locator("button").allInnerTexts()).map((t) => t.trim());
   check(
@@ -279,6 +292,206 @@ async function checkColab(page, tag, viewport) {
   await insideViewport(page, '[data-testid="colab-refresh"]', viewport, `${tag} Colab refresh button`);
   await insideViewport(page, '[data-testid="colab-checklist"]', viewport, `${tag} Colab checklist`);
   await noMiddleDot(page, `${tag} Colab`);
+}
+
+const SCNET_HPC = "/api/plugins/cloud/scnet/hpc/jobs";
+
+/**
+ * SCNet BW1000 HPC / Slurm panel under the hub's --mock (the mock provider serves the synthetic
+ * `mock-bw1000` region): the cluster picker, the 3 mock queues with free / total node bars and the
+ * ≥15 核 tag on the BW1000 queues, the seeded running + queued jobs with 取消 (opening and
+ * dismissing the confirm dialog sends nothing), the efile browser (home listing with folders first,
+ * folder navigation, breadcrumbs, writer controls) and the submit dialog defaults (1 node, ppn 15,
+ * dcu 1, 02:00:00) with the BW1000 ppn guard reacting to ppn 4. With `roundTrip` it also submits a
+ * job and cancels it through the confirm dialog, asserting `confirm: true` on the wire. Fits
+ * `viewport`, zero U+00B7.
+ */
+async function checkScnetHpc(page, tag, viewport, { roundTrip = false, shots = "" } = {}) {
+  const sel = '[data-testid="scnet-hpc-panel"]';
+  const settled = await seen(page, `${sel}:not([data-state="loading"])`, 15_000);
+  check(settled, `${tag}: SCNet HPC panel rendered on the cloud page`);
+  if (!settled) return false;
+  const panel = page.locator(sel);
+  await panel.scrollIntoViewIfNeeded();
+  const state = await panel.getAttribute("data-state");
+  const mock = await panel.getAttribute("data-mock");
+  check(state === "ready" && mock === "true", `${tag}: SCNet HPC reads the mock BW1000 region (data-state=${state}, data-mock=${mock})`);
+  if (state !== "ready") return false;
+  check((await panel.getByText("模拟数据", { exact: true }).count()) === 1, `${tag}: SCNet HPC marks the mock data`);
+  check((await panel.locator('[data-tone="crit"]').count()) === 0, `${tag}: SCNet HPC mock carries no crit tone`);
+
+  const clusterOpts = (await panel.locator('[data-testid="scnet-hpc-cluster"] option').allInnerTexts()).map((t) => t.trim());
+  check(clusterOpts.length >= 1 && clusterOpts[0].includes("Mock"), `${tag}: SCNet cluster picker lists the mock cluster (${clusterOpts.join(" | ")})`);
+
+  // Queues: free / total nodes, per-node limits, walltime; the BW1000 ppn rule tagged where it applies.
+  check(await seen(page, `${sel} [data-testid="scnet-hpc-queue"]`, 10_000), `${tag}: SCNet queues listed`);
+  const queues = await panel.locator('[data-testid="scnet-hpc-queue"]').evaluateAll((els) =>
+    els.map((el) => ({ name: el.dataset.queue, load: el.dataset.load, text: (el.textContent || "").replace(/\s+/g, " ") }))
+  );
+  const normal = queues.find((q) => q.name === "kshdnormal");
+  const cpuOnly = queues.find((q) => q.name === "xahdnormal");
+  check(
+    queues.length === 3 &&
+      Boolean(normal) &&
+      /14\s*\/\s*64/.test(normal.text) &&
+      normal.text.includes("72:00:00") &&
+      normal.text.includes("≥15 核") &&
+      Boolean(cpuOnly) &&
+      !cpuOnly.text.includes("≥15 核") &&
+      queues.every((q) => q.load && q.load !== "unknown"),
+    `${tag}: SCNet queues show free / total nodes, walltime and the BW1000 tag (${queues.map((q) => `${q.name}:${q.load}`).join(", ")})`
+  );
+
+  // Jobs: the seeded running + queued jobs; 取消 only on active rows.
+  const jobs = await panel.locator('[data-testid="scnet-hpc-job"]').evaluateAll((els) =>
+    els.map((el) => ({ id: el.dataset.jobId, phase: el.dataset.phase, cancel: el.querySelectorAll('[data-testid="scnet-hpc-cancel"]').length }))
+  );
+  const active = (p) => p === "running" || p === "pending";
+  check(
+    jobs.some((j) => j.id === "900101" && j.phase === "running") &&
+      jobs.some((j) => j.id === "900102" && j.phase === "pending") &&
+      jobs.every((j) => j.cancel === (active(j.phase) ? 1 : 0)),
+    `${tag}: SCNet jobs listed with 取消 on active rows only (${jobs.map((j) => `${j.id}:${j.phase}${j.cancel ? "+取消" : ""}`).join(", ")})`
+  );
+
+  // 取消 asks first: dismissing the confirm dialog must send nothing.
+  let cancelPosts = 0;
+  const onCancelReq = (r) => {
+    if (r.method() === "POST" && r.url().includes(`${SCNET_HPC}/`) && r.url().endsWith("/cancel")) cancelPosts += 1;
+  };
+  page.on("request", onCancelReq);
+  await panel.locator('[data-testid="scnet-hpc-job"][data-job-id="900102"] [data-testid="scnet-hpc-cancel"]').click();
+  const confirm = page.locator('[data-testid="confirm-dialog"]');
+  const asked = await confirm.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+  check(asked && (await confirm.innerText()).includes("900102"), `${tag}: SCNet 取消 opens a confirm dialog naming the job`);
+  if (asked) {
+    await confirm.getByRole("button", { name: "保留" }).click();
+    await confirm.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+  }
+  await page.waitForTimeout(300);
+  page.off("request", onCancelReq);
+  check(cancelPosts === 0, `${tag}: dismissing the SCNet confirm dialog sends no cancel request (${cancelPosts})`);
+  await scrollUnlocked(page, `${tag} SCNet confirm dialog closed`);
+
+  // efile: home listing (folders first) → open a sub-folder → breadcrumbs.
+  const toggle = panel.locator('[data-testid="scnet-efile-toggle"]');
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  check(await seen(page, `${sel} [data-testid="scnet-efile-entry"]`, 10_000), `${tag}: efile lists the home folder`);
+  const efile = panel.locator('[data-testid="scnet-efile"]');
+  const efileEntries = () =>
+    efile.locator('[data-testid="scnet-efile-entry"]').evaluateAll((els) => els.map((el) => `${el.dataset.dir === "true" ? "d" : "f"}:${el.dataset.name}`));
+  const home = (await efile.getAttribute("data-path")) || "";
+  const names = await efileEntries();
+  const firstFile = names.findIndex((n) => n.startsWith("f:"));
+  check(
+    home.startsWith("/public/home/") &&
+      names.includes("d:work") &&
+      names.includes("d:datasets") &&
+      firstFile > 0 &&
+      names.slice(firstFile).every((n) => n.startsWith("f:")),
+    `${tag}: efile home lists folders first (${home}: ${names.join(", ")})`
+  );
+  check(
+    (await efile.locator('[data-testid="scnet-efile-mkdir"]').count()) === 1 && (await efile.locator('[data-testid="scnet-efile-submit-here"]').count()) === 1,
+    `${tag}: efile offers 新建文件夹 / 在此目录提交作业 to a writer`
+  );
+  await efile.locator('[data-testid="scnet-efile-entry"][data-name="work"] button').click();
+  const inWork = await page
+    .waitForFunction((s) => ((document.querySelector(s) || {}).getAttribute?.("data-path") || "").endsWith("/work"), `${sel} [data-testid="scnet-efile"]`, { timeout: 10_000 })
+    .then(() => true, () => false);
+  const workNames = inWork ? await efileEntries() : [];
+  const crumbs = (await efile.locator('[data-testid="scnet-efile-path"]').innerText()).replace(/\s+/g, "");
+  check(inWork && workNames.length >= 2 && workNames.every((n) => n.startsWith("d:")) && crumbs.endsWith("work"), `${tag}: efile opens a sub-folder with breadcrumbs (${crumbs}: ${workNames.join(", ")})`);
+
+  // Submit dialog: defaults, workDir from the efile folder, the BW1000 ppn guard.
+  await panel.locator('[data-testid="scnet-hpc-submit"]').click();
+  const sd = page.locator('[data-testid="scnet-hpc-submit-dialog"]');
+  const opened = await sd.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+  check(opened, `${tag}: 提交 BW1000 作业 opens the submit dialog`);
+  if (opened) {
+    await page.waitForTimeout(350);
+    const val = (id) => sd.locator(`[data-testid="scnet-hpc-field-${id}"]`).inputValue();
+    const d = {
+      queue: await val("queue"),
+      nnodes: await val("nnodes"),
+      ppn: await val("ppn"),
+      dcu: await val("dcu"),
+      wallTime: await val("walltime"),
+      workDir: await val("workdir"),
+    };
+    check(
+      d.queue === "kshdnormal" && d.nnodes === "1" && d.ppn === "15" && d.dcu === "1" && d.wallTime === "02:00:00" && d.workDir === `${home}/work`,
+      `${tag}: submit defaults to 1 node / ppn 15 / dcu 1 / 02:00:00 in the open efile folder (${JSON.stringify(d)})`
+    );
+    const guard = sd.locator('[data-testid="scnet-hpc-guard"]');
+    check(
+      (await guard.getAttribute("data-target")) === "true" && (await guard.getAttribute("data-low")) === "false" && (await guard.innerText()).includes("15 核"),
+      `${tag}: the BW1000 guard states the 15-core rule`
+    );
+    const ppn = sd.locator('[data-testid="scnet-hpc-field-ppn"]');
+    await ppn.fill("4");
+    check(
+      (await guard.getAttribute("data-low")) === "true" && (await sd.locator('[data-testid="scnet-hpc-allow-low"]').count()) === 1 && (await guard.innerText()).includes("BW1000_LOW_PPN"),
+      `${tag}: ppn 4 trips the BW1000 guard with an explicit override`
+    );
+    if (shots) {
+      await overlayFits(page, '[data-testid="scnet-hpc-submit-dialog"]', `${tag} SCNet submit dialog`);
+      await insideViewport(page, '[data-testid="scnet-hpc-submit-dialog"]', viewport, `${tag} SCNet submit dialog`);
+      await noMiddleDot(page, `${tag} SCNet submit dialog`);
+      await elementShot(page, '[data-testid="scnet-hpc-submit-dialog"]', `${shots}-scnet-hpc-submit${viewport < 1024 ? `-${viewport}` : ""}.png`);
+    }
+    await ppn.fill("15");
+    check((await guard.getAttribute("data-low")) === "false", `${tag}: ppn 15 clears the BW1000 guard`);
+
+    if (roundTrip) {
+      await sd.locator('[data-testid="scnet-hpc-field-name"]').fill("ui-smoke-hpc");
+      await sd.locator('[data-testid="scnet-hpc-field-cmd"]').fill("bash run_bw1000.sh");
+      const subReq = page.waitForRequest((r) => r.method() === "POST" && r.url().includes(`${SCNET_HPC}/submit`), { timeout: 10_000 });
+      const subRes = page.waitForResponse((r) => r.url().includes(`${SCNET_HPC}/submit`), { timeout: 10_000 });
+      await sd.locator('[data-testid="scnet-hpc-submit-confirm"]').click();
+      const body = await subReq.then((r) => r.postDataJSON(), () => null);
+      const res = await subRes.catch(() => null);
+      const json = res ? await res.json().catch(() => ({})) : {};
+      check(
+        Boolean(res) && res.status() === 200 && Boolean(body) && body.ppn === 15 && body.dcu === 1 && body.nnodes === 1 && body.wallTime === "02:00:00" && !("allowLowPpn" in body),
+        `${tag}: submit POSTs ppn 15 / dcu 1 / 1 node / 02:00:00 without an override (HTTP ${res ? res.status() : "none"})`
+      );
+      await sd.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+      const newId = String(json.jobId || "");
+      const row = `${sel} [data-testid="scnet-hpc-job"][data-job-id="${newId}"]`;
+      check(Boolean(newId) && (await seen(page, `${row}[data-phase="pending"]`, 10_000)), `${tag}: the submitted job ${newId} appears as 排队中`);
+      if (newId) {
+        await closeToasts(page);
+        await page.locator(`${row} [data-testid="scnet-hpc-cancel"]`).click();
+        check(await confirm.waitFor({ timeout: 5_000 }).then(() => true, () => false), `${tag}: cancelling ${newId} asks first`);
+        const cReq = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith(`${SCNET_HPC}/${newId}/cancel`), { timeout: 10_000 });
+        const cRes = page.waitForResponse((r) => r.url().endsWith(`${SCNET_HPC}/${newId}/cancel`), { timeout: 10_000 });
+        await page.waitForTimeout(300);
+        await confirm.getByRole("button", { name: "取消作业" }).click();
+        const cBody = await cReq.then((r) => r.postDataJSON(), () => null);
+        const cStatus = await cRes.then((r) => r.status(), () => 0);
+        check(cStatus === 200 && Boolean(cBody) && cBody.confirm === true && Boolean(cBody.clusterId), `${tag}: cancel POSTs confirm: true (HTTP ${cStatus}, ${JSON.stringify(cBody)})`);
+        check(await seen(page, `${row}[data-phase="cancelled"]`, 10_000), `${tag}: the cancelled job shows 已取消 without a 取消 button`);
+        await closeToasts(page);
+      }
+    } else {
+      await page.keyboard.press("Escape");
+      await sd.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => {});
+    }
+    await scrollUnlocked(page, `${tag} SCNet submit dialog closed`);
+  }
+
+  await noInnerOverflow(
+    page,
+    `${sel}, ${sel} [data-testid="scnet-hpc-queue"], ${sel} [data-testid="scnet-hpc-job"], ${sel} [data-testid="scnet-efile-path"], ${sel} [data-testid="scnet-efile"] > div`,
+    `${tag} SCNet HPC panel`
+  );
+  await insideViewport(page, sel, viewport, `${tag} SCNet HPC panel`);
+  await insideViewport(page, '[data-testid="scnet-hpc-submit"]', viewport, `${tag} SCNet submit button`);
+  await insideViewport(page, '[data-testid="scnet-hpc-refresh"]', viewport, `${tag} SCNet refresh button`);
+  await insideViewport(page, '[data-testid="scnet-hpc-cluster"]', viewport, `${tag} SCNet cluster picker`);
+  await noMiddleDot(page, `${tag} SCNet HPC`);
+  return true;
 }
 
 /** Full-page shots: start from the top so the sticky header is not captured mid-page. */
@@ -1645,6 +1858,10 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check(burnText.includes("¥2.38") && !/NaN/.test(burnText), `burn line sums the billing instances per currency (${burnText})`);
   check((await page.locator('[data-testid="provider-card"]').getByText(/账单/).count()) === 0, "provider cards make no bill-viewer claim");
   check((await page.locator('[data-testid="provider-issue"]').count()) === 0, "mock providers report no list / region / wallet errors");
+  if (await checkScnetHpc(page, "desktop", 1440, { roundTrip: true, shots: "desktop" })) {
+    await page.mouse.move(5, 5);
+    await elementShot(page, '[data-testid="scnet-hpc-panel"]', "desktop-scnet-hpc.png");
+  }
   await checkColab(page, "desktop", 1440);
   await page.mouse.move(5, 5);
   await elementShot(page, '[data-testid="colab-panel"]', "desktop-colab.png");
@@ -1668,7 +1885,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (19)"), "live SKILL.md preview rendered");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (24)"), "live SKILL.md preview rendered (24 MCP tools)");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   await checkApiKeys(page, "desktop", 1440);
@@ -1887,6 +2104,9 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await noHorizontalOverflow(m, "mobile cloud");
   await noInnerOverflow(m, '[data-testid="cloud-burn"]', "mobile cloud burn line");
   await noInnerOverflow(m, '[data-testid="cloud-instance"]', "mobile cloud instance rows");
+  if (await checkScnetHpc(m, "mobile", 390, { shots: "mobile" })) {
+    await elementShot(m, '[data-testid="scnet-hpc-panel"]', "mobile-scnet-hpc-390.png");
+  }
   await checkColab(m, "mobile", 390);
   await elementShot(m, '[data-testid="colab-panel"]', "mobile-colab-390.png");
   await zeroIdleGpu(m, "mobile cloud");

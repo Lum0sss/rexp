@@ -61,6 +61,17 @@ import {
   normalizeColabStatus,
   normalizeLiveSession,
 } from "../plugins/cloud/colab-model";
+import {
+  normalizeEfileListing,
+  normalizeHpcClusters,
+  normalizeHpcJobs,
+  normalizeHpcQueues,
+  type EfileListing,
+  type HpcClustersResponse,
+  type HpcJobsResponse,
+  type HpcQueuesResponse,
+  type HpcSubmitPayload,
+} from "../plugins/cloud/scnet-hpc-model";
 import { emptyZoneStorage, normalizeZoneStorage } from "./zone-storage-model";
 
 // `?.`: Vite defines `import.meta.env`; plain Node (web/test unit tests) does not.
@@ -254,6 +265,15 @@ export const api = {
   stopColabSession,
   submitColabJob,
   cancelColabJob,
+
+  // ── SCNet BW1000 HPC / Slurm + efile (`/api/plugins/cloud/scnet/*`, see the named exports below) ──
+  getScnetHpcClusters: fetchScnetHpcClusters,
+  getScnetHpcQueues: fetchScnetHpcQueues,
+  getScnetHpcJobs: fetchScnetHpcJobs,
+  submitScnetHpcJob,
+  cancelScnetHpcJob,
+  getScnetEfileList: fetchScnetEfileList,
+  scnetEfileMkdir,
 
   // ── AI integration (Streamable HTTP MCP at /mcp) ──────────────────────────
   /** MCP endpoint, tool permission tiers and ready-to-paste client snippets for this Hub's origin. */
@@ -484,6 +504,100 @@ export async function cancelColabJob(jobId: string, opts: { stopSession?: boolea
   );
   assertOk(raw, "取消 Colab 任务失败");
   return { alreadyTerminal: raw.alreadyTerminal === true, job: normalizeColabJob(raw.job) };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCNet BW1000 HPC / Slurm + efile shared storage (`/api/plugins/cloud/scnet/*`,
+// rexp/hub/plugins/modules/cloud.py). Reads need any signed-in user; submit / cancel / mkdir need
+// `writer` or `admin` (403 `FORBIDDEN`). Cancel always sends `confirm: true` (400
+// `CONFIRMATION_REQUIRED` otherwise); submit enforces the BW1000 `ppn >= 15` guard (400
+// `BW1000_LOW_PPN`). Unconfigured SCNet answers 200 `configured: false`; the Hub's --mock serves
+// synthetic data with `mock: true`. Every answer goes through plugins/cloud/scnet-hpc-model.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const SCNET = "/api/plugins/cloud/scnet";
+
+function scnetQs(params: Record<string, string | number | null | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+  const s = qs.toString();
+  return s ? `?${s}` : "";
+}
+
+/** Which HPC cluster a call targets; an empty `jobManagerId` lets the Hub resolve the first one. */
+export interface ScnetHpcTarget {
+  clusterId: string;
+  jobManagerId?: string;
+}
+
+/**
+ * `GET /hpc/clusters` — authorised regions and their HPC job managers. Resolves `null` on a Hub
+ * without these routes (older Hub / cloud module off: 404 / 405 / 501) so the panel stays hidden.
+ */
+export async function fetchScnetHpcClusters(): Promise<HpcClustersResponse | null> {
+  try {
+    return normalizeHpcClusters(await apiJson<unknown>(`${SCNET}/hpc/clusters`));
+  } catch (err) {
+    if (err instanceof ApiError && PREEMPTION_ABSENT.has(err.status)) return null;
+    throw err;
+  }
+}
+
+/** `GET /hpc/queues?clusterId=&jobManagerId=` — free / total nodes, per-node CPU / DCU, max walltime. */
+export async function fetchScnetHpcQueues(target: ScnetHpcTarget): Promise<HpcQueuesResponse> {
+  return normalizeHpcQueues(await apiJson<unknown>(`${SCNET}/hpc/queues${scnetQs({ ...target })}`));
+}
+
+/** `GET /hpc/jobs?clusterId=&jobManagerId=&limit=` (limit 1..200). */
+export async function fetchScnetHpcJobs(target: ScnetHpcTarget & { limit?: number }): Promise<HpcJobsResponse> {
+  const limit = Math.max(1, Math.min(200, Math.round(Number.isFinite(target.limit) ? (target.limit as number) : 50)));
+  return normalizeHpcJobs(await apiJson<unknown>(`${SCNET}/hpc/jobs${scnetQs({ ...target, limit })}`));
+}
+
+/** `POST /hpc/jobs/submit` (writer+) — the Hub answers the new job id and the effective ppn / dcu. */
+export async function submitScnetHpcJob(
+  payload: HpcSubmitPayload
+): Promise<{ jobId: string; jobName: string; queue: string; ppn: number | null; ppnGuardOverridden: boolean }> {
+  const raw = await apiJson<{ ok?: boolean; message?: unknown; jobId?: unknown; jobName?: unknown; queue?: unknown; ppn?: unknown; ppnGuardOverridden?: unknown }>(
+    `${SCNET}/hpc/jobs/submit`,
+    post(payload)
+  );
+  assertOk(raw, "提交 SCNet HPC 作业失败");
+  const text = (v: unknown, d: string) => (typeof v === "string" && v ? v : typeof v === "number" ? String(v) : d);
+  return {
+    jobId: text(raw.jobId, ""),
+    jobName: text(raw.jobName, payload.jobName),
+    queue: text(raw.queue, payload.queue),
+    ppn: typeof raw.ppn === "number" ? raw.ppn : null,
+    ppnGuardOverridden: raw.ppnGuardOverridden === true,
+  };
+}
+
+/** `POST /hpc/jobs/{id}/cancel` (writer+) — always with the explicit `confirm: true`. */
+export async function cancelScnetHpcJob(jobId: string, target: ScnetHpcTarget): Promise<{ jobId: string }> {
+  const raw = await apiJson<{ ok?: boolean; message?: unknown; jobId?: unknown }>(
+    `${SCNET}/hpc/jobs/${enc(jobId)}/cancel`,
+    post({ confirm: true, clusterId: target.clusterId, ...(target.jobManagerId ? { jobManagerId: target.jobManagerId } : {}) })
+  );
+  assertOk(raw, "取消 SCNet HPC 作业失败");
+  return { jobId: typeof raw.jobId === "string" && raw.jobId ? raw.jobId : jobId };
+}
+
+/** `GET /efile/ls?clusterId=&path=` — omit `path` for the account's home directory. */
+export async function fetchScnetEfileList(opts: { clusterId: string; path?: string | null; limit?: number }): Promise<EfileListing> {
+  return normalizeEfileListing(
+    await apiJson<unknown>(`${SCNET}/efile/ls${scnetQs({ clusterId: opts.clusterId, path: opts.path ?? null, limit: opts.limit ?? 200 })}`)
+  );
+}
+
+/** `POST /efile/mkdir` (writer+) — absolute path, parents created by default. */
+export async function scnetEfileMkdir(opts: { clusterId: string; path: string; createParents?: boolean }): Promise<{ path: string }> {
+  const raw = await apiJson<{ ok?: boolean; message?: unknown; path?: unknown }>(
+    `${SCNET}/efile/mkdir`,
+    post({ clusterId: opts.clusterId, path: opts.path, createParents: opts.createParents !== false })
+  );
+  assertOk(raw, "新建 efile 文件夹失败");
+  return { path: typeof raw.path === "string" && raw.path ? raw.path : opts.path };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -14,8 +14,20 @@ import time
 from typing import Any
 
 from rexp.hub.plugins.collectors.health_probe import parse_gpu_health_output
+from rexp.hub.plugins.providers.scnet import (
+    BW1000_MIN_PPN,
+    _HPC_WALLTIME_RE,
+    _is_bw1000_target,
+    _validate_efile_path,
+    _validate_hpc_ident,
+)
 
 _MOCK_NODE_IDS = ("node-flagship", "node-main", "node-mixed-a", "node-win-b")
+_MOCK_SCNET_CLUSTER_ID = "mock-bw1000"
+_MOCK_SCNET_CLUSTER_NAME = "Mock BW1000 Supercomputing Center"
+_MOCK_SCNET_JM_ID = "mock-slurm-01"
+_MOCK_SCNET_USER = "demo_user"
+_MOCK_SCNET_HOME = f"/public/home/{_MOCK_SCNET_USER}"
 
 
 class MockProvider:
@@ -43,6 +55,105 @@ class MockProvider:
         self._thread: threading.Thread | None = None
         self._tick = 0
         self._ctx: Any = None
+        self._scnet_next_job_id = 900103
+        self._scnet_jobs: list[dict[str, Any]] = [
+            {
+                "jobId": "900101",
+                "name": "bw1000-sft-demo",
+                "queue": "kshdnormal",
+                "state": "RUNNING",
+                "user": _MOCK_SCNET_USER,
+                "nodes": 1,
+                "ppn": 16,
+                "dcu": 4,
+                "workDir": f"{_MOCK_SCNET_HOME}/work/bw1000-sft",
+                "submitTime": "2026-04-01 09:00:00",
+                "startTime": "2026-04-01 09:01:12",
+                "endTime": None,
+                "clusterId": _MOCK_SCNET_CLUSTER_ID,
+                "jobManagerId": _MOCK_SCNET_JM_ID,
+            },
+            {
+                "jobId": "900102",
+                "name": "bw1000-eval-demo",
+                "queue": "kshddebug",
+                "state": "PENDING",
+                "user": _MOCK_SCNET_USER,
+                "nodes": 1,
+                "ppn": 15,
+                "dcu": 1,
+                "workDir": f"{_MOCK_SCNET_HOME}/work/bw1000-eval",
+                "submitTime": "2026-04-01 09:15:00",
+                "startTime": None,
+                "endTime": None,
+                "clusterId": _MOCK_SCNET_CLUSTER_ID,
+                "jobManagerId": _MOCK_SCNET_JM_ID,
+            },
+        ]
+        self._scnet_dirs: dict[str, list[dict[str, Any]]] = {
+            _MOCK_SCNET_HOME: [
+                {
+                    "name": "work",
+                    "path": f"{_MOCK_SCNET_HOME}/work",
+                    "isDir": True,
+                    "size": 4096,
+                    "lastModifiedTime": "2026-04-01 08:30:00",
+                    "permission": "drwxr-xr-x",
+                    "owner": _MOCK_SCNET_USER,
+                },
+                {
+                    "name": "datasets",
+                    "path": f"{_MOCK_SCNET_HOME}/datasets",
+                    "isDir": True,
+                    "size": 4096,
+                    "lastModifiedTime": "2026-03-28 14:20:00",
+                    "permission": "drwxr-xr-x",
+                    "owner": _MOCK_SCNET_USER,
+                },
+                {
+                    "name": "run_bw1000.sh",
+                    "path": f"{_MOCK_SCNET_HOME}/run_bw1000.sh",
+                    "isDir": False,
+                    "size": 2048,
+                    "lastModifiedTime": "2026-04-01 08:55:00",
+                    "permission": "-rwxr-xr-x",
+                    "owner": _MOCK_SCNET_USER,
+                },
+            ],
+            f"{_MOCK_SCNET_HOME}/work": [
+                {
+                    "name": "bw1000-sft",
+                    "path": f"{_MOCK_SCNET_HOME}/work/bw1000-sft",
+                    "isDir": True,
+                    "size": 4096,
+                    "lastModifiedTime": "2026-04-01 09:00:00",
+                    "permission": "drwxr-xr-x",
+                    "owner": _MOCK_SCNET_USER,
+                },
+                {
+                    "name": "bw1000-eval",
+                    "path": f"{_MOCK_SCNET_HOME}/work/bw1000-eval",
+                    "isDir": True,
+                    "size": 4096,
+                    "lastModifiedTime": "2026-04-01 09:15:00",
+                    "permission": "drwxr-xr-x",
+                    "owner": _MOCK_SCNET_USER,
+                },
+            ],
+            f"{_MOCK_SCNET_HOME}/datasets": [
+                {
+                    "name": "demo-eval.jsonl",
+                    "path": f"{_MOCK_SCNET_HOME}/datasets/demo-eval.jsonl",
+                    "isDir": False,
+                    "size": 1048576,
+                    "lastModifiedTime": "2026-03-28 14:20:00",
+                    "permission": "-rw-r--r--",
+                    "owner": _MOCK_SCNET_USER,
+                },
+            ],
+            f"{_MOCK_SCNET_HOME}/work/bw1000-sft": [],
+            f"{_MOCK_SCNET_HOME}/work/bw1000-eval": [],
+        }
 
     def _register_nodes(self, ctx: Any) -> None:
         now = int(time.time() * 1000)
@@ -415,6 +526,302 @@ class MockProvider:
                 "mock": True,
             },
         ]
+
+    def get_mock_scnet_hpc_clusters(self, *, cluster_id: str | None = None) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else None
+        regions = [{"clusterId": _MOCK_SCNET_CLUSTER_ID, "clusterName": _MOCK_SCNET_CLUSTER_NAME}]
+        all_clusters = [
+            {
+                "jobManagerId": _MOCK_SCNET_JM_ID,
+                "name": "BW1000-Slurm-Cluster",
+                "schedulerType": "SLURM",
+                "clusterId": _MOCK_SCNET_CLUSTER_ID,
+                "clusterName": _MOCK_SCNET_CLUSTER_NAME,
+            }
+        ]
+        clusters = [c for c in all_clusters if cid is None or c["clusterId"] == cid]
+        out: dict[str, Any] = {
+            "configured": True,
+            "mock": True,
+            "provider": "scnet",
+            "regions": regions,
+            "clusters": clusters,
+        }
+        if cid is not None:
+            out["clusterId"] = cid
+        return out
+
+    def get_mock_scnet_hpc_queues(
+        self,
+        *,
+        cluster_id: str | None = None,
+        job_manager_id: str | None = None,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else _MOCK_SCNET_CLUSTER_ID
+        jm_id = _validate_hpc_ident(job_manager_id, "jobManagerId") if job_manager_id else _MOCK_SCNET_JM_ID
+        return {
+            "configured": True,
+            "mock": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "username": _MOCK_SCNET_USER,
+            "queues": [
+                {
+                    "name": "kshdnormal",
+                    "freeNodes": 14,
+                    "totalNodes": 64,
+                    "maxCpus": 64,
+                    "maxDcu": 4,
+                    "maxWallTime": "72:00:00",
+                },
+                {
+                    "name": "kshddebug",
+                    "freeNodes": 4,
+                    "totalNodes": 8,
+                    "maxCpus": 32,
+                    "maxDcu": 4,
+                    "maxWallTime": "02:00:00",
+                },
+                {
+                    "name": "xahdnormal",
+                    "freeNodes": 20,
+                    "totalNodes": 128,
+                    "maxCpus": 64,
+                    "maxDcu": 0,
+                    "maxWallTime": "168:00:00",
+                },
+            ],
+        }
+
+    def get_mock_scnet_hpc_jobs(
+        self,
+        *,
+        cluster_id: str | None = None,
+        job_manager_id: str | None = None,
+        limit: int = 50,
+        job_id: str | None = None,
+        state: str | None = None,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else _MOCK_SCNET_CLUSTER_ID
+        jm_id = _validate_hpc_ident(job_manager_id, "jobManagerId") if job_manager_id else _MOCK_SCNET_JM_ID
+        lim = max(1, min(200, int(limit)))
+        jid_filter = _validate_hpc_ident(job_id, "jobId") if job_id else None
+        state_filter = str(state or "").strip().upper()
+        with self._lock:
+            rows = [dict(j) for j in self._scnet_jobs]
+        if jid_filter:
+            rows = [j for j in rows if j["jobId"] == jid_filter]
+        if state_filter:
+            rows = [j for j in rows if str(j.get("state") or "").upper() == state_filter]
+        return {
+            "configured": True,
+            "mock": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "total": len(rows),
+            "jobs": rows[:lim],
+        }
+
+    def mock_scnet_submit_hpc_job(
+        self,
+        cluster_id: str,
+        job_manager_id: str | None,
+        *,
+        queue: str,
+        cmd: str,
+        work_dir: str,
+        job_name: str = "rexp-hpc-job",
+        nnodes: int = 1,
+        ppn: int | None = None,
+        dcu: int = 1,
+        wall_time: str = "02:00:00",
+        stdout_path: str | None = None,
+        stderr_path: str | None = None,
+        accelerator_type: str | None = None,
+        allow_low_ppn: bool = False,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId")
+        jm_id = _validate_hpc_ident(job_manager_id, "jobManagerId") if job_manager_id else _MOCK_SCNET_JM_ID
+        clean_queue = _validate_hpc_ident(queue, "queue")
+        clean_name = _validate_hpc_ident(job_name, "jobName")
+        clean_work_dir = _validate_efile_path(work_dir)
+        clean_cmd = str(cmd or "").strip()
+        if not clean_cmd:
+            raise ValueError("cmd is required for SCNet HPC job submission")
+        if isinstance(nnodes, bool) or int(nnodes) < 1:
+            raise ValueError(f"nnodes must be a positive integer (got {nnodes!r})")
+        if isinstance(dcu, bool) or int(dcu) < 0:
+            raise ValueError(f"dcu must be a non-negative integer (got {dcu!r})")
+        nnodes_i = int(nnodes)
+        dcu_i = int(dcu)
+        clean_wall_time = str(wall_time or "02:00:00").strip()
+        if not _HPC_WALLTIME_RE.fullmatch(clean_wall_time):
+            raise ValueError(f"Invalid wall_time format: {wall_time!r} (expected HH:MM:SS)")
+        if stdout_path:
+            _validate_efile_path(stdout_path)
+        if stderr_path:
+            _validate_efile_path(stderr_path)
+
+        is_bw1000 = _is_bw1000_target(clean_queue, accelerator_type, dcu_i)
+        if ppn is None:
+            effective_ppn = BW1000_MIN_PPN if is_bw1000 else 4
+        else:
+            if isinstance(ppn, bool) or int(ppn) < 1:
+                raise ValueError(f"ppn must be a positive integer (got {ppn!r})")
+            effective_ppn = int(ppn)
+
+        if is_bw1000 and effective_ppn < BW1000_MIN_PPN and not allow_low_ppn:
+            raise ValueError(
+                f"BW1000 HPC jobs require ppn >= {BW1000_MIN_PPN} to prevent 4-core cgroup OOM "
+                f"(got ppn={effective_ppn}); pass allow_low_ppn=True to override explicitly"
+            )
+
+        with self._lock:
+            jid = str(self._scnet_next_job_id)
+            self._scnet_next_job_id += 1
+            self._scnet_jobs.insert(
+                0,
+                {
+                    "jobId": jid,
+                    "name": clean_name,
+                    "queue": clean_queue,
+                    "state": "PENDING",
+                    "user": _MOCK_SCNET_USER,
+                    "nodes": nnodes_i,
+                    "ppn": effective_ppn,
+                    "dcu": dcu_i,
+                    "workDir": clean_work_dir,
+                    "submitTime": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()),
+                    "startTime": None,
+                    "endTime": None,
+                    "clusterId": cid,
+                    "jobManagerId": jm_id,
+                },
+            )
+        return {
+            "configured": True,
+            "mock": True,
+            "ok": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "jobId": jid,
+            "jobName": clean_name,
+            "queue": clean_queue,
+            "nnodes": nnodes_i,
+            "ppn": effective_ppn,
+            "dcu": dcu_i,
+            "ppnGuardApplied": is_bw1000,
+            "ppnGuardOverridden": bool(is_bw1000 and effective_ppn < BW1000_MIN_PPN),
+        }
+
+    def mock_scnet_cancel_hpc_job(
+        self,
+        cluster_id: str,
+        job_manager_id: str | None,
+        job_id: str,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId")
+        jm_id = _validate_hpc_ident(job_manager_id, "jobManagerId") if job_manager_id else _MOCK_SCNET_JM_ID
+        jid = _validate_hpc_ident(job_id, "jobId")
+        with self._lock:
+            for row in self._scnet_jobs:
+                if row["jobId"] == jid:
+                    row["state"] = "CANCELLED"
+                    break
+        return {
+            "configured": True,
+            "mock": True,
+            "ok": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "jobManagerId": jm_id,
+            "jobId": jid,
+        }
+
+    def mock_scnet_efile_ls(
+        self,
+        *,
+        cluster_id: str | None = None,
+        path: str | None = None,
+        start: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else _MOCK_SCNET_CLUSTER_ID
+        target_path = _validate_efile_path(path if path else _MOCK_SCNET_HOME)
+        st = max(0, int(start))
+        lim = max(1, min(1000, int(limit)))
+        with self._lock:
+            entries = [dict(e) for e in self._scnet_dirs.get(target_path, [])]
+        entries.sort(key=lambda e: (not bool(e.get("isDir")), str(e.get("name") or "")))
+        return {
+            "configured": True,
+            "mock": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "path": target_path,
+            "total": len(entries),
+            "entries": entries[st : st + lim],
+        }
+
+    def mock_scnet_efile_mkdir(
+        self,
+        *,
+        cluster_id: str | None = None,
+        path: str,
+        create_parents: bool = True,
+    ) -> dict[str, Any]:
+        cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else _MOCK_SCNET_CLUSTER_ID
+        clean_path = _validate_efile_path(path)
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        with self._lock:
+            self._scnet_dirs.setdefault(clean_path, [])
+            parts = [p for p in clean_path.split("/") if p]
+            if create_parents and len(parts) > 1:
+                acc = ""
+                for seg in parts:
+                    parent = acc or "/"
+                    acc = f"{acc}/{seg}"
+                    self._scnet_dirs.setdefault(acc, [])
+                    parent_entries = self._scnet_dirs.setdefault(parent, [])
+                    if not any(e.get("path") == acc for e in parent_entries):
+                        parent_entries.append(
+                            {
+                                "name": seg,
+                                "path": acc,
+                                "isDir": True,
+                                "size": 4096,
+                                "lastModifiedTime": now_str,
+                                "permission": "drwxr-xr-x",
+                                "owner": _MOCK_SCNET_USER,
+                            }
+                        )
+            elif parts:
+                parent = "/" + "/".join(parts[:-1]) if len(parts) > 1 else "/"
+                parent_entries = self._scnet_dirs.setdefault(parent, [])
+                if not any(e.get("path") == clean_path for e in parent_entries):
+                    parent_entries.append(
+                        {
+                            "name": parts[-1],
+                            "path": clean_path,
+                            "isDir": True,
+                            "size": 4096,
+                            "lastModifiedTime": now_str,
+                            "permission": "drwxr-xr-x",
+                            "owner": _MOCK_SCNET_USER,
+                        }
+                    )
+        return {
+            "configured": True,
+            "mock": True,
+            "ok": True,
+            "provider": "scnet",
+            "clusterId": cid,
+            "path": clean_path,
+            "createParents": bool(create_parents),
+        }
 
     def on_monitoring_active(self, active: bool, ctx: Any) -> None:
         self._ctx = ctx

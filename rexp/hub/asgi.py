@@ -2,7 +2,7 @@
 
 Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 - Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
-  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 19 unified micro-kernel tools
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 24 unified micro-kernel tools
   with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
 - Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
   `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
@@ -219,6 +219,40 @@ def build_kernel_fastmcp(
     ) -> CallToolResult:
         return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh, "subpath": subpath})
 
+    @fastmcp.tool(
+        name="scnet_hpc_queues",
+        description=_description_for("scnet_hpc_queues"),
+        annotations=_annotations_for("scnet_hpc_queues"),
+    )
+    async def scnet_hpc_queues(
+        clusterId: Optional[str] = None,
+        jobManagerId: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke("scnet_hpc_queues", {"clusterId": clusterId, "jobManagerId": jobManagerId})
+
+    @fastmcp.tool(
+        name="scnet_hpc_jobs",
+        description=_description_for("scnet_hpc_jobs"),
+        annotations=_annotations_for("scnet_hpc_jobs"),
+    )
+    async def scnet_hpc_jobs(
+        clusterId: Optional[str] = None,
+        jobManagerId: Optional[str] = None,
+        limit: Optional[int] = 50,
+    ) -> CallToolResult:
+        return await _invoke("scnet_hpc_jobs", {"clusterId": clusterId, "jobManagerId": jobManagerId, "limit": limit})
+
+    @fastmcp.tool(
+        name="scnet_efile_ls",
+        description=_description_for("scnet_efile_ls"),
+        annotations=_annotations_for("scnet_efile_ls"),
+    )
+    async def scnet_efile_ls(
+        clusterId: str,
+        path: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke("scnet_efile_ls", {"clusterId": clusterId, "path": path})
+
     # ---------------- Write tools (non-viewer) ----------------
 
     @fastmcp.tool(
@@ -339,6 +373,64 @@ def build_kernel_fastmcp(
         return await _invoke(
             "preemption_cancel_borrow",
             {"borrow_id": borrow_id, "node": node, "confirm": confirm},
+        )
+
+    @fastmcp.tool(
+        name="scnet_hpc_submit",
+        description=_description_for("scnet_hpc_submit"),
+        annotations=_annotations_for("scnet_hpc_submit"),
+    )
+    async def scnet_hpc_submit(
+        clusterId: str,
+        queue: str,
+        cmd: str,
+        workDir: str,
+        jobName: Optional[str] = None,
+        jobManagerId: Optional[str] = None,
+        nnodes: int = 1,
+        ppn: Optional[int] = None,
+        dcu: int = 1,
+        wallTime: Optional[str] = None,
+        acceleratorType: Optional[str] = None,
+        allowLowPpn: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "scnet_hpc_submit",
+            {
+                "clusterId": clusterId,
+                "queue": queue,
+                "cmd": cmd,
+                "workDir": workDir,
+                "jobName": jobName,
+                "jobManagerId": jobManagerId,
+                "nnodes": nnodes,
+                "ppn": ppn,
+                "dcu": dcu,
+                "wallTime": wallTime,
+                "acceleratorType": acceleratorType,
+                "allowLowPpn": allowLowPpn,
+            },
+        )
+
+    @fastmcp.tool(
+        name="scnet_hpc_cancel",
+        description=_description_for("scnet_hpc_cancel"),
+        annotations=_annotations_for("scnet_hpc_cancel"),
+    )
+    async def scnet_hpc_cancel(
+        clusterId: str,
+        jobId: str,
+        confirm: StrictBool = False,
+        jobManagerId: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "scnet_hpc_cancel",
+            {
+                "clusterId": clusterId,
+                "jobId": jobId,
+                "confirm": confirm,
+                "jobManagerId": jobManagerId,
+            },
         )
 
     # ---------------- Admin tools (admin only) ----------------

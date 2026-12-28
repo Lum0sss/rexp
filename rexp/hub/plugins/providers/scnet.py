@@ -28,6 +28,9 @@ _PROTECTED_GAP_KEYS = frozenset(
     {
         "GAP_PPN",
         "GAP_DCU",
+        "GAP_NDCU",
+        "GAP_NPROC",
+        "GAP_SUBMIT_TYPE",
         "GAP_QUEUE",
         "GAP_NNODE",
         "GAP_WORK_DIR",
@@ -64,7 +67,7 @@ def _extra_has_positive_gap_dcu(extra_job_info: Mapping[str, Any] | None) -> boo
     if not extra_job_info:
         return False
     for raw_k, raw_v in extra_job_info.items():
-        if str(raw_k).strip().upper() != "GAP_DCU":
+        if str(raw_k).strip().upper() not in ("GAP_DCU", "GAP_NDCU"):
             continue
         if raw_v is None:
             continue
@@ -201,7 +204,14 @@ def _default_http_json(
 ) -> dict[str, Any]:
     safe_url = _validate_http_url(url)
     req_headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
-    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    if body is None:
+        payload = None
+    elif isinstance(body, bytes):
+        payload = body
+    elif isinstance(body, str):
+        payload = body.encode("utf-8")
+    else:
+        payload = json.dumps(body).encode("utf-8")
     req = Request(safe_url, data=payload, headers=req_headers, method=method)
     try:
         with urlopen(req, timeout=timeout_s) as resp:
@@ -337,6 +347,21 @@ class SCNetProvider:
                     self._tokens_cache = []
                 return list(fresh)
 
+    def list_regions(self) -> list[dict[str, Any]]:
+        """Return authorized non-0 SCNet regions without exposing tokens."""
+        if not self.is_configured():
+            return []
+        seen: set[str] = set()
+        regions: list[dict[str, Any]] = []
+        for item in self._get_tokens():
+            cid = str(item.get("clusterId") or "").strip()
+            if not cid or cid == "0" or not item.get("token") or cid in seen:
+                continue
+            seen.add(cid)
+            cname = str(item.get("clusterName") or item.get("name") or cid).strip() or cid
+            regions.append({"clusterId": cid, "clusterName": cname})
+        return regions
+
     def _region_token(self, cluster_id: str) -> str:
         for item in self._get_tokens():
             if str(item.get("clusterId")) == str(cluster_id) and item.get("token"):
@@ -414,6 +439,16 @@ class SCNetProvider:
             if val:
                 return val
         return self._creds()[0]
+
+    def default_efile_home(self, cluster_id: str) -> str:
+        """Return the default absolute efile home directory for a configured region."""
+        cid = _validate_hpc_ident(cluster_id, "cluster_id")
+        if not self.is_configured():
+            return "/"
+        uname = str(self._cluster_username(cid) or "").strip()
+        if uname and "/" not in uname and ".." not in uname and "\x00" not in uname:
+            return f"/public/home/{uname}"
+        return "/"
 
     def list_instances(self) -> dict[str, Any]:
         if not self.is_configured():
@@ -828,14 +863,17 @@ class SCNetProvider:
             "GAP_WORK_DIR": clean_work_dir,
             "GAP_QUEUE": clean_queue,
             "GAP_NNODE": str(nnodes_i),
+            "GAP_NODE_STRING": "",
+            "GAP_NPROC": str(nnodes_i * effective_ppn),
             "GAP_PPN": str(effective_ppn),
             "GAP_WALL_TIME": clean_wall_time,
             "GAP_CMD_FILE": clean_cmd,
+            "GAP_SUBMIT_TYPE": "cmd",
             "GAP_STD_OUT_FILE": out_file,
             "GAP_STD_ERR_FILE": err_file,
         }
         if dcu_i > 0:
-            job_info["GAP_DCU"] = str(dcu_i)
+            job_info["GAP_NDCU"] = str(dcu_i)
         if env_file:
             job_info["GAP_ENV_FILE"] = _validate_efile_path(env_file)
         if normalized_extra:
@@ -902,14 +940,20 @@ class SCNetProvider:
                 "message": "SCNet credentials not configured",
             }
         base = self._hpc_base(cid)
-        qs = urlencode(
+        cluster_user = self._cluster_username(cid)
+        form_body = urlencode(
             {
-                "strJobManagerID": jm_id,
-                "strJobID": jid,
-                "strJobInfoMap": f"{jm_id}:{jid}",
+                "jobMethod": "5",
+                "strJobInfoMap": f"{jm_id},{cluster_user}:{jid}:",
             }
         )
-        data = self._call(f"{base}/jobs?{qs}", method="DELETE", token=self._region_token(cid))
+        data = self._call(
+            f"{base}/jobs",
+            method="DELETE",
+            token=self._region_token(cid),
+            body=form_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
         return {
             "configured": True,
             "ok": True,

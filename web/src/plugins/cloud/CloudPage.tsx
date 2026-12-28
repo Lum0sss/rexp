@@ -48,6 +48,7 @@ import {
   type Phase,
 } from "./cloud-model";
 import { ColabPanel } from "./ColabPanel";
+import { ScnetHpcPanel } from "./ScnetHpcPanel";
 
 const POLL_MS = 20_000;
 
@@ -353,6 +354,9 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         empty="没有已关机的实例"
         {...laneProps}
       />
+
+      {/* ── SCNet BW1000 HPC / Slurm + efile: own poll; nothing at all on a Hub without the routes ── */}
+      <ScnetHpcPanel user={ctx.user} visible={visible} />
 
       {/* ── Google Colab: own poll, own sessions / jobs; nothing at all on a Hub without the module ── */}
       <ColabPanel user={ctx.user} serverOffsetMs={ctx.serverOffsetMs} visible={visible} />

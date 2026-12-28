@@ -1093,7 +1093,7 @@ class ColabProvider:
             if high_mem:
                 cli_args.append("--high-mem")
 
-            res = self.run_cli(cli_args, account=acct_name)
+            res = self.run_cli(cli_args, account=acct_name, timeout_s=max(self.timeout_s, 210.0))
             if not res["ok"]:
                 err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
                 raise RuntimeError(f"colab new failed for account '{acct_name}': {err}")
