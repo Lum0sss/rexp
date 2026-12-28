@@ -15,13 +15,39 @@ def is_process_alive(pid: Optional[int]) -> bool:
     if not pid:
         return False
     pid = int(pid)
+    if pid <= 0:
+        return False
     if os.name == "nt":
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+        # NEVER call os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT and
+        # GenerateConsoleCtrlEvent broadcasts SIGINT to the shared console group!
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+        handle = k32.OpenProcess(0x00101000, 0, pid)
+        if handle:
+            try:
+                return int(k32.WaitForSingleObject(handle, 0)) == 0x00000102
+            finally:
+                k32.CloseHandle(handle)
+        if ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED
+            q_handle = k32.OpenProcess(0x1000, 0, pid)
+            if not q_handle:
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = ctypes.c_uint32(0)
+                if not k32.GetExitCodeProcess(q_handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(q_handle)
+        return False
     try:
         os.kill(pid, 0)
     except OSError:

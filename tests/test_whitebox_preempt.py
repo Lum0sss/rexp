@@ -998,6 +998,312 @@ class TestRound2And3PreemptFixesWhitebox(unittest.TestCase):
         self.assertIn('"SLURM_JOB_UID"', stress)
 
 
+class TestM2BPreemptAndPackagingHardening(unittest.TestCase):
+    def test_m2b_release_physical_index_no_double_translation(self) -> None:
+        """P1 regression: RELEASE only translates slurm_to_physical_gpu when trigger starts with 'slurm'."""
+        from rexp.preempt.daemon import PreemptDaemon
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg = PreemptConfig(
+                node_id="wb-map",
+                enabled_gpus=[1, 2],
+                slurm_to_physical_gpu={0: 1, 1: 2},
+                runtime_dir=str(tmp / "run"),
+                state_db_path=str(tmp / "state.db"),
+                borrow_log_dir=str(tmp / "logs"),
+                use_systemd_scope=False,
+            )
+            daemon = PreemptDaemon(cfg)
+            try:
+                r1 = daemon.handle_control_payload(
+                    {"action": "REGISTER_OWNER", "job_id": "job-101", "gpu_index": 0, "uid": 1000}
+                )
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["data"]["gpuIndex"], 1)
+
+                r2 = daemon.handle_control_payload(
+                    {"action": "REGISTER_OWNER", "job_id": "job-102", "gpu_index": 1, "uid": 1000}
+                )
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["data"]["gpuIndex"], 2)
+
+                # Hub restore_job_gpu sends physical index 1 with no 'slurm*' trigger -> MUST NOT double-translate 1 -> 2!
+                rel_phys = daemon.handle_control_payload(
+                    {"action": "RELEASE", "gpu_index": 1, "job_id": "job-101"}
+                )
+                self.assertTrue(rel_phys["ok"])
+                self.assertTrue(rel_phys["data"]["released"])
+                self.assertEqual(rel_phys["data"]["gpuIndex"], 1)
+                self.assertNotIn(1, daemon._owners)
+                self.assertIn(2, daemon._owners)
+                self.assertEqual(daemon._owners[2].job_id, "job-102")
+
+                # Slurm Epilog / Prolog rollback passes trigger='slurm_epilog' with Slurm index 1 -> translates 1 -> 2!
+                rel_slurm = daemon.handle_control_payload(
+                    {"action": "RELEASE", "gpu_index": 1, "job_id": "job-102", "trigger": "slurm_epilog"}
+                )
+                self.assertTrue(rel_slurm["ok"])
+                self.assertTrue(rel_slurm["data"]["released"])
+                self.assertEqual(rel_slurm["data"]["gpuIndex"], 2)
+                self.assertNotIn(2, daemon._owners)
+            finally:
+                daemon.db.close()
+
+    def test_m2b_release_owner_state_b_checkpointed_guard_and_script_cleanup(self) -> None:
+        """P1 regression: State B release_owner never flips shm->ACTIVE on live checkpointed owner; borrow scripts always unlinked."""
+        import subprocess
+        import sys
+        from rexp.preempt.daemon import PreemptDaemon
+        from rexp.preempt.models import BorrowJobRecord, BorrowJobState
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            state_file = tmp / "driver_state.txt"
+            mode_file = tmp / "ckpt_mode.txt"
+            state_file.write_text("checkpointed\n", encoding="utf-8")
+            mode_file.write_text("fail_restore\n", encoding="utf-8")
+
+            ckpt_py = tmp / "fake_ckpt.py"
+            ckpt_py.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                f"mf = Path({str(mode_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "mode = mf.read_text(encoding='utf-8').strip()\n"
+                "if '--get-state' in args:\n"
+                "    print(sf.read_text(encoding='utf-8').strip())\n"
+                "    sys.exit(0)\n"
+                "action = args[args.index('--action') + 1] if '--action' in args else ''\n"
+                "if action == 'restore':\n"
+                "    if mode == 'fail_restore':\n"
+                "        sys.stderr.write('simulated restore failure\\n')\n"
+                "        sys.exit(1)\n"
+                "    sf.write_text('locked\\n', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "if action == 'unlock':\n"
+                "    sf.write_text('running\\n', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            if sys.platform == "win32":
+                ckpt_bin = tmp / "fake_ckpt.cmd"
+                ckpt_bin.write_text(f'@echo off\r\n"{sys.executable}" "{ckpt_py}" %*\r\n', encoding="utf-8")
+            else:
+                ckpt_bin = tmp / "fake_ckpt.sh"
+                ckpt_bin.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{ckpt_py}" "$@"\n', encoding="utf-8")
+                ckpt_bin.chmod(0o755)
+
+            gate_dummy = tmp / "librexp_gpu_gate.so"
+            gate_dummy.write_bytes(b"\x7fELF")
+            meminfo = tmp / "meminfo"
+            meminfo.write_text("MemTotal: 262144000 kB\nMemAvailable: 200000000 kB\n", encoding="utf-8")
+
+            cfg = PreemptConfig(
+                node_id="wb-stateb",
+                enabled_gpus=[0],
+                runtime_dir=str(tmp / "run"),
+                state_db_path=str(tmp / "state.db"),
+                borrow_log_dir=str(tmp / "logs"),
+                cuda_checkpoint_bin=str(ckpt_bin),
+                gate_lib_path=str(gate_dummy),
+                meminfo_path=str(meminfo),
+                mem_reserve_mib=0,
+                use_systemd_scope=False,
+                skip_gate_maps_check=True,
+            )
+            daemon = PreemptDaemon(cfg)
+            try:
+                uid_val = os.getuid() if hasattr(os, "getuid") else 1000
+                owner_shm = cfg.shm_dir / "stateb_owner.shm"
+                create_shm_file(owner_shm, state=REXP_STATE_LENT_OWNER, checkpointed=True, owner_pid=os.getpid())
+                owner = OwnerRecord(
+                    gpu_index=0,
+                    job_id="job-sb-1",
+                    uid=uid_val,
+                    pid=os.getpid(),
+                    shm_path=str(owner_shm),
+                    lent=True,
+                    checkpointed=True,
+                )
+                daemon._owners[0] = owner
+                daemon._machines[0].state = GpuPreemptState.BORROWED_FROM_OWNER
+                daemon.db.upsert_owner(owner)
+
+                # 1. Live checkpointed owner with failing restore MUST fail closed & preserve shm=LENT_OWNER(checkpointed=1)!
+                res_fail = daemon.release_owner(0, job_id="job-sb-1")
+                self.assertFalse(res_fail["released"])
+                self.assertEqual(res_fail["error"], "owner_restore_failed")
+                self.assertIn(0, daemon._owners)
+                self.assertTrue(owner_shm.is_file())
+                shm_now = read_shm(owner_shm)
+                self.assertEqual(shm_now["state"], REXP_STATE_LENT_OWNER)
+                self.assertEqual(shm_now["checkpointed"], 1)
+
+                # 2. Once restore succeeds, release_owner cleanly restores first and then releases owner
+                mode_file.write_text("ok\n", encoding="utf-8")
+                res_ok = daemon.release_owner(0, job_id="job-sb-1")
+                self.assertTrue(res_ok["released"])
+                self.assertNotIn(0, daemon._owners)
+                self.assertFalse(owner_shm.exists())
+                self.assertEqual(daemon._machines[0].state, GpuPreemptState.IDLE_FREE)
+
+                # 3. Dead checkpointed owner (process already exited) releases cleanly without needing restore
+                dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+                dead_proc.wait(timeout=5.0)
+                dead_shm = cfg.shm_dir / "dead_owner.shm"
+                create_shm_file(dead_shm, state=REXP_STATE_LENT_OWNER, checkpointed=True, owner_pid=dead_proc.pid)
+                dead_owner = OwnerRecord(
+                    gpu_index=0,
+                    job_id="job-sb-dead",
+                    uid=uid_val,
+                    pid=dead_proc.pid,
+                    shm_path=str(dead_shm),
+                    lent=True,
+                    checkpointed=True,
+                )
+                mode_file.write_text("fail_restore\n", encoding="utf-8")
+                daemon._owners[0] = dead_owner
+                daemon._machines[0].state = GpuPreemptState.BORROWED_FROM_OWNER
+                daemon.db.upsert_owner(dead_owner)
+                res_dead = daemon.release_owner(0, job_id="job-sb-dead")
+                self.assertTrue(res_dead["released"])
+                self.assertNotIn(0, daemon._owners)
+                self.assertFalse(dead_shm.exists())
+
+                # 4. Leaked borrow launch script cleanup across normal reap, dead-frozen reap & terminate
+                env_dir = Path(cfg.runtime_dir) / "env"
+                env_dir.mkdir(parents=True, exist_ok=True)
+
+                # (a) _reap_single_borrower_locked
+                p_done = subprocess.Popen([sys.executable, "-c", "pass"])
+                p_done.wait(timeout=5.0)
+                s1 = env_dir / "borrow_brw-clean-1.sh"
+                s1.write_text("#!/bin/sh\nSECRET=1\n", encoding="utf-8")
+                j1 = BorrowJobRecord(
+                    borrow_id="brw-clean-1",
+                    name="c1",
+                    node="wb-stateb",
+                    gpu_index=0,
+                    state=BorrowJobState.RUNNING,
+                    command="echo 1",
+                    pid=p_done.pid,
+                )
+                daemon._procs[j1.borrow_id] = p_done
+                self.assertTrue(daemon._reap_single_borrower_locked(j1))
+                self.assertFalse(s1.exists(), "borrow script leaked after _reap_single_borrower_locked")
+
+                # (b) _reap_dead_frozen_borrower
+                s2 = env_dir / "borrow_brw-clean-2.sh"
+                s2.write_text("#!/bin/sh\nSECRET=2\n", encoding="utf-8")
+                j2 = BorrowJobRecord(
+                    borrow_id="brw-clean-2",
+                    name="c2",
+                    node="wb-stateb",
+                    gpu_index=0,
+                    state=BorrowJobState.FROZEN,
+                    command="echo 2",
+                    pid=dead_proc.pid,
+                )
+                daemon._reap_dead_frozen_borrower(j2)
+                self.assertFalse(s2.exists(), "borrow script leaked after _reap_dead_frozen_borrower")
+
+                # (c) _terminate_borrower_locked
+                s3 = env_dir / "borrow_brw-clean-3.sh"
+                s3.write_text("#!/bin/sh\nSECRET=3\n", encoding="utf-8")
+                j3 = BorrowJobRecord(
+                    borrow_id="brw-clean-3",
+                    name="c3",
+                    node="wb-stateb",
+                    gpu_index=0,
+                    state=BorrowJobState.RUNNING,
+                    command="echo 3",
+                    pid=dead_proc.pid,
+                )
+                daemon._terminate_borrower_locked(j3, suspend_before_kill=False)
+                self.assertFalse(s3.exists(), "borrow script leaked after _terminate_borrower_locked")
+            finally:
+                daemon.db.close()
+
+    def test_m2b_scope_cgroup_pids_prolog_hardening_and_publish_workflow(self) -> None:
+        """P0/P1 regression: cgroup scope PID helper, prolog timeout/rollback invariants, and publish.yml hardening."""
+        import yaml
+        from rexp.preempt.daemon import _collect_scope_cgroup_pids
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            proc_root = tmp / "proc"
+            cg_root = tmp / "cgroup"
+            (proc_root / "5555").mkdir(parents=True)
+            (proc_root / "5555" / "cgroup").write_text(
+                "0::/system.slice/rexp-borrow-brw-1.scope\n", encoding="utf-8"
+            )
+            scope_dir = cg_root / "system.slice" / "rexp-borrow-brw-1.scope"
+            scope_dir.mkdir(parents=True)
+            (scope_dir / "cgroup.procs").write_text("5555\n5556\n5599\n", encoding="utf-8")
+
+            self.assertEqual(
+                _collect_scope_cgroup_pids(5555, "rexp-borrow-brw-1.scope", proc_root=proc_root, cgroup_root=cg_root),
+                [5555, 5556, 5599],
+            )
+            # Non-matching scope unit name MUST return empty list (never read parent slice!)
+            self.assertEqual(
+                _collect_scope_cgroup_pids(5555, "rexp-borrow-other.scope", proc_root=proc_root, cgroup_root=cg_root),
+                [],
+            )
+
+        # Static checks on prolog.sh: TIMEOUT_ERROR fail-closed, 65s default timeout, multi-GPU rollback
+        import socket as _sock
+        from rexp.cli.preempt import _classify_control_error
+
+        # Real loopback socket timeout -> TIMEOUT_ERROR (distinct from TRANSPORT_ERROR!)
+        srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cli = _sock.create_connection(("127.0.0.1", port), timeout=2.0)
+        srv_conn, _ = srv.accept()
+        try:
+            cli.settimeout(0.05)
+            try:
+                cli.recv(16)
+                self.fail("Expected real socket timeout")
+            except OSError as to_exc:
+                self.assertEqual(_classify_control_error(to_exc), "TIMEOUT_ERROR")
+        finally:
+            cli.close()
+            srv_conn.close()
+            srv.close()
+
+        self.assertEqual(_classify_control_error(ConnectionRefusedError("refused")), "TRANSPORT_ERROR")
+        self.assertEqual(_classify_control_error(FileNotFoundError("no sock")), "TRANSPORT_ERROR")
+        self.assertEqual(_classify_control_error(ConnectionResetError("reset")), "TRANSPORT_ERROR")
+
+        prolog_path = REPO_ROOT / "tools" / "slurm-preempt" / "prolog.sh"
+        prolog_raw = prolog_path.read_bytes()
+        self.assertNotIn(b"\r\n", prolog_raw)
+        prolog_txt = prolog_raw.decode("utf-8")
+        self.assertIn("TIMEOUT_ERROR", prolog_txt)
+        self.assertIn("REXP_PREEMPT_RECLAIM_TIMEOUT:-65", prolog_txt)
+        self.assertIn("REGISTERED_GPUS", prolog_txt)
+        self.assertIn("preempt release", prolog_txt)
+        self.assertNotIn("--timeout 20", prolog_txt)
+
+        # Static checks on .github/workflows/publish.yml: valid YAML + C-gate build + GLIBC <= 2.34 + wheel/sdist checks
+        pub_path = REPO_ROOT / ".github" / "workflows" / "publish.yml"
+        pub_txt = pub_path.read_text(encoding="utf-8")
+        parsed_yaml = yaml.safe_load(pub_txt)
+        self.assertIn("jobs", parsed_yaml)
+        self.assertIn("publish", parsed_yaml["jobs"])
+        self.assertIn("rexp/preempt/c/librexp_gpu_gate.c", pub_txt)
+        self.assertIn("gcc -shared -fPIC -O2 -Wall -Wextra -Werror", pub_txt)
+        self.assertIn("(2, 34)", pub_txt)
+        self.assertIn("/tmp/pkg-smoke", pub_txt)
+        self.assertNotIn("-o dist/librexp_gpu_gate", pub_txt)
+
+
 class TestPreemptPrivacyAndLineEndings(unittest.TestCase):
     def test_no_private_ips_or_internal_paths_in_preempt_files(self) -> None:
         targets = [

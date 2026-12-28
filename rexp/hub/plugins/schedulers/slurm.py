@@ -1531,7 +1531,8 @@ class SlurmSchedulerPlugin:
             # is typically unwritable by the target user; write job logs inside their workdir.
             effective_log_dir = spec.workdir
         argv = build_sbatch_argv(spec, default_log_dir=effective_log_dir)
-        allowed_roots = self.allowed_log_roots()
+        extra_roots = [*self.extra_log_roots, *([spec.workdir] if spec.workdir else [])]
+        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=extra_roots)
         if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
         if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
@@ -2168,7 +2169,8 @@ class MockSlurmSchedulerPlugin:
 
     def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
         argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
-        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
+        extra_roots = [*self.extra_log_roots, *([spec.workdir] if spec.workdir else [])]
+        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=extra_roots)
         if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
         if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):

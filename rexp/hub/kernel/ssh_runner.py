@@ -352,7 +352,7 @@ class SshRunner:
                 }
             except subprocess.TimeoutExpired as exc:
                 # Kill the entire process group first so grandchildren cannot hold pipes open
-                self._terminate_managed(managed, close_pipes=False)
+                self._terminate_managed(managed, close_pipes=True)
                 raw_out = exc.stdout
                 if isinstance(raw_out, bytes):
                     partial_out = raw_out.decode("utf-8", errors="replace")
@@ -360,18 +360,15 @@ class SshRunner:
                     partial_out = raw_out
                 else:
                     partial_out = ""
-                for stream in (proc.stdout, proc.stderr, proc.stdin):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
                 return {
                     "ok": False,
                     "returncode": -1,
                     "stdout": partial_out,
                     "stderr": f"Command timed out after {timeout_s}s",
                 }
+            except BaseException:
+                self._terminate_managed(managed, close_pipes=True)
+                raise
         except OSError as exc:
             return {
                 "ok": False,

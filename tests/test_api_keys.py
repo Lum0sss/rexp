@@ -1118,6 +1118,159 @@ class TestApiKeys(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_set_enabled_auth_fail_closed_and_preemption_cancel_borrow_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            hub_dir = tmp_path / "hub_m2a"
+            hub_dir.mkdir()
+            proxy_secret = "m2a-auth-and-preempt-secret"
+            plugins_yaml = tmp_path / "plugins_m2a.yaml"
+            plugins_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {
+                            "auth": {
+                                "forward-auth": {
+                                    "enabled": True,
+                                    "trustProxyHeaders": True,
+                                    "trustedProxies": ["127.0.0.1", "::1"],
+                                    "sharedSecretHeader": "x-rexp-proxy-secret",
+                                    "sharedSecret": proxy_secret,
+                                    "userHeader": "remote-user",
+                                    "groupsHeader": "remote-groups",
+                                    "adminGroups": ["admins"],
+                                    "writerGroups": ["writers"],
+                                }
+                            },
+                            "modules": {
+                                "account-bindings": {"enabled": True},
+                                "ai-mcp": {"enabled": True},
+                                "preemption": {"enabled": True},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = HubStore(hub_dir)
+            kernel = create_hub_kernel(mock_mode=True, plugins_config_path=plugins_yaml, hub_store=store)
+            app = create_hub_asgi_app(hub_dir=None, kernel=kernel, mock_mode=True)
+
+            fwd_admin = {
+                "x-rexp-proxy-secret": proxy_secret,
+                "remote-user": "admin1",
+                "remote-groups": "admins",
+            }
+            fwd_alice = {
+                "x-rexp-proxy-secret": proxy_secret,
+                "remote-user": "alice",
+                "remote-groups": "writers",
+            }
+            fwd_bob = {
+                "x-rexp-proxy-secret": proxy_secret,
+                "remote-user": "bob",
+                "remote-groups": "writers",
+            }
+            try:
+                with TestClient(app, base_url="http://127.0.0.1:8800", client=("127.0.0.1", 50000)) as client:
+                    # 1. Mint real API key for alice
+                    r_key = client.post(
+                        "/api/plugins/account-bindings/api-keys",
+                        headers=fwd_alice,
+                        json={"name": "Alice Lifecycle Key"},
+                    )
+                    self.assertEqual(r_key.status_code, 200, r_key.text)
+                    raw_key = r_key.json()["apiKey"]["apiKey"]
+                    bearer = {"Authorization": f"Bearer {raw_key}"}
+
+                    self.assertEqual(client.get("/api/me", headers=fwd_alice).status_code, 200)
+                    self.assertEqual(client.get("/api/me", headers=bearer).status_code, 200)
+
+                    # 2. Disabling active auth plugin via set_enabled("auth", ..., False) MUST immediately fail closed!
+                    kernel.plugin_host.set_enabled("auth", "forward-auth", False)
+                    self.assertTrue(kernel.plugin_host.is_auth_fail_closed)
+                    self.assertEqual(client.get("/api/me", headers=fwd_alice).status_code, 401)
+                    self.assertEqual(client.get("/api/me", headers=bearer).status_code, 401)
+                    self.assertEqual(
+                        client.post(
+                            "/mcp",
+                            headers={
+                                **bearer,
+                                "Content-Type": "application/json",
+                                "Accept": "application/json, text/event-stream",
+                            },
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        ).status_code,
+                        401,
+                    )
+
+                    # Re-enabling active auth plugin immediately restores authentication
+                    kernel.plugin_host.set_enabled("auth", "forward-auth", True)
+                    self.assertFalse(kernel.plugin_host.is_auth_fail_closed)
+                    self.assertEqual(client.get("/api/me", headers=fwd_alice).status_code, 200)
+                    self.assertEqual(client.get("/api/me", headers=bearer).status_code, 200)
+
+                    # 3. Preemption cancel_borrow ownership enforcement
+                    r_sub = client.post(
+                        "/api/preemption/borrow",
+                        headers=fwd_alice,
+                        json={
+                            "name": "alice-borrow",
+                            "command": "echo hi",
+                            "node": "node-flagship",
+                            "gpuIndex": 3,
+                        },
+                    )
+                    self.assertEqual(r_sub.status_code, 200, r_sub.text)
+                    alice_bid = r_sub.json()["data"]["borrowId"]
+
+                    # Bob (different writer) CANNOT cancel Alice's borrow job -> 403 FORBIDDEN
+                    r_bob_deny = client.post(
+                        f"/api/preemption/borrow/{alice_bid}/cancel",
+                        headers=fwd_bob,
+                        json={},
+                    )
+                    self.assertEqual(r_bob_deny.status_code, 403, r_bob_deny.text)
+                    self.assertEqual(r_bob_deny.json()["errorDetail"]["code"], "FORBIDDEN")
+
+                    # Bob CANNOT cancel brw-mock-001 (owned by 'researcher') without a matching binding -> 403
+                    r_mock_deny = client.post(
+                        "/api/preemption/borrow/brw-mock-001/cancel",
+                        headers=fwd_bob,
+                        json={},
+                    )
+                    self.assertEqual(r_mock_deny.status_code, 403, r_mock_deny.text)
+
+                    # Binding bob -> researcher on node-flagship grants ownership for brw-mock-001 -> 200
+                    store.upsert_user_node_binding("bob", "node-flagship", "researcher")
+                    r_bind_ok = client.post(
+                        "/api/preemption/borrow/brw-mock-001/cancel",
+                        headers=fwd_bob,
+                        json={},
+                    )
+                    self.assertEqual(r_bind_ok.status_code, 200, r_bind_ok.text)
+
+                    # Alice CAN cancel her own borrow job -> 200
+                    r_alice_ok = client.post(
+                        f"/api/preemption/borrow/{alice_bid}/cancel",
+                        headers=fwd_alice,
+                        json={},
+                    )
+                    self.assertEqual(r_alice_ok.status_code, 200, r_alice_ok.text)
+
+                    # Admin CAN cancel another user's borrow job (brw-mock-002 owned by researcher) -> 200
+                    r_adm_ok = client.post(
+                        "/api/preemption/borrow/brw-mock-002/cancel",
+                        headers=fwd_admin,
+                        json={},
+                    )
+                    self.assertEqual(r_adm_ok.status_code, 200, r_adm_ok.text)
+            finally:
+                kernel.stop()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

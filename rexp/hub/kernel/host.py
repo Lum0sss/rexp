@@ -1203,6 +1203,7 @@ class PluginHost:
         provider_to_start: tuple[str, Any] | None = None
         sync_collectors = False
         refresh_schedulers = False
+        resolve_auth = False
 
         with self._lock:
             if cat == "auth":
@@ -1256,6 +1257,7 @@ class PluginHost:
                 refresh_schedulers = True
             else:
                 entry["status"] = "standby" if target_enabled else "disabled"
+                resolve_auth = True
 
         # Execute lifecycle hooks strictly outside self._lock
         if module_to_stop is not None and hasattr(module_to_stop, "stop"):
@@ -1300,6 +1302,8 @@ class PluginHost:
             self._sync_all_collectors()
         if refresh_schedulers:
             self._refresh_schedulers()
+        if resolve_auth:
+            self._resolve_active_auth(self.registry.get_manifest())
         if cat == "modules":
             self.event_bus.emit(
                 "manifest:reloaded",

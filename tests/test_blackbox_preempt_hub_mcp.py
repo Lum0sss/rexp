@@ -649,6 +649,148 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 t.join(timeout=3.0)
                 daemon.stop()
 
+    def test_stdio_hub_mcp_26_tool_parity_and_hub_client_unified_roundtrip(self) -> None:
+        """P1 regression: stdio build_hub_mcp() achieves exact 26-tool 1:1 parity with HTTP /mcp & asgi.py, and HubClient covers all unified endpoints."""
+        import asyncio
+        from contextvars import ContextVar
+        from rexp.hub.asgi import build_kernel_fastmcp
+        from rexp.hub.client import HubClient, HubClientError
+        from rexp.hub.mcp import build_hub_mcp
+        from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = make_hub_server(
+                str(Path(tmp) / "hub-mcp-parity"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="always",
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                expected_26 = {spec["name"] for spec in MCP_TOOL_SPECS}
+                self.assertEqual(len(expected_26), 26)
+
+                # 1. Exact 26-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py!
+                stdio_unified = build_hub_mcp(base_url=base_url, include_legacy=False)
+                stdio_names = {tool.name for tool in asyncio.run(stdio_unified.list_tools())}
+                self.assertEqual(stdio_names, expected_26)
+
+                asgi_fastmcp = build_kernel_fastmcp(
+                    srv._hub_kernel,
+                    auth_context_var=ContextVar("test_auth_ctx", default=None),
+                )
+                asgi_names = {tool.name for tool in asyncio.run(asgi_fastmcp.list_tools())}
+                self.assertEqual(stdio_names, asgi_names)
+
+                stdio_all = build_hub_mcp(base_url=base_url, include_legacy=True)
+                all_names = {tool.name for tool in asyncio.run(stdio_all.list_tools())}
+                self.assertTrue(expected_26.issubset(all_names))
+                self.assertGreater(len(all_names), 26)
+
+                def _call_stdio(tool_name: str, args: dict) -> dict:
+                    res = asyncio.run(stdio_unified.call_tool(tool_name, args))
+                    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], dict):
+                        return res[1]
+                    blocks = res[0] if isinstance(res, tuple) else res
+                    return json.loads(blocks[0].text)
+
+                # 2. Preemption round-trip via HubClient & stdio MCP (including confirm guard!)
+                cli = HubClient(base_url=base_url, token="")
+                p_st = _call_stdio("preemption_status", {})
+                self.assertTrue(p_st["data"]["enabled"])
+                self.assertEqual(cli.preemption_status()["data"]["enabled"], True)
+
+                sub_res = _call_stdio(
+                    "preemption_submit_borrow",
+                    {"name": "stdio-borrow", "command": "echo ok", "node": "node-flagship", "gpu_index": 3},
+                )
+                bid = sub_res["data"]["borrowId"]
+                cancel_borrow_tool = stdio_unified._tool_manager.get_tool("preemption_cancel_borrow")
+                for bad_confirm in (False, "true", "false", 1):
+                    with self.assertRaises(ValueError):
+                        cancel_borrow_tool.fn(borrow_id=bid, confirm=bad_confirm)
+                can_res = _call_stdio("preemption_cancel_borrow", {"borrow_id": bid, "node": "node-flagship", "confirm": True})
+                self.assertEqual(can_res["data"]["state"], "CANCELLED")
+
+                # 3. SCNet HPC + efile round-trip via HubClient & stdio MCP
+                q_res = _call_stdio("scnet_hpc_queues", {})
+                self.assertTrue(q_res.get("configured"))
+                self.assertTrue(len(q_res.get("queues") or []) > 0)
+                self.assertIn("clusters", q_res)
+                cid = q_res["clusterId"]
+
+                jobs_res = _call_stdio("scnet_hpc_jobs", {"clusterId": cid, "limit": 10})
+                self.assertTrue(jobs_res.get("configured"))
+                self.assertIn("jobs", jobs_res)
+
+                ls_res = _call_stdio("scnet_efile_ls", {"clusterId": cid})
+                self.assertTrue(ls_res.get("configured"))
+                self.assertIn("entries", ls_res)
+
+                hpc_sub = _call_stdio(
+                    "scnet_hpc_submit",
+                    {
+                        "clusterId": cid,
+                        "queue": q_res["queues"][0]["name"],
+                        "cmd": "echo hello_dcu",
+                        "workDir": "/public/home/rexp_demo",
+                        "jobName": "stdio-hpc-test",
+                        "ppn": 16,
+                        "dcu": 1,
+                    },
+                )
+                self.assertTrue(hpc_sub.get("ok"))
+                hpc_jid = str(hpc_sub["jobId"])
+
+                scnet_cancel_tool = stdio_unified._tool_manager.get_tool("scnet_hpc_cancel")
+                for bad_confirm in (False, "true", 1):
+                    with self.assertRaises(ValueError):
+                        scnet_cancel_tool.fn(clusterId=cid, jobId=hpc_jid, confirm=bad_confirm)
+                with self.assertRaises(HubClientError) as err_no_conf:
+                    cli.scnet_hpc_cancel(cid, hpc_jid, confirm=False)
+                self.assertEqual(err_no_conf.exception.status, 400)
+                hpc_can = _call_stdio("scnet_hpc_cancel", {"clusterId": cid, "jobId": hpc_jid, "confirm": True})
+                self.assertTrue(hpc_can.get("ok"))
+
+                # 4. Cloud-to-Slurm attachments, attach & confirm-gated detach via HubClient & stdio MCP
+                atts0 = cli.cloud_slurm_attachments()
+                self.assertTrue(atts0.get("enabled"))
+                insts = cli.cloud_instances()["instances"]
+                running_inst = next(i for i in insts if str(i.get("status") or "").lower() == "running")
+                c_prov = running_inst["provider"]
+                c_id = running_inst["id"]
+
+                att_res = _call_stdio(
+                    "cloud_slurm_attach",
+                    {"provider": c_prov, "instance_id": c_id, "node_name": "cloud-stdio-1"},
+                )
+                self.assertTrue(att_res.get("ok"))
+                atts1 = cli.cloud_slurm_attachments()
+                self.assertTrue(any(a["instanceId"] == c_id for a in atts1["attachments"]))
+
+                detach_tool = stdio_unified._tool_manager.get_tool("cloud_slurm_detach")
+                for bad_confirm in (False, "true", 1):
+                    with self.assertRaises(ValueError):
+                        detach_tool.fn(provider=c_prov, instance_id=c_id, confirm=bad_confirm)
+                with self.assertRaises(HubClientError) as err_det_no_conf:
+                    cli.cloud_slurm_detach(c_prov, c_id, confirm=False)
+                self.assertEqual(err_det_no_conf.exception.status, 400)
+
+                det_res = _call_stdio(
+                    "cloud_slurm_detach",
+                    {"provider": c_prov, "instance_id": c_id, "confirm": True},
+                )
+                self.assertTrue(det_res.get("ok"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

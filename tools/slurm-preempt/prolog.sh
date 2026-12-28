@@ -61,18 +61,40 @@ case "$JOB_UID" in
 esac
 
 REASON="slurm_prolog:job_${JOB_ID}"
+RECLAIM_TIMEOUT="${REXP_PREEMPT_RECLAIM_TIMEOUT:-65}"
+case "$RECLAIM_TIMEOUT" in
+    ''|*[!0-9.]*) RECLAIM_TIMEOUT=65 ;;
+esac
+
+_rollback_registered_gpus() {
+    if [ "${#REGISTERED_GPUS[@]}" -gt 0 ]; then
+        for REG_GPU in "${REGISTERED_GPUS[@]}"; do
+            "$REXP_BIN" preempt release \
+                --gpu "$REG_GPU" \
+                --job-id "$SLURM_JOB_ID" \
+                --trigger slurm_prolog \
+                --timeout 10 \
+                --socket "$SOCK" \
+                --json >/dev/null 2>&1 || true
+        done
+    fi
+}
 
 for GPU_IDX in "${GPU_LIST[@]}"; do
     RECLAIM_OUT="$("$REXP_BIN" preempt reclaim \
         --gpu "$GPU_IDX" \
         --reason "$REASON" \
         --trigger slurm_prolog \
-        --timeout 20 \
+        --timeout "$RECLAIM_TIMEOUT" \
         --socket "$SOCK" \
         --json 2>&1)"
     RECLAIM_RC=$?
     if [ "$RECLAIM_RC" -ne 0 ]; then
         case "$RECLAIM_OUT" in
+            *'"TIMEOUT_ERROR"'*)
+                echo "[rexp-preempt prolog] ERROR: reclaim timed out for GPU ${GPU_IDX} (job ${JOB_ID}); failing closed without killing live borrowers: ${RECLAIM_OUT}" >&2
+                exit 1
+                ;;
             *'"TRANSPORT_ERROR"'*)
                 echo "[rexp-preempt prolog] WARNING: stale socket (${SOCK}); cleaning orphan scopes and failing open" >&2
                 _cleanup_orphan_borrow_scopes
@@ -87,6 +109,7 @@ for GPU_IDX in "${GPU_LIST[@]}"; do
 done
 
 if [ -n "${SLURM_JOB_ID:-}" ]; then
+    REGISTERED_GPUS=()
     for GPU_IDX in "${GPU_LIST[@]}"; do
         REG_OUT="$("$REXP_BIN" preempt register-owner \
             --job-id "$SLURM_JOB_ID" \
@@ -94,22 +117,30 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
             --uid "$JOB_UID" \
             --gpu-count "$GPU_COUNT" \
             --nnodes "$NNODES" \
+            --timeout "$RECLAIM_TIMEOUT" \
             --socket "$SOCK" \
             --json 2>&1)"
         REG_RC=$?
         if [ "$REG_RC" -ne 0 ]; then
             case "$REG_OUT" in
+                *'"TIMEOUT_ERROR"'*)
+                    echo "[rexp-preempt prolog] ERROR: register-owner timed out on GPU ${GPU_IDX} for job ${SLURM_JOB_ID}; rolling back and failing closed: ${REG_OUT}" >&2
+                    _rollback_registered_gpus
+                    exit 1
+                    ;;
                 *'"TRANSPORT_ERROR"'*)
-                    echo "[rexp-preempt prolog] WARNING: daemon vanished during register-owner; failing open" >&2
+                    echo "[rexp-preempt prolog] WARNING: daemon vanished during register-owner; cleaning orphan scopes and failing open" >&2
                     _cleanup_orphan_borrow_scopes
                     exit 0
                     ;;
                 *)
-                    echo "[rexp-preempt prolog] ERROR: failed to register owner GPU ${GPU_IDX} for job ${SLURM_JOB_ID}: ${REG_OUT}" >&2
+                    echo "[rexp-preempt prolog] ERROR: failed to register owner GPU ${GPU_IDX} for job ${SLURM_JOB_ID}; rolling back registered GPUs: ${REG_OUT}" >&2
+                    _rollback_registered_gpus
                     exit 1
                     ;;
             esac
         fi
+        REGISTERED_GPUS+=("$GPU_IDX")
     done
 fi
 

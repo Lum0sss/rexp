@@ -24,6 +24,20 @@ _MANAGED_HOST_KEYS = frozenset({
     "features", "excludedGpus", "excludedGpuReasons", "physicalToSlurmIndex",
     "tags", "note", "enabled", "commandHint",
 })
+_REDACTED_HOST_PATH_KEYS = frozenset({"keyfile", "key_file", "configfile", "config_file"})
+
+
+def _strip_sensitive_host_paths(obj: Any) -> Any:
+    """Recursively strip local SSH key/config filesystem path keys from HTTP responses."""
+    if isinstance(obj, Mapping):
+        return {
+            k: _strip_sensitive_host_paths(v)
+            for k, v in obj.items()
+            if str(k).lower() not in _REDACTED_HOST_PATH_KEYS
+        }
+    if isinstance(obj, list):
+        return [_strip_sensitive_host_paths(item) for item in obj]
+    return obj
 
 CLOUD_PROVIDER_BLUEPRINTS: list[dict[str, Any]] = []
 
@@ -54,7 +68,8 @@ class NodesAdminModulePlugin:
         self._hosts_lock = threading.Lock()
 
     def register_routes(self, router: Any, ctx: Any) -> None:
-        def list_hosts(_req: dict[str, Any]) -> dict[str, Any]:
+        def list_hosts(req: dict[str, Any]) -> dict[str, Any]:
+            _require_admin(req)
             cfg = ctx.registry.get_plugin_config("providers", "static-ssh") or {}
             hosts = cfg.get("hosts") if isinstance(cfg.get("hosts"), list) else []
             out: list[dict[str, Any]] = []
@@ -259,11 +274,8 @@ class NodesAdminModulePlugin:
                 node_id=node_id,
                 message=f"Saved static host {node_id} (persisted={persisted}) by {actor}",
             )
-            # Recursively sanitize unmanaged secret fields and local filesystem paths from HTTP response
-            safe_host = sanitize_event_payload(entry)
-            if isinstance(safe_host, dict):
-                safe_host.pop("keyFile", None)
-                safe_host.pop("configFile", None)
+            # Recursively sanitize unmanaged secret fields and local filesystem paths (including nested ssh.*)
+            safe_host = _strip_sensitive_host_paths(sanitize_event_payload(entry))
             return {"ok": True, "host": safe_host, "persisted": persisted}
 
         def delete_host(req: dict[str, Any]) -> dict[str, Any]:

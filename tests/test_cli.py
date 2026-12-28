@@ -274,3 +274,216 @@ class TestCLI(PlatformTestCase):
         self.assertIn("no default analysis", result.stdout)
         self.assertIn("analyze", result.stdout)
         self.assertIn("--script", result.stdout)
+
+    def test_hub_cli_help_and_serve_asgi_option(self):
+        """P1 regression: `rexp hub` removes outdated help text and `rexp hub serve --asgi` runs real FastAPI/FastMCP ASGI server."""
+        import http.client
+        from pathlib import Path
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        hub_help = self.run_cli("hub", "--help").stdout
+        self.assertNotIn("headless HTTP API", hub_help)
+        self.assertIn("Unified Central Hub", hub_help)
+
+        serve_help = self.run_cli("hub", "serve", "--help").stdout
+        self.assertIn("--asgi", serve_help)
+        self.assertIn("--server", serve_help)
+
+        bad_srv = self.run_cli("hub", "serve", "--server", "bogus", check=False)
+        self.assertNotEqual(bad_srv.returncode, 0)
+        conflict_srv = self.run_cli("hub", "serve", "--asgi", "--server", "stdlib", check=False)
+        self.assertNotEqual(conflict_srv.returncode, 0)
+
+        # Pick a free ephemeral localhost TCP port and launch real `rexp hub serve --asgi --mock`
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp_hub:
+            sub_env = {**os.environ, "REXP_HOME": str(Path(self._tmp.name) / "user-config")}
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "rexp",
+                    "hub",
+                    "serve",
+                    "--asgi",
+                    "--mock",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--dir",
+                    tmp_hub,
+                ],
+                env=sub_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready = False
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline and proc.poll() is None:
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+                        c.request("GET", "/api/healthz")
+                        r = c.getresponse()
+                        r.read()
+                        c.close()
+                        if r.status == 200:
+                            ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.2)
+                self.assertTrue(
+                    ready,
+                    f"rexp hub serve --asgi failed to start (rc={proc.poll()}): "
+                    f"{proc.stderr.read() if proc.poll() is not None and proc.stderr else ''}",
+                )
+
+                # Verify official FastMCP Streamable HTTP /mcp serves all 26 tools
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    c.request(
+                        "POST",
+                        "/mcp",
+                        body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                        },
+                    )
+                    r = c.getresponse()
+                    payload = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(len(payload["result"]["tools"]), 26)
+                finally:
+                    c.close()
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
+    def test_rexp_exec_sigusr1_writes_pause_request_and_checkpoints(self):
+        """P1 regression: `rexp exec` traps SIGUSR1 (Slurm B:USR1@120), writes logs/pause.request, checkpoints cleanly, and finalizes DB."""
+        import signal
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+        from rexp.core.paths import Paths
+        from rexp.core.process import is_process_alive
+        from rexp.core.storage import latest_checkpoint
+
+        marker_file = Path(self.root) / "exec_started.marker"
+        exp_code = (
+            "import pathlib, time\n"
+            "class Experiment:\n"
+            "    def __init__(self, config, ctx):\n"
+            "        self.config = config\n"
+            "    def setup(self, ctx):\n"
+            "        pass\n"
+            "    def run(self, ctx):\n"
+            f"        pathlib.Path({str(marker_file)!r}).write_text('started', encoding='utf-8')\n"
+            "        for step in range(1, 200):\n"
+            "            ctx.checkpoint(float(step), {'step': step})\n"
+            "            time.sleep(0.05)\n"
+            "    def resume(self, ctx, ckpt):\n"
+            "        self.run(ctx)\n"
+        )
+        self.create_project()
+        exp_file = Paths(self.root).project_dir("p1", "v1") / "experiment" / "experiment.py"
+
+        if not hasattr(signal, "SIGUSR1"):
+            # On Windows (no SIGUSR1), verify normal foreground `rexp exec` completion & DB finalization
+            short_code = exp_code.replace("range(1, 200)", "range(1, 3)").replace("time.sleep(0.05)", "time.sleep(0.01)")
+            exp_file.write_text(short_code, encoding="utf-8")
+            cfg = self.write_config(
+                name="exec-win-smoke",
+                **{"experiment.total_samples": 2, "experiment.evaluation": [], "experiment.analysis": []},
+            )
+            r = self.run_cli("exec", "p1", "v1", "--config", str(cfg), "--root", str(self.root))
+            self.assertEqual(r.returncode, 0)
+            st = self.store()
+            try:
+                runs = st.list_runs()
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(runs[0]["status"], "COMPLETED")
+            finally:
+                st.close()
+            return
+
+        exp_file.write_text(exp_code, encoding="utf-8")
+        cfg = self.write_config(
+            name="exec-sigusr1-test",
+            **{"experiment.total_samples": 200, "experiment.evaluation": [], "experiment.analysis": []},
+        )
+
+        env = {
+            **os.environ,
+            "PLATFORM_ROOT": str(self.root),
+            "REXP_HOME": str(Path(self._tmp.name) / "user-config"),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "rexp", "exec", "p1", "v1", "--config", str(cfg), "--root", str(self.root)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not marker_file.is_file() and proc.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(
+                marker_file.is_file(),
+                f"Experiment did not start (rc={proc.poll()}): {proc.stderr.read() if proc.poll() is not None and proc.stderr else ''}",
+            )
+
+            # Send Slurm B:USR1@120 warning signal to `rexp exec`
+            os.kill(proc.pid, signal.SIGUSR1)
+            rc = proc.wait(timeout=15.0)
+            self.assertEqual(rc, 0, f"rexp exec should exit 0 after clean SIGUSR1 checkpoint pause: {proc.stderr.read() if proc.stderr else ''}")
+
+            st = self.store()
+            try:
+                runs = st.list_runs()
+                self.assertEqual(len(runs), 1)
+                run = runs[0]
+            finally:
+                st.close()
+
+            self.assertEqual(run["status"], "PAUSED")
+            run_dir = Paths(self.root).run_dir_for(run)
+            self.assertTrue((run_dir / "logs" / "pause.request").is_file())
+            ckpt = latest_checkpoint(run_dir)
+            self.assertIsNotNone(ckpt)
+            self.assertGreaterEqual(float(ckpt["progress"]), 1.0)
+            if run.get("pid"):
+                self.assertFalse(is_process_alive(int(run["pid"])), "Runner process must not be orphaned after SIGUSR1!")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass

@@ -25,11 +25,13 @@ for g in "${GPU_ARR[@]}"; do
         "$REXP_BIN" preempt release \
             --gpu "$GPU_IDX" \
             --job-id "$SLURM_JOB_ID" \
+            --trigger slurm_epilog \
             --socket "$SOCK" \
             --json >/dev/null 2>&1 || true
     else
         "$REXP_BIN" preempt release \
             --gpu "$GPU_IDX" \
+            --trigger slurm_epilog \
             --socket "$SOCK" \
             --json >/dev/null 2>&1 || true
     fi

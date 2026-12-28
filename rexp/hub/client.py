@@ -574,3 +574,206 @@ class HubClient:
 
     def zone_storage_reset(self, zone: str) -> dict:
         return self.request("DELETE", f"/api/plugins/zones/storage/{quote(zone, safe='')}")
+
+    # ---------------- Event-Driven Preemption API helpers ----------------
+    def preemption_status(self) -> dict:
+        return self.request("GET", "/api/preemption/status")
+
+    def preemption_submit_borrow(
+        self,
+        name: str,
+        command: str,
+        *,
+        node: str | None = None,
+        gpu_index: int | None = None,
+        workdir: str | None = None,
+        auto_requeue: bool = True,
+        env: dict[str, str] | None = None,
+    ) -> dict:
+        body: dict = {
+            "name": name,
+            "command": command,
+            "autoRequeue": bool(auto_requeue),
+            "env": dict(env or {}),
+        }
+        if node is not None:
+            body["node"] = node
+        if gpu_index is not None:
+            body["gpuIndex"] = int(gpu_index)
+        if workdir is not None:
+            body["workdir"] = workdir
+        return self.request("POST", "/api/preemption/borrow", body=body)
+
+    def preemption_cancel_borrow(self, borrow_id: str, *, node: str | None = None) -> dict:
+        body = {"node": node} if node else {}
+        return self.request("POST", f"/api/preemption/borrow/{_seg(borrow_id)}/cancel", body=body)
+
+    # ---------------- SCNet HPC / efile API helpers ----------------
+    def scnet_hpc_clusters(self, *, cluster_id: str | None = None) -> dict:
+        query = {"clusterId": str(cluster_id).strip()} if cluster_id else None
+        return self.request("GET", "/api/plugins/cloud/scnet/hpc/clusters", query=query)
+
+    def scnet_hpc_queues(
+        self,
+        *,
+        cluster_id: str | None = None,
+        job_manager_id: str | None = None,
+    ) -> dict:
+        query: dict = {}
+        if cluster_id:
+            query["clusterId"] = str(cluster_id).strip()
+        if job_manager_id:
+            query["jobManagerId"] = str(job_manager_id).strip()
+        return self.request("GET", "/api/plugins/cloud/scnet/hpc/queues", query=query or None)
+
+    def scnet_hpc_jobs(
+        self,
+        *,
+        cluster_id: str | None = None,
+        job_manager_id: str | None = None,
+        limit: int | None = 50,
+        job_id: str | None = None,
+        state: str | None = None,
+    ) -> dict:
+        query: dict = {}
+        if cluster_id:
+            query["clusterId"] = str(cluster_id).strip()
+        if job_manager_id:
+            query["jobManagerId"] = str(job_manager_id).strip()
+        if limit is not None:
+            query["limit"] = int(limit)
+        if job_id:
+            query["jobId"] = str(job_id).strip()
+        if state:
+            query["state"] = str(state).strip()
+        return self.request("GET", "/api/plugins/cloud/scnet/hpc/jobs", query=query or None)
+
+    def scnet_hpc_submit(
+        self,
+        cluster_id: str,
+        queue: str,
+        cmd: str,
+        work_dir: str,
+        *,
+        job_name: str | None = None,
+        job_manager_id: str | None = None,
+        nnodes: int = 1,
+        ppn: int | None = None,
+        dcu: int = 1,
+        wall_time: str | None = None,
+        accelerator_type: str | None = None,
+        allow_low_ppn: bool = False,
+    ) -> dict:
+        body: dict = {
+            "clusterId": cluster_id,
+            "queue": queue,
+            "cmd": cmd,
+            "workDir": work_dir,
+            "nnodes": int(nnodes),
+            "dcu": int(dcu),
+            "allowLowPpn": bool(allow_low_ppn),
+        }
+        if job_name is not None:
+            body["jobName"] = job_name
+        if job_manager_id is not None:
+            body["jobManagerId"] = job_manager_id
+        if ppn is not None:
+            body["ppn"] = int(ppn)
+        if wall_time is not None:
+            body["wallTime"] = wall_time
+        if accelerator_type is not None:
+            body["acceleratorType"] = accelerator_type
+        return self.request("POST", "/api/plugins/cloud/scnet/hpc/jobs/submit", body=body)
+
+    def scnet_hpc_cancel(
+        self,
+        cluster_id: str,
+        job_id: str,
+        *,
+        confirm: bool = False,
+        job_manager_id: str | None = None,
+    ) -> dict:
+        body: dict = {
+            "clusterId": cluster_id,
+            "confirm": confirm is True,
+        }
+        if job_manager_id is not None:
+            body["jobManagerId"] = job_manager_id
+        return self.request("POST", f"/api/plugins/cloud/scnet/hpc/jobs/{_seg(job_id)}/cancel", body=body)
+
+    def scnet_efile_ls(
+        self,
+        cluster_id: str,
+        *,
+        path: str | None = None,
+        start: int | None = None,
+        limit: int | None = None,
+    ) -> dict:
+        query: dict = {"clusterId": str(cluster_id).strip()}
+        if path:
+            query["path"] = str(path).strip()
+        if start is not None:
+            query["start"] = int(start)
+        if limit is not None:
+            query["limit"] = int(limit)
+        return self.request("GET", "/api/plugins/cloud/scnet/efile/ls", query=query)
+
+    # ---------------- Cloud-to-Slurm API helpers ----------------
+    def cloud_slurm_attachments(self, *, include_detached: bool = False) -> dict:
+        query = {"includeDetached": "1"} if include_detached else None
+        return self.request("GET", "/api/plugins/cloud/slurm-attachments", query=query)
+
+    def cloud_slurm_attach(
+        self,
+        provider: str,
+        instance_id: str,
+        *,
+        node_name: str | None = None,
+        partition: str | None = None,
+        gpu_type: str | None = None,
+        gpu_count: int | None = None,
+        jump_host: str | None = None,
+        ssh_key: str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        user: str | None = None,
+    ) -> dict:
+        body: dict = {}
+        key_map = (
+            ("nodeName", node_name),
+            ("partition", partition),
+            ("gpuType", gpu_type),
+            ("gpuCount", gpu_count),
+            ("jumpHost", jump_host),
+            ("sshKey", ssh_key),
+            ("host", host),
+            ("port", port),
+            ("user", user),
+        )
+        for dst_k, val in key_map:
+            if val is not None:
+                body[dst_k] = val
+        return self.request(
+            "POST",
+            f"/api/plugins/cloud/{_seg(provider)}/instances/{_seg(instance_id)}/slurm-attach",
+            body=body,
+            timeout=max(self.timeout, 120.0),
+        )
+
+    def cloud_slurm_detach(
+        self,
+        provider: str,
+        instance_id: str,
+        *,
+        confirm: bool = False,
+        force: bool = False,
+    ) -> dict:
+        body: dict = {"confirm": confirm is True}
+        if force:
+            body["force"] = True
+        return self.request(
+            "POST",
+            f"/api/plugins/cloud/{_seg(provider)}/instances/{_seg(instance_id)}/slurm-detach",
+            body=body,
+            timeout=max(self.timeout, 60.0),
+        )

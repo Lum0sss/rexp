@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -1218,6 +1219,242 @@ class TestPreemptGateAndDaemonIntegration(unittest.TestCase):
                 self.assertNotIn(shell_pid, ckpt_pids)
 
                 daemon.cancel_borrow(bid)
+            finally:
+                daemon.stop()
+
+    def test_prolog_timeout_fails_closed_without_killing_borrower_and_multigpu_rollback(self) -> None:
+        """P0 regression: prolog.sh fails closed (exit 1) on TIMEOUT_ERROR without SIGKILLing borrowers, cleans orphans only on TRANSPORT_ERROR, and rolls back partial multi-GPU registrations."""
+        hook_dir = REPO_ROOT / "tools" / "slurm-preempt"
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            sys_log = tmp / "systemctl.log"
+            _write_exec(
+                bin_dir / "systemctl",
+                f"#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> {shlex.quote(str(sys_log))}\n"
+                f"if [ \"${{1:-}}\" = \"list-units\" ]; then\n"
+                f"  echo 'rexp-borrow-orphan.scope loaded active running orphan'\n"
+                f"fi\n"
+                f"exit 0\n",
+            )
+            rexp_wrapper = _write_exec(
+                tmp / "rexp",
+                f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} -m rexp \"$@\"\n",
+            )
+
+            # Part 1: Real slow AF_UNIX socket (simulating live daemon mid-checkpoint) -> TIMEOUT_ERROR -> exit 1 & ZERO systemctl kill!
+            slow_sock = tmp / "slow.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(slow_sock))
+            srv.listen(4)
+            stop_slow = threading.Event()
+            accepted_conns: list[socket.socket] = []
+
+            def _slow_accept() -> None:
+                srv.settimeout(0.2)
+                while not stop_slow.is_set():
+                    try:
+                        c, _ = srv.accept()
+                        accepted_conns.append(c)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            t_slow = threading.Thread(target=_slow_accept, daemon=True)
+            t_slow.start()
+            try:
+                p_to = subprocess.run(
+                    ["bash", str(hook_dir / "prolog.sh")],
+                    env={
+                        **os.environ,
+                        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                        "REXP_BIN": str(rexp_wrapper),
+                        "REXP_PREEMPT_CONTROL_SOCK": str(slow_sock),
+                        "REXP_PREEMPT_RECLAIM_TIMEOUT": "1",
+                        "SLURM_JOB_ID": "9900",
+                        "SLURM_JOB_GPUS": "0",
+                        "SLURM_JOB_UID": str(os.getuid()),
+                        "SLURM_NNODES": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                self.assertEqual(p_to.returncode, 1, f"TIMEOUT_ERROR must fail closed: {p_to.stderr}")
+                self.assertIn("TIMEOUT_ERROR", p_to.stderr)
+                self.assertNotIn("TRANSPORT_ERROR", p_to.stderr)
+                self.assertFalse(
+                    sys_log.exists() and "SIGKILL" in sys_log.read_text(encoding="utf-8"),
+                    "prolog.sh MUST NOT SIGKILL live borrowers on TIMEOUT_ERROR!",
+                )
+            finally:
+                stop_slow.set()
+                for c in accepted_conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+                srv.close()
+                t_slow.join(timeout=2.0)
+
+            # Part 2: Genuine stale AF_UNIX socket (bound & closed without unlinking) -> ConnectionRefused -> TRANSPORT_ERROR -> clean orphans & exit 0!
+            stale_sock = tmp / "stale.sock"
+            dead_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            dead_srv.bind(str(stale_sock))
+            dead_srv.listen(1)
+            dead_srv.close()
+            sys_log.unlink(missing_ok=True)
+
+            p_stale = subprocess.run(
+                ["bash", str(hook_dir / "prolog.sh")],
+                env={
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                    "REXP_BIN": str(rexp_wrapper),
+                    "REXP_PREEMPT_CONTROL_SOCK": str(stale_sock),
+                    "SLURM_JOB_ID": "9901",
+                    "SLURM_JOB_GPUS": "0",
+                    "SLURM_JOB_UID": str(os.getuid()),
+                    "SLURM_NNODES": "1",
+                },
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(p_stale.returncode, 0, p_stale.stderr)
+            self.assertTrue(sys_log.is_file(), "Expected stale-socket TRANSPORT_ERROR to clean orphan borrow scopes")
+            self.assertIn("kill --signal=SIGKILL rexp-borrow-orphan.scope", sys_log.read_text(encoding="utf-8"))
+
+            # Part 3: Multi-GPU partial register-owner failure -> rolls back already-registered GPU 0 via preempt release & exits 1!
+            cfg, _ckpt_log, _ckpt_state, _probe_json = self._make_daemon_env(tmp / "d", gpus=[0, 1])
+            daemon = PreemptDaemon(cfg)
+            daemon.start()
+            try:
+                p_rb = subprocess.run(
+                    ["bash", str(hook_dir / "prolog.sh")],
+                    env={
+                        **os.environ,
+                        "REXP_BIN": str(rexp_wrapper),
+                        "REXP_PREEMPT_CONTROL_SOCK": str(cfg.control_socket_path),
+                        "SLURM_JOB_ID": "9902",
+                        "SLURM_JOB_GPUS": "0,999",
+                        "SLURM_JOB_UID": str(os.getuid()),
+                        "SLURM_NNODES": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                self.assertEqual(p_rb.returncode, 1, f"Expected exit 1 on GPU 999 register failure: {p_rb.stderr}")
+                st = daemon.get_status()
+                g0 = next(g for g in st["gpus"] if g["index"] == 0)
+                self.assertEqual(g0["state"], GpuPreemptState.IDLE_FREE.value)
+                self.assertIsNone(g0["ownerJobId"], "GPU 0 must be rolled back instead of staying stuck in OWNER_ACTIVE!")
+                events = daemon.db.list_events(limit=20)
+                self.assertTrue(
+                    any(e.event == "RELEASE_OWNER" and e.owner_job_id == "9902" and e.gpu_index == 0 for e in events)
+                )
+            finally:
+                daemon.stop()
+
+    def test_freeze_resume_signals_setsid_child_process_tree(self) -> None:
+        """P1 regression: SIGSTOP/SIGCONT signals full process tree including children that called setsid()."""
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg, _ckpt_log, _ckpt_state, probe_json = self._make_daemon_env(tmp, gpus=[0], poll_interval_s=60.0)
+            daemon = PreemptDaemon(cfg)
+            daemon.start()
+            try:
+                child_pid_file = tmp / "setsid_child.pid"
+                tick_file = tmp / "setsid_tick.txt"
+                child_script = tmp / "setsid_worker.py"
+                child_script.write_text(
+                    "import os, pathlib, subprocess, sys, time\n"
+                    f"pf = pathlib.Path({str(child_pid_file)!r})\n"
+                    f"tf = pathlib.Path({str(tick_file)!r})\n"
+                    "if len(sys.argv) > 1 and sys.argv[1] == 'child':\n"
+                    "    os.setsid()\n"
+                    "    pf.write_text(str(os.getpid()), encoding='utf-8')\n"
+                    "    n = 0\n"
+                    "    while True:\n"
+                    "        n += 1\n"
+                    "        tf.write_text(str(n), encoding='utf-8')\n"
+                    "        time.sleep(0.03)\n"
+                    "p = subprocess.Popen([sys.executable, __file__, 'child'])\n"
+                    "p.wait()\n",
+                    encoding="utf-8",
+                )
+                sub = daemon.submit_borrow(
+                    {"name": "setsid-borrow", "command": f"{shlex.quote(sys.executable)} {shlex.quote(str(child_script))}", "gpuIndex": 0}
+                )
+                bid = sub["borrowId"]
+                job = daemon._borrow_jobs[bid]
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not (child_pid_file.is_file() and tick_file.is_file()):
+                    time.sleep(0.05)
+                self.assertTrue(child_pid_file.is_file(), "Expected setsid child to start")
+                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                self.assertNotEqual(os.getpgid(child_pid), job.pgid, "Child must be in a distinct PGID via setsid()")
+
+                probe_json.write_text(
+                    json.dumps(
+                        {
+                            "gpus": [{"index": 0, "util": 50, "memUsedMiB": 1024, "memTotalMiB": 32768, "uuid": "GPU-0"}],
+                            "procs": [{"uuid": "GPU-0", "pid": child_pid, "usedMemoryMiB": 1024, "name": "python"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                daemon.poll_once()
+
+                # Reclaim GPU 0 -> freezes borrower (SIGSTOP must reach setsid child_pid!)
+                daemon.reclaim_gpu(0, reason="freeze_setsid")
+
+                def _proc_state(pid: int) -> str:
+                    txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return txt[txt.rfind(")") + 2 :].split()[0]
+
+                stop_deadline = time.monotonic() + 3.0
+                while time.monotonic() < stop_deadline and _proc_state(child_pid) != "T":
+                    time.sleep(0.05)
+                self.assertEqual(_proc_state(child_pid), "T", "setsid() child MUST be SIGSTOPped ('T') on freeze!")
+
+                # Resume borrower via free GPU dispatch -> SIGCONT must resume setsid child_pid!
+                probe_json.write_text(
+                    json.dumps(
+                        {
+                            "gpus": [{"index": 0, "util": 0, "memUsedMiB": 0, "memTotalMiB": 32768, "uuid": "GPU-0"}],
+                            "procs": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tick_before = int(tick_file.read_text(encoding="utf-8").strip())
+                daemon.poll_once()
+
+                resume_deadline = time.monotonic() + 5.0
+                advanced = False
+                while time.monotonic() < resume_deadline:
+                    cur_val = int(tick_file.read_text(encoding="utf-8").strip() or "0")
+                    if cur_val > tick_before and _proc_state(child_pid) != "T":
+                        advanced = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(advanced, "setsid() child MUST be SIGCONTed and resume progress!")
+
+                daemon.cancel_borrow(bid)
+                # Ensure setsid child was terminated too
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
             finally:
                 daemon.stop()
 

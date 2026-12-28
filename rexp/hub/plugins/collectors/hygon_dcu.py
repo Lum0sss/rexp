@@ -10,6 +10,7 @@ canonical `GpuMetric` dicts, and feeds `ctx.store.update_gpus(...)` and
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 import threading
@@ -33,7 +34,12 @@ _ARCH_FRIENDLY_NAMES: dict[str, str] = {
 }
 
 
-def build_hygon_smi_command(*, binary: str | None = None, include_ps: bool = True) -> str:
+def build_hygon_smi_command(
+    *,
+    binary: str | None = None,
+    include_ps: bool = True,
+    device_indices: Sequence[int] | set[int] | None = None,
+) -> str:
     """Build a POSIX shell command probing `hy-smi` (with DTK env) or `rocm-smi --json`."""
     if binary:
         clean_bin = str(binary).strip()
@@ -48,6 +54,12 @@ def build_hygon_smi_command(*, binary: str | None = None, include_ps: bool = Tru
             "else echo 'HYGON_SMI_NOT_FOUND' >&2; exit 127; fi"
         )
 
+    dev_flag = ""
+    if device_indices is not None:
+        clean_idxs = sorted({int(i) for i in device_indices if not isinstance(i, bool) and int(i) >= 0})
+        if clean_idxs:
+            dev_flag = f" -d {','.join(str(i) for i in clean_idxs)}"
+
     ps_part = (
         f"; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64= 2>/dev/null || true"
         if include_ps
@@ -56,7 +68,7 @@ def build_hygon_smi_command(*, binary: str | None = None, include_ps: bool = Tru
     inner = (
         "if [ -r /opt/dtk/env.sh ]; then . /opt/dtk/env.sh >/dev/null 2>&1 || true; fi; "
         f"{bin_select}; "
-        '"$SMI" --showuse --showmeminfo vram --showtemp --showpower --showpids --json; '
+        f'"$SMI"{dev_flag} --showuse --showmeminfo vram --showtemp --showpower --showpids --json; '
         f"rc=$?{ps_part}; exit $rc"
     )
     return f"env LC_ALL=C sh -c {shlex.quote(inner)}"
@@ -114,27 +126,34 @@ def _parse_ps_users(ps_text: str) -> dict[int, str]:
     return users
 
 
-def _bytes_or_mem_to_mib(value: Any, *, key_hint: str = "") -> int | None:
+def _bytes_or_mem_to_mib(value: Any, *, key_hint: str = "", default_unit: str = "bytes") -> int | None:
+    """Convert a hy-smi / rocm-smi memory field to MiB without misclassifying sub-1 MiB byte counts.
+
+    Explicit units in the value string (e.g. `4096 MiB`, `20 GB`) take precedence, followed by
+    explicit unit indicators in `key_hint` (e.g. `(B)`, `bytes`, `MiB`, `(MB)`, `(GB)`).
+    Unitless raw fields default to `default_unit` (`"bytes"` for hy-smi/rocm-smi sysfs/KFD counters).
+    """
     if value is None or isinstance(value, bool):
         return None
-    hint_low = key_hint.lower()
+    hint_low = key_hint.strip().lower()
 
     if isinstance(value, (int, float)):
         num = float(value)
-        if num < 0:
+        if not math.isfinite(num) or num < 0:
             return None
-        if "(b)" in hint_low or "bytes" in hint_low or "_b" in hint_low:
+        if "(b)" in hint_low or "bytes" in hint_low or hint_low.endswith(("_b", " byte", "_byte")):
             return int(round(num / (1024.0 * 1024.0)))
-        if "(kb)" in hint_low or "(kib)" in hint_low:
+        if "(kb)" in hint_low or "(kib)" in hint_low or hint_low.endswith(("kib", "_kb", " kb")):
             return int(round(num / 1024.0))
-        if "(mb)" in hint_low or "(mib)" in hint_low:
+        if "(mb)" in hint_low or "(mib)" in hint_low or hint_low.endswith(("mib", "_mb", " mb")):
             return int(round(num))
-        if "(gb)" in hint_low or "(gib)" in hint_low:
+        if "(gb)" in hint_low or "(gib)" in hint_low or hint_low.endswith(("gib", "_gb", " gb")):
             return int(round(num * 1024.0))
-        # Heuristic: raw values >= 1 MiB in bytes (1_048_576) are byte counts (e.g. 64 GiB = 68719476736)
-        if num >= 1_048_576:
-            return int(round(num / (1024.0 * 1024.0)))
-        return int(round(num))
+        if "(tb)" in hint_low or "(tib)" in hint_low or hint_low.endswith(("tib", "_tb", " tb")):
+            return int(round(num * 1024.0 * 1024.0))
+        if default_unit.lower() in ("mb", "mib"):
+            return int(round(num))
+        return int(round(num / (1024.0 * 1024.0)))
 
     s = str(value).strip()
     if _is_sentinel(s):
@@ -144,7 +163,7 @@ def _bytes_or_mem_to_mib(value: Any, *, key_hint: str = "") -> int | None:
         num_val = num_or_null(s)
         if num_val is None:
             return None
-        return _bytes_or_mem_to_mib(num_val, key_hint=key_hint)
+        return _bytes_or_mem_to_mib(num_val, key_hint=key_hint, default_unit=default_unit)
     num = float(m.group(1))
     unit = (m.group(2) or "").lower()
     if unit == "b":
@@ -157,7 +176,7 @@ def _bytes_or_mem_to_mib(value: Any, *, key_hint: str = "") -> int | None:
         return int(round(num * 1024.0))
     if unit in ("tb", "tib"):
         return int(round(num * 1024.0 * 1024.0))
-    return _bytes_or_mem_to_mib(num, key_hint=key_hint)
+    return _bytes_or_mem_to_mib(num, key_hint=key_hint, default_unit=default_unit)
 
 
 def _lookup_first(card: Mapping[str, Any], keys: Sequence[str]) -> tuple[str, Any] | None:
@@ -645,11 +664,10 @@ def parse_hygon_smi_json(
 
     for idx, card in card_entries:
         name = _extract_name(card, default_name=default_name)
-        if filter_re is not None and not filter_re.search(name):
-            continue
         uuid = _extract_uuid(card, index=idx)
         mem_used, mem_total = _extract_vram(card)
         raw_mem_by_idx[idx] = mem_used
+        # Check excluded indices BEFORE gpuFilter (matching nvidia_smi.py so faulty DCUs stay shielded!)
         if idx in excluded_set:
             gpu_metric: dict[str, Any] = {
                 "index": idx,
@@ -669,6 +687,8 @@ def parse_hygon_smi_json(
                 "excludedReason": excl_reasons.get(str(idx), "hardware_fault"),
             }
         else:
+            if filter_re is not None and not filter_re.search(name):
+                continue
             power_w, power_limit_w = _extract_power(card)
             gpu_metric = {
                 "index": idx,
@@ -755,6 +775,63 @@ class _CollectorHandle:
         self._stop_fn()
 
 
+def _resolve_healthy_dcu_indices(
+    node: Mapping[str, Any],
+    live_node: Mapping[str, Any] | None,
+    excluded_set: set[int],
+) -> tuple[list[int] | None, bool]:
+    """Return `(healthy_indices_or_none, all_known_excluded)` when `excluded_set` is non-empty."""
+    if not excluded_set:
+        return None, False
+    known: set[int] = set()
+    for src in (live_node, node):
+        if not isinstance(src, Mapping):
+            continue
+        for g in src.get("gpus") or []:
+            if isinstance(g, Mapping) and not g.get("_syntheticExcluded"):
+                gi = num_or_null(g.get("index"))
+                if gi is not None and int(gi) >= 0:
+                    known.add(int(gi))
+        pmap = src.get("physicalToSlurmIndex") or src.get("physical_to_slurm_index")
+        if isinstance(pmap, Mapping):
+            for k in pmap.keys():
+                ki = num_or_null(k)
+                if ki is not None and int(ki) >= 0:
+                    known.add(int(ki))
+        raw_cnt = src.get("gpuCount") or src.get("gpu_count")
+        if raw_cnt is None and isinstance(src.get("meta"), Mapping):
+            raw_cnt = src["meta"].get("gpuCount") or src["meta"].get("gpu_count")
+        cnt_val = num_or_null(raw_cnt)
+        if cnt_val is not None and int(cnt_val) > 0:
+            known.update(range(int(cnt_val)))
+    if not known:
+        return None, False
+    healthy = sorted(i for i in known if i not in excluded_set)
+    if not healthy:
+        return [], True
+    return healthy, False
+
+
+def _synthesize_shielded_dcu(idx: int, excl_reasons: Mapping[str, str], default_name: str) -> dict[str, Any]:
+    return {
+        "index": idx,
+        "uuid": f"excluded-dcu-{idx}",
+        "name": f"Excluded {default_name}",
+        "util": 0,
+        "memUsedMiB": 0,
+        "memTotalMiB": 0,
+        "tempC": None,
+        "powerW": None,
+        "powerLimitW": None,
+        "fanPct": None,
+        "clockGrMHz": None,
+        "pstate": None,
+        "processes": [],
+        "excluded": True,
+        "excludedReason": excl_reasons.get(str(idx), "hardware_fault"),
+    }
+
+
 class HygonDcuCollector:
     """Zero-agent CollectorPlugin for Hygon DCU (`BW1000`/`gfx936`) and AMD ROCm GPUs."""
 
@@ -785,11 +862,6 @@ class HygonDcuCollector:
         ssh_target = node["ssh"]
         cfg = ctx.get_plugin_config() if (ctx is not None and hasattr(ctx, "get_plugin_config")) else {}
         binary = (cfg or {}).get("binary")
-        cmd = command or build_hygon_smi_command(binary=binary)
-
-        res = ctx.ssh_runner.exec(ssh_target, cmd, timeout_s=timeout_s)
-        stdout = str(res.get("stdout") or "")
-        stderr = str(res.get("stderr") or "").strip()
         now_ms = int(time.time() * 1000)
 
         live_node = ctx.store.get_node(node_id) if hasattr(ctx.store, "get_node") else None
@@ -803,9 +875,47 @@ class HygonDcuCollector:
             if isinstance(live_node, Mapping) and live_node.get("excludedGpuReasons") is not None
             else node.get("excludedGpuReasons")
         )
+        excluded_set = (
+            {int(i) for i in excluded if not isinstance(i, bool) and int(i) >= 0}
+            if excluded
+            else set()
+        )
+        excl_reason_map = dict(excluded_reasons or {})
         accel = str(node.get("accelerator") or "dcu").strip().lower()
         default_name = "Hygon DCU" if accel == "dcu" else "AMD ROCm GPU"
         gpu_filter = str(node["gpuFilter"]) if node.get("gpuFilter") else None
+
+        healthy_idxs: list[int] | None = None
+        if command is None and excluded_set:
+            healthy_idxs, all_excluded = _resolve_healthy_dcu_indices(node, live_node, excluded_set)
+            if all_excluded:
+                shielded = [_synthesize_shielded_dcu(i, excl_reason_map, default_name) for i in sorted(excluded_set)]
+                ctx.store.set_channel_status(
+                    node_id,
+                    "gpu",
+                    {"state": "connected", "error": "", "at": now_ms},
+                )
+                ctx.store.update_gpus(
+                    node_id,
+                    shielded,
+                    idle_util_threshold=idle_util,
+                    idle_mem_mib_threshold=idle_mem,
+                    now_ms=now_ms,
+                )
+                ctx.store.update_processes(
+                    node_id,
+                    [],
+                    idle_util_threshold=idle_util,
+                    idle_mem_mib_threshold=idle_mem,
+                    now_ms=now_ms,
+                )
+                return shielded, []
+
+        cmd = command or build_hygon_smi_command(binary=binary, device_indices=healthy_idxs)
+
+        res = ctx.ssh_runner.exec(ssh_target, cmd, timeout_s=timeout_s)
+        stdout = str(res.get("stdout") or "")
+        stderr = str(res.get("stderr") or "").strip()
 
         try:
             gpus, procs, smi_rc = parse_hygon_smi_output(
@@ -831,6 +941,13 @@ class HygonDcuCollector:
                 {"state": "error", "error": (stderr or f"hy-smi exit code {smi_rc}")[:300], "at": now_ms},
             )
             return [], []
+
+        if excluded_set and healthy_idxs is not None:
+            present = {int(g["index"]) for g in gpus}
+            for ex_idx in sorted(excluded_set):
+                if ex_idx not in present:
+                    gpus.append(_synthesize_shielded_dcu(ex_idx, excl_reason_map, default_name))
+            gpus.sort(key=lambda g: int(g["index"]))
 
         ctx.store.set_channel_status(
             node_id,
@@ -866,7 +983,6 @@ class HygonDcuCollector:
         ) or {}
         idle_util = float(mon_cfg.get("idleUtilThreshold", 5))
         idle_mem = float(mon_cfg.get("idleMemMiBThreshold", 500))
-        cmd = build_hygon_smi_command(binary=cfg.get("binary"))
 
         stop_event = threading.Event()
         node_id = str(node["id"])
@@ -877,7 +993,7 @@ class HygonDcuCollector:
                     self.poll_once(
                         node,
                         ctx,
-                        command=cmd,
+                        command=None,
                         timeout_s=timeout_s,
                         idle_util=idle_util,
                         idle_mem=idle_mem,

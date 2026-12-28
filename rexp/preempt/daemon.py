@@ -132,6 +132,10 @@ def _read_proc_comm(pid: int | None) -> str:
 def _pid_alive(pid: int | None) -> bool:
     if pid is None or pid <= 0:
         return False
+    if sys.platform == "win32":
+        from rexp.core.process import is_process_alive
+
+        return is_process_alive(int(pid))
     if sys.platform == "linux":
         parsed = _read_proc_stat_parsed(pid)
         if parsed is None:
@@ -465,33 +469,91 @@ def _read_proc_slurm_job_id(pid: int) -> str | None:
     return None
 
 
+def _collect_scope_cgroup_pids(
+    pid: int | None,
+    scope_unit: str | None,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> list[int]:
+    """Collect all PIDs inside a borrower's dedicated systemd scope cgroup v2 (Linux)."""
+    clean_scope = str(scope_unit or "").strip()
+    if not clean_scope or pid is None or pid <= 0:
+        return []
+    if proc_root == Path("/proc") and sys.platform != "linux":
+        return []
+    try:
+        cg_text = (proc_root / str(int(pid)) / "cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    cg_rel = ""
+    for line in cg_text.splitlines():
+        if line.startswith("0::"):
+            cg_rel = line[3:].strip()
+            break
+    if not cg_rel or clean_scope not in cg_rel.split("/"):
+        return []
+    procs_file = cgroup_root / cg_rel.lstrip("/") / "cgroup.procs"
+    try:
+        raw = procs_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[int] = []
+    for tok in raw.splitlines():
+        tok = tok.strip()
+        if tok.isdigit():
+            p = int(tok)
+            if p > 0:
+                out.append(p)
+    return sorted(set(out))
+
+
 def _safe_signal_target(
     pid: int | None,
     pgid: int | None,
     sig: int,
     *,
     expected_starttime: int | None = None,
+    extra_pids: Sequence[int] | None = None,
 ) -> None:
     if expected_starttime is not None and not _pid_matches_starttime(pid, expected_starttime):
         return
+    self_pid = os.getpid()
+    targets: set[int] = set()
+    if pid and pid > 0 and pid != self_pid:
+        targets.add(int(pid))
+    for ep in extra_pids or ():
+        if ep and int(ep) > 0 and int(ep) != self_pid:
+            targets.add(int(ep))
     if sys.platform == "win32":
-        if pid and pid > 0:
+        # Never pass CTRL_C_EVENT (0) or CTRL_BREAK_EVENT (1) to os.kill on Windows:
+        # GenerateConsoleCtrlEvent can broadcast interrupt to the shared console group!
+        if sig in (0, 1):
+            return
+        for p in sorted(targets):
             try:
-                os.kill(pid, sig)
+                os.kill(p, sig)
             except OSError:
                 pass
         return
-    if pgid and pgid > 0 and hasattr(os, "killpg"):
+    own_pgid: int | None = None
+    if hasattr(os, "getpgrp"):
+        try:
+            own_pgid = os.getpgrp()
+        except OSError:
+            own_pgid = None
+    if pgid and pgid > 1 and pgid != own_pgid and hasattr(os, "killpg"):
         try:
             os.killpg(pgid, sig)
-            return
         except ProcessLookupError:
             pass
         except OSError:
             pass
-    if pid and pid > 0:
+    # Always signal every individual tree/cgroup PID as well so children that called
+    # setsid()/setpgid() (separate PGID from job.pgid) are also frozen & resumed.
+    for p in sorted(targets):
         try:
-            os.kill(pid, sig)
+            os.kill(p, sig)
         except OSError:
             pass
 
@@ -1250,6 +1312,7 @@ class PreemptDaemon:
                 if not _pid_matches_starttime(job.pid, job.pid_starttime_ticks):
                     self._terminate_borrower_tree(job)
                     remove_shm(job.shm_path)
+                    self._cleanup_borrow_script_locked(job)
                     job.shm_path = ""
                     job.scope_unit = ""
                     job.state = BorrowJobState.FAILED
@@ -1782,11 +1845,13 @@ class PreemptDaemon:
                 if raw_gpu is None:
                     raise ValueError("gpu_index is required")
                 gpu_idx = parse_strict_int(raw_gpu, "gpu_index")
-                if self.config.slurm_to_physical_gpu:
+                trigger_val = str(req.get("trigger") or "control_api")
+                if trigger_val.startswith("slurm") and self.config.slurm_to_physical_gpu:
                     gpu_idx = self.config.resolve_physical_gpu(gpu_idx)
                 res = self.release_owner(
                     gpu_idx,
                     job_id=req.get("job_id") or req.get("jobId"),
+                    trigger=trigger_val,
                 )
                 return {"ok": True, "data": res}
             if action == "SUBMIT_BORROW":
@@ -2108,7 +2173,13 @@ class PreemptDaemon:
                 "lendingEligible": is_lending_eligible,
             }
 
-    def release_owner(self, gpu_index: int, *, job_id: str | None = None) -> dict[str, Any]:
+    def release_owner(
+        self,
+        gpu_index: int,
+        *,
+        job_id: str | None = None,
+        trigger: str = "slurm_epilog",
+    ) -> dict[str, Any]:
         glock = self._get_gpu_lock(gpu_index)
         with glock:
             with self._lock:
@@ -2121,7 +2192,52 @@ class PreemptDaemon:
                         "reason": "job_id_mismatch",
                         "state": sm.state.value,
                     }
+
+            # State B (#59 SIGSEGV) guard: if the owner is checkpointed and still alive,
+            # NEVER blindly flip shm to ACTIVE (checkpointed=False); restore owner first
+            # (reclaiming any active borrower on this GPU) and fail closed if restore fails.
+            if owner is not None and owner.checkpointed:
+                owner_alive = bool(
+                    owner.pid and _pid_matches_starttime(owner.pid, owner.pid_starttime_ticks)
+                )
+                if owner_alive:
+                    reclaim_res = self.reclaim_gpu(
+                        gpu_index,
+                        reason=f"release_owner:{job_id or owner.job_id}",
+                        trigger=trigger,
+                    )
+                    with self._lock:
+                        sm = self._ensure_gpu_slot_locked(gpu_index)
+                        owner = self._owners.get(gpu_index)
+                        still_ckpt = bool(
+                            owner is not None
+                            and owner.checkpointed
+                            and owner.pid
+                            and _pid_matches_starttime(owner.pid, owner.pid_starttime_ticks)
+                        )
+                        cur_state_val = sm.state.value
+                    if reclaim_res.get("error") == "owner_restore_failed" or still_ckpt:
+                        return {
+                            "gpuIndex": gpu_index,
+                            "released": False,
+                            "reason": "owner_restore_failed",
+                            "error": "owner_restore_failed",
+                            "state": cur_state_val,
+                        }
+
+            owner_was_checkpointed = False
+            with self._lock:
+                sm = self._ensure_gpu_slot_locked(gpu_index)
+                owner = self._owners.get(gpu_index)
+                if owner is not None and job_id and owner.job_id != str(job_id):
+                    return {
+                        "gpuIndex": gpu_index,
+                        "released": False,
+                        "reason": "job_id_mismatch",
+                        "state": sm.state.value,
+                    }
                 if owner is not None:
+                    owner_was_checkpointed = bool(owner.checkpointed)
                     self._owners.pop(gpu_index, None)
                     self._trackers[gpu_index].reset(owner_pid=None)
                     if sm.state == GpuPreemptState.BORROWED_FROM_OWNER:
@@ -2135,7 +2251,9 @@ class PreemptDaemon:
                         sm.state = GpuPreemptState.IDLE_FREE
 
             if owner is not None:
-                if owner.shm_path and os.path.isfile(owner.shm_path):
+                # Only flip shm -> ACTIVE when owner is NOT checkpointed (either never checkpointed
+                # or already restored above). If owner exited while checkpointed, just unlink shm.
+                if not owner_was_checkpointed and owner.shm_path and os.path.isfile(owner.shm_path):
                     try:
                         write_shm_state(owner.shm_path, REXP_STATE_ACTIVE, checkpointed=False)
                     except OSError:
@@ -2145,7 +2263,7 @@ class PreemptDaemon:
                 self._record_event(
                     gpu_index=gpu_index,
                     event="RELEASE_OWNER",
-                    trigger="slurm_epilog",
+                    trigger=trigger,
                     owner_job_id=owner.job_id,
                     detail="Owner released GPU",
                 )
@@ -2173,7 +2291,7 @@ class PreemptDaemon:
                 borr = self._borrow_jobs.get(borr_id) if borr_id else None
                 cur_state = sm.state
 
-            if cur_state == GpuPreemptState.OWNER_ACTIVE and owner is not None and not owner.lent:
+            if cur_state == GpuPreemptState.OWNER_ACTIVE and owner is not None and not owner.lent and not owner.checkpointed:
                 if owner.shm_path and os.path.isfile(owner.shm_path):
                     write_shm_state(owner.shm_path, REXP_STATE_ACTIVE, checkpointed=False)
                 return {
@@ -2252,7 +2370,7 @@ class PreemptDaemon:
 
             # Step 2: Restore lent Owner (NEVER flip owner.shm -> ACTIVE if State B restore fails!)
             restore_ok = True
-            if owner is not None and owner.lent:
+            if owner is not None and (owner.lent or owner.checkpointed):
                 restore_ok = self._restore_lent_owner_under_glock(
                     gpu_index,
                     owner,
@@ -2636,10 +2754,59 @@ class PreemptDaemon:
         return str(gpu_index)
 
     def _borrower_tree_pids(self, job: BorrowJobRecord) -> list[int]:
-        """Return live process tree PIDs for a borrower after verifying root starttime."""
+        """Return live process tree PIDs for a borrower (including systemd scope cgroup members) after verifying root starttime."""
         if not _pid_matches_starttime(job.pid, job.pid_starttime_ticks):
             return []
-        return _collect_process_tree_pids(job.pid, job.pgid)
+        pids = set(_collect_process_tree_pids(job.pid, job.pgid))
+        if job.scope_unit:
+            pids.update(_collect_scope_cgroup_pids(job.pid, job.scope_unit))
+        return sorted(pids)
+
+    def _signal_borrower_tree_locked(
+        self,
+        job: BorrowJobRecord,
+        sig: int,
+        *,
+        extra_pids: Sequence[int] | None = None,
+    ) -> list[int]:
+        """Deliver SIGSTOP/SIGCONT to job.pgid AND all process-tree / systemd-scope / CUDA PIDs."""
+        if not job.pid or not _pid_matches_starttime(job.pid, job.pid_starttime_ticks):
+            return []
+        tree_pids = set(self._borrower_tree_pids(job))
+        for cp in job.cuda_pids:
+            if _pid_matches_starttime(cp, job.cuda_pid_starttimes.get(cp)):
+                tree_pids.add(int(cp))
+        for ep in extra_pids or ():
+            if ep and int(ep) > 0:
+                tree_pids.add(int(ep))
+        tree_pids.discard(os.getpid())
+        _safe_signal_target(
+            job.pid,
+            job.pgid,
+            sig,
+            expected_starttime=job.pid_starttime_ticks,
+            extra_pids=sorted(tree_pids),
+        )
+        if sig == getattr(signal, "SIGSTOP", None):
+            after_pids = set(self._borrower_tree_pids(job)) - tree_pids
+            after_pids.discard(os.getpid())
+            for p in sorted(after_pids):
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    pass
+            tree_pids.update(after_pids)
+        return sorted(tree_pids)
+
+    def _borrow_script_path(self, borrow_id: str) -> Path:
+        return Path(self.config.runtime_dir) / "env" / f"borrow_{borrow_id}.sh"
+
+    def _cleanup_borrow_script_locked(self, job: BorrowJobRecord) -> None:
+        """Unlink the 0600 borrower launch/env script so env vars never linger on disk."""
+        try:
+            self._borrow_script_path(job.borrow_id).unlink(missing_ok=True)
+        except OSError as exc:
+            _LOG.debug("Failed to unlink borrow script for %s: %s", job.borrow_id, exc)
 
     def _find_borrower_cuda_pids(self, job: BorrowJobRecord, gpu_index: int | None = None) -> list[int]:
         """Find actual CUDA child process PIDs in the borrower tree (never mistakenly only `/bin/sh`)."""
@@ -2694,12 +2861,7 @@ class PreemptDaemon:
 
         if job.pid and _pid_matches_starttime(job.pid, job.pid_starttime_ticks):
             if hasattr(signal, "SIGSTOP"):
-                _safe_signal_target(
-                    job.pid,
-                    job.pgid,
-                    signal.SIGSTOP,
-                    expected_starttime=job.pid_starttime_ticks,
-                )
+                self._signal_borrower_tree_locked(job, signal.SIGSTOP, extra_pids=suspended)
 
         with self._lock:
             job.cuda_pids = list(suspended)
@@ -2730,12 +2892,7 @@ class PreemptDaemon:
         if job.shm_path and os.path.isfile(job.shm_path):
             write_shm_state(job.shm_path, REXP_STATE_FROZEN_BORROWER)
         if hasattr(signal, "SIGCONT"):
-            _safe_signal_target(
-                job.pid,
-                job.pgid,
-                signal.SIGCONT,
-                expected_starttime=job.pid_starttime_ticks,
-            )
+            self._signal_borrower_tree_locked(job, signal.SIGCONT)
 
         target_pids = list(job.cuda_pids) if job.cuda_pids else ([job.pid] if job.pid else [])
         try:
@@ -2900,7 +3057,7 @@ class PreemptDaemon:
                 os.chmod(env_dir, 0o711)
             except OSError:
                 pass
-            env_file = env_dir / f"borrow_{job.borrow_id}.sh"
+            env_file = self._borrow_script_path(job.borrow_id)
             env_flags = (
                 os.O_WRONLY
                 | os.O_CREAT
@@ -3105,7 +3262,7 @@ class PreemptDaemon:
             except OSError:
                 pass
         remove_shm(job.shm_path)
-        (Path(self.config.runtime_dir) / "env" / f"borrow_{job.borrow_id}.sh").unlink(missing_ok=True)
+        self._cleanup_borrow_script_locked(job)
         job.shm_path = ""
         job.scope_unit = ""
         return did_suspend
@@ -3263,6 +3420,7 @@ class PreemptDaemon:
             except OSError:
                 pass
         remove_shm(job.shm_path)
+        self._cleanup_borrow_script_locked(job)
         now = _now_ms()
         with self._lock:
             job.shm_path = ""
@@ -3725,6 +3883,7 @@ class PreemptDaemon:
             except OSError:
                 pass
         remove_shm(job.shm_path)
+        self._cleanup_borrow_script_locked(job)
         now = _now_ms()
         with self._lock:
             if job.state != BorrowJobState.FROZEN:

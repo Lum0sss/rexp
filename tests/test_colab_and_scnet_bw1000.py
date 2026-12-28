@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -145,6 +146,14 @@ def main() -> int:
             print(json.dumps({"sessions": active}))
 
     elif sub == "new":
+        delay_file = cfg / "new_delay_s"
+        if delay_file.exists():
+            try:
+                delay_val = float(delay_file.read_text(encoding="utf-8").strip())
+                if delay_val > 0:
+                    time.sleep(delay_val)
+            except ValueError:
+                pass
         name = None
         gpu = None
         tpu = None
@@ -1022,6 +1031,169 @@ class TestHygonDcuCollectorBW1000(unittest.TestCase):
                 self.assertEqual(bw_node["gpus"][0]["util"], 45)
                 self.assertEqual(bw_node["gpus"][0]["processes"][0]["pid"], 5150)
                 self.assertEqual(bw_node["gpus"][0]["processes"][0]["user"], "bob")
+            finally:
+                ssh_runner.stop_all()
+                store.close()
+
+    def test_sub_1mib_byte_counts_excluded_before_gpu_filter_and_dash_d_flag(self) -> None:
+        # 1. Sub-1 MiB byte-count fields MUST NOT be misinterpreted as MiB!
+        small_bytes_payload = {
+            "card0": {
+                "DCU use (%)": "5",
+                "VRAM Total Memory (B)": "68719476736",
+                "vram_used": 524288,  # 512 KiB in bytes -> 0 MiB (NOT 524288 MiB!)
+                "Unique ID": "0xsmall0",
+                "Card series": "BW1000",
+                "Processes": [
+                    {"pid": 1001, "process_name": "/usr/bin/python3", "VRAM Used": 524288},
+                    {"pid": 1002, "process_name": "/usr/bin/worker", "used_memory": "65536"},
+                    {"pid": 1003, "process_name": "/usr/bin/trainer", "vram_used": 800000},
+                    {"pid": 1004, "process_name": "/usr/bin/explicit_mib", "usedMiB": 4096},
+                    {"pid": 1005, "process_name": "/usr/bin/explicit_unit", "vram_used": "2048 MiB"},
+                ],
+            },
+            "card1": {
+                "DCU use (%)": "10",
+                "memTotalMiB": 65536,
+                "memUsedMiB": 512,
+                "Unique ID": "0xsmall1",
+                "Card series": "BW1000",
+            },
+        }
+        gpus, procs = parse_hygon_smi_json(small_bytes_payload)
+        self.assertEqual(gpus[0]["memUsedMiB"], 0)
+        self.assertEqual(gpus[1]["memTotalMiB"], 65536)
+        self.assertEqual(gpus[1]["memUsedMiB"], 512)
+        by_pid = {p["pid"]: p["usedMiB"] for p in procs}
+        self.assertEqual(by_pid[1001], 0)
+        self.assertEqual(by_pid[1002], 0)
+        self.assertEqual(by_pid[1003], 1)
+        self.assertEqual(by_pid[1004], 4096)
+        self.assertEqual(by_pid[1005], 2048)
+
+        # 2. excludedGpus checked BEFORE gpuFilter regex so faulty excluded DCU stays shielded
+        filter_payload = {
+            "card0": {
+                "Card model": "[N/A]",
+                "Unique ID": "0xfault0",
+                "VRAM Total Memory (B)": "68719476736",
+            },
+            "card1": {
+                "Card series": "BW1000",
+                "Unique ID": "0xbw1",
+                "DCU use (%)": "25",
+                "VRAM Total Memory (B)": "68719476736",
+                "VRAM Total Used Memory (B)": "1073741824",
+            },
+            "card2": {
+                "Card model": "Other Accelerator",
+                "Unique ID": "0xother2",
+                "DCU use (%)": "0",
+                "VRAM Total Memory (B)": "17179869184",
+                "VRAM Total Used Memory (B)": "0",
+            },
+        }
+        fgpus, _ = parse_hygon_smi_json(
+            filter_payload,
+            excluded_gpus=[0],
+            excluded_gpu_reasons={"0": "ecc_dead"},
+            gpu_filter="BW1000",
+        )
+        self.assertEqual([g["index"] for g in fgpus], [0, 1])
+        self.assertTrue(fgpus[0]["excluded"])
+        self.assertEqual(fgpus[0]["excludedReason"], "ecc_dead")
+        self.assertEqual(fgpus[1]["name"], "BW1000")
+
+        # 3. build_hygon_smi_command emits `-d <healthy_idxs>` and poll_once passes it on excluded DCU nodes
+        cmd_d = build_hygon_smi_command(device_indices=[1, 2])
+        self.assertIn("-d 1,2", cmd_d)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            argv_log = tmp_path / "smi_argv.log"
+            fake_ssh_py = tmp_path / "_fake_dcu_ssh.py"
+            healthy_payload = {
+                "card1": {
+                    "DCU use (%)": "33",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "4294967296",
+                    "Unique ID": "0xbw-card1",
+                    "Card series": "BW1000",
+                },
+                "card2": {
+                    "DCU use (%)": "0",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "0",
+                    "Unique ID": "0xbw-card2",
+                    "Card series": "BW1000",
+                },
+            }
+            fake_ssh_py.write_text(
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(argv_log)!r}).write_text(' '.join(sys.argv[1:]), encoding='utf-8')\n"
+                f"print(json.dumps({healthy_payload!r}))\n"
+                "print('---REXP-PS---:0')\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                ssh_shim = tmp_path / "dcu_ssh.cmd"
+                ssh_shim.write_text(f'@echo off\r\n"{sys.executable}" "{fake_ssh_py}" %*\r\n', encoding="utf-8")
+            else:
+                ssh_shim = tmp_path / "dcu_ssh"
+                ssh_shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_ssh_py}" "$@"\n', encoding="utf-8")
+                ssh_shim.chmod(0o755)
+
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            ssh_runner = SshRunner(binary=str(ssh_shim))
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=ssh_runner,
+            )
+            node = store.upsert_node(
+                {
+                    "id": "node-bw-excl",
+                    "name": "BW1000 Excluded Node",
+                    "provider": "static-ssh",
+                    "accelerator": "dcu",
+                    "excludedGpus": [0],
+                    "excludedGpuReasons": {"0": "hardware_fault"},
+                    "physicalToSlurmIndex": {"1": 0, "2": 1},
+                    "ssh": {"host": "198.51.100.66", "user": "tester"},
+                }
+            )
+            ctx = PluginContext(host, "collectors", "hygon-dcu")
+            coll = HygonDcuCollector()
+            try:
+                polled_gpus, _ = coll.poll_once(node, ctx)
+                self.assertTrue(argv_log.is_file())
+                invoked_cmd = argv_log.read_text(encoding="utf-8")
+                self.assertIn("-d 1,2", invoked_cmd)
+                self.assertEqual([g["index"] for g in polled_gpus], [0, 1, 2])
+                self.assertTrue(polled_gpus[0]["excluded"])
+                self.assertEqual(polled_gpus[0]["excludedReason"], "hardware_fault")
+                self.assertEqual(polled_gpus[1]["memUsedMiB"], 4096)
+
+                # All-excluded DCU node skips SSH invocation completely and emits shielded card 0
+                argv_log.unlink()
+                all_excl_node = store.upsert_node(
+                    {
+                        "id": "node-bw-all-excl",
+                        "name": "BW1000 All Excluded",
+                        "provider": "static-ssh",
+                        "accelerator": "dcu",
+                        "excludedGpus": [0],
+                        "excludedGpuReasons": {"0": "dead_dcu"},
+                        "meta": {"gpuCount": 1},
+                        "ssh": {"host": "198.51.100.67", "user": "tester"},
+                    }
+                )
+                all_gpus, _ = coll.poll_once(all_excl_node, ctx)
+                self.assertFalse(argv_log.exists(), "All-excluded DCU node must NOT run hy-smi")
+                self.assertEqual(len(all_gpus), 1)
+                self.assertTrue(all_gpus[0]["excluded"])
+                self.assertEqual(all_gpus[0]["excludedReason"], "dead_dcu")
             finally:
                 ssh_runner.stop_all()
                 store.close()
@@ -2667,6 +2839,220 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
             new_calls_2 = [t for args, t in recorded_timeouts if args and args[0] == "new"]
             self.assertEqual(len(new_calls_2), 1)
             self.assertEqual(float(new_calls_2[0]), 300.0)
+
+    def test_colab_m2a_auth_get_routes_cancel_ownership_pooled_script_and_toctou_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_cli = _write_fake_colab_cli(tmp_path)
+            cfg_dir = tmp_path / "acct-m2a"
+            _write_oauth_token(cfg_dir, ccu_balance=80.0, burn_rate=1.0)
+            allowed_dir = tmp_path / "scripts"
+            allowed_dir.mkdir()
+            local_script = allowed_dir / "train.py"
+            local_script.write_text("print('local')\n", encoding="utf-8")
+
+            prov = ColabProvider(
+                binary=str(fake_cli),
+                default_account="m2a",
+                accounts={"m2a": {"configDir": str(cfg_dir), "maxConcurrency": 1}},
+            )
+            sched = ColabScheduler(
+                prov,
+                db_path=":memory:",
+                allowed_script_roots=[allowed_dir],
+                auto_start=False,
+            )
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            bob = _writer_user("writer-bob")
+            carol = _writer_user("writer-carol")
+            admin = _admin_user()
+            try:
+                # 1. Explicit _require_authenticated on ALL 4 GET routes -> 401 when user=None
+                for get_path in (
+                    "/api/plugins/colab/status",
+                    "/api/plugins/colab/sessions",
+                    "/api/plugins/colab/jobs",
+                    "/api/plugins/colab/jobs/nonexistent/logs",
+                ):
+                    with self.assertRaises(RouteError) as unauth_err:
+                        router.dispatch("GET", get_path, user=None)
+                    self.assertEqual(unauth_err.exception.status, 401, get_path)
+
+                # 2. mode="pooled" + local script path rejected cleanly with 400 INVALID_REQUEST
+                with self.assertRaises(RouteError) as pooled_script_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/jobs/submit",
+                        body={
+                            "mode": "pooled",
+                            "script": str(local_script),
+                            "account": "m2a",
+                        },
+                        user=bob,
+                    )
+                self.assertEqual(pooled_script_err.exception.status, 400)
+                self.assertEqual(pooled_script_err.exception.code, "INVALID_REQUEST")
+                self.assertIn("ephemeral", pooled_script_err.exception.message.lower())
+
+                # 3. Ownership check on cancel_job: carol CANNOT cancel bob's job (403); bob & admin CAN
+                _, bob_job = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "ephemeral",
+                        "command": "print('bob-work')",
+                        "args": ["--sleep", "10.0"],
+                        "account": "m2a",
+                    },
+                    user=bob,
+                )
+                bob_jid = bob_job["job"]["jobId"]
+
+                with self.assertRaises(RouteError) as carol_cancel_err:
+                    router.dispatch(
+                        "POST",
+                        f"/api/plugins/colab/jobs/{bob_jid}/cancel",
+                        body={"confirm": True},
+                        user=carol,
+                    )
+                self.assertEqual(carol_cancel_err.exception.status, 403)
+                self.assertEqual(carol_cancel_err.exception.code, "FORBIDDEN")
+
+                # Owner bob CAN cancel his own job
+                _, bob_cancel_ok = router.dispatch(
+                    "POST",
+                    f"/api/plugins/colab/jobs/{bob_jid}/cancel",
+                    body={"confirm": True},
+                    user=bob,
+                )
+                self.assertEqual(bob_cancel_ok["job"]["status"], "cancelled")
+
+                # Admin CAN cancel bob's job
+                _, bob_job2 = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "ephemeral",
+                        "command": "print('bob-work-2')",
+                        "args": ["--sleep", "10.0"],
+                        "account": "m2a",
+                    },
+                    user=bob,
+                )
+                _, adm_cancel_ok = router.dispatch(
+                    "POST",
+                    f"/api/plugins/colab/jobs/{bob_job2['job']['jobId']}/cancel",
+                    body={"confirm": True},
+                    user=admin,
+                )
+                self.assertEqual(adm_cancel_ok["job"]["status"], "cancelled")
+
+                # 4. TOCTOU serialization: concurrent create_session calls on maxConcurrency=1
+                #    with real CLI delay -> EXACTLY 1 succeeds, 1 fails with 409, and only 1 live session!
+                (cfg_dir / "new_delay_s").write_text("0.25", encoding="utf-8")
+                barrier = threading.Barrier(2)
+                outcomes: list[tuple[str, Any]] = []
+                out_lock = threading.Lock()
+
+                def _race_create(idx: int) -> None:
+                    barrier.wait(timeout=5.0)
+                    try:
+                        res = router.dispatch(
+                            "POST",
+                            "/api/plugins/colab/sessions",
+                            body={"name": f"race-s-{idx}", "gpu": "T4", "account": "m2a"},
+                            user=bob,
+                        )[1]
+                        with out_lock:
+                            outcomes.append(("ok", res["name"]))
+                    except RouteError as exc:
+                        with out_lock:
+                            outcomes.append(("err", (exc.status, exc.code)))
+
+                t1 = threading.Thread(target=_race_create, args=(1,))
+                t2 = threading.Thread(target=_race_create, args=(2,))
+                t1.start()
+                t2.start()
+                t1.join(timeout=15.0)
+                t2.join(timeout=15.0)
+
+                ok_names = [v for kind, v in outcomes if kind == "ok"]
+                err_items = [v for kind, v in outcomes if kind == "err"]
+                self.assertEqual(len(ok_names), 1, outcomes)
+                self.assertEqual(len(err_items), 1, outcomes)
+                self.assertEqual(err_items[0], (409, "CONCURRENCY_LIMIT_EXCEEDED"))
+                self.assertEqual(len(prov.list_active_sessions_for_account("m2a")), 1)
+
+                # Clean up winning session before racing create_session vs submit_job(rejectIfBusy=True)
+                router.dispatch(
+                    "POST",
+                    f"/api/plugins/colab/sessions/{ok_names[0]}/stop",
+                    body={"confirm": True, "account": "m2a"},
+                    user=bob,
+                )
+
+                race2_outcomes: list[tuple[str, Any]] = []
+                create_started = threading.Event()
+                orig_create = prov.create_session
+
+                def _signaling_create(*a, **kw):
+                    create_started.set()
+                    return orig_create(*a, **kw)
+
+                prov.create_session = _signaling_create  # type: ignore[method-assign]
+                try:
+                    def _do_create() -> None:
+                        try:
+                            res = router.dispatch(
+                                "POST",
+                                "/api/plugins/colab/sessions",
+                                body={"name": "race-vs-job", "gpu": "T4", "account": "m2a"},
+                                user=bob,
+                            )[1]
+                            with out_lock:
+                                race2_outcomes.append(("create_ok", res["name"]))
+                        except RouteError as exc:
+                            with out_lock:
+                                race2_outcomes.append(("create_err", exc.status))
+
+                    tc = threading.Thread(target=_do_create)
+                    tc.start()
+                    self.assertTrue(create_started.wait(timeout=5.0))
+                    # While create_session is actively provisioning in-flight, submit_job(rejectIfBusy=True)
+                    # MUST observe the pending reservation and fail immediately with 429!
+                    with self.assertRaises(RouteError) as busy_err:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/colab/jobs/submit",
+                            body={
+                                "mode": "ephemeral",
+                                "command": "print('raced')",
+                                "account": "m2a",
+                                "rejectIfBusy": True,
+                            },
+                            user=bob,
+                        )
+                    self.assertEqual(busy_err.exception.status, 429)
+                    self.assertEqual(busy_err.exception.code, "CONCURRENCY_LIMIT_EXCEEDED")
+                    tc.join(timeout=15.0)
+                    self.assertEqual(race2_outcomes, [("create_ok", "race-vs-job")])
+                finally:
+                    prov.create_session = orig_create  # type: ignore[method-assign]
+            finally:
+                sched.close()
+                store.close()
 
 
 if __name__ == "__main__":

@@ -1,10 +1,12 @@
 """100% Real Integration Tests for Kernel I/O: SQLite, OS Subprocesses, YAML, SSE, OnDemand & PluginHost."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,7 +20,7 @@ from rexp.hub.kernel.registry import PluginRegistry
 from rexp.hub.kernel.sse import SseHub, format_sse_frame
 from rexp.hub.kernel.ssh_runner import SshRunner
 from rexp.hub.kernel.store import TelemetryStore
-from rexp.hub.plugins.auth import NoneAuthPlugin
+from rexp.hub.plugins.auth import ForwardAuthPlugin, NoneAuthPlugin
 
 
 class TestRealSqliteTelemetryStore(unittest.TestCase):
@@ -174,6 +176,67 @@ class TestRealSshRunnerSubprocesses(unittest.TestCase):
                 runner.stop_all()
         self.assertEqual(runner.active_process_count, 0)
 
+    def test_exec_reaps_child_and_closes_pipes_on_non_timeout_oserror(self) -> None:
+        runner = SshRunner()
+        py = f'"{sys.executable}"'
+
+        # 1. Real early-exiting child with large stdin_data leaves zero active procs
+        res_early = runner.exec(
+            {"local": True},
+            f'{py} -c "import sys; sys.exit(0)"',
+            timeout_s=5.0,
+            stdin_data="X" * (256 * 1024),
+        )
+        self.assertTrue(res_early["ok"], res_early)
+        self.assertEqual(runner.active_process_count, 0)
+
+        # 2. Real sleeping OS child whose communicate() raises BrokenPipeError MUST be killed,
+        #    reaped promptly (NOT left alive for 30s), have all pipes closed, and clear _active_procs!
+        import rexp.hub.kernel.ssh_runner as ssh_runner_mod
+
+        spawned: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        class _BrokenPipeFaultPopen(real_popen):  # type: ignore[misc,valid-type]
+            def __init__(self, args, *rest, **kwargs):
+                super().__init__(args, *rest, **kwargs)
+                self._inject_epipe = isinstance(args, (list, tuple)) and any(
+                    "time.sleep(30)" in str(a) for a in args
+                )
+                if self._inject_epipe:
+                    spawned.append(self)
+
+            def communicate(self, input=None, timeout=None):  # noqa: A002
+                if self._inject_epipe:
+                    raise BrokenPipeError(errno.EPIPE, "Broken pipe during stdin write")
+                return super().communicate(input=input, timeout=timeout)
+
+        orig_popen = ssh_runner_mod.subprocess.Popen
+        ssh_runner_mod.subprocess.Popen = _BrokenPipeFaultPopen  # type: ignore[assignment]
+        try:
+            t0 = time.monotonic()
+            res_err = runner.exec(
+                {"local": True},
+                f'{py} -c "import time; time.sleep(30)"',
+                timeout_s=10.0,
+                stdin_data="payload",
+            )
+            elapsed = time.monotonic() - t0
+        finally:
+            ssh_runner_mod.subprocess.Popen = orig_popen  # type: ignore[assignment]
+
+        self.assertFalse(res_err["ok"])
+        self.assertEqual(res_err["returncode"], -1)
+        self.assertIn("broken pipe", res_err["stderr"].lower())
+        self.assertLess(elapsed, 4.5, "Child process was not terminated promptly on BrokenPipeError")
+        self.assertEqual(runner.active_process_count, 0)
+        self.assertEqual(len(spawned), 1)
+        proc = spawned[0]
+        self.assertIsNotNone(proc.poll(), "Child process MUST be reaped after non-timeout OSError")
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                self.assertTrue(stream.closed, "Subprocess pipe FD leaked after non-timeout OSError")
+
 
 class TestRealRegistrySseAndHost(unittest.TestCase):
     def test_registry_merge_order_atomic_0600_save_never_persists_mock(self) -> None:
@@ -327,6 +390,30 @@ class TestRealRegistrySseAndHost(unittest.TestCase):
                 pfile.write_text("schemaVersion: 1\nplugins:\n  modules:\n    toggle-mod:\n      enabled: true\n", encoding="utf-8")
                 host.reload_manifest()
                 self.assertTrue(router.dispatch("GET", "/api/plugins/toggle/ping")[0])
+
+                # PluginHost.set_enabled("auth", ..., False) immediately re-resolves active auth and fails closed!
+                fa = ForwardAuthPlugin(
+                    trust_proxy_headers=True,
+                    trusted_proxies=("127.0.0.1",),
+                    admin_groups=("admins",),
+                )
+                host.register_auth(fa, enabled=True)
+                pfile.write_text(
+                    "schemaVersion: 1\nauth:\n  strategy: forward-auth\nplugins:\n  auth:\n    forward-auth:\n      enabled: true\n",
+                    encoding="utf-8",
+                )
+                host.reload_manifest()
+                hdrs_ok = {"x-auth-request-user": "alice", "x-auth-request-groups": "admins"}
+                self.assertFalse(host.is_auth_fail_closed)
+                self.assertIsNotNone(host.authenticate(hdrs_ok, remote_addr="127.0.0.1"))
+
+                host.set_enabled("auth", "forward-auth", False)
+                self.assertTrue(host.is_auth_fail_closed)
+                self.assertIsNone(host.authenticate(hdrs_ok, remote_addr="127.0.0.1"))
+
+                host.set_enabled("auth", "forward-auth", True)
+                self.assertFalse(host.is_auth_fail_closed)
+                self.assertIsNotNone(host.authenticate(hdrs_ok, remote_addr="127.0.0.1"))
             finally:
                 host.stop_all()
                 store.close()

@@ -1319,7 +1319,12 @@ class JobsModulePlugin:
             _resolve_submission_user(ctx, sched, caller, body)
             try:
                 spec = SubmitJobSpec.from_dict(body)
-                allowed_roots = _allowed_log_roots(ctx, sched)
+                spec_workdir = str(spec.workdir or "").strip()
+                allowed_roots = _allowed_log_roots(
+                    ctx,
+                    sched,
+                    extra_roots=(spec_workdir,) if spec_workdir else (),
+                )
                 if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
                     raise RouteError(
                         400,
@@ -1452,8 +1457,7 @@ class JobsModulePlugin:
                     return True
 
                 if meta_user is None and detail_user is None and job_uid is None:
-                    if submit_as_user:
-                        raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
+                    raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
                 else:
                     # Explicitly block non-admin cancellation of protected, system, or Hub service user jobs
                     if job_uid is not None and job_uid < 1000:

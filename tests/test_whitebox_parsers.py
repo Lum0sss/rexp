@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from email.message import Message
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -751,35 +752,20 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
     def test_hub_mcp_exposes_13_unified_and_legacy_tools(self) -> None:
         import asyncio
         from rexp.hub.mcp import build_hub_mcp
+        from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS
 
-        unified_14 = {
-            "monitor_snapshot",
-            "node_health_check",
-            "slurm_capabilities",
-            "slurm_jobs",
-            "slurm_history",
-            "slurm_job_logs",
-            "slurm_submit_job",
-            "slurm_cancel_job",
-            "slurm_drain_gpu",
-            "slurm_resume_gpu",
-            "slurm_report_job",
-            "cloud_instances",
-            "cloud_wallet",
-            "zone_storage_info",
-            "zone_storage_update",
-            "zone_storage_reset",
-        }
+        unified_26 = {spec["name"] for spec in MCP_TOOL_SPECS}
+        self.assertEqual(len(unified_26), 26)
         mcp_default = build_hub_mcp(base_url="http://127.0.0.1:8800")
         self.assertEqual(mcp_default.name, "rexp-lab-hub")
         default_names = {t.name for t in asyncio.run(mcp_default.list_tools())}
-        self.assertTrue(unified_14.issubset(default_names), f"Missing unified tools: {unified_14 - default_names}")
+        self.assertTrue(unified_26.issubset(default_names), f"Missing unified tools: {unified_26 - default_names}")
         for legacy_req in ("cluster_overview", "submit_experiment", "admin_expedite", "admin_join_token", "manage_run"):
             self.assertIn(legacy_req, default_names)
 
         mcp_unified_only = build_hub_mcp(base_url="http://127.0.0.1:8800", include_legacy=False)
         only_names = {t.name for t in asyncio.run(mcp_unified_only.list_tools())}
-        self.assertEqual(only_names, unified_14)
+        self.assertEqual(only_names, unified_26)
 
         # P2-4: slurm_cancel_job MUST strictly require confirm is True (reject truthy non-bools like "false" or 1)
         cancel_tool = mcp_default._tool_manager.get_tool("slurm_cancel_job")
@@ -986,6 +972,13 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
 
             admin_ctx.registry.cfg["hosts"][0]["apiKey"] = "top-secret-key"
             admin_ctx.registry.cfg["hosts"][0]["nestedAuth"] = {"sshPassword": "pw", "safe": "ok"}
+            admin_ctx.registry.cfg["hosts"][0]["ssh"] = {
+                "host": "198.51.100.10",
+                "keyFile": "/home/tester/.ssh/id_ed25519",
+                "configFile": "/home/tester/.ssh/config",
+                "key_file": "/home/tester/.ssh/id_rsa",
+                "config_file": "/home/tester/.ssh/alt_config",
+            }
             m3, saved_resp = admin_router.dispatch(
                 "POST",
                 "/api/plugins/nodes-admin/hosts",
@@ -995,8 +988,106 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
             self.assertTrue(m3)
             self.assertNotIn("apiKey", saved_resp["host"])
             self.assertEqual(saved_resp["host"].get("nestedAuth"), {"safe": "ok"})
+            # Nested ssh.keyFile / ssh.configFile MUST be redacted in HTTP response while preserved in registry
+            self.assertEqual(saved_resp["host"].get("ssh"), {"host": "198.51.100.10"})
+            self.assertEqual(
+                admin_ctx.registry.cfg["hosts"][0]["ssh"]["keyFile"],
+                "/home/tester/.ssh/id_ed25519",
+            )
+            self.assertEqual(
+                admin_ctx.registry.cfg["hosts"][0]["ssh"]["configFile"],
+                "/home/tester/.ssh/config",
+            )
+
+            # GET /api/plugins/nodes-admin/hosts MUST require admin (401 unauth, 403 viewer/writer, 200 admin)
+            viewer_user = AuthContext(user_id="bob", name="Bob", role="viewer")
+            writer_user = AuthContext(user_id="alice", name="Alice", role="writer")
+            with self.assertRaises(RouteError) as cm_unauth_hosts:
+                admin_router.dispatch("GET", "/api/plugins/nodes-admin/hosts", user=None)
+            self.assertEqual(cm_unauth_hosts.exception.status, 401)
+            for non_admin in (viewer_user, writer_user):
+                with self.assertRaises(RouteError) as cm_forb_hosts:
+                    admin_router.dispatch("GET", "/api/plugins/nodes-admin/hosts", user=non_admin)
+                self.assertEqual(cm_forb_hosts.exception.status, 403)
+            m_adm_list, adm_hosts = admin_router.dispatch("GET", "/api/plugins/nodes-admin/hosts", user=admin_user)
+            self.assertTrue(m_adm_list)
+            self.assertEqual(len(adm_hosts["hosts"]), 1)
+            self.assertNotIn("keyFile", json.dumps(adm_hosts))
+            self.assertNotIn("configFile", json.dumps(adm_hosts))
         finally:
             admin_store.close()
+
+        # AutoDL cold-start power_action populates tier cache via list_instances() when both tokens are set
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading as _threading
+
+        autodl_hits: list[tuple[str, str, str]] = []
+
+        class _ColdAutoDLHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                auth_tok = str(self.headers.get("Authorization") or "")
+                autodl_hits.append((self.path, auth_tok, str(body.get("instance_uuid") or "")))
+                if self.path == "/api/v1/instance":
+                    resp = {
+                        "code": "Success",
+                        "data": {
+                            "list": [{"uuid": "std-cold-1", "machine_alias": "std-1", "status": "shutdown"}],
+                            "max_page": 1,
+                        },
+                    }
+                elif self.path == "/api/v1/dev/instance/pro/list":
+                    resp = {
+                        "code": "Success",
+                        "data": {
+                            "list": [{"instance_uuid": "pro-cold-1", "name": "pro-1", "status": "shutdown"}],
+                            "max_page": 1,
+                        },
+                    }
+                elif self.path in ("/api/v1/dev/instance/pro/power_on", "/api/v1/instance/power_off"):
+                    resp = {"code": "Success", "data": {"ok": True}}
+                else:
+                    resp = {"code": "NotFound", "msg": self.path}
+                encoded = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        cold_srv = ThreadingHTTPServer(("127.0.0.1", 0), _ColdAutoDLHandler)
+        cold_base = f"http://127.0.0.1:{cold_srv.server_address[1]}"
+        cold_thread = _threading.Thread(target=cold_srv.serve_forever, daemon=True)
+        cold_thread.start()
+        try:
+            cold_prov = AutoDLProvider(
+                web_token="cold-web-tok",
+                dev_token="cold-dev-tok",
+                www_base=cold_base,
+                dev_base=cold_base,
+            )
+            # Cold start: _tier_by_id is empty, NEVER called list_instances() beforehand!
+            pro_res = cold_prov.power_action("pro-cold-1", "on")
+            self.assertTrue(pro_res["ok"])
+            self.assertEqual(pro_res["tier"], "pro")
+            self.assertIn(("/api/v1/dev/instance/pro/power_on", "cold-dev-tok", "pro-cold-1"), autodl_hits)
+
+            # Warm cache hit for standard instance does NOT re-call list_instances()
+            list_calls_before = sum(1 for p, _, _ in autodl_hits if p.endswith("/list") or p == "/api/v1/instance")
+            std_res = cold_prov.power_action("std-cold-1", "off")
+            self.assertTrue(std_res["ok"])
+            self.assertEqual(std_res["tier"], "standard")
+            list_calls_after = sum(1 for p, _, _ in autodl_hits if p.endswith("/list") or p == "/api/v1/instance")
+            self.assertEqual(list_calls_after, list_calls_before)
+            self.assertIn(("/api/v1/instance/power_off", "cold-web-tok", "std-cold-1"), autodl_hits)
+        finally:
+            cold_srv.shutdown()
+            cold_srv.server_close()
+            cold_thread.join(timeout=3.0)
 
         # P2-4 & P2-5 & P2-6 & P1-4: strict confirm, _find_store_node_for_slurm ssh preference, HubClient ca_cert, _gpu_ids_display
         from rexp.hub.plugins.modules.jobs import _find_store_node_for_slurm

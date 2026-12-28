@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import typer
 
-hub_app = typer.Typer(help="Central Hub multi-node control plane (headless HTTP API + CLI).", no_args_is_help=True)
+hub_app = typer.Typer(help="Unified Central Hub control plane (Web UI, REST/SSE API, MCP, and CLI).", no_args_is_help=True)
 
 
 def _hub_dir(directory: str | None) -> str:
@@ -61,16 +61,51 @@ def serve(
     tls_key: str = typer.Option(None, "--tls-key"),
     allow_http: bool = typer.Option(False, "--allow-http"),
     insecure_node_tls: bool = typer.Option(False, "--insecure-node-tls"),
+    server: str = typer.Option(
+        None,
+        "--server",
+        help="HTTP server backend: stdlib | asgi (defaults to stdlib for backward compatibility).",
+    ),
+    asgi: bool = typer.Option(
+        False,
+        "--asgi",
+        help="Launch FastAPI + Uvicorn + official FastMCP Streamable HTTP ASGI server (shorthand for --server asgi).",
+    ),
 ):
-    """Run the unified Open Micro-Kernel Hub HTTP/SSE server in the foreground."""
-    from rexp.hub.http_api import serve_hub
-
+    """Run the unified Open Micro-Kernel Hub HTTP/SSE/MCP server in the foreground."""
     if monitoring_mode is not None and monitoring_mode not in ("on-demand", "always"):
         raise typer.BadParameter("--monitoring-mode must be 'on-demand' or 'always'")
     if standby_grace is not None and standby_grace < 0:
         raise typer.BadParameter("--standby-grace must be >= 0")
+    if server is not None and server not in ("stdlib", "asgi"):
+        raise typer.BadParameter("--server must be 'stdlib' or 'asgi'")
+    if asgi and server == "stdlib":
+        raise typer.BadParameter("Cannot combine --asgi with --server stdlib")
 
+    backend = "asgi" if (asgi or server == "asgi") else "stdlib"
     extra_hosts = [h.strip() for h in allowed_hosts.split(",") if h.strip()] if allowed_hosts else None
+
+    if backend == "asgi":
+        from rexp.hub.asgi import serve_hub_asgi
+
+        serve_hub_asgi(
+            _hub_dir(hub_dir),
+            host,
+            port,
+            cert=tls_cert,
+            key=tls_key,
+            allow_http=allow_http,
+            verify_tls=not insecure_node_tls,
+            config_path=config,
+            plugins_config_path=plugins_config,
+            mock_mode=mock,
+            monitoring_mode=monitoring_mode,
+            standby_grace_s=standby_grace,
+            allowed_hosts=extra_hosts,
+        )
+        return
+
+    from rexp.hub.http_api import serve_hub
 
     serve_hub(
         _hub_dir(hub_dir),

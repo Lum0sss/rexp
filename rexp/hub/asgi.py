@@ -15,7 +15,6 @@ Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import json
@@ -23,7 +22,7 @@ import logging
 from pathlib import Path, PureWindowsPath
 import time
 from typing import Any, AsyncIterator, Mapping, Optional
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 import anyio
 from fastapi import FastAPI, Request, Response
@@ -72,7 +71,12 @@ from rexp.hub.store import HubStore
 from rexp.version import __version__
 
 _LOG = logging.getLogger("rexp.hub.asgi")
-_SINGLETON_LOWER = frozenset(h.lower() for h in _SINGLETON_SECURITY_HEADERS)
+_SINGLETON_LOWER = frozenset(h.lower() for h in _SINGLETON_SECURITY_HEADERS) | frozenset({"x-forwarded-proto"})
+_CORS_PREFLIGHT_HEADERS = {
+    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+}
 _SPECS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
 _MAX_JSON_BODY_BYTES = 1024 * 1024
 
@@ -574,17 +578,75 @@ def build_kernel_fastmcp(
     return fastmcp
 
 
-def _headers_from_scope(scope: Scope) -> tuple[dict[str, str], Counter[str]]:
-    raw_headers = scope.get("headers") or []
-    counts: Counter[str] = Counter()
-    hdrs: dict[str, str] = {}
-    for k_b, v_b in raw_headers:
-        k = k_b.decode("latin-1").lower()
-        v = v_b.decode("latin-1")
-        counts[k] += 1
-        if k not in hdrs:
-            hdrs[k] = v
-    return hdrs, counts
+class _AsgiHeaders(Mapping[str, str]):
+    """Case-insensitive multi-value ASGI header mapping matching `http.client.HTTPMessage` semantics."""
+
+    __slots__ = ("_raw", "_by_lower")
+
+    def __init__(self, raw_headers: Any) -> None:
+        raw: list[tuple[str, str]] = []
+        by_lower: dict[str, list[str]] = {}
+        for k_b, v_b in raw_headers or ():
+            k = k_b.decode("latin-1").lower() if isinstance(k_b, (bytes, bytearray)) else str(k_b).lower()
+            v = v_b.decode("latin-1") if isinstance(v_b, (bytes, bytearray)) else str(v_b)
+            raw.append((k, v))
+            by_lower.setdefault(k, []).append(v)
+        self._raw = raw
+        self._by_lower = by_lower
+
+    def get(self, key: str, default: Any = None) -> Any:
+        vals = self._by_lower.get(str(key).lower())
+        return vals[0] if vals else default
+
+    def get_all(self, key: str, failobj: Any = None) -> list[str] | Any:
+        vals = self._by_lower.get(str(key).lower())
+        return list(vals) if vals is not None else failobj
+
+    def count(self, key: str) -> int:
+        vals = self._by_lower.get(str(key).lower())
+        return len(vals) if vals is not None else 0
+
+    def __getitem__(self, key: str) -> str:
+        vals = self._by_lower.get(str(key).lower())
+        if not vals:
+            raise KeyError(key)
+        return vals[0]
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._by_lower
+
+    def __iter__(self) -> Any:
+        return iter(self._by_lower)
+
+    def __len__(self) -> int:
+        return len(self._by_lower)
+
+    def items(self) -> list[tuple[str, str]]:  # type: ignore[override]
+        return list(self._raw)
+
+
+def _headers_from_scope(scope: Scope) -> _AsgiHeaders:
+    return _AsgiHeaders(scope.get("headers") or ())
+
+
+def _paths_from_scope(scope: Scope) -> tuple[str, str, str, str]:
+    """Return `(raw_pathname, clean_path, norm_path, raw_norm_path)` with single percent-decoding.
+
+    ASGI `scope["path"]` is already percent-decoded once. When `scope["raw_path"]` is present,
+    decode it once for route checks and forward the raw percent-encoded path to `Router.dispatch()`
+    so `Router.match()` decodes `:param` segments exactly once (1:1 parity with `http_api.py`).
+    """
+    raw_path_bytes = scope.get("raw_path")
+    if isinstance(raw_path_bytes, (bytes, bytearray)) and raw_path_bytes:
+        raw_pathname = raw_path_bytes.decode("latin-1").split("?", 1)[0].split("#", 1)[0] or "/"
+        clean_path = unquote(raw_pathname)
+        norm_path = clean_path.rstrip("/") or "/"
+        raw_norm_path = raw_pathname.rstrip("/") or "/"
+        return raw_pathname, clean_path, norm_path, raw_norm_path
+    clean_path = str(scope.get("path") or "/")
+    norm_path = clean_path.rstrip("/") or "/"
+    raw_norm_path = quote(norm_path, safe="/:@!$&'()*+,;=-._~")
+    return clean_path, clean_path, norm_path, raw_norm_path
 
 
 def _remote_addr_from_scope(scope: Scope) -> str | None:
@@ -728,22 +790,32 @@ def create_hub_asgi_app(
         fa_cfg = hub_kernel.registry.get_plugin_config("auth", "forward-auth") or {}
         trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
         if _is_peer_trusted(remote_addr, trusted_nets):
-            raw_proto = str(headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
-            if raw_proto in ("http", "https"):
-                return raw_proto
+            proto_vals = (
+                headers.get_all("x-forwarded-proto")  # type: ignore[attr-defined]
+                if hasattr(headers, "get_all")
+                else [str(v) for k, v in headers.items() if str(k).lower() == "x-forwarded-proto"]
+            )
+            if proto_vals:
+                if len(proto_vals) > 1:
+                    raise RouteError(400, "Duplicate x-forwarded-proto header is forbidden", code="BAD_REQUEST")
+                raw_hdr = str(proto_vals[0])
+                if any(ch in raw_hdr for ch in ("\r", "\n", "\x00")):
+                    raise RouteError(400, "Invalid x-forwarded-proto header", code="BAD_REQUEST")
+                raw_proto = raw_hdr.split(",", 1)[0].strip().lower()
+                if raw_proto in ("http", "https"):
+                    return raw_proto
         raw_scheme = str(scope.get("scheme") or "http").lower()
         return "https" if raw_scheme == "https" else "http"
 
     def _check_security(
         scope: Scope,
         *,
-        headers: Mapping[str, str],
-        header_counts: Counter[str],
+        headers: _AsgiHeaders,
         check_csrf: bool = False,
         require_json_if_body: bool = False,
     ) -> tuple[str, int | None]:
         for low_hdr in _SINGLETON_LOWER:
-            if header_counts.get(low_hdr, 0) > 1:
+            if headers.count(low_hdr) > 1:
                 raise RouteError(400, f"Duplicate {low_hdr} header is forbidden", code="BAD_REQUEST")
 
         raw_host = headers.get("host")
@@ -800,6 +872,43 @@ def create_hub_asgi_app(
 
         return parsed_host
 
+    class _HubSecurityMiddleware:
+        """Pure ASGI middleware enforcing Host allowlist, singleton headers, CSRF, and OPTIONS preflight before routing."""
+
+        def __init__(self, asgi_app: Any) -> None:
+            self.app = asgi_app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            if scope.get("type") != "http":
+                await self.app(scope, receive, send)
+                return
+
+            headers = _headers_from_scope(scope)
+            method = str(scope.get("method") or "GET").upper()
+            _, _, norm_path, _ = _paths_from_scope(scope)
+
+            try:
+                _check_security(
+                    scope,
+                    headers=headers,
+                    check_csrf=(method != "OPTIONS"),
+                    require_json_if_body=False,
+                )
+            except RouteError as exc:
+                resp = _json_resp(
+                    exc.status,
+                    err_envelope(exc.code, exc.message, status=exc.status, details=exc.details),
+                )
+                await resp(scope, receive, send)
+                return
+
+            if method == "OPTIONS" and (norm_path.startswith("/api/") or norm_path == "/mcp"):
+                resp = Response(content=b"", status_code=204, headers=dict(_CORS_PREFLIGHT_HEADERS))
+                await resp(scope, receive, send)
+                return
+
+            await self.app(scope, receive, send)
+
     def _authenticate_request(headers: Mapping[str, str], remote_addr: str | None) -> AuthContext | None:
         return authenticate_hub_request(
             hub_kernel.plugin_host,
@@ -813,14 +922,13 @@ def create_hub_asgi_app(
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             method = str(scope.get("method") or "GET").upper()
-            headers, counts = _headers_from_scope(scope)
+            headers = _headers_from_scope(scope)
             remote_addr = _remote_addr_from_scope(scope)
 
             try:
                 _check_security(
                     scope,
                     headers=headers,
-                    header_counts=counts,
                     check_csrf=(method != "OPTIONS"),
                     require_json_if_body=(method == "POST"),
                 )
@@ -830,26 +938,19 @@ def create_hub_asgi_app(
                 return
 
             if method == "OPTIONS":
-                resp = Response(
-                    content=b"",
-                    status_code=204,
-                    headers={
-                        "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
-                        "Access-Control-Expose-Headers": "Mcp-Session-Id",
-                    },
-                )
+                resp = Response(content=b"", status_code=204, headers=dict(_CORS_PREFLIGHT_HEADERS))
+                await resp(scope, receive, send)
+                return
+
+            # Authenticate BEFORE disabled-module check (parity with http_api.py: 401 before 404)
+            auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
+            if auth_ctx is None:
+                resp = _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                 await resp(scope, receive, send)
                 return
 
             if not hub_kernel.plugin_host.is_module_enabled("ai-mcp"):
                 resp = _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} /mcp", status=404))
-                await resp(scope, receive, send)
-                return
-
-            auth_ctx = await anyio.to_thread.run_sync(_authenticate_request, headers, remote_addr)
-            if auth_ctx is None:
-                resp = _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                 await resp(scope, receive, send)
                 return
 
@@ -948,8 +1049,10 @@ def create_hub_asgi_app(
     app.state.mcp_app = mcp_starlette_app
     app.state.hub_store = hub_store
     app.state.hub_service = hub_service
+    app.add_middleware(_HubSecurityMiddleware)
 
     # 1. Mount official FastMCP Streamable HTTP app on both `/mcp` and `/mcp/` (zero 307 redirect!)
+    #    and return 404 JSON for unknown `/mcp/<subpath>` so SPA catch-all never swallows them.
     mcp_bridge = _McpAsgiBridge()
     app.router.routes.append(
         Route("/mcp", endpoint=mcp_bridge, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
@@ -958,12 +1061,26 @@ def create_hub_asgi_app(
         Route("/mcp/", endpoint=mcp_bridge, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     )
 
+    async def _mcp_subpath_not_found(request: Request) -> Response:
+        method = request.method.upper()
+        _, _, norm_path, _ = _paths_from_scope(request.scope)
+        resp = _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404))
+        if method == "HEAD":
+            return Response(content=b"", status_code=404, media_type=resp.media_type, headers=dict(resp.headers))
+        return resp
+
+    app.add_api_route(
+        "/mcp/{rest:path}",
+        _mcp_subpath_not_found,
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    )
+
     # 2. Health endpoint
     @app.api_route("/api/healthz", methods=["GET", "HEAD"])
     async def api_healthz(request: Request) -> Response:
-        headers, counts = _headers_from_scope(request.scope)
+        headers = _headers_from_scope(request.scope)
         try:
-            _check_security(request.scope, headers=headers, header_counts=counts)
+            _check_security(request.scope, headers=headers)
         except RouteError as exc:
             return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
         payload = hub_kernel.healthz()
@@ -976,10 +1093,10 @@ def create_hub_asgi_app(
     @app.api_route("/api/stream", methods=["GET", "HEAD"])
     @app.api_route("/events", methods=["GET", "HEAD"])
     async def api_sse_stream(request: Request) -> Response:
-        headers, counts = _headers_from_scope(request.scope)
+        headers = _headers_from_scope(request.scope)
         remote_addr = _remote_addr_from_scope(request.scope)
         try:
-            _check_security(request.scope, headers=headers, header_counts=counts)
+            _check_security(request.scope, headers=headers)
         except RouteError as exc:
             return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
 
@@ -1043,35 +1160,23 @@ def create_hub_asgi_app(
             headers=sse_headers,
         )
 
-    # 4. Unified `/api/*` delegate (micro-kernel router + legacy `/api/v1/hub/*`)
+    # 4. Unified `/api` & `/api/*` delegate (micro-kernel router + legacy `/api/v1/hub/*`)
     async def _dispatch_api(request: Request) -> Response:
-        headers, counts = _headers_from_scope(request.scope)
+        headers = _headers_from_scope(request.scope)
         remote_addr = _remote_addr_from_scope(request.scope)
         method = request.method.upper()
-        raw_pathname = request.scope.get("path") or "/"
-        clean_path = unquote(raw_pathname)
-        norm_path = clean_path.rstrip("/") or "/"
-        raw_norm_path = raw_pathname.rstrip("/") or "/"
+        _, _, norm_path, raw_norm_path = _paths_from_scope(request.scope)
 
         try:
             _check_security(
                 request.scope,
                 headers=headers,
-                header_counts=counts,
                 check_csrf=(method != "OPTIONS"),
                 require_json_if_body=(method in ("POST", "PUT", "PATCH", "DELETE")),
             )
 
-            if method == "OPTIONS":
-                return Response(
-                    content=b"",
-                    status_code=204,
-                    headers={
-                        "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-                        "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
-                        "Access-Control-Expose-Headers": "Mcp-Session-Id",
-                    },
-                )
+            if method == "OPTIONS" and norm_path.startswith("/api/"):
+                return Response(content=b"", status_code=204, headers=dict(_CORS_PREFLIGHT_HEADERS))
 
             raw_qs = (request.scope.get("query_string") or b"").decode("latin-1")
             values = parse_qs(raw_qs, keep_blank_values=True)
@@ -1180,6 +1285,11 @@ def create_hub_asgi_app(
             return _json_resp(500, {"error": "Hub internal error; inspect service logs"})
 
     app.add_api_route(
+        "/api",
+        _dispatch_api,
+        methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    )
+    app.add_api_route(
         "/api/{rest:path}",
         _dispatch_api,
         methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -1188,15 +1298,24 @@ def create_hub_asgi_app(
     # 5. Static SPA (`web/dist`) fallback
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
     async def serve_spa(request: Request, full_path: str = "") -> Response:
-        headers, counts = _headers_from_scope(request.scope)
+        headers = _headers_from_scope(request.scope)
         try:
-            _check_security(request.scope, headers=headers, header_counts=counts)
+            _check_security(request.scope, headers=headers)
         except RouteError as exc:
             return _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
 
-        raw_path_bytes = request.scope.get("raw_path")
-        raw_path = raw_path_bytes.decode("latin-1") if isinstance(raw_path_bytes, (bytes, bytearray)) else f"/{full_path}"
-        clean_path = unquote(raw_path)
+        raw_path, clean_path, norm_path, _ = _paths_from_scope(request.scope)
+        if (
+            norm_path == "/api"
+            or norm_path.startswith("/api/")
+            or norm_path == "/mcp"
+            or norm_path.startswith("/mcp/")
+        ):
+            method = request.method.upper()
+            resp = _json_resp(404, err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404))
+            if method == "HEAD":
+                return Response(content=b"", status_code=404, media_type=resp.media_type, headers=dict(resp.headers))
+            return resp
         if (
             "%00" in raw_path.lower()
             or "\x00" in clean_path

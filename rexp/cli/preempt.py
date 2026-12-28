@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 from typing import List, Optional
 
@@ -41,6 +42,13 @@ def _emit_json_error(code: str, error: str) -> None:
     typer.echo(json.dumps({"ok": False, "code": str(code), "error": str(error)}, ensure_ascii=False))
 
 
+def _classify_control_error(exc: BaseException) -> str:
+    """Classify a control-socket exception into TIMEOUT_ERROR (live daemon busy) vs TRANSPORT_ERROR (dead/unreachable)."""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "TIMEOUT_ERROR"
+    return "TRANSPORT_ERROR"
+
+
 def _call_daemon(
     socket_path: Optional[str],
     payload: dict,
@@ -51,10 +59,27 @@ def _call_daemon(
     sock = _resolve_socket(socket_path)
     try:
         resp = control_request(sock, payload, timeout_s=timeout_s)
-    except Exception as exc:
+    except (TimeoutError, socket.timeout) as exc:
+        code = _classify_control_error(exc)
+        msg = f"Timed out waiting for rexp-preemptd at {sock} after {timeout_s}s: {exc}"
+        if json_output:
+            _emit_json_error(code, msg)
+        else:
+            typer.echo(msg, err=True)
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        code = _classify_control_error(exc)
         msg = f"Failed to contact rexp-preemptd at {sock}: {exc}"
         if json_output:
-            _emit_json_error("TRANSPORT_ERROR", msg)
+            _emit_json_error(code, msg)
+        else:
+            typer.echo(msg, err=True)
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:
+        code = _classify_control_error(exc)
+        msg = f"Failed to contact rexp-preemptd at {sock}: {exc}"
+        if json_output:
+            _emit_json_error(code, msg)
         else:
             typer.echo(msg, err=True)
         raise typer.Exit(code=1) from exc
@@ -192,16 +217,38 @@ def cmd_reclaim(
 def cmd_release(
     gpu: int = typer.Option(..., "--gpu", help="GPU index to release."),
     job_id: Optional[str] = typer.Option(None, "--job-id", help="Optional Slurm owner job ID."),
+    trigger: Optional[str] = typer.Option(None, "--trigger", help="Release trigger label (e.g. slurm_epilog, slurm_prolog, cli)."),
+    timeout: float = typer.Option(30.0, "--timeout", help="Socket timeout in seconds."),
     socket_path: Optional[str] = typer.Option(None, "--socket", help="Path to control.sock."),
     json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
-    """Release an owner registration on a GPU (called by Slurm Epilog)."""
+    """Release an owner registration on a GPU (called by Slurm Epilog or Hub)."""
+    if trigger is not None:
+        eff_trigger = trigger
+    elif os.environ.get("SLURM_JOB_GPUS") and job_id and os.environ.get("SLURM_JOB_ID") == job_id:
+        eff_trigger = "slurm_epilog"
+    else:
+        eff_trigger = "cli"
     resp = _call_daemon(
         socket_path,
-        {"action": "RELEASE", "gpu_index": gpu, "job_id": job_id},
+        {"action": "RELEASE", "gpu_index": gpu, "job_id": job_id, "trigger": eff_trigger},
+        timeout_s=timeout,
         json_output=json_output,
     )
     data = resp.get("data") or {}
+    err_val = data.get("error")
+    if err_val == "owner_restore_failed" or (not data.get("released") and err_val):
+        code = "OWNER_RESTORE_FAILED" if err_val == "owner_restore_failed" else "RELEASE_FAILED"
+        if json_output:
+            typer.echo(
+                json.dumps(
+                    {"ok": False, "code": code, "error": str(err_val), "data": data},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            typer.echo(f"GPU {gpu} release failed ({code}): {err_val}", err=True)
+        raise typer.Exit(code=1)
     if json_output:
         _emit_json(data)
     else:
@@ -217,6 +264,7 @@ def cmd_register_owner(
     gpu_count: int = typer.Option(1, "--gpu-count", help="Number of GPUs allocated to job on this node."),
     nnodes: int = typer.Option(1, "--nnodes", help="Number of Slurm nodes allocated to job."),
     reserved_only: bool = typer.Option(False, "--reserved-only", help="Reserve GPU for owner without enabling lending."),
+    timeout: float = typer.Option(10.0, "--timeout", help="Socket timeout in seconds."),
     socket_path: Optional[str] = typer.Option(None, "--socket", help="Path to control.sock."),
     json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
 ) -> None:
@@ -234,7 +282,7 @@ def cmd_register_owner(
             "nnodes": nnodes,
             "reserved_only": reserved_only,
         },
-        timeout_s=10.0,
+        timeout_s=timeout,
         json_output=json_output,
     )
     data = resp.get("data") or {}

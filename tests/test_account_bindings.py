@@ -512,11 +512,17 @@ class TestAccountBindingsAsgiForwardAuthApi(unittest.TestCase):
             {"username": "bob", "nodeId": "node-alpha", "serverUsername": "BadUpper"},
             {"username": "bob", "nodeId": "../etc", "serverUsername": "bob"},
             {"username": "bob", "nodeId": "node-alpha", "serverUsername": "bob", "uid": 0},
+            {"username": "bob", "nodeId": "node-alpha", "serverUsername": "bob", "uid": 1},
+            {"username": "bob", "nodeId": "node-alpha", "serverUsername": "bob", "uid": 500},
+            {"username": "bob", "nodeId": "node-alpha", "serverUsername": "bob", "uid": 999},
             {"username": "bob", "nodeId": "node-alpha", "serverUsername": "bob", "uid": True},
             {"username": "bob", "nodeId": "node-alpha", "node_id": "other", "serverUsername": "bob"},
         ):
-            st_b, _ = _http_json(self.srv.port, "PUT", "/api/plugins/auth/bindings", body=bad_body, headers=admin_h)
+            st_b, err_b = _http_json(self.srv.port, "PUT", "/api/plugins/auth/bindings", body=bad_body, headers=admin_h)
             self.assertEqual(st_b, 400, f"Expected 400 for {bad_body}")
+            if isinstance(bad_body.get("uid"), int) and not isinstance(bad_body.get("uid"), bool):
+                assert err_b is not None
+                self.assertEqual(err_b["errorDetail"]["code"], "INVALID_UID")
 
         # 5. viewer+ GET /api/plugins/auth/bindings/me (including fallback resolution)
         st_me, me_dave = _http_json(

@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from rexp.hub.kernel.app import create_hub_kernel
+from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.ssh_runner import SshRunner
 from rexp.hub.plugins.modules import account_bindings as account_bindings_mod
 from rexp.hub.plugins.modules import jobs as jobs_mod
 from rexp.hub.plugins.schedulers import slurm as slurm_mod
@@ -370,24 +374,49 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertEqual(b_ok["details"]["submittedAs"], "alice_v100")
 
     def test_admin_probe_uid_and_hub_status(self) -> None:
+        # Use a REAL executable ssh shim invoked through real SshRunner.exec() (which returns a dict,
+        # never a SimpleNamespace stub) so dict-access regressions can NEVER be masked again.
+        shim_dir = self.root / "probe_ssh_bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        shim_py = shim_dir / "_fake_id_ssh.py"
+        shim_py.write_text(
+            "import sys\n"
+            "cmd = sys.argv[-1] if len(sys.argv) > 1 else ''\n"
+            "if 'bob_kss' in cmd:\n"
+            "    sys.stdout.write('2005\\n')\n"
+            "    sys.exit(0)\n"
+            "if 'ghost_user' in cmd:\n"
+            "    sys.stderr.write(\"id: 'ghost_user': no such user\\n\")\n"
+            "    sys.exit(1)\n"
+            "sys.stderr.write('ssh: connect to host failed\\n')\n"
+            "sys.exit(255)\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            shim_bin = shim_dir / "fake_ssh.cmd"
+            shim_bin.write_text(f'@echo off\r\n"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8")
+        else:
+            shim_bin = shim_dir / "fake_ssh"
+            shim_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{shim_py}" "$@"\n', encoding="utf-8")
+            shim_bin.chmod(0o755)
+
+        orig_bin = self.kernel.plugin_host.ssh_runner.binary
+        self.kernel.plugin_host.ssh_runner.binary = str(shim_bin)
+        self.addCleanup(lambda: setattr(self.kernel.plugin_host.ssh_runner, "binary", orig_bin))
+
         self.kernel.plugin_host.store.upsert_node(
             {
                 "id": "kss",
                 "name": "kss",
                 "provider": "static-ssh",
-                "ssh": {"host": "kss", "user": "hubowner"},
+                "ssh": {"host": "198.51.100.40", "user": "hubowner"},
             }
         )
-        orig_exec = self.kernel.plugin_host.ssh_runner.exec
-        self.kernel.plugin_host.ssh_runner.exec = (  # type: ignore[method-assign]
-            lambda _cfg, _cmd, timeout_s=10.0: SimpleNamespace(returncode=0, exit_code=0, stdout="2005\n", stderr="")
-        )
-        self.addCleanup(lambda: setattr(self.kernel.plugin_host.ssh_runner, "exec", orig_exec))
 
         # Non-admin cannot probe
         headers_bob = self._headers("bob", groups="members")
         auth_bob = self.kernel.plugin_host.authenticate(headers_bob, remote_addr="127.0.0.1")
-        with self.assertRaises(Exception):
+        with self.assertRaises(RouteError) as non_adm_err:
             self.kernel.router.dispatch(
                 "POST",
                 "/api/plugins/auth/bindings/probe-uid",
@@ -395,8 +424,9 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
                 body={"nodeId": "kss", "serverUsername": "bob_kss"},
                 user=auth_bob,
             )
+        self.assertEqual(non_adm_err.exception.status, 403)
 
-        # Admin can probe and gets hubStatus + createCommand
+        # Admin probes existing remote user via real SshRunner.exec() dict return -> 200 uid=2005
         headers_adm = self._headers("admin_user", groups="admin")
         auth_adm = self.kernel.plugin_host.authenticate(headers_adm, remote_addr="127.0.0.1")
         handled, res = self.kernel.router.dispatch(
@@ -412,6 +442,59 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertIn(res["hubStatus"], ("missing", "ok", "conflict", "unknown"))
         if res["hubStatus"] == "missing":
             self.assertIn("useradd -M -s /usr/sbin/nologin -u 2005 rexp_u2005", res["createCommand"])
+
+        # Missing remote user (rc=1 + "no such user") -> 404 NODE_USER_NOT_FOUND
+        with self.assertRaises(RouteError) as not_found_err:
+            self.kernel.router.dispatch(
+                "POST",
+                "/api/plugins/auth/bindings/probe-uid",
+                headers=headers_adm,
+                body={"nodeId": "kss", "serverUsername": "ghost_user"},
+                user=auth_adm,
+            )
+        self.assertEqual(not_found_err.exception.status, 404)
+        self.assertEqual(not_found_err.exception.code, "NODE_USER_NOT_FOUND")
+
+        # SSH transport error (rc=255) -> 503 PROBE_FAILED
+        with self.assertRaises(RouteError) as ssh_err:
+            self.kernel.router.dispatch(
+                "POST",
+                "/api/plugins/auth/bindings/probe-uid",
+                headers=headers_adm,
+                body={"nodeId": "kss", "serverUsername": "other_user"},
+                user=auth_adm,
+            )
+        self.assertEqual(ssh_err.exception.status, 503)
+        self.assertEqual(ssh_err.exception.code, "PROBE_FAILED")
+
+        # build_snapshot() fallback when store only exposes build_snapshot() (no get_node())
+        from rexp.hub.kernel.host import Router
+
+        class _SnapshotOnlyStore:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def build_snapshot(self):
+                return self._inner.build_snapshot()
+
+        snap_router = Router()
+        snap_ctx = SimpleNamespace(
+            host=self.kernel.plugin_host,
+            store=_SnapshotOnlyStore(self.kernel.plugin_host.store),
+            ssh_runner=self.kernel.plugin_host.ssh_runner,
+            get_hub_store=lambda: self.hub_store,
+            get_plugin_config=lambda: {},
+        )
+        account_bindings_mod.AccountBindingsModulePlugin().register_routes(snap_router, snap_ctx)
+        _, res_snap = snap_router.dispatch(
+            "POST",
+            "/api/plugins/auth/bindings/probe-uid",
+            headers=headers_adm,
+            body={"nodeId": "kss", "serverUsername": "bob_kss"},
+            user=auth_adm,
+        )
+        self.assertEqual(res_snap["uid"], 2005)
+        self.assertEqual(res_snap["source"], "ssh")
 
     def _call_with_groups(
         self,
@@ -916,6 +999,137 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertEqual(b_ok["details"]["submittedAs"], "real_user")
         sbatch_calls = [c for c in self.calls if "sbatch" in c]
         self.assertEqual(sbatch_calls[-1][:5], ["sudo", "-n", "-u", "real_user", "sbatch"])
+
+    def test_cancel_fail_closed_when_submit_as_user_false_and_submit_allows_output_under_workdir(self) -> None:
+        slurm = self.kernel.plugin_host.get_active_scheduler()
+        assert isinstance(slurm, SlurmSchedulerPlugin)
+
+        # 1. With submit_as_user=False under forward-auth, non-admin writer MUST NOT cancel a job
+        #    whose ownership cannot be verified (missing job_meta AND missing live detail -> 403 FORBIDDEN).
+        orig_submit_as_user = slurm.submit_as_user
+        slurm.submit_as_user = False
+        try:
+            self.calls.clear()
+            st_deny, b_deny = self._call("POST", "/api/plugins/jobs/8801/cancel", "alice", {})
+            self.assertEqual(st_deny, 403, b_deny)
+            self.assertEqual(b_deny["errorDetail"]["code"], "FORBIDDEN")
+            self.assertEqual([c for c in self.calls if "scancel" in c], [])
+
+            # Admin CAN still cancel unattributed job 8801
+            st_adm, b_adm = self._call_with_groups(
+                "POST", "/api/plugins/jobs/8801/cancel", "admin_user", groups="admin", body={}
+            )
+            self.assertEqual(st_adm, 200, b_adm)
+            self.assertTrue(any("scancel" in c and "8801" in c for c in self.calls))
+        finally:
+            slurm.submit_as_user = orig_submit_as_user
+
+        # 2. jobs.py submit_job includes spec.workdir in allowed_roots for outputPath/errorPath
+        #    (tested with a real JobsModulePlugin router & scheduler with empty extra_log_roots
+        #     so old jobs.py fails 400 FORBIDDEN_LOG_PATH while new jobs.py passes 200).
+        from rexp.hub.kernel.host import Router
+
+        submitted_specs: list[SubmitJobSpec] = []
+
+        class _RecordingScheduler:
+            id = "slurm"
+            submit_as_user = False
+            log_dir = "/var/tmp/rexp-default-slurm-logs"
+            extra_log_roots: list[str] = []
+
+            def is_available(self) -> bool:
+                return True
+
+            def submit_job(self, spec: SubmitJobSpec) -> dict:
+                submitted_specs.append(spec)
+                return {"ok": True, "jobId": "8899", "details": {"stdout": spec.output_path, "stderr": spec.error_path}}
+
+        jobs_router = Router()
+        rec_sched = _RecordingScheduler()
+        jobs_ctx = SimpleNamespace(
+            store=self.kernel.plugin_host.store,
+            registry=self.kernel.registry,
+            ssh_runner=self.kernel.plugin_host.ssh_runner,
+            get_scheduler=lambda: rec_sched,
+            get_provider=lambda _pid: None,
+            get_hub_store=lambda: self.hub_store,
+            get_plugin_config=lambda: {},
+        )
+        jobs_mod.JobsModulePlugin().register_routes(jobs_router, jobs_ctx)
+
+        headers_alice = self._headers("alice", groups="members")
+        auth_alice = self.kernel.plugin_host.authenticate(headers_alice, remote_addr="127.0.0.1")
+        workdir = "/data/rexp-alice-project"
+        out_file = f"{workdir}/logs/train.out"
+        err_file = f"{workdir}/logs/train.err"
+
+        handled_ok, res_wd = jobs_router.dispatch(
+            "POST",
+            "/api/plugins/jobs/submit",
+            headers=headers_alice,
+            body={
+                "name": "workdir-logs",
+                "command": "python train.py",
+                "workdir": workdir,
+                "outputPath": out_file,
+                "errorPath": err_file,
+            },
+            user=auth_alice,
+        )
+        self.assertTrue(handled_ok)
+        self.assertEqual(res_wd["jobId"], "8899")
+        self.assertEqual(submitted_specs[-1].output_path, out_file)
+        self.assertEqual(submitted_specs[-1].error_path, err_file)
+
+        # Paths outside both log_dir and spec.workdir remain rejected with 400 FORBIDDEN_LOG_PATH
+        with self.assertRaises(RouteError) as out_err:
+            jobs_router.dispatch(
+                "POST",
+                "/api/plugins/jobs/submit",
+                headers=headers_alice,
+                body={
+                    "name": "outside-logs",
+                    "command": "python train.py",
+                    "workdir": workdir,
+                    "outputPath": "/data/rexp-elsewhere/sneaky.out",
+                },
+                user=auth_alice,
+            )
+        self.assertEqual(out_err.exception.status, 400)
+        self.assertEqual(out_err.exception.code, "FORBIDDEN_LOG_PATH")
+
+        # Forbidden system paths under /etc and root workdir remain rejected with 400
+        with self.assertRaises(RouteError) as etc_err:
+            jobs_router.dispatch(
+                "POST",
+                "/api/plugins/jobs/submit",
+                headers=headers_alice,
+                body={
+                    "name": "etc-logs",
+                    "command": "python train.py",
+                    "workdir": "/etc",
+                    "outputPath": "/etc/evil.out",
+                },
+                user=auth_alice,
+            )
+        self.assertEqual(etc_err.exception.status, 400)
+        self.assertIn(etc_err.exception.code, ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
+
+        with self.assertRaises(RouteError) as root_err:
+            jobs_router.dispatch(
+                "POST",
+                "/api/plugins/jobs/submit",
+                headers=headers_alice,
+                body={
+                    "name": "root-logs",
+                    "command": "python train.py",
+                    "workdir": "/",
+                    "outputPath": "/data/evil.out",
+                },
+                user=auth_alice,
+            )
+        self.assertEqual(root_err.exception.status, 400)
+        self.assertIn(root_err.exception.code, ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
 
 
 if __name__ == "__main__":

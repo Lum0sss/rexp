@@ -1867,6 +1867,275 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertIn("zones.storage.update", audit_actions)
             self.assertIn("zones.storage.reset", audit_actions)
 
+    def test_asgi_security_middleware_multi_value_headers_single_unquote_and_mcp_parity(self) -> None:
+        """Real TCP wire tests for P0 ASGI security fixes: multi-value ForwardAuth headers, middleware (no 405 bypass), single unquote, /api & /mcp/* 404, auth-before-disabled /mcp."""
+        proxy_secret = "asgi-p0-wire-secret"
+        fa_yaml = self.root / "plugins-asgi-p0.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["127.0.0.1", "::1"],
+                                "sharedSecretHeader": "x-rexp-proxy-secret",
+                                "sharedSecret": proxy_secret,
+                                "userHeader": "x-auth-request-user",
+                                "fallbackUserHeader": "x-forwarded-user",
+                                "emailHeader": "x-auth-request-email",
+                                "groupsHeader": "x-auth-request-groups",
+                                "adminGroups": ["admins"],
+                                "writerGroups": ["writers"],
+                            }
+                        },
+                        "modules": {
+                            "ai-mcp": {"enabled": True},
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-asgi-p0",
+            mock_mode=True,
+            monitoring_mode="on-demand",
+            plugins_config_path=fa_yaml,
+            web_root=self.web_dist,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+        # Register a real echo route on hub_kernel.router to verify single percent-decoding parity
+        app.state.hub_kernel.router.get(
+            "/api/plugins/echo/:item",
+            lambda req: {"item": req["params"]["item"]},
+        )
+
+        def _raw_http_send(
+            port: int,
+            method: str,
+            raw_target: str,
+            header_pairs: list[tuple[str, str]],
+            body: bytes = b"",
+        ) -> tuple[int, dict[str, str], bytes]:
+            with socket.create_connection(("127.0.0.1", port), timeout=10.0) as sock:
+                has_host = any(k.lower() == "host" for k, _ in header_pairs)
+                lines = [f"{method} {raw_target} HTTP/1.1"]
+                if not has_host:
+                    lines.append(f"Host: 127.0.0.1:{port}")
+                if body and not any(k.lower() == "content-length" for k, _ in header_pairs):
+                    lines.append(f"Content-Length: {len(body)}")
+                lines.append("Connection: close")
+                for k, v in header_pairs:
+                    lines.append(f"{k}: {v}")
+                req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+                sock.sendall(req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            raw = b"".join(chunks)
+            head_bytes, _, resp_body = raw.partition(b"\r\n\r\n")
+            head_lines = head_bytes.decode("latin-1").split("\r\n")
+            status = int(head_lines[0].split(" ", 2)[1])
+            resp_hdrs: dict[str, str] = {}
+            for ln in head_lines[1:]:
+                if ":" in ln:
+                    hk, hv = ln.split(":", 1)
+                    resp_hdrs[hk.strip().lower()] = hv.strip()
+            return status, resp_hdrs, resp_body
+
+        srv = _UvicornThread(app)
+        srv.start()
+        try:
+            valid_admin = [
+                ("X-Rexp-Proxy-Secret", proxy_secret),
+                ("X-Auth-Request-User", "alice"),
+                ("X-Auth-Request-Email", "alice@example.org"),
+                ("X-Auth-Request-Groups", "admins"),
+            ]
+
+            # Control: single valid ForwardAuth headers -> 200 OK
+            st_ok, _, raw_ok = _raw_http_send(srv.port, "GET", "/api/me", valid_admin)
+            self.assertEqual(st_ok, 200, raw_ok)
+            self.assertEqual(json.loads(raw_ok)["user"]["id"], "alice")
+
+            # 1. Duplicate ForwardAuth headers MUST fail closed with 401 across /api/me, /mcp, /events, /api/stream
+            dup_cases = [
+                ("dup-user", valid_admin + [("X-Auth-Request-User", "root")]),
+                (
+                    "dup-fallback-user",
+                    [
+                        ("X-Rexp-Proxy-Secret", proxy_secret),
+                        ("X-Forwarded-User", "alice"),
+                        ("X-Forwarded-User", "admin"),
+                        ("X-Auth-Request-Groups", "admins"),
+                    ],
+                ),
+                ("dup-email", valid_admin + [("X-Auth-Request-Email", "evil@example.org")]),
+                ("dup-groups", valid_admin + [("X-Auth-Request-Groups", "viewer")]),
+                ("dup-secret", valid_admin + [("X-Rexp-Proxy-Secret", proxy_secret)]),
+            ]
+            for label, hdrs in dup_cases:
+                st_me, _, _ = _raw_http_send(srv.port, "GET", "/api/me", hdrs)
+                self.assertEqual(st_me, 401, f"{label} must fail 401 on /api/me")
+                st_sse, _, _ = _raw_http_send(srv.port, "HEAD", "/events", hdrs)
+                self.assertEqual(st_sse, 401, f"{label} must fail 401 on /events")
+                st_mcp, _, _ = _raw_http_send(
+                    srv.port,
+                    "POST",
+                    "/mcp",
+                    hdrs
+                    + [
+                        ("Content-Type", "application/json"),
+                        ("Accept", "application/json, text/event-stream"),
+                    ],
+                    b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                )
+                self.assertEqual(st_mcp, 401, f"{label} must fail 401 on /mcp")
+
+            # Duplicate X-Forwarded-Proto MUST be rejected with 400 BAD_REQUEST
+            dup_proto_hdrs = valid_admin + [
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Proto", "http"),
+                ("Origin", f"http://127.0.0.1:{srv.port}"),
+                ("Content-Type", "application/json"),
+            ]
+            st_proto_post, _, raw_proto = _raw_http_send(
+                srv.port, "POST", "/api/plugins/jobs/submit", dup_proto_hdrs, b"{}"
+            )
+            self.assertEqual(st_proto_post, 400, raw_proto)
+            self.assertEqual(json.loads(raw_proto)["errorDetail"]["code"], "BAD_REQUEST")
+
+            st_proto_get, _, raw_proto_g = _raw_http_send(
+                srv.port,
+                "GET",
+                "/api/ai/config",
+                valid_admin + [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http")],
+            )
+            self.assertEqual(st_proto_get, 400, raw_proto_g)
+
+            # 2. ASGI middleware prevents 405 bypass on unmatched methods AND OPTIONS /api/* returns 204
+            st_opt_hz, hdrs_opt_hz, _ = _raw_http_send(srv.port, "OPTIONS", "/api/healthz", [])
+            self.assertEqual(st_opt_hz, 204)
+            self.assertIn("OPTIONS", hdrs_opt_hz.get("access-control-allow-methods", ""))
+
+            st_opt_evil, _, _ = _raw_http_send(
+                srv.port, "OPTIONS", "/api/healthz", [("Host", "evil.example.com")]
+            )
+            self.assertEqual(st_opt_evil, 403)
+
+            st_del_evil, _, _ = _raw_http_send(
+                srv.port, "DELETE", "/api/healthz", [("Host", "evil.example.com")]
+            )
+            self.assertEqual(st_del_evil, 403)
+
+            st_post_root_evil, _, _ = _raw_http_send(
+                srv.port, "POST", "/", [("Host", "evil.example.com")]
+            )
+            self.assertEqual(st_post_root_evil, 403)
+
+            st_post_root_dup_host, _, _ = _raw_http_send(
+                srv.port,
+                "POST",
+                "/",
+                [("Host", f"127.0.0.1:{srv.port}"), ("Host", "evil.example.com")],
+            )
+            self.assertEqual(st_post_root_dup_host, 400)
+
+            st_del_sfs, _, _ = _raw_http_send(
+                srv.port, "DELETE", "/api/healthz", [("Sec-Fetch-Site", "cross-site")]
+            )
+            self.assertEqual(st_del_sfs, 403)
+
+            # 3. Eliminate double URL-unquoting (1:1 parity with http_api.py)
+            st_pct25, _, raw_pct25 = _raw_http_send(
+                srv.port, "GET", "/api/plugins/echo/a%252Fb", valid_admin
+            )
+            self.assertEqual(st_pct25, 200, raw_pct25)
+            self.assertEqual(json.loads(raw_pct25)["item"], "a%2Fb")
+
+            st_pct2f, _, raw_pct2f = _raw_http_send(
+                srv.port, "GET", "/api/plugins/echo/a%2Fb", valid_admin
+            )
+            self.assertEqual(st_pct2f, 200, raw_pct2f)
+            self.assertEqual(json.loads(raw_pct2f)["item"], "a/b")
+
+            # Fallback when raw_path is omitted from synthetic ASGI scope: still NO double-unquote!
+            captured: dict = {"status": 0, "body": b""}
+
+            async def _call_no_raw_path() -> None:
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/plugins/echo/a%2Fb",
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", f"127.0.0.1:{srv.port}".encode("latin-1")),
+                        *[(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in valid_admin],
+                    ],
+                    "client": ("127.0.0.1", 50000),
+                    "server": ("127.0.0.1", srv.port),
+                }
+
+                async def _recv():
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                async def _send(msg):
+                    if msg["type"] == "http.response.start":
+                        captured["status"] = msg["status"]
+                    elif msg["type"] == "http.response.body":
+                        captured["body"] += msg.get("body", b"")
+
+                await app(scope, _recv, _send)
+
+            asyncio.run(_call_no_raw_path())
+            self.assertEqual(captured["status"], 200, captured["body"])
+            self.assertEqual(json.loads(captured["body"])["item"], "a%2Fb")
+
+            # 4. SPA catch-all MUST NEVER swallow `/api` or `/mcp/<subpath>` (always 404 JSON err_envelope)
+            for meth, bad_path in (
+                ("GET", "/api"),
+                ("GET", "/api/"),
+                ("GET", "/mcp/unknown"),
+                ("GET", "/mcp/v1/tools"),
+                ("POST", "/mcp/unknown"),
+            ):
+                st_nf, hdrs_nf, raw_nf = _raw_http_send(srv.port, meth, bad_path, [])
+                self.assertEqual(st_nf, 404, f"{meth} {bad_path} expected 404, got {st_nf}: {raw_nf!r}")
+                self.assertIn("application/json", hdrs_nf.get("content-type", ""))
+                self.assertEqual(json.loads(raw_nf)["errorDetail"]["code"], "NOT_FOUND")
+
+            # 5. Auth MUST run BEFORE disabled-module check on `/mcp` (401 unauth vs 404 auth)
+            app.state.hub_kernel.plugin_host.set_enabled("modules", "ai-mcp", False)
+            try:
+                mcp_body = b'{"jsonrpc":"2.0","id":9,"method":"tools/list"}'
+                mcp_extra = [
+                    ("Content-Type", "application/json"),
+                    ("Accept", "application/json, text/event-stream"),
+                ]
+                st_unauth_off, _, _ = _raw_http_send(srv.port, "POST", "/mcp", mcp_extra, mcp_body)
+                self.assertEqual(st_unauth_off, 401, "Unauthenticated /mcp must return 401 even when ai-mcp is disabled")
+
+                st_auth_off, _, raw_auth_off = _raw_http_send(
+                    srv.port, "POST", "/mcp", valid_admin + mcp_extra, mcp_body
+                )
+                self.assertEqual(st_auth_off, 404, raw_auth_off)
+                self.assertEqual(json.loads(raw_auth_off)["errorDetail"]["code"], "NOT_FOUND")
+            finally:
+                app.state.hub_kernel.plugin_host.set_enabled("modules", "ai-mcp", True)
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

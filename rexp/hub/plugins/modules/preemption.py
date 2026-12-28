@@ -1,7 +1,7 @@
 """Module 7: Event-Driven Transparent GPU Borrowing & Preemption REST API (`/api/preemption/*`)."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 from rexp.hub.kernel.contracts import ok_envelope, parse_strict_int
 from rexp.hub.kernel.host import RouteError
@@ -103,7 +103,7 @@ class PreemptionModulePlugin:
             return ok_envelope(data=data, message=f"Submitted borrow job {data.get('borrowId')}")
 
         def cancel_borrow(req: dict[str, Any]) -> dict[str, Any]:
-            _require_writer(req)
+            user = _require_writer(req)
             hook = _require_preemption(ctx)
             borrow_id = str((req.get("params") or {}).get("borrowId") or "").strip()
             if not borrow_id:
@@ -111,6 +111,89 @@ class PreemptionModulePlugin:
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             query = req.get("query") if isinstance(req.get("query"), dict) else {}
             node = str(body.get("node") or query.get("node") or "").strip() or None
+
+            if getattr(user, "role", None) != "admin":
+                caller_id = str(getattr(user, "user_id", "") or "").strip()
+                if not caller_id:
+                    raise RouteError(401, "Authentication required", code="UNAUTHORIZED")
+                if not hasattr(hook, "get_cluster_status"):
+                    raise RouteError(
+                        403,
+                        f"Cannot verify ownership of borrow job {borrow_id}",
+                        code="FORBIDDEN",
+                    )
+                try:
+                    try:
+                        status = hook.get_cluster_status(ctx, force_refresh=True)
+                    except TypeError:
+                        status = hook.get_cluster_status(ctx)
+                except Exception as exc:
+                    raise _map_preempt_error(exc) from exc
+
+                jobs_list = status.get("borrowJobs") if isinstance(status, Mapping) else []
+                target_job: Mapping[str, Any] | None = None
+                for bj in jobs_list or ():
+                    if not isinstance(bj, Mapping):
+                        continue
+                    if str(bj.get("borrowId") or "") != borrow_id:
+                        continue
+                    if node and str(bj.get("node") or "") != node:
+                        continue
+                    target_job = bj
+                    break
+
+                if target_job is None:
+                    nodes_list = status.get("nodes") if isinstance(status, Mapping) else []
+                    any_unavailable = any(
+                        isinstance(n, Mapping) and not n.get("available")
+                        for n in (nodes_list or ())
+                    )
+                    if any_unavailable:
+                        raise RouteError(
+                            403,
+                            f"Cannot verify ownership of borrow job {borrow_id}",
+                            code="FORBIDDEN",
+                        )
+                    raise RouteError(404, f"Borrow job not found: {borrow_id}", code="NOT_FOUND")
+
+                job_owner = str(target_job.get("user") or "").strip()
+                job_node = str(target_job.get("node") or node or "").strip()
+                allowed_owners: set[str] = {caller_id}
+                match_nodes: set[str] = {job_node} if job_node else set()
+                store = getattr(ctx, "store", None)
+                if job_node and store is not None and hasattr(store, "get_node"):
+                    try:
+                        sn = store.get_node(job_node)
+                    except Exception:
+                        sn = None
+                    if isinstance(sn, Mapping):
+                        for k in ("id", "slurmNode"):
+                            v = str(sn.get(k) or "").strip()
+                            if v:
+                                match_nodes.add(v)
+                get_hub_store = getattr(ctx, "get_hub_store", None)
+                hub_store = get_hub_store() if callable(get_hub_store) else None
+                if hub_store is not None and hasattr(hub_store, "list_user_node_bindings"):
+                    try:
+                        bindings = hub_store.list_user_node_bindings(username=caller_id) or []
+                    except Exception:
+                        bindings = []
+                    for b in bindings:
+                        if not isinstance(b, Mapping):
+                            continue
+                        b_node = str(b.get("node_id") or "").strip()
+                        b_srv = str(b.get("server_username") or "").strip()
+                        if not b_srv:
+                            continue
+                        if not match_nodes or b_node == "*" or b_node in match_nodes:
+                            allowed_owners.add(b_srv)
+                if not job_owner or job_owner not in allowed_owners:
+                    raise RouteError(
+                        403,
+                        f"Only an admin or the owner of borrow job {borrow_id} can cancel it",
+                        code="FORBIDDEN",
+                    )
+
             try:
                 data = hook.cancel_borrow(ctx, borrow_id, node=node)
             except Exception as exc:

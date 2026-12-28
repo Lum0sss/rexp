@@ -260,8 +260,8 @@ def _extra_privileged_usernames(ctx: Any) -> set[str]:
 def _parse_optional_uid(raw: Any) -> int | None:
     if raw is None:
         return None
-    if type(raw) is not int or raw <= 0:
-        raise RouteError(400, "uid must be a positive non-root Linux UID", code="INVALID_UID")
+    if type(raw) is not int or raw < 1000:
+        raise RouteError(400, "uid must be a non-system Linux UID (>= 1000)", code="INVALID_UID")
     return raw
 
 
@@ -726,8 +726,8 @@ class AccountBindingsModulePlugin:
             if store is not None:
                 if hasattr(store, "get_node"):
                     node_rec = store.get_node(clean_node)
-                if node_rec is None and hasattr(store, "snapshot"):
-                    snap = store.snapshot() or {}
+                if node_rec is None and hasattr(store, "build_snapshot"):
+                    snap = store.build_snapshot() or {}
                     for n in snap.get("nodes") or []:
                         if isinstance(n, Mapping) and str(n.get("id") or "") == clean_node:
                             node_rec = n
@@ -776,9 +776,22 @@ class AccountBindingsModulePlugin:
                     res = ctx.ssh_runner.exec(ssh_cfg, f"id -u {shlex.quote(clean_server)}", timeout_s=10.0)
                 except Exception as exc:
                     raise RouteError(503, f"SSH UID probe failed on '{clean_node}': {exc}", code="PROBE_FAILED") from exc
-                exit_code = getattr(res, "exit_code", getattr(res, "returncode", 1))
+                if isinstance(res, Mapping):
+                    raw_rc = res.get("returncode")
+                    if raw_rc is None:
+                        raw_rc = res.get("exit_code")
+                    if raw_rc is None:
+                        exit_code = 0 if res.get("ok") else 1
+                    else:
+                        exit_code = int(raw_rc)
+                    raw_stdout = str(res.get("stdout") or "")
+                    raw_stderr = str(res.get("stderr") or "")
+                else:
+                    exit_code = int(getattr(res, "exit_code", getattr(res, "returncode", 1)))
+                    raw_stdout = str(getattr(res, "stdout", "") or "")
+                    raw_stderr = str(getattr(res, "stderr", "") or "")
                 if exit_code != 0:
-                    err_msg = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+                    err_msg = (raw_stderr or raw_stdout).strip()
                     if "no such user" in err_msg.lower() or exit_code == 1:
                         raise RouteError(
                             404,
@@ -787,7 +800,7 @@ class AccountBindingsModulePlugin:
                         )
                     raise RouteError(503, f"SSH UID probe error on '{clean_node}': {err_msg}", code="PROBE_FAILED")
                 try:
-                    uid_val = int(str(getattr(res, "stdout", "") or "").strip().splitlines()[-1].strip())
+                    uid_val = int(raw_stdout.strip().splitlines()[-1].strip())
                 except (ValueError, IndexError) as exc:
                     raise RouteError(502, "Unexpected id -u output from remote node", code="PROBE_FAILED") from exc
             else:

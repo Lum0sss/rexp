@@ -1885,26 +1885,65 @@ def exec_experiment(
     env["REXP_PLATFORM_ROOT"] = str(paths.root)
     cmd = [python_exe, "-m", "rexp.server.runner", "--root", str(paths.root), "--run-id", run_id]
 
+    run_dir = paths.run_dir_for(rec)
+    pause_file = run_dir / "logs" / "pause.request"
+    pause_written = {"done": False}
+
+    def _write_pause_request() -> None:
+        if pause_written["done"]:
+            return
+        pause_written["done"] = True
+        try:
+            pause_file.parent.mkdir(parents=True, exist_ok=True)
+            pause_file.write_text(now_iso(), encoding="utf-8")
+        except OSError:
+            pass
+        st_pause = _store(paths)
+        try:
+            st_pause.update_run_if_status(
+                run_id,
+                (ExperimentStatus.RUNNING.value,),
+                status=ExperimentStatus.PAUSING.value,
+            )
+        finally:
+            st_pause.close()
+
     proc: Optional[subprocess.Popen] = None
-    interrupted = {"flag": False, "sig": 0}
+    interrupted = {"flag": False, "sig": 0, "count": 0}
+    pause_sig = {"flag": False, "sig": 0}
     prev_handlers: dict[int, object] = {}
 
-    def _forward_signal(signum, _frame):
+    def _handle_terminate(signum, _frame):
         interrupted["flag"] = True
         interrupted["sig"] = signum
+        interrupted["count"] += 1
+
+    def _handle_pause(signum, _frame):
+        pause_sig["flag"] = True
+        pause_sig["sig"] = signum
 
     for sig_name in ("SIGTERM", "SIGINT"):
         sig = getattr(_signal, sig_name, None)
         if sig is not None:
             try:
-                prev_handlers[sig] = _signal.signal(sig, _forward_signal)
+                prev_handlers[sig] = _signal.signal(sig, _handle_terminate)
             except (OSError, ValueError):
                 pass
+    if hasattr(_signal, "SIGUSR1"):
+        sig_usr1 = _signal.SIGUSR1
+        try:
+            prev_handlers[sig_usr1] = _signal.signal(sig_usr1, _handle_pause)
+        except (OSError, ValueError):
+            pass
 
     rc = 1
     try:
         if interrupted["flag"]:
+            _write_pause_request()
             rc = 128 + int(interrupted["sig"] or 15)
+        elif pause_sig["flag"]:
+            _write_pause_request()
+            rc = 0
         else:
             popen_kwargs: dict = {"cwd": str(import_root), "env": env}
             if os.name != "nt":
@@ -1916,13 +1955,25 @@ def exec_experiment(
             finally:
                 store.close()
             while True:
+                if pause_sig["flag"]:
+                    _write_pause_request()
                 if interrupted["flag"]:
+                    _write_pause_request()
                     break
                 try:
                     rc = proc.wait(timeout=0.25)
                     break
                 except subprocess.TimeoutExpired:
                     continue
+            if interrupted["flag"] and proc.poll() is None:
+                # Give runner a brief cooperative checkpoint window via logs/pause.request first
+                grace_deadline = time.monotonic() + 5.0
+                while proc.poll() is None and time.monotonic() < grace_deadline and interrupted["count"] < 2:
+                    try:
+                        rc = proc.wait(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
             if interrupted["flag"] and proc.poll() is None:
                 # Graceful SIGTERM first so runner/experiment can flush checkpoints before forced kill
                 try:
@@ -1958,22 +2009,34 @@ def exec_experiment(
                 _signal.signal(sig, prev)
             except (OSError, ValueError):
                 pass
-        # Atomically finalize DB state if child exited abnormally or via signal while still RUNNING
+        # Never leave the child runner orphaned if an unexpected exception aborts the wait loop
+        if proc is not None and proc.poll() is None:
+            try:
+                kill_process_tree(proc.pid)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                pass
+        # Atomically finalize DB state if child exited abnormally or via signal while still RUNNING/PAUSING
         store = _store(paths)
         try:
-            final_status = (
-                ExperimentStatus.CANCELLED.value
-                if interrupted["flag"]
-                else (ExperimentStatus.COMPLETED.value if rc == 0 else ExperimentStatus.FAILED.value)
-            )
-            err_msg = (
-                f"Terminated by signal {interrupted['sig']}"
-                if interrupted["flag"]
-                else (None if rc == 0 else f"Runner exited with code {rc}")
-            )
+            if interrupted["flag"]:
+                final_status = ExperimentStatus.CANCELLED.value
+                err_msg = f"Terminated by signal {interrupted['sig']}"
+            elif pause_sig["flag"]:
+                final_status = ExperimentStatus.PAUSED.value if rc == 0 else ExperimentStatus.FAILED.value
+                err_msg = None if rc == 0 else f"Runner exited with code {rc} after signal {pause_sig['sig']}"
+            else:
+                final_status = ExperimentStatus.COMPLETED.value if rc == 0 else ExperimentStatus.FAILED.value
+                err_msg = None if rc == 0 else f"Runner exited with code {rc}"
             store.update_run_if_status(
                 run_id,
-                (ExperimentStatus.RUNNING.value,),
+                (ExperimentStatus.RUNNING.value, ExperimentStatus.PAUSING.value),
                 status=final_status,
                 finished_at=now_iso(),
                 exit_code=rc,

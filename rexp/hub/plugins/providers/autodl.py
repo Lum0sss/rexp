@@ -556,7 +556,18 @@ class AutoDLProvider:
             return {"configured": False, "ok": False, "provider": self.id, "message": "AutoDL credentials not configured"}
 
         act = str(action).strip().lower()
-        eff_tier = str(tier or self._get_tier(instance_uuid) or ("pro" if (dev_tok and not web_tok) else "standard")).strip().lower()
+        resolved_tier = str(tier or "").strip().lower()
+        if not resolved_tier:
+            resolved_tier = self._get_tier(instance_uuid) or ""
+        if not resolved_tier and web_tok and dev_tok:
+            # Cold-start cache miss with both Standard & Pro tokens configured:
+            # populate `_tier_by_id` via `list_instances()` instead of blindly defaulting to standard.
+            try:
+                self.list_instances()
+            except Exception:
+                pass
+            resolved_tier = self._get_tier(instance_uuid) or ""
+        eff_tier = resolved_tier or ("pro" if (dev_tok and not web_tok) else "standard")
 
         if eff_tier == "pro":
             if not dev_tok:

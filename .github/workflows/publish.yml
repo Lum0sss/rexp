@@ -89,12 +89,24 @@ jobs:
       - name: Build server package (rexprun)
         run: python -m build --outdir dist
 
-      - name: Verify embedded SPA assets in wheel & sdist
+      - name: Verify embedded SPA assets, C gate source, GLIBC <= 2.34 & clean install smoke test
         run: |
+          gcc -shared -fPIC -O2 -Wall -Wextra -Werror \
+            rexp/preempt/c/librexp_gpu_gate.c \
+            -o /tmp/librexp_gpu_gate-linux-x86_64.so \
+            -ldl -lpthread
           python - <<'PY'
           import glob
+          import pathlib
+          import re
           import tarfile
           import zipfile
+
+          gate_bytes = pathlib.Path("/tmp/librexp_gpu_gate-linux-x86_64.so").read_bytes()
+          vers = sorted({tuple(int(x) for x in m.decode().split("_")[1].split(".")) for m in re.findall(rb"GLIBC_[0-9.]+", gate_bytes)})
+          print("librexp_gpu_gate.so GLIBC symbols:", [".".join(map(str, v)) for v in vers])
+          too_new = [v for v in vers if v > (2, 34)]
+          assert not too_new, f"librexp_gpu_gate.so requires GLIBC > 2.34 (breaks Ubuntu 22.04): {too_new}"
 
           whls = glob.glob("dist/*.whl")
           sdists = glob.glob("dist/*.tar.gz")
@@ -104,12 +116,22 @@ jobs:
               names = z.namelist()
               assert "rexp/hub/web/index.html" in names, "Missing embedded rexp/hub/web/index.html in wheel"
               assert any(n.startswith("rexp/hub/web/assets/") for n in names), "Missing embedded rexp/hub/web/assets/ in wheel"
+              assert "rexp/preempt/c/librexp_gpu_gate.c" in names, "Missing rexp/preempt/c/librexp_gpu_gate.c in wheel"
               print("Publish wheel verified:", whls[0], "with", sum(n.startswith("rexp/hub/web/") for n in names), "web assets")
           with tarfile.open(sdists[0], "r:gz") as t:
               tnames = t.getnames()
+              assert any(n.endswith("/pyproject.toml") for n in tnames), "Missing pyproject.toml in sdist"
               assert any("/rexp/hub/web/index.html" in n for n in tnames), "Missing embedded rexp/hub/web/index.html in sdist"
+              assert any("/rexp/preempt/c/librexp_gpu_gate.c" in n for n in tnames), "Missing rexp/preempt/c/librexp_gpu_gate.c in sdist"
               print("Publish sdist verified:", sdists[0], "with", len(tnames), "entries")
           PY
+          python -m venv /tmp/pkg-smoke
+          /tmp/pkg-smoke/bin/pip install --quiet dist/*.whl
+          /tmp/pkg-smoke/bin/rexp version
+          /tmp/pkg-smoke/bin/rexp preempt --help >/dev/null
+          /tmp/pkg-smoke/bin/rexp hub serve --help >/dev/null
+          /tmp/pkg-smoke/bin/python -c "from rexp.hub.http_api import resolve_web_root; r = resolve_web_root(); assert r and (r / 'index.html').is_file(), f'Missing packaged web root: {r}'"
+          /tmp/pkg-smoke/bin/python -c "from pathlib import Path; from rexp.preempt.gate_build import compile_gate_library; out = compile_gate_library(Path('/tmp/pkg-smoke/librexp_gpu_gate.so')); assert out.is_file()"
 
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi'
