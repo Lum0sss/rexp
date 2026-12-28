@@ -2244,6 +2244,132 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                 hub.close()
                 store.close()
 
+    def test_r4_p1_log_owner_isolation_no_remote_fallback_pending_no_local_and_leader_cancel(self) -> None:
+        import asyncio
+        import os
+        from rexp.hub.kernel.contracts import read_local_log_tail
+        from rexp.hub.plugins.modules.jobs import JobWaitBroker
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            log_dir = root / "shared_logs"
+            log_dir.mkdir(parents=True)
+            secret_file = log_dir / "rexp-slurm-9901.out"
+            secret_file.write_text("HUB_SERVICE_ACCOUNT_SECRET\n", encoding="utf-8")
+
+            store = HubStore(root / "hub.db")
+            store.upsert_user_node_binding("alice", "remote-r4", "alice_exec", uid=2199)
+            store.upsert_user_node_binding("alice", "localhost", "alice_exec", uid=2199)
+
+            class _RealLogPathSlurm:
+                def __init__(self, inner: MockSlurmSchedulerPlugin) -> None:
+                    self._inner = inner
+                    self.extra_log_roots: list[str] = []
+                    self.submit_as_user: bool = True
+
+                def __getattr__(self, name: str) -> Any:
+                    if name == "read_job_logs":
+                        raise AttributeError(name)
+                    return getattr(self._inner, name)
+
+            real_sched = _RealLogPathSlurm(MockSlurmSchedulerPlugin())
+            real_sched.extra_log_roots = [log_dir.as_posix()]
+            hub = _LocalTestHub(scheduler=real_sched, hub_store=store)
+            try:
+                # 1. Remote SSH returning rc=43 MUST raise 403 FORBIDDEN_LOG_PATH and NEVER fall back to Hub local file!
+                hub.store.upsert_node({
+                    "id": "remote-r4",
+                    "slurmNode": "remote-r4",
+                    "provider": "static-ssh",
+                    "zone": "zone-a",
+                    "ssh": {"host": "198.51.100.77", "user": "hubsvc", "port": 22},
+                })
+                remote_path = secret_file.as_posix() if os.name != "nt" else "/scratch/rexp-slurm-9901.out"
+                hub.store.save_job_meta("9901", user="alice_exec", node="remote-r4", stdout=remote_path)
+                hub.ssh_runner = type("_DenySsh", (), {
+                    "exec": lambda self, ssh, cmd, timeout_s=10.0: {
+                        "ok": False,
+                        "returncode": 43,
+                        "stdout": "",
+                        "stderr": "REXP_LOG_UNREADABLE\n",
+                    }
+                })()
+                with self.assertRaises(RouteError) as err_rem:
+                    hub.router.dispatch("GET", "/api/plugins/jobs/9901/logs", user=ALICE_WRITER)
+                self.assertEqual(err_rem.exception.status, 403)
+                self.assertEqual(err_rem.exception.code, "FORBIDDEN_LOG_PATH")
+
+                # 2. Unplaced PENDING job with node=None MUST NOT read Hub local disk!
+                hub.scheduler._jobs["9902"] = {
+                    **dict(hub.scheduler._jobs["103"]),
+                    "jobId": "9902",
+                    "user": "alice_exec",
+                    "userId": 2199,
+                    "state": "queued",
+                    "slurmStates": ["PENDING"],
+                    "batchHost": None,
+                    "nodeList": [],
+                    "nodes": "",
+                    "stdout": secret_file.as_posix(),
+                }
+                hub.store.save_job_meta("9902", user="alice_exec", node=None, stdout=secret_file.as_posix())
+                ok_pend, body_pend = hub.router.dispatch("GET", "/api/plugins/jobs/9902/logs", user=ALICE_WRITER)
+                self.assertTrue(ok_pend)
+                self.assertEqual(body_pend["content"], "")
+                self.assertIn("not been assigned", body_pend.get("warning") or "")
+
+                # 3. Local Hub node fd-level st_uid enforcement on POSIX: file owned by Hub UID != job UID -> 403!
+                if hasattr(os, "geteuid"):
+                    wrong_uid = max(1000, os.geteuid() + 9999)
+                    with self.assertRaises(PermissionError):
+                        read_local_log_tail(secret_file.as_posix(), 10, expected_uids={wrong_uid})
+                    hub.scheduler._jobs["9903"] = {
+                        **dict(hub.scheduler._jobs["101"]),
+                        "jobId": "9903",
+                        "user": "alice_exec",
+                        "userId": wrong_uid,
+                        "batchHost": "localhost",
+                        "nodeList": ["localhost"],
+                        "nodes": "localhost",
+                        "stdout": secret_file.as_posix(),
+                    }
+                    store.upsert_user_node_binding("alice", "localhost", "alice_exec", uid=wrong_uid)
+                    hub.store.save_job_meta("9903", user="alice_exec", node="localhost", stdout=secret_file.as_posix())
+                    with self.assertRaises(RouteError) as err_loc:
+                        hub.router.dispatch("GET", "/api/plugins/jobs/9903/logs", user=ALICE_WRITER)
+                    self.assertEqual(err_loc.exception.status, 403)
+                    self.assertEqual(err_loc.exception.code, "FORBIDDEN_LOG_PATH")
+            finally:
+                hub.close()
+                store.close()
+
+        # 4. P2-3: Cancelling the async single-flight leader hands off cleanly to followers (0 errors!)
+        call_num = 0
+
+        class _CancellableSched:
+            def list_jobs(self):
+                nonlocal call_num
+                call_num += 1
+                time.sleep(0.18 if call_num == 1 else 0.02)
+                return [{"jobId": "801", "state": "running", "slurmStates": ["RUNNING"]}]
+
+        broker = JobWaitBroker(cache_ttl_s=0.5)
+        sched = _CancellableSched()
+
+        async def _run_cancel_handoff():
+            leader = asyncio.create_task(broker.list_active_jobs_async(sched))
+            await asyncio.sleep(0.03)
+            followers = [asyncio.create_task(broker.list_active_jobs_async(sched)) for _ in range(3)]
+            await asyncio.sleep(0.02)
+            leader.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await leader
+            return await asyncio.gather(*followers)
+
+        f_results = asyncio.run(_run_cancel_handoff())
+        self.assertEqual(len(f_results), 3)
+        self.assertTrue(all("801" in r for r in f_results))
+
 
 if __name__ == "__main__":
     unittest.main()

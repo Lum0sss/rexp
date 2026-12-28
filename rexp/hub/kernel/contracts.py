@@ -673,45 +673,47 @@ def die(msg, code):
     sys.exit(code)
 
 expected_uid = None
+expected_gid = None
 if raw_uid:
     try:
         u_val = int(raw_uid)
         if u_val >= 1000:
             expected_uid = u_val
+            if pwd is not None:
+                try:
+                    pw = pwd.getpwuid(expected_uid)
+                    if pw.pw_uid >= 1000:
+                        expected_gid = pw.pw_gid
+                except KeyError:
+                    expected_gid = expected_uid
+            else:
+                expected_gid = expected_uid
     except ValueError:
         pass
 
+if expected_uid is None and pwd is not None:
+    for uname in raw_users:
+        try:
+            pw = pwd.getpwnam(uname)
+            if pw.pw_uid >= 1000:
+                expected_uid, expected_gid = pw.pw_uid, pw.pw_gid
+                break
+        except KeyError:
+            continue
+
+if expected_uid is None and (require_drop or raw_uid or raw_users):
+    die("REXP_LOG_FORBIDDEN_OWNER", 44)
+
 if hasattr(os, "geteuid") and os.geteuid() == 0:
-    drop_uid = None
-    drop_gid = None
-    if expected_uid is not None:
-        if pwd is not None:
-            try:
-                pw = pwd.getpwuid(expected_uid)
-                if pw.pw_uid >= 1000:
-                    drop_uid, drop_gid = pw.pw_uid, pw.pw_gid
-            except KeyError:
-                drop_uid, drop_gid = expected_uid, expected_uid
-        else:
-            drop_uid, drop_gid = expected_uid, expected_uid
-    if drop_uid is None and pwd is not None:
-        for uname in raw_users:
-            try:
-                pw = pwd.getpwnam(uname)
-                if pw.pw_uid >= 1000:
-                    drop_uid, drop_gid = pw.pw_uid, pw.pw_gid
-                    break
-            except KeyError:
-                continue
-    if drop_uid is None:
-        if require_drop or expected_uid is not None or raw_users:
+    if expected_uid is None:
+        if require_drop or raw_uid or raw_users:
             die("REXP_LOG_FORBIDDEN_OWNER", 44)
     else:
         try:
             if hasattr(os, "setgroups"):
                 os.setgroups([])
-            os.setgid(drop_gid)
-            os.setuid(drop_uid)
+            os.setgid(expected_gid if expected_gid is not None else expected_uid)
+            os.setuid(expected_uid)
         except OSError:
             die("REXP_LOG_DROP_PRIV_FAILED", 44)
 
@@ -805,6 +807,8 @@ try:
     st = os.fstat(file_fd)
     if not stat.S_ISREG(st.st_mode):
         die("REXP_LOG_FORBIDDEN_TARGET", 44)
+    if expected_uid is not None and int(st.st_uid) != int(expected_uid):
+        die("REXP_LOG_FORBIDDEN_OWNER", 44)
 
     size = int(st.st_size)
     if size > max_bytes:
@@ -908,17 +912,27 @@ def build_safe_remote_log_tail_cmd(
         *(shlex.quote(r) for r in posix_roots),
     ]
     q_path = shlex.quote(target_path)
+    q_drop_uid = shlex.quote(clean_uid_str)
+    # Prefer system /usr/bin/python3 first and always pass -I -S (isolated, no site.py/.pth).
+    # When running as root (uid=0) with a known numeric owner_uid>=1000 and /usr/bin/setpriv,
+    # drop privileges BEFORE even starting Python!
     return (
         f"p={q_path}; "
         f"B={_SAFE_REMOTE_LOG_TAIL_PY_Z64}; "
+        f"DU={q_drop_uid}; "
         'PY=; '
-        'for cand in python3 /usr/bin/python3 /root/miniconda3/bin/python3 /opt/conda/bin/python3 /usr/local/bin/python3 python; do '
+        'for cand in /usr/bin/python3 python3 /usr/local/bin/python3 /root/miniconda3/bin/python3 /opt/conda/bin/python3 python; do '
         'cpath=$(command -v $cand 2>/dev/null || true); '
-        'if [ -n "$cpath" ] && "$cpath" -I -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
+        'if [ -n "$cpath" ] && "$cpath" -I -S -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
         'PY=$cpath; break; fi; '
         'done; '
         'if [ -z "$PY" ]; then echo REXP_LOG_SAFE_READER_UNAVAILABLE >&2; exit 44; fi; '
-        f'exec "$PY" -I -c \'import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))\' "$B" "$p" {" ".join(args[1:])}'
+        'RUN_PRE=; '
+        'if [ $(id -u 2>/dev/null || echo 1) = 0 ] && [ -n "$DU" ] && [ -x /usr/bin/setpriv ]; then '
+        'DG=$(getent passwd "$DU" 2>/dev/null | cut -d: -f4); [ -n "$DG" ] || DG=$DU; '
+        'RUN_PRE="/usr/bin/setpriv --reuid=$DU --regid=$DG --clear-groups --"; '
+        'fi; '
+        f'exec $RUN_PRE "$PY" -I -S -c \'import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))\' "$B" "$p" {" ".join(args[1:])}'
     )
 
 
@@ -927,8 +941,13 @@ def read_local_log_tail(
     lines: int,
     *,
     max_bytes: int = MAX_LOG_READ_BYTES,
+    expected_uids: Sequence[int] | set[int] | frozenset[int] | None = None,
 ) -> tuple[str, int, bool]:
-    """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + bounded seek."""
+    """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + fstat(fd) + bounded seek.
+
+    When `expected_uids` is provided on POSIX, verifies `os.fstat(fd).st_uid` belongs to `expected_uids`
+    on the exact open file descriptor (fail-closed if empty or mismatched).
+    """
     p = Path(path_str)
     if p.is_symlink():
         raise PermissionError(f"Refused to follow symlink log path: {path_str}")
@@ -945,6 +964,14 @@ def read_local_log_tail(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PermissionError(f"Refused to read non-regular log file: {path_str}")
+        if expected_uids is not None and hasattr(os, "geteuid"):
+            allowed_uid_set = {
+                int(u) for u in expected_uids if isinstance(u, int) and not isinstance(u, bool) and int(u) >= 0
+            }
+            if int(st.st_uid) not in allowed_uid_set:
+                raise PermissionError(
+                    f"Refused to read log file not owned by job user (st_uid={st.st_uid}): {path_str}"
+                )
         size = int(st.st_size)
         truncated_bytes = size > max_bytes
         with os.fdopen(fd, "rb") as f:

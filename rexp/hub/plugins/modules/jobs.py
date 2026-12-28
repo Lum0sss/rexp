@@ -3150,6 +3150,10 @@ _DEFAULT_WAIT_MAX_GLOBAL = 32
 _DEFAULT_WAIT_CACHE_TTL_S = 0.5
 
 
+class _SingleFlightRetry(Exception):
+    """Internal signal telling async single-flight followers to re-elect a leader when the leader is cancelled."""
+
+
 class _InFlightWaitPoll:
     __slots__ = ("event", "sched_id", "result", "error", "_waiter_lock", "_async_waiters", "_done")
 
@@ -3322,53 +3326,63 @@ class JobWaitBroker:
         import anyio
 
         sched_id = id(sched)
-        now = time.monotonic()
-        flight_to_wait: _InFlightWaitPoll | None = None
-        own_flight: _InFlightWaitPoll | None = None
+        while True:
+            now = time.monotonic()
+            flight_to_wait: _InFlightWaitPoll | None = None
+            own_flight: _InFlightWaitPoll | None = None
 
-        with self._poll_lock:
-            if (
-                self.cache_ttl_s > 0.0
-                and self._cached_sched_id == sched_id
-                and self._cached_at > 0.0
-                and (now - self._cached_at) < self.cache_ttl_s
-            ):
-                return dict(self._cached_map)
-            if self._inflight is not None and self._inflight.sched_id == sched_id:
-                flight_to_wait = self._inflight
-            else:
-                own_flight = _InFlightWaitPoll(sched_id)
-                self._inflight = own_flight
-
-        if flight_to_wait is not None:
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            flight_to_wait.add_async_waiter(loop, fut)
-            return await fut
-
-        assert own_flight is not None
-        try:
-            active_list = await anyio.to_thread.run_sync(lambda: sched.list_jobs() or [])
-            active_map = {
-                str(j.get("jobId") or ""): dict(j)
-                for j in active_list
-                if isinstance(j, Mapping) and str(j.get("jobId") or "")
-            }
             with self._poll_lock:
-                self._cached_at = time.monotonic()
-                self._cached_sched_id = sched_id
-                self._cached_map = dict(active_map)
-                if self._inflight is own_flight:
-                    self._inflight = None
-            own_flight.finish(result=active_map)
-            return dict(active_map)
-        except BaseException as exc:
-            err = exc if isinstance(exc, Exception) else RuntimeError(f"Wait poll cancelled: {exc}")
-            with self._poll_lock:
-                if self._inflight is own_flight:
-                    self._inflight = None
-            own_flight.finish(error=err)
-            raise
+                if (
+                    self.cache_ttl_s > 0.0
+                    and self._cached_sched_id == sched_id
+                    and self._cached_at > 0.0
+                    and (now - self._cached_at) < self.cache_ttl_s
+                ):
+                    return dict(self._cached_map)
+                if self._inflight is not None and self._inflight.sched_id == sched_id:
+                    flight_to_wait = self._inflight
+                else:
+                    own_flight = _InFlightWaitPoll(sched_id)
+                    self._inflight = own_flight
+
+            if flight_to_wait is not None:
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                flight_to_wait.add_async_waiter(loop, fut)
+                try:
+                    return await fut
+                except _SingleFlightRetry:
+                    # Leader was cancelled; loop back to re-elect a fresh leader without failing followers.
+                    continue
+
+            assert own_flight is not None
+            try:
+                active_list = await anyio.to_thread.run_sync(lambda: sched.list_jobs() or [])
+                active_map = {
+                    str(j.get("jobId") or ""): dict(j)
+                    for j in active_list
+                    if isinstance(j, Mapping) and str(j.get("jobId") or "")
+                }
+                with self._poll_lock:
+                    self._cached_at = time.monotonic()
+                    self._cached_sched_id = sched_id
+                    self._cached_map = dict(active_map)
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(result=active_map)
+                return dict(active_map)
+            except asyncio.CancelledError:
+                with self._poll_lock:
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(error=_SingleFlightRetry())
+                raise
+            except Exception as exc:
+                with self._poll_lock:
+                    if self._inflight is own_flight:
+                        self._inflight = None
+                own_flight.finish(error=exc)
+                raise
 
 
 def get_job_wait_broker(ctx: Any) -> JobWaitBroker:
@@ -4280,39 +4294,12 @@ class JobsModulePlugin:
                         "content": "\n".join(out_lines),
                         "warning": None,
                     }
-                if res.get("returncode") == 44:
+                if res.get("returncode") in (43, 44):
                     raise RouteError(
                         403,
-                        f"Refused to read unsafe remote log path on {target_node}: {target_path}",
+                        f"Refused to read unsafe or unauthorized remote log path on {target_node}: {target_path}",
                         code="FORBIDDEN_LOG_PATH",
                     )
-                # Shared filesystem fallback only if local path is safe, NOT under node-local /tmp, and present
-                local_fallback_ok = False
-                if not _is_under_tmp(target_path) and is_safe_local_log_path(
-                    target_path, allowed_roots=effective_remote_roots
-                ):
-                    try:
-                        local_fallback_ok = Path(target_path).is_file()
-                    except OSError:
-                        local_fallback_ok = False
-                if local_fallback_ok:
-                    try:
-                        content, count, truncated = read_local_log_tail(target_path, lines)
-                        return {
-                            "ok": True,
-                            "jobId": job_id,
-                            "stream": stream,
-                            "path": target_path,
-                            "node": target_node,
-                            "lines": count,
-                            "truncated": truncated,
-                            "content": content,
-                            "warning": None,
-                        }
-                    except PermissionError as exc:
-                        raise RouteError(403, str(exc), code="FORBIDDEN_LOG_PATH") from exc
-                    except OSError:
-                        pass
                 err_msg = (res.get("stderr") or res.get("stdout") or f"rc={res.get('returncode')}").strip()
                 return {
                     "ok": True,
@@ -4326,7 +4313,7 @@ class JobsModulePlugin:
                     "warning": f"Remote log unavailable on {target_node}: {err_msg[:200]}",
                 }
 
-            if not is_local and _is_under_tmp(target_path):
+            if not is_local:
                 return {
                     "ok": True,
                     "jobId": job_id,
@@ -4355,28 +4342,63 @@ class JobsModulePlugin:
                         code="FORBIDDEN_LOG_PATH",
                     )
 
+            # Unplaced PENDING jobs (no compute node assigned yet) cannot have a legitimate output log;
+            # never fall through to reading Hub's local filesystem as the Hub service account.
+            if not target_node and live_detail is not None and is_strictly_pending_slurm_job(live_detail):
+                return {
+                    "ok": True,
+                    "jobId": job_id,
+                    "stream": stream,
+                    "path": target_path,
+                    "node": None,
+                    "lines": 0,
+                    "truncated": False,
+                    "content": "",
+                    "warning": "Job has not been assigned to a compute node yet",
+                }
+
+            # Enforce fd-level `st_uid == job_uid` on local reads when non-admin submitAsUser isolation is active
+            # and a real non-root job UID is resolved (excluding the Hub service account UID), so a non-admin
+            # writer can NEVER read files owned by the Hub service account or another user.
+            local_expected_uids: set[int] | None = None
+            if non_admin_caller and bool(getattr(sched, "submit_as_user", False)) and not is_explicit_root_job:
+                resolved_local_uids: set[int] = set()
+                hub_euid = os.geteuid() if hasattr(os, "geteuid") else -1
+                if job_uid_for_log is not None and int(job_uid_for_log) >= 1000 and int(job_uid_for_log) != hub_euid:
+                    resolved_local_uids.add(int(job_uid_for_log))
+                if caller_ident_log is not None:
+                    for uid_val in caller_ident_log["uids"]:
+                        if isinstance(uid_val, int) and uid_val >= 1000 and uid_val != hub_euid:
+                            resolved_local_uids.add(uid_val)
+                try:
+                    import pwd as _pwd_mod
+                except ImportError:
+                    _pwd_mod = None
+                if _pwd_mod is not None:
+                    for u_cand in remote_owner_users:
+                        try:
+                            pw_u = _pwd_mod.getpwnam(u_cand)
+                            if pw_u.pw_uid >= 1000 and pw_u.pw_uid != hub_euid:
+                                resolved_local_uids.add(int(pw_u.pw_uid))
+                        except KeyError:
+                            continue
+                if resolved_local_uids:
+                    local_expected_uids = resolved_local_uids
+
             p_local = Path(target_path)
             try:
                 local_is_file = p_local.is_file()
             except PermissionError as exc:
-                if not is_local:
-                    return {
-                        "ok": True,
-                        "jobId": job_id,
-                        "stream": stream,
-                        "path": target_path,
-                        "node": target_node,
-                        "lines": 0,
-                        "truncated": False,
-                        "content": "",
-                        "warning": f"Remote node {target_node} has no SSH access configured to read {target_path}",
-                    }
                 raise RouteError(403, str(exc), code="FORBIDDEN_LOG_PATH") from exc
             except OSError:
                 local_is_file = False
             if local_is_file:
                 try:
-                    content, count, truncated = read_local_log_tail(target_path, lines)
+                    content, count, truncated = read_local_log_tail(
+                        target_path,
+                        lines,
+                        expected_uids=local_expected_uids,
+                    )
                     return {
                         "ok": True,
                         "jobId": job_id,

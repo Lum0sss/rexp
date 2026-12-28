@@ -935,13 +935,16 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
         from rexp.hub.kernel.contracts import _SAFE_REMOTE_LOG_TAIL_PY
 
         # Structural security invariants checked unconditionally on every OS:
-        # zero path-reopen TOCTOU (`tail -- "$rp"`), fd-based dir_fd + O_NOFOLLOW + fstat + root privilege drop.
+        # zero path-reopen TOCTOU (`tail -- "$rp"`), fd-based dir_fd + O_NOFOLLOW + fstat + st_uid + setpriv/-I -S.
         sample_cmd = build_safe_remote_log_tail_cmd("/tmp/rexp-slurm-1.out", 10, allowed_roots=["/tmp"], owner_uid=2100, require_owner_drop=True)
         self.assertNotIn("\n", sample_cmd)
         self.assertNotIn("tail -c", sample_cmd)
+        self.assertIn("-I -S", sample_cmd)
+        self.assertIn("/usr/bin/setpriv", sample_cmd)
         self.assertIn("O_NOFOLLOW", _SAFE_REMOTE_LOG_TAIL_PY)
         self.assertIn("dir_fd=", _SAFE_REMOTE_LOG_TAIL_PY)
         self.assertIn("os.fstat(", _SAFE_REMOTE_LOG_TAIL_PY)
+        self.assertIn("int(st.st_uid) != int(expected_uid)", _SAFE_REMOTE_LOG_TAIL_PY)
         self.assertIn("setgroups", _SAFE_REMOTE_LOG_TAIL_PY)
         self.assertIn("setuid", _SAFE_REMOTE_LOG_TAIL_PY)
 
@@ -1046,6 +1049,30 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                 res_fifo = subprocess.run([sh_bin, "-c", cmd_fifo], capture_output=True, text=True, timeout=10)
                 self.assertEqual(res_fifo.returncode, 44, res_fifo.stderr)
                 self.assertIn("REXP_LOG_FORBIDDEN_TARGET", res_fifo.stderr)
+
+            # (g) P1 non-root SSH fd st_uid check: mismatched owner_uid MUST exit 44 REXP_LOG_FORBIDDEN_OWNER!
+            if hasattr(os, "geteuid"):
+                my_uid = os.geteuid()
+                other_uid = max(1000, my_uid + 9999)
+                cmd_wrong_uid = build_safe_remote_log_tail_cmd(
+                    f"{scratch_link_posix}/rexp-slurm-1.out",
+                    5,
+                    allowed_roots=roots,
+                    owner_uid=other_uid,
+                )
+                res_wrong_uid = subprocess.run([sh_bin, "-c", cmd_wrong_uid], capture_output=True, text=True, timeout=10)
+                self.assertEqual(res_wrong_uid.returncode, 44, res_wrong_uid.stderr)
+                self.assertIn("REXP_LOG_FORBIDDEN_OWNER", res_wrong_uid.stderr)
+                if my_uid >= 1000:
+                    cmd_right_uid = build_safe_remote_log_tail_cmd(
+                        f"{scratch_link_posix}/rexp-slurm-1.out",
+                        2,
+                        allowed_roots=roots,
+                        owner_uid=my_uid,
+                    )
+                    res_right_uid = subprocess.run([sh_bin, "-c", cmd_right_uid], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(res_right_uid.returncode, 0, res_right_uid.stderr)
+                    self.assertEqual(res_right_uid.stdout.strip().splitlines(), ["line3", "line4"])
 
     def test_ipv6_loopback_and_tls_when_available(self) -> None:
         # Test IPv6 [::1] binding if host supports IPv6 loopback

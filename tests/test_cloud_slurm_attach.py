@@ -3129,11 +3129,11 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             container_cgroup_conf=cg,
             container_slurm_conf=sc,
             container_gres_conf=gc,
-            sync_users=[("rexp_arc", 2101), ("rexp_bob", 2102)],
+            sync_users=[("rexp_alice", 2101), ("rexp_bob", 2102)],
         )
-        self.assertIn("useradd -m -u 2101 -s /bin/bash rexp_arc", script_default)
-        self.assertIn('mkdir -m 0700 -p "/root/autodl-tmp/rexp-users/rexp_arc"', script_default)
-        self.assertIn('ln -sfn "/root/autodl-tmp/rexp-users/rexp_arc" "/home/rexp_arc/autodl-tmp"', script_default)
+        self.assertIn("useradd -m -u 2101 -s /bin/bash rexp_alice", script_default)
+        self.assertIn('mkdir -m 0700 -p "/root/autodl-tmp/rexp-users/rexp_alice"', script_default)
+        self.assertIn('ln -sfn "/root/autodl-tmp/rexp-users/rexp_alice" "/home/rexp_alice/autodl-tmp"', script_default)
         for forbidden in (
             "usermod -aG",
             "chmod 1777 /root/autodl-tmp",
@@ -3149,7 +3149,7 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             container_cgroup_conf=cg,
             container_slurm_conf=sc,
             container_gres_conf=gc,
-            sync_users=[("rexp_arc", 2101), ("rexp_bob", 2102)],
+            sync_users=[("rexp_alice", 2101), ("rexp_bob", 2102)],
             grant_container_root=True,
             container_root_users=[],
         )
@@ -3157,18 +3157,18 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
         self.assertNotIn("usermod -aG", script_root_empty)
         self.assertIn("REXP_CONTAINER_ROOT_STATUS=no_allowed_users", script_root_empty)
 
-        # 4. grant_container_root=True with explicit container_root_users=["rexp_arc"] puts ONLY rexp_arc
+        # 4. grant_container_root=True with explicit container_root_users=["rexp_alice"] puts ONLY rexp_alice
         #    (NEVER non-listed rexp_bob!) in sudoers & usermod, AND includes NoNewPrivs guard!
         script_root = build_container_bootstrap_script(
             node_name="cloud-autodl-root",
             container_cgroup_conf=cg,
             container_slurm_conf=sc,
             container_gres_conf=gc,
-            sync_users=[("rexp_arc", 2101), ("root", 0), ("slurm", 999), ("rexp_bob", 2102)],
+            sync_users=[("rexp_alice", 2101), ("root", 0), ("slurm", 999), ("rexp_bob", 2102)],
             grant_container_root=True,
-            container_root_users=["rexp_arc"],
+            container_root_users=["rexp_alice"],
         )
-        self.assertIn('usermod -aG "$g" rexp_arc', script_root)
+        self.assertIn('usermod -aG "$g" rexp_alice', script_root)
         self.assertNotIn('usermod -aG "$g" rexp_bob', script_root)
         self.assertNotIn('usermod -aG "$g" root', script_root)
         self.assertNotIn('usermod -aG "$g" slurm', script_root)
@@ -3189,14 +3189,14 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
         self.assertIsNotNone(m_sudo)
         assert m_sudo is not None
         decoded_sudoers = base64.b64decode(m_sudo.group(1)).decode("utf-8")
-        self.assertEqual(decoded_sudoers, "rexp_arc ALL=(ALL:ALL) NOPASSWD: ALL\n")
+        self.assertEqual(decoded_sudoers, "rexp_alice ALL=(ALL:ALL) NOPASSWD: ALL\n")
         self.assertNotIn("rexp_bob", decoded_sudoers)
 
         # Invalid/system entries in containerRootUsers are rejected fail-closed
         with self.assertRaises(ValueError):
             validate_container_root_users(["root"])
         with self.assertRaises(ValueError):
-            validate_container_root_users("rexp_arc")  # type: ignore[arg-type]
+            validate_container_root_users("rexp_alice")  # type: ignore[arg-type]
 
         # P2-2: Verify NoNewPrivs=1 vs NoNewPrivs=0 branch execution in real POSIX sh/bash when available
         sh_bin = shutil.which("bash") or shutil.which("sh")
