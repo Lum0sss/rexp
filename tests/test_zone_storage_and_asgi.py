@@ -361,8 +361,11 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (27)", md)
+        self.assertIn("Available MCP Tools (30)", md)
         self.assertIn("slurm_stage_files", md)
+        self.assertIn("slurm_wait_jobs", md)
+        self.assertIn("slurm_update_job", md)
+        self.assertIn("slurm_reserve_node", md)
         self.assertNotIn("水位", md)
         self.assertNotIn("watermark", md.lower())
         self.assertEqual(len(sk["capabilitiesSummary"]["zoneStorage"]), 3)
@@ -1307,7 +1310,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 27 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 30 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -1317,8 +1320,11 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 27, sorted(names))
+            self.assertEqual(len(tools), 30, sorted(names))
             self.assertIn("slurm_stage_files", names)
+            self.assertIn("slurm_wait_jobs", names)
+            self.assertIn("slurm_update_job", names)
+            self.assertIn("slurm_reserve_node", names)
             self.assertIn("zone_storage_info", names)
             self.assertIn("zone_storage_update", names)
             self.assertIn("zone_storage_reset", names)
@@ -2136,15 +2142,15 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             finally:
                 app.state.hub_kernel.plugin_host.set_enabled("modules", "ai-mcp", True)
 
-            # 6. Triple-transport parity (Round-2 + Milestone 3 27-tool parity):
-            #    (a) Shared stdlib MCP metadata helpers match all 27 MCP_TOOL_SPECS entries
+            # 6. Triple-transport parity (Round-2 + Milestone 4 30-tool parity):
+            #    (a) Shared stdlib MCP metadata helpers match all 30 MCP_TOOL_SPECS entries
             from rexp.hub.plugins.modules.ai_mcp import (
                 MCP_TOOL_SPECS,
                 get_mcp_tool_annotations_dict,
                 get_mcp_tool_description,
             )
 
-            self.assertEqual(len(MCP_TOOL_SPECS), 27)
+            self.assertEqual(len(MCP_TOOL_SPECS), 30)
             for spec in MCP_TOOL_SPECS:
                 tname = spec["name"]
                 self.assertEqual(get_mcp_tool_description(tname), spec["description"])
@@ -2175,10 +2181,10 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 self.assertIsNone(parsed_nan["id"])
                 self.assertEqual(parsed_nan["error"]["code"], -32700)
 
-            #    (b2) Exact 27-tool inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP (P1-14)
+            #    (b2) Exact 30-tool inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP (P1-14)
             from rexp.hub.mcp import build_hub_mcp
 
-            stdio_27 = build_hub_mcp(base_url=f"http://127.0.0.1:{srv.port}", include_legacy=False)
+            stdio_30 = build_hub_mcp(base_url=f"http://127.0.0.1:{srv.port}", include_legacy=False)
             http_prop_map = {
                 spec["name"]: set((spec["inputSchema"].get("properties") or {}).keys())
                 for spec in MCP_TOOL_SPECS
@@ -2189,7 +2195,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             }
             stdio_prop_map = {
                 tool.name: set((tool.inputSchema.get("properties") or {}).keys())
-                for tool in asyncio.run(stdio_27.list_tools())
+                for tool in asyncio.run(stdio_30.list_tools())
             }
             self.assertEqual(set(http_prop_map.keys()), set(asgi_prop_map.keys()))
             self.assertEqual(set(http_prop_map.keys()), set(stdio_prop_map.keys()))

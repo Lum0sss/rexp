@@ -143,7 +143,7 @@ class TestDeterministicTarGzAndValidation(unittest.TestCase):
         self.assertEqual(manifest_a, manifest_b)
         self.assertEqual([m["path"] for m in manifest_a], ["cfg/run.json", "data/weights.bin", "train.py"])
 
-        # Inspect member modes & deterministic metadata
+        # Inspect member modes, deterministic metadata, and per-file sha256 + md5
         with tarfile.open(fileobj=io.BytesIO(archive_a), mode="r:gz") as tf:
             members = {m.name: m for m in tf.getmembers()}
             self.assertEqual(members["train.py"].mode, 0o755)
@@ -155,6 +155,43 @@ class TestDeterministicTarGzAndValidation(unittest.TestCase):
                 self.assertEqual(m.uid, 0)
                 self.assertEqual(m.gid, 0)
             self.assertEqual(tf.extractfile("data/weights.bin").read(), raw_bin)
+            for entry in manifest_a:
+                unpacked = tf.extractfile(entry["path"]).read()
+                self.assertEqual(entry["size"], len(unpacked))
+                self.assertEqual(entry["sha256"], hashlib.sha256(unpacked).hexdigest())
+                self.assertEqual(entry["md5"], hashlib.md5(unpacked).hexdigest())
+
+    def test_per_file_md5_preserves_crlf_bytes_across_all_pack_and_inspect_paths(self) -> None:
+        crlf_text = "line1\r\nline2\r\nline3\r\n"
+        crlf_bytes = crlf_text.encode("utf-8")
+        lf_bytes = b"line1\nline2\nline3\n"
+        self.assertNotEqual(hashlib.md5(crlf_bytes).hexdigest(), hashlib.md5(lf_bytes).hexdigest())
+
+        # 1. Inline build_deterministic_tar_gz + validate_and_inspect_tar_gz
+        archive, manifest = build_deterministic_tar_gz(
+            [{"path": "win_script.py", "content": crlf_text}]
+        )
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual(manifest[0]["size"], len(crlf_bytes))
+        self.assertEqual(manifest[0]["sha256"], hashlib.sha256(crlf_bytes).hexdigest())
+        self.assertEqual(manifest[0]["md5"], hashlib.md5(crlf_bytes).hexdigest())
+
+        _sha, _sz, inspected = validate_and_inspect_tar_gz(archive)
+        self.assertEqual(inspected, manifest)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+            self.assertEqual(tf.extractfile("win_script.py").read(), crlf_bytes)
+
+        # 2. Local pack_local_path_to_tar_gz preserves exact on-disk CRLF bytes & md5
+        with tempfile.TemporaryDirectory() as tmp:
+            crlf_file = Path(tmp) / "crlf_data.txt"
+            crlf_file.write_bytes(crlf_bytes)
+            packed, packed_manifest = pack_local_path_to_tar_gz(crlf_file)
+            self.assertEqual(packed_manifest[0]["path"], "crlf_data.txt")
+            self.assertEqual(packed_manifest[0]["size"], len(crlf_bytes))
+            self.assertEqual(packed_manifest[0]["sha256"], hashlib.sha256(crlf_bytes).hexdigest())
+            self.assertEqual(packed_manifest[0]["md5"], hashlib.md5(crlf_bytes).hexdigest())
+            _p_sha, _p_sz, verified = validate_and_inspect_tar_gz(packed)
+            self.assertEqual(verified, packed_manifest)
 
     def test_build_deterministic_tar_gz_rejects_bad_inputs(self) -> None:
         with self.assertRaises(JobStageError) as ctx:
@@ -1390,11 +1427,11 @@ class TestHubClientAndStdioMcpJobStaging(unittest.TestCase):
                 self.assertEqual(stats["last_submit"]["stageTargetDir"], "/root/autodl-tmp/work-1")
                 self.assertEqual(stats["last_submit"]["inlineFiles"], [{"path": "extra.txt", "content": "ok"}])
 
-                # 7. Stdio MCP registers 27 unified tools (including slurm_stage_files) & routes through HubClient
+                # 7. Stdio MCP registers 30 unified tools (including slurm_stage_files) & routes through HubClient
                 stdio_unified = build_hub_mcp(base_url=base_url, include_legacy=False)
                 unified_tools = asyncio.run(stdio_unified.list_tools())
                 unified_names = {t.name for t in unified_tools}
-                self.assertEqual(len(unified_names), 27)
+                self.assertEqual(len(unified_names), 30)
                 self.assertIn("slurm_stage_files", unified_names)
 
                 def _call_mcp(tool_name: str, args: dict) -> dict:

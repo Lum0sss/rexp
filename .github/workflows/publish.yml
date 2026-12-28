@@ -96,6 +96,7 @@ jobs:
             tests/test_slurm_submit_as_user.py \
             tests/test_job_staging.py \
             tests/test_zone_inodes.py \
+            tests/test_m4_researcher_workflow.py \
             tests/test_cli.py \
             tests/test_hub.py \
             tests/test_bundled_resources.py -v

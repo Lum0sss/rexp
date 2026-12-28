@@ -455,9 +455,18 @@ class HubClient:
     def slurm_nodes(self) -> dict:
         return self.request("GET", "/api/plugins/jobs/nodes")
 
-    def slurm_capabilities(self, *, min_free_vram_gb: float | None = None) -> dict:
-        query = {"min_free_vram_gb": min_free_vram_gb} if min_free_vram_gb is not None else None
-        return self.request("GET", "/api/plugins/jobs/capabilities", query=query)
+    def slurm_capabilities(
+        self,
+        *,
+        min_free_vram_gb: float | None = None,
+        include_env: bool = False,
+    ) -> dict:
+        query: dict[str, object] = {}
+        if min_free_vram_gb is not None:
+            query["min_free_vram_gb"] = min_free_vram_gb
+        if include_env:
+            query["includeEnv"] = "1"
+        return self.request("GET", "/api/plugins/jobs/capabilities", query=query or None)
 
     def slurm_jobs(self) -> dict:
         return self.request("GET", "/api/plugins/jobs/list")
@@ -479,6 +488,8 @@ class HubClient:
         stage_id: str | None = None,
         stage_target_dir: str | None = None,
         inline_files: list[dict] | None = None,
+        candidate_nodes: list[str] | None = None,
+        project: str | None = None,
     ) -> dict:
         body = dict(spec)
         if stage_id is not None:
@@ -487,6 +498,10 @@ class HubClient:
             body["stageTargetDir"] = stage_target_dir
         if inline_files is not None:
             body["inlineFiles"] = list(inline_files)
+        if candidate_nodes is not None:
+            body["candidateNodes"] = list(candidate_nodes)
+        if project is not None:
+            body["project"] = project
         return self.request("POST", "/api/plugins/jobs/submit", body=body)
 
     def slurm_submit_job(
@@ -497,6 +512,7 @@ class HubClient:
         job_kind: str = "command",
         partition: str | None = None,
         nodelist: list[str] | None = None,
+        candidate_nodes: list[str] | None = None,
         exclude_nodes: list[str] | None = None,
         gpu_type: str | None = None,
         gpu_count: int = 0,
@@ -512,6 +528,7 @@ class HubClient:
         stage_id: str | None = None,
         stage_target_dir: str | None = None,
         inline_files: list[dict] | None = None,
+        project: str | None = None,
     ) -> dict:
         spec: dict = {
             "job_kind": job_kind,
@@ -533,6 +550,10 @@ class HubClient:
         }
         if command is not None:
             spec["command"] = command
+        if candidate_nodes is not None:
+            spec["candidateNodes"] = list(candidate_nodes)
+        if project is not None:
+            spec["project"] = project
         if stage_id is not None:
             spec["stageId"] = stage_id
         if stage_target_dir is not None:
@@ -711,6 +732,62 @@ class HubClient:
 
     def slurm_cancel(self, job_id: str) -> dict:
         return self.request("POST", f"/api/plugins/jobs/{_seg(job_id)}/cancel", body={})
+
+    def slurm_update_job(
+        self,
+        job_id: str,
+        *,
+        nodelist: list[str] | None = None,
+        candidate_nodes: list[str] | None = None,
+        exclude_nodes: list[str] | None = None,
+        partition: str | None = None,
+        time_limit: str | None = None,
+    ) -> dict:
+        body: dict = {}
+        if nodelist is not None:
+            body["nodelist"] = list(nodelist)
+        if candidate_nodes is not None:
+            body["candidateNodes"] = list(candidate_nodes)
+        if exclude_nodes is not None:
+            body["excludeNodes"] = list(exclude_nodes)
+        if partition is not None:
+            body["partition"] = partition
+        if time_limit is not None:
+            body["timeLimit"] = time_limit
+        return self.request("PATCH", f"/api/plugins/jobs/{_seg(job_id)}", body=body)
+
+    def slurm_wait_jobs(
+        self,
+        job_ids: list[str],
+        *,
+        timeout_seconds: float = 60.0,
+        poll_interval_seconds: float = 2.0,
+        mode: str = "any",
+    ) -> dict:
+        eff_timeout = max(self.timeout, float(timeout_seconds) + 15.0)
+        return self.request(
+            "POST",
+            "/api/plugins/jobs/wait",
+            body={
+                "jobIds": [str(jid) for jid in job_ids],
+                "timeoutSeconds": float(timeout_seconds),
+                "pollIntervalSeconds": float(poll_interval_seconds),
+                "mode": str(mode),
+            },
+            timeout=eff_timeout,
+        )
+
+    def slurm_list_reservations(self) -> dict:
+        return self.request("GET", "/api/plugins/jobs/reservations")
+
+    def slurm_reserve_node(self, node: str, project: str, *, note: str | None = None) -> dict:
+        body: dict = {"project": project}
+        if note is not None:
+            body["note"] = note
+        return self.request("PUT", f"/api/plugins/jobs/reservations/{_seg(node)}", body=body)
+
+    def slurm_release_reservation(self, node: str) -> dict:
+        return self.request("DELETE", f"/api/plugins/jobs/reservations/{_seg(node)}")
 
     def slurm_drain_gpu(
         self,

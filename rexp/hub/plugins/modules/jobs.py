@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from datetime import datetime, timezone
 import math
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 from typing import Any, Mapping, Sequence
 import weakref
 
@@ -39,16 +41,20 @@ from rexp.hub.kernel.contracts import (
     extract_external_threshold_overrides,
     is_safe_local_log_path,
     is_safe_remote_log_path,
+    is_terminal_state,
     ok_envelope,
     parse_external_threshold_policy,
     parse_finite_float,
     parse_min_free_vram_gb,
+    parse_rexp_comment,
     parse_strict_bool,
     parse_strict_int,
     read_local_log_tail,
     validate_gpu_index,
     validate_job_id,
+    validate_node_list,
     validate_slurm_ident,
+    validate_time_limit,
 )
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.kernel.ownership import (
@@ -70,6 +76,7 @@ from rexp.hub.plugins.schedulers.slurm import (
     build_interactive_session_info,
     collect_hub_protected_dirs,
     is_hub_sensitive_log_path,
+    is_safe_cloud_user_nvme_dir,
     is_safe_default_workdir_log_root,
     resolve_default_slurm_log_dir,
     resolve_local_os_user,
@@ -214,13 +221,163 @@ def _resolve_target_slurm_node_and_gpu(
     return slurm_node_name, requested_idx, requested_idx
 
 
+def _extract_job_gpu_metrics(
+    job: Mapping[str, Any],
+    runtime_map: Mapping[str, Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], float | None, float | None, float | None]:
+    """Join live per-GPU SM/VRAM/power telemetry onto a running Slurm job."""
+    if not runtime_map or str(job.get("state") or "").strip().lower() != "running":
+        return [], None, None, None
+    jid = str(job.get("jobId") or "").strip()
+    if not jid:
+        return [], None, None, None
+
+    job_nodes: list[str] = []
+    for raw_n in job.get("nodeList") or ():
+        n_str = str(raw_n or "").strip()
+        if n_str and n_str not in job_nodes:
+            job_nodes.append(n_str)
+    bh = str(job.get("batchHost") or "").strip()
+    if bh and bh not in job_nodes:
+        job_nodes.append(bh)
+    if not job_nodes:
+        raw_nodes_field = str(job.get("nodes") or "").strip()
+        if raw_nodes_field and raw_nodes_field in runtime_map:
+            job_nodes.append(raw_nodes_field)
+    if not job_nodes:
+        return [], None, None, None
+
+    alloc_by_node = job.get("allocatedGpuIndicesByNode")
+    raw_alloc_indices = job.get("allocatedGpuIndices") or []
+
+    def _to_int_set(vals: Any) -> set[int]:
+        res: set[int] = set()
+        if isinstance(vals, (list, tuple, set)):
+            for v in vals:
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, int):
+                    res.add(v)
+                elif isinstance(v, str) and v.strip().isdigit():
+                    res.add(int(v.strip()))
+        return res
+
+    metrics: list[dict[str, Any]] = []
+    seen_gpu_keys: set[tuple[str, int]] = set()
+    for nname in job_nodes:
+        rt_entry = runtime_map.get(nname)
+        if not isinstance(rt_entry, Mapping):
+            continue
+        gpus = rt_entry.get("gpus") or []
+        gpu_owners = rt_entry.get("gpuOwners") or {}
+        if isinstance(alloc_by_node, Mapping) and nname in alloc_by_node:
+            node_alloc_idxs = _to_int_set(alloc_by_node.get(nname))
+        elif len(job_nodes) == 1:
+            node_alloc_idxs = _to_int_set(raw_alloc_indices)
+        else:
+            node_alloc_idxs = set()
+
+        for g in gpus:
+            if not isinstance(g, Mapping) or g.get("excluded") or "index" not in g:
+                continue
+            try:
+                phys_idx = int(g["index"])
+            except (TypeError, ValueError):
+                continue
+            raw_s_idx = g.get("slurmIndex")
+            slurm_idx: int | None = None
+            if raw_s_idx is not None and not isinstance(raw_s_idx, bool):
+                try:
+                    slurm_idx = int(raw_s_idx)
+                except (TypeError, ValueError):
+                    slurm_idx = None
+
+            owner_info = g.get("owner") if isinstance(g.get("owner"), Mapping) else gpu_owners.get(str(phys_idx))
+            owner_job_id = str(
+                g.get("ownerJobId")
+                or (owner_info.get("jobId") if isinstance(owner_info, Mapping) else "")
+                or (owner_info.get("ownerJobId") if isinstance(owner_info, Mapping) else "")
+                or ""
+            ).strip()
+
+            eff_idx = slurm_idx if slurm_idx is not None else phys_idx
+            matched_owner = bool(owner_job_id and owner_job_id == jid)
+            matched_alloc = bool(eff_idx in node_alloc_idxs and (not owner_job_id or owner_job_id == jid))
+            if not (matched_owner or matched_alloc):
+                continue
+
+            gkey = (str(rt_entry.get("id") or nname), phys_idx)
+            if gkey in seen_gpu_keys:
+                continue
+            seen_gpu_keys.add(gkey)
+
+            sm_pct = parse_finite_float(g.get("pmonSmPct"))
+            if sm_pct is None:
+                sm_pct = parse_finite_float(g.get("smPct"))
+            mem_pct = parse_finite_float(g.get("pmonMemPct"))
+            if mem_pct is None:
+                mem_pct = parse_finite_float(g.get("memPct"))
+            util_pct = parse_finite_float(g.get("util"))
+            if util_pct is None:
+                util_pct = parse_finite_float(g.get("utilPct"))
+            mem_used = parse_finite_float(g.get("memUsedMiB"))
+            mem_total = parse_finite_float(g.get("memTotalMiB"))
+            power_w = parse_finite_float(g.get("powerW"))
+            power_limit_w = parse_finite_float(g.get("powerLimitW"))
+            temp_c = parse_finite_float(g.get("tempC"))
+            metrics.append(
+                {
+                    "index": eff_idx,
+                    "physicalIndex": phys_idx,
+                    "name": str(g.get("name") or ""),
+                    "smPct": round(sm_pct, 1) if sm_pct is not None else None,
+                    "memPct": round(mem_pct, 1) if mem_pct is not None else None,
+                    "utilPct": round(util_pct, 1) if util_pct is not None else None,
+                    "memUsedMiB": round(mem_used, 1) if mem_used is not None else None,
+                    "memTotalMiB": round(mem_total, 1) if mem_total is not None else None,
+                    "powerW": round(power_w, 1) if power_w is not None else None,
+                    "powerLimitW": round(power_limit_w, 1) if power_limit_w is not None else None,
+                    "tempC": round(temp_c, 1) if temp_c is not None else None,
+                    "pmonAvailable": bool(g.get("pmonAvailable")),
+                }
+            )
+
+    if not metrics:
+        return [], None, None, None
+
+    sm_samples: list[float] = []
+    power_samples: list[float] = []
+    mem_samples: list[float] = []
+    for m in metrics:
+        eff_sm = m["smPct"] if m["smPct"] is not None else m["utilPct"]
+        if eff_sm is not None:
+            sm_samples.append(float(eff_sm))
+        if m["powerW"] is not None:
+            power_samples.append(float(m["powerW"]))
+        if m["memUsedMiB"] is not None:
+            mem_samples.append(float(m["memUsedMiB"]))
+
+    gpu_sm_pct = round(sum(sm_samples) / len(sm_samples), 1) if sm_samples else None
+    gpu_power_w = round(sum(power_samples), 1) if power_samples else None
+    gpu_mem_used_mib = round(sum(mem_samples), 1) if mem_samples else None
+    return metrics, gpu_sm_pct, gpu_power_w, gpu_mem_used_mib
+
+
 def _merge_job_reports_and_meta(
     jobs: list[dict[str, Any]],
     reports: dict[str, dict[str, Any]],
     meta_map: dict[str, dict[str, Any]],
     *,
     include_interactive: bool = False,
+    store: Any = None,
 ) -> list[dict[str, Any]]:
+    runtime_map: dict[str, dict[str, Any]] = {}
+    if store is not None and hasattr(store, "get_node_runtime_map"):
+        try:
+            runtime_map = store.get_node_runtime_map() or {}
+        except Exception:
+            runtime_map = {}
+
     out: list[dict[str, Any]] = []
     for raw_j in jobs:
         j = dict(raw_j)
@@ -251,9 +408,21 @@ def _merge_job_reports_and_meta(
         if str(j.get("stateReason") or "").strip().lower() == "none":
             j["stateReason"] = ""
 
+        parsed_kind, parsed_proj = parse_rexp_comment(j.get("comment"))
+        meta_proj = str(meta.get("project") or "").strip() if isinstance(meta, Mapping) else ""
+        raw_proj = str(j.get("project") or "").strip()
+        j["project"] = meta_proj or raw_proj or parsed_proj or None
+
+        gpu_metrics, gpu_sm_pct, gpu_power_w, gpu_mem_used_mib = _extract_job_gpu_metrics(j, runtime_map)
+        j["gpuMetrics"] = gpu_metrics
+        j["gpuSmPct"] = gpu_sm_pct
+        j["gpuPowerW"] = gpu_power_w
+        j["gpuMemUsedMiB"] = gpu_mem_used_mib
+
         if include_interactive:
             is_interactive = (
-                str(j.get("comment") or "").strip() == "rexp:interactive"
+                parsed_kind == "interactive"
+                or str(j.get("comment") or "").strip() == "rexp:interactive"
                 or (meta is not None and meta.get("jobKind") == "interactive")
             )
             if is_interactive:
@@ -1029,22 +1198,34 @@ def _is_auto_generated_workdir_log(
     job_id: str,
     meta_workdir: str,
     hub_protected_dirs: Sequence[str],
+    owner_user: str | None = None,
 ) -> str | None:
-    """Return normalized `meta_workdir` iff `target_path` is the exact auto-generated `rexp-slurm-<jobId>.(out|err)` inside a safe workdir."""
-    if not meta_workdir:
-        return None
-    if not is_safe_default_workdir_log_root(meta_workdir, hub_protected_dirs=hub_protected_dirs):
-        return None
-    clean_wd = _normalize_dir_for_compare(meta_workdir)
+    """Return normalized safe log root iff `target_path` is an auto-generated `rexp-slurm-<jobId>.(out|err)`."""
     norm_t = _normalize_dir_for_compare(target_path)
-    if not clean_wd or not norm_t:
+    if not norm_t:
         return None
-    expected = (
-        f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.out",
-        f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.err",
-    )
-    if norm_t in expected:
-        return clean_wd
+    expected_names = (f"rexp-slurm-{job_id}.out", f"rexp-slurm-{job_id}.err")
+    if meta_workdir and is_safe_default_workdir_log_root(
+        meta_workdir,
+        hub_protected_dirs=hub_protected_dirs,
+        sudo_user=owner_user,
+    ):
+        clean_wd = _normalize_dir_for_compare(meta_workdir)
+        if clean_wd:
+            expected = (
+                f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.out",
+                f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.err",
+            )
+            if norm_t in expected:
+                return clean_wd
+    if owner_user and posixpath.basename(norm_t) in expected_names:
+        parent_dir = posixpath.dirname(norm_t)
+        if is_safe_cloud_user_nvme_dir(parent_dir, owner_user) and is_safe_default_workdir_log_root(
+            parent_dir,
+            hub_protected_dirs=hub_protected_dirs,
+            sudo_user=owner_user,
+        ):
+            return parent_dir
     return None
 
 
@@ -1411,12 +1592,17 @@ def _resolve_submission_user(
             node_aliases.setdefault(nid, set()).add(sname)
             node_aliases.setdefault(sname, set()).add(nid)
 
-    # Read nodelist with the exact same alias priority as SubmitJobSpec.from_dict
+    # Read nodelist (or candidate_nodes fallback) with the exact same alias priority as SubmitJobSpec.from_dict
     raw_nodelist: Any = None
     for key in ("nodelist", "nodeList", "nodes"):
         if key in body and body[key] is not None:
             raw_nodelist = body[key]
             break
+    if raw_nodelist is None or raw_nodelist == "":
+        for key in ("candidate_nodes", "candidateNodes"):
+            if key in body and body[key] is not None:
+                raw_nodelist = body[key]
+                break
     if raw_nodelist is None or raw_nodelist == "":
         req_nodes: list[str] = []
     elif isinstance(raw_nodelist, str):
@@ -1654,21 +1840,804 @@ def _is_local_node_name(node_name: str | None, store_node: Mapping[str, Any] | N
     return cand in (local_host, short_host, "localhost")
 
 
-def _find_store_node_for_slurm(store: Any, slurm_node: str | None) -> dict[str, Any] | None:
+def _resolve_cloud_slurm_ssh_fallback(ctx: Any, target_node: str) -> dict[str, Any] | None:
+    """Resolve SSH descriptor for a cloud Slurm node from `cloud` module's `slurm_manager` or config."""
+    if ctx is None or not target_node:
+        return None
+    host, registry = _extract_host_and_registry(ctx)
+    mgr: Any = None
+    if host is not None and isinstance(getattr(host, "modules", None), Mapping):
+        cloud_entry = host.modules.get("cloud")
+        cloud_plugin = cloud_entry.get("plugin") if isinstance(cloud_entry, Mapping) else None
+        if cloud_plugin is not None:
+            mgr = getattr(cloud_plugin, "_slurm_manager", None)
+
+    ssh_cfg_path_str = ""
+    default_jump = ""
+    if mgr is not None:
+        raw_cfg = getattr(mgr, "ssh_config_path", None)
+        if raw_cfg:
+            ssh_cfg_path_str = str(raw_cfg).strip()
+        default_jump = str(getattr(mgr, "jump_host", "") or "").strip()
+        if hasattr(mgr, "list_attachments"):
+            try:
+                atts = mgr.list_attachments(include_detached=False) or []
+            except Exception:
+                atts = []
+            for att in atts:
+                if not isinstance(att, Mapping):
+                    continue
+                if str(att.get("nodeName") or "").strip() != target_node:
+                    continue
+                eff_jump = str(att.get("jumpHost") or default_jump or "").strip()
+                if ssh_cfg_path_str:
+                    desc: dict[str, Any] = {
+                        "alias": target_node,
+                        "configFile": ssh_cfg_path_str,
+                        "commandHint": f"ssh -F {ssh_cfg_path_str} {target_node}",
+                    }
+                    if eff_jump:
+                        desc["jumpHost"] = eff_jump
+                    return desc
+                if att.get("sshHost"):
+                    desc = {
+                        "host": str(att["sshHost"]).strip(),
+                        "port": int(att.get("sshPort") or 22),
+                        "user": str(att.get("sshUser") or "root").strip() or "root",
+                    }
+                    if eff_jump:
+                        desc["jumpHost"] = eff_jump
+                    return desc
+
+    if not ssh_cfg_path_str and registry is not None and hasattr(registry, "get_plugin_config"):
+        try:
+            raw_cc = registry.get_plugin_config("modules", "cloud") or {}
+            sc_cfg = raw_cc.get("slurmCloud") if isinstance(raw_cc, Mapping) and isinstance(raw_cc.get("slurmCloud"), Mapping) else {}
+            raw_path = str(sc_cfg.get("sshConfigPath") or "").strip()
+            if raw_path:
+                ssh_cfg_path_str = str(Path(raw_path).expanduser())
+            if not default_jump:
+                default_jump = str(sc_cfg.get("jumpHost") or "").strip()
+        except Exception:
+            pass
+
+    if ssh_cfg_path_str:
+        cfg_file = Path(ssh_cfg_path_str)
+        try:
+            if cfg_file.is_file():
+                cfg_text = cfg_file.read_text(encoding="utf-8", errors="ignore")
+                if re.search(rf"(?m)^\s*Host\s+(?:.*\s)?{re.escape(target_node)}(?:\s|$)", cfg_text):
+                    desc = {
+                        "alias": target_node,
+                        "configFile": str(cfg_file),
+                        "commandHint": f"ssh -F {cfg_file} {target_node}",
+                    }
+                    if default_jump:
+                        desc["jumpHost"] = default_jump
+                    return desc
+        except OSError:
+            pass
+    return None
+
+
+def _find_store_node_for_slurm(store: Any, slurm_node: str | None, *, ctx: Any = None) -> dict[str, Any] | None:
     if not slurm_node:
         return None
-    target = str(slurm_node)
+    target = str(slurm_node).strip()
+    if not target:
+        return None
     candidates: list[dict[str, Any]] = []
-    direct = store.get_node(target)
-    if direct:
-        candidates.append(direct)
-    for n in store.list_nodes():
-        if str(n.get("slurmNode") or "") == target and n is not direct:
-            candidates.append(n)
+    if store is not None:
+        direct = store.get_node(target) if hasattr(store, "get_node") else None
+        if direct:
+            candidates.append(direct)
+        if hasattr(store, "list_nodes"):
+            for n in store.list_nodes():
+                if n is direct:
+                    continue
+                matched = False
+                if str(n.get("slurmNode") or "").strip() == target:
+                    matched = True
+                elif str(n.get("nodeName") or "").strip() == target:
+                    matched = True
+                else:
+                    att = n.get("slurmAttachment")
+                    if isinstance(att, Mapping) and str(att.get("nodeName") or "").strip() == target:
+                        matched = True
+                    else:
+                        meta = n.get("meta")
+                        if isinstance(meta, Mapping):
+                            ca = meta.get("cloudAttachment") or meta.get("slurmAttachment")
+                            if isinstance(ca, Mapping) and str(ca.get("nodeName") or "").strip() == target:
+                                matched = True
+                if matched:
+                    candidates.append(n)
     for n in candidates:
         if bool(n.get("ssh")):
             return n
-    return candidates[0] if candidates else None
+    best = candidates[0] if candidates else None
+    if ctx is not None and (best is None or not best.get("ssh")):
+        fallback_ssh = _resolve_cloud_slurm_ssh_fallback(ctx, target)
+        if fallback_ssh:
+            if best is not None:
+                merged = dict(best)
+                merged["ssh"] = fallback_ssh
+                return merged
+            return {
+                "id": target,
+                "slurmNode": target,
+                "zone": "zone-cloud",
+                "ssh": fallback_ssh,
+            }
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Candidate Node Set Expansion, Project Node Reservations, and Node Env Profiles
+# ---------------------------------------------------------------------------
+
+_RESERVATIONS_LOCK = threading.RLock()
+_RESERVATIONS_KV_PLUGIN = "jobs"
+_RESERVATIONS_KV_KEY = "node_reservations"
+_MAX_RESERVATION_NOTE_LEN = 200
+
+
+def _sanitize_reservation_note(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("note must be a string")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("note must not contain control characters")
+    clean = raw.strip()
+    if len(clean) > _MAX_RESERVATION_NOTE_LEN:
+        raise ValueError(f"note must be at most {_MAX_RESERVATION_NOTE_LEN} characters")
+    return clean
+
+
+def _load_node_reservations(store: Any) -> dict[str, dict[str, Any]]:
+    if store is None or not hasattr(store, "get_plugin_kv"):
+        return {}
+    with _RESERVATIONS_LOCK:
+        raw = store.get_plugin_kv(_RESERVATIONS_KV_PLUGIN, _RESERVATIONS_KV_KEY)
+        if not isinstance(raw, Mapping):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for node_key, rec in raw.items():
+            if not isinstance(rec, Mapping):
+                continue
+            n_name = str(rec.get("node") or node_key or "").strip()
+            proj = str(rec.get("project") or "").strip()
+            if not n_name or not proj:
+                continue
+            out[n_name] = {
+                "node": n_name,
+                "project": proj,
+                "reservedBy": str(rec.get("reservedBy") or ""),
+                "reservedAt": str(rec.get("reservedAt") or ""),
+                "note": str(rec.get("note") or ""),
+            }
+        return out
+
+
+def _save_node_reservations(store: Any, reservations: Mapping[str, Mapping[str, Any]]) -> None:
+    if store is None or not hasattr(store, "set_plugin_kv"):
+        return
+    clean = {str(k): dict(v) for k, v in reservations.items()}
+    store.set_plugin_kv(_RESERVATIONS_KV_PLUGIN, _RESERVATIONS_KV_KEY, clean)
+
+
+def _node_partitions_normalized(node: Mapping[str, Any]) -> tuple[list[str], set[str]]:
+    """Return `(normalized_partitions, default_marked_partitions)` for a Slurm node dict."""
+    parts: list[str] = []
+    defaults: set[str] = set()
+    for raw_p in node.get("partitions") or ():
+        txt = str(raw_p or "").strip()
+        if not txt:
+            continue
+        is_def = txt.endswith("*")
+        clean = txt.rstrip("*")
+        if clean:
+            if clean not in parts:
+                parts.append(clean)
+            if is_def:
+                defaults.add(clean)
+    return parts, defaults
+
+
+def _expand_candidate_nodes(
+    sched: Any,
+    spec_or_candidates: Any,
+    *,
+    partition: str | None,
+    exclude_nodes: Sequence[str],
+    slurm_nodes: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Expand `candidate_nodes` into `(effective_partition, merged_exclude_nodes)` so Slurm picks the first free candidate."""
+    if isinstance(spec_or_candidates, SubmitJobSpec):
+        raw_cands = list(spec_or_candidates.candidate_nodes)
+    elif isinstance(spec_or_candidates, str):
+        raw_cands = [s.strip() for s in spec_or_candidates.split(",") if s.strip()]
+    elif isinstance(spec_or_candidates, (list, tuple, set)):
+        raw_cands = [str(s).strip() for s in spec_or_candidates if str(s).strip()]
+    else:
+        raw_cands = []
+
+    try:
+        candidates = validate_node_list(raw_cands, label="candidate_nodes")
+    except ValueError as exc:
+        raise RouteError(400, str(exc), code="INVALID_CANDIDATE_NODES") from exc
+
+    if not candidates:
+        return partition, list(exclude_nodes)
+
+    nodes = list(slurm_nodes) if slurm_nodes is not None else list(sched.list_nodes() or [])
+    node_by_name: dict[str, Mapping[str, Any]] = {}
+    parts_by_node: dict[str, list[str]] = {}
+    defaults_by_node: dict[str, set[str]] = {}
+    for n in nodes:
+        if not isinstance(n, Mapping):
+            continue
+        n_name = str(n.get("name") or "").strip()
+        if not n_name:
+            continue
+        node_by_name[n_name] = n
+        p_list, p_defs = _node_partitions_normalized(n)
+        parts_by_node[n_name] = p_list
+        defaults_by_node[n_name] = p_defs
+
+    missing = [c for c in candidates if c not in node_by_name]
+    if missing:
+        raise RouteError(
+            400,
+            f"Unknown candidate node(s) not registered in Slurm: {', '.join(missing)}",
+            code="INVALID_CANDIDATE_NODES",
+        )
+
+    eff_partition: str | None = str(partition).strip().rstrip("*") if (partition is not None and str(partition).strip()) else None
+    if eff_partition:
+        outside = [c for c in candidates if eff_partition not in parts_by_node.get(c, ())]
+        if outside:
+            raise RouteError(
+                400,
+                f"Candidate node(s) {', '.join(outside)} do not belong to partition '{eff_partition}'",
+                code="INVALID_CANDIDATE_NODES",
+            )
+    else:
+        common_parts = set(parts_by_node.get(candidates[0], ()))
+        for c in candidates[1:]:
+            common_parts &= set(parts_by_node.get(c, ()))
+        if not common_parts:
+            raise RouteError(
+                400,
+                f"Candidate nodes ({', '.join(candidates)}) share no common Slurm partition; "
+                "specify 'partition' explicitly or choose nodes in the same partition",
+                code="INVALID_CANDIDATE_NODES",
+            )
+        if len(common_parts) == 1:
+            eff_partition = next(iter(common_parts))
+        else:
+            default_hits = sorted(
+                p for p in common_parts if any(p in defaults_by_node.get(c, set()) for c in candidates)
+            )
+            eff_partition = default_hits[0] if default_hits else sorted(common_parts)[0]
+
+    candidate_set = set(candidates)
+    partition_nodes = [n_name for n_name, p_list in parts_by_node.items() if eff_partition in p_list]
+    auto_excluded = sorted(n_name for n_name in partition_nodes if n_name not in candidate_set)
+    merged_exclude = list(dict.fromkeys([*exclude_nodes, *auto_excluded]))
+    return eff_partition, merged_exclude
+
+
+def _enforce_node_reservations(
+    ctx: Any,
+    *,
+    project: str | None,
+    nodelist: Sequence[str],
+    candidate_nodes: Sequence[str],
+    exclude_nodes: Sequence[str],
+    ignore_reservation: bool,
+    is_admin: bool,
+    slurm_nodes: Sequence[Mapping[str, Any]] | None = None,
+    partition: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Enforce project node reservations; returns `(allowed_candidates, merged_exclude_nodes)`."""
+    if ignore_reservation:
+        if not is_admin:
+            raise RouteError(
+                403,
+                "Only admins may bypass project node reservations with ignoreReservation=true",
+                code="FORBIDDEN",
+            )
+        return list(candidate_nodes), list(exclude_nodes)
+
+    reservations = _load_node_reservations(getattr(ctx, "store", None))
+    if not reservations:
+        return list(candidate_nodes), list(exclude_nodes)
+
+    clean_proj = str(project or "").strip() or None
+    conflicting = {
+        node: rec
+        for node, rec in reservations.items()
+        if rec.get("project") and rec.get("project") != clean_proj
+    }
+    if not conflicting:
+        return list(candidate_nodes), list(exclude_nodes)
+
+    for n in nodelist:
+        if n in conflicting:
+            res_proj = conflicting[n]["project"]
+            raise RouteError(
+                409,
+                f"Node '{n}' is reserved for project '{res_proj}' (job project={clean_proj or 'none'}); "
+                "set matching project or ask an admin to override with ignoreReservation=true",
+                code="NODE_RESERVED_FOR_PROJECT",
+                details={"node": n, "reservedProject": res_proj, "jobProject": clean_proj},
+            )
+
+    if candidate_nodes:
+        allowed_cands = [n for n in candidate_nodes if n not in conflicting]
+        blocked_cands = [n for n in candidate_nodes if n in conflicting]
+        if not allowed_cands:
+            first_n = blocked_cands[0]
+            first_proj = conflicting[first_n]["project"]
+            conflicts = [{"node": n, "reservedProject": conflicting[n]["project"]} for n in blocked_cands]
+            raise RouteError(
+                409,
+                f"All candidate nodes ({', '.join(blocked_cands)}) are reserved for other projects "
+                f"(e.g. '{first_n}' is reserved for project '{first_proj}')",
+                code="NODE_RESERVED_FOR_PROJECT",
+                details={"conflicts": conflicts, "jobProject": clean_proj},
+            )
+        merged_exclude = list(dict.fromkeys([*exclude_nodes, *blocked_cands]))
+        return allowed_cands, merged_exclude
+
+    # Partition-wide (or cluster-wide) placement: auto-exclude known Slurm nodes reserved for other projects
+    if slurm_nodes is not None:
+        known_names: set[str] = set()
+        part_names: set[str] = set()
+        clean_part = str(partition or "").strip().rstrip("*")
+        for sn in slurm_nodes:
+            if not isinstance(sn, Mapping):
+                continue
+            sn_name = str(sn.get("name") or "").strip()
+            if not sn_name:
+                continue
+            known_names.add(sn_name)
+            if clean_part:
+                p_list, _ = _node_partitions_normalized(sn)
+                if clean_part in p_list:
+                    part_names.add(sn_name)
+        target_pool = part_names if (clean_part and part_names) else known_names
+        auto_exclude = sorted(n for n in conflicting if n in target_pool)
+    else:
+        auto_exclude = sorted(conflicting.keys())
+
+    merged_exclude = list(dict.fromkeys([*exclude_nodes, *auto_exclude]))
+    return [], merged_exclude
+
+
+# ---------------------------------------------------------------------------
+# Feature #7: Node Environment / Model Dir / Recommended Python Inventory
+# ---------------------------------------------------------------------------
+
+_ENV_PROBE_CACHE_LOCK = threading.RLock()
+_ENV_PROBE_CACHE: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+_MAX_ENV_PROBE_CACHE = 256
+_DEFAULT_ENV_PROBE_TTL_S = 300.0
+_CLOUD_PROVIDER_NAMES = frozenset({"autodl", "scnet", "mornai", "cloud-slurm"})
+
+_ENV_PROBE_SHELL_CMD = (
+    "for p in /root/autodl-tmp/*venv*/bin/python /root/autodl-tmp/*venv*/bin/python3 "
+    "/root/miniconda3/bin/python /root/miniconda3/envs/*/bin/python "
+    "/opt/conda/bin/python /opt/conda/envs/*/bin/python /usr/bin/python3; do "
+    '[ -x "$p" ] && printf "PY:%s\\n" "$p"; '
+    "done; "
+    "for d in /autodl-fs/data/models /root/autodl-tmp/models /root/autodl-tmp "
+    "/mnt/zone-shared/models /mnt/zone-shared; do "
+    'if [ -d "$d" ]; then '
+    'printf "DIR:%s\\n" "$d"; '
+    'case "$d" in */models) '
+    'ls -1 "$d" 2>/dev/null | head -n 50 | while IFS= read -r m; do '
+    '[ -n "$m" ] && printf "MODEL:%s\\n" "$m"; '
+    "done ;; esac; "
+    "fi; done"
+)
+
+
+def _dedup_str_list(items: Sequence[Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        s = str(raw or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _is_cloud_env_node(node_name: str, store_node: Mapping[str, Any] | None) -> bool:
+    low_name = str(node_name or "").strip().lower()
+    if low_name.startswith("cloud-"):
+        return True
+    if not isinstance(store_node, Mapping):
+        return False
+    prov = str(store_node.get("provider") or "").strip().lower()
+    if prov in _CLOUD_PROVIDER_NAMES:
+        return True
+    zone = str(store_node.get("zone") or "").strip().rstrip("*").lower()
+    if zone in ("cloud", "zone-cloud") or zone.startswith("cloud-") or zone.startswith("zone-cloud-"):
+        return True
+    for raw in (
+        *(store_node.get("features") or ()),
+        *(store_node.get("tags") or ()),
+        *(store_node.get("partitions") or ()),
+    ):
+        tok = str(raw or "").strip().rstrip("*").lower()
+        if tok in ("cloud", "zone-cloud", "slurm-attached") or tok.startswith("zone-cloud-"):
+            return True
+    return False
+
+
+def _extract_node_zone(store_node: Mapping[str, Any] | None) -> str:
+    if not isinstance(store_node, Mapping):
+        return ""
+    z = str(store_node.get("zone") or "").strip().rstrip("*")
+    if z:
+        return z
+    for p in store_node.get("partitions") or ():
+        clean = str(p or "").strip().rstrip("*")
+        if clean.lower().startswith("zone-"):
+            return clean
+    for f in store_node.get("features") or ():
+        clean = str(f or "").strip()
+        if clean.lower().startswith("zone-"):
+            return clean
+    for p in store_node.get("partitions") or ():
+        clean = str(p or "").strip().rstrip("*")
+        if clean:
+            return clean
+    return ""
+
+
+def _parse_env_config_entry(entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, Mapping):
+        return {}
+    rec_py = str(entry.get("recommendedPython") or entry.get("recommended_python") or "").strip() or None
+    py_cands = _dedup_str_list(entry.get("pythonCandidates") or entry.get("python_candidates") or ())
+    venvs = _dedup_str_list(entry.get("venvs") or ())
+    model_dirs = _dedup_str_list(entry.get("modelDirs") or entry.get("model_dirs") or ())
+    models = _dedup_str_list(entry.get("models") or ())
+    notes = str(entry.get("notes") or entry.get("note") or "").strip()
+    return {
+        "recommendedPython": rec_py,
+        "pythonCandidates": py_cands,
+        "venvs": venvs,
+        "modelDirs": model_dirs,
+        "models": models,
+        "notes": notes,
+    }
+
+
+def _env_entry_has_data(entry: Mapping[str, Any]) -> bool:
+    return bool(
+        entry.get("recommendedPython")
+        or entry.get("pythonCandidates")
+        or entry.get("venvs")
+        or entry.get("modelDirs")
+        or entry.get("models")
+        or entry.get("notes")
+    )
+
+
+def is_env_profile_non_empty(profile: Mapping[str, Any] | None) -> bool:
+    """Return True if an envProfile contains at least one non-empty inventory field."""
+    if not isinstance(profile, Mapping):
+        return False
+    return _env_entry_has_data(profile)
+
+
+def _parse_env_probe_output(stdout: str) -> dict[str, Any]:
+    py_cands: list[str] = []
+    venvs: list[str] = []
+    model_dirs: list[str] = []
+    models: list[str] = []
+    for raw_line in str(stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("PY:"):
+            p = line[3:].strip()
+            if p.startswith("/") and "*" not in p and p not in py_cands:
+                py_cands.append(p)
+                if "venv" in p or "/envs/" in p:
+                    # Extract venv root dir from `.../bin/python*`
+                    venv_root = posixpath.dirname(posixpath.dirname(p))
+                    if venv_root and venv_root != "/" and venv_root not in venvs:
+                        venvs.append(venv_root)
+        elif line.startswith("DIR:"):
+            d = line[4:].strip()
+            if d.startswith("/") and d not in model_dirs:
+                model_dirs.append(d)
+        elif line.startswith("MODEL:"):
+            m = line[6:].strip()
+            if m and not m.startswith(".") and "/" not in m and m not in models and len(models) < 50:
+                models.append(m)
+    rec_py = py_cands[0] if py_cands else None
+    return {
+        "recommendedPython": rec_py,
+        "pythonCandidates": py_cands,
+        "venvs": venvs,
+        "modelDirs": model_dirs,
+        "models": models,
+        "notes": "",
+    }
+
+
+def _collect_zone_env_contribution(
+    ctx: Any,
+    node_zone: str,
+    store_node: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Read non-cloud zone shared storage mountPath & cached model entries with ZERO SSH latency."""
+    if not node_zone:
+        return {}
+    host, registry = _extract_host_and_registry(ctx)
+    zones_cfg: Mapping[str, Any] = {}
+    if registry is not None and hasattr(registry, "get_plugin_config"):
+        try:
+            raw_zc = registry.get_plugin_config("modules", "zones") or {}
+            if isinstance(raw_zc, Mapping):
+                zones_cfg = raw_zc
+        except Exception:
+            zones_cfg = {}
+
+    default_mount = str(zones_cfg.get("defaultMountPath") or "/mnt/zone-shared").strip()
+    zones_map = zones_cfg.get("zones") if isinstance(zones_cfg.get("zones"), Mapping) else {}
+    alt_zone = node_zone[5:] if node_zone.lower().startswith("zone-") else f"zone-{node_zone}"
+    z_entry = zones_map.get(node_zone) or zones_map.get(alt_zone)
+    z_cfg = z_entry if isinstance(z_entry, Mapping) else {}
+
+    mount_path = str(z_cfg.get("mountPath") or default_mount or "").strip()
+    model_dirs: list[str] = []
+    models: list[str] = []
+    notes = str(z_cfg.get("note") or "").strip()
+
+    if mount_path:
+        model_dirs.append(mount_path)
+
+    # Read cached entries from ZonesModulePlugin if already probed (zero SSH latency!)
+    zones_plugin = None
+    if host is not None and isinstance(getattr(host, "modules", None), Mapping):
+        z_mod = host.modules.get("zones")
+        zones_plugin = z_mod.get("plugin") if isinstance(z_mod, Mapping) else None
+    if zones_plugin is not None and hasattr(zones_plugin, "_cache"):
+        cache_lock = getattr(zones_plugin, "_cache_lock", None)
+        try:
+            if cache_lock is not None:
+                with cache_lock:
+                    cache_items = list(zones_plugin._cache.items())
+            else:
+                cache_items = list(zones_plugin._cache.items())
+        except Exception:
+            cache_items = []
+        match_zids = {node_zone.lower(), alt_zone.lower()}
+        models_sub_entries: list[str] = []
+        has_models_subdir = False
+        for ckey, cval in cache_items:
+            if not isinstance(ckey, tuple) or len(ckey) < 3 or not isinstance(cval, tuple) or len(cval) < 2:
+                continue
+            czid = str(ckey[0] or "").strip().lower()
+            if czid not in match_zids:
+                continue
+            cmount = str(ckey[1] or "").strip()
+            probe = cval[1]
+            if not isinstance(probe, Mapping):
+                continue
+            sub = str(probe.get("subpath") or "").strip().strip("/")
+            entries = probe.get("entries") or []
+            if cmount and cmount not in model_dirs:
+                model_dirs.insert(0, cmount)
+            if sub == "models":
+                has_models_subdir = True
+                for ent in entries:
+                    if isinstance(ent, Mapping):
+                        ename = str(ent.get("name") or "").strip()
+                        if ename and not ename.startswith(".") and ename not in models_sub_entries:
+                            models_sub_entries.append(ename)
+            elif sub == "":
+                for ent in entries:
+                    if isinstance(ent, Mapping):
+                        ename = str(ent.get("name") or "").strip()
+                        ekind = str(ent.get("kind") or "").strip().lower()
+                        if ename == "models" and ekind == "dir":
+                            has_models_subdir = True
+        if has_models_subdir and mount_path:
+            models_dir = f"{mount_path.rstrip('/')}/models"
+            if models_dir not in model_dirs:
+                model_dirs.insert(0, models_dir)
+        models.extend(models_sub_entries[:50])
+
+    # Local filesystem fast-check for local mountPath/models when configured local
+    if mount_path and not models and (
+        bool(z_cfg.get("local"))
+        or (isinstance(store_node, Mapping) and isinstance(store_node.get("ssh"), Mapping) and bool(store_node["ssh"].get("local")))
+    ):
+        models_p = Path(mount_path) / "models"
+        try:
+            if models_p.is_dir():
+                models_dir_str = f"{mount_path.rstrip('/')}/models"
+                if models_dir_str not in model_dirs:
+                    model_dirs.insert(0, models_dir_str)
+                with os.scandir(models_p) as it:
+                    local_names = sorted(
+                        e.name for e in it if e.name and not e.name.startswith(".")
+                    )[:50]
+                models.extend(local_names)
+        except OSError:
+            pass
+
+    if not model_dirs and not models and not notes:
+        return {}
+    return {
+        "recommendedPython": None,
+        "pythonCandidates": [],
+        "venvs": [],
+        "modelDirs": _dedup_str_list(model_dirs),
+        "models": _dedup_str_list(models),
+        "notes": notes,
+    }
+
+
+def resolve_node_env_profile(
+    ctx: Any,
+    node_name: str,
+    store_node: Mapping[str, Any] | None,
+    *,
+    probe_live: bool = False,
+) -> dict[str, Any]:
+    """Resolve merged environment / model dir / recommended Python inventory for a node.
+
+    Precedence:
+    (a) static `plugins.modules.jobs.nodeEnvironments` (`node_name` -> `zone` -> `*`),
+    (b) `store_node["meta"]["envProfile"]`,
+    (c) matching Zone's `zones/storage` mountPath & discovered models (non-cloud nodes),
+    (d) cached read-only live probe via `SshRunner` (TTL `envProbeTtlSeconds`) when `probe_live=True`
+        or already warm in cache.
+    """
+    clean_name = str(node_name or "").strip()
+    jobs_cfg = _jobs_module_config(ctx)
+    node_zone = _extract_node_zone(store_node)
+    is_cloud = _is_cloud_env_node(clean_name, store_node)
+
+    # Determine probe TTL
+    raw_ttl = jobs_cfg.get("envProbeTtlSeconds", jobs_cfg.get("env_probe_ttl_seconds"))
+    ttl_f = parse_finite_float(raw_ttl)
+    probe_ttl_s = max(5.0, min(86400.0, ttl_f)) if ttl_f is not None else _DEFAULT_ENV_PROBE_TTL_S
+
+    rec_py: str | None = None
+    py_cands: list[str] = []
+    venvs: list[str] = []
+    model_dirs: list[str] = []
+    models: list[str] = []
+    notes = ""
+    used_sources: set[str] = set()
+
+    def _merge_layer(layer: Mapping[str, Any], source_tag: str) -> None:
+        nonlocal rec_py, notes
+        if not layer or not _env_entry_has_data(layer):
+            return
+        used_sources.add(source_tag)
+        if not rec_py and layer.get("recommendedPython"):
+            rec_py = str(layer["recommendedPython"]).strip() or None
+        for p in layer.get("pythonCandidates") or ():
+            if p not in py_cands:
+                py_cands.append(p)
+        for v in layer.get("venvs") or ():
+            if v not in venvs:
+                venvs.append(v)
+        for d in layer.get("modelDirs") or ():
+            if d not in model_dirs:
+                model_dirs.append(d)
+        for m in layer.get("models") or ():
+            if m not in models:
+                models.append(m)
+        if not notes and layer.get("notes"):
+            notes = str(layer["notes"]).strip()
+
+    # (a) Static config: plugins.modules.jobs.nodeEnvironments
+    raw_node_envs = jobs_cfg.get("nodeEnvironments") or jobs_cfg.get("node_environments")
+    if isinstance(raw_node_envs, Mapping):
+        lookup_keys: list[str] = []
+        if clean_name:
+            lookup_keys.append(clean_name)
+        if isinstance(store_node, Mapping):
+            sid = str(store_node.get("id") or "").strip()
+            if sid and sid not in lookup_keys:
+                lookup_keys.append(sid)
+        if node_zone and node_zone not in lookup_keys:
+            lookup_keys.append(node_zone)
+        if is_cloud and "zone-cloud" not in lookup_keys:
+            lookup_keys.append("zone-cloud")
+        if "*" not in lookup_keys:
+            lookup_keys.append("*")
+        for lk in lookup_keys:
+            if lk in raw_node_envs:
+                _merge_layer(_parse_env_config_entry(raw_node_envs.get(lk)), "config")
+
+    # (b) store_node["meta"]["envProfile"]
+    if isinstance(store_node, Mapping):
+        meta = store_node.get("meta")
+        if isinstance(meta, Mapping):
+            meta_env = meta.get("envProfile") or meta.get("env_profile")
+            if isinstance(meta_env, Mapping):
+                _merge_layer(_parse_env_config_entry(meta_env), "config")
+
+    # (c) Matching Zone's zones/storage mountPath & discovered models (non-cloud nodes)
+    if not is_cloud and node_zone:
+        zone_layer = _collect_zone_env_contribution(ctx, node_zone, store_node)
+        if zone_layer:
+            _merge_layer(zone_layer, "zone")
+
+    # (d) Cached live probe via SshRunner (or local)
+    host_obj, _ = _extract_host_and_registry(ctx)
+    scope_owner = getattr(ctx, "store", None) or host_obj or ctx
+    cache_key = (id(scope_owner), clean_name)
+    now_mono = time.monotonic()
+    probed_layer: dict[str, Any] | None = None
+    with _ENV_PROBE_CACHE_LOCK:
+        cached = _ENV_PROBE_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < probe_ttl_s:
+            probed_layer = dict(cached[1])
+
+    if probed_layer is None and probe_live and clean_name:
+        ssh_runner = getattr(ctx, "ssh_runner", None)
+        ssh_target: Mapping[str, Any] | None = None
+        if isinstance(store_node, Mapping) and isinstance(store_node.get("ssh"), Mapping) and store_node["ssh"]:
+            ssh_target = store_node["ssh"]
+        else:
+            fallback_ssh = _resolve_cloud_slurm_ssh_fallback(ctx, clean_name)
+            if fallback_ssh:
+                ssh_target = fallback_ssh
+            elif _is_local_node_name(clean_name, store_node):
+                ssh_target = {"local": True}
+        if ssh_runner is not None and ssh_target is not None:
+            try:
+                res = ssh_runner.exec(ssh_target, _ENV_PROBE_SHELL_CMD, timeout_s=6.0)
+                if isinstance(res, Mapping) and res.get("ok"):
+                    parsed = _parse_env_probe_output(str(res.get("stdout") or ""))
+                    probed_layer = parsed
+                    with _ENV_PROBE_CACHE_LOCK:
+                        if cache_key not in _ENV_PROBE_CACHE and len(_ENV_PROBE_CACHE) >= _MAX_ENV_PROBE_CACHE:
+                            _ENV_PROBE_CACHE.pop(next(iter(_ENV_PROBE_CACHE)), None)
+                        _ENV_PROBE_CACHE[cache_key] = (time.monotonic(), dict(parsed))
+            except Exception:
+                probed_layer = None
+
+    if probed_layer:
+        _merge_layer(probed_layer, "probed")
+
+    if rec_py and rec_py not in py_cands:
+        py_cands.insert(0, rec_py)
+    elif not rec_py and py_cands:
+        rec_py = py_cands[0]
+
+    if len(used_sources) > 1:
+        source = "mixed"
+    elif len(used_sources) == 1:
+        source = next(iter(used_sources))
+    else:
+        source = "config"
+
+    return {
+        "recommendedPython": rec_py,
+        "pythonCandidates": py_cands,
+        "venvs": venvs,
+        "modelDirs": model_dirs,
+        "models": models,
+        "notes": notes,
+        "source": source,
+    }
 
 
 def _is_under_tmp(path_str: str) -> bool:
@@ -1850,10 +2819,16 @@ class JobsModulePlugin:
 
         def get_capabilities(req: dict[str, Any]) -> dict[str, Any]:
             """Aggregated machine / GPU model / precision / interconnect options (filtering fault-only types)."""
+            q = req.get("query") or {}
             try:
-                min_free_gb = parse_min_free_vram_gb(req.get("query"))
+                min_free_gb = parse_min_free_vram_gb(q)
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_MIN_FREE_VRAM") from exc
+            try:
+                raw_inc_env = q.get("includeEnv") if "includeEnv" in q else q.get("include_env")
+                include_env = parse_strict_bool(raw_inc_env, "includeEnv", default=False)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PARAMETER") from exc
 
             sched = ctx.get_scheduler()
             try:
@@ -1872,6 +2847,7 @@ class JobsModulePlugin:
                 if sname_key:
                     store_by_slurm[sname_key] = sn
 
+            reservations = _load_node_reservations(ctx.store)
             min_free_mib = (min_free_gb * 1024.0) if (min_free_gb is not None and min_free_gb > 0.0) else 0.0
             partitions: set[str] = set()
             gpu_types: dict[str, int] = {}
@@ -1978,6 +2954,17 @@ class JobsModulePlugin:
                 for feat in n.get("features") or []:
                     all_features.add(feat)
 
+                res_info = reservations.get(n_name)
+                raw_store_node = _find_store_node_for_slurm(ctx.store, n_name, ctx=ctx if include_env else None)
+                env_node_ctx: dict[str, Any] = dict(raw_store_node) if isinstance(raw_store_node, Mapping) else {}
+                env_node_ctx.setdefault("id", n_name)
+                env_node_ctx.setdefault("slurmNode", n_name)
+                if not env_node_ctx.get("partitions"):
+                    env_node_ctx["partitions"] = list(n.get("partitions") or [])
+                if not env_node_ctx.get("features"):
+                    env_node_ctx["features"] = list(n.get("features") or [])
+                env_profile = resolve_node_env_profile(ctx, n_name, env_node_ctx, probe_live=include_env)
+
                 out_nodes.append(
                     {
                         "name": n_name,
@@ -1992,6 +2979,9 @@ class JobsModulePlugin:
                         "telemetryAvailable": telemetry_avail,
                         "maxFreeVramMiB": max_free_mib,
                         "freeVramGpus": free_vram_gpus,
+                        "reservedProject": res_info["project"] if res_info else None,
+                        "reservation": dict(res_info) if res_info else None,
+                        "envProfile": env_profile,
                     }
                 )
 
@@ -2044,7 +3034,13 @@ class JobsModulePlugin:
             meta_map = ctx.store.list_job_meta(limit=500)
             return {
                 "available": True,
-                "jobs": _merge_job_reports_and_meta(raw_jobs, reports, meta_map, include_interactive=True),
+                "jobs": _merge_job_reports_and_meta(
+                    raw_jobs,
+                    reports,
+                    meta_map,
+                    include_interactive=True,
+                    store=ctx.store,
+                ),
             }
 
         def list_history(req: dict[str, Any]) -> dict[str, Any]:
@@ -2169,10 +3165,11 @@ class JobsModulePlugin:
             if target_node and (not stored_meta or stored_meta.get("node") != target_node):
                 ctx.store.save_job_meta(job_id, node=target_node)
 
-            meta_workdir = str((stored_meta or {}).get("workdir") or "").strip()
+            meta_workdir = str((stored_meta or {}).get("workdir") or "").strip() or (_pick_field("workdir") or "")
+            owner_user = _pick_field("user")
             allowed_roots = _allowed_log_roots(ctx, sched)
             protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots = _collect_hub_log_guards(ctx, sched)
-            store_node = _find_store_node_for_slurm(ctx.store, target_node)
+            store_node = _find_store_node_for_slurm(ctx.store, target_node, ctx=ctx)
             is_local = _is_local_node_name(target_node, store_node)
 
             # Never read Hub's own config/state files outside explicit admin log roots
@@ -2210,6 +3207,7 @@ class JobsModulePlugin:
                         job_id=job_id,
                         meta_workdir=meta_workdir,
                         hub_protected_dirs=protected_dirs,
+                        owner_user=owner_user,
                     )
                     if not safe_wd or not is_safe_remote_log_path(target_path, allowed_roots=[safe_wd]):
                         raise RouteError(
@@ -2502,6 +3500,64 @@ class JobsModulePlugin:
 
                 caller_id, _, is_admin = caller_identity(caller)
                 eff_creator = caller_id or "local-admin"
+                ignore_reservation = parse_strict_bool(
+                    body.get("ignoreReservation") if "ignoreReservation" in body else body.get("ignore_reservation"),
+                    "ignoreReservation",
+                    default=False,
+                )
+                reservations = _load_node_reservations(ctx.store)
+                slurm_nodes_for_submit: list[dict[str, Any]] | None = None
+                if spec.candidate_nodes or (reservations and not ignore_reservation):
+                    try:
+                        slurm_nodes_for_submit = list(sched.list_nodes() or [])
+                    except Exception:
+                        slurm_nodes_for_submit = None
+
+                if spec.candidate_nodes:
+                    # Validate candidate node existence & partition first before reservation filtering
+                    eff_part, _ = _expand_candidate_nodes(
+                        sched,
+                        spec.candidate_nodes,
+                        partition=spec.partition,
+                        exclude_nodes=spec.exclude_nodes,
+                        slurm_nodes=slurm_nodes_for_submit,
+                    )
+                    allowed_cands, res_excluded = _enforce_node_reservations(
+                        ctx,
+                        project=spec.project,
+                        nodelist=[],
+                        candidate_nodes=spec.candidate_nodes,
+                        exclude_nodes=spec.exclude_nodes,
+                        ignore_reservation=ignore_reservation,
+                        is_admin=is_admin,
+                        slurm_nodes=slurm_nodes_for_submit,
+                        partition=eff_part,
+                    )
+                    eff_part, merged_excl = _expand_candidate_nodes(
+                        sched,
+                        allowed_cands,
+                        partition=eff_part,
+                        exclude_nodes=res_excluded,
+                        slurm_nodes=slurm_nodes_for_submit,
+                    )
+                    spec.partition = eff_part
+                    spec.nodelist = []
+                    spec.candidate_nodes = allowed_cands
+                    spec.exclude_nodes = merged_excl
+                else:
+                    _, merged_excl = _enforce_node_reservations(
+                        ctx,
+                        project=spec.project,
+                        nodelist=spec.nodelist,
+                        candidate_nodes=[],
+                        exclude_nodes=spec.exclude_nodes,
+                        ignore_reservation=ignore_reservation,
+                        is_admin=is_admin,
+                        slurm_nodes=slurm_nodes_for_submit,
+                        partition=spec.partition,
+                    )
+                    spec.exclude_nodes = merged_excl
+
                 pending_pin_id: str | None = None
                 if spec.inline_files is not None:
                     stage_store = get_stage_store(ctx)
@@ -2595,6 +3651,7 @@ class JobsModulePlugin:
                     job_kind=spec.job_kind,
                     user=result.get("user") or spec.user,
                     workdir=spec.workdir,
+                    project=spec.project,
                 )
 
             # Redact extraEnv values so secrets NEVER enter SQLite `events` or SSE streams!
@@ -2907,18 +3964,546 @@ class JobsModulePlugin:
                 message=f"Drain guard reconciliation completed (actions={action_count}, skipped={skipped_count})",
             )
 
+        def list_reservations(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
+            res_map = _load_node_reservations(ctx.store)
+            ordered = sorted(res_map.values(), key=lambda r: str(r.get("node") or ""))
+            return {"ok": True, "reservations": ordered}
+
+        def put_reservation(req: dict[str, Any]) -> dict[str, Any]:
+            user = _require_writer(req)
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            try:
+                node = validate_slurm_ident(req["params"]["node"], label="node")
+                project = validate_slurm_ident(body.get("project"), label="project")
+                note = _sanitize_reservation_note(body.get("note"))
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_RESERVATION") from exc
+
+            caller_id, _, is_admin = caller_identity(user)
+            eff_caller = caller_id or "local-admin"
+            with _RESERVATIONS_LOCK:
+                res_map = _load_node_reservations(ctx.store)
+                existing = res_map.get(node)
+                if existing is not None:
+                    prev_owner = str(existing.get("reservedBy") or "").strip()
+                    if prev_owner and prev_owner != eff_caller and not is_admin:
+                        raise RouteError(
+                            403,
+                            f"Node '{node}' is already reserved by '{prev_owner}' for project '{existing.get('project')}'",
+                            code="FORBIDDEN",
+                        )
+                rec = {
+                    "node": node,
+                    "project": project,
+                    "reservedBy": eff_caller,
+                    "reservedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "note": note,
+                }
+                res_map[node] = rec
+                _save_node_reservations(ctx.store, res_map)
+            ctx.store.record_event(
+                level="info",
+                source="module:jobs",
+                node_id=node,
+                message=f"Reserved node {node} for project '{project}' by {eff_caller}",
+                meta={"reservation": rec},
+            )
+            return {"ok": True, "reservation": rec}
+
+        def delete_reservation(req: dict[str, Any]) -> dict[str, Any]:
+            user = _require_writer(req)
+            try:
+                node = validate_slurm_ident(req["params"]["node"], label="node")
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_RESERVATION") from exc
+
+            caller_id, _, is_admin = caller_identity(user)
+            eff_caller = caller_id or "local-admin"
+            released = False
+            with _RESERVATIONS_LOCK:
+                res_map = _load_node_reservations(ctx.store)
+                existing = res_map.get(node)
+                if existing is not None:
+                    prev_owner = str(existing.get("reservedBy") or "").strip()
+                    if prev_owner and prev_owner != eff_caller and not is_admin:
+                        raise RouteError(
+                            403,
+                            f"Node '{node}' reservation belongs to '{prev_owner}'; only the owner or an admin can release it",
+                            code="FORBIDDEN",
+                        )
+                    res_map.pop(node, None)
+                    _save_node_reservations(ctx.store, res_map)
+                    released = True
+            if released:
+                ctx.store.record_event(
+                    level="info",
+                    source="module:jobs",
+                    node_id=node,
+                    message=f"Released project reservation on node {node} by {eff_caller}",
+                )
+            return {"ok": True, "node": node, "released": released}
+
+        def update_job(req: dict[str, Any]) -> dict[str, Any]:
+            """Modify a pending Slurm job (`PATCH /api/plugins/jobs/:jobId`)."""
+            caller = _require_writer(req)
+            sched = _require_scheduler(ctx)
+            if not sched.is_available():
+                raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
+            if not hasattr(sched, "update_job"):
+                raise RouteError(501, "Scheduler backend does not support updating jobs", code="NOT_SUPPORTED")
+            try:
+                job_id = validate_job_id(req["params"]["jobId"])
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
+
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+
+            def _pick_present(*keys: str) -> tuple[bool, Any]:
+                for k in keys:
+                    if k in body:
+                        return True, body[k]
+                return False, None
+
+            has_nl, raw_nl = _pick_present("nodelist", "nodeList", "nodes")
+            has_cand, raw_cand = _pick_present("candidateNodes", "candidate_nodes")
+            has_ex, raw_ex = _pick_present("excludeNodes", "exclude_nodes")
+            has_part, raw_part = _pick_present("partition")
+            has_tl, raw_tl = _pick_present("timeLimit", "time_limit")
+
+            if not (has_nl or has_cand or has_ex or has_part or has_tl):
+                raise RouteError(
+                    400,
+                    "Provide at least one updatable field: nodelist, candidateNodes, excludeNodes, partition, timeLimit",
+                    code="INVALID_UPDATE_SPEC",
+                )
+
+            def _parse_node_seq(raw_val: Any, label: str) -> list[str]:
+                if raw_val is None or raw_val == "":
+                    return []
+                if isinstance(raw_val, str):
+                    items = [s.strip() for s in raw_val.split(",") if s.strip()]
+                elif isinstance(raw_val, (list, tuple, set)):
+                    items = [str(s).strip() for s in raw_val if str(s).strip()]
+                else:
+                    raise ValueError(f"{label} must be a list of node names or comma-separated string")
+                return validate_node_list(items, label=label)
+
+            try:
+                ignore_reservation = parse_strict_bool(
+                    body.get("ignoreReservation") if "ignoreReservation" in body else body.get("ignore_reservation"),
+                    "ignoreReservation",
+                    default=False,
+                )
+                req_nl = _parse_node_seq(raw_nl, "nodelist") if has_nl else None
+                req_cand = _parse_node_seq(raw_cand, "candidate_nodes") if has_cand else None
+                req_ex = _parse_node_seq(raw_ex, "exclude_nodes") if has_ex else None
+                req_part: str | None = None
+                if has_part:
+                    if raw_part is None or str(raw_part).strip() == "":
+                        raise ValueError("partition must be a non-empty Slurm identifier")
+                    req_part = validate_slurm_ident(str(raw_part), label="partition")
+                req_tl: str | None = None
+                if has_tl:
+                    req_tl = validate_time_limit(raw_tl)
+                    if req_tl is None:
+                        raise ValueError("timeLimit must be a valid Slurm duration string")
+                if req_nl and req_cand:
+                    raise ValueError("Cannot specify both nodelist and candidateNodes in the same update")
+                if req_nl and req_ex and (set(req_nl) & set(req_ex)):
+                    raise ValueError(f"Nodes cannot be both selected and excluded: {sorted(set(req_nl) & set(req_ex))}")
+                if req_cand and req_ex and (set(req_cand) & set(req_ex)):
+                    raise ValueError(
+                        f"Nodes cannot be both in candidateNodes and excluded: {sorted(set(req_cand) & set(req_ex))}"
+                    )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_UPDATE_SPEC") from exc
+
+            # Fetch live job detail (falling back to list_jobs if scheduler lacks get_job_detail)
+            live_detail: Mapping[str, Any] | None = None
+            if hasattr(sched, "get_job_detail"):
+                live_detail = sched.get_job_detail(job_id)
+            if live_detail is None:
+                try:
+                    for item in sched.list_jobs() or []:
+                        if str(item.get("jobId") or "") == job_id:
+                            live_detail = item
+                            break
+                except Exception:
+                    live_detail = None
+
+            stored_meta = ctx.store.get_job_meta(job_id) or {}
+            target_user, eff_detail = _verify_slurm_job_ownership(
+                ctx,
+                sched,
+                caller,
+                job_id,
+                meta=stored_meta,
+                detail=live_detail,
+                require_cancel_user=False,
+            )
+            job_info = eff_detail or live_detail
+            if job_info is None:
+                raise RouteError(404, f"Active Slurm job not found: {job_id}", code="JOB_NOT_FOUND")
+
+            _, _, is_admin = caller_identity(caller)
+            job_state = str(job_info.get("state") or "").strip().lower()
+            slurm_states = {str(s).strip().upper() for s in (job_info.get("slurmStates") or ())}
+            is_pending = (job_state == "queued") or ("PENDING" in slurm_states)
+            modifies_placement = has_nl or has_cand or has_ex or has_part
+            if modifies_placement and not is_pending:
+                raise RouteError(
+                    409,
+                    f"Job {job_id} is in state '{job_state}'; nodelist, candidateNodes, excludeNodes, and partition can only be modified while PENDING",
+                    code="JOB_NOT_PENDING",
+                )
+            if has_tl and not is_pending and not is_admin:
+                raise RouteError(
+                    409,
+                    f"Job {job_id} is in state '{job_state}'; only admins can update timeLimit on non-pending jobs",
+                    code="JOB_NOT_PENDING",
+                )
+
+            _, parsed_proj = parse_rexp_comment(job_info.get("comment"))
+            job_project = (
+                str(stored_meta.get("project") or "").strip()
+                or str(job_info.get("project") or "").strip()
+                or parsed_proj
+                or None
+            )
+
+            eff_nl = req_nl
+            eff_ex = req_ex
+            eff_part = req_part
+            eff_cands: list[str] | None = None
+
+            reservations = _load_node_reservations(ctx.store)
+            slurm_nodes_cache: list[dict[str, Any]] | None = None
+            if (req_cand is not None and len(req_cand) > 0) or (reservations and modifies_placement and not ignore_reservation):
+                try:
+                    slurm_nodes_cache = list(sched.list_nodes() or [])
+                except Exception:
+                    slurm_nodes_cache = None
+
+            if req_cand is not None and len(req_cand) > 0:
+                cand_part, _ = _expand_candidate_nodes(
+                    sched,
+                    req_cand,
+                    partition=req_part,
+                    exclude_nodes=req_ex or [],
+                    slurm_nodes=slurm_nodes_cache,
+                )
+                allowed_cands, res_ex = _enforce_node_reservations(
+                    ctx,
+                    project=job_project,
+                    nodelist=[],
+                    candidate_nodes=req_cand,
+                    exclude_nodes=req_ex or [],
+                    ignore_reservation=ignore_reservation,
+                    is_admin=is_admin,
+                    slurm_nodes=slurm_nodes_cache,
+                    partition=cand_part,
+                )
+                cand_part, merged_ex = _expand_candidate_nodes(
+                    sched,
+                    allowed_cands,
+                    partition=cand_part,
+                    exclude_nodes=res_ex,
+                    slurm_nodes=slurm_nodes_cache,
+                )
+                eff_nl = []
+                eff_part = cand_part
+                eff_ex = merged_ex
+                eff_cands = allowed_cands
+            elif modifies_placement:
+                base_part = req_part or (str(job_info.get("partition") or "").strip() or None)
+                if eff_nl:
+                    _enforce_node_reservations(
+                        ctx,
+                        project=job_project,
+                        nodelist=eff_nl,
+                        candidate_nodes=[],
+                        exclude_nodes=eff_ex or [],
+                        ignore_reservation=ignore_reservation,
+                        is_admin=is_admin,
+                        slurm_nodes=slurm_nodes_cache,
+                        partition=base_part,
+                    )
+                else:
+                    _, merged_ex = _enforce_node_reservations(
+                        ctx,
+                        project=job_project,
+                        nodelist=[],
+                        candidate_nodes=[],
+                        exclude_nodes=eff_ex or [],
+                        ignore_reservation=ignore_reservation,
+                        is_admin=is_admin,
+                        slurm_nodes=slurm_nodes_cache,
+                        partition=base_part,
+                    )
+                    if merged_ex or has_ex:
+                        eff_ex = merged_ex
+
+            try:
+                try:
+                    sched.update_job(
+                        job_id,
+                        nodelist=eff_nl,
+                        exclude_nodes=eff_ex,
+                        partition=eff_part,
+                        time_limit=req_tl,
+                        user=target_user,
+                    )
+                except TypeError:
+                    sched.update_job(
+                        job_id,
+                        nodelist=eff_nl,
+                        exclude_nodes=eff_ex,
+                        partition=eff_part,
+                        time_limit=req_tl,
+                    )
+            except KeyError as exc:
+                raise RouteError(404, str(exc), code="JOB_NOT_FOUND") from exc
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_UPDATE_SPEC") from exc
+            except Exception as exc:
+                raise RouteError(503, str(exc), code="UPDATE_FAILED") from exc
+
+            updated_out: dict[str, Any] = {}
+            if eff_nl is not None:
+                updated_out["nodelist"] = list(eff_nl)
+            if eff_cands is not None:
+                updated_out["candidateNodes"] = list(eff_cands)
+            if eff_ex is not None:
+                updated_out["excludeNodes"] = list(eff_ex)
+            if eff_part is not None:
+                updated_out["partition"] = eff_part
+            if req_tl is not None:
+                updated_out["timeLimit"] = req_tl
+
+            ctx.store.record_event(
+                level="info",
+                source="module:jobs",
+                message=f"Updated Slurm job {job_id}",
+                meta={"jobId": job_id, "updated": updated_out},
+            )
+            _sync_slurm_overlay(ctx)
+            return {"ok": True, "jobId": job_id, "updated": updated_out}
+
+        def wait_jobs(req: dict[str, Any]) -> dict[str, Any]:
+            """Wait for one (`any`) or all (`all`) Slurm jobs to finish (`POST /api/plugins/jobs/wait`)."""
+            caller = _require_authenticated(req)
+            sched = _require_scheduler(ctx)
+            if not sched.is_available():
+                raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
+
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            raw_ids = body.get("jobIds") if "jobIds" in body else body.get("job_ids")
+            if not isinstance(raw_ids, list) or len(raw_ids) == 0 or len(raw_ids) > 50:
+                raise RouteError(
+                    400,
+                    "jobIds must be a non-empty list of 1..50 Slurm job IDs",
+                    code="INVALID_WAIT_REQUEST",
+                )
+            job_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for raw_id in raw_ids:
+                try:
+                    cid = validate_job_id(raw_id)
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    job_ids.append(cid)
+
+            raw_timeout = body.get("timeoutSeconds") if "timeoutSeconds" in body else body.get("timeout_seconds")
+            if raw_timeout is None:
+                timeout_s = 60.0
+            else:
+                timeout_f = parse_finite_float(raw_timeout)
+                if timeout_f is None or timeout_f < 1.0 or timeout_f > 300.0:
+                    raise RouteError(
+                        400,
+                        "timeoutSeconds must be a finite number between 1 and 300",
+                        code="INVALID_WAIT_REQUEST",
+                    )
+                timeout_s = float(timeout_f)
+
+            raw_poll = (
+                body.get("pollIntervalSeconds")
+                if "pollIntervalSeconds" in body
+                else body.get("poll_interval_seconds")
+            )
+            if raw_poll is None:
+                poll_s = 2.0
+            else:
+                poll_f = parse_finite_float(raw_poll)
+                if poll_f is None or poll_f < 0.5 or poll_f > 10.0:
+                    raise RouteError(
+                        400,
+                        "pollIntervalSeconds must be a finite number between 0.5 and 10",
+                        code="INVALID_WAIT_REQUEST",
+                    )
+                poll_s = float(poll_f)
+
+            mode = str(body.get("mode") or "any").strip().lower()
+            if mode not in ("any", "all"):
+                raise RouteError(400, "mode must be 'any' or 'all'", code="INVALID_WAIT_REQUEST")
+
+            if is_auth_enforced_non_admin(caller):
+                for jid in job_ids:
+                    _verify_slurm_job_ownership(
+                        ctx,
+                        sched,
+                        caller,
+                        jid,
+                        require_cancel_user=False,
+                    )
+
+            start_mono = time.monotonic()
+            deadline = start_mono + timeout_s
+            timed_out = False
+            active_by_id: dict[str, dict[str, Any]] = {}
+            done_ids: list[str] = []
+            remaining_ids: list[str] = []
+
+            while True:
+                try:
+                    active_list = sched.list_jobs() or []
+                except Exception as exc:
+                    raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
+                active_by_id = {
+                    str(j.get("jobId") or ""): j
+                    for j in active_list
+                    if isinstance(j, Mapping) and str(j.get("jobId") or "")
+                }
+                done_ids = []
+                remaining_ids = []
+                for jid in job_ids:
+                    aj = active_by_id.get(jid)
+                    if aj is not None and not is_terminal_state(str(aj.get("state") or "").strip().lower()):
+                        remaining_ids.append(jid)
+                    else:
+                        done_ids.append(jid)
+
+                if mode == "any" and len(done_ids) >= 1:
+                    timed_out = False
+                    break
+                if mode == "all" and len(remaining_ids) == 0:
+                    timed_out = False
+                    break
+
+                rem_s = deadline - time.monotonic()
+                if rem_s <= 0.0:
+                    timed_out = True
+                    break
+                time.sleep(min(poll_s, rem_s))
+
+            meta_map = ctx.store.list_job_meta(limit=500)
+            hist_by_id: dict[str, dict[str, Any]] = {}
+            if done_ids and hasattr(sched, "job_history"):
+                try:
+                    for hj in sched.job_history(limit=200) or []:
+                        if isinstance(hj, Mapping) and hj.get("jobId"):
+                            hist_by_id[str(hj["jobId"])] = dict(hj)
+                except Exception:
+                    hist_by_id = {}
+
+            completed_out: list[dict[str, Any]] = []
+            for jid in done_ids:
+                meta = meta_map.get(jid) or ctx.store.get_job_meta(jid) or {}
+                src: Mapping[str, Any] | None = active_by_id.get(jid) or hist_by_id.get(jid)
+                if src is None and hasattr(sched, "get_sacct_job"):
+                    try:
+                        src = sched.get_sacct_job(jid)
+                    except Exception:
+                        src = None
+                if src is None and hasattr(sched, "get_job_detail"):
+                    try:
+                        src = sched.get_job_detail(jid)
+                    except Exception:
+                        src = None
+
+                src_map = src if isinstance(src, Mapping) else {}
+                node_list = src_map.get("nodeList") if isinstance(src_map.get("nodeList"), list) else []
+                node_val = (
+                    src_map.get("batchHost")
+                    or (node_list[0] if node_list else None)
+                    or meta.get("node")
+                    or None
+                )
+                elapsed_val = src_map.get("elapsedSec")
+                if elapsed_val is None:
+                    st_t = src_map.get("startTime")
+                    en_t = src_map.get("endTime")
+                    if isinstance(st_t, (int, float)) and isinstance(en_t, (int, float)) and en_t >= st_t:
+                        elapsed_val = int(en_t - st_t)
+                _, parsed_proj = parse_rexp_comment(src_map.get("comment"))
+                proj_val = (
+                    str(meta.get("project") or "").strip()
+                    or str(src_map.get("project") or "").strip()
+                    or parsed_proj
+                    or None
+                )
+                completed_out.append(
+                    {
+                        "jobId": jid,
+                        "state": str(src_map.get("state") or "unknown"),
+                        "exitCode": src_map.get("exitCode"),
+                        "node": str(node_val) if node_val else None,
+                        "elapsedSec": int(elapsed_val) if isinstance(elapsed_val, (int, float)) else None,
+                        "project": proj_val,
+                    }
+                )
+
+            remaining_out: list[dict[str, Any]] = []
+            for jid in remaining_ids:
+                aj = active_by_id.get(jid) or {}
+                meta = meta_map.get(jid) or ctx.store.get_job_meta(jid) or {}
+                node_list = aj.get("nodeList") if isinstance(aj.get("nodeList"), list) else []
+                node_val = aj.get("batchHost") or (node_list[0] if node_list else None) or meta.get("node")
+                _, parsed_proj = parse_rexp_comment(aj.get("comment"))
+                proj_val = (
+                    str(meta.get("project") or "").strip()
+                    or str(aj.get("project") or "").strip()
+                    or parsed_proj
+                    or None
+                )
+                remaining_out.append(
+                    {
+                        "jobId": jid,
+                        "state": str(aj.get("state") or "queued"),
+                        "node": str(node_val) if node_val else None,
+                        "project": proj_val,
+                    }
+                )
+
+            return {
+                "ok": True,
+                "mode": mode,
+                "timedOut": timed_out,
+                "elapsedSec": round(max(0.0, time.monotonic() - start_mono), 3),
+                "completed": completed_out,
+                "remaining": remaining_out,
+            }
+
         router.get("/api/plugins/jobs/status", get_status)
         router.get("/api/plugins/jobs/nodes", get_nodes)
         router.get("/api/plugins/jobs/capabilities", get_capabilities)
         router.get("/api/plugins/jobs/list", list_jobs)
         router.get("/api/plugins/jobs/history", list_history)
+        router.get("/api/plugins/jobs/reservations", list_reservations)
+        router.put("/api/plugins/jobs/reservations/:node", put_reservation)
+        router.delete("/api/plugins/jobs/reservations/:node", delete_reservation)
         router.post("/api/plugins/jobs/stage", stage_files_or_archive)
         router.get("/api/plugins/jobs/stages", list_stages)
         router.get("/api/plugins/jobs/stages/:stageId", get_stage)
         router.delete("/api/plugins/jobs/stages/:stageId", delete_stage)
         router.get("/api/plugins/jobs/:jobId/logs", get_job_logs)
         router.post("/api/plugins/jobs/submit", submit_job)
+        router.post("/api/plugins/jobs/wait", wait_jobs)
         router.post("/api/plugins/jobs/interactive", create_interactive)
+        router.patch("/api/plugins/jobs/:jobId", update_job)
         router.post("/api/plugins/jobs/:jobId/cancel", cancel_job)
         router.delete("/api/plugins/jobs/:jobId", cancel_job)
         router.post("/api/plugins/jobs/:jobId/report", report_job_progress)

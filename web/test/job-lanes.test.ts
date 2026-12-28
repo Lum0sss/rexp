@@ -5,8 +5,11 @@ import {
   cleanReason,
   gpuMappingSignature,
   jobFailed,
+  jobGpuLive,
+  jobGpuLiveTitle,
   jobGpuPlacement,
   jobInteractiveSession,
+  jobProject,
   laneOf,
   metricText,
   queueCounts,
@@ -149,4 +152,45 @@ test("safeVscodeUri refuses whitespace and ASCII control characters anywhere in 
   }
   assert.equal(safeVscodeUri("vscode://vscode-remote/ssh-remote+a b/x"), null, "a space inside the authority");
   assert.equal(safeVscodeUri("vscode://vscode-remote/ssh-remote+a\r\nInjected: 1"), null);
+});
+
+test("project tag: trimmed, whitespace collapsed, absent on older hubs", () => {
+  assert.equal(jobProject(job("1", "running", { project: "  vision \n mae " })), "vision mae");
+  assert.equal(jobProject(job("1", "running")), "", "older hub: no project field");
+  assert.equal(jobProject(job("1", "running", { project: null })), "");
+  assert.equal(jobProject(job("1", "running", { project: "   " })), "", "blank tag is no tag");
+  assert.equal(jobProject(job("1", "running", { project: 42 })), "", "non-string tag ignored");
+});
+
+test("live GPU readout: compact SM / power text, only the figures the hub sent", () => {
+  assert.equal(jobGpuLive(job("1", "running", { gpuSmPct: 91.6, gpuPowerW: 379.6 })), "SM 92% 380W");
+  assert.equal(jobGpuLive(job("1", "running", { gpuSmPct: 0, gpuPowerW: null })), "SM 0%", "0 % is a reading, not absence");
+  assert.equal(jobGpuLive(job("1", "running", { gpuPowerW: 1520 })), "1520W");
+  assert.equal(jobGpuLive(job("1", "running", { gpuSmPct: 140, gpuPowerW: -3 })), "SM 100% 0W", "clamped");
+  assert.equal(jobGpuLive(job("1", "running", { gpuSmPct: Number.NaN, gpuPowerW: Number.POSITIVE_INFINITY })), "");
+  assert.equal(jobGpuLive(job("1", "running")), "", "older hub: nothing to show");
+  assert.equal(jobGpuLive(job("1", "running", { gpuSmPct: "92" })), "", "strings are not readings");
+});
+
+test("live GPU tooltip: aggregate line, then one line per card in physical numbering", () => {
+  const title = jobGpuLiveTitle(
+    job("1", "running", {
+      gpuSmPct: 90,
+      gpuPowerW: 760,
+      gpuMemUsedMiB: 40960,
+      gpuMetrics: [
+        { index: 0, physicalIndex: 2, name: "RTX 4090", smPct: 92, memUsedMiB: 20480, memTotalMiB: 24564, powerW: 380, powerLimitW: 450, tempC: 71.4 },
+        { index: 1, utilPct: 88, pmonAvailable: false },
+        { index: 2 },
+        null,
+      ],
+    })
+  );
+  const lines = title.split("\n");
+  assert.equal(lines[0], "作业 GPU 实时：SM 90%，功耗 760W，显存 40.0 GiB");
+  assert.equal(lines[1], "GPU 2 RTX 4090：SM 92%，显存 20.0/24.0 GiB，380W/450W，71°C");
+  assert.equal(lines[2], "GPU 1：利用率 88%", "no pmon: device utilisation, labelled as such");
+  assert.equal(lines.length, 3, "a card without any reading adds no line; junk entries are skipped");
+  assert.equal(jobGpuLiveTitle(job("1", "running")), "", "older hub: no tooltip");
+  assert.ok(!title.includes(String.fromCharCode(0xb7)), "no middle dot");
 });

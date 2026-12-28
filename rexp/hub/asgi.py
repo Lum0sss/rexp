@@ -2,8 +2,8 @@
 
 Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 - Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
-  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 27 unified micro-kernel tools
-  with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 30 unified micro-kernel tools
+  with per-request `AuthContext` RBAC enforcement, own-PENDING direct cancel, and mandatory `confirm=true` guardrails.
 - Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
   `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
 - Streams real-time Server-Sent Events on both `/events` and `/api/stream`, keeping live
@@ -65,7 +65,7 @@ from rexp.hub.http_api import (
 )
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import AuthContext, err_envelope
-from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
+from rexp.hub.kernel.host import HttpResponse, PluginContext, RouteError, authenticate_hub_request
 from rexp.hub.kernel.sse import format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.ai_mcp import (
@@ -130,6 +130,8 @@ def build_kernel_fastmcp(
         fastmcp_kwargs["transport_security"] = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     fastmcp = FastMCP(MCP_SERVER_NAME, **fastmcp_kwargs)
 
+    mcp_ctx = PluginContext(hub_kernel.plugin_host, "modules", "ai-mcp")
+
     async def _invoke(tool_name: str, args: Mapping[str, Any]) -> CallToolResult:
         user = auth_context_var.get()
         clean_args = {k: v for k, v in args.items() if v is not None}
@@ -140,6 +142,7 @@ def build_kernel_fastmcp(
                 clean_args,
                 user,
                 validate_args=True,
+                ctx=mcp_ctx,
             )
         )
         return _to_call_tool_result(raw)
@@ -167,8 +170,14 @@ def build_kernel_fastmcp(
         description=_description_for("slurm_capabilities"),
         annotations=_annotations_for("slurm_capabilities"),
     )
-    async def slurm_capabilities(min_free_vram_gb: Optional[float] = None) -> CallToolResult:
-        return await _invoke("slurm_capabilities", {"min_free_vram_gb": min_free_vram_gb})
+    async def slurm_capabilities(
+        min_free_vram_gb: Optional[float] = None,
+        include_env: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_capabilities",
+            {"min_free_vram_gb": min_free_vram_gb, "include_env": include_env},
+        )
 
     @fastmcp.tool(
         name="slurm_jobs",
@@ -193,6 +202,27 @@ def build_kernel_fastmcp(
     )
     async def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> CallToolResult:
         return await _invoke("slurm_job_logs", {"job_id": job_id, "lines": lines, "stream": stream})
+
+    @fastmcp.tool(
+        name="slurm_wait_jobs",
+        description=_description_for("slurm_wait_jobs"),
+        annotations=_annotations_for("slurm_wait_jobs"),
+    )
+    async def slurm_wait_jobs(
+        job_ids: list[str],
+        timeout_seconds: Optional[float] = 60.0,
+        poll_interval_seconds: Optional[float] = 2.0,
+        mode: str = "any",
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_wait_jobs",
+            {
+                "job_ids": job_ids,
+                "timeout_seconds": timeout_seconds,
+                "poll_interval_seconds": poll_interval_seconds,
+                "mode": mode,
+            },
+        )
 
     @fastmcp.tool(
         name="cloud_instances",
@@ -277,6 +307,7 @@ def build_kernel_fastmcp(
         job_kind: str = "command",
         partition: Optional[str] = None,
         nodelist: Optional[list[str]] = None,
+        candidate_nodes: Optional[list[str]] = None,
         exclude_nodes: Optional[list[str]] = None,
         gpu_type: Optional[str] = None,
         gpu_count: int = 0,
@@ -292,6 +323,7 @@ def build_kernel_fastmcp(
         stage_id: Optional[str] = None,
         stage_target_dir: Optional[str] = None,
         inline_files: Optional[list[dict[str, Any]]] = None,
+        project: Optional[str] = None,
     ) -> CallToolResult:
         return await _invoke(
             "slurm_submit_job",
@@ -301,6 +333,7 @@ def build_kernel_fastmcp(
                 "job_kind": job_kind,
                 "partition": partition,
                 "nodelist": nodelist,
+                "candidate_nodes": candidate_nodes,
                 "exclude_nodes": exclude_nodes,
                 "gpu_type": gpu_type,
                 "gpu_count": gpu_count,
@@ -316,6 +349,7 @@ def build_kernel_fastmcp(
                 "stage_id": stage_id,
                 "stage_target_dir": stage_target_dir,
                 "inline_files": inline_files,
+                "project": project,
             },
         )
 
@@ -345,6 +379,52 @@ def build_kernel_fastmcp(
     )
     async def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> CallToolResult:
         return await _invoke("slurm_cancel_job", {"job_id": job_id, "confirm": confirm})
+
+    @fastmcp.tool(
+        name="slurm_update_job",
+        description=_description_for("slurm_update_job"),
+        annotations=_annotations_for("slurm_update_job"),
+    )
+    async def slurm_update_job(
+        job_id: str,
+        nodelist: Optional[list[str]] = None,
+        candidate_nodes: Optional[list[str]] = None,
+        exclude_nodes: Optional[list[str]] = None,
+        partition: Optional[str] = None,
+        time_limit: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_update_job",
+            {
+                "job_id": job_id,
+                "nodelist": nodelist,
+                "candidate_nodes": candidate_nodes,
+                "exclude_nodes": exclude_nodes,
+                "partition": partition,
+                "time_limit": time_limit,
+            },
+        )
+
+    @fastmcp.tool(
+        name="slurm_reserve_node",
+        description=_description_for("slurm_reserve_node"),
+        annotations=_annotations_for("slurm_reserve_node"),
+    )
+    async def slurm_reserve_node(
+        node: str,
+        project: Optional[str] = None,
+        note: Optional[str] = None,
+        release: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_reserve_node",
+            {
+                "node": node,
+                "project": project,
+                "note": note,
+                "release": release,
+            },
+        )
 
     @fastmcp.tool(
         name="slurm_report_job",

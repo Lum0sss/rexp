@@ -29,15 +29,19 @@ from rexp.hub.kernel.contracts import (
     SubmitJobSpec,
     _is_secret_key_name,
     build_allowed_log_roots,
+    format_rexp_comment,
     is_safe_local_log_path,
     map_slurm_state,
     ok_envelope,
+    parse_rexp_comment,
     read_local_log_tail,
     validate_gpu_index,
     validate_job_id,
     validate_log_path,
+    validate_node_list,
     validate_reason,
     validate_slurm_ident,
+    validate_time_limit,
 )
 
 # Slurm sentinel for unset unsigned 32-bit/64-bit numbers (e.g. sacct time.start = 4294967294)
@@ -189,6 +193,26 @@ def collect_hub_protected_dirs(
     return out
 
 
+_CLOUD_USER_NVME_BASE = "/root/autodl-tmp/rexp-users"
+
+
+def is_safe_cloud_user_nvme_dir(path_or_norm: str | None, sudo_user: str | None) -> bool:
+    """Return True iff `path_or_norm` is strictly inside `/root/autodl-tmp/rexp-users/<sudo_user>`."""
+    if not path_or_norm or not sudo_user:
+        return False
+    try:
+        clean_user = _validate_sudo_target_user(sudo_user)
+    except ValueError:
+        return False
+    norm = _normalize_dir_for_compare(path_or_norm)
+    if not norm or not norm.startswith("/"):
+        return False
+    if ".ssh" in {p.lower() for p in norm.split("/")}:
+        return False
+    user_root = f"{_CLOUD_USER_NVME_BASE}/{clean_user}"
+    return norm == user_root or norm.startswith(user_root + "/")
+
+
 def is_safe_default_workdir_log_root(
     workdir: str | None,
     *,
@@ -209,12 +233,14 @@ def is_safe_default_workdir_log_root(
     if ".ssh" in {p.lower() for p in parts}:
         return False
 
+    allow_cloud_nvme = is_safe_cloud_user_nvme_dir(norm, sudo_user)
     low = norm.lower()
     check_posix = low[2:] if (len(low) >= 3 and low[1] == ":" and low[2] == "/") else low
     if check_posix in _UNSAFE_WORKDIR_EXACT:
         return False
     if any(check_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES):
-        return False
+        if not allow_cloud_nvme:
+            return False
 
     # Reject local symlinks and resolve existing paths to check target safety
     resolved_norm: str | None = None
@@ -231,7 +257,11 @@ def is_safe_default_workdir_log_root(
             res_posix = res_low[2:] if (len(res_low) >= 3 and res_low[1] == ":" and res_low[2] == "/") else res_low
             if ".ssh" in {pt.lower() for pt in resolved_norm.split("/")}:
                 return False
-            if res_posix in _UNSAFE_WORKDIR_EXACT or any(res_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES):
+            res_allow_cloud_nvme = is_safe_cloud_user_nvme_dir(resolved_norm, sudo_user)
+            if res_posix in _UNSAFE_WORKDIR_EXACT or (
+                any(res_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES)
+                and not res_allow_cloud_nvme
+            ):
                 return False
     except OSError:
         return False
@@ -291,6 +321,8 @@ def is_safe_default_workdir_log_root(
 
     for prot in all_protected:
         if home_norm_skip and prot.lower() == home_norm_skip:
+            continue
+        if allow_cloud_nvme and prot == "/root":
             continue
         if _dir_overlaps(norm, prot):
             return False
@@ -1184,6 +1216,7 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             )
         )
 
+        _, parsed_project = parse_rexp_comment(comment_str)
         jobs_out.append(
             {
                 "jobId": str(job_id),
@@ -1223,6 +1256,7 @@ def parse_squeue_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "stdout": stdout_val,
                 "stderr": stderr_val,
                 "comment": comment_str,
+                "project": parsed_project,
                 "extra": extra_str,
                 "report": parsed_report,
                 "exitCode": exit_rc,
@@ -1349,6 +1383,7 @@ def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
             if mem_per_cpu and cpus_val > 0:
                 mem_mb = mem_per_cpu * cpus_val
 
+        _, parsed_project = parse_rexp_comment(comment_str)
         jobs_out.append(
             {
                 "jobId": str(job_id),
@@ -1383,6 +1418,7 @@ def parse_sacct_json(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "stdout": stdout_val,
                 "stderr": stderr_val,
                 "comment": comment_str,
+                "project": parsed_project,
                 "extra": extra_str,
                 "report": parsed_report,
                 "exitCode": exit_rc,
@@ -1491,7 +1527,7 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
         # so secrets never appear in process args, submit_line, or Slurm command logs.
         export_keys = ",".join(sorted(spec.extra_env.keys()))
         argv.append(f"--export=ALL,{export_keys}")
-    argv.append(f"--comment=rexp:{spec.job_kind}")
+    argv.append(f"--comment={format_rexp_comment(spec.job_kind, spec.project)}")
 
     if spec.job_kind == "interactive":
         sleep_sec = _time_limit_to_sleep_seconds(spec.time_limit)
@@ -1541,6 +1577,42 @@ def build_resume_gpu_argv(node: str, gpu_index: int) -> list[str]:
         f"Index={clean_idx}",
         "Action=Resume",
     ]
+
+
+def build_update_job_argv(
+    job_id: str,
+    *,
+    nodelist: Sequence[str] | None = None,
+    exclude_nodes: Sequence[str] | None = None,
+    partition: str | None = None,
+    time_limit: str | None = None,
+) -> list[str]:
+    """Build strict, injection-safe `scontrol update JobId=<id> ...` argv (`shell=False`)."""
+    clean_id = validate_job_id(job_id)
+    updates: list[str] = []
+    clean_nl: list[str] | None = None
+    clean_ex: list[str] | None = None
+    if nodelist is not None:
+        clean_nl = validate_node_list(nodelist, label="nodelist")
+        updates.append(f"NodeList={','.join(clean_nl)}")
+    if exclude_nodes is not None:
+        clean_ex = validate_node_list(exclude_nodes, label="exclude_nodes")
+        updates.append(f"ExcNodeList={','.join(clean_ex)}")
+    if clean_nl is not None and clean_ex is not None:
+        overlap = set(clean_nl) & set(clean_ex)
+        if overlap:
+            raise ValueError(f"Nodes cannot be both selected and excluded: {sorted(overlap)}")
+    if partition is not None:
+        clean_part = validate_slurm_ident(partition, label="partition")
+        updates.append(f"Partition={clean_part}")
+    if time_limit is not None:
+        clean_tl = validate_time_limit(time_limit)
+        if clean_tl is None:
+            raise ValueError("time_limit must be a valid Slurm duration string")
+        updates.append(f"TimeLimit={clean_tl}")
+    if not updates:
+        raise ValueError("At least one updatable field (nodelist, exclude_nodes, partition, time_limit) is required")
+    return ["scontrol", "update", f"JobId={clean_id}", *updates]
 
 
 def build_interactive_session_info(
@@ -2021,6 +2093,47 @@ class SlurmSchedulerPlugin:
         spec.job_kind = "interactive"
         return self.submit_job(spec)
 
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        nodelist: Sequence[str] | None = None,
+        exclude_nodes: Sequence[str] | None = None,
+        partition: str | None = None,
+        time_limit: str | None = None,
+        user: str | None = None,
+    ) -> dict[str, Any]:
+        """Update a pending Slurm job via `scontrol update JobId=<id> ...` (`shell=False`)."""
+        clean_id = validate_job_id(job_id)
+        base_argv = build_update_job_argv(
+            clean_id,
+            nodelist=nodelist,
+            exclude_nodes=exclude_nodes,
+            partition=partition,
+            time_limit=time_limit,
+        )
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
+        sudo_prefix, _ = self._sudo_prefix(user)
+        exec_argv = [*sudo_prefix, *base_argv] if sudo_prefix else base_argv
+        res = self._run(exec_argv)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scontrol update exited {res.returncode}").strip())
+        updated: dict[str, Any] = {}
+        if nodelist is not None:
+            updated["nodelist"] = validate_node_list(nodelist, label="nodelist")
+        if exclude_nodes is not None:
+            updated["excludeNodes"] = validate_node_list(exclude_nodes, label="exclude_nodes")
+        if partition is not None:
+            updated["partition"] = validate_slurm_ident(partition, label="partition")
+        if time_limit is not None:
+            updated["timeLimit"] = validate_time_limit(time_limit)
+        return ok_envelope(
+            job_id=clean_id,
+            message=f"Updated Slurm job {clean_id}",
+            details={"argv": exec_argv, "updated": updated},
+        )
+
     def cancel_job(
         self,
         job_id: str,
@@ -2485,11 +2598,49 @@ class MockSlurmSchedulerPlugin:
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [json.loads(json.dumps(j)) for j in self._jobs.values()]
+            out: list[dict[str, Any]] = []
+            for j in self._jobs.values():
+                item = json.loads(json.dumps(j))
+                if "project" not in item:
+                    _, parsed_proj = parse_rexp_comment(item.get("comment"))
+                    item["project"] = parsed_proj
+                out.append(item)
+            return out
+
+    def get_job_detail(self, job_id: str) -> dict[str, Any] | None:
+        clean_id = validate_job_id(job_id)
+        with self._lock:
+            job = self._jobs.get(clean_id)
+            if job is None:
+                return None
+            item = json.loads(json.dumps(job))
+            if "project" not in item:
+                _, parsed_proj = parse_rexp_comment(item.get("comment"))
+                item["project"] = parsed_proj
+            return item
+
+    def get_sacct_job(self, job_id: str) -> dict[str, Any] | None:
+        clean_id = validate_job_id(job_id)
+        with self._lock:
+            job = next((h for h in self._history if str(h.get("jobId")) == clean_id), None)
+            if job is None:
+                return None
+            item = json.loads(json.dumps(job))
+            if "project" not in item:
+                _, parsed_proj = parse_rexp_comment(item.get("comment"))
+                item["project"] = parsed_proj
+            return item
 
     def job_history(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
-            return [json.loads(json.dumps(j)) for j in self._history[: max(1, int(limit))]]
+            out: list[dict[str, Any]] = []
+            for j in self._history[: max(1, int(limit))]:
+                item = json.loads(json.dumps(j))
+                if "project" not in item:
+                    _, parsed_proj = parse_rexp_comment(item.get("comment"))
+                    item["project"] = parsed_proj
+                out.append(item)
+            return out
 
     def read_job_logs(self, job_id: str, *, lines: int = 200, stream: str = "stdout") -> dict[str, Any]:
         clean_id = validate_job_id(job_id)
@@ -2676,7 +2827,8 @@ class MockSlurmSchedulerPlugin:
                 "workdir": spec.workdir or "/scratch",
                 "stdout": stdout_path,
                 "stderr": spec.error_path.replace("%j", job_id) if spec.error_path else None,
-                "comment": f"rexp:{spec.job_kind}",
+                "comment": format_rexp_comment(spec.job_kind, spec.project),
+                "project": spec.project,
                 "exitCode": None,
             }
             self._jobs[job_id] = record
@@ -2711,6 +2863,56 @@ class MockSlurmSchedulerPlugin:
     def create_interactive(self, spec: SubmitJobSpec) -> dict[str, Any]:
         spec.job_kind = "interactive"
         return self.submit_job(spec)
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        nodelist: Sequence[str] | None = None,
+        exclude_nodes: Sequence[str] | None = None,
+        partition: str | None = None,
+        time_limit: str | None = None,
+        user: str | None = None,
+    ) -> dict[str, Any]:
+        del user
+        clean_id = validate_job_id(job_id)
+        argv = build_update_job_argv(
+            clean_id,
+            nodelist=nodelist,
+            exclude_nodes=exclude_nodes,
+            partition=partition,
+            time_limit=time_limit,
+        )
+        updated: dict[str, Any] = {}
+        with self._lock:
+            job = self._jobs.get(clean_id)
+            if job is None:
+                raise KeyError(f"Job not found: {clean_id}")
+            if nodelist is not None:
+                clean_nl = validate_node_list(nodelist, label="nodelist")
+                job["requiredNodes"] = ",".join(clean_nl)
+                updated["nodelist"] = clean_nl
+            if exclude_nodes is not None:
+                clean_ex = validate_node_list(exclude_nodes, label="exclude_nodes")
+                job["excludedNodes"] = ",".join(clean_ex)
+                updated["excludeNodes"] = clean_ex
+            if partition is not None:
+                clean_part = validate_slurm_ident(partition, label="partition")
+                job["partition"] = clean_part
+                updated["partition"] = clean_part
+            if time_limit is not None:
+                clean_tl = validate_time_limit(time_limit)
+                if clean_tl is None:
+                    raise ValueError("time_limit must be a valid Slurm duration string")
+                job["timeLimitMin"] = _time_limit_to_sleep_seconds(clean_tl) // 60
+                updated["timeLimit"] = clean_tl
+            state = str(job.get("state") or "queued")
+        return ok_envelope(
+            job_id=clean_id,
+            state=state,
+            message=f"Updated mock Slurm job {clean_id}",
+            details={"argv": argv, "updated": updated},
+        )
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         clean_id = validate_job_id(job_id)

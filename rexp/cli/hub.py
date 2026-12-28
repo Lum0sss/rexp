@@ -651,12 +651,26 @@ def slurm_stages_cmd(
         typer.echo(f"{sid[:12]}  files={files_n}  bytes={size_b}  label={lbl}  id={sid}")
 
 
+def _parse_node_list_option(values: Optional[list[str]]) -> Optional[list[str]]:
+    if not values:
+        return None
+    out: list[str] = []
+    for raw in values:
+        for part in str(raw).split(","):
+            clean = part.strip()
+            if clean:
+                out.append(clean)
+    return out or None
+
+
 @slurm_app.command("submit")
 def slurm_submit_cmd(
     name: str = typer.Option(..., "--name", help="Slurm job name."),
     command: Optional[str] = typer.Option(None, "--command", help="Command to execute inside the Slurm job."),
     partition: Optional[str] = typer.Option(None, "--partition", help="Target Slurm partition."),
-    nodelist: Optional[str] = typer.Option(None, "--nodelist", help="Comma-separated target Slurm node names."),
+    nodelist: Optional[list[str]] = typer.Option(None, "--nodelist", help="Target Slurm node names (comma-separated or repeatable)."),
+    candidate_nodes: Optional[list[str]] = typer.Option(None, "--candidate-nodes", help="Candidate Slurm node pool (comma-separated or repeatable)."),
+    project: Optional[str] = typer.Option(None, "--project", help="Optional project tag for multi-project tracking & reservation matching."),
     gpu_type: Optional[str] = typer.Option(None, "--gpu-type", help="Requested GPU model/type (e.g. a100, v100)."),
     gpu_count: int = typer.Option(0, "--gpu-count", help="Number of GPUs to request."),
     cpus: int = typer.Option(2, "--cpus", help="Number of CPUs per task."),
@@ -677,7 +691,8 @@ def slurm_submit_cmd(
     if stage_id and stage_dir:
         raise typer.BadParameter("Specify either --stage-id or --stage-dir, not both.")
 
-    node_list = [n.strip() for n in nodelist.split(",") if n.strip()] if nodelist else None
+    node_list = _parse_node_list_option(nodelist)
+    candidate_node_list = _parse_node_list_option(candidate_nodes)
     try:
         client = HubClient(base_url=hub_url)
         resolved_stage_id = stage_id
@@ -693,6 +708,8 @@ def slurm_submit_cmd(
             command=command,
             partition=partition,
             nodelist=node_list,
+            candidate_nodes=candidate_node_list,
+            project=project,
             gpu_type=gpu_type,
             gpu_count=gpu_count,
             cpus=cpus,
@@ -714,3 +731,117 @@ def slurm_submit_cmd(
         typer.echo(f"stageId: {resolved_stage_id}")
     if res.get("status"):
         typer.echo(f"status:  {res.get('status')}")
+
+
+@slurm_app.command("update")
+def slurm_update_cmd(
+    job_id: str = typer.Argument(..., help="Pending Slurm job ID to update."),
+    nodelist: Optional[list[str]] = typer.Option(None, "--nodelist", help="Replacement target Slurm node(s) (comma-separated or repeatable)."),
+    candidate_nodes: Optional[list[str]] = typer.Option(None, "--candidate-nodes", help="Replacement candidate node pool (comma-separated or repeatable)."),
+    exclude_nodes: Optional[list[str]] = typer.Option(None, "--exclude-nodes", help="Excluded Slurm node(s) (comma-separated or repeatable)."),
+    partition: Optional[str] = typer.Option(None, "--partition", help="Replacement target Slurm partition."),
+    time_limit: Optional[str] = typer.Option(None, "--time-limit", help="Replacement wall-time limit (e.g. 04:00:00)."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Modify a PENDING Slurm job in place via Central Hub."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    try:
+        res = HubClient(base_url=hub_url).slurm_update_job(
+            job_id,
+            nodelist=_parse_node_list_option(nodelist),
+            candidate_nodes=_parse_node_list_option(candidate_nodes),
+            exclude_nodes=_parse_node_list_option(exclude_nodes),
+            partition=partition,
+            time_limit=time_limit,
+        )
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(f"jobId:   {res.get('jobId', job_id)}")
+    updated = res.get("updated")
+    if isinstance(updated, dict) and updated:
+        pairs = ", ".join(f"{k}={v}" for k, v in updated.items())
+        typer.echo(f"updated: {pairs}")
+
+
+@slurm_app.command("wait")
+def slurm_wait_cmd(
+    job_ids: list[str] = typer.Argument(..., help="One or more Slurm job IDs to wait for."),
+    timeout: float = typer.Option(60.0, "--timeout", help="Maximum wait time in seconds (1-300)."),
+    poll_interval: float = typer.Option(2.0, "--poll-interval", help="Server poll interval in seconds (0.5-10)."),
+    mode: str = typer.Option("any", "--mode", help="Wait mode: 'any' (first finished) or 'all' (every job finished)."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Block until any or all specified Slurm jobs reach a terminal state."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    clean_mode = mode.strip().lower()
+    if clean_mode not in ("any", "all"):
+        raise typer.BadParameter("--mode must be 'any' or 'all'.")
+    flat_ids = _parse_node_list_option(job_ids) or []
+    if not flat_ids:
+        raise typer.BadParameter("Provide at least one Slurm job ID.")
+    try:
+        res = HubClient(base_url=hub_url).slurm_wait_jobs(
+            flat_ids,
+            timeout_seconds=timeout,
+            poll_interval_seconds=poll_interval,
+            mode=clean_mode,
+        )
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(
+        f"mode={res.get('mode', clean_mode)}  timedOut={bool(res.get('timedOut'))}  "
+        f"elapsedSec={res.get('elapsedSec', 0)}  completed={len(res.get('completed') or [])}  "
+        f"remaining={len(res.get('remaining') or [])}"
+    )
+
+
+@slurm_app.command("reserve")
+def slurm_reserve_cmd(
+    node: str = typer.Argument(..., help="Slurm compute node name to reserve or release."),
+    project: Optional[str] = typer.Option(None, "--project", help="Project name claiming the node."),
+    note: Optional[str] = typer.Option(None, "--note", help="Optional short reservation note."),
+    release: bool = typer.Option(False, "--release", help="Release the soft reservation on this node."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Claim or release a soft project reservation on a Slurm compute node."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    clean_project = str(project or "").strip()
+    if not release and not clean_project:
+        raise typer.BadParameter("Specify --project <name> to reserve a node, or pass --release to release it.")
+    try:
+        client = HubClient(base_url=hub_url)
+        if release:
+            res = client.slurm_release_reservation(node)
+        else:
+            res = client.slurm_reserve_node(node, clean_project, note=note)
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    if release:
+        typer.echo(f"node={res.get('node', node)}  released={bool(res.get('released'))}")
+    else:
+        rsv = res.get("reservation") if isinstance(res.get("reservation"), dict) else {}
+        typer.echo(
+            f"node={rsv.get('node', node)}  project={rsv.get('project', clean_project)}  "
+            f"note={rsv.get('note') or '-'}"
+        )

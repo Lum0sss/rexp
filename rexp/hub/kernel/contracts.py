@@ -272,6 +272,36 @@ _KEY_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
 VALID_JOB_KINDS = ("command", "interactive", "experiment")
 
 
+def format_rexp_comment(job_kind: str, project: str | None = None) -> str:
+    """Encode canonical Slurm `--comment` metadata (`rexp:<kind>` or `rexp:<kind>:proj=<project>`)."""
+    clean_kind = str(job_kind or "command").strip()
+    if clean_kind not in VALID_JOB_KINDS:
+        raise ValueError(f"job_kind must be one of {VALID_JOB_KINDS}, got {job_kind!r}")
+    if project is not None and str(project).strip() != "":
+        clean_proj = validate_slurm_ident(project, label="project")
+        return f"rexp:{clean_kind}:proj={clean_proj}"
+    return f"rexp:{clean_kind}"
+
+
+def parse_rexp_comment(comment: str | None) -> tuple[str | None, str | None]:
+    """Parse canonical REXP Slurm `--comment` into `(job_kind, project)`."""
+    text = str(comment or "").strip()
+    if not text.startswith("rexp:"):
+        return None, None
+    rest = text[len("rexp:"):]
+    parts = rest.split(":")
+    raw_kind = parts[0].strip() if parts else ""
+    job_kind = raw_kind if raw_kind in VALID_JOB_KINDS else None
+    project: str | None = None
+    for part in parts[1:]:
+        token = part.strip()
+        if token.startswith("proj="):
+            cand = token[len("proj="):].strip()
+            if cand and _SLURM_IDENT_RE.fullmatch(cand):
+                project = cand
+    return job_kind, project
+
+
 def validate_slurm_ident(value: str, label: str = "identifier") -> str:
     clean = str(value or "").strip()
     if not clean or clean.startswith("-") or not _SLURM_IDENT_RE.fullmatch(clean):
@@ -738,6 +768,7 @@ class SubmitJobSpec:
     command: str = ""
     partition: str | None = None
     nodelist: list[str] = field(default_factory=list)
+    candidate_nodes: list[str] = field(default_factory=list)
     exclude_nodes: list[str] = field(default_factory=list)
     gpu_type: str | None = None
     gpu_count: int = 0
@@ -752,6 +783,7 @@ class SubmitJobSpec:
     error_path: str | None = None
     signal_before_end: str | None = None
     user: str | None = None
+    project: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
     stage_id: str | None = None
     stage_target_dir: str | None = None
@@ -766,10 +798,16 @@ class SubmitJobSpec:
         else:
             self.partition = None
         self.nodelist = validate_node_list(self.nodelist, label="nodelist")
+        self.candidate_nodes = validate_node_list(self.candidate_nodes, label="candidate_nodes")
         self.exclude_nodes = validate_node_list(self.exclude_nodes, label="exclude_nodes")
+        if self.nodelist and self.candidate_nodes:
+            raise ValueError("Cannot specify both nodelist and candidate_nodes in the same job submission")
         overlap_nodes = set(self.nodelist) & set(self.exclude_nodes)
         if overlap_nodes:
             raise ValueError(f"Nodes cannot be both selected and excluded: {sorted(overlap_nodes)}")
+        overlap_candidates = set(self.candidate_nodes) & set(self.exclude_nodes)
+        if overlap_candidates:
+            raise ValueError(f"Nodes cannot be both in candidate_nodes and excluded: {sorted(overlap_candidates)}")
 
         self.gpu_type = validate_gpu_type(self.gpu_type)
         if isinstance(self.gpu_count, bool) or not isinstance(self.gpu_count, int) or self.gpu_count < 0 or self.gpu_count > 64:
@@ -801,6 +839,11 @@ class SubmitJobSpec:
             self.user = validate_slurm_ident(self.user, label="user")
         else:
             self.user = None
+
+        if self.project is not None and str(self.project).strip() != "":
+            self.project = validate_slurm_ident(self.project, label="project")
+        else:
+            self.project = None
 
         cmd = str(self.command or "").strip()
         if "\x00" in cmd:
@@ -906,6 +949,7 @@ class SubmitJobSpec:
             command=command,
             partition=pick("partition"),
             nodelist=_to_str_list(pick("nodelist", "nodeList", "nodes")),
+            candidate_nodes=_to_str_list(pick("candidate_nodes", "candidateNodes")),
             exclude_nodes=_to_str_list(pick("exclude_nodes", "excludeNodes")),
             gpu_type=pick("gpu_type", "gpuType"),
             gpu_count=parse_strict_int(pick("gpu_count", "gpuCount"), "gpu_count", default=0),
@@ -920,6 +964,7 @@ class SubmitJobSpec:
             error_path=pick("error_path", "errorPath"),
             signal_before_end=pick("signal_before_end", "signalBeforeEnd"),
             user=pick("user"),
+            project=pick("project"),
             extra_env=dict(raw_extra_env),
             stage_id=pick("stage_id", "stageId"),
             stage_target_dir=pick("stage_target_dir", "stageTargetDir"),
@@ -934,6 +979,7 @@ class SubmitJobSpec:
             "command": self.command,
             "partition": self.partition,
             "nodelist": list(self.nodelist),
+            "candidateNodes": list(self.candidate_nodes),
             "excludeNodes": list(self.exclude_nodes),
             "gpuType": self.gpu_type,
             "gpuCount": self.gpu_count,
@@ -948,6 +994,7 @@ class SubmitJobSpec:
             "errorPath": self.error_path,
             "signalBeforeEnd": self.signal_before_end,
             "user": self.user,
+            "project": self.project,
             "extraEnv": dict(self.extra_env),
             "stageId": self.stage_id,
             "stageTargetDir": self.stage_target_dir,

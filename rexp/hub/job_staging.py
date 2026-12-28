@@ -285,6 +285,7 @@ def _write_deterministic_tar_gz_entries(
                         "path": rel,
                         "size": len(data),
                         "sha256": hashlib.sha256(data).hexdigest(),
+                        "md5": hashlib.md5(data).hexdigest(),
                     }
                 )
     return buf.getvalue(), manifest
@@ -495,7 +496,7 @@ class _HashingWriter:
 
 
 class _CountingMemberReader:
-    """Streaming wrapper over a tar member's fileobj enforcing unpacked budget and computing file SHA-256."""
+    """Streaming wrapper over a tar member's fileobj enforcing unpacked budget and computing file SHA-256 & MD5."""
 
     def __init__(
         self,
@@ -508,6 +509,7 @@ class _CountingMemberReader:
         self._remaining_budget = remaining_budget
         self._max_unpacked_bytes = max_unpacked_bytes
         self._hasher = hashlib.sha256()
+        self._md5_hasher = hashlib.md5()
         self.bytes_read = 0
 
     def read(self, n: int = -1) -> bytes:
@@ -522,10 +524,14 @@ class _CountingMemberReader:
                 http_status=413,
             )
         self._hasher.update(chunk)
+        self._md5_hasher.update(chunk)
         return chunk
 
     def hexdigest(self) -> str:
         return self._hasher.hexdigest()
+
+    def md5_hexdigest(self) -> str:
+        return self._md5_hasher.hexdigest()
 
 
 def _compute_stream_read_limit(max_unpacked_bytes: int, max_files: int) -> int:
@@ -652,6 +658,7 @@ def _inspect_tar_stream(
                             "path": rel,
                             "size": actual_size,
                             "sha256": reader.hexdigest(),
+                            "md5": reader.md5_hexdigest(),
                         }
                     )
 

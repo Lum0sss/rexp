@@ -151,6 +151,36 @@ export interface Candidate {
   pinned: boolean;
   fits: boolean;
   reasons: StashReason[];
+  /** Per-project reservation of this machine (`slurm_reserve_node`); null = open to every project. */
+  reservation: NodeReservationTag | null;
+}
+
+export interface NodeReservationTag {
+  project: string;
+  /** Tooltip: who reserved it, when, and the note. */
+  title: string;
+}
+
+/**
+ * The project a capabilities node is reserved for: `reservedProject` wins, the full `reservation`
+ * record fills in the rest. Older hubs send neither → null.
+ */
+export function nodeReservation(cn: Pick<SlurmCapNode, "reservedProject" | "reservation">): NodeReservationTag | null {
+  const clean = (v: unknown) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "");
+  const rec = cn.reservation && typeof cn.reservation === "object" ? cn.reservation : null;
+  const project = clean(cn.reservedProject) || clean(rec?.project);
+  if (!project) return null;
+  const by = clean(rec?.reservedBy);
+  const at = clean(rec?.reservedAt);
+  const note = clean(rec?.note);
+  const title = [
+    `已预留给项目 ${project}：其他项目按分区提交时自动避开，显式固定到这台机器会被拒绝`,
+    by || at ? `预留人 ${by || "未知"}${at ? `，${at}` : ""}` : "",
+    note ? `备注：${note}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return { project, title };
 }
 
 /**
@@ -486,6 +516,7 @@ export function evaluate(
       pinned: pick.pin === cn.name,
       fits: reasons.length === 0 && available >= need,
       reasons,
+      reservation: nodeReservation(cn),
     };
   });
 

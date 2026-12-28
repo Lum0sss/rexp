@@ -754,18 +754,18 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         from rexp.hub.mcp import build_hub_mcp
         from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS
 
-        unified_27 = {spec["name"] for spec in MCP_TOOL_SPECS}
-        self.assertEqual(len(unified_27), 27)
+        unified_30 = {spec["name"] for spec in MCP_TOOL_SPECS}
+        self.assertEqual(len(unified_30), 30)
         mcp_default = build_hub_mcp(base_url="http://127.0.0.1:8800")
         self.assertEqual(mcp_default.name, "rexp-lab-hub")
         default_names = {t.name for t in asyncio.run(mcp_default.list_tools())}
-        self.assertTrue(unified_27.issubset(default_names), f"Missing unified tools: {unified_27 - default_names}")
+        self.assertTrue(unified_30.issubset(default_names), f"Missing unified tools: {unified_30 - default_names}")
         for legacy_req in ("cluster_overview", "submit_experiment", "admin_expedite", "admin_join_token", "manage_run"):
             self.assertIn(legacy_req, default_names)
 
         mcp_unified_only = build_hub_mcp(base_url="http://127.0.0.1:8800", include_legacy=False)
         only_names = {t.name for t in asyncio.run(mcp_unified_only.list_tools())}
-        self.assertEqual(only_names, unified_27)
+        self.assertEqual(only_names, unified_30)
 
         # P2-4: slurm_cancel_job MUST strictly require confirm is True (reject truthy non-bools like "false" or 1)
         cancel_tool = mcp_default._tool_manager.get_tool("slurm_cancel_job")

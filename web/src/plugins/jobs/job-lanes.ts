@@ -201,6 +201,61 @@ export function metricText(v: unknown, max = 18): string {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Project tag & live GPU readout (optional hub fields: older hubs send neither)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The job's project tag with whitespace collapsed; "" when untagged. */
+export function jobProject(j: Pick<SlurmJob, "project">): string {
+  return typeof j.project === "string" ? j.project.replace(/\s+/g, " ").trim() : "";
+}
+
+const finiteOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const pct = (v: number) => `${Math.round(Math.max(0, Math.min(100, v)))}%`;
+const watts = (v: number) => `${Math.round(Math.max(0, v))}W`;
+const gib = (mib: number) => (Math.max(0, mib) / 1024).toFixed(1);
+
+/**
+ * Compact always-on readout of a running job's GPUs, e.g. "SM 92% 380W". Each figure appears only
+ * when the hub sent it; "" when neither is known (older hub, no telemetry, CPU-only job).
+ */
+export function jobGpuLive(j: Pick<SlurmJob, "gpuSmPct" | "gpuPowerW">): string {
+  const sm = finiteOrNull(j.gpuSmPct);
+  const w = finiteOrNull(j.gpuPowerW);
+  return [sm !== null ? `SM ${pct(sm)}` : "", w !== null ? watts(w) : ""].filter(Boolean).join(" ");
+}
+
+/** Tooltip of the readout: the aggregate line, then one line per card (physical numbering). */
+export function jobGpuLiveTitle(j: Pick<SlurmJob, "gpuSmPct" | "gpuPowerW" | "gpuMemUsedMiB" | "gpuMetrics">): string {
+  const sm = finiteOrNull(j.gpuSmPct);
+  const w = finiteOrNull(j.gpuPowerW);
+  const mem = finiteOrNull(j.gpuMemUsedMiB);
+  const head = [sm !== null ? `SM ${pct(sm)}` : "", w !== null ? `功耗 ${watts(w)}` : "", mem !== null ? `显存 ${gib(mem)} GiB` : ""]
+    .filter(Boolean)
+    .join("，");
+  const lines = head ? [`作业 GPU 实时：${head}`] : [];
+  for (const g of Array.isArray(j.gpuMetrics) ? j.gpuMetrics : []) {
+    if (!g || typeof g !== "object") continue;
+    const idx = finiteOrNull(g.physicalIndex) ?? finiteOrNull(g.index);
+    const cSm = finiteOrNull(g.smPct);
+    const cUtil = finiteOrNull(g.utilPct);
+    const used = finiteOrNull(g.memUsedMiB);
+    const total = finiteOrNull(g.memTotalMiB);
+    const cW = finiteOrNull(g.powerW);
+    const cap = finiteOrNull(g.powerLimitW);
+    const temp = finiteOrNull(g.tempC);
+    const parts = [
+      cSm !== null ? `SM ${pct(cSm)}` : cUtil !== null ? `利用率 ${pct(cUtil)}` : "",
+      used !== null ? `显存 ${gib(used)}${total !== null && total > 0 ? `/${gib(total)}` : ""} GiB` : "",
+      cW !== null ? `${watts(cW)}${cap !== null && cap > 0 ? `/${watts(cap)}` : ""}` : "",
+      temp !== null ? `${Math.round(temp)}°C` : "",
+    ].filter(Boolean);
+    if (!parts.length) continue;
+    lines.push(`GPU ${idx ?? "?"}${g.name ? ` ${String(g.name).trim()}` : ""}：${parts.join("，")}`);
+  }
+  return lines.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Physical GPU placement
 // ─────────────────────────────────────────────────────────────────────────────
 

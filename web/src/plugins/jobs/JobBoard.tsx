@@ -30,8 +30,11 @@ import {
   gpuMappingSignature,
   isInteractiveJob,
   jobFailed,
+  jobGpuLive,
+  jobGpuLiveTitle,
   jobGpuPlacement,
   jobInteractiveSession,
+  jobProject,
   laneOf,
   metricText,
   splitLanes,
@@ -275,6 +278,9 @@ const JobCard = memo(function JobCard({
   const slurmStates = (job.slurmStates ?? []).filter(Boolean);
   // Resolved against the job itself: a null / pending `interactive` block still finds the placed node.
   const session = lane !== "ended" && isInteractiveJob(job) ? jobInteractiveSession(job) : null;
+  const project = jobProject(job);
+  // Plain text that changes only on the 6 s list refresh: no bar, no transition, no animation.
+  const gpuLive = lane === "running" ? jobGpuLive(job) : "";
 
   let timeText: string;
   if (lane === "running") {
@@ -327,6 +333,16 @@ const JobCard = memo(function JobCard({
       </header>
 
       <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3">
+        {project && (
+          <span
+            data-testid="job-project"
+            data-project={project}
+            title={`项目 ${project}`}
+            className="inline-block h-4 min-w-0 max-w-[14ch] truncate rounded bg-accent/10 px-1 text-[10.5px] leading-4 text-accent ring-1 ring-inset ring-accent/25"
+          >
+            {project}
+          </span>
+        )}
         {job.nodes ? (
           <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1 text-ink-2">
             <Server className="size-3 shrink-0 text-ink-4" />
@@ -347,6 +363,15 @@ const JobCard = memo(function JobCard({
           </span>
         ) : null}
         <span className="shrink-0">{gpuText}</span>
+        {gpuLive && (
+          <span
+            data-testid="job-gpu-live"
+            title={jobGpuLiveTitle(job) || undefined}
+            className="shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums text-ink-2"
+          >
+            {gpuLive}
+          </span>
+        )}
         {job.features && <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-4">{job.features}</span>}
       </div>
 

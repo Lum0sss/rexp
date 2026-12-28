@@ -670,8 +670,8 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 t.join(timeout=3.0)
                 daemon.stop()
 
-    def test_stdio_hub_mcp_27_tool_parity_and_hub_client_unified_roundtrip(self) -> None:
-        """P1 regression: stdio build_hub_mcp() achieves exact 27-tool 1:1 parity with HTTP /mcp & asgi.py, and HubClient covers all unified endpoints."""
+    def test_stdio_hub_mcp_30_tool_parity_and_hub_client_unified_roundtrip(self) -> None:
+        """Milestone 4 regression: stdio build_hub_mcp() achieves exact 30-tool 1:1 parity with HTTP /mcp & asgi.py, and HubClient covers all unified endpoints."""
         import asyncio
         from contextvars import ContextVar
         from rexp.hub.asgi import build_kernel_fastmcp
@@ -693,31 +693,23 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                expected_27 = {spec["name"] for spec in MCP_TOOL_SPECS}
-                self.assertEqual(len(expected_27), 27)
+                expected_30 = {spec["name"] for spec in MCP_TOOL_SPECS}
+                self.assertEqual(len(expected_30), 30)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 14)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 10)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "admin"), 6)
+                for m4_tool in ("slurm_wait_jobs", "slurm_update_job", "slurm_reserve_node"):
+                    self.assertIn(m4_tool, expected_30)
 
-                # 1. Exact 27-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
-                #    including tool names, descriptions, and ToolAnnotations (readOnlyHint/destructiveHint/idempotentHint/openWorldHint)!
+                # 1. Exact 30-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
+                #    including tool names, descriptions, exact inputSchema property keys, and ToolAnnotations!
                 from mcp.server.fastmcp.exceptions import ToolError
 
                 stdio_unified = build_hub_mcp(base_url=base_url, include_legacy=False)
                 stdio_tools = asyncio.run(stdio_unified.list_tools())
                 stdio_by_name = {tool.name: tool for tool in stdio_tools}
                 stdio_names = set(stdio_by_name.keys())
-                self.assertEqual(stdio_names, expected_27)
-
-                specs_by_name = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
-                for tname, spec in specs_by_name.items():
-                    tool_obj = stdio_by_name[tname]
-                    self.assertEqual(tool_obj.description, spec["description"], f"Description mismatch for {tname}")
-                    self.assertIsNotNone(tool_obj.annotations, f"Missing ToolAnnotations for stdio tool {tname}")
-                    exp_ann = spec.get("annotations") or {}
-                    for ann_key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
-                        self.assertEqual(
-                            getattr(tool_obj.annotations, ann_key),
-                            exp_ann.get(ann_key),
-                            f"Annotation {ann_key} mismatch for stdio tool {tname}",
-                        )
+                self.assertEqual(stdio_names, expected_30)
 
                 asgi_fastmcp = build_kernel_fastmcp(
                     srv._hub_kernel,
@@ -728,7 +720,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 asgi_names = set(asgi_by_name.keys())
                 self.assertEqual(stdio_names, asgi_names)
 
-                # P1-14: Assert EXACT inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP for ALL 27 tools!
+                # Assert EXACT inputSchema property-key, description, and ToolAnnotations equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP for ALL 30 tools!
                 st_tl, _, http_tl = _http_json(
                     port,
                     "POST",
@@ -737,13 +729,60 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 )
                 self.assertEqual(st_tl, 200, http_tl)
                 http_by_name = {t["name"]: t for t in http_tl["result"]["tools"]}
-                self.assertEqual(set(http_by_name.keys()), expected_27)
-                for tname in sorted(expected_27):
-                    http_props = set((http_by_name[tname]["inputSchema"].get("properties") or {}).keys())
-                    asgi_props = set((asgi_by_name[tname].inputSchema.get("properties") or {}).keys())
-                    stdio_props = set((stdio_by_name[tname].inputSchema.get("properties") or {}).keys())
+                self.assertEqual(set(http_by_name.keys()), expected_30)
+
+                specs_by_name = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
+                for tname in sorted(expected_30):
+                    spec = specs_by_name[tname]
+                    exp_ann = spec.get("annotations") or {}
+
+                    stdio_obj = stdio_by_name[tname]
+                    asgi_obj = asgi_by_name[tname]
+                    http_obj = http_by_name[tname]
+
+                    self.assertEqual(stdio_obj.description, spec["description"], f"Stdio description mismatch for {tname}")
+                    self.assertEqual(asgi_obj.description, spec["description"], f"ASGI description mismatch for {tname}")
+                    self.assertEqual(http_obj["description"], spec["description"], f"HTTP description mismatch for {tname}")
+
+                    self.assertIsNotNone(stdio_obj.annotations, f"Missing ToolAnnotations for stdio tool {tname}")
+                    self.assertIsNotNone(asgi_obj.annotations, f"Missing ToolAnnotations for ASGI tool {tname}")
+                    for ann_key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                        self.assertEqual(
+                            getattr(stdio_obj.annotations, ann_key),
+                            exp_ann.get(ann_key),
+                            f"Annotation {ann_key} mismatch for stdio tool {tname}",
+                        )
+                        self.assertEqual(
+                            getattr(asgi_obj.annotations, ann_key),
+                            exp_ann.get(ann_key),
+                            f"Annotation {ann_key} mismatch for ASGI tool {tname}",
+                        )
+                        self.assertEqual(
+                            (http_obj.get("annotations") or {}).get(ann_key),
+                            exp_ann.get(ann_key),
+                            f"Annotation {ann_key} mismatch for HTTP tool {tname}",
+                        )
+
+                    http_props = set((http_obj["inputSchema"].get("properties") or {}).keys())
+                    asgi_props = set((asgi_obj.inputSchema.get("properties") or {}).keys())
+                    stdio_props = set((stdio_obj.inputSchema.get("properties") or {}).keys())
                     self.assertEqual(http_props, asgi_props, f"HTTP vs ASGI properties mismatch for {tname}")
                     self.assertEqual(http_props, stdio_props, f"HTTP vs Stdio properties mismatch for {tname}")
+
+                # Verify Milestone 4 parameter extensions across all 3 transports
+                for props_src in (
+                    set((http_by_name["slurm_submit_job"]["inputSchema"].get("properties") or {}).keys()),
+                    set((asgi_by_name["slurm_submit_job"].inputSchema.get("properties") or {}).keys()),
+                    set((stdio_by_name["slurm_submit_job"].inputSchema.get("properties") or {}).keys()),
+                ):
+                    self.assertIn("candidate_nodes", props_src)
+                    self.assertIn("project", props_src)
+                for props_src in (
+                    set((http_by_name["slurm_capabilities"]["inputSchema"].get("properties") or {}).keys()),
+                    set((asgi_by_name["slurm_capabilities"].inputSchema.get("properties") or {}).keys()),
+                    set((stdio_by_name["slurm_capabilities"].inputSchema.get("properties") or {}).keys()),
+                ):
+                    self.assertIn("include_env", props_src)
 
                 # Verify HTTP /mcp slurm_submit_job accepts snake_case inline_files/stage_id and rejects legacy camelCase stageId!
                 st_http_inline, _, http_inline_doc = _http_json(
@@ -791,8 +830,8 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
 
                 stdio_all = build_hub_mcp(base_url=base_url, include_legacy=True)
                 all_names = {tool.name for tool in asyncio.run(stdio_all.list_tools())}
-                self.assertTrue(expected_27.issubset(all_names))
-                self.assertGreater(len(all_names), 27)
+                self.assertTrue(expected_30.issubset(all_names))
+                self.assertGreater(len(all_names), 30)
 
                 def _call_stdio(tool_name: str, args: dict) -> dict:
                     res = asyncio.run(stdio_unified.call_tool(tool_name, args))
@@ -924,10 +963,380 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     {"provider": c_prov, "instance_id": c_id, "confirm": True},
                 )
                 self.assertTrue(det_res.get("ok"))
+
+                # 5. Milestone 4 new MCP tools & extensions live round-trip via stdio MCP & HubClient
+                rsv_set = _call_stdio(
+                    "slurm_reserve_node",
+                    {"node": "node-flagship", "project": "proj-m4-mcp", "note": "mcp parity test"},
+                )
+                self.assertTrue(rsv_set.get("ok"), rsv_set)
+                self.assertEqual(rsv_set["reservation"]["project"], "proj-m4-mcp")
+                rsv_list = cli.slurm_list_reservations()
+                self.assertTrue(
+                    any(r.get("node") == "node-flagship" and r.get("project") == "proj-m4-mcp" for r in (rsv_list.get("reservations") or []))
+                )
+
+                caps_env = _call_stdio("slurm_capabilities", {"include_env": True})
+                self.assertTrue(caps_env.get("available"))
+                flagship_cap = next(
+                    (n for n in (caps_env.get("nodes") or []) if n.get("name") == "node-flagship"),
+                    None,
+                )
+                self.assertIsNotNone(flagship_cap)
+                self.assertEqual(flagship_cap.get("reservedProject"), "proj-m4-mcp")
+                self.assertIn("envProfile", flagship_cap)
+
+                cand_sub = _call_stdio(
+                    "slurm_submit_job",
+                    {
+                        "name": "m4-cand-pending",
+                        "command": "python train.py",
+                        "candidate_nodes": ["node-mixed-a"],
+                        "gpu_count": 1,
+                        "project": "proj-m4-mcp",
+                    },
+                )
+                self.assertTrue(cand_sub.get("ok") or cand_sub.get("jobId"), cand_sub)
+                cand_jid = str(cand_sub["jobId"])
+
+                upd_res = _call_stdio(
+                    "slurm_update_job",
+                    {"job_id": cand_jid, "time_limit": "05:00:00"},
+                )
+                self.assertTrue(upd_res.get("ok"), upd_res)
+                self.assertEqual(upd_res.get("jobId"), cand_jid)
+
+                # Cancel own PENDING job without confirm=True, then slurm_wait_jobs returns immediately!
+                can_cand = _call_stdio("slurm_cancel_job", {"job_id": cand_jid, "confirm": False})
+                self.assertTrue(can_cand.get("ok"), can_cand)
+
+                wait_res = _call_stdio(
+                    "slurm_wait_jobs",
+                    {"job_ids": [cand_jid], "timeout_seconds": 5.0, "poll_interval_seconds": 0.5, "mode": "all"},
+                )
+                self.assertTrue(wait_res.get("ok"), wait_res)
+                self.assertFalse(wait_res.get("timedOut"))
+                self.assertEqual(wait_res.get("remaining"), [])
+
+                rsv_rel = _call_stdio(
+                    "slurm_reserve_node",
+                    {"node": "node-flagship", "release": True},
+                )
+                self.assertTrue(rsv_rel.get("ok"), rsv_rel)
+                self.assertTrue(rsv_rel.get("released"))
             finally:
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=3.0)
+
+    def test_mcp_slurm_cancel_own_pending_without_confirm_and_safety_guard(self) -> None:
+        """Feature #2a: own PENDING jobs cancel directly without confirm=True; RUNNING, unknown, or others' PENDING jobs still require confirm=True."""
+        import asyncio
+        import yaml
+        from mcp.server.fastmcp.exceptions import ToolError
+        from rexp.hub.mcp import build_hub_mcp
+
+        def _mcp_call(port: int, name: str, arguments: dict, *, headers: dict | None = None, req_id: int = 1) -> tuple[int, dict]:
+            st, _, doc = _http_json(
+                port,
+                "POST",
+                "/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+                headers=headers,
+            )
+            return st, doc
+
+        # Part 1: Open local-admin mode (`strategy == "none"`) across HTTP /mcp and stdio mcp.py
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = make_hub_server(
+                str(Path(tmp) / "hub-pending-none"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="always",
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # (a) Submit a job that queues as PENDING (node-mixed-a has 0 free GPUs in MockSlurm)
+                st, sub_pend = _mcp_call(
+                    port,
+                    "slurm_submit_job",
+                    {
+                        "name": "own-pending-http",
+                        "command": "python train.py",
+                        "nodelist": ["node-mixed-a"],
+                        "gpu_count": 1,
+                    },
+                    req_id=1,
+                )
+                self.assertEqual(st, 200, sub_pend)
+                self.assertFalse(sub_pend["result"]["isError"], sub_pend)
+                pend_payload = json.loads(sub_pend["result"]["content"][0]["text"])
+                self.assertEqual(pend_payload.get("state"), "queued")
+                own_pending_id = str(pend_payload["jobId"])
+
+                # Own PENDING job cancels via MCP without confirm=True!
+                st, can_own_pend = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": own_pending_id, "confirm": False},
+                    req_id=2,
+                )
+                self.assertEqual(st, 200, can_own_pend)
+                self.assertFalse(can_own_pend["result"]["isError"], can_own_pend)
+                self.assertTrue(json.loads(can_own_pend["result"]["content"][0]["text"]).get("ok"))
+
+                # (b) Submit own RUNNING job (CPU job starts immediately) -> confirm=False MUST still fail!
+                st, sub_run = _mcp_call(
+                    port,
+                    "slurm_submit_job",
+                    {"name": "own-running-http", "command": "sleep 60", "gpu_count": 0},
+                    req_id=3,
+                )
+                self.assertEqual(st, 200, sub_run)
+                run_payload = json.loads(sub_run["result"]["content"][0]["text"])
+                self.assertEqual(run_payload.get("state"), "running")
+                own_running_id = str(run_payload["jobId"])
+
+                st, can_own_run = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": own_running_id, "confirm": False},
+                    req_id=4,
+                )
+                self.assertEqual(st, 200, can_own_run)
+                self.assertTrue(can_own_run["result"]["isError"])
+                self.assertIn("CONFIRMATION_REQUIRED", can_own_run["result"]["content"][0]["text"])
+
+                # (c) Pre-seeded RUNNING job 101, other user's PENDING job 103 (carol), and unknown job 99999 -> ALL require confirm=True!
+                for protected_id in ("101", "103", "99999"):
+                    st, can_prot = _mcp_call(
+                        port,
+                        "slurm_cancel_job",
+                        {"job_id": protected_id, "confirm": False},
+                        req_id=5,
+                    )
+                    self.assertEqual(st, 200, can_prot)
+                    self.assertTrue(can_prot["result"]["isError"], f"Expected CONFIRMATION_REQUIRED for job {protected_id}")
+                    self.assertIn("CONFIRMATION_REQUIRED", can_prot["result"]["content"][0]["text"])
+
+                # (d) Stdio MCP also allows cancelling own PENDING job without confirm=True and blocks others' PENDING / RUNNING
+                stdio_mcp = build_hub_mcp(base_url=f"http://127.0.0.1:{port}", include_legacy=False)
+                st, sub_pend2 = _mcp_call(
+                    port,
+                    "slurm_submit_job",
+                    {
+                        "name": "own-pending-stdio",
+                        "command": "python train.py",
+                        "nodelist": ["node-mixed-a"],
+                        "gpu_count": 1,
+                    },
+                    req_id=6,
+                )
+                pend2_id = str(json.loads(sub_pend2["result"]["content"][0]["text"])["jobId"])
+                stdio_can = asyncio.run(stdio_mcp.call_tool("slurm_cancel_job", {"job_id": pend2_id, "confirm": False}))
+                stdio_out = stdio_can[1] if isinstance(stdio_can, tuple) and len(stdio_can) == 2 and isinstance(stdio_can[1], dict) else json.loads((stdio_can[0] if isinstance(stdio_can, tuple) else stdio_can)[0].text)
+                self.assertTrue(stdio_out.get("ok"), stdio_out)
+                for blocked_id in ("101", "103"):
+                    with self.assertRaises(ToolError):
+                        asyncio.run(stdio_mcp.call_tool("slurm_cancel_job", {"job_id": blocked_id, "confirm": False}))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
+        # Part 2: Forward-Auth multi-user mode (alice owns PENDING job; bob & admin CANNOT cancel it without confirm=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins_yaml = Path(tmp) / "plugins-fa.yaml"
+            plugins_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {
+                            "auth": {
+                                "forward-auth": {
+                                    "enabled": True,
+                                    "trustProxyHeaders": True,
+                                    "trustedProxies": ["127.0.0.1"],
+                                    "adminGroups": ["admin"],
+                                    "writerGroups": ["researcher"],
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            srv = make_hub_server(
+                str(Path(tmp) / "hub-pending-fa"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                plugins_config_path=plugins_yaml,
+                sqlite_path=":memory:",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                alice_h = {"X-Auth-Request-User": "alice", "X-Auth-Request-Groups": "researcher"}
+                bob_h = {"X-Auth-Request-User": "bob", "X-Auth-Request-Groups": "researcher"}
+                admin_h = {"X-Auth-Request-User": "labadmin", "X-Auth-Request-Groups": "admin"}
+
+                # Alice submits a PENDING job
+                st, sub_a = _mcp_call(
+                    port,
+                    "slurm_submit_job",
+                    {
+                        "name": "alice-pending",
+                        "command": "python run.py",
+                        "nodelist": ["node-mixed-a"],
+                        "gpu_count": 1,
+                    },
+                    headers=alice_h,
+                    req_id=10,
+                )
+                self.assertEqual(st, 200, sub_a)
+                self.assertFalse(sub_a["result"]["isError"], sub_a)
+                alice_pend_id = str(json.loads(sub_a["result"]["content"][0]["text"])["jobId"])
+
+                # Bob and Admin CANNOT cancel Alice's PENDING job without confirm=True
+                for other_name, other_h in (("bob", bob_h), ("admin", admin_h)):
+                    st, res_other = _mcp_call(
+                        port,
+                        "slurm_cancel_job",
+                        {"job_id": alice_pend_id, "confirm": False},
+                        headers=other_h,
+                        req_id=11,
+                    )
+                    self.assertEqual(st, 200, res_other)
+                    self.assertTrue(res_other["result"]["isError"], f"{other_name} must require confirm=True for alice's PENDING job")
+                    self.assertIn("CONFIRMATION_REQUIRED", res_other["result"]["content"][0]["text"])
+
+                # Alice CANNOT cancel carol's PENDING job 103 without confirm=True
+                st, res_carol = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": "103", "confirm": False},
+                    headers=alice_h,
+                    req_id=12,
+                )
+                self.assertEqual(st, 200, res_carol)
+                self.assertTrue(res_carol["result"]["isError"])
+                self.assertIn("CONFIRMATION_REQUIRED", res_carol["result"]["content"][0]["text"])
+
+                # Alice CAN cancel her own PENDING job without confirm=True!
+                st, res_self = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": alice_pend_id, "confirm": False},
+                    headers=alice_h,
+                    req_id=13,
+                )
+                self.assertEqual(st, 200, res_self)
+                self.assertFalse(res_self["result"]["isError"], res_self)
+                self.assertTrue(json.loads(res_self["result"]["content"][0]["text"]).get("ok"))
+
+                # Alice submits her own RUNNING job -> confirm=False MUST fail with CONFIRMATION_REQUIRED, confirm=True succeeds
+                st, sub_run_a = _mcp_call(
+                    port,
+                    "slurm_submit_job",
+                    {"name": "alice-running", "command": "sleep 60", "gpu_count": 0},
+                    headers=alice_h,
+                    req_id=14,
+                )
+                alice_run_id = str(json.loads(sub_run_a["result"]["content"][0]["text"])["jobId"])
+                st, run_no = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": alice_run_id, "confirm": False},
+                    headers=alice_h,
+                    req_id=15,
+                )
+                self.assertTrue(run_no["result"]["isError"])
+                self.assertIn("CONFIRMATION_REQUIRED", run_no["result"]["content"][0]["text"])
+                st, run_yes = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": alice_run_id, "confirm": True},
+                    headers=alice_h,
+                    req_id=16,
+                )
+                self.assertFalse(run_yes["result"]["isError"], run_yes)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)
+
+        # Part 3: Verify ASGI FastMCP `/mcp` also cancels own PENDING without confirm=True and blocks others' PENDING / RUNNING
+        try:
+            from fastapi.testclient import TestClient
+            from rexp.hub.asgi import create_hub_asgi_app
+        except ImportError:
+            return
+
+        app = create_hub_asgi_app(mock_mode=True, monitoring_mode="always", enable_legacy_api=False)
+        mcp_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        with TestClient(app) as client:
+            r_sub = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "slurm_submit_job",
+                        "arguments": {
+                            "name": "asgi-own-pending",
+                            "command": "python train.py",
+                            "nodelist": ["node-mixed-a"],
+                            "gpu_count": 1,
+                        },
+                    },
+                },
+                headers=mcp_headers,
+            )
+            self.assertEqual(r_sub.status_code, 200, r_sub.text)
+            asgi_pend_id = str(json.loads(r_sub.json()["result"]["content"][0]["text"])["jobId"])
+
+            r_ok = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {"name": "slurm_cancel_job", "arguments": {"job_id": asgi_pend_id, "confirm": False}},
+                },
+                headers=mcp_headers,
+            )
+            self.assertEqual(r_ok.status_code, 200, r_ok.text)
+            self.assertFalse(r_ok.json()["result"]["isError"], r_ok.json())
+
+            r_block = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 23,
+                    "method": "tools/call",
+                    "params": {"name": "slurm_cancel_job", "arguments": {"job_id": "103", "confirm": False}},
+                },
+                headers=mcp_headers,
+            )
+            self.assertEqual(r_block.status_code, 200, r_block.text)
+            self.assertTrue(r_block.json()["result"]["isError"], r_block.json())
+            self.assertIn("CONFIRMATION_REQUIRED", r_block.json()["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

@@ -91,6 +91,8 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
                 "stageTtlSeconds": 604800,
                 "stageBaseUrl": "",
                 "stageInsecureTls": False,
+                "nodeEnvironments": {},
+                "envProbeTtlSeconds": 300,
             },
             "nodes-admin": {"enabled": True},
             "cloud": {

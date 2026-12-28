@@ -273,11 +273,18 @@ class TelemetryStore:
                       user_name TEXT,
                       workdir TEXT,
                       submitted_at INTEGER NOT NULL,
-                      meta_json TEXT
+                      meta_json TEXT,
+                      project TEXT
                     );
                     CREATE INDEX IF NOT EXISTS idx_job_meta_submitted ON job_meta (submitted_at);
                     """
                 )
+                job_meta_cols = {
+                    str(r["name"]).lower()
+                    for r in self._conn.execute("PRAGMA table_info(job_meta)").fetchall()
+                }
+                if "project" not in job_meta_cols:
+                    self._conn.execute("ALTER TABLE job_meta ADD COLUMN project TEXT")
 
     def _load_seen_real_gpu_indices(self) -> None:
         prefix = "seen_real_gpu_indices:"
@@ -1629,6 +1636,38 @@ class TelemetryStore:
                 out.append(g_copy)
             return out
 
+    def get_node_runtime_map(self, *, now_ms: int | None = None) -> dict[str, dict[str, Any]]:
+        """Lightweight per-node live GPU & ownership map keyed by both `id` and `slurmNode`."""
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for node_id, desc in self.nodes.items():
+                rt = self.runtime.get(node_id)
+                if rt is None:
+                    continue
+                self._redecorate_gpus_locked(node_id, now_ms=now_ms)
+                gpus_clean: list[dict[str, Any]] = []
+                for g in rt.get("gpus") or []:
+                    g_copy = copy.deepcopy(g)
+                    g_copy.pop("_syntheticExcluded", None)
+                    gpus_clean.append(g_copy)
+                slurm_node = str(desc.get("slurmNode") or "").strip() or node_id
+                entry = {
+                    "id": node_id,
+                    "slurmNode": slurm_node,
+                    "gpus": gpus_clean,
+                    "gpuOwners": copy.deepcopy(rt.get("gpuOwners") or {}),
+                    "gpuUpdatedAt": int(rt.get("gpuUpdatedAt") or 0),
+                    "pmonAvailable": bool(rt.get("pmonAvailable")),
+                }
+                existing_by_id = out.get(node_id)
+                if existing_by_id is None or (gpus_clean and not existing_by_id.get("gpus")):
+                    out[node_id] = entry
+                if slurm_node != node_id:
+                    existing_by_slurm = out.get(slurm_node)
+                    if existing_by_slurm is None or (gpus_clean and not existing_by_slurm.get("gpus")):
+                        out[slurm_node] = entry
+            return out
+
     def save_job_meta(
         self,
         job_id: str,
@@ -1639,6 +1678,7 @@ class TelemetryStore:
         job_kind: str | None = None,
         user: str | None = None,
         workdir: str | None = None,
+        project: str | None = None,
         submitted_at: int | None = None,
         meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -1654,6 +1694,7 @@ class TelemetryStore:
                 "jobKind": job_kind if job_kind is not None else existing.get("jobKind"),
                 "user": user if user is not None else existing.get("user"),
                 "workdir": workdir if workdir is not None else existing.get("workdir"),
+                "project": project if project is not None else existing.get("project"),
                 "submittedAt": existing.get("submittedAt") or ts,
                 "meta": {**(existing.get("meta") or {}), **(dict(meta) if meta else {})},
             }
@@ -1662,8 +1703,8 @@ class TelemetryStore:
                     self._conn.execute(
                         """
                         INSERT OR REPLACE INTO job_meta
-                          (job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                          (job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json, project)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             jid,
@@ -1675,6 +1716,7 @@ class TelemetryStore:
                             record["workdir"],
                             int(record["submittedAt"]),
                             json.dumps(record["meta"]) if record["meta"] else None,
+                            record["project"],
                         ),
                     )
         return record
@@ -1686,7 +1728,7 @@ class TelemetryStore:
                 return None
             row = self._conn.execute(
                 """
-                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json
+                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json, project
                 FROM job_meta WHERE job_id = ?
                 """,
                 (jid,),
@@ -1701,6 +1743,7 @@ class TelemetryStore:
             "jobKind": row["job_kind"],
             "user": row["user_name"],
             "workdir": row["workdir"],
+            "project": row["project"],
             "submittedAt": int(row["submitted_at"]),
             "meta": json.loads(row["meta_json"]) if row["meta_json"] else {},
         }
@@ -1711,7 +1754,7 @@ class TelemetryStore:
                 return {}
             rows = self._conn.execute(
                 """
-                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json
+                SELECT job_id, stdout, stderr, node, job_kind, user_name, workdir, submitted_at, meta_json, project
                 FROM job_meta ORDER BY submitted_at DESC LIMIT ?
                 """,
                 (max(1, int(limit)),),
@@ -1726,10 +1769,13 @@ class TelemetryStore:
                 "jobKind": row["job_kind"],
                 "user": row["user_name"],
                 "workdir": row["workdir"],
+                "project": row["project"],
                 "submittedAt": int(row["submitted_at"]),
                 "meta": json.loads(row["meta_json"]) if row["meta_json"] else {},
             }
         return out
+
+    get_all_job_meta = list_job_meta
 
     def save_job_report(self, job_id: str, report: Mapping[str, Any]) -> dict[str, Any]:
         with self._db_lock:

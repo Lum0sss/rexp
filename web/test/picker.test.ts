@@ -13,6 +13,7 @@ import {
   freeVramExcludes,
   MAX_PICK_GPUS,
   minFreeMiB,
+  nodeReservation,
   offeredGpuTypes,
   slurmFlags,
   TIME_RE,
@@ -501,4 +502,31 @@ test("free-VRAM excludes merge into --exclude, never naming a pinned or already-
   assert.ok(!freeVramExcludes(pinned, pinnedRes.stash).includes("node-a"), "--nodelist and --exclude never name the same host");
   assert.deepEqual(freeVramExcludes(pick(), res.stash), [], "no filter: no extra excludes");
   assert.deepEqual(slurmFlags(pick({ excludeNodes: ["x"] })), ["--exclude=x", "--gres=gpu:1"], "old call shape unchanged");
+});
+
+// ── per-project node reservations ───────────────────────────────────────────
+
+test("a reserved machine carries its project tag; older hubs (no field) carry none", () => {
+  const reserved = capNode("node-r", { rtx4090: 4 }, {
+    reservedProject: " llm-pretrain ",
+    reservation: { node: "node-r", project: "llm-pretrain", reservedBy: "alice", reservedAt: "2026-12-01T08:00:00Z", note: "deadline run" },
+    envProfile: { recommendedPython: "/opt/py311/bin/python", venvs: ["/opt/venvs/train"], modelDirs: [], models: [] },
+  });
+  const open = capNode("node-o", { rtx4090: 4 });
+  const res = evaluate(caps([reserved, open]), [], pick());
+
+  const r = find(res, "node-r");
+  assert.equal(r.reservation.project, "llm-pretrain");
+  assert.match(r.reservation.title, /已预留给项目 llm-pretrain/);
+  assert.match(r.reservation.title, /预留人 alice，2026-12-01T08:00:00Z/);
+  assert.match(r.reservation.title, /备注：deadline run/);
+  assert.ok(!r.reservation.title.includes(String.fromCharCode(0xb7)), "no middle dot");
+  assert.equal(r.fits, true, "a reservation is a label: the machine stays a candidate (the hub enforces it)");
+  assert.equal(find(res, "node-o").reservation, null);
+
+  // Only the record (no flat field), only the flat field, blank values.
+  assert.equal(nodeReservation({ reservation: { node: "n", project: "vision" } }).project, "vision");
+  assert.equal(nodeReservation({ reservedProject: "vision", reservation: null }).title.split("\n").length, 1, "no reserver / note lines when unknown");
+  assert.equal(nodeReservation({ reservedProject: "   ", reservation: null }), null);
+  assert.equal(nodeReservation({}), null);
 });

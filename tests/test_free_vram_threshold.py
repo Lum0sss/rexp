@@ -1680,7 +1680,7 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
             self.assertEqual((err_bad.get("errorDetail") or {}).get("code"), "INVALID_MIN_FREE_VRAM")
 
     def test_mcp_and_client_min_free_vram_and_skill_copy(self) -> None:
-        # 1. MCP initialize & tools/list (must keep 27 tools: 13 read / 8 write / 6 admin)
+        # 1. MCP initialize & tools/list (must keep 30 tools: 14 read / 10 write / 6 admin)
         st, hdrs, init_res = self._mcp_rpc(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
         )
@@ -1691,7 +1691,7 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
         st, _, list_res = self._mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid)
         self.assertEqual(st, 200)
         tools = list_res["result"]["tools"]
-        self.assertEqual(len(tools), 27)
+        self.assertEqual(len(tools), 30)
         tools_by_name = {t["name"]: t for t in tools}
         self.assertIn("min_free_vram_gb", tools_by_name["monitor_snapshot"]["inputSchema"]["properties"])
         self.assertIn("min_free_vram_gb", tools_by_name["slurm_capabilities"]["inputSchema"]["properties"])

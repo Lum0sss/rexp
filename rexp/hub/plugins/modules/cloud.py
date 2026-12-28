@@ -600,7 +600,79 @@ class CloudModulePlugin:
             if not any_configured and mock_prov is not None and hasattr(mock_prov, "get_mock_cloud_instances"):
                 all_instances.extend(mock_prov.get_mock_cloud_instances())
 
-            return {"instances": all_instances, "providers": provider_states}
+            # Look up active Slurm attachments to enrich attached cloud instances with envProfile
+            att_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            try:
+                active_atts: list[dict[str, Any]] = []
+                if self._explicit_slurm_manager is not None:
+                    active_atts = self._explicit_slurm_manager.list_attachments(include_detached=False) or []
+                else:
+                    cloud_cfg = ctx.get_plugin_config() if hasattr(ctx, "get_plugin_config") else {}
+                    sc_cfg = (
+                        cloud_cfg.get("slurmCloud")
+                        if isinstance(cloud_cfg, Mapping) and isinstance(cloud_cfg.get("slurmCloud"), Mapping)
+                        else {}
+                    )
+                    if bool(sc_cfg.get("enabled", False)):
+                        mgr = self.sync_slurm_manager(ctx, create_if_disabled=False)
+                        if mgr is not None:
+                            active_atts = mgr.list_attachments(include_detached=False) or []
+                    elif mock_prov is not None and hasattr(mock_prov, "list_mock_slurm_attachments"):
+                        active_atts = mock_prov.list_mock_slurm_attachments(include_detached=False) or []
+                for att in active_atts:
+                    if not isinstance(att, Mapping):
+                        continue
+                    if str(att.get("status") or "").strip().lower() == "detached":
+                        continue
+                    key = (
+                        str(att.get("provider") or "").strip().lower(),
+                        str(att.get("instanceId") or "").strip(),
+                    )
+                    if key[0] and key[1]:
+                        att_by_key[key] = dict(att)
+            except Exception:
+                att_by_key = {}
+
+            from rexp.hub.plugins.modules.jobs import (
+                _find_store_node_for_slurm,
+                is_env_profile_non_empty,
+                resolve_node_env_profile,
+            )
+
+            store = getattr(ctx, "store", None)
+            enriched_instances: list[dict[str, Any]] = []
+            for raw_inst in all_instances:
+                inst = dict(raw_inst) if isinstance(raw_inst, Mapping) else raw_inst
+                if isinstance(inst, dict):
+                    inst_att = inst.get("slurmAttachment")
+                    if not isinstance(inst_att, Mapping):
+                        inst_key = (
+                            str(inst.get("provider") or "").strip().lower(),
+                            str(inst.get("id") or "").strip(),
+                        )
+                        inst_att = att_by_key.get(inst_key)
+                    if isinstance(inst_att, Mapping):
+                        node_name = str(inst_att.get("nodeName") or "").strip()
+                        if node_name:
+                            store_node = (
+                                _find_store_node_for_slurm(store, node_name, ctx=ctx)
+                                if store is not None
+                                else None
+                            )
+                            env_node_ctx: dict[str, Any] = dict(store_node) if isinstance(store_node, Mapping) else {}
+                            env_node_ctx.setdefault("id", node_name)
+                            env_node_ctx.setdefault("slurmNode", node_name)
+                            env_node_ctx.setdefault("provider", str(inst.get("provider") or "cloud-slurm"))
+                            env_node_ctx.setdefault(
+                                "zone",
+                                str(inst_att.get("partition") or DEFAULT_CLOUD_PARTITION),
+                            )
+                            profile = resolve_node_env_profile(ctx, node_name, env_node_ctx, probe_live=False)
+                            if is_env_profile_non_empty(profile):
+                                inst["envProfile"] = profile
+                enriched_instances.append(inst)
+
+            return {"instances": enriched_instances, "providers": provider_states}
 
         def list_slurm_attachments(req: dict[str, Any]) -> dict[str, Any]:
             _require_authenticated(req)

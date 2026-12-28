@@ -451,6 +451,32 @@ export interface SlurmCapNode {
   maxFreeVramMiB?: number | null;
   /** Schedulable cards meeting `?min_free_vram_gb=` (0 when no filter was asked). */
   freeVramGpus?: number;
+  /** Project this node is reserved for (`slurm_reserve_node`); absent / null = open to every project. */
+  reservedProject?: string | null;
+  /** Full reservation record behind `reservedProject` (older hubs: absent). */
+  reservation?: SlurmNodeReservation | null;
+  /** Python / venv / model inventory (`?includeEnv=1`); absent on older hubs or without the flag. */
+  envProfile?: SlurmNodeEnvProfile | null;
+}
+
+/** Per-project node reservation (`GET /api/plugins/jobs/reservations`). */
+export interface SlurmNodeReservation {
+  node: string;
+  project: string;
+  reservedBy?: string;
+  reservedAt?: string;
+  note?: string;
+}
+
+/** What a node offers to run a job with: recommended interpreter, venvs, model directories. */
+export interface SlurmNodeEnvProfile {
+  recommendedPython?: string | null;
+  pythonCandidates?: string[];
+  venvs?: string[];
+  modelDirs?: string[];
+  models?: string[];
+  notes?: string;
+  source?: string;
 }
 
 export interface JobCapabilities {
@@ -545,6 +571,31 @@ export interface SlurmJob {
   comment?: string;
   /** Live connect info for an active interactive dev-card job. */
   interactive?: InteractiveSessionInfo | null;
+  /** Project tag of the job (reservation matching, filtering); absent / null = untagged. */
+  project?: string | null;
+  /** Live GPU figures of a running job, aggregated over its cards (absent on older hubs). */
+  gpuSmPct?: number | null;
+  gpuPowerW?: number | null;
+  gpuMemUsedMiB?: number | null;
+  /** The same live figures card by card. */
+  gpuMetrics?: SlurmJobGpuMetric[];
+}
+
+/** One allocated card of a running job, live (`GET /api/plugins/jobs/list`). */
+export interface SlurmJobGpuMetric {
+  /** Slurm GRES index. */
+  index: number;
+  physicalIndex?: number | null;
+  name?: string | null;
+  smPct?: number | null;
+  memPct?: number | null;
+  utilPct?: number | null;
+  memUsedMiB?: number | null;
+  memTotalMiB?: number | null;
+  powerW?: number | null;
+  powerLimitW?: number | null;
+  tempC?: number | null;
+  pmonAvailable?: boolean;
 }
 
 /** `GET /api/plugins/jobs/:jobId/logs` — a bounded tail of one job's stdout / stderr. */

@@ -3,8 +3,8 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 27 unified in-process MCP tools (including `slurm_stage_files`, `slurm_job_logs`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
-  viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on destructive cancellations and cloud detachment
+- 30 unified in-process MCP tools (including `slurm_stage_files`, `slurm_job_logs`, `slurm_wait_jobs`, `slurm_update_job`, `slurm_reserve_node`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
+  viewer/writer/admin role boundaries, MCP tool annotations, own-PENDING direct cancellation, and mandatory `confirm=true` on destructive cancellations and cloud detachment
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
 """
@@ -24,6 +24,8 @@ import uuid
 
 from rexp.hub.kernel.contracts import err_envelope, validate_gpu_index, validate_job_id, validate_slurm_ident
 from rexp.hub.kernel.host import HttpResponse, RouteError
+from rexp.hub.kernel.ownership import allowed_owner_usernames, caller_identity
+from rexp.hub.plugins.schedulers.slurm import resolve_local_os_user
 from rexp.version import __version__
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -136,12 +138,14 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "read",
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "summary": "查询 Slurm 分区、节点、卡型总量、可用数、实时可用显存与精度/互联特征。",
+        "summary": "查询 Slurm 分区、节点、卡型总量、可用数、实时可用显存、项目预留、可选软件环境与精度/互联特征。",
         "description": (
             "List available Slurm partitions, nodes, GPU models (total and per-type availableGpuTypes), "
-            "real-time free VRAM telemetry per node, and hardware features (fp16/bf16/fp8/fp4/nvlink/p2p/vram) "
-            "for job scheduling. Optional `min_free_vram_gb` filters to live-telemetry nodes meeting the "
-            "free-VRAM threshold and lists excluded nodes in `excludedByFreeVram`."
+            "real-time free VRAM telemetry per node, project reservation metadata (`reservedProject` / `reservation`), "
+            "and hardware features (fp16/bf16/fp8/fp4/nvlink/p2p/vram) for job scheduling. "
+            "Optional `min_free_vram_gb` filters to live-telemetry nodes meeting the free-VRAM threshold and lists "
+            "excluded nodes in `excludedByFreeVram`. Optional `include_env=true` adds per-node cached software "
+            "environment profiles (`envProfile`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -154,6 +158,14 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                         "Optional minimum real-time free VRAM in GiB (0-1024). "
                         "When > 0, filters to live-telemetry nodes having at least one schedulable GPU "
                         "meeting the threshold and conservatively excludes standby/no-telemetry nodes."
+                    ),
+                },
+                "include_env": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "When true, include per-node cached software environment profiles (`envProfile`: "
+                        "conda envs, python/torch/cuda versions, container runtime) alongside reservation info."
                     ),
                 },
             },
@@ -229,6 +241,51 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_wait_jobs",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "阻塞等待一组 Slurm 作业中的任意一个或全部进入终态（替代轮询）。",
+        "description": (
+            "Block server-side until any (mode='any') or all (mode='all') specified Slurm job IDs reach a "
+            "terminal state (completed/failed/cancelled/timeout), or until timeout_seconds elapses (1-300s)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": "List of Slurm job IDs to watch (1-50).",
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 300,
+                    "default": 60.0,
+                    "description": "Maximum seconds to wait before returning timedOut=true (1-300, default 60).",
+                },
+                "poll_interval_seconds": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 10,
+                    "default": 2.0,
+                    "description": "Server-side poll interval in seconds (0.5-10, default 2).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "default": "any",
+                    "description": "Wait condition: 'any' returns when the first job finishes; 'all' waits for every job.",
+                },
+            },
+            "required": ["job_ids"],
             "additionalProperties": False,
         },
     },
@@ -426,10 +483,11 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "write",
         "requiredRole": "writer",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-        "summary": "提交 Slurm 命令/交互/实验作业（支持按机器、卡型、精度/互联约束与排除）。",
+        "summary": "提交 Slurm 命令/交互/实验作业（支持按机器、候选节点池、项目标签、卡型、精度/互联约束与排除）。",
         "description": (
             "Submit a Slurm command, interactive, or experiment job with optional machine selection, "
-            "GPU model/count, precision/interconnect features (fp16/bf16/fp8/fp4/nvlink), and node/feature exclusions."
+            "candidate node pool (`candidate_nodes`), project tag (`project`), GPU model/count, "
+            "precision/interconnect features (fp16/bf16/fp8/fp4/nvlink), and node/feature exclusions."
         ),
         "inputSchema": {
             "type": "object",
@@ -450,6 +508,14 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Restrict scheduling to specific Slurm node(s).",
+                },
+                "candidate_nodes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional candidate Slurm node pool; schedules onto whichever node becomes idle first "
+                        "via partition --exclude of non-candidate nodes."
+                    ),
                 },
                 "exclude_nodes": {
                     "type": "array",
@@ -497,6 +563,12 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "minItems": 1,
                     "description": "Optional inline files [{path, content?, contentBase64?, mode?}] to stage automatically before submit.",
                 },
+                "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional project tag for multi-project tracking and matching node reservations.",
+                },
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -543,10 +615,11 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "write",
         "requiredRole": "writer",
         "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
-        "summary": "取消指定活动 Slurm 作业（强制要求 confirm=true 二次确认）。",
+        "summary": "取消指定活动 Slurm 作业（自己的 PENDING 排队作业可直接取消；RUNNING 或他人作业强制要求 confirm=true）。",
         "description": (
             "Cancel an active Slurm job by job_id. "
-            "SAFETY GUARD: MUST pass confirm=true after explicit user confirmation, otherwise rejected."
+            "Your own PENDING (queued) jobs cancel directly without confirm=true; "
+            "SAFETY GUARD: cancelling any RUNNING job or another user's job strictly requires confirm=true after explicit user confirmation."
         ),
         "inputSchema": {
             "type": "object",
@@ -555,10 +628,101 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 "confirm": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Must be explicitly set to true after user confirmation.",
+                    "description": "Must be explicitly set to true after user confirmation when cancelling RUNNING or other users' jobs (optional for your own PENDING jobs).",
                 },
             },
             "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_update_job",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "原地修改排队中（PENDING）Slurm 作业的节点池、排除节点、分区或时间限制（scontrol update job）。",
+        "description": (
+            "Modify a PENDING Slurm job in place via scontrol update job (nodelist, candidate_nodes, "
+            "exclude_nodes, partition, or time_limit) without losing queue priority."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Pending Slurm job ID to update.",
+                },
+                "nodelist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement required Slurm node(s).",
+                },
+                "candidate_nodes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional replacement candidate Slurm node pool (translated to partition exclude list).",
+                },
+                "exclude_nodes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional Slurm node(s) to exclude.",
+                },
+                "partition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional replacement target Slurm partition.",
+                },
+                "time_limit": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Optional replacement wall-time limit (e.g. 04:00:00).",
+                },
+            },
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_reserve_node",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "为多项目协同声明或释放节点软预留标记（防不同研究项目误抢节点）。",
+        "description": (
+            "Claim or release a soft project reservation on a Slurm compute node so concurrent AI agents "
+            "and researchers coordinate multi-project GPU usage. Set release=true (or omit project) to release."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Slurm compute node name to reserve or release.",
+                },
+                "project": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Project name claiming the node (omit or set release=true to release).",
+                },
+                "note": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional short reservation note (e.g. experiment phase or owner contact).",
+                },
+                "release": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set to true to release the soft reservation on this node.",
+                },
+            },
+            "required": ["node"],
             "additionalProperties": False,
         },
     },
@@ -1289,15 +1453,22 @@ def _render_dynamic_skill_markdown(
         "",
         "## GPU Selection & Scheduling Conventions",
         "",
-        "1. Always call `slurm_capabilities` and `monitor_snapshot` before submitting GPU jobs to check per-model `availableGpuTypes`, real-time free VRAM (`min_free_vram_gb`), active drains, and stalled zombie GPUs.",
+        "1. Always call `slurm_capabilities` and `monitor_snapshot` before submitting GPU jobs to check per-model `availableGpuTypes`, real-time free VRAM (`min_free_vram_gb`), active drains, `reservedProject` soft reservations, and stalled zombie GPUs.",
         "   - Pass optional `min_free_vram_gb` (0–1024 GiB) to `monitor_snapshot` or `slurm_capabilities` to filter for nodes with real-time usable free VRAM meeting your requirement; standby or no-telemetry nodes are conservatively excluded (`excludedByFreeVram` with `reason: \"no_live_telemetry\"`).",
+        "   - Pass `include_env: true` to `slurm_capabilities` to inspect each node's cached software environment profile (`envProfile`: conda envs, python/torch/cuda versions, container runtime) before selecting a node.",
         "2. Specify hardware constraints declaratively in `slurm_submit_job`:",
         "   - **Model & Count**: `gpu_type` + `gpu_count` (never assume homogeneous cards on mixed nodes; verify `availableGpuTypes[gpu_type] >= gpu_count`).",
+        "   - **Candidate Node Pool**: `candidate_nodes` accepts a list of acceptable Slurm nodes and schedules onto whichever becomes idle first via partition `--exclude`.",
+        "   - **Multi-Project Coordination**: Tag jobs with `project` and use `slurm_reserve_node(node, project, note?)` (or `release: true`) to declare/release soft node reservations so concurrent projects avoid contending on the same host.",
         "   - **Precision / Interconnect**: `features` (e.g. `[\"bf16\", \"fp8\"]`, `[\"nvlink\"]`) and `enforce_nvlink: true` for multi-GPU NVLink training.",
         "   - **Exclusions**: `exclude_nodes` or `exclude_features` (e.g. `[\"v100\"]`) to avoid unsuitable hardware.",
         "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
-        "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache and reuse `stage_id` across submissions, or pass `inline_files` (and optional `stage_target_dir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
-        "3. Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
+        "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache (returning per-file `md5` verification hashes and a reusable `stage_id`), or pass `inline_files` (and optional `stage_target_dir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
+        "3. Monitor, modify, and wait cleanly without wasteful polling loops:",
+        "   - Call `slurm_jobs` to inspect active jobs alongside per-job live GPU telemetry (`gpuSmPct`, `gpuPowerW`) and self-reported progress/metrics.",
+        "   - Call `slurm_update_job(job_id, ...)` to adjust `nodelist`, `candidate_nodes`, `exclude_nodes`, `partition`, or `time_limit` on a `PENDING` job in place without losing queue priority.",
+        "   - Call `slurm_wait_jobs(job_ids, timeout_seconds?, poll_interval_seconds?, mode='any'|'all')` to block server-side until a job completes instead of sleeping and polling.",
+        "   - Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
         "",
         "## Hardware-Fault, Availability Threshold & Single-GPU Drain Protection",
         "",
@@ -1309,7 +1480,7 @@ def _render_dynamic_skill_markdown(
         "",
         "## Mandatory Safety Redlines",
         "",
-        "- **NO unconfirmed cancellation**: `slurm_cancel_job`, `preemption_cancel_borrow`, `scnet_hpc_cancel`, `zone_storage_reset`, and `cloud_slurm_detach` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job or detaching a cloud node.",
+        "- **NO unconfirmed destructive cancellation**: `slurm_cancel_job` allows cancelling your own `PENDING` (queued) jobs directly without `confirm: true`, but cancelling any `RUNNING` job or another user's job — as well as `preemption_cancel_borrow`, `scnet_hpc_cancel`, `zone_storage_reset`, and `cloud_slurm_detach` — strictly enforces `confirm: true`; always ask the user for explicit confirmation first.",
         "- **NO destructive cloud instance actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances`, `cloud_wallet`, `scnet_hpc_queues`, `scnet_hpc_jobs`, and `scnet_efile_ls` are read-only; `scnet_hpc_submit` enforces the BW1000 `ppn >= 15` cgroup OOM guard).",
         "- **Role boundaries**: Under `forward-auth`, `viewer` accounts may only invoke read-only tools; write tools require non-viewer roles; single-GPU Drain/Resume require `admin`.",
         "- **Zero secret / private-IP leakage**: Never write RFC1918 private IPs, SSH keys, or cloud API tokens into code, logs, or prompts.",
@@ -1358,8 +1529,8 @@ def _render_dynamic_skill_markdown(
     lines.extend([
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
-        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
-        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_stage_files`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
+        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `slurm_wait_jobs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
+        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_stage_files`, `slurm_cancel_job` (own `PENDING` direct; `confirm: true` required for `RUNNING` or others' jobs), `slurm_update_job`, `slurm_reserve_node`, `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
         "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset` (`confirm: true` required), `cloud_slurm_attach`, `cloud_slurm_detach` (`confirm: true` required)",
         "",
     ])
@@ -1396,6 +1567,85 @@ def _render_dynamic_skill_markdown(
     return markdown, summary
 
 
+def _is_job_pending_state(job: Mapping[str, Any]) -> bool:
+    """Return True iff `job` is strictly queued/PENDING (never RUNNING or COMPLETING)."""
+    raw_state = str(job.get("state") or "").strip().lower()
+    raw_slurm_states = {
+        str(s or "").strip().upper()
+        for s in (job.get("slurmStates") or [])
+        if str(s or "").strip()
+    }
+    if raw_state == "running" or "RUNNING" in raw_slurm_states or "COMPLETING" in raw_slurm_states:
+        return False
+    return raw_state == "queued" or "PENDING" in raw_slurm_states
+
+
+def _is_own_pending_slurm_job(
+    ctx: Any,
+    dispatch_fn: Any,
+    job_id: str,
+    user: Any,
+) -> bool:
+    """Fail-closed check: True iff `job_id` is currently PENDING and belongs to `user`."""
+    caller_id, strategy, _ = caller_identity(user)
+    if strategy != "none" and not caller_id:
+        return False
+
+    try:
+        listed = dispatch_fn("GET", "/api/plugins/jobs/list")
+    except Exception:
+        return False
+    if not isinstance(listed, Mapping) or not listed.get("available"):
+        return False
+
+    jobs = listed.get("jobs") or []
+    target_job: Mapping[str, Any] | None = None
+    for item in jobs:
+        if isinstance(item, Mapping) and str(item.get("jobId") or "").strip() == job_id:
+            target_job = item
+            break
+    if target_job is None or not _is_job_pending_state(target_job):
+        return False
+
+    job_meta: Mapping[str, Any] | None = None
+    store = getattr(ctx, "store", None) if ctx is not None else None
+    if store is not None and hasattr(store, "get_job_meta"):
+        try:
+            raw_meta = store.get_job_meta(job_id)
+            if isinstance(raw_meta, Mapping):
+                job_meta = raw_meta
+        except Exception:
+            job_meta = None
+
+    meta_user = str((job_meta or {}).get("user") or "").strip()
+    job_user = str(target_job.get("user") or "").strip()
+    node_list = [str(n).strip() for n in (target_job.get("nodeList") or []) if str(n).strip()]
+    job_node = (
+        str(target_job.get("batchHost") or "").strip()
+        or (node_list[0] if node_list else "")
+        or str((job_meta or {}).get("node") or "").strip()
+        or None
+    )
+
+    if ctx is not None:
+        allowed = allowed_owner_usernames(ctx, caller_id, node_name=job_node)
+    else:
+        allowed = {caller_id} if caller_id else set()
+
+    if strategy == "none":
+        local_os_user = str(resolve_local_os_user() or "").strip()
+        if local_os_user:
+            allowed.add(local_os_user)
+        elif job_meta is not None and not meta_user:
+            allowed.add("researcher")
+
+    if meta_user:
+        return meta_user in allowed
+    if job_user:
+        return job_user in allowed
+    return False
+
+
 def execute_mcp_tool(
     router: Any,
     tool_name: str,
@@ -1403,6 +1653,7 @@ def execute_mcp_tool(
     user: Any,
     *,
     validate_args: bool = False,
+    ctx: Any = None,
 ) -> dict[str, Any]:
     """Execute one unified Open Micro-Kernel MCP tool against `router` with strict RBAC & guardrails."""
     spec = _TOOLS_BY_NAME.get(tool_name)
@@ -1469,10 +1720,12 @@ def execute_mcp_tool(
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_capabilities":
-            query = None
+            cap_query: dict[str, str] = {}
             if args_dict.get("min_free_vram_gb") is not None:
-                query = {"min_free_vram_gb": str(args_dict["min_free_vram_gb"])}
-            data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", query=query)
+                cap_query["min_free_vram_gb"] = str(args_dict["min_free_vram_gb"])
+            if args_dict.get("include_env") is True:
+                cap_query["includeEnv"] = "1"
+            data = _dispatch_internal("GET", "/api/plugins/jobs/capabilities", query=cap_query or None)
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_jobs":
@@ -1499,6 +1752,24 @@ def execute_mcp_tool(
                 f"/api/plugins/jobs/{job_id}/logs",
                 query={"lines": str(lines), "stream": stream},
             )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_wait_jobs":
+            raw_ids = args_dict.get("job_ids")
+            if not isinstance(raw_ids, list) or not (1 <= len(raw_ids) <= 50):
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PARAMS", "error": "job_ids must contain 1 to 50 Slurm job IDs"},
+                    is_error=True,
+                )
+            clean_ids = [validate_job_id(str(jid)) for jid in raw_ids]
+            wait_body: dict[str, Any] = {"jobIds": clean_ids}
+            if args_dict.get("timeout_seconds") is not None:
+                wait_body["timeoutSeconds"] = float(args_dict["timeout_seconds"])
+            if args_dict.get("poll_interval_seconds") is not None:
+                wait_body["pollIntervalSeconds"] = float(args_dict["poll_interval_seconds"])
+            if args_dict.get("mode") is not None:
+                wait_body["mode"] = str(args_dict["mode"]).strip().lower()
+            data = _dispatch_internal("POST", "/api/plugins/jobs/wait", body=wait_body)
             return _tool_result(data, is_error=False)
 
         if tool_name == "cloud_instances":
@@ -1577,19 +1848,66 @@ def execute_mcp_tool(
 
         if tool_name == "slurm_cancel_job":
             job_id = validate_job_id(args_dict["job_id"])
-            if args_dict.get("confirm") is not True:
+            raw_confirm = args_dict.get("confirm")
+            if raw_confirm is not None and not isinstance(raw_confirm, bool):
                 return _tool_result(
-                    {
-                        "ok": False,
-                        "code": "CONFIRMATION_REQUIRED",
-                        "error": (
-                            f"Refused to cancel Slurm job {job_id} without confirm=true. "
-                            "Ask the user for explicit confirmation first."
-                        ),
-                    },
+                    {"ok": False, "code": "INVALID_PARAMS", "error": "Parameter 'confirm' must be a boolean"},
                     is_error=True,
                 )
+            if raw_confirm is not True:
+                if not _is_own_pending_slurm_job(ctx, _dispatch_internal, job_id, user):
+                    return _tool_result(
+                        {
+                            "ok": False,
+                            "code": "CONFIRMATION_REQUIRED",
+                            "error": (
+                                f"Refused to cancel Slurm job {job_id} without confirm=true. "
+                                "Only your own PENDING jobs may be cancelled directly; "
+                                "ask the user for explicit confirmation before cancelling RUNNING or other users' jobs."
+                            ),
+                        },
+                        is_error=True,
+                    )
             data = _dispatch_internal("POST", f"/api/plugins/jobs/{job_id}/cancel", body={})
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_update_job":
+            job_id = validate_job_id(args_dict["job_id"])
+            patch_body: dict[str, Any] = {}
+            if args_dict.get("nodelist") is not None:
+                patch_body["nodelist"] = list(args_dict["nodelist"])
+            if args_dict.get("candidate_nodes") is not None:
+                patch_body["candidateNodes"] = list(args_dict["candidate_nodes"])
+            if args_dict.get("exclude_nodes") is not None:
+                patch_body["excludeNodes"] = list(args_dict["exclude_nodes"])
+            if args_dict.get("partition") is not None:
+                patch_body["partition"] = str(args_dict["partition"]).strip()
+            if args_dict.get("time_limit") is not None:
+                patch_body["timeLimit"] = str(args_dict["time_limit"]).strip()
+            data = _dispatch_internal("PATCH", f"/api/plugins/jobs/{job_id}", body=patch_body)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_reserve_node":
+            node = validate_slurm_ident(args_dict["node"], label="node")
+            raw_release = args_dict.get("release")
+            if raw_release is not None and not isinstance(raw_release, bool):
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PARAMS", "error": "Parameter 'release' must be a boolean"},
+                    is_error=True,
+                )
+            release = raw_release is True
+            project = str(args_dict.get("project") or "").strip()
+            if release or not project:
+                data = _dispatch_internal("DELETE", f"/api/plugins/jobs/reservations/{quote(node, safe='')}")
+            else:
+                res_body: dict[str, Any] = {"project": project}
+                if args_dict.get("note") is not None:
+                    res_body["note"] = str(args_dict["note"])
+                data = _dispatch_internal(
+                    "PUT",
+                    f"/api/plugins/jobs/reservations/{quote(node, safe='')}",
+                    body=res_body,
+                )
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_report_job":
@@ -1902,7 +2220,7 @@ class AiMcpModulePlugin:
             return payload
 
         def _execute_tool(tool_name: str, arguments: dict[str, Any], user: Any) -> dict[str, Any]:
-            return execute_mcp_tool(router, tool_name, arguments, user, validate_args=False)
+            return execute_mcp_tool(router, tool_name, arguments, user, validate_args=False, ctx=ctx)
 
         def _handle_single_rpc(
             msg: Any,

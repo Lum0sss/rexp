@@ -44,9 +44,12 @@
 // hub's mock SCNet region (`/api/plugins/cloud/scnet/*`): cluster picker, queue capacity bars,
 // jobs with a confirm-gated 取消 (dismiss sends nothing; the desktop round trip submits a job and
 // cancels it with `confirm: true`), the efile browser and the submit dialog's BW1000 ppn >= 15
-// guard, plus element review shots. The AI card asserts 27 MCP tools (13 read / 8 write / 6 admin),
-// incl. `slurm_stage_files` and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
-// "Available MCP Tools (27)".
+// guard, plus element review shots. The AI card asserts 30 MCP tools (14 read / 10 write / 6 admin),
+// incl. `slurm_stage_files`, read-tier `slurm_wait_jobs`, write-tier `slurm_update_job` / `slurm_reserve_node`
+// and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
+// "Available MCP Tools (30)". Provider cards keep their detail line localised (no raw "disabled" /
+// "not configured"). Job cards with a `project` tag / live `SM … W` readout and candidate rows with a
+// project reservation are checked for overflow and the middle dot whenever the hub sends them.
 // Also covers cloud instance → Slurm node at 1440 and 390 against the mock's running GPU instance
 // (`autodl-mock-4090d`, `/api/plugins/cloud/slurm-attachments` + `…/slurm-attach` / `…/slurm-detach`):
 // 接入 Slurm only on GPU-running rows, the Slurm 已接入 strip (node name, zone-cloud, tunnel port), the
@@ -168,10 +171,14 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 13 && cells.write === 8 && cells.admin === 6, `${tag}: 27 tools as 13 read / 8 write / 6 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 14 && cells.write === 10 && cells.admin === 6, `${tag}: 30 tools as 14 read / 10 write / 6 admin cells (${JSON.stringify(cells)})`);
   const laneTools = async (tier) => (await page.locator(`[data-testid="ai-tool-tiers"] [data-tier-lane="${tier}"] button`).allInnerTexts()).map((t) => t.trim());
   const readTools = await laneTools("read");
   const writeTools = await laneTools("write");
+  check(
+    readTools.includes("slurm_wait_jobs") && ["slurm_update_job", "slurm_reserve_node"].every((n) => writeTools.includes(n)),
+    `${tag}: slurm_wait_jobs is read-tier, slurm_update_job / slurm_reserve_node are write-tier (read: ${readTools.filter((n) => n.startsWith("slurm_")).join(", ")}; write: ${writeTools.filter((n) => n.startsWith("slurm_")).join(", ")})`
+  );
   check(
     ["scnet_hpc_queues", "scnet_hpc_jobs", "scnet_efile_ls"].every((n) => readTools.includes(n)) &&
       ["scnet_hpc_submit", "scnet_hpc_cancel"].every((n) => writeTools.includes(n)),
@@ -190,6 +197,61 @@ async function checkAiCard(page, tag) {
     `${tag}: cloud-to-Slurm tools sit in the admin tier only (${adminTools.filter((n) => n.startsWith("cloud_")).join(", ") || "none"})`
   );
   check((await page.locator('[data-tier-lane="forbidden"]').getByText("云实例不可逆释放已禁止 AI 触发").count()) === 1, `${tag}: cloud release shown as forbidden for AI`);
+}
+
+/**
+ * P2-19 regression: every provider card's detail line is localised. The hub's raw status words
+ * ("disabled", "… not configured") may only live in the hover title, never in the visible text.
+ */
+async function checkProviderDetailLocalised(page, tag) {
+  const details = page.locator('[data-testid="provider-detail"]');
+  const n = await details.count();
+  const raw = await details.evaluateAll((els) =>
+    els.map((el) => (el.textContent || "").replace(/\s+/g, " ").trim()).filter((t) => /\bdisabled\b|not\s+configured/i.test(t))
+  );
+  check(n >= 1 && raw.length === 0, `${tag}: provider detail lines are localised, no raw disabled / not configured (${raw.join(" | ") || `${n} cards clean`})`);
+}
+
+/**
+ * Optional hub fields on the jobs page, checked whenever the hub sends them (an older --mock queue
+ * may not): a job's `project` chip and a running job's live `SM 92% 380W` readout stay inside their
+ * card, the readout keeps that compact shape and only sits in the 运行中 lane; a candidate row's
+ * project reservation tag stays inside its row. No middle dot anywhere on the page.
+ */
+async function checkJobExtras(page, tag) {
+  const sel = '[data-testid="job-project"], [data-testid="job-gpu-live"], [data-testid="candidate-reserved"]';
+  if ((await page.locator(sel).count()) === 0) {
+    notes.push(`skip ${tag}: hub sent no job project / live GPU / node reservation fields`);
+    return;
+  }
+  const escapes = await page.evaluate(() => {
+    const out = [];
+    const pairs = [
+      ['[data-testid="job-project"], [data-testid="job-gpu-live"]', '[data-testid="job-card"]'],
+      ['[data-testid="candidate-reserved"]', '[data-testid="candidate-row"]'],
+    ];
+    for (const [child, box] of pairs) {
+      for (const el of document.querySelectorAll(child)) {
+        const host = el.closest(box);
+        if (!host) continue;
+        const a = el.getBoundingClientRect();
+        const b = host.getBoundingClientRect();
+        if (a.left < b.left - 0.5 || a.right > b.right + 0.5) out.push(`${el.dataset.testid}@${host.dataset.jobId || host.dataset.node || "?"}`);
+      }
+    }
+    return out;
+  });
+  check(escapes.length === 0, `${tag}: project / live GPU / reservation tags stay inside their card or row (${escapes.join(", ") || "all inside"})`);
+  const live = (await page.locator('[data-testid="job-gpu-live"]').allInnerTexts()).map((t) => t.trim());
+  check(
+    live.every((t) => t && /^(?:SM \d{1,3}%)?(?:(?:^| )\d+W)?$/.test(t)),
+    `${tag}: live GPU readouts read "SM n% nW" (${live.slice(0, 4).join(" | ") || "none"})`
+  );
+  check(
+    (await page.locator('[data-testid="job-board"] [data-lane]:not([data-lane="running"]) [data-testid="job-gpu-live"]').count()) === 0,
+    `${tag}: live GPU readouts only on running cards`
+  );
+  await noMiddleDot(page, `${tag} job extras`);
 }
 
 /** A full personal API key (`rexp_` + 48 hex). The 12-char `keyPrefix` shown in lists never matches. */
@@ -1771,6 +1833,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await page.locator('[data-testid="history-warning"]').count()) === 0, "sacct history healthy: no history warning");
   check((await page.locator('[data-testid="jobs-list-error"]').count()) === 0, "job list loaded without error");
   check((await page.locator('[data-testid="job-logs-button"]').count()) === (await page.locator('[data-testid="job-card"]').count()), "every job card offers 日志");
+  await checkJobExtras(page, "desktop jobs");
   await zeroIdleGpu(page, "desktop jobs");
 
   // Zone 公共目录 strip under the candidates: one row per mock Zone (A, B) with the default shared
@@ -2101,6 +2164,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForTimeout(500);
   await dismissToasts("desktop cloud");
   check((await page.locator('[data-testid="provider-card"]').count()) === 3, "3 cloud provider cards");
+  await checkProviderDetailLocalised(page, "desktop cloud");
   check(!/(^|\s)hatch(\s|$)/.test((await page.locator('[data-lane="off"] header').getAttribute("class")) || ""), "stopped lane: no hatch pattern under the header text");
   const burnText = (await page.locator('[data-testid="cloud-burn"]').innerText()).replace(/\s+/g, " ");
   check(burnText.includes("¥2.38") && !/NaN/.test(burnText), `burn line sums the billing instances per currency (${burnText})`);
@@ -2138,7 +2202,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (27)"), "live SKILL.md preview rendered (27 MCP tools)");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (30)"), "live SKILL.md preview rendered (30 MCP tools)");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   await checkApiKeys(page, "desktop", 1440);
@@ -2271,6 +2335,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     await noTruncatedRadios(m, g);
   }
   await noInnerOverflow(m, '[data-testid="job-card"]', "mobile job cards");
+  await checkJobExtras(m, "mobile jobs");
 
   // 无感借卡 at 390: cards stack in one column; the toggle wraps its text; borrow mode never overflows.
   await m.locator('[data-testid="borrow-job-card"]').first().waitFor({ timeout: 15_000 }).catch(() => {});
@@ -2355,6 +2420,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await m.waitForSelector('[data-testid="cloud-instance"]', { timeout: 15_000 });
   await m.waitForTimeout(500);
   await noHorizontalOverflow(m, "mobile cloud");
+  await checkProviderDetailLocalised(m, "mobile cloud");
   await noInnerOverflow(m, '[data-testid="cloud-burn"]', "mobile cloud burn line");
   await noInnerOverflow(m, '[data-testid="cloud-instance"]', "mobile cloud instance rows");
   if (await checkScnetHpc(m, "mobile", 390, { shots: "mobile" })) {

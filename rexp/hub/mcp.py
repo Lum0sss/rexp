@@ -1,8 +1,8 @@
 """Single-entry Central Hub MCP server (stdio) aligned with Streamable HTTP `/mcp`.
 
-Exposes all 27 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
+Exposes all 30 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
 alongside legacy Node-Agent tools by default (`include_legacy=True`) for full backward compatibility.
-Pass `include_legacy=False` to expose only the 27 unified micro-kernel tools.
+Pass `include_legacy=False` to expose only the 30 unified micro-kernel tools.
 """
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def build_hub_mcp(
             annotations=ToolAnnotations(**_tool_annotations_dict(tool_name)),
         )
 
-    # ---------------- 27 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
+    # ---------------- 30 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
 
     @_unified_tool("monitor_snapshot")
     def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> dict:
@@ -65,8 +65,14 @@ def build_hub_mcp(
         return _client().node_health_check(node_id)
 
     @_unified_tool("slurm_capabilities")
-    def slurm_capabilities(min_free_vram_gb: Optional[float] = None) -> dict:
-        return _client().slurm_capabilities(min_free_vram_gb=min_free_vram_gb)
+    def slurm_capabilities(
+        min_free_vram_gb: Optional[float] = None,
+        include_env: StrictBool = False,
+    ) -> dict:
+        return _client().slurm_capabilities(
+            min_free_vram_gb=min_free_vram_gb,
+            include_env=bool(include_env),
+        )
 
     @_unified_tool("slurm_jobs")
     def slurm_jobs() -> dict:
@@ -80,6 +86,20 @@ def build_hub_mcp(
     def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> dict:
         return _client().slurm_job_logs(job_id, lines=lines, stream=stream)
 
+    @_unified_tool("slurm_wait_jobs")
+    def slurm_wait_jobs(
+        job_ids: list[str],
+        timeout_seconds: Optional[float] = 60.0,
+        poll_interval_seconds: Optional[float] = 2.0,
+        mode: str = "any",
+    ) -> dict:
+        return _client().slurm_wait_jobs(
+            job_ids,
+            timeout_seconds=60.0 if timeout_seconds is None else timeout_seconds,
+            poll_interval_seconds=2.0 if poll_interval_seconds is None else poll_interval_seconds,
+            mode=mode,
+        )
+
     @_unified_tool("slurm_submit_job")
     def slurm_submit_job(
         name: str,
@@ -87,6 +107,7 @@ def build_hub_mcp(
         job_kind: str = "command",
         partition: Optional[str] = None,
         nodelist: Optional[list[str]] = None,
+        candidate_nodes: Optional[list[str]] = None,
         exclude_nodes: Optional[list[str]] = None,
         gpu_type: Optional[str] = None,
         gpu_count: int = 0,
@@ -102,6 +123,7 @@ def build_hub_mcp(
         stage_id: Optional[str] = None,
         stage_target_dir: Optional[str] = None,
         inline_files: Optional[list[dict]] = None,
+        project: Optional[str] = None,
     ) -> dict:
         return _client().slurm_submit_job(
             name=name,
@@ -109,6 +131,7 @@ def build_hub_mcp(
             job_kind=job_kind,
             partition=partition,
             nodelist=nodelist,
+            candidate_nodes=candidate_nodes,
             exclude_nodes=exclude_nodes,
             gpu_type=gpu_type,
             gpu_count=gpu_count,
@@ -124,6 +147,7 @@ def build_hub_mcp(
             stage_id=stage_id,
             stage_target_dir=stage_target_dir,
             inline_files=inline_files,
+            project=project,
         )
 
     @_unified_tool("slurm_stage_files")
@@ -136,9 +160,87 @@ def build_hub_mcp(
 
     @_unified_tool("slurm_cancel_job")
     def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> dict:
+        if not isinstance(confirm, bool):
+            raise ValueError(f"confirm must be a boolean when cancelling Slurm job {job_id}")
+        cli = _client()
         if confirm is not True:
-            raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id}")
-        return _client().slurm_cancel(job_id)
+            allow_direct = False
+            try:
+                from rexp.hub.plugins.schedulers.slurm import resolve_local_os_user
+
+                me_doc = cli.request("GET", "/api/me")
+                jobs_doc = cli.slurm_jobs()
+                u_obj = me_doc.get("user") if isinstance(me_doc, dict) else {}
+                u_obj = u_obj if isinstance(u_obj, dict) else {}
+                caller_id = str(u_obj.get("id") or "").strip()
+                strategy = str(u_obj.get("strategy") or (me_doc.get("authStrategy") if isinstance(me_doc, dict) else "") or "none").strip().lower()
+                clean_jid = str(job_id).strip()
+                target_job = next(
+                    (
+                        j
+                        for j in (jobs_doc.get("jobs") or [])
+                        if isinstance(j, dict) and str(j.get("jobId") or "").strip() == clean_jid
+                    ),
+                    None,
+                )
+                if target_job is not None and _ai_mcp._is_job_pending_state(target_job):
+                    allowed: set[str] = set()
+                    if caller_id:
+                        allowed.add(caller_id)
+                    try:
+                        b_doc = cli.request("GET", "/api/plugins/auth/bindings/me")
+                        for row in (b_doc.get("bindings") or []) if isinstance(b_doc, dict) else []:
+                            if isinstance(row, dict) and str(row.get("server_username") or "").strip():
+                                allowed.add(str(row["server_username"]).strip())
+                    except Exception:
+                        pass
+                    if strategy == "none":
+                        local_os = str(resolve_local_os_user() or "").strip()
+                        if local_os:
+                            allowed.add(local_os)
+                    job_user = str(target_job.get("user") or "").strip()
+                    if job_user and job_user in allowed:
+                        allow_direct = True
+            except Exception:
+                allow_direct = False
+            if not allow_direct:
+                raise ValueError(
+                    f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id} "
+                    "(only your own PENDING jobs may be cancelled without confirm=True)"
+                )
+        return cli.slurm_cancel(job_id)
+
+    @_unified_tool("slurm_update_job")
+    def slurm_update_job(
+        job_id: str,
+        nodelist: Optional[list[str]] = None,
+        candidate_nodes: Optional[list[str]] = None,
+        exclude_nodes: Optional[list[str]] = None,
+        partition: Optional[str] = None,
+        time_limit: Optional[str] = None,
+    ) -> dict:
+        return _client().slurm_update_job(
+            job_id,
+            nodelist=nodelist,
+            candidate_nodes=candidate_nodes,
+            exclude_nodes=exclude_nodes,
+            partition=partition,
+            time_limit=time_limit,
+        )
+
+    @_unified_tool("slurm_reserve_node")
+    def slurm_reserve_node(
+        node: str,
+        project: Optional[str] = None,
+        note: Optional[str] = None,
+        release: StrictBool = False,
+    ) -> dict:
+        if not isinstance(release, bool):
+            raise ValueError("release must be a boolean")
+        clean_project = str(project or "").strip()
+        if release or not clean_project:
+            return _client().slurm_release_reservation(node)
+        return _client().slurm_reserve_node(node, clean_project, note=note)
 
     @_unified_tool("slurm_drain_gpu")
     def slurm_drain_gpu(

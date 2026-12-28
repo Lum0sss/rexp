@@ -393,6 +393,17 @@ function CandidateRow({
             {c.displayName}
           </span>
           {c.pinned && <Pin className="size-3 shrink-0 text-accent" aria-label="已固定" />}
+          {c.reservation && (
+            <span
+              data-testid="candidate-reserved"
+              data-project={c.reservation.project}
+              title={c.reservation.title}
+              className="inline-flex h-4 min-w-0 max-w-[60%] items-center gap-1 rounded bg-warn/10 px-1 text-[10px] text-warn ring-1 ring-inset ring-warn/30"
+            >
+              <span className="shrink-0">预留</span>
+              <span className="min-w-0 truncate">{c.reservation.project}</span>
+            </span>
+          )}
         </div>
         <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types || "无 GPU"} / 分区 ${c.partitions.join(", ")}`}>
           {zoneLabel(c.zone, zoneLabels)} / {types || "无 GPU"}
