@@ -35,8 +35,12 @@ from rexp.hub.plugins.auth.forward_auth import ForwardAuthPlugin
 from rexp.hub.plugins.collectors.health_probe import normalize_pcie_bus_id, parse_gpu_health_output
 from rexp.hub.plugins.collectors.linux_cpu import build_linux_cpu_script, parse_cpu_stat_line
 from rexp.hub.plugins.collectors.nvidia_smi import (
+    _PMON_MARKER,
+    build_compute_apps_probe_cmd,
+    parse_combined_compute_apps_and_pmon,
     parse_combined_compute_apps_with_rc,
     parse_nvidia_smi_line,
+    parse_pmon_output,
 )
 from rexp.hub.plugins.collectors.win_cpu import build_win_cpu_command
 from rexp.hub.plugins.schedulers.slurm import (
@@ -242,6 +246,139 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(procs), 1)
         self.assertEqual(procs[0]["user"], "verylongusername_researcher")
+
+    def test_nvidia_smi_na_preserves_none_and_pmon_parsers(self) -> None:
+        # P1 fix: [N/A] / [Not Supported] on util and memUsedMiB MUST preserve None (NOT coerce to 0)
+        na_line = "0, GPU-NA, NVIDIA RTX PRO 6000, [N/A], [Not Supported], 97887, [N/A], 600.0, [N/A], [N/A], [N/A], [N/A]"
+        parsed_na = parse_nvidia_smi_line(na_line)
+        self.assertIsNotNone(parsed_na)
+        assert parsed_na is not None
+        self.assertIsNone(parsed_na["util"])
+        self.assertIsNone(parsed_na["memUsedMiB"])
+        self.assertEqual(parsed_na["memTotalMiB"], 97887)
+
+        # 1. Real Linux 10-column pmon output with `#` headers, `-` sentinels, C/G/C+G, and idle GPU row
+        pmon_linux_10 = (
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+            "    0       18204      C     85     67      0      0      0      0  python3\n"
+            "    0       18299      C      -      -      -      -      -      -  jupyter\n"
+            "    1           -      -      -      -      -      -      -      -  -\n"
+            "    2       22001    C+G     14      9      0      0      0      0  blender\n"
+            "    2       22002      G      5      2      0      0      0      0  Xorg\n"
+        )
+        pm_map, pm_avail = parse_pmon_output(pmon_linux_10)
+        self.assertTrue(pm_avail)
+        self.assertEqual(pm_map[(0, 18204)]["smPct"], 85.0)
+        self.assertEqual(pm_map[(0, 18204)]["memPct"], 67.0)
+        self.assertEqual(pm_map[(0, 18204)]["type"], "C")
+        self.assertIsNone(pm_map[(0, 18299)]["smPct"])
+        self.assertIsNone(pm_map[(0, 18299)]["memPct"])
+        self.assertEqual(pm_map[(0, 18299)]["type"], "C")
+        self.assertEqual(pm_map[(2, 22001)]["type"], "C+G")
+        self.assertEqual(pm_map[(2, 22001)]["smPct"], 14.0)
+        self.assertEqual(pm_map[(2, 22002)]["type"], "G")
+
+        # 2. Older 8-column pmon output (no jpg/ofa) and Windows multi-word command names
+        pmon_win_8 = (
+            "# gpu        pid  type    sm   mem   enc   dec   command\r\n"
+            "# Idx          #   C/G     %     %     %     %   name\r\n"
+            "    0       4120     G     1     0     0     0   Twinkle Tray.exe\r\n"
+            "    0       9876   C+G    62    40     0     0   python.exe\r\n"
+        )
+        pm_win, pm_win_avail = parse_pmon_output(pmon_win_8)
+        self.assertTrue(pm_win_avail)
+        self.assertEqual(pm_win[(0, 4120)]["command"], "Twinkle Tray.exe")
+        self.assertEqual(pm_win[(0, 9876)]["smPct"], 62.0)
+        self.assertEqual(pm_win[(0, 9876)]["memPct"], 40.0)
+
+        # 3. Empty / unsupported / NVML error outputs degrade cleanly to ({}, False)
+        for bad_pmon in (
+            "",
+            "   \n",
+            "Failed to initialize NVML: Unknown Error\n",
+            "pmon is not supported on this device\n",
+        ):
+            bad_map, bad_avail = parse_pmon_output(bad_pmon)
+            self.assertEqual(bad_map, {})
+            self.assertFalse(bad_avail)
+
+        # Header-only / all-idle output still reports pmon_available=True
+        idle_only = (
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+            "    0           -      -      -      -      -      -      -      -  -\n"
+        )
+        idle_map, idle_avail = parse_pmon_output(idle_only)
+        self.assertEqual(idle_map, {})
+        self.assertTrue(idle_avail)
+
+        # 4. Combined Linux compute-apps + ps + pmon: attaches smPct/memPct AND keeps active pmon-only C procs
+        combined_linux = (
+            "GPU-0, 18204, /usr/bin/python3, 4096\n"
+            "GPU-0, 18299, /usr/bin/jupyter, 2048\n"
+            "---REXP-PS---:0\n"
+            "18204 alice\n"
+            "18299 carol\n"
+            "55001 bob\n"
+            f"{_PMON_MARKER}\n"
+            "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+            "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+            "    0       18204      C     85     67      0      0      0      0  python3\n"
+            "    0       18299      C      -      -      -      -      -      -  jupyter\n"
+            "    1       55001      C     42     18      0      0      0      0  cuda_worker\n"
+            "    1       55002      G     20     10      0      0      0      0  Xorg\n"
+        )
+        procs, rc, _, _, avail = parse_combined_compute_apps_and_pmon(
+            combined_linux,
+            uuid_to_index={"GPU-0": 0, "GPU-1": 1},
+            index_to_uuid={0: "GPU-0", 1: "GPU-1"},
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(avail)
+        by_pid = {p["pid"]: p for p in procs}
+        self.assertEqual(set(by_pid.keys()), {18204, 18299, 55001})  # Xorg (pure G) excluded!
+        self.assertEqual(by_pid[18204]["smPct"], 85.0)
+        self.assertEqual(by_pid[18204]["memPct"], 67.0)
+        self.assertEqual(by_pid[18204]["user"], "alice")
+        self.assertIsNone(by_pid[18299]["smPct"])
+        self.assertEqual(by_pid[18299]["user"], "carol")
+        self.assertEqual(by_pid[55001]["gpuUuid"], "GPU-1")
+        self.assertEqual(by_pid[55001]["smPct"], 42.0)
+        self.assertEqual(by_pid[55001]["memPct"], 18.0)
+        self.assertEqual(by_pid[55001]["user"], "bob")
+        self.assertTrue(by_pid[55001]["pmonOnly"])
+
+        # Backward-compatible 3-tuple wrapper also attaches pmon and keeps ps parsing clean
+        procs_legacy, rc_legacy, _ = parse_combined_compute_apps_with_rc(combined_linux)
+        self.assertEqual(rc_legacy, 0)
+        legacy_by_pid = {p["pid"]: p for p in procs_legacy}
+        self.assertEqual(legacy_by_pid[18204]["smPct"], 85.0)
+        self.assertEqual(legacy_by_pid[18204]["user"], "alice")
+
+        # 5. Combined Windows output with CRLF and trailing space on marker line
+        combined_win = (
+            "GPU-WIN-0, 9876, C:\\venv\\python.exe, [N/A]\r\n"
+            f"{_PMON_MARKER} \r\n"
+            f"{pmon_win_8}"
+        )
+        win_procs, win_rc, _, _, win_avail = parse_combined_compute_apps_and_pmon(
+            combined_win,
+            uuid_to_index={"GPU-WIN-0": 0},
+        )
+        self.assertIsNone(win_rc)
+        self.assertTrue(win_avail)
+        self.assertEqual(len(win_procs), 1)
+        self.assertEqual(win_procs[0]["smPct"], 62.0)
+        self.assertEqual(win_procs[0]["memPct"], 40.0)
+
+        # 6. Probe command builders for Linux & Windows
+        cmd_lin = build_compute_apps_probe_cmd(" -i 1,2", is_windows=False)
+        self.assertIn("nvidia-smi -i 1,2 pmon -c 1 -s u", cmd_lin)
+        self.assertIn(_PMON_MARKER, cmd_lin)
+        cmd_win = build_compute_apps_probe_cmd("", is_windows=True)
+        self.assertIn("nvidia-smi pmon -c 1 -s u", cmd_win)
+        self.assertIn(_PMON_MARKER, cmd_win)
 
     def test_health_probe_excluded_before_nvml_pcie_norm_v100_and_throttle_0xe8(self) -> None:
         self.assertEqual(normalize_pcie_bus_id("0000:86:00.0"), "00000000:86:00.0")
@@ -690,6 +827,9 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
                 return [{"id": "mock-cloud-1"}]
 
         class _FakeCloudCtx:
+            def get_plugin_config(self):
+                return {}
+
             def get_provider(self, pid):
                 if pid == "autodl":
                     return _BrokenUnconfiguredProv()

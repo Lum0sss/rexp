@@ -34,7 +34,7 @@ def enqueue(label, gpu_count, gpu_ids=None, seconds=7200):
                  'cpu_cores': 1, 'ram_gb': 2}
     if gpu_ids is not None:
         resources['gpu_ids'] = gpu_ids
-    description = f'{user} · {label} · {gpu_count}卡 · 累计{seconds}秒；测试优先级、暂停和断点恢复'
+    description = f'{user} / {label} / {gpu_count}卡 / 累计{seconds}秒；测试优先级、暂停和断点恢复'
     config = {'experiment': {'name': f'{user}-{label}', 'description': description,
               'research_topic': '实验室平台验收', 'study': '双用户 GPU 优先级与暂停恢复',
               'stage': 'smoke' if seconds == 15 else 'full', 'total_samples': seconds,

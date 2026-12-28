@@ -1,0 +1,3145 @@
+"""Automated Cloud-to-Slurm 26.11 provisioning, attachment, detachment, and auto-reconciliation.
+
+Implements the container Slurm 26.11 workflow verified on cloud GPU containers (no `/dev/net/tun`,
+no `systemd`, no `munged`):
+- `AuthType=auth/slurm` + `CredType=cred/slurm` (`/etc/slurm/slurm.key`, `0600 slurm:slurm`)
+- `/etc/slurm/cgroup.conf` with `CgroupPlugin=disabled`
+- `/etc/slurm/slurm.conf` with `ProctrackType=proctrack/linuxproc`, `TaskPlugin=task/none`,
+  `JobAcctGatherType=jobacct_gather/none`, `SlurmctldHost=<controllerHost>(127.0.0.1)`, and exact
+  topology parsed from `/usr/sbin/slurmd -C` (`RealMemory * 0.92`, floor 1024 MiB)
+- `/run/slurm` and `/var/spool/slurmd` owned by `root:root` (`0755`)
+- Fail-open hook stubs `/usr/local/lib/rexp/{prolog,epilog,task_prolog}.sh` (`exit 0`)
+- Unified execution accounts synced from `syncUsers` / Hub `user_node_bindings` (`uid >= 1000`)
+- Bidirectional SSH tunnel (`-L <controllerIp>:<localPort>:127.0.0.1:6818` +
+  `-R 127.0.0.1:6817:<controllerIp>:6817`) with optional direct TCP probe + `jumpHost` fallback
+- Clean full teardown on manual detach or background reconciliation (`shutdown`/`stopped`/`terminated`/`missing`)
+"""
+from __future__ import annotations
+
+import base64
+import codecs
+import copy
+from dataclasses import dataclass
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+import yaml
+
+from rexp.hub.kernel.contracts import (
+    parse_strict_bool,
+    parse_strict_int,
+    validate_slurm_ident,
+)
+from rexp.hub.kernel.ssh_runner import (
+    validate_ssh_host,
+    validate_ssh_jump_host,
+    validate_ssh_path,
+    validate_ssh_user,
+)
+from rexp.hub.store import AccountBindingError, validate_posix_username
+
+_LOG = logging.getLogger("rexp.hub.slurm_cloud")
+
+DEFAULT_CLOUD_PARTITION = "zone-cloud"
+DEFAULT_PORT_RANGE = (16818, 16899)
+DEFAULT_SLURMCTLD_PORT = 6817
+DEFAULT_SLURMD_PORT = 6818
+DEFAULT_RECONCILE_INTERVAL_S = 60.0
+DEFAULT_TUNNEL_READY_TIMEOUT_S = 8.0
+DEFAULT_AUTO_ATTACH_MAX_RETRIES = 5
+DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S = 60.0
+REAL_MEMORY_SCALE = 0.92
+REAL_MEMORY_FLOOR_MIB = 1024
+
+ALLOWED_CLOUD_PROVIDERS = frozenset({"autodl", "scnet", "mornai"})
+_ACTIVE_CLOUD_STATUSES = frozenset({"running", "starting", "booting", "creating", "pending", "restarting"})
+_ACTIVE_ATTACHMENT_STATUSES = ("attached", "attaching")
+_FORBIDDEN_BIN_CHARS = frozenset(";|&$`'\"<>()[]{}\n\r\t\x00")
+_FORBIDDEN_SSH_KEY_CHARS = frozenset("'\"#\n\r\t\x00")
+
+_NODE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
+_GPU_TYPE_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+_INSTANCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_CTRL_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SLURMD_KV_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*)=([^\s]+)")
+
+_GPU_TYPE_RULES: tuple[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]], ...] = (
+    (re.compile(r"rtx\s*pro\s*6000", re.IGNORECASE), "rtx_pro_6000"),
+    (re.compile(r"rtx\s*pro\s*(\d{4})", re.IGNORECASE), lambda m: f"rtx_pro_{m.group(1)}"),
+    (re.compile(r"rtx\s*5090\s*d\b", re.IGNORECASE), "rtx5090d"),
+    (re.compile(r"rtx\s*5090\b", re.IGNORECASE), "rtx5090"),
+    (re.compile(r"rtx\s*4090\s*d\b", re.IGNORECASE), "rtx4090d"),
+    (re.compile(r"rtx\s*4090\b", re.IGNORECASE), "rtx4090"),
+    (re.compile(r"rtx\s*4080\s*(?:super|s)\b", re.IGNORECASE), "rtx4080s"),
+    (re.compile(r"rtx\s*4080\b", re.IGNORECASE), "rtx4080"),
+    (re.compile(r"rtx\s*3090\s*ti\b", re.IGNORECASE), "rtx3090ti"),
+    (re.compile(r"rtx\s*3090\b", re.IGNORECASE), "rtx3090"),
+    (re.compile(r"rtx\s*3080\s*ti\b", re.IGNORECASE), "rtx3080ti"),
+    (re.compile(r"rtx\s*3080\b", re.IGNORECASE), "rtx3080"),
+    (re.compile(r"\brtx\s*a(\d{4})\b", re.IGNORECASE), lambda m: f"a{m.group(1)}"),
+    (re.compile(r"\b(?:bw[-_\s]?1000|bw[-_\s]?1)\b", re.IGNORECASE), "bw1000"),
+    (re.compile(r"\bgb200\b", re.IGNORECASE), "gb200"),
+    (re.compile(r"\bb200\b", re.IGNORECASE), "b200"),
+    (re.compile(r"\bb100\b", re.IGNORECASE), "b100"),
+    (re.compile(r"\bh200\b", re.IGNORECASE), "h200"),
+    (re.compile(r"\bh100\b", re.IGNORECASE), "h100"),
+    (re.compile(r"\bh800\b", re.IGNORECASE), "h800"),
+    (re.compile(r"\bh20\b", re.IGNORECASE), "h20"),
+    (re.compile(r"\ba100\b", re.IGNORECASE), "a100"),
+    (re.compile(r"\ba800\b", re.IGNORECASE), "a800"),
+    (re.compile(r"\ba6000\b", re.IGNORECASE), "a6000"),
+    (re.compile(r"\ba40\b", re.IGNORECASE), "a40"),
+    (re.compile(r"\ba30\b", re.IGNORECASE), "a30"),
+    (re.compile(r"\ba10\b", re.IGNORECASE), "a10"),
+    (re.compile(r"\bl40s\b", re.IGNORECASE), "l40s"),
+    (re.compile(r"\bl40\b", re.IGNORECASE), "l40"),
+    (re.compile(r"\bl20\b", re.IGNORECASE), "l20"),
+    (re.compile(r"\bl4\b", re.IGNORECASE), "l4"),
+    (re.compile(r"\bv100s\b", re.IGNORECASE), "v100s"),
+    (re.compile(r"\bv100\b", re.IGNORECASE), "v100"),
+    (re.compile(r"\bt4\b", re.IGNORECASE), "t4"),
+)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Result returned by `cmd_runner` (always executed with `shell=False`)."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+CmdRunner = Callable[..., CommandResult]
+TcpProber = Callable[[str, int, float], bool]
+PortProber = Callable[[str, int], bool]
+
+
+def default_cmd_runner(
+    argv: Sequence[str],
+    *,
+    input_text: str | None = None,
+    input_bytes: bytes | None = None,
+    timeout_s: float = 60.0,
+) -> CommandResult:
+    """Execute a subprocess command strictly with `shell=False`."""
+    if not argv or not all(isinstance(a, str) and a != "" for a in argv):
+        raise ValueError(f"Invalid command argv: {argv!r}")
+    if input_bytes is not None:
+        proc = subprocess.run(
+            list(argv),
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout_s,
+            shell=False,
+        )
+        return CommandResult(
+            returncode=int(proc.returncode),
+            stdout=proc.stdout.decode("utf-8", errors="replace"),
+            stderr=proc.stderr.decode("utf-8", errors="replace"),
+        )
+    proc_t = subprocess.run(
+        list(argv),
+        input=input_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout_s,
+        shell=False,
+    )
+    return CommandResult(
+        returncode=int(proc_t.returncode),
+        stdout=proc_t.stdout or "",
+        stderr=proc_t.stderr or "",
+    )
+
+
+def default_tcp_prober(host: str, port: int, timeout_s: float = 3.0) -> bool:
+    """Return True if a direct TCP connection to `(host, port)` succeeds within `timeout_s`."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=max(0.2, float(timeout_s))):
+            return True
+    except OSError:
+        return False
+
+
+def default_port_is_free(bind_ip: str, port: int) -> bool:
+    """Return True if `(bind_ip, port)` can be bound locally."""
+    addr = bind_ip or "127.0.0.1"
+    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((addr, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Strict validators & pure helpers
+# ---------------------------------------------------------------------------
+
+
+def validate_cloud_provider(provider: Any) -> str:
+    clean = str(provider or "").strip().lower()
+    if clean not in ALLOWED_CLOUD_PROVIDERS or not _PROVIDER_RE.fullmatch(clean):
+        raise ValueError(f"Unsupported cloud provider: {provider!r}")
+    return clean
+
+
+def validate_cloud_instance_id(instance_id: Any) -> str:
+    clean = str(instance_id or "").strip()
+    if not clean or ".." in clean or not _INSTANCE_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid cloud instance ID: {instance_id!r}")
+    return clean
+
+
+def validate_controller_host(value: Any) -> str:
+    clean = str(value or "").strip()
+    if not clean or not _CTRL_HOST_RE.fullmatch(clean):
+        raise ValueError(f"Invalid controllerHost: {value!r}")
+    return clean
+
+
+def validate_controller_ip(value: Any) -> str:
+    clean = str(value or "").strip()
+    if not clean:
+        raise ValueError("controllerIp is required")
+    try:
+        ipaddress.ip_address(clean)
+        return clean
+    except ValueError:
+        pass
+    return validate_ssh_host(clean, "controllerIp")
+
+
+def validate_slurm_gpu_type(gpu_type: Any) -> str:
+    clean = str(gpu_type or "").strip().lower()
+    if not clean or not _GPU_TYPE_RE.fullmatch(clean):
+        raise ValueError(f"Invalid Slurm gpu_type {gpu_type!r}; must match ^[a-z0-9_]{{1,32}}$")
+    return clean
+
+
+def validate_executable_bin(value: Any, label: str) -> str:
+    """Validate an executable binary name or path passed as `argv[0]` (`shell=False`)."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    clean = str(value).strip()
+    if not clean or clean.startswith("-"):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_BIN_CHARS for ch in clean):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    if any(ch.isspace() for ch in clean) and not Path(clean).is_file():
+        raise ValueError(f"Invalid {label} (whitespace disallowed unless existing executable file): {value!r}")
+    return clean
+
+
+def validate_ssh_identity_path(value: Any, label: str = "sshKey") -> str:
+    """Validate an SSH IdentityFile path safe for OpenSSH config (no whitespace, quotes, or comments)."""
+    clean = validate_ssh_path(value, label)
+    if any(ch.isspace() or ch in _FORBIDDEN_SSH_KEY_CHARS for ch in clean):
+        raise ValueError(f"Invalid SSH {label} (whitespace, quotes, or '#' not allowed): {value!r}")
+    return clean
+
+
+def _jump_host_short_aliases(jump_host: str) -> list[str]:
+    """Return short alias hops from `ProxyJump` (hops containing neither `@` nor `:`)."""
+    aliases: list[str] = []
+    for raw_hop in str(jump_host or "").split(","):
+        hop = raw_hop.strip()
+        if not hop or "@" in hop or ":" in hop:
+            continue
+        try:
+            ipaddress.ip_address(hop)
+            continue
+        except ValueError:
+            pass
+        if hop not in aliases:
+            aliases.append(hop)
+    return aliases
+
+
+def sanitize_cloud_node_name(
+    provider: str,
+    instance_id: str,
+    custom_name: str | None = None,
+) -> str:
+    """Validate an explicit cloud node name or derive a strict `^[a-z0-9][a-z0-9-]{1,47}$` name."""
+    if custom_name is not None and str(custom_name).strip() != "":
+        candidate = str(custom_name).strip()
+        if not _NODE_NAME_RE.fullmatch(candidate):
+            raise ValueError(
+                f"Invalid cloud node name {custom_name!r}; must match ^[a-z0-9][a-z0-9-]{{1,47}}$"
+            )
+        return candidate
+
+    clean_prov = str(provider or "").strip().lower()
+    if not clean_prov or not _PROVIDER_RE.fullmatch(clean_prov):
+        raise ValueError(f"Invalid cloud provider: {provider!r}")
+    clean_prov_slug = re.sub(r"[^a-z0-9]+", "-", clean_prov).strip("-")
+
+    raw_id = str(instance_id or "").strip()
+    if not raw_id:
+        raise ValueError("instance_id is required to derive a cloud node name")
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_id.lower()).strip("-")
+    if not slug:
+        raise ValueError(f"Cannot derive cloud node name from instance_id {instance_id!r}")
+    if slug.startswith(f"{clean_prov_slug}-"):
+        slug = slug[len(clean_prov_slug) + 1 :].strip("-")
+    if not slug:
+        slug = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:8]
+
+    base = f"cloud-{clean_prov_slug}-{slug}"
+    if len(base) > 48:
+        digest = hashlib.sha256(f"{clean_prov}:{raw_id}".encode("utf-8")).hexdigest()[:6]
+        prefix = base[: 48 - 7].rstrip("-")
+        base = f"{prefix}-{digest}"
+    base = base.rstrip("-")
+    if not _NODE_NAME_RE.fullmatch(base):
+        raise ValueError(f"Derived invalid cloud node name {base!r}")
+    return base
+
+
+def infer_slurm_gpu_type(gpu_name: str) -> str:
+    """Infer a strict Slurm GRES GPU type (`^[a-z0-9_]{1,32}$`) from a vendor GPU display name."""
+    raw = str(gpu_name or "").strip()
+    if not raw:
+        return "gpu"
+    for pattern, target in _GPU_TYPE_RULES:
+        match = pattern.search(raw)
+        if match is not None:
+            resolved = target(match) if callable(target) else target
+            return validate_slurm_gpu_type(resolved)
+
+    cleaned = re.sub(r"\b(?:nvidia|geforce|tesla|quadro|server|edition|blackwell|ada|gpu|dcu)\b", " ", raw, flags=re.IGNORECASE)
+    slug = re.sub(r"[^a-z0-9]+", "_", cleaned.lower()).strip("_")
+    if not slug:
+        slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    slug = (slug or "gpu")[:32].rstrip("_") or "gpu"
+    return validate_slurm_gpu_type(slug)
+
+
+def parse_slurmd_c_topology(output: str) -> dict[str, int]:
+    """Parse `/usr/sbin/slurmd -C` output into exact Slurm node topology fields.
+
+    Supports both `Sockets=` and `SocketsPerBoard=` (multiplied by `Boards=` when present),
+    and caps `real_memory` at 92% of reported `RealMemory` with a floor of 1024 MiB.
+    """
+    text = str(output or "")
+    kv: dict[str, str] = {}
+    for key, val in _SLURMD_KV_RE.findall(text):
+        kv[key] = val
+
+    def _req_pos_int(name: str) -> int:
+        raw = kv.get(name)
+        if raw is None or not raw.isdigit():
+            raise ValueError(f"slurmd -C output missing integer field {name!r}")
+        parsed = int(raw)
+        if parsed < 1:
+            raise ValueError(f"slurmd -C field {name!r} must be >= 1, got {parsed}")
+        return parsed
+
+    cpus = _req_pos_int("CPUs")
+    boards = 1
+    if "Boards" in kv:
+        boards = _req_pos_int("Boards")
+
+    if "Sockets" in kv:
+        sockets = _req_pos_int("Sockets")
+        sockets_per_board = max(1, sockets // boards) if boards > 1 else sockets
+    elif "SocketsPerBoard" in kv:
+        sockets_per_board = _req_pos_int("SocketsPerBoard")
+        sockets = boards * sockets_per_board
+    else:
+        raise ValueError("slurmd -C output missing both 'Sockets' and 'SocketsPerBoard'")
+
+    cores_per_socket = _req_pos_int("CoresPerSocket")
+    threads_per_core = _req_pos_int("ThreadsPerCore")
+    raw_real_memory = _req_pos_int("RealMemory")
+    scaled_memory = max(REAL_MEMORY_FLOOR_MIB, int(raw_real_memory * REAL_MEMORY_SCALE))
+
+    return {
+        "cpus": cpus,
+        "boards": boards,
+        "sockets": sockets,
+        "sockets_per_board": sockets_per_board,
+        "cores_per_socket": cores_per_socket,
+        "threads_per_core": threads_per_core,
+        "raw_real_memory": raw_real_memory,
+        "real_memory": scaled_memory,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure config rendering & managed file editing helpers
+# ---------------------------------------------------------------------------
+
+
+def render_container_cgroup_conf() -> str:
+    """Render container `/etc/slurm/cgroup.conf` with `CgroupPlugin=disabled`."""
+    return (
+        "# Managed by REXP CloudSlurmManager (container mode)\n"
+        "CgroupPlugin=disabled\n"
+    )
+
+
+def render_container_gres_conf(node_name: str, gpu_type: str, gpu_count: int) -> str:
+    """Render `gres.conf` line(s) for a Slurm node (NVIDIA `/dev/nvidia*` or DCU `/dev/kfd` / `AutoDetect=rsmi`)."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    count = parse_strict_int(gpu_count, "gpu_count", default=0)
+    if count < 0 or count > 64:
+        raise ValueError(f"gpu_count must be between 0 and 64, got {count}")
+    if count == 0:
+        return f"# No GPUs configured for {clean_node}\n"
+    clean_type = validate_slurm_gpu_type(gpu_type)
+    if clean_type == "bw1000":
+        if count == 1:
+            return f"NodeName={clean_node} Name=gpu Type={clean_type} File=/dev/kfd\n"
+        return f"NodeName={clean_node} AutoDetect=rsmi\n"
+    dev_file = "/dev/nvidia0" if count == 1 else f"/dev/nvidia[0-{count - 1}]"
+    return f"NodeName={clean_node} Name=gpu Type={clean_type} File={dev_file}\n"
+
+
+def _format_slurm_node_line(
+    *,
+    node_name: str,
+    node_addr: str,
+    port: int,
+    topology: Mapping[str, int],
+    gpu_type: str = "",
+    gpu_count: int = 0,
+    features: Sequence[str] = (),
+) -> str:
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    clean_addr = validate_controller_ip(node_addr)
+    port_int = parse_strict_int(port, "port")
+    if not (1 <= port_int <= 65535):
+        raise ValueError(f"Invalid Slurm port: {port_int}")
+
+    cpus = parse_strict_int(topology["cpus"], "cpus")
+    sockets = parse_strict_int(topology["sockets"], "sockets")
+    cores = parse_strict_int(topology["cores_per_socket"], "cores_per_socket")
+    threads = parse_strict_int(topology["threads_per_core"], "threads_per_core")
+    real_mem = parse_strict_int(topology["real_memory"], "real_memory")
+
+    parts = [
+        f"NodeName={clean_node}",
+        f"NodeAddr={clean_addr}",
+        f"Port={port_int}",
+        f"CPUs={cpus}",
+        f"Sockets={sockets}",
+        f"CoresPerSocket={cores}",
+        f"ThreadsPerCore={threads}",
+        f"RealMemory={real_mem}",
+    ]
+    gcount = parse_strict_int(gpu_count, "gpu_count", default=0)
+    if gcount < 0 or gcount > 64:
+        raise ValueError(f"gpu_count out of range: {gcount}")
+    if gcount > 0:
+        gtype = validate_slurm_gpu_type(gpu_type)
+        parts.append(f"Gres=gpu:{gtype}:{gcount}")
+    clean_feats: list[str] = []
+    for f in features:
+        ft = str(f or "").strip()
+        if ft:
+            clean_feats.append(validate_slurm_ident(ft, label="feature"))
+    if clean_feats:
+        parts.append(f"Features={','.join(dict.fromkeys(clean_feats))}")
+    parts.append("State=UNKNOWN")
+    return " ".join(parts)
+
+
+def render_container_slurm_conf(
+    *,
+    node_name: str,
+    controller_host: str,
+    topology: Mapping[str, int],
+    partition: str = DEFAULT_CLOUD_PARTITION,
+    gpu_type: str = "",
+    gpu_count: int = 0,
+    cluster_name: str = "rexp",
+    slurmctld_port: int = DEFAULT_SLURMCTLD_PORT,
+    slurmd_port: int = DEFAULT_SLURMD_PORT,
+    features: Sequence[str] = (),
+) -> str:
+    """Render container-side `/etc/slurm/slurm.conf` for Slurm 26.11 without systemd or munged."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    clean_ctrl = validate_controller_host(controller_host)
+    clean_part = validate_slurm_ident(partition, label="partition")
+    clean_cluster = validate_slurm_ident(cluster_name, label="cluster_name")
+    ctld_port = parse_strict_int(slurmctld_port, "slurmctld_port")
+    d_port = parse_strict_int(slurmd_port, "slurmd_port")
+    if not (1 <= ctld_port <= 65535) or not (1 <= d_port <= 65535):
+        raise ValueError("Slurm ports must be in 1..65535")
+
+    node_line = _format_slurm_node_line(
+        node_name=clean_node,
+        node_addr="127.0.0.1",
+        port=d_port,
+        topology=topology,
+        gpu_type=gpu_type,
+        gpu_count=gpu_count,
+        features=features,
+    )
+    lines = [
+        "# Managed by REXP CloudSlurmManager (container Slurm 26.11)",
+        f"ClusterName={clean_cluster}",
+        f"SlurmctldHost={clean_ctrl}(127.0.0.1)",
+        f"SlurmctldPort={ctld_port}",
+        f"SlurmdPort={d_port}",
+        "AuthType=auth/slurm",
+        "CredType=cred/slurm",
+        "SlurmUser=slurm",
+        "SlurmdUser=root",
+        "SlurmdPidFile=/run/slurm/slurmd.pid",
+        "SlurmdSpoolDir=/var/spool/slurmd",
+        "StateSaveLocation=/var/spool/slurmctld",
+        "SwitchType=switch/none",
+        "ProctrackType=proctrack/linuxproc",
+        "TaskPlugin=task/none",
+        "JobAcctGatherType=jobacct_gather/none",
+        "ReturnToService=2",
+        "SelectType=select/cons_tres",
+        "SelectTypeParameters=CR_Core_Memory",
+        "Prolog=/usr/local/lib/rexp/prolog.sh",
+        "Epilog=/usr/local/lib/rexp/epilog.sh",
+        "TaskProlog=/usr/local/lib/rexp/task_prolog.sh",
+    ]
+    if int(gpu_count or 0) > 0:
+        lines.append("GresTypes=gpu")
+    lines.extend(
+        [
+            "",
+            node_line,
+            f"PartitionName={clean_part} Nodes={clean_node} Default=NO MaxTime=INFINITE State=UP",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_ssh_config_block(
+    *,
+    node_name: str,
+    ssh_host: str,
+    ssh_port: int,
+    ssh_user: str = "root",
+    ssh_key: str = "",
+    jump_host: str = "",
+    include_user_ssh_config: bool = True,
+) -> str:
+    """Render an OpenSSH config `Host` stanza with strict input validation."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    clean_host = validate_ssh_host(ssh_host, "sshHost")
+    port_int = parse_strict_int(ssh_port, "sshPort")
+    if not (1 <= port_int <= 65535):
+        raise ValueError(f"SSH port out of range: {port_int}")
+    clean_user = validate_ssh_user(ssh_user or "root", "sshUser")
+
+    clean_jump = validate_ssh_jump_host(str(jump_host).strip(), "jumpHost") if (jump_host and str(jump_host).strip()) else ""
+    lines: list[str] = []
+    if clean_jump and include_user_ssh_config:
+        short_aliases = _jump_host_short_aliases(clean_jump)
+        if short_aliases:
+            lines.append(f"Host {' '.join(short_aliases)}")
+            lines.append("    Include ~/.ssh/config")
+
+    lines.extend(
+        [
+            f"Host {clean_node}",
+            f"    HostName {clean_host}",
+            f"    Port {port_int}",
+            f"    User {clean_user}",
+        ]
+    )
+    if ssh_key and str(ssh_key).strip():
+        clean_key = validate_ssh_identity_path(str(ssh_key).strip(), "sshKey")
+        lines.append(f'    IdentityFile "{clean_key}"')
+        lines.append("    IdentitiesOnly yes")
+    if clean_jump:
+        lines.append(f"    ProxyJump {clean_jump}")
+    lines.extend(
+        [
+            "    StrictHostKeyChecking accept-new",
+            "    ServerAliveInterval 15",
+            "    ServerAliveCountMax 3",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _normalize_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def upsert_managed_block(
+    content: str,
+    marker_id: str,
+    block_body: str,
+    *,
+    prefix: str = "REXP_CLOUD",
+) -> str:
+    """Insert or idempotently replace a `# BEGIN <prefix> <marker_id>` managed block (CRLF-tolerant)."""
+    clean_id = str(marker_id or "").strip()
+    if not clean_id or any(ch in clean_id for ch in ("\r", "\n")):
+        raise ValueError(f"Invalid managed block marker_id: {marker_id!r}")
+    norm_content = _normalize_lf(content)
+    norm_body = _normalize_lf(block_body).rstrip("\n")
+    begin_line = f"# BEGIN {prefix} {clean_id}"
+    end_line = f"# END {prefix} {clean_id}"
+    new_block = f"{begin_line}\n{norm_body}\n{end_line}\n"
+
+    pattern = re.compile(
+        rf"(?m)^{re.escape(begin_line)}\n(?:.*?\n)?^{re.escape(end_line)}\n?",
+        re.DOTALL,
+    )
+    if pattern.search(norm_content):
+        return pattern.sub(lambda _m: new_block, norm_content, count=1)
+
+    base = norm_content
+    if base and not base.endswith("\n"):
+        base += "\n"
+    if base and not base.endswith("\n\n"):
+        base += "\n"
+    return base + new_block
+
+
+def remove_managed_block(
+    content: str,
+    marker_id: str,
+    *,
+    prefix: str = "REXP_CLOUD",
+) -> str:
+    """Remove a `# BEGIN <prefix> <marker_id>` ... `# END <prefix> <marker_id>` block cleanly (CRLF-tolerant)."""
+    clean_id = str(marker_id or "").strip()
+    if not clean_id or any(ch in clean_id for ch in ("\r", "\n")):
+        raise ValueError(f"Invalid managed block marker_id: {marker_id!r}")
+    norm_content = _normalize_lf(content)
+    begin_line = f"# BEGIN {prefix} {clean_id}"
+    end_line = f"# END {prefix} {clean_id}"
+    pattern = re.compile(
+        rf"(?m)\n?^{re.escape(begin_line)}\n(?:.*?\n)?^{re.escape(end_line)}\n?",
+        re.DOTALL,
+    )
+    updated = pattern.sub("\n", norm_content)
+    updated = re.sub(r"\n{3,}", "\n\n", updated)
+    updated = updated.lstrip("\n")
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    return updated
+
+
+def _split_partition_nodes(raw_nodes: str) -> list[str]:
+    return [n.strip() for n in str(raw_nodes or "").split(",") if n.strip()]
+
+
+def _rewrite_partition_nodes(line: str, nodes: Sequence[str]) -> str:
+    nodes_csv = ",".join(nodes)
+    nodes_re = re.compile(r"\bNodes=[^\s]*")
+    if nodes_re.search(line):
+        if nodes_csv:
+            return nodes_re.sub(f"Nodes={nodes_csv}", line, count=1)
+        return re.sub(r"\s+\bNodes=[^\s]*", "", line, count=1)
+    if not nodes_csv:
+        return line
+    return re.sub(r"^(PartitionName=[^\s]+)", rf"\1 Nodes={nodes_csv}", line, count=1)
+
+
+def upsert_slurm_conf_node(
+    content: str,
+    *,
+    node_name: str,
+    controller_ip: str,
+    local_port: int,
+    topology: Mapping[str, int],
+    partition: str = DEFAULT_CLOUD_PARTITION,
+    gpu_type: str = "",
+    gpu_count: int = 0,
+    features: Sequence[str] = (),
+) -> str:
+    """Upsert Hub `slurm.conf` `NodeName=...` managed block and add node to `PartitionName=<partition>`."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    clean_part = validate_slurm_ident(partition, label="partition")
+    node_line = _format_slurm_node_line(
+        node_name=clean_node,
+        node_addr=controller_ip,
+        port=local_port,
+        topology=topology,
+        gpu_type=gpu_type,
+        gpu_count=gpu_count,
+        features=features,
+    )
+    updated = upsert_managed_block(content, clean_node, node_line, prefix="REXP_CLOUD")
+
+    part_re = re.compile(rf"(?m)^PartitionName={re.escape(clean_part)}(?:\s+.*)?$")
+    match = part_re.search(updated)
+    if match is not None:
+        old_line = match.group(0)
+        nodes_m = re.search(r"\bNodes=([^\s]*)", old_line)
+        existing_nodes = _split_partition_nodes(nodes_m.group(1)) if nodes_m else []
+        if clean_node not in existing_nodes:
+            existing_nodes.append(clean_node)
+        new_line = _rewrite_partition_nodes(old_line, existing_nodes)
+        updated = updated[: match.start()] + new_line + updated[match.end() :]
+    else:
+        part_line = f"PartitionName={clean_part} Nodes={clean_node} Default=NO MaxTime=INFINITE State=UP"
+        updated = upsert_managed_block(updated, clean_part, part_line, prefix="REXP_CLOUD_PARTITION")
+
+    return updated
+
+
+def remove_slurm_conf_node(
+    content: str,
+    *,
+    node_name: str,
+    partition: str | None = None,
+) -> str:
+    """Remove a cloud node from Hub `slurm.conf` and prune it from `PartitionName=...`."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    clean_part = validate_slurm_ident(partition, label="partition") if partition else None
+
+    updated = remove_managed_block(_normalize_lf(content), clean_node, prefix="REXP_CLOUD")
+    # Also remove any unmanaged bare `NodeName=<node_name> ...` line if present
+    bare_node_re = re.compile(rf"(?m)^NodeName={re.escape(clean_node)}(?:\s+.*)?\n?")
+    updated = bare_node_re.sub("", updated)
+
+    # First check managed partition blocks
+    managed_part_re = re.compile(
+        r"(?m)^# BEGIN REXP_CLOUD_PARTITION (?P<pname>[^\s]+)\n(?P<body>.*?)\n^# END REXP_CLOUD_PARTITION (?P=pname)\n?",
+        re.DOTALL,
+    )
+
+    def _update_managed_part(m: re.Match[str]) -> str:
+        pname = m.group("pname")
+        if clean_part and pname != clean_part:
+            return m.group(0)
+        body = m.group("body").strip()
+        nodes_m = re.search(r"\bNodes=([^\s]*)", body)
+        if not nodes_m:
+            return m.group(0)
+        existing = _split_partition_nodes(nodes_m.group(1))
+        if clean_node not in existing:
+            return m.group(0)
+        remaining = [n for n in existing if n != clean_node]
+        if not remaining:
+            return ""
+        new_body = _rewrite_partition_nodes(body, remaining)
+        return f"# BEGIN REXP_CLOUD_PARTITION {pname}\n{new_body}\n# END REXP_CLOUD_PARTITION {pname}\n"
+
+    updated = managed_part_re.sub(_update_managed_part, updated)
+
+    # Also update any unmanaged `PartitionName=...` line mentioning `clean_node`
+    part_line_re = re.compile(r"(?m)^PartitionName=(?P<pname>[^\s]+)(?P<rest>.*)$")
+
+    def _update_unmanaged_part(m: re.Match[str]) -> str:
+        pname = m.group("pname")
+        if clean_part and pname != clean_part:
+            return m.group(0)
+        line = m.group(0)
+        nodes_m = re.search(r"\bNodes=([^\s]*)", line)
+        if not nodes_m:
+            return line
+        existing = _split_partition_nodes(nodes_m.group(1))
+        if clean_node not in existing:
+            return line
+        remaining = [n for n in existing if n != clean_node]
+        return _rewrite_partition_nodes(line, remaining)
+
+    updated = part_line_re.sub(_update_unmanaged_part, updated)
+    updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    return updated
+
+
+def upsert_gres_conf_node(
+    content: str,
+    *,
+    node_name: str,
+    gpu_type: str,
+    gpu_count: int,
+) -> str:
+    """Upsert Hub `gres.conf` managed block for a cloud node (or remove when `gpu_count == 0`)."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    count = parse_strict_int(gpu_count, "gpu_count", default=0)
+    if count <= 0:
+        return remove_gres_conf_node(content, node_name=clean_node)
+    line = render_container_gres_conf(clean_node, gpu_type, count)
+    return upsert_managed_block(content, clean_node, line, prefix="REXP_CLOUD")
+
+
+def remove_gres_conf_node(content: str, *, node_name: str) -> str:
+    """Remove Hub `gres.conf` entries for a cloud node."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    updated = remove_managed_block(_normalize_lf(content), clean_node, prefix="REXP_CLOUD")
+    bare_re = re.compile(rf"(?m)^NodeName={re.escape(clean_node)}(?:\s+.*)?\n?")
+    updated = bare_re.sub("", updated)
+    updated = re.sub(r"\n{3,}", "\n\n", updated).lstrip("\n")
+    if updated and not updated.endswith("\n"):
+        updated += "\n"
+    return updated
+
+
+def build_ssh_tunnel_argv(
+    *,
+    ssh_bin: str = "ssh",
+    ssh_config_path: str | Path,
+    controller_ip: str,
+    local_port: int,
+    node_name: str,
+    slurmctld_port: int = DEFAULT_SLURMCTLD_PORT,
+    slurmd_port: int = DEFAULT_SLURMD_PORT,
+) -> list[str]:
+    """Build strict `shell=False` argv for the bidirectional Hub <-> cloud Slurm SSH tunnel."""
+    clean_bin = validate_executable_bin(ssh_bin or "ssh", "sshBin")
+    clean_cfg = validate_ssh_path(str(ssh_config_path), "sshConfigPath")
+    clean_ip = validate_controller_ip(controller_ip)
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    lport = parse_strict_int(local_port, "local_port")
+    cport = parse_strict_int(slurmctld_port, "slurmctld_port")
+    dport = parse_strict_int(slurmd_port, "slurmd_port")
+    if not (1 <= lport <= 65535 and 1 <= cport <= 65535 and 1 <= dport <= 65535):
+        raise ValueError("Tunnel ports must be in 1..65535")
+    bind_ip = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
+    return [
+        clean_bin,
+        "-F",
+        clean_cfg,
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        f"{bind_ip}:{lport}:127.0.0.1:{dport}",
+        "-R",
+        f"127.0.0.1:{cport}:{bind_ip}:{cport}",
+        clean_node,
+    ]
+
+
+def validate_sync_users(raw_users: Sequence[Any]) -> list[tuple[str, int | None]]:
+    """Validate execution accounts (`(posix_username, uid_or_None)` with explicit `uid >= 1000`).
+
+    Merges duplicate usernames preferring an explicit concrete `uid >= 1000` over `None`.
+    Entries with an explicit `uid < 1000` (or non-integer/bool uid) are rejected rather
+    than silently degraded to `None`.
+    """
+    out: list[tuple[str, int | None]] = []
+    idx_by_name: dict[str, int] = {}
+    for item in raw_users or ():
+        uname: Any = None
+        has_uid = False
+        uid_val: Any = None
+        if isinstance(item, Mapping):
+            uname = item.get("username") or item.get("server_username") or item.get("serverUsername")
+            if "uid" in item and item["uid"] is not None:
+                has_uid = True
+                uid_val = item["uid"]
+        elif isinstance(item, (tuple, list)) and len(item) >= 1:
+            uname = item[0]
+            if len(item) >= 2 and item[1] is not None:
+                has_uid = True
+                uid_val = item[1]
+        elif isinstance(item, str):
+            uname = item
+        else:
+            continue
+        try:
+            clean_name = validate_posix_username(uname, label="syncUser", forbid_system=True)
+        except AccountBindingError:
+            continue
+        clean_uid: int | None = None
+        if has_uid:
+            if isinstance(uid_val, bool):
+                continue
+            try:
+                parsed_uid = parse_strict_int(uid_val, "uid")
+            except ValueError:
+                continue
+            if parsed_uid < 1000:
+                continue
+            clean_uid = parsed_uid
+
+        existing_idx = idx_by_name.get(clean_name)
+        if existing_idx is None:
+            idx_by_name[clean_name] = len(out)
+            out.append((clean_name, clean_uid))
+        elif out[existing_idx][1] is None and clean_uid is not None:
+            out[existing_idx] = (clean_name, clean_uid)
+    return out
+
+
+def render_remote_bootstrap_script(
+    *,
+    container_cgroup_conf: str,
+    container_slurm_conf: str,
+    container_gres_conf: str,
+    node_name: str | None = None,
+    sync_users: Sequence[tuple[str, int | None]] = (),
+    slurm_key_b64: str | None = None,
+) -> str:
+    """Render deterministic POSIX shell script fed to `ssh ... sh -s` via stdin (zero argv injection)."""
+    if node_name is not None and str(node_name).strip() != "":
+        clean_node = sanitize_cloud_node_name("cloud", str(node_name), custom_name=str(node_name))
+    else:
+        m_node = re.search(r"(?m)^NodeName=([^\s]+)", str(container_slurm_conf or ""))
+        if m_node is None:
+            raise ValueError("node_name is required for render_remote_bootstrap_script")
+        clean_node = sanitize_cloud_node_name("cloud", m_node.group(1), custom_name=m_node.group(1))
+
+    cgroup_b64 = base64.b64encode(container_cgroup_conf.encode("utf-8")).decode("ascii")
+    slurm_b64 = base64.b64encode(container_slurm_conf.encode("utf-8")).decode("ascii")
+    gres_b64 = base64.b64encode(container_gres_conf.encode("utf-8")).decode("ascii")
+
+    lines = [
+        "set -eu",
+        "if ! id -u slurm >/dev/null 2>&1; then",
+        "    useradd -r -M -g slurm -s /usr/sbin/nologin slurm 2>/dev/null || useradd -r -M -s /usr/sbin/nologin slurm || true",
+        "fi",
+        "mkdir -p /etc/slurm /run/slurm /var/spool/slurmd /var/spool/slurmctld /usr/local/lib/rexp",
+        "chown root:root /run/slurm /var/spool/slurmd",
+        "chmod 0755 /run/slurm /var/spool/slurmd",
+        f"printf '%s' {shlex.quote(cgroup_b64)} | base64 -d > /etc/slurm/cgroup.conf",
+        f"printf '%s' {shlex.quote(slurm_b64)} | base64 -d > /etc/slurm/slurm.conf",
+        f"printf '%s' {shlex.quote(gres_b64)} | base64 -d > /etc/slurm/gres.conf",
+        "chmod 0644 /etc/slurm/cgroup.conf /etc/slurm/slurm.conf /etc/slurm/gres.conf",
+    ]
+    if slurm_key_b64:
+        lines.extend(
+            [
+                f"(umask 077; rm -f /etc/slurm/slurm.key && printf '%s' {shlex.quote(slurm_key_b64)} | base64 -d > /etc/slurm/slurm.key)",
+            ]
+        )
+    lines.extend(
+        [
+            "if [ -f /etc/slurm/slurm.key ]; then",
+            "    chown slurm:slurm /etc/slurm/slurm.key",
+            "    chmod 0600 /etc/slurm/slurm.key",
+            "fi",
+            "for hook in prolog epilog task_prolog; do",
+            "    printf '#!/bin/sh\\nexit 0\\n' > \"/usr/local/lib/rexp/${hook}.sh\"",
+            "    chmod 0755 \"/usr/local/lib/rexp/${hook}.sh\"",
+            "done",
+        ]
+    )
+
+    for uname, uid_val in validate_sync_users(sync_users):
+        q_user = shlex.quote(uname)
+        if uid_val is not None:
+            lines.extend(
+                [
+                    f"if ! id -u {q_user} >/dev/null 2>&1; then",
+                    f"    useradd -m -u {int(uid_val)} -s /bin/bash {q_user} || useradd -m -o -u {int(uid_val)} -s /bin/bash {q_user} || true",
+                    "fi",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    f"if ! id -u {q_user} >/dev/null 2>&1; then",
+                    f"    useradd -m -s /bin/bash {q_user} || true",
+                    "fi",
+                ]
+            )
+
+    q_node = shlex.quote(clean_node)
+    lines.extend(
+        [
+            "pkill -x slurmd >/dev/null 2>&1 || true",
+            "rm -f /run/slurm/slurmd.pid",
+            "sleep 0.2",
+            ": > /var/log/slurmd.log",
+            f"nohup /usr/sbin/slurmd -N {q_node} -f /etc/slurm/slurm.conf >/var/log/slurmd.log 2>&1 </dev/null &",
+            "SLURMD_BG_PID=$!",
+            "sleep 0.5",
+            'SLURMD_PID=""',
+            "if [ -s /run/slurm/slurmd.pid ]; then",
+            "    CAND_PID=$(cat /run/slurm/slurmd.pid 2>/dev/null || true)",
+            '    if [ -n "$CAND_PID" ] && kill -0 "$CAND_PID" 2>/dev/null; then',
+            '        SLURMD_PID="$CAND_PID"',
+            "    fi",
+            "fi",
+            'if [ -z "$SLURMD_PID" ]; then',
+            "    CAND_PID=$(pgrep -x slurmd 2>/dev/null | head -n 1 || true)",
+            '    if [ -n "$CAND_PID" ] && kill -0 "$CAND_PID" 2>/dev/null; then',
+            '        SLURMD_PID="$CAND_PID"',
+            '    elif kill -0 "$SLURMD_BG_PID" 2>/dev/null; then',
+            '        SLURMD_PID="$SLURMD_BG_PID"',
+            "    fi",
+            "fi",
+            'if [ -z "$SLURMD_PID" ]; then',
+            '    echo "slurmd failed to stay alive after launch:" >&2',
+            "    tail -n 50 /var/log/slurmd.log >&2 || true",
+            "    exit 1",
+            "fi",
+            'echo "$SLURMD_PID"',
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Tunnel supervisor handle
+# ---------------------------------------------------------------------------
+
+
+def _terminate_popen(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform != "win32":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if sys.platform != "win32":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _parse_non_negative_float(value: Any, label: str, *, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a number, got {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a number, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{label} must be a finite number >= 0, got {value!r}")
+    return parsed
+
+
+def _verify_linux_tunnel_pid(
+    pid: int,
+    expected_node_name: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Verify `/proc/<pid>/cmdline` matches an SSH tunnel process for `expected_node_name`."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    clean_node = str(expected_node_name or "").strip()
+    if not clean_node:
+        return False
+    cmdline_path = proc_root / str(pid) / "cmdline"
+    try:
+        raw = cmdline_path.read_bytes()
+    except OSError:
+        return False
+    tokens = [tok for tok in raw.decode("utf-8", errors="replace").split("\x00") if tok]
+    if not tokens:
+        return False
+    has_ssh = any("ssh" in Path(tok).name.lower() for tok in tokens[:2])
+    if not has_ssh:
+        return False
+    return clean_node in tokens
+
+
+class SshTunnelHandle:
+    """Persistent bidirectional SSH tunnel supervisor with stderr draining, readiness wait & race-free stop."""
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        *,
+        reconnect_delay_s: float = 3.0,
+        ready_host: str | None = None,
+        ready_port: int | None = None,
+        ready_timeout_s: float = DEFAULT_TUNNEL_READY_TIMEOUT_S,
+        ready_prober: TcpProber | None = None,
+        stderr_max_chars: int = 4096,
+    ) -> None:
+        self.argv = list(argv)
+        self._reconnect_delay_s = max(0.2, float(reconnect_delay_s))
+        self._ready_host = str(ready_host or "").strip() or None
+        self._ready_port = int(ready_port) if ready_port is not None else None
+        self._ready_timeout_s = max(0.05, float(ready_timeout_s))
+        self._ready_prober: TcpProber = ready_prober or default_tcp_prober
+        self._stderr_max_chars = max(256, int(stderr_max_chars))
+
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = ""
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._pid: int | None = None
+        self._started_event = threading.Event()
+        self._start_error: str | None = None
+        self._ready = False
+
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"rexp-cloud-tunnel-{self.argv[-1] if self.argv else 'ssh'}",
+            daemon=True,
+        )
+        self._thread.start()
+        self._started_event.wait(timeout=self._ready_timeout_s + 2.0)
+
+    @property
+    def pid(self) -> int | None:
+        with self._lock:
+            return self._pid
+
+    @property
+    def start_error(self) -> str | None:
+        with self._lock:
+            return self._start_error
+
+    @property
+    def stderr_tail(self) -> str:
+        with self._stderr_lock:
+            return self._stderr_buf
+
+    @property
+    def is_alive(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _spawn(self) -> subprocess.Popen[bytes]:
+        kw: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "shell": False,
+        }
+        if sys.platform == "win32":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            kw["start_new_session"] = True
+        return subprocess.Popen(self.argv, **kw)
+
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        read_fn = getattr(stream, "read1", stream.read)
+        try:
+            while True:
+                raw = read_fn(4096)
+                if not raw:
+                    tail_str = decoder.decode(b"", final=True)
+                    if tail_str:
+                        with self._stderr_lock:
+                            combined = self._stderr_buf + tail_str
+                            if len(combined) > self._stderr_max_chars:
+                                combined = combined[-self._stderr_max_chars :]
+                            self._stderr_buf = combined
+                    break
+                chunk = raw if isinstance(raw, str) else decoder.decode(raw, final=False)
+                if not chunk:
+                    continue
+                with self._stderr_lock:
+                    combined = self._stderr_buf + chunk
+                    if len(combined) > self._stderr_max_chars:
+                        combined = combined[-self._stderr_max_chars :]
+                    self._stderr_buf = combined
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _wait_initial_ready(
+        self,
+        proc: subprocess.Popen[bytes],
+        drainer: threading.Thread,
+    ) -> str | None:
+        """Wait for initial tunnel startup readiness; return error string or None if ready."""
+        if self._ready_host and self._ready_port is not None:
+            deadline = time.monotonic() + self._ready_timeout_s
+            while not self._stop_event.is_set():
+                rc = proc.poll()
+                if rc is not None:
+                    drainer.join(timeout=0.5)
+                    tail = self.stderr_tail.strip()
+                    return (
+                        f"SSH tunnel exited prematurely with code {rc}: {tail}"
+                        if tail
+                        else f"SSH tunnel exited prematurely with code {rc}"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                probe_timeout = min(0.5, max(0.05, remaining))
+                try:
+                    if self._ready_prober(self._ready_host, self._ready_port, probe_timeout):
+                        if proc.poll() is None:
+                            return None
+                except Exception:
+                    pass
+                if self._stop_event.wait(timeout=min(0.05, max(0.01, deadline - time.monotonic()))):
+                    return "SSH tunnel stopped during startup"
+            rc = proc.poll()
+            if rc is not None:
+                drainer.join(timeout=0.5)
+                tail = self.stderr_tail.strip()
+                return (
+                    f"SSH tunnel exited prematurely with code {rc}: {tail}"
+                    if tail
+                    else f"SSH tunnel exited prematurely with code {rc}"
+                )
+            tail = self.stderr_tail.strip()
+            base_msg = (
+                f"SSH tunnel local forward {self._ready_host}:{self._ready_port} "
+                f"did not become ready within {self._ready_timeout_s:.1f}s"
+            )
+            return f"{base_msg}: {tail}" if tail else base_msg
+
+        # No readiness port configured: brief settle check to catch immediate ssh startup failure
+        settle_deadline = time.monotonic() + min(0.15, self._ready_timeout_s)
+        while time.monotonic() < settle_deadline and not self._stop_event.is_set():
+            rc = proc.poll()
+            if rc is not None:
+                drainer.join(timeout=0.5)
+                tail = self.stderr_tail.strip()
+                return (
+                    f"SSH tunnel exited prematurely with code {rc}: {tail}"
+                    if tail
+                    else f"SSH tunnel exited prematurely with code {rc}"
+                )
+            self._stop_event.wait(timeout=0.02)
+        return None
+
+    def _run_loop(self) -> None:
+        first_launch = True
+        while not self._stop_event.is_set():
+            try:
+                proc = self._spawn()
+            except Exception as exc:
+                with self._lock:
+                    self._start_error = str(exc)
+                    self._pid = None
+                self._started_event.set()
+                return
+
+            drainer = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc,),
+                name=f"rexp-tunnel-stderr-{proc.pid}",
+                daemon=True,
+            )
+            drainer.start()
+
+            aborted = False
+            with self._lock:
+                if self._stop_event.is_set():
+                    aborted = True
+                else:
+                    self._proc = proc
+                    self._pid = proc.pid
+            if aborted:
+                _terminate_popen(proc)
+                drainer.join(timeout=1.0)
+                self._started_event.set()
+                return
+
+            if first_launch:
+                first_launch = False
+                err = self._wait_initial_ready(proc, drainer)
+                if err is not None:
+                    with self._lock:
+                        self._start_error = err
+                        if self._proc is proc:
+                            self._proc = None
+                            self._pid = None
+                    _terminate_popen(proc)
+                    drainer.join(timeout=1.0)
+                    self._started_event.set()
+                    return
+                with self._lock:
+                    self._ready = True
+                self._started_event.set()
+
+            try:
+                proc.wait()
+            except Exception:
+                pass
+            drainer.join(timeout=1.0)
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._pid = None
+            if self._stop_event.wait(timeout=self._reconnect_delay_s):
+                break
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_event.set()
+            proc = self._proc
+            self._proc = None
+            self._pid = None
+        if proc is not None:
+            _terminate_popen(proc)
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=3.0)
+
+
+TunnelStarter = Callable[[Sequence[str]], Any]
+
+
+# ---------------------------------------------------------------------------
+# Declarative rollback transaction
+# ---------------------------------------------------------------------------
+
+
+class _AttachTransaction:
+    """Declarative LIFO rollback transaction for multi-step Hub/cloud attach mutations."""
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+        self._undo_steps: list[tuple[str, Callable[[], None]]] = []
+        self._committed = False
+        self.slurm_reconfigure_needed = False
+
+    def register_undo(
+        self,
+        step_name: str,
+        fn: Callable[[], None],
+        *,
+        touches_slurm: bool = False,
+    ) -> None:
+        self._undo_steps.append((step_name, fn))
+        if touches_slurm:
+            self.slurm_reconfigure_needed = True
+
+    def commit(self) -> None:
+        self._committed = True
+        self._undo_steps.clear()
+
+    def rollback(self, *, on_slurm_reload: Callable[[], None] | None = None) -> list[str]:
+        if self._committed:
+            return []
+        errors: list[str] = []
+        for step_name, fn in reversed(self._undo_steps):
+            try:
+                fn()
+            except Exception as exc:
+                errors.append(f"{step_name}: {exc}")
+                _LOG.warning("Rollback step '%s' failed for %s: %s", step_name, self._label, exc)
+        self._undo_steps.clear()
+        if self.slurm_reconfigure_needed and on_slurm_reload is not None:
+            try:
+                on_slurm_reload()
+            except Exception as exc:
+                errors.append(f"reload_slurmctld: {exc}")
+                _LOG.warning("Best-effort slurmctld reload during rollback of %s failed: %s", self._label, exc)
+        return errors
+
+
+# ---------------------------------------------------------------------------
+# CloudSlurmManager
+# ---------------------------------------------------------------------------
+
+
+class CloudSlurmManager:
+    """Manages automated Cloud-to-Slurm 26.11 attachment, detachment, and reconciliation."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        db_path: str | Path = ":memory:",
+        partition: str = DEFAULT_CLOUD_PARTITION,
+        controller_host: str = "",
+        controller_ip: str = "",
+        slurmctld_port: int = DEFAULT_SLURMCTLD_PORT,
+        slurmd_port: int = DEFAULT_SLURMD_PORT,
+        port_range: tuple[int, int] = DEFAULT_PORT_RANGE,
+        ssh_config_path: str | Path = "",
+        ssh_key: str = "",
+        jump_host: str = "",
+        slurm_conf_path: str | Path = "/etc/slurm/slurm.conf",
+        gres_conf_path: str | Path = "/etc/slurm/gres.conf",
+        slurm_key_path: str | Path | None = "/etc/slurm/slurm.key",
+        deb_bundle_path: str | Path = "",
+        sync_users: Sequence[Any] = (),
+        auto_attach_providers: Sequence[str] = (),
+        reconcile_interval_s: float = DEFAULT_RECONCILE_INTERVAL_S,
+        tunnel_ready_timeout_s: float = DEFAULT_TUNNEL_READY_TIMEOUT_S,
+        auto_attach_max_retries: int = DEFAULT_AUTO_ATTACH_MAX_RETRIES,
+        auto_attach_backoff_base_s: float = DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S,
+        use_sudo: bool = True,
+        sudo_bin: str = "sudo",
+        scontrol_bin: str = "scontrol",
+        ssh_bin: str = "ssh",
+        scp_bin: str = "scp",
+        cluster_name: str = "rexp",
+        hub_config_path: str | Path = "",
+        hub_ctx: Any = None,
+        hub_store: Any = None,
+        registry: Any = None,
+        telemetry_store: Any = None,
+        plugin_host: Any = None,
+        cmd_runner: CmdRunner | None = None,
+        tcp_prober: TcpProber | None = None,
+        port_prober: PortProber | None = None,
+        tunnel_starter: TunnelStarter | None = None,
+        tunnel_ready_prober: TcpProber | None = None,
+        cloud_instances_fetcher: Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
+        proc_root: str | Path = "/proc",
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.db_path = str(db_path)
+        self.partition = validate_slurm_ident(partition or DEFAULT_CLOUD_PARTITION, label="partition")
+
+        raw_ctrl_host = str(controller_host or "").strip()
+        self.controller_host = validate_controller_host(raw_ctrl_host) if raw_ctrl_host else ""
+        raw_ctrl_ip = str(controller_ip or "").strip()
+        self.controller_ip = validate_controller_ip(raw_ctrl_ip) if raw_ctrl_ip else ""
+
+        self.slurmctld_port = parse_strict_int(slurmctld_port, "slurmctldPort", default=DEFAULT_SLURMCTLD_PORT)
+        self.slurmd_port = parse_strict_int(slurmd_port, "slurmdPort", default=DEFAULT_SLURMD_PORT)
+        if not (1 <= self.slurmctld_port <= 65535):
+            raise ValueError(f"slurmctldPort out of range (1..65535): {self.slurmctld_port}")
+        if not (1 <= self.slurmd_port <= 65535):
+            raise ValueError(f"slurmdPort out of range (1..65535): {self.slurmd_port}")
+
+        if not isinstance(port_range, (list, tuple)) or len(port_range) != 2:
+            raise ValueError(f"Invalid portRange: {port_range!r}")
+        p_start = parse_strict_int(port_range[0], "portRange[0]")
+        p_end = parse_strict_int(port_range[1], "portRange[1]")
+        if p_start < 1024 or p_end > 65535 or p_start > p_end:
+            raise ValueError(f"Invalid portRange: {port_range!r}")
+        self.port_range = (p_start, p_end)
+
+        self.ssh_config_path = (
+            Path(str(ssh_config_path)).expanduser()
+            if str(ssh_config_path or "").strip()
+            else Path.home() / ".ssh" / "config.hub"
+        )
+        raw_ssh_key = str(ssh_key or "").strip()
+        self.ssh_key = validate_ssh_identity_path(raw_ssh_key, "sshKey") if raw_ssh_key else ""
+        raw_jump_host = str(jump_host or "").strip()
+        self.jump_host = validate_ssh_jump_host(raw_jump_host, "jumpHost") if raw_jump_host else ""
+
+        self.slurm_conf_path = Path(str(slurm_conf_path)).expanduser()
+        self.gres_conf_path = Path(str(gres_conf_path)).expanduser()
+        raw_key_path = "" if slurm_key_path is None else str(slurm_key_path).strip()
+        self.slurm_key_path: Path | None = Path(raw_key_path).expanduser() if raw_key_path else None
+        self.deb_bundle_path = Path(str(deb_bundle_path)).expanduser() if str(deb_bundle_path or "").strip() else None
+        self.sync_users = validate_sync_users(sync_users)
+        self.auto_attach_providers: tuple[str, ...] = tuple(
+            sorted(
+                {
+                    str(p).strip().lower()
+                    for p in (auto_attach_providers or ())
+                    if str(p).strip().lower() in ALLOWED_CLOUD_PROVIDERS
+                }
+            )
+        )
+        self.reconcile_interval_s = _parse_non_negative_float(
+            reconcile_interval_s, "reconcileIntervalSeconds", default=DEFAULT_RECONCILE_INTERVAL_S
+        )
+        self.tunnel_ready_timeout_s = max(
+            0.05,
+            _parse_non_negative_float(
+                tunnel_ready_timeout_s, "tunnelReadyTimeoutSeconds", default=DEFAULT_TUNNEL_READY_TIMEOUT_S
+            ),
+        )
+        self.auto_attach_max_retries = max(
+            1,
+            parse_strict_int(
+                auto_attach_max_retries, "autoAttachMaxRetries", default=DEFAULT_AUTO_ATTACH_MAX_RETRIES
+            ),
+        )
+        self.auto_attach_backoff_base_s = _parse_non_negative_float(
+            auto_attach_backoff_base_s, "autoAttachBackoffBaseSeconds", default=DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S
+        )
+
+        self.use_sudo = bool(use_sudo)
+        self.sudo_bin = validate_executable_bin(sudo_bin, "sudoBin")
+        self.scontrol_bin = validate_executable_bin(scontrol_bin, "scontrolBin")
+        self.ssh_bin = validate_executable_bin(ssh_bin, "sshBin")
+        self.scp_bin = validate_executable_bin(scp_bin, "scpBin")
+        self.cluster_name = validate_slurm_ident(cluster_name, label="clusterName")
+        self.hub_config_path = Path(str(hub_config_path)).expanduser() if str(hub_config_path or "").strip() else None
+        self._proc_root = Path(str(proc_root))
+
+        self._ctx = hub_ctx
+        self._explicit_hub_store = hub_store
+        self._explicit_registry = registry
+        self._explicit_telemetry_store = telemetry_store
+        self._explicit_plugin_host = plugin_host
+
+        self._cmd_runner: CmdRunner = cmd_runner or default_cmd_runner
+        self._tcp_prober: TcpProber = tcp_prober or default_tcp_prober
+        self._port_prober: PortProber = port_prober or default_port_is_free
+        self._custom_tunnel_starter: TunnelStarter | None = tunnel_starter
+        self._explicit_tunnel_ready_prober: TcpProber | None = tunnel_ready_prober
+        self._tunnel_ready_prober: TcpProber = tunnel_ready_prober or default_tcp_prober
+        self._cloud_instances_fetcher = cloud_instances_fetcher
+
+        self._db_lock = threading.RLock()
+        self._op_lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
+        self._tunnels_lock = threading.Lock()
+        self._tunnels: dict[tuple[str, str], Any] = {}
+        self._auto_attach_failures: dict[tuple[str, str], dict[str, Any]] = {}
+        self._stop_event = threading.Event()
+        self._reconcile_thread: threading.Thread | None = None
+        self._stopping = False
+        self._closed = False
+
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    @classmethod
+    def from_config(
+        cls,
+        cfg: Mapping[str, Any] | None,
+        *,
+        db_path: str | Path = ":memory:",
+        hub_ctx: Any = None,
+        cloud_instances_fetcher: Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
+        cmd_runner: CmdRunner | None = None,
+        tcp_prober: TcpProber | None = None,
+        port_prober: PortProber | None = None,
+        tunnel_starter: TunnelStarter | None = None,
+        tunnel_ready_prober: TcpProber | None = None,
+    ) -> "CloudSlurmManager":
+        c = dict(cfg) if isinstance(cfg, Mapping) else {}
+        if "portRange" in c and c["portRange"] is not None:
+            raw_pr = c["portRange"]
+            if not isinstance(raw_pr, (list, tuple)) or len(raw_pr) != 2:
+                raise ValueError(f"Invalid portRange: {raw_pr!r}")
+            port_range = (
+                parse_strict_int(raw_pr[0], "portRange[0]"),
+                parse_strict_int(raw_pr[1], "portRange[1]"),
+            )
+        else:
+            port_range = DEFAULT_PORT_RANGE
+
+        slurmctld_port = parse_strict_int(
+            c.get("slurmctldPort"), "slurmctldPort", default=DEFAULT_SLURMCTLD_PORT
+        )
+        slurmd_port = parse_strict_int(
+            c.get("slurmdPort"), "slurmdPort", default=DEFAULT_SLURMD_PORT
+        )
+        enabled = parse_strict_bool(c.get("enabled"), "enabled", default=False)
+        use_sudo = parse_strict_bool(c.get("useSudo"), "useSudo", default=True)
+        slurm_key_path = c["slurmKeyPath"] if "slurmKeyPath" in c else "/etc/slurm/slurm.key"
+
+        return cls(
+            enabled=enabled,
+            db_path=str(c.get("sqlitePath") or c.get("dbPath") or db_path),
+            partition=str(c.get("partition") or DEFAULT_CLOUD_PARTITION),
+            controller_host=str(c.get("controllerHost") or ""),
+            controller_ip=str(c.get("controllerIp") or ""),
+            slurmctld_port=slurmctld_port,
+            slurmd_port=slurmd_port,
+            port_range=port_range,
+            ssh_config_path=str(c.get("sshConfigPath") or ""),
+            ssh_key=str(c.get("sshKey") or ""),
+            jump_host=str(c.get("jumpHost") or ""),
+            slurm_conf_path=str(c.get("slurmConfPath") or "/etc/slurm/slurm.conf"),
+            gres_conf_path=str(c.get("gresConfPath") or "/etc/slurm/gres.conf"),
+            slurm_key_path=slurm_key_path,
+            deb_bundle_path=str(c.get("debBundlePath") or ""),
+            sync_users=list(c.get("syncUsers") or ()),
+            auto_attach_providers=list(c.get("autoAttachProviders") or ()),
+            reconcile_interval_s=_parse_non_negative_float(
+                c.get("reconcileIntervalSeconds"),
+                "reconcileIntervalSeconds",
+                default=DEFAULT_RECONCILE_INTERVAL_S,
+            ),
+            tunnel_ready_timeout_s=_parse_non_negative_float(
+                c.get("tunnelReadyTimeoutSeconds"),
+                "tunnelReadyTimeoutSeconds",
+                default=DEFAULT_TUNNEL_READY_TIMEOUT_S,
+            ),
+            auto_attach_max_retries=parse_strict_int(
+                c.get("autoAttachMaxRetries"),
+                "autoAttachMaxRetries",
+                default=DEFAULT_AUTO_ATTACH_MAX_RETRIES,
+            ),
+            auto_attach_backoff_base_s=_parse_non_negative_float(
+                c.get("autoAttachBackoffBaseSeconds"),
+                "autoAttachBackoffBaseSeconds",
+                default=DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S,
+            ),
+            use_sudo=use_sudo,
+            sudo_bin=c["sudoBin"] if c.get("sudoBin") is not None else "sudo",
+            scontrol_bin=c["scontrolBin"] if c.get("scontrolBin") is not None else "scontrol",
+            ssh_bin=c["sshBin"] if c.get("sshBin") is not None else "ssh",
+            scp_bin=c["scpBin"] if c.get("scpBin") is not None else "scp",
+            cluster_name=c["clusterName"] if c.get("clusterName") is not None else "rexp",
+            hub_config_path=str(c.get("hubConfigPath") or ""),
+            hub_ctx=hub_ctx,
+            cloud_instances_fetcher=cloud_instances_fetcher,
+            cmd_runner=cmd_runner,
+            tcp_prober=tcp_prober,
+            port_prober=port_prober,
+            tunnel_starter=tunnel_starter,
+            tunnel_ready_prober=tunnel_ready_prober,
+        )
+
+    def _require_open_db_locked(self) -> None:
+        if self._closed:
+            raise RuntimeError("CloudSlurmManager is closed")
+
+    def _init_schema(self) -> None:
+        with self._db_lock:
+            self._require_open_db_locked()
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS cloud_slurm_attachments (
+                    provider TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    partition TEXT NOT NULL,
+                    local_port INTEGER NOT NULL,
+                    ssh_host TEXT NOT NULL,
+                    ssh_port INTEGER NOT NULL,
+                    jump_host TEXT NOT NULL DEFAULT '',
+                    gpu_type TEXT NOT NULL DEFAULT '',
+                    gpu_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    tunnel_pid INTEGER,
+                    attached_at_ms INTEGER,
+                    updated_at_ms INTEGER NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    ssh_user TEXT NOT NULL DEFAULT 'root',
+                    PRIMARY KEY (provider, instance_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_cloud_slurm_status
+                    ON cloud_slurm_attachments (status, updated_at_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_cloud_slurm_node_name
+                    ON cloud_slurm_attachments (node_name);
+                """
+            )
+            self._conn.commit()
+
+    def _get_hub_store(self) -> Any:
+        if self._explicit_hub_store is not None:
+            return self._explicit_hub_store
+        if self._ctx is not None and hasattr(self._ctx, "get_hub_store"):
+            try:
+                return self._ctx.get_hub_store()
+            except Exception:
+                return None
+        return None
+
+    def _get_registry(self) -> Any:
+        if self._explicit_registry is not None:
+            return self._explicit_registry
+        if self._ctx is not None:
+            return getattr(self._ctx, "registry", None)
+        return None
+
+    def _get_telemetry_store(self) -> Any:
+        if self._explicit_telemetry_store is not None:
+            return self._explicit_telemetry_store
+        if self._ctx is not None:
+            return getattr(self._ctx, "store", None)
+        return None
+
+    def _get_plugin_host(self) -> Any:
+        if self._explicit_plugin_host is not None:
+            return self._explicit_plugin_host
+        if self._ctx is not None:
+            return getattr(self._ctx, "host", None)
+        return None
+
+    @staticmethod
+    def _serialize_row(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "provider": str(r["provider"]),
+            "instanceId": str(r["instance_id"]),
+            "nodeName": str(r["node_name"]),
+            "partition": str(r["partition"]),
+            "localPort": int(r["local_port"]),
+            "sshHost": str(r["ssh_host"]),
+            "sshPort": int(r["ssh_port"]),
+            "sshUser": str(r.get("ssh_user") or "root"),
+            "jumpHost": str(r.get("jump_host") or ""),
+            "gpuType": str(r.get("gpu_type") or ""),
+            "gpuCount": int(r.get("gpu_count") or 0),
+            "status": str(r["status"]),
+            "tunnelPid": r.get("tunnel_pid"),
+            "attachedAtMs": r.get("attached_at_ms"),
+            "updatedAtMs": int(r["updated_at_ms"]),
+            "lastError": str(r.get("last_error") or ""),
+            "createdBy": str(r.get("created_by") or ""),
+        }
+
+    def list_attachments(self, *, include_detached: bool = False) -> list[dict[str, Any]]:
+        with self._db_lock:
+            if self._closed:
+                return []
+            if include_detached:
+                rows = self._conn.execute(
+                    "SELECT * FROM cloud_slurm_attachments ORDER BY updated_at_ms DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM cloud_slurm_attachments WHERE status != 'detached' ORDER BY updated_at_ms DESC"
+                ).fetchall()
+        return [self._serialize_row(r) for r in rows]
+
+    def get_attachment(self, provider: str, instance_id: str) -> dict[str, Any] | None:
+        clean_prov = validate_cloud_provider(provider)
+        clean_id = validate_cloud_instance_id(instance_id)
+        with self._db_lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM cloud_slurm_attachments WHERE provider=? AND instance_id=?",
+                (clean_prov, clean_id),
+            ).fetchone()
+        return self._serialize_row(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Safe, fail-closed, atomic Hub file & key I/O primitives
+    # ------------------------------------------------------------------
+
+    def _read_text_file_if_exists(self, path: Path, *, allow_sudo: bool = False) -> tuple[bool, str]:
+        """Read UTF-8 text file distinguishing missing (`(False, "")`) from `PermissionError` (fail-closed)."""
+        try:
+            return True, path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False, ""
+        except PermissionError as exc:
+            if allow_sudo and self.use_sudo:
+                res = self._cmd_runner([self.sudo_bin, "-n", "cat", str(path)], timeout_s=15.0)
+                if res.returncode == 0:
+                    return True, res.stdout
+                # Confirm whether path genuinely does not exist behind an unreadable parent directory
+                exists_res = self._cmd_runner([self.sudo_bin, "-n", "test", "-e", str(path)], timeout_s=10.0)
+                if exists_res.returncode == 1 and not exists_res.stderr.strip():
+                    return False, ""
+                raise RuntimeError(
+                    f"Failed to read {path} (PermissionError and sudo cat failed rc={res.returncode}): "
+                    f"{res.stderr.strip() or exc}"
+                ) from exc
+            raise RuntimeError(f"Permission denied reading {path}: {exc}") from exc
+
+    def _read_text_file(self, path: Path, *, allow_sudo: bool = False) -> str:
+        _exists, text = self._read_text_file_if_exists(path, allow_sudo=allow_sudo)
+        return text
+
+    def _write_text_file(
+        self,
+        path: Path,
+        content: str,
+        *,
+        mode: int = 0o644,
+        allow_sudo: bool = False,
+    ) -> None:
+        """Atomically write UTF-8 text via temp file + rename, or `sudo -n install` on `PermissionError`."""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    dir=str(path.parent),
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tf:
+                    tmp_path = tf.name
+                    try:
+                        os.chmod(tmp_path, mode)
+                    except OSError:
+                        pass
+                    tf.write(content)
+                    tf.flush()
+                    try:
+                        os.fsync(tf.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, path)
+                tmp_path = None
+                try:
+                    os.chmod(path, mode)
+                except OSError:
+                    pass
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            return
+        except PermissionError as exc:
+            if not (allow_sudo and self.use_sudo):
+                raise RuntimeError(f"Permission denied writing {path}: {exc}") from exc
+
+        # Privileged atomic install: stage in temp file, `sudo -n install -m <mode> -o root -g root`, remove temp
+        octal_mode = f"{int(mode) & 0o777:04o}"
+        staged_tmp: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix="rexp-cloud-",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                staged_tmp = tf.name
+                try:
+                    os.chmod(staged_tmp, 0o600)
+                except OSError:
+                    pass
+                tf.write(content)
+                tf.flush()
+                try:
+                    os.fsync(tf.fileno())
+                except OSError:
+                    pass
+            res = self._cmd_runner(
+                [self.sudo_bin, "-n", "install", "-m", octal_mode, "-o", "root", "-g", "root", staged_tmp, str(path)],
+                timeout_s=15.0,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to write {path} via sudo install (rc={res.returncode}): {res.stderr.strip()}"
+                )
+        finally:
+            if staged_tmp is not None:
+                try:
+                    os.unlink(staged_tmp)
+                except OSError:
+                    pass
+
+    def _read_slurm_key_b64(self) -> str | None:
+        """Read configured Hub `slurm.key` as base64 (fail-closed when `slurm_key_path` is set)."""
+        if self.slurm_key_path is None:
+            return None
+        try:
+            raw_bytes = self.slurm_key_path.read_bytes()
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"Configured slurm.key not found at {self.slurm_key_path}; refusing to bootstrap auth/slurm without key"
+            ) from exc
+        except PermissionError as exc:
+            if not self.use_sudo:
+                raise RuntimeError(
+                    f"Permission denied reading slurm.key at {self.slurm_key_path} (useSudo=False); "
+                    "refusing to bootstrap auth/slurm without key"
+                ) from exc
+            kres = self._cmd_runner(
+                [self.sudo_bin, "-n", "base64", "-w", "0", str(self.slurm_key_path)],
+                timeout_s=10.0,
+            )
+            if kres.returncode != 0 or not kres.stdout.strip():
+                raise RuntimeError(
+                    f"Failed to read slurm.key at {self.slurm_key_path} via sudo base64 "
+                    f"(rc={kres.returncode}): {kres.stderr.strip()}"
+                ) from exc
+            b64 = "".join(kres.stdout.split())
+            try:
+                decoded = base64.b64decode(b64, validate=True)
+            except Exception as dec_exc:
+                raise RuntimeError(
+                    f"Invalid base64 output reading slurm.key at {self.slurm_key_path}"
+                ) from dec_exc
+            if not decoded:
+                raise RuntimeError(f"Configured slurm.key at {self.slurm_key_path} is empty")
+            return b64
+        if not raw_bytes:
+            raise RuntimeError(f"Configured slurm.key at {self.slurm_key_path} is empty")
+        return base64.b64encode(raw_bytes).decode("ascii")
+
+    def _allocate_free_port(
+        self,
+        preferred_port: int | None = None,
+        *,
+        exclude_key: tuple[str, str] | None = None,
+    ) -> int:
+        with self._db_lock:
+            self._require_open_db_locked()
+            if exclude_key is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT local_port FROM cloud_slurm_attachments
+                    WHERE status IN ('attached', 'attaching')
+                      AND NOT (provider=? AND instance_id=?)
+                    """,
+                    (exclude_key[0], exclude_key[1]),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT local_port FROM cloud_slurm_attachments WHERE status IN ('attached', 'attaching')"
+                ).fetchall()
+        used_ports = {int(r["local_port"]) for r in rows}
+        start_p, end_p = self.port_range
+        if (
+            preferred_port is not None
+            and start_p <= preferred_port <= end_p
+            and preferred_port not in used_ports
+            and self._port_prober(self.controller_ip or "127.0.0.1", preferred_port)
+        ):
+            return preferred_port
+        for port in range(start_p, end_p + 1):
+            if port in used_ports:
+                continue
+            if self._port_prober(self.controller_ip or "127.0.0.1", port):
+                return port
+        raise RuntimeError(f"No free tunnel port available in range {start_p}..{end_p}")
+
+    def _collect_execution_users(self) -> list[tuple[str, int | None]]:
+        combined: list[Any] = list(self.sync_users)
+        hub_store = self._get_hub_store()
+        if hub_store is not None and hasattr(hub_store, "list_user_node_bindings"):
+            try:
+                wildcard_rows = hub_store.list_user_node_bindings(node_id="*") or []
+                all_rows = hub_store.list_user_node_bindings() or []
+            except Exception as exc:
+                _LOG.warning("Failed to list user_node_bindings for cloud user sync: %s", exc)
+                wildcard_rows = []
+                all_rows = []
+            for row in wildcard_rows:
+                combined.append(
+                    {"username": row.get("server_username") or row.get("username"), "uid": row.get("uid")}
+                )
+            for row in all_rows:
+                uid_v = row.get("uid")
+                if isinstance(uid_v, int) and not isinstance(uid_v, bool) and uid_v >= 1000:
+                    combined.append(
+                        {"username": row.get("server_username") or row.get("username"), "uid": uid_v}
+                    )
+        return validate_sync_users(combined)
+
+    def _sync_wildcard_bindings_for_node(self, node_name: str) -> list[str]:
+        hub_store = self._get_hub_store()
+        if hub_store is None or not hasattr(hub_store, "list_user_node_bindings"):
+            return []
+        copied_users: list[str] = []
+        try:
+            wildcard_rows = hub_store.list_user_node_bindings(node_id="*") or []
+        except Exception as exc:
+            _LOG.warning("Failed to read wildcard user_node_bindings: %s", exc)
+            return []
+        for row in wildcard_rows:
+            try:
+                hub_store.upsert_user_node_binding(
+                    row["username"],
+                    node_name,
+                    row["server_username"],
+                    uid=row.get("uid"),
+                    auth_provider=row.get("auth_provider") or "forward-auth",
+                    linked_legacy_user=row.get("linked_legacy_user"),
+                )
+                copied_users.append(str(row["username"]))
+            except Exception as exc:
+                _LOG.warning("Skipping wildcard binding copy for %s -> %s: %s", row.get("username"), node_name, exc)
+        return copied_users
+
+    def _cleanup_bindings_for_node(
+        self,
+        node_name: str,
+        *,
+        usernames: Sequence[str] | None = None,
+    ) -> int:
+        hub_store = self._get_hub_store()
+        if hub_store is None or not hasattr(hub_store, "list_user_node_bindings"):
+            return 0
+        removed = 0
+        if usernames is not None:
+            targets = list(dict.fromkeys(str(u) for u in usernames if u))
+        else:
+            try:
+                rows = hub_store.list_user_node_bindings(node_id=node_name) or []
+            except Exception as exc:
+                _LOG.warning("Failed to list bindings for node %s: %s", node_name, exc)
+                return 0
+            targets = [str(row["username"]) for row in rows if row.get("username")]
+        for uname in targets:
+            try:
+                if hub_store.delete_user_node_binding(uname, node_name):
+                    removed += 1
+            except Exception as exc:
+                _LOG.warning("Failed to delete binding for %s on %s: %s", uname, node_name, exc)
+        return removed
+
+    def _update_hub_config_file(
+        self,
+        *,
+        upsert_host: dict[str, Any] | None = None,
+        remove_host_id: str | None = None,
+    ) -> None:
+        if self.hub_config_path is None:
+            return
+        is_yaml = self.hub_config_path.suffix.lower() in (".yaml", ".yml")
+        try:
+            exists, raw = self._read_text_file_if_exists(self.hub_config_path)
+            if exists and raw.strip():
+                loaded = yaml.safe_load(raw) if is_yaml else json.loads(raw)
+                if not isinstance(loaded, dict):
+                    return
+                data = loaded
+            else:
+                data = {}
+        except Exception as exc:
+            _LOG.warning("Failed to read hubConfigPath %s: %s", self.hub_config_path, exc)
+            return
+
+        plugins_sec = data.setdefault("plugins", {})
+        if not isinstance(plugins_sec, dict):
+            return
+
+        if upsert_host is not None or remove_host_id is not None:
+            providers_sec = plugins_sec.setdefault("providers", {})
+            static_sec = providers_sec.setdefault("static-ssh", {})
+            hosts = list(static_sec.get("hosts") or [])
+            target_id = upsert_host["id"] if upsert_host is not None else remove_host_id
+            hosts = [h for h in hosts if not (isinstance(h, Mapping) and h.get("id") == target_id)]
+            if upsert_host is not None:
+                hosts.append(copy.deepcopy(upsert_host))
+            static_sec["hosts"] = hosts
+
+        rendered = (
+            yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+            if is_yaml
+            else json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        )
+        self._write_text_file(self.hub_config_path, rendered, mode=0o600)
+
+    def _upsert_static_ssh_host(self, host_entry: dict[str, Any]) -> None:
+        registry = self._get_registry()
+        if registry is not None:
+            cfg = registry.get_plugin_config("providers", "static-ssh") or {}
+            existing_hosts = list(cfg.get("hosts") or [])
+            hosts = [
+                h for h in existing_hosts
+                if not (isinstance(h, Mapping) and h.get("id") == host_entry["id"])
+            ]
+            hosts.append(copy.deepcopy(host_entry))
+            registry.set_plugin_config("providers", "static-ssh", {"hosts": hosts}, persist=False)
+        self._update_hub_config_file(upsert_host=host_entry)
+        host = self._get_plugin_host()
+        if host is not None and "static-ssh" in host.providers and host.providers["static-ssh"].get("enabled"):
+            try:
+                host.reload_provider("static-ssh")
+            except Exception as exc:
+                _LOG.warning("Failed to reload static-ssh provider after cloud attach: %s", exc)
+
+    def _remove_static_ssh_host(self, node_name: str) -> None:
+        registry = self._get_registry()
+        if registry is not None:
+            cfg = registry.get_plugin_config("providers", "static-ssh") or {}
+            existing_hosts = list(cfg.get("hosts") or [])
+            hosts = [
+                h for h in existing_hosts
+                if not (isinstance(h, Mapping) and h.get("id") == node_name)
+            ]
+            registry.set_plugin_config("providers", "static-ssh", {"hosts": hosts}, persist=False)
+        self._update_hub_config_file(remove_host_id=node_name)
+        host = self._get_plugin_host()
+        if host is not None:
+            if "static-ssh" in host.providers and host.providers["static-ssh"].get("enabled"):
+                try:
+                    host.reload_provider("static-ssh")
+                except Exception as exc:
+                    _LOG.warning("Failed to reload static-ssh provider after cloud detach: %s", exc)
+            try:
+                host.remove_node_and_detach(node_name)
+            except Exception:
+                pass
+        else:
+            store = self._get_telemetry_store()
+            if store is not None and hasattr(store, "remove_node"):
+                try:
+                    store.remove_node(node_name)
+                except Exception:
+                    pass
+
+    def _remove_ssh_config_entry(self, node_name: str) -> None:
+        exists, ssh_text = self._read_text_file_if_exists(self.ssh_config_path)
+        if not exists:
+            return
+        updated_ssh = remove_managed_block(ssh_text, node_name, prefix="REXP_CLOUD")
+        self._write_text_file(self.ssh_config_path, updated_ssh, mode=0o600)
+
+    def _remove_slurm_conf_entry(self, node_name: str, partition: str | None = None) -> bool:
+        exists, slurm_text = self._read_text_file_if_exists(self.slurm_conf_path, allow_sudo=True)
+        if not exists:
+            return False
+        updated_slurm = remove_slurm_conf_node(slurm_text, node_name=node_name, partition=partition)
+        self._write_text_file(self.slurm_conf_path, updated_slurm, mode=0o644, allow_sudo=True)
+        return True
+
+    def _remove_gres_conf_entry(self, node_name: str) -> bool:
+        exists, gres_text = self._read_text_file_if_exists(self.gres_conf_path, allow_sudo=True)
+        if not exists:
+            return False
+        updated_gres = remove_gres_conf_node(gres_text, node_name=node_name)
+        self._write_text_file(self.gres_conf_path, updated_gres, mode=0o644, allow_sudo=True)
+        return True
+
+    def _teardown_hub_node_artifacts(
+        self,
+        node_name: str,
+        partition: str | None = None,
+    ) -> tuple[int, bool]:
+        """Remove all Hub-side artifacts for `node_name`; returns `(bindings_removed, slurm_touched)`."""
+        slurm_touched = self._remove_slurm_conf_entry(node_name, partition)
+        gres_touched = self._remove_gres_conf_entry(node_name)
+        self._remove_ssh_config_entry(node_name)
+        self._remove_static_ssh_host(node_name)
+        bindings_removed = self._cleanup_bindings_for_node(node_name)
+        return bindings_removed, (slurm_touched or gres_touched)
+
+    def _reload_slurmctld(self) -> None:
+        argv = [self.scontrol_bin, "reconfigure"]
+        if self.use_sudo:
+            argv = [self.sudo_bin, "-n", *argv]
+        res = self._cmd_runner(argv, timeout_s=20.0)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"scontrol reconfigure failed (rc={res.returncode}): {res.stderr.strip() or res.stdout.strip()}"
+            )
+        host = self._get_plugin_host()
+        if host is not None and "slurm-nodes" in host.providers and host.providers["slurm-nodes"].get("enabled"):
+            try:
+                host.reload_provider("slurm-nodes")
+            except Exception as exc:
+                _LOG.warning("Failed to refresh slurm-nodes provider: %s", exc)
+
+    def _ssh_base_argv(self, node_name: str) -> list[str]:
+        return [
+            self.ssh_bin,
+            "-F",
+            str(self.ssh_config_path),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            node_name,
+        ]
+
+    def _ensure_remote_slurmd(self, node_name: str) -> None:
+        check = self._cmd_runner(
+            [*self._ssh_base_argv(node_name), "test -x /usr/sbin/slurmd && echo INSTALLED || echo MISSING"],
+            timeout_s=30.0,
+        )
+        if check.returncode != 0:
+            raise RuntimeError(
+                f"SSH connectivity check failed for {node_name}: {check.stderr.strip() or check.stdout.strip()}"
+            )
+        if "INSTALLED" in check.stdout:
+            return
+        if self.deb_bundle_path is None or not self.deb_bundle_path.exists():
+            raise RuntimeError(
+                f"/usr/sbin/slurmd is missing on {node_name} and debBundlePath is not configured or missing"
+            )
+        mk = self._cmd_runner([*self._ssh_base_argv(node_name), "mkdir -p /tmp/rexp-slurm-debs"], timeout_s=30.0)
+        if mk.returncode != 0:
+            raise RuntimeError(f"Failed to create remote deb staging dir on {node_name}: {mk.stderr.strip()}")
+        scp_opts = [
+            self.scp_bin,
+            "-F",
+            str(self.ssh_config_path),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+        ]
+        if self.deb_bundle_path.is_dir():
+            deb_files = sorted(str(p) for p in self.deb_bundle_path.glob("*.deb"))
+            if not deb_files:
+                raise RuntimeError(f"No .deb packages found in debBundlePath: {self.deb_bundle_path}")
+            scp_argv = [*scp_opts, *deb_files, f"{node_name}:/tmp/rexp-slurm-debs/"]
+            install_cmd = (
+                "(dpkg -i /tmp/rexp-slurm-debs/*.deb || "
+                "(DEBIAN_FRONTEND=noninteractive apt-get update && "
+                "DEBIAN_FRONTEND=noninteractive apt-get install -f -y)); "
+                'rc=$?; rm -rf /tmp/rexp-slurm-debs; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+            )
+        else:
+            scp_argv = [*scp_opts, str(self.deb_bundle_path), f"{node_name}:/tmp/rexp-slurm-debs/bundle"]
+            install_cmd = (
+                "(cd /tmp/rexp-slurm-debs && "
+                "(tar -xf bundle 2>/dev/null || mv bundle bundle.deb) && "
+                "(dpkg -i *.deb || "
+                "(DEBIAN_FRONTEND=noninteractive apt-get update && "
+                "DEBIAN_FRONTEND=noninteractive apt-get install -f -y))); "
+                'rc=$?; rm -rf /tmp/rexp-slurm-debs; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+            )
+        scp_res = self._cmd_runner(scp_argv, timeout_s=180.0)
+        if scp_res.returncode != 0:
+            raise RuntimeError(f"Failed to upload Slurm deb bundle to {node_name}: {scp_res.stderr.strip()}")
+        inst_res = self._cmd_runner([*self._ssh_base_argv(node_name), install_cmd], timeout_s=300.0)
+        if inst_res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to install Slurm debs on {node_name}: {inst_res.stderr.strip() or inst_res.stdout.strip()}"
+            )
+
+    def _start_tunnel(
+        self,
+        tunnel_argv: Sequence[str],
+        *,
+        ready_host: str,
+        ready_port: int,
+    ) -> Any:
+        if self._custom_tunnel_starter is None:
+            handle = SshTunnelHandle(
+                tunnel_argv,
+                ready_host=ready_host,
+                ready_port=ready_port,
+                ready_timeout_s=self.tunnel_ready_timeout_s,
+                ready_prober=self._tunnel_ready_prober,
+            )
+            if handle.start_error:
+                raise RuntimeError(f"Failed to start SSH tunnel: {handle.start_error}")
+            return handle
+
+        handle = self._custom_tunnel_starter(tunnel_argv)
+        if getattr(handle, "start_error", None):
+            try:
+                handle.stop()
+            except Exception:
+                pass
+            raise RuntimeError(f"Failed to start SSH tunnel: {handle.start_error}")
+
+        if self._explicit_tunnel_ready_prober is not None:
+            deadline = time.monotonic() + self.tunnel_ready_timeout_s
+            ready = False
+            while time.monotonic() < deadline and not self._stop_event.is_set():
+                if getattr(handle, "start_error", None):
+                    break
+                if hasattr(handle, "is_alive") and not handle.is_alive:
+                    break
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    if self._explicit_tunnel_ready_prober(ready_host, ready_port, min(0.5, remaining)):
+                        ready = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+            if not ready:
+                err_detail = getattr(handle, "start_error", None) or getattr(handle, "stderr_tail", "")
+                try:
+                    handle.stop()
+                except Exception:
+                    pass
+                msg = f"SSH tunnel {ready_host}:{ready_port} did not become ready within {self.tunnel_ready_timeout_s:.1f}s"
+                if err_detail:
+                    msg = f"{msg}: {err_detail}"
+                raise RuntimeError(msg)
+        return handle
+
+    def _stop_tunnel_for(
+        self,
+        key: tuple[str, str],
+        persisted_pid: int | None = None,
+        *,
+        expected_node_name: str = "",
+    ) -> bool:
+        with self._tunnels_lock:
+            handle = self._tunnels.pop(key, None)
+        if handle is not None:
+            try:
+                handle.stop()
+            except Exception as exc:
+                _LOG.warning("Error stopping tunnel handle for %s: %s", key, exc)
+            return True
+        if persisted_pid is not None and isinstance(persisted_pid, int) and not isinstance(persisted_pid, bool) and persisted_pid > 1:
+            can_verify_proc = sys.platform.startswith("linux") or self._proc_root != Path("/proc")
+            if not can_verify_proc:
+                _LOG.info(
+                    "Skipping SIGTERM for unverified persisted tunnel PID %s (%s) on non-Linux platform",
+                    persisted_pid,
+                    expected_node_name or key,
+                )
+                return False
+            if not _verify_linux_tunnel_pid(persisted_pid, expected_node_name, proc_root=self._proc_root):
+                _LOG.warning(
+                    "Refusing to kill persisted PID %s for %s: /proc/%s/cmdline does not match ssh + %r",
+                    persisted_pid,
+                    key,
+                    persisted_pid,
+                    expected_node_name,
+                )
+                return False
+            try:
+                os.kill(persisted_pid, signal.SIGTERM)
+                return True
+            except OSError:
+                return False
+        return False
+
+    def _save_attachment_row(
+        self,
+        *,
+        provider: str,
+        instance_id: str,
+        node_name: str,
+        partition: str,
+        local_port: int,
+        ssh_host: str,
+        ssh_port: int,
+        ssh_user: str,
+        jump_host: str,
+        gpu_type: str,
+        gpu_count: int,
+        status: str,
+        tunnel_pid: int | None,
+        attached_at_ms: int | None,
+        last_error: str,
+        created_by: str,
+    ) -> dict[str, Any]:
+        now = _now_ms()
+        with self._db_lock:
+            self._require_open_db_locked()
+            self._conn.execute(
+                """
+                INSERT INTO cloud_slurm_attachments (
+                    provider, instance_id, node_name, partition, local_port,
+                    ssh_host, ssh_port, jump_host, gpu_type, gpu_count,
+                    status, tunnel_pid, attached_at_ms, updated_at_ms,
+                    last_error, created_by, ssh_user
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, instance_id) DO UPDATE SET
+                    node_name=excluded.node_name,
+                    partition=excluded.partition,
+                    local_port=excluded.local_port,
+                    ssh_host=excluded.ssh_host,
+                    ssh_port=excluded.ssh_port,
+                    jump_host=excluded.jump_host,
+                    gpu_type=excluded.gpu_type,
+                    gpu_count=excluded.gpu_count,
+                    status=excluded.status,
+                    tunnel_pid=excluded.tunnel_pid,
+                    attached_at_ms=COALESCE(excluded.attached_at_ms, cloud_slurm_attachments.attached_at_ms),
+                    updated_at_ms=excluded.updated_at_ms,
+                    last_error=excluded.last_error,
+                    created_by=excluded.created_by,
+                    ssh_user=excluded.ssh_user
+                """,
+                (
+                    provider,
+                    instance_id,
+                    node_name,
+                    partition,
+                    int(local_port),
+                    ssh_host,
+                    int(ssh_port),
+                    jump_host,
+                    gpu_type,
+                    int(gpu_count),
+                    status,
+                    tunnel_pid,
+                    attached_at_ms,
+                    now,
+                    last_error,
+                    created_by,
+                    ssh_user,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM cloud_slurm_attachments WHERE provider=? AND instance_id=?",
+                (provider, instance_id),
+            ).fetchone()
+        return self._serialize_row(row)
+
+    def _should_include_user_ssh_config(self) -> bool:
+        try:
+            default_cfg = (Path.home() / ".ssh" / "config").resolve()
+            return self.ssh_config_path.resolve() != default_cfg
+        except OSError:
+            return True
+
+    def attach(
+        self,
+        *,
+        provider: str,
+        instance_id: str,
+        ssh_host: str,
+        ssh_port: int = 22,
+        ssh_user: str = "root",
+        node_name: str | None = None,
+        partition: str | None = None,
+        gpu_name: str = "",
+        gpu_type: str | None = None,
+        gpu_count: int = 0,
+        jump_host: str | None = None,
+        ssh_key: str | None = None,
+        region: str = "",
+        created_by: str = "admin",
+        force_jump_host: bool = False,
+    ) -> dict[str, Any]:
+        """Provision container Slurm 26.11, start bidirectional tunnel, and register node in Hub."""
+        clean_provider = validate_cloud_provider(provider)
+        clean_inst_id = validate_cloud_instance_id(instance_id)
+        clean_node = sanitize_cloud_node_name(clean_provider, clean_inst_id, custom_name=node_name)
+        clean_part = validate_slurm_ident(partition or self.partition, label="partition")
+        clean_ssh_host = validate_ssh_host(ssh_host, "sshHost")
+        clean_ssh_port = parse_strict_int(ssh_port, "sshPort", default=22)
+        if not (1 <= clean_ssh_port <= 65535):
+            raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
+        clean_ssh_user = validate_ssh_user(ssh_user or "root", "sshUser")
+        clean_gpu_count = parse_strict_int(gpu_count, "gpuCount", default=0)
+        if clean_gpu_count < 0 or clean_gpu_count > 64:
+            raise ValueError(f"gpuCount must be between 0 and 64, got {clean_gpu_count}")
+        if gpu_type is not None and str(gpu_type).strip() != "":
+            clean_gpu_type = validate_slurm_gpu_type(gpu_type)
+        elif clean_gpu_count > 0:
+            clean_gpu_type = infer_slurm_gpu_type(gpu_name)
+        else:
+            clean_gpu_type = ""
+
+        clean_ctrl_host = validate_controller_host(self.controller_host)
+        clean_ctrl_ip = validate_controller_ip(self.controller_ip)
+
+        raw_key = str(ssh_key if ssh_key is not None else self.ssh_key or "").strip()
+        clean_ssh_key = validate_ssh_identity_path(raw_key, "sshKey") if raw_key else ""
+
+        raw_jump = str(jump_host if jump_host is not None else self.jump_host or "").strip()
+        candidate_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
+        if candidate_jump:
+            if force_jump_host:
+                effective_jump = candidate_jump
+            else:
+                effective_jump = "" if self._tcp_prober(clean_ssh_host, clean_ssh_port, 3.0) else candidate_jump
+        else:
+            effective_jump = ""
+
+        with self._op_lock:
+            if self._stopping or self._closed:
+                raise RuntimeError("CloudSlurmManager is stopping or closed")
+            key = (clean_provider, clean_inst_id)
+            with self._db_lock:
+                self._require_open_db_locked()
+                conflict = self._conn.execute(
+                    """
+                    SELECT provider, instance_id FROM cloud_slurm_attachments
+                    WHERE node_name=? AND status IN ('attached', 'attaching')
+                      AND NOT (provider=? AND instance_id=?)
+                    """,
+                    (clean_node, clean_provider, clean_inst_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise ValueError(
+                        f"Node name {clean_node!r} is already attached to {conflict['provider']}/{conflict['instance_id']}"
+                    )
+                existing_row = self._conn.execute(
+                    "SELECT * FROM cloud_slurm_attachments WHERE provider=? AND instance_id=?",
+                    (clean_provider, clean_inst_id),
+                ).fetchone()
+
+            tx = _AttachTransaction(f"{clean_provider}/{clean_inst_id}:{clean_node}")
+            preferred_port: int | None = None
+            if existing_row is not None and existing_row["status"] in _ACTIVE_ATTACHMENT_STATUSES:
+                old_node = str(existing_row["node_name"])
+                old_part = str(existing_row["partition"])
+                self._stop_tunnel_for(key, existing_row["tunnel_pid"], expected_node_name=old_node)
+                preferred_port = int(existing_row["local_port"])
+                if old_node != clean_node:
+                    _removed, slurm_touched = self._teardown_hub_node_artifacts(old_node, old_part)
+                    if slurm_touched:
+                        tx.slurm_reconfigure_needed = True
+                elif old_part != clean_part:
+                    if self._remove_slurm_conf_entry(old_node, old_part):
+                        tx.slurm_reconfigure_needed = True
+
+            local_port = self._allocate_free_port(preferred_port=preferred_port, exclude_key=key)
+            self._save_attachment_row(
+                provider=clean_provider,
+                instance_id=clean_inst_id,
+                node_name=clean_node,
+                partition=clean_part,
+                local_port=local_port,
+                ssh_host=clean_ssh_host,
+                ssh_port=clean_ssh_port,
+                ssh_user=clean_ssh_user,
+                jump_host=effective_jump,
+                gpu_type=clean_gpu_type,
+                gpu_count=clean_gpu_count,
+                status="attaching",
+                tunnel_pid=None,
+                attached_at_ms=None,
+                last_error="",
+                created_by=str(created_by or "admin"),
+            )
+
+            try:
+                # 0. Read Hub slurm.key fail-closed BEFORE mutating Hub or remote state
+                slurm_key_b64 = self._read_slurm_key_b64()
+
+                # 1. Write Hub SSH config block
+                ssh_block = render_ssh_config_block(
+                    node_name=clean_node,
+                    ssh_host=clean_ssh_host,
+                    ssh_port=clean_ssh_port,
+                    ssh_user=clean_ssh_user,
+                    ssh_key=clean_ssh_key,
+                    jump_host=effective_jump,
+                    include_user_ssh_config=self._should_include_user_ssh_config(),
+                )
+                ssh_cfg_text = self._read_text_file(self.ssh_config_path)
+                updated_ssh_cfg = upsert_managed_block(ssh_cfg_text, clean_node, ssh_block, prefix="REXP_CLOUD")
+                self._write_text_file(self.ssh_config_path, updated_ssh_cfg, mode=0o600)
+                tx.register_undo("ssh_config", lambda: self._remove_ssh_config_entry(clean_node))
+
+                # 2. Ensure slurmd binary is installed and inspect exact container topology
+                self._ensure_remote_slurmd(clean_node)
+                topo_res = self._cmd_runner(
+                    [*self._ssh_base_argv(clean_node), "/usr/sbin/slurmd -C"],
+                    timeout_s=20.0,
+                )
+                if topo_res.returncode != 0:
+                    raise RuntimeError(
+                        f"/usr/sbin/slurmd -C failed on {clean_node}: {topo_res.stderr.strip() or topo_res.stdout.strip()}"
+                    )
+                topology = parse_slurmd_c_topology(topo_res.stdout)
+
+                # 3. Render container Slurm 26.11 configs & bootstrap remote slurmd -N <clean_node>
+                features = [clean_part, "cloud", clean_provider]
+                if clean_gpu_type:
+                    features.append(clean_gpu_type)
+
+                container_cgroup_conf = render_container_cgroup_conf()
+                container_slurm_conf = render_container_slurm_conf(
+                    node_name=clean_node,
+                    controller_host=clean_ctrl_host,
+                    topology=topology,
+                    partition=clean_part,
+                    gpu_type=clean_gpu_type,
+                    gpu_count=clean_gpu_count,
+                    cluster_name=self.cluster_name,
+                    slurmctld_port=self.slurmctld_port,
+                    slurmd_port=self.slurmd_port,
+                    features=features,
+                )
+                container_gres_conf = render_container_gres_conf(clean_node, clean_gpu_type, clean_gpu_count)
+                exec_users = self._collect_execution_users()
+                bootstrap_script = render_remote_bootstrap_script(
+                    node_name=clean_node,
+                    container_cgroup_conf=container_cgroup_conf,
+                    container_slurm_conf=container_slurm_conf,
+                    container_gres_conf=container_gres_conf,
+                    sync_users=exec_users,
+                    slurm_key_b64=slurm_key_b64,
+                )
+                boot_res = self._cmd_runner(
+                    [*self._ssh_base_argv(clean_node), "sh", "-s"],
+                    input_text=bootstrap_script,
+                    timeout_s=90.0,
+                )
+                if boot_res.returncode != 0:
+                    raise RuntimeError(
+                        f"Remote Slurm bootstrap failed on {clean_node}: {boot_res.stderr.strip() or boot_res.stdout.strip()}"
+                    )
+
+                # 4. Start bidirectional SSH tunnel supervisor and verify readiness before touching slurm.conf
+                tunnel_argv = build_ssh_tunnel_argv(
+                    ssh_bin=self.ssh_bin,
+                    ssh_config_path=self.ssh_config_path,
+                    controller_ip=clean_ctrl_ip,
+                    local_port=local_port,
+                    node_name=clean_node,
+                    slurmctld_port=self.slurmctld_port,
+                    slurmd_port=self.slurmd_port,
+                )
+                started_tunnel = self._start_tunnel(
+                    tunnel_argv,
+                    ready_host=clean_ctrl_ip,
+                    ready_port=local_port,
+                )
+                with self._tunnels_lock:
+                    self._tunnels[key] = started_tunnel
+                tx.register_undo(
+                    "ssh_tunnel",
+                    lambda: self._stop_tunnel_for(key, expected_node_name=clean_node),
+                )
+                tunnel_pid = getattr(started_tunnel, "pid", None)
+
+                # 5. Register node in Hub slurm.conf (fail-closed read + atomic write)
+                slurm_text = self._read_text_file(self.slurm_conf_path, allow_sudo=True)
+                updated_slurm = upsert_slurm_conf_node(
+                    slurm_text,
+                    node_name=clean_node,
+                    controller_ip=clean_ctrl_ip,
+                    local_port=local_port,
+                    topology=topology,
+                    partition=clean_part,
+                    gpu_type=clean_gpu_type,
+                    gpu_count=clean_gpu_count,
+                    features=features,
+                )
+                self._write_text_file(self.slurm_conf_path, updated_slurm, mode=0o644, allow_sudo=True)
+                tx.register_undo(
+                    "slurm_conf",
+                    lambda: self._remove_slurm_conf_entry(clean_node, clean_part),
+                    touches_slurm=True,
+                )
+
+                # 6. Register node in Hub gres.conf (fail-closed read + atomic write)
+                gres_text = self._read_text_file(self.gres_conf_path, allow_sudo=True)
+                updated_gres = upsert_gres_conf_node(
+                    gres_text,
+                    node_name=clean_node,
+                    gpu_type=clean_gpu_type,
+                    gpu_count=clean_gpu_count,
+                )
+                self._write_text_file(self.gres_conf_path, updated_gres, mode=0o644, allow_sudo=True)
+                tx.register_undo(
+                    "gres_conf",
+                    lambda: self._remove_gres_conf_entry(clean_node),
+                    touches_slurm=True,
+                )
+
+                # 7. Sync wildcard user_node_bindings -> concrete cloud node
+                copied_users = self._sync_wildcard_bindings_for_node(clean_node)
+                if copied_users:
+                    tx.register_undo(
+                        "user_node_bindings",
+                        lambda u=list(copied_users): self._cleanup_bindings_for_node(clean_node, usernames=u),
+                    )
+
+                # 8. Register static-ssh host for live GPU/CPU telemetry on Dashboard
+                static_host_entry: dict[str, Any] = {
+                    "id": clean_node,
+                    "name": clean_node,
+                    "group": f"Cloud / {clean_provider.upper()}",
+                    "region": str(region or clean_provider),
+                    "zone": clean_part,
+                    "alias": clean_node,
+                    "configFile": str(self.ssh_config_path),
+                    "os": "linux",
+                    "accelerator": "dcu" if clean_gpu_type == "bw1000" else ("nvidia" if clean_gpu_count > 0 else "none"),
+                    "noGpu": clean_gpu_count <= 0,
+                    "slurmNode": clean_node,
+                    "features": list(dict.fromkeys(features)),
+                    "tags": ["cloud", clean_provider, "slurm-attached"],
+                    "note": f"Cloud Slurm ({clean_provider}/{clean_inst_id})",
+                    "enabled": True,
+                }
+                self._upsert_static_ssh_host(static_host_entry)
+                tx.register_undo("static_ssh_host", lambda: self._remove_static_ssh_host(clean_node))
+
+                # 9. Reload slurmctld & slurm-nodes overlay
+                self._reload_slurmctld()
+
+                now = _now_ms()
+                record = self._save_attachment_row(
+                    provider=clean_provider,
+                    instance_id=clean_inst_id,
+                    node_name=clean_node,
+                    partition=clean_part,
+                    local_port=local_port,
+                    ssh_host=clean_ssh_host,
+                    ssh_port=clean_ssh_port,
+                    ssh_user=clean_ssh_user,
+                    jump_host=effective_jump,
+                    gpu_type=clean_gpu_type,
+                    gpu_count=clean_gpu_count,
+                    status="attached",
+                    tunnel_pid=tunnel_pid,
+                    attached_at_ms=now,
+                    last_error="",
+                    created_by=str(created_by or "admin"),
+                )
+                tx.commit()
+                self._auto_attach_failures.pop(key, None)
+                return {
+                    "ok": True,
+                    "attachment": record,
+                    "topology": topology,
+                    "bindingsCopied": len(copied_users),
+                    "tunnelArgv": tunnel_argv,
+                }
+            except Exception as exc:
+                tx.rollback(on_slurm_reload=self._reload_slurmctld)
+                try:
+                    self._save_attachment_row(
+                        provider=clean_provider,
+                        instance_id=clean_inst_id,
+                        node_name=clean_node,
+                        partition=clean_part,
+                        local_port=local_port,
+                        ssh_host=clean_ssh_host,
+                        ssh_port=clean_ssh_port,
+                        ssh_user=clean_ssh_user,
+                        jump_host=effective_jump,
+                        gpu_type=clean_gpu_type,
+                        gpu_count=clean_gpu_count,
+                        status="error",
+                        tunnel_pid=None,
+                        attached_at_ms=None,
+                        last_error=str(exc),
+                        created_by=str(created_by or "admin"),
+                    )
+                except Exception:
+                    pass
+                raise
+
+    def detach(
+        self,
+        provider: str,
+        instance_id: str,
+        *,
+        reason: str = "manual",
+        ignore_missing: bool = False,
+    ) -> dict[str, Any]:
+        """Stop tunnel, remove all Hub Slurm/GRES/SSH/dashboard/binding state, and reload slurmctld."""
+        clean_provider = validate_cloud_provider(provider)
+        clean_inst_id = validate_cloud_instance_id(instance_id)
+        key = (clean_provider, clean_inst_id)
+
+        with self._op_lock:
+            if self._closed:
+                raise RuntimeError("CloudSlurmManager is closed")
+            with self._db_lock:
+                self._require_open_db_locked()
+                row = self._conn.execute(
+                    "SELECT * FROM cloud_slurm_attachments WHERE provider=? AND instance_id=?",
+                    (clean_provider, clean_inst_id),
+                ).fetchone()
+            if row is None:
+                if ignore_missing:
+                    return {
+                        "ok": True,
+                        "provider": clean_provider,
+                        "instanceId": clean_inst_id,
+                        "alreadyDetached": True,
+                    }
+                raise KeyError(f"Cloud Slurm attachment not found: {clean_provider}/{clean_inst_id}")
+
+            node_name = str(row["node_name"])
+            partition = str(row["partition"])
+            persisted_pid = row["tunnel_pid"]
+
+            # 1. Stop tunnel (verifying persisted PID identity on Linux before SIGTERM)
+            self._stop_tunnel_for(key, persisted_pid, expected_node_name=node_name)
+
+            # 2-5. Remove all Hub Slurm/GRES/SSH/static-ssh/binding artifacts atomically
+            bindings_removed, _slurm_touched = self._teardown_hub_node_artifacts(node_name, partition)
+
+            # 6. Reload slurmctld so zero NOT_RESPONDING ghost cards remain
+            reloaded_slurm = True
+            reload_error = ""
+            try:
+                self._reload_slurmctld()
+            except Exception as exc:
+                reloaded_slurm = False
+                reload_error = str(exc)
+                _LOG.warning("scontrol reconfigure failed during cloud detach of %s: %s", node_name, exc)
+
+            # 7. Mark detached in SQLite
+            record = self._save_attachment_row(
+                provider=clean_provider,
+                instance_id=clean_inst_id,
+                node_name=node_name,
+                partition=partition,
+                local_port=int(row["local_port"]),
+                ssh_host=str(row["ssh_host"]),
+                ssh_port=int(row["ssh_port"]),
+                ssh_user=str(row["ssh_user"] or "root"),
+                jump_host=str(row["jump_host"] or ""),
+                gpu_type=str(row["gpu_type"] or ""),
+                gpu_count=int(row["gpu_count"] or 0),
+                status="detached",
+                tunnel_pid=None,
+                attached_at_ms=row["attached_at_ms"],
+                last_error=reload_error,
+                created_by=str(row["created_by"] or ""),
+            )
+            self._auto_attach_failures.pop(key, None)
+            return {
+                "ok": True,
+                "provider": clean_provider,
+                "instanceId": clean_inst_id,
+                "nodeName": node_name,
+                "reason": reason,
+                "attachment": record,
+                "cleaned": {
+                    "bindingsRemoved": bindings_removed,
+                    "slurmReloaded": reloaded_slurm,
+                },
+            }
+
+    def recover_tunnels(self) -> list[dict[str, Any]]:
+        """Respawn SSH tunnels for persisted `status='attached'` rows after Hub restart."""
+        if not self.enabled or self._stopping or self._closed:
+            return []
+        if not self.controller_ip:
+            return []
+        recovered: list[dict[str, Any]] = []
+        with self._op_lock:
+            if self._stopping or self._closed:
+                return []
+            with self._db_lock:
+                if self._closed:
+                    return []
+                rows = self._conn.execute(
+                    "SELECT * FROM cloud_slurm_attachments WHERE status='attached' ORDER BY updated_at_ms DESC"
+                ).fetchall()
+            for row in rows:
+                if self._stopping or self._closed:
+                    break
+                pid_str = str(row["provider"])
+                iid_str = str(row["instance_id"])
+                node_name = str(row["node_name"])
+                local_port = int(row["local_port"])
+                key = (pid_str, iid_str)
+                with self._tunnels_lock:
+                    existing_handle = self._tunnels.get(key)
+                if existing_handle is not None:
+                    alive = getattr(existing_handle, "is_alive", True) and not getattr(existing_handle, "start_error", None)
+                    if alive:
+                        continue
+                # Stop any stale persisted tunnel matching this node before respawning
+                if row["tunnel_pid"] is not None:
+                    self._stop_tunnel_for(key, row["tunnel_pid"], expected_node_name=node_name)
+                try:
+                    tunnel_argv = build_ssh_tunnel_argv(
+                        ssh_bin=self.ssh_bin,
+                        ssh_config_path=self.ssh_config_path,
+                        controller_ip=self.controller_ip,
+                        local_port=local_port,
+                        node_name=node_name,
+                        slurmctld_port=self.slurmctld_port,
+                        slurmd_port=self.slurmd_port,
+                    )
+                    handle = self._start_tunnel(
+                        tunnel_argv,
+                        ready_host=self.controller_ip,
+                        ready_port=local_port,
+                    )
+                    new_pid = getattr(handle, "pid", None)
+                    with self._tunnels_lock:
+                        if self._stopping or self._closed:
+                            handle.stop()
+                            break
+                        self._tunnels[key] = handle
+                    with self._db_lock:
+                        if not self._closed:
+                            self._conn.execute(
+                                """
+                                UPDATE cloud_slurm_attachments
+                                SET tunnel_pid=?, last_error='', updated_at_ms=?
+                                WHERE provider=? AND instance_id=? AND status='attached'
+                                """,
+                                (new_pid, _now_ms(), pid_str, iid_str),
+                            )
+                            self._conn.commit()
+                    recovered.append(
+                        {"provider": pid_str, "instanceId": iid_str, "nodeName": node_name, "tunnelPid": new_pid, "ok": True}
+                    )
+                except Exception as exc:
+                    _LOG.warning(
+                        "Failed to recover SSH tunnel for persisted cloud node %s (%s/%s): %s",
+                        node_name,
+                        pid_str,
+                        iid_str,
+                        exc,
+                    )
+                    with self._db_lock:
+                        if not self._closed:
+                            self._conn.execute(
+                                """
+                                UPDATE cloud_slurm_attachments
+                                SET tunnel_pid=NULL, last_error=?, updated_at_ms=?
+                                WHERE provider=? AND instance_id=? AND status='attached'
+                                """,
+                                (str(exc), _now_ms(), pid_str, iid_str),
+                            )
+                            self._conn.commit()
+                    recovered.append(
+                        {"provider": pid_str, "instanceId": iid_str, "nodeName": node_name, "ok": False, "error": str(exc)}
+                    )
+        return recovered
+
+    def reconcile_once(
+        self,
+        cloud_instances: Sequence[Mapping[str, Any]],
+        *,
+        provider_states: Mapping[str, Mapping[str, Any]] | None = None,
+        fetch_started_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Auto-detach stopped/non-GPU/terminated/missing attached instances and auto-attach opt-in providers."""
+        if self._stopping or self._closed:
+            return {"ok": True, "detached": [], "attached": [], "errors": []}
+
+        inst_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for inst in cloud_instances or ():
+            if not isinstance(inst, Mapping):
+                continue
+            pid = str(inst.get("provider") or "").strip().lower()
+            iid = str(inst.get("id") or "").strip()
+            if pid and iid:
+                inst_by_key[(pid, iid)] = inst
+
+        detached: list[dict[str, Any]] = []
+        attached: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+
+        current = self.list_attachments(include_detached=False)
+        attached_keys: set[tuple[str, str]] = set()
+
+        for rec in current:
+            if self._stopping or self._closed:
+                break
+            pid = rec["provider"]
+            iid = rec["instanceId"]
+            key = (pid, iid)
+            if rec["status"] in _ACTIVE_ATTACHMENT_STATUSES:
+                attached_keys.add(key)
+            if rec["status"] != "attached":
+                continue
+
+            # Never auto-detach rows attached at or after the cloud-list fetch started (prevents TOCTOU race)
+            att_ms = rec.get("attachedAtMs")
+            if fetch_started_ms is not None and att_ms is not None and int(att_ms) >= int(fetch_started_ms):
+                continue
+
+            live = inst_by_key.get(key)
+            if live is not None:
+                live_status = str(live.get("status") or "").strip().lower()
+                is_non_gpu = bool(live.get("nonGpuMode")) or str(live.get("startMode") or "").strip().lower() == "non_gpu"
+                if live_status not in _ACTIVE_CLOUD_STATUSES:
+                    try:
+                        res = self.detach(pid, iid, reason=f"reconcile_status:{live_status or 'unknown'}")
+                        detached.append(res)
+                        attached_keys.discard(key)
+                    except Exception as exc:
+                        errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
+                elif is_non_gpu:
+                    try:
+                        res = self.detach(pid, iid, reason="reconcile_non_gpu")
+                        detached.append(res)
+                        attached_keys.discard(key)
+                    except Exception as exc:
+                        errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
+                continue
+
+            # Missing from cloud_instances: detach ONLY when pstate is explicitly present, configured=True, and error-free
+            pstate = provider_states.get(pid) if isinstance(provider_states, Mapping) else None
+            if not isinstance(pstate, Mapping):
+                continue
+            if pstate.get("configured") is not True or pstate.get("error") or pstate.get("regionErrors"):
+                continue
+            try:
+                res = self.detach(pid, iid, reason="reconcile_missing")
+                detached.append(res)
+                attached_keys.discard(key)
+            except Exception as exc:
+                errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
+
+        # Clear stale auto-attach backoff entries for instances that are no longer running
+        for fkey in list(self._auto_attach_failures.keys()):
+            live_f = inst_by_key.get(fkey)
+            if live_f is None or str(live_f.get("status") or "").strip().lower() != "running":
+                self._auto_attach_failures.pop(fkey, None)
+
+        if self.auto_attach_providers and not (self._stopping or self._closed):
+            now_mono = time.monotonic()
+            for (pid, iid), live in inst_by_key.items():
+                if self._stopping or self._closed:
+                    break
+                if pid not in self.auto_attach_providers:
+                    continue
+                if (pid, iid) in attached_keys:
+                    continue
+                live_status = str(live.get("status") or "").strip().lower()
+                if live_status != "running":
+                    continue
+                if bool(live.get("nonGpuMode")) or str(live.get("startMode") or "").strip().lower() == "non_gpu":
+                    continue
+
+                fail_state = self._auto_attach_failures.get((pid, iid))
+                if fail_state is not None:
+                    if int(fail_state["count"]) >= self.auto_attach_max_retries:
+                        continue
+                    if now_mono < float(fail_state["next_retry_mono"]):
+                        continue
+
+                try:
+                    raw_gpu_count = live.get("gpuCount")
+                    gpu_count = parse_strict_int(raw_gpu_count, "gpuCount", default=0) if raw_gpu_count is not None else 0
+                    if gpu_count <= 0:
+                        continue
+                    ssh_info = live.get("ssh") if isinstance(live.get("ssh"), Mapping) else {}
+                    ssh_host = str(ssh_info.get("host") or "").strip()
+                    if not ssh_host:
+                        continue
+                    raw_ssh_port = ssh_info.get("port")
+                    ssh_port = parse_strict_int(raw_ssh_port, "port", default=22) if raw_ssh_port not in (None, "") else 22
+                    ssh_user = str(ssh_info.get("user") or "root").strip() or "root"
+                except Exception as exc:
+                    errors.append({"provider": pid, "instanceId": iid, "action": "parse", "error": str(exc)})
+                    continue
+
+                try:
+                    res = self.attach(
+                        provider=pid,
+                        instance_id=iid,
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        ssh_user=ssh_user,
+                        gpu_name=str(live.get("gpuName") or ""),
+                        gpu_count=gpu_count,
+                        region=str(live.get("region") or ""),
+                        created_by="auto-reconciler",
+                    )
+                    attached.append(res)
+                    attached_keys.add((pid, iid))
+                    self._auto_attach_failures.pop((pid, iid), None)
+                except Exception as exc:
+                    prev_count = int((self._auto_attach_failures.get((pid, iid)) or {}).get("count") or 0)
+                    next_count = prev_count + 1
+                    delay = min(3600.0, self.auto_attach_backoff_base_s * (2 ** (next_count - 1)))
+                    self._auto_attach_failures[(pid, iid)] = {
+                        "count": next_count,
+                        "next_retry_mono": time.monotonic() + delay,
+                        "last_error": str(exc),
+                    }
+                    errors.append({"provider": pid, "instanceId": iid, "action": "attach", "error": str(exc)})
+
+        return {
+            "ok": len(errors) == 0,
+            "detached": detached,
+            "attached": attached,
+            "errors": errors,
+        }
+
+    def start(self) -> None:
+        """Recover persisted tunnels and start the background reconciliation daemon thread when `enabled=True`."""
+        if not self.enabled:
+            return
+        with self._lifecycle_lock:
+            if self._stopping or self._closed:
+                return
+            self._stop_event.clear()
+
+        # Respawn SSH tunnels for any persisted `status='attached'` rows after Hub restart
+        self.recover_tunnels()
+
+        if self.reconcile_interval_s <= 0 or self._cloud_instances_fetcher is None:
+            return
+        with self._lifecycle_lock:
+            if self._stopping or self._closed:
+                return
+            if self._reconcile_thread is not None and self._reconcile_thread.is_alive():
+                return
+
+            def _loop() -> None:
+                while not self._stop_event.wait(self.reconcile_interval_s):
+                    if self._stopping or self._closed:
+                        break
+                    try:
+                        fetch_started_ms = _now_ms()
+                        instances, states = self._cloud_instances_fetcher()  # type: ignore[misc]
+                        if self._stop_event.is_set() or self._stopping or self._closed:
+                            break
+                        self.reconcile_once(
+                            instances,
+                            provider_states=states,
+                            fetch_started_ms=fetch_started_ms,
+                        )
+                    except Exception as exc:
+                        _LOG.warning("CloudSlurmManager background reconciliation tick failed: %s", exc)
+
+            self._reconcile_thread = threading.Thread(
+                target=_loop,
+                name="rexp-cloud-slurm-reconciler",
+                daemon=True,
+            )
+            self._reconcile_thread.start()
+
+    def stop(self) -> None:
+        """Stop background reconciler (without holding `_op_lock`), terminate tunnels, and close SQLite."""
+        with self._lifecycle_lock:
+            self._stopping = True
+            self._stop_event.set()
+            t = self._reconcile_thread
+            self._reconcile_thread = None
+
+        with self._tunnels_lock:
+            tunnels = list(self._tunnels.items())
+            self._tunnels.clear()
+        for _key, handle in tunnels:
+            try:
+                handle.stop()
+            except Exception:
+                pass
+
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5.0)
+
+        with self._op_lock:
+            with self._tunnels_lock:
+                extra_tunnels = list(self._tunnels.items())
+                self._tunnels.clear()
+            for _key, handle in extra_tunnels:
+                try:
+                    handle.stop()
+                except Exception:
+                    pass
+            with self._db_lock:
+                if not self._closed:
+                    self._closed = True
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass

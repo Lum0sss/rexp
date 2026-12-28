@@ -19,6 +19,7 @@ from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import (
     ExternalThresholdPolicy,
+    aggregate_process_compute_activity,
     compute_physical_to_slurm_index,
     evaluate_external_gpu_threshold,
     normalize_node,
@@ -71,6 +72,67 @@ def sanitize_zone_labels(raw: Any) -> dict[str, str]:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _safe_pct(used: Any, total: Any) -> float | None:
+    u_f = parse_finite_float(used)
+    t_f = parse_finite_float(total)
+    if u_f is None or t_f is None or t_f <= 0.0:
+        return None
+    return round((max(0.0, u_f) / t_f) * 100.0, 1)
+
+
+def _gpu_pmon_fields(
+    procs: Sequence[Mapping[str, Any]],
+    pmon_available_hint: bool,
+) -> tuple[bool, float | None, float | None]:
+    """Compute `(pmonAvailable, pmonSmPct, pmonMemPct)` for a GPU's process list (always JSON-safe finite or None)."""
+    has_proc_pmon = any(
+        isinstance(p, Mapping)
+        and (
+            (p.get("smPct") is not None)
+            or (p.get("memPct") is not None)
+            or (p.get("sm_pct") is not None)
+            or (p.get("mem_pct") is not None)
+        )
+        for p in procs
+    )
+    pmon_avail = bool(pmon_available_hint or has_proc_pmon)
+    if not procs:
+        if pmon_avail:
+            return True, 0.0, 0.0
+        return False, None, None
+    sm_raw, dram_raw = aggregate_process_compute_activity(procs)
+    return pmon_avail, parse_finite_float(sm_raw), parse_finite_float(dram_raw)
+
+
+def _is_gpu_stalling_now(
+    *,
+    is_excluded: bool,
+    is_occupied: bool,
+    is_light_occ: bool,
+    pmon_sm: float | None,
+    pmon_mem: float | None,
+    sm_invalid: bool,
+    dram_invalid: bool,
+    raw_util: Any,
+    idle_util_threshold: float,
+) -> bool:
+    """Return True when an occupied non-light GPU holds VRAM with near-zero compute.
+
+    Uses process-level `pmon` `pmon_sm`/`pmon_mem` when available; falls back safely to
+    device-level `util` ONLY when `pmon` readings are absent on an occupied card.
+    """
+    if is_excluded or (not is_occupied) or is_light_occ or sm_invalid or dram_invalid:
+        return False
+    if pmon_sm is not None or pmon_mem is not None:
+        sm_low = (pmon_sm is None) or (pmon_sm <= idle_util_threshold)
+        mem_low = (pmon_mem is None) or (pmon_mem <= idle_util_threshold)
+        return sm_low and mem_low
+    util_f = parse_finite_float(raw_util)
+    if util_f is None:
+        return False
+    return util_f <= idle_util_threshold
 
 
 class TelemetryStore:
@@ -245,6 +307,7 @@ class TelemetryStore:
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "gpuPreemption": {},
+                    "pmonAvailable": False,
                     "updatedAt": 0,
                     "gpuUpdatedAt": 0,
                     "processesUpdatedAt": 0,
@@ -480,11 +543,26 @@ class TelemetryStore:
             procs = g.get("processes") or []
             raw_util = g.get("util")
             raw_mem_used = g.get("memUsedMiB")
-            util_f = parse_finite_float(raw_util)
             mem_used_f = parse_finite_float(raw_mem_used)
             mem_used_invalid = (raw_mem_used is not None) and (mem_used_f is None)
-            util_invalid = (raw_util is not None) and (util_f is None)
-            is_occupied = mem_used_invalid or (mem_used_f is not None and mem_used_f > eff_idle_mem) or (len(procs) > 0)
+            sm_raw, dram_raw = aggregate_process_compute_activity(procs)
+            sm_f = parse_finite_float(sm_raw)
+            dram_f = parse_finite_float(dram_raw)
+            sm_invalid = (sm_raw is not None) and (sm_f is None)
+            dram_invalid = (dram_raw is not None) and (dram_f is None)
+            pmon_avail, pmon_sm, pmon_mem = _gpu_pmon_fields(
+                procs,
+                bool(rt.get("pmonAvailable") or g.get("pmonAvailable")),
+            )
+            is_occupied = (
+                mem_used_invalid
+                or (mem_used_f is not None and mem_used_f > eff_idle_mem)
+                or (len(procs) > 0)
+                or sm_invalid
+                or (sm_f is not None and sm_f > eff_idle_util)
+                or dram_invalid
+                or (dram_f is not None and dram_f > eff_idle_util)
+            )
             owner_src = str((owners_by_idx.get(str(idx)) or {}).get("source") or "").strip().lower()
             if bool(drain_info) or owner_src in ("slurm", "preempt_borrower", "external"):
                 is_light_occ = False
@@ -492,14 +570,28 @@ class TelemetryStore:
                 eval_res = evaluate_external_gpu_threshold(
                     raw_mem_used,
                     g.get("memTotalMiB"),
-                    raw_util,
+                    None,
                     len(procs) > 0,
                     node_policy,
                     busy_mem_mib=eff_idle_mem,
-                    busy_util=eff_idle_util,
+                    sm_active=sm_raw,
+                    dram_active=dram_raw,
+                    busy_sm_pct=eff_idle_util,
+                    busy_mem_pct=eff_idle_util,
+                    pmon_available=pmon_avail,
                 )
                 is_light_occ = eval_res["status"] == "light_occupied"
-            is_stalling_now = is_occupied and (not is_light_occ) and (not util_invalid) and (util_f is not None and util_f <= eff_idle_util)
+            is_stalling_now = _is_gpu_stalling_now(
+                is_excluded=False,
+                is_occupied=is_occupied,
+                is_light_occ=is_light_occ,
+                pmon_sm=pmon_sm,
+                pmon_mem=pmon_mem,
+                sm_invalid=sm_invalid,
+                dram_invalid=dram_invalid,
+                raw_util=raw_util,
+                idle_util_threshold=eff_idle_util,
+            )
             if is_stalling_now:
                 self.stall_tracker.setdefault(key, (now, now_mono))
             else:
@@ -544,7 +636,8 @@ class TelemetryStore:
         base_cfg: dict[str, Any] = {
             "externalFreeMemMiB": self.external_threshold.free_mem_mib,
             "externalFreeMemPct": self.external_threshold.free_mem_pct,
-            "externalMaxUtil": self.external_threshold.max_util,
+            "externalMaxSmPct": self.external_threshold.max_sm_pct,
+            "externalMaxMemPct": self.external_threshold.max_mem_pct,
             "externalThresholdOverrides": self.external_threshold_overrides,
         }
         return parse_external_threshold_policy(base_cfg, node_name=override_key)
@@ -642,20 +735,34 @@ class TelemetryStore:
             else:
                 mem_free_mib = None
 
-            owner_source = str((owner_info or {}).get("source") or "").strip().lower()
-            if is_excluded or bool(drain_info) or owner_source in ("slurm", "preempt_borrower", "external"):
+            procs = list(g.get("processes") or [])
+            if is_excluded:
+                pmon_avail, pmon_sm, pmon_mem = False, None, None
                 is_light_occupied = False
             else:
-                eval_res = evaluate_external_gpu_threshold(
-                    g.get("memUsedMiB"),
-                    g.get("memTotalMiB"),
-                    g.get("util"),
-                    bool(g.get("processes") or []),
-                    node_policy,
-                    busy_mem_mib=eff_idle_mem,
-                    busy_util=eff_idle_util,
+                sm_raw, dram_raw = aggregate_process_compute_activity(procs)
+                pmon_avail, pmon_sm, pmon_mem = _gpu_pmon_fields(
+                    procs,
+                    bool(rt.get("pmonAvailable") or g.get("pmonAvailable")),
                 )
-                is_light_occupied = eval_res["status"] == "light_occupied"
+                owner_source = str((owner_info or {}).get("source") or "").strip().lower()
+                if bool(drain_info) or owner_source in ("slurm", "preempt_borrower", "external"):
+                    is_light_occupied = False
+                else:
+                    eval_res = evaluate_external_gpu_threshold(
+                        g.get("memUsedMiB"),
+                        g.get("memTotalMiB"),
+                        None,
+                        bool(procs),
+                        node_policy,
+                        busy_mem_mib=eff_idle_mem,
+                        sm_active=sm_raw,
+                        dram_active=dram_raw,
+                        busy_sm_pct=eff_idle_util,
+                        busy_mem_pct=eff_idle_util,
+                        pmon_available=pmon_avail,
+                    )
+                    is_light_occupied = eval_res["status"] == "light_occupied"
 
             stall_entry = None if (is_excluded or is_light_occupied) else self.stall_tracker.get((node_id, idx))
             if stall_entry is not None:
@@ -680,6 +787,9 @@ class TelemetryStore:
                 "drainReason": drain_info.get("reason") if drain_info else None,
                 "owner": copy.deepcopy(owner_info) if owner_info else None,
                 "memFreeMiB": mem_free_mib,
+                "pmonAvailable": pmon_avail,
+                "pmonSmPct": pmon_sm,
+                "pmonMemPct": pmon_mem,
                 "lightOccupied": is_light_occupied,
                 "idleSince": idle_since,
                 "stalled": is_stalled,
@@ -733,10 +843,20 @@ class TelemetryStore:
                 slurm_total_gpus=rt.get("slurmGpusTotal"),
             )
             procs_by_uuid: dict[str, list[dict[str, Any]]] = {}
+            procs_by_idx: dict[int, list[dict[str, Any]]] = {}
             for p in rt.get("processes") or []:
                 uuid = str(p.get("gpuUuid") or "").strip()
                 if uuid:
                     procs_by_uuid.setdefault(uuid, []).append(dict(p))
+                else:
+                    raw_gi = p.get("gpuIndex")
+                    if raw_gi is not None and not isinstance(raw_gi, bool):
+                        try:
+                            gi = int(raw_gi)
+                        except (TypeError, ValueError):
+                            gi = -1
+                        if gi >= 0:
+                            procs_by_idx.setdefault(gi, []).append(dict(p))
 
             out_gpus: list[dict[str, Any]] = []
             for raw_g in gpus:
@@ -748,20 +868,36 @@ class TelemetryStore:
                     procs = [dict(p) for p in g["processes"]]
                 else:
                     procs = [dict(p) for p in procs_by_uuid.get(uuid, [])] if uuid else []
+                    if idx in procs_by_idx:
+                        procs.extend(dict(p) for p in procs_by_idx[idx])
                 raw_util = g.get("util")
                 raw_mem_used = g.get("memUsedMiB")
-                util_f = parse_finite_float(raw_util)
                 mem_used_f = parse_finite_float(raw_mem_used)
-                util_invalid = (raw_util is not None) and (util_f is None)
                 mem_used_invalid = (raw_mem_used is not None) and (mem_used_f is None)
+                sm_raw, dram_raw = aggregate_process_compute_activity(procs)
+                sm_f = parse_finite_float(sm_raw)
+                dram_f = parse_finite_float(dram_raw)
+                sm_invalid = (sm_raw is not None) and (sm_f is None)
+                dram_invalid = (dram_raw is not None) and (dram_f is None)
+                pmon_avail, pmon_sm, pmon_mem = _gpu_pmon_fields(
+                    procs,
+                    bool(rt.get("pmonAvailable") or g.get("pmonAvailable")),
+                )
 
                 key = (node_id, idx)
                 is_excluded = idx in excluded_set or bool(g.get("excluded"))
-                is_occupied = mem_used_invalid or (mem_used_f is not None and mem_used_f > idle_mem_mib_threshold) or (len(procs) > 0)
+                is_occupied = (
+                    mem_used_invalid
+                    or (mem_used_f is not None and mem_used_f > idle_mem_mib_threshold)
+                    or (len(procs) > 0)
+                    or sm_invalid
+                    or (sm_f is not None and sm_f > idle_util_threshold)
+                    or dram_invalid
+                    or (dram_f is not None and dram_f > idle_util_threshold)
+                )
                 is_idle = (
                     (not is_excluded)
-                    and (not util_invalid)
-                    and ((util_f if util_f is not None else 0.0) <= idle_util_threshold)
+                    and (mem_used_f is not None)
                     and (not is_occupied)
                 )
 
@@ -778,11 +914,15 @@ class TelemetryStore:
                     eval_res = evaluate_external_gpu_threshold(
                         raw_mem_used,
                         g.get("memTotalMiB"),
-                        raw_util,
+                        None,
                         len(procs) > 0,
                         node_policy,
                         busy_mem_mib=idle_mem_mib_threshold,
-                        busy_util=idle_util_threshold,
+                        sm_active=sm_raw,
+                        dram_active=dram_raw,
+                        busy_sm_pct=idle_util_threshold,
+                        busy_mem_pct=idle_util_threshold,
+                        pmon_available=pmon_avail,
                     )
                     is_light_occ = eval_res["status"] == "light_occupied"
 
@@ -791,14 +931,19 @@ class TelemetryStore:
                 else:
                     self.idle_tracker.pop(key, None)
 
-                # Zombie/stalled GPU detection: occupied VRAM/process, but 0%/<=threshold compute util.
+                # Zombie/stalled GPU detection: occupied VRAM/process with near-zero compute.
+                # Prefers process-level pmon SM/MEM; falls back to util only when pmon is absent on occupied cards.
                 # Light-occupied external GPUs meeting the free-VRAM availability threshold are NOT flagged stalled.
-                is_stalling_now = (
-                    (not is_excluded)
-                    and is_occupied
-                    and (not is_light_occ)
-                    and (not util_invalid)
-                    and (util_f is not None and util_f <= idle_util_threshold)
+                is_stalling_now = _is_gpu_stalling_now(
+                    is_excluded=is_excluded,
+                    is_occupied=is_occupied,
+                    is_light_occ=is_light_occ,
+                    pmon_sm=pmon_sm,
+                    pmon_mem=pmon_mem,
+                    sm_invalid=sm_invalid,
+                    dram_invalid=dram_invalid,
+                    raw_util=raw_util,
+                    idle_util_threshold=idle_util_threshold,
                 )
                 if is_stalling_now:
                     explicit_since = g.get("stalledSince")
@@ -833,6 +978,7 @@ class TelemetryStore:
         idle_util_threshold: float = 5.0,
         idle_mem_mib_threshold: float = 500.0,
         now_ms: int | None = None,
+        pmon_available: bool | None = None,
     ) -> None:
         now = now_ms if now_ms is not None else _now_ms()
         now_mono = time.monotonic()
@@ -849,6 +995,16 @@ class TelemetryStore:
             proc_list = [dict(p) for p in processes]
             rt["processes"] = proc_list
             rt["processesUpdatedAt"] = now
+            if pmon_available is not None:
+                rt["pmonAvailable"] = bool(pmon_available)
+            elif any(
+                (p.get("smPct") is not None)
+                or (p.get("memPct") is not None)
+                or (p.get("sm_pct") is not None)
+                or (p.get("mem_pct") is not None)
+                for p in proc_list
+            ):
+                rt["pmonAvailable"] = True
             if rt["gpus"]:
                 drained_by_uuid, drained_by_slurm_idx = self._build_drain_lookup(rt.get("drainedGpus") or [])
                 phys_to_slurm = compute_physical_to_slurm_index(
@@ -858,10 +1014,20 @@ class TelemetryStore:
                     slurm_total_gpus=rt.get("slurmGpusTotal"),
                 )
                 procs_by_uuid: dict[str, list[dict[str, Any]]] = {}
+                procs_by_idx: dict[int, list[dict[str, Any]]] = {}
                 for p in proc_list:
                     uuid = str(p.get("gpuUuid") or "").strip()
                     if uuid:
                         procs_by_uuid.setdefault(uuid, []).append(dict(p))
+                    else:
+                        raw_gi = p.get("gpuIndex")
+                        if raw_gi is not None and not isinstance(raw_gi, bool):
+                            try:
+                                gi = int(raw_gi)
+                            except (TypeError, ValueError):
+                                gi = -1
+                            if gi >= 0:
+                                procs_by_idx.setdefault(gi, []).append(dict(p))
                 for g in rt["gpus"]:
                     idx = int(g["index"])
                     if idx in excluded_set or g.get("excluded"):
@@ -871,15 +1037,32 @@ class TelemetryStore:
                         continue
                     uuid = str(g.get("uuid") or "").strip()
                     procs = [dict(p) for p in procs_by_uuid.get(uuid, [])] if uuid else []
+                    if idx in procs_by_idx:
+                        procs.extend(dict(p) for p in procs_by_idx[idx])
                     g["processes"] = procs
                     key = (node_id, idx)
                     raw_util = g.get("util")
                     raw_mem_used = g.get("memUsedMiB")
-                    util_f = parse_finite_float(raw_util)
                     mem_used_f = parse_finite_float(raw_mem_used)
-                    util_invalid = (raw_util is not None) and (util_f is None)
                     mem_used_invalid = (raw_mem_used is not None) and (mem_used_f is None)
-                    is_occupied = mem_used_invalid or (mem_used_f is not None and mem_used_f > idle_mem_mib_threshold) or (len(procs) > 0)
+                    sm_raw, dram_raw = aggregate_process_compute_activity(procs)
+                    sm_f = parse_finite_float(sm_raw)
+                    dram_f = parse_finite_float(dram_raw)
+                    sm_invalid = (sm_raw is not None) and (sm_f is None)
+                    dram_invalid = (dram_raw is not None) and (dram_f is None)
+                    pmon_avail, pmon_sm, pmon_mem = _gpu_pmon_fields(
+                        procs,
+                        bool(rt.get("pmonAvailable") or g.get("pmonAvailable")),
+                    )
+                    is_occupied = (
+                        mem_used_invalid
+                        or (mem_used_f is not None and mem_used_f > idle_mem_mib_threshold)
+                        or (len(procs) > 0)
+                        or sm_invalid
+                        or (sm_f is not None and sm_f > idle_util_threshold)
+                        or dram_invalid
+                        or (dram_f is not None and dram_f > idle_util_threshold)
+                    )
                     slurm_idx = phys_to_slurm.get(idx)
                     is_drained = self._match_drained_gpu(uuid, slurm_idx, drained_by_uuid, drained_by_slurm_idx) is not None
                     owner_src = str((owners_by_idx.get(str(idx)) or {}).get("source") or "").strip().lower()
@@ -889,22 +1072,39 @@ class TelemetryStore:
                         eval_res = evaluate_external_gpu_threshold(
                             raw_mem_used,
                             g.get("memTotalMiB"),
-                            raw_util,
+                            None,
                             len(procs) > 0,
                             node_policy,
                             busy_mem_mib=idle_mem_mib_threshold,
-                            busy_util=idle_util_threshold,
+                            sm_active=sm_raw,
+                            dram_active=dram_raw,
+                            busy_sm_pct=idle_util_threshold,
+                            busy_mem_pct=idle_util_threshold,
+                            pmon_available=pmon_avail,
                         )
                         is_light_occ = eval_res["status"] == "light_occupied"
                     if is_occupied:
                         self.idle_tracker.pop(key, None)
                         g["idleSince"] = None
-                        if (not util_invalid) and (util_f is not None and util_f <= idle_util_threshold) and (not is_light_occ):
+                        if _is_gpu_stalling_now(
+                            is_excluded=False,
+                            is_occupied=True,
+                            is_light_occ=is_light_occ,
+                            pmon_sm=pmon_sm,
+                            pmon_mem=pmon_mem,
+                            sm_invalid=sm_invalid,
+                            dram_invalid=dram_invalid,
+                            raw_util=raw_util,
+                            idle_util_threshold=idle_util_threshold,
+                        ):
                             self.stall_tracker.setdefault(key, (now, now_mono))
                         else:
                             self.stall_tracker.pop(key, None)
                     else:
                         self.stall_tracker.pop(key, None)
+                        if mem_used_f is not None:
+                            idle_entry = self.idle_tracker.setdefault(key, (now, now_mono))
+                            g["idleSince"] = idle_entry[0]
                 self._redecorate_gpus_locked(node_id, now_ms=now)
             out_procs = copy.deepcopy(proc_list)
         if self.event_bus:
@@ -1012,28 +1212,22 @@ class TelemetryStore:
             return
         buf = self.history.setdefault(node_id, [])
         cpu = rt.get("cpu")
-        cpu_pct = round((cpu["usedCores"] / cpu["cores"]) * 100.0, 1) if cpu and cpu.get("cores") else None
-        mem_pct = round((cpu["memUsedBytes"] / cpu["memTotalBytes"]) * 100.0, 1) if cpu and cpu.get("memTotalBytes") else None
+        cpu_pct = _safe_pct(cpu.get("usedCores"), cpu.get("cores")) if isinstance(cpu, Mapping) else None
+        mem_pct = _safe_pct(cpu.get("memUsedBytes"), cpu.get("memTotalBytes")) if isinstance(cpu, Mapping) else None
 
         gpu_points: list[dict[str, Any]] = []
         for g in rt.get("gpus") or []:
             if g.get("excluded"):
                 continue
-            t_f = parse_finite_float(g.get("memTotalMiB"))
-            u_f = parse_finite_float(g.get("memUsedMiB"))
             util_f = parse_finite_float(g.get("util"))
-            gpu_mem_pct = (
-                round((max(0.0, u_f) / t_f) * 100.0, 1)
-                if (t_f is not None and t_f > 0.0 and u_f is not None)
-                else 0
-            )
+            gpu_mem_pct = _safe_pct(g.get("memUsedMiB"), g.get("memTotalMiB"))
             gpu_points.append(
                 {
                     "index": g["index"],
                     "util": util_f if util_f is not None else 0,
-                    "memPct": gpu_mem_pct,
-                    "temp": g.get("tempC"),
-                    "power": g.get("powerW"),
+                    "memPct": gpu_mem_pct if gpu_mem_pct is not None else 0,
+                    "temp": parse_finite_float(g.get("tempC")),
+                    "power": parse_finite_float(g.get("powerW")),
                 }
             )
         point = {
@@ -1065,39 +1259,27 @@ class TelemetryStore:
                 if not rt.get("updatedAt") or (now - rt["updatedAt"]) > 120000:
                     continue
                 cpu = rt.get("cpu")
-                cpu_pct = round((cpu["usedCores"] / cpu["cores"]) * 100.0, 1) if cpu and cpu.get("cores") else None
-                mem_pct = round((cpu["memUsedBytes"] / cpu["memTotalBytes"]) * 100.0, 1) if cpu and cpu.get("memTotalBytes") else None
+                cpu_pct = _safe_pct(cpu.get("usedCores"), cpu.get("cores")) if isinstance(cpu, Mapping) else None
+                mem_pct = _safe_pct(cpu.get("memUsedBytes"), cpu.get("memTotalBytes")) if isinstance(cpu, Mapping) else None
                 active_gpus = [g for g in (rt.get("gpus") or []) if not g.get("excluded")]
-                gpu_avg_util = (
-                    round(sum(g.get("util", 0) for g in active_gpus) / len(active_gpus), 1)
-                    if active_gpus
-                    else None
-                )
-                gpu_avg_mem = (
-                    round(
-                        sum(
-                            (g["memUsedMiB"] / g["memTotalMiB"]) * 100.0 if g.get("memTotalMiB") else 0.0
-                            for g in active_gpus
-                        )
-                        / len(active_gpus),
-                        1,
-                    )
-                    if active_gpus
-                    else None
-                )
-                temps = [g["tempC"] for g in active_gpus if g.get("tempC") is not None]
+                util_vals = [u for g in active_gpus if (u := parse_finite_float(g.get("util"))) is not None]
+                gpu_avg_util = round(sum(util_vals) / len(util_vals), 1) if util_vals else None
+                mem_pct_vals = [
+                    pct for g in active_gpus if (pct := _safe_pct(g.get("memUsedMiB"), g.get("memTotalMiB"))) is not None
+                ]
+                gpu_avg_mem = round(sum(mem_pct_vals) / len(mem_pct_vals), 1) if mem_pct_vals else None
+                temps = [t for g in active_gpus if (t := parse_finite_float(g.get("tempC"))) is not None]
                 gpu_max_temp = max(temps) if temps else None
-                gpu_total_power = (
-                    round(sum(g.get("powerW") or 0 for g in active_gpus), 1) if active_gpus else None
-                )
+                powers = [p for g in active_gpus if (p := parse_finite_float(g.get("powerW"))) is not None]
+                gpu_total_power = round(sum(powers), 1) if powers else None
                 gpus_json = json.dumps(
                     [
                         {
                             "index": g["index"],
-                            "util": g.get("util", 0),
-                            "memPct": round((g["memUsedMiB"] / g["memTotalMiB"]) * 100.0, 1) if g.get("memTotalMiB") else 0,
-                            "temp": g.get("tempC"),
-                            "power": g.get("powerW"),
+                            "util": parse_finite_float(g.get("util")),
+                            "memPct": _safe_pct(g.get("memUsedMiB"), g.get("memTotalMiB")),
+                            "temp": parse_finite_float(g.get("tempC")),
+                            "power": parse_finite_float(g.get("powerW")),
                         }
                         for g in active_gpus
                     ]
@@ -1429,6 +1611,7 @@ class TelemetryStore:
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "gpuPreemption": {},
+                    "pmonAvailable": False,
                     "updatedAt": 0,
                     "gpuUpdatedAt": 0,
                     "processesUpdatedAt": 0,
@@ -1487,8 +1670,19 @@ class TelemetryStore:
 
         active_gpus = [
             g for g in usable_gpus
-            if ((u := parse_finite_float(g.get("util"))) is not None and u >= 30.0)
-            or len(g.get("processes") or []) > 0
+            if len(g.get("processes") or []) > 0
+            or (
+                (pm_sm := parse_finite_float(g.get("pmonSmPct"))) is not None and pm_sm >= 30.0
+            )
+            or (
+                (pm_mem := parse_finite_float(g.get("pmonMemPct"))) is not None and pm_mem >= 30.0
+            )
+            or (
+                (not g.get("pmonAvailable"))
+                and (g.get("idleSince") is None)
+                and (u := parse_finite_float(g.get("util"))) is not None
+                and u >= 30.0
+            )
         ]
         idle_gpus = [
             g for g in usable_gpus
@@ -1527,10 +1721,18 @@ class TelemetryStore:
                 temps.append(tmp_v)
         max_temp = max(temps) if temps else None
 
-        total_cores = sum(float((n.get("cpu") or {}).get("cores") or 0) for n in nodes)
-        used_cores = sum(float((n.get("cpu") or {}).get("usedCores") or 0) for n in nodes)
-        total_mem = sum(int((n.get("cpu") or {}).get("memTotalBytes") or 0) for n in nodes)
-        used_mem = sum(int((n.get("cpu") or {}).get("memUsedBytes") or 0) for n in nodes)
+        total_cores = sum(
+            val for n in nodes if (val := parse_finite_float((n.get("cpu") or {}).get("cores"))) is not None
+        )
+        used_cores = sum(
+            val for n in nodes if (val := parse_finite_float((n.get("cpu") or {}).get("usedCores"))) is not None
+        )
+        total_mem = sum(
+            int(round(val)) for n in nodes if (val := parse_finite_float((n.get("cpu") or {}).get("memTotalBytes"))) is not None
+        )
+        used_mem = sum(
+            int(round(val)) for n in nodes if (val := parse_finite_float((n.get("cpu") or {}).get("memUsedBytes"))) is not None
+        )
 
         online_nodes = sum(
             1

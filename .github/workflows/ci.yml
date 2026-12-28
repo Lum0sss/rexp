@@ -114,7 +114,13 @@ jobs:
             tests/test_graybox_state_and_os.py \
             tests/test_blackbox_http_mcp_slurm.py \
             tests/test_blackbox_preempt_hub_mcp.py \
-            tests/test_preempt_complex_scenarios.py -v
+            tests/test_preempt_complex_scenarios.py \
+            tests/test_account_bindings.py \
+            tests/test_api_keys.py \
+            tests/test_free_vram_threshold.py \
+            tests/test_zone_storage_and_asgi.py \
+            tests/test_colab_and_scnet_bw1000.py \
+            tests/test_cloud_slurm_attach.py -v
 
   frontend-build:
     name: Frontend Unit Tests, Typecheck & Vite Build (Multi-Layer Cached)

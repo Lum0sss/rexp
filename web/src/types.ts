@@ -902,6 +902,72 @@ export interface CloudSshInfo {
 
 export type CloudPowerAction = "on" | "off" | "non_gpu" | "release";
 
+// ── Cloud instance → Slurm node (`/api/plugins/cloud/slurm-attachments`, `…/slurm-attach`,
+// `…/slurm-detach`; rexp/hub/slurm_cloud.py). Every field is filled with a safe default by
+// `normalizeSlurmAttachment` in plugins/cloud/cloud-model.ts, whatever the Hub sent.
+
+/** Lifecycle of one attachment; a newer Hub's unknown status is kept verbatim. */
+export type CloudSlurmStatus = "attaching" | "attached" | "error" | "detached";
+
+/** A cloud instance registered as a Slurm node through a Hub-side SSH tunnel. */
+export interface CloudSlurmAttachment {
+  provider: string;
+  instanceId: string;
+  /** Effective Slurm node name (also the node id on the dashboard). */
+  nodeName: string;
+  partition: string;
+  /** Hub-side end of the SSH tunnel to the instance's slurmd; null when not reported. */
+  localPort: number | null;
+  sshHost: string;
+  sshPort: number | null;
+  sshUser: string;
+  jumpHost: string;
+  gpuType: string;
+  gpuCount: number;
+  status: CloudSlurmStatus | string;
+  tunnelPid: number | null;
+  attachedAtMs: number | null;
+  updatedAtMs: number | null;
+  lastError: string;
+  createdBy: string;
+  mock: boolean;
+}
+
+/** `GET /api/plugins/cloud/slurm-attachments[?includeDetached=1]` (viewer+). */
+export interface CloudSlurmAttachmentsResponse {
+  /** `plugins.modules.cloud.slurmCloud.enabled` (always true on a `--mock` Hub). */
+  enabled: boolean;
+  mock: boolean;
+  autoAttachProviders: string[];
+  /** Default partition a new attachment joins (`zone-cloud`). */
+  partition: string;
+  attachments: CloudSlurmAttachment[];
+}
+
+/** `POST …/instances/:id/slurm-attach` body (admin); every field optional, the Hub fills the rest. */
+export interface CloudSlurmAttachPayload {
+  nodeName?: string;
+  partition?: string;
+  gpuType?: string;
+  gpuCount?: number;
+  jumpHost?: string;
+  sshKey?: string;
+}
+
+export interface CloudSlurmAttachResult {
+  ok: boolean;
+  attachment: CloudSlurmAttachment | null;
+}
+
+/** `POST …/instances/:id/slurm-detach` with `{ confirm: true }` (admin). */
+export interface CloudSlurmDetachResult {
+  ok: boolean;
+  provider: string;
+  instanceId: string;
+  nodeName: string;
+  attachment: CloudSlurmAttachment | null;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Google Colab (`/api/plugins/colab/*`: rexp/hub/plugins/modules/colab.py over the
 // google-colab-cli provider in rexp/hub/plugins/providers/colab.py). Every field below is filled

@@ -46,6 +46,31 @@ _ADMIN_ZONE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _SLURM_ZONE_FEATURE_RE = re.compile(r"^zone-[a-z0-9][a-z0-9_-]{0,31}$")
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _MARKER_PREFIX_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_CLOUD_PROVIDER_IDS = frozenset({"autodl", "scnet", "mornai"})
+
+
+def is_cloud_zone_id(zone_id: Any) -> bool:
+    """Return True if `zone_id` belongs to the ephemeral cloud zone taxonomy (no LAN shared NFS)."""
+    z = str(zone_id or "").strip().lower()
+    return (
+        z == "cloud"
+        or z == "zone-cloud"
+        or z.startswith("cloud-")
+        or z.startswith("zone-cloud-")
+    )
+
+
+def is_cloud_node(node: Mapping[str, Any]) -> bool:
+    """Return True if a store or scheduler node represents an ephemeral cloud instance/container."""
+    if is_cloud_zone_id(node.get("zone")):
+        return True
+    if str(node.get("provider") or "").strip().lower() in _CLOUD_PROVIDER_IDS:
+        return True
+    for raw in (*(node.get("features") or ()), *(node.get("tags") or ()), *(node.get("partitions") or ())):
+        tok = str(raw or "").strip().rstrip("*").lower()
+        if tok == "cloud" or tok == "slurm-attached" or is_cloud_zone_id(tok):
+            return True
+    return False
 
 _FORBIDDEN_EXACT_POSIX_PATHS: tuple[str, ...] = ("/", "/home")
 _FORBIDDEN_POSIX_ROOTS: tuple[str, ...] = (
@@ -910,18 +935,26 @@ class ZonesModulePlugin:
             max_entries = DEFAULT_MAX_ENTRIES
 
         nodes_by_zone: dict[str, list[dict[str, Any]]] = {}
+        store_nodes_by_id: dict[str, dict[str, Any]] = {}
         raw_nodes = list(ctx.store.list_nodes()) if hasattr(ctx.store, "list_nodes") else list((ctx.store.nodes or {}).values())
         for node in raw_nodes:
             if not isinstance(node, Mapping):
                 continue
-            z = str(node.get("zone") or "").strip()
+            nd = dict(node)
+            nid = str(nd.get("id") or "").strip()
+            if nid:
+                store_nodes_by_id[nid] = nd
+            sname = str(nd.get("slurmNode") or "").strip()
+            if sname:
+                store_nodes_by_id.setdefault(sname, nd)
+            z = str(nd.get("zone") or "").strip()
             if not z:
                 continue
             try:
                 z_clean = validate_zone_id(z)
             except ValueError:
                 continue
-            nodes_by_zone.setdefault(z_clean, []).append(dict(node))
+            nodes_by_zone.setdefault(z_clean, []).append(nd)
 
         specs: dict[str, dict[str, Any]] = {}
 
@@ -958,9 +991,12 @@ class ZonesModulePlugin:
                         "custom": True,
                     }
 
-        # 2. Discovered zones from store nodes (excluding 'cloud' unless explicitly configured)
+        # 2. Discovered zones from store nodes (excluding cloud/zone-cloud & cloud-only zones unless explicitly configured)
         for zid in sorted(nodes_by_zone.keys()):
-            if zid == "cloud" and zid not in specs:
+            if zid in specs:
+                continue
+            zone_nodes = nodes_by_zone[zid]
+            if is_cloud_zone_id(zid) or (zone_nodes and all(is_cloud_node(n) for n in zone_nodes)):
                 continue
             specs.setdefault(
                 zid,
@@ -977,14 +1013,20 @@ class ZonesModulePlugin:
                 },
             )
 
-        # 3. Discovered zone-* features from active scheduler nodes (if available)
+        # 3. Discovered zone-* features from active scheduler nodes (excluding cloud nodes and cloud zones)
         sched = ctx.get_scheduler() if hasattr(ctx, "get_scheduler") else None
         if sched is not None and hasattr(sched, "is_available") and sched.is_available():
             try:
                 for sn in sched.list_nodes() or []:
+                    if not isinstance(sn, Mapping):
+                        continue
+                    sn_name = str(sn.get("name") or "").strip()
+                    linked_store_node = store_nodes_by_id.get(sn_name) if sn_name else None
+                    if is_cloud_node(sn) or (linked_store_node is not None and is_cloud_node(linked_store_node)):
+                        continue
                     for feat in sn.get("features") or []:
                         f_str = str(feat or "").strip().lower()
-                        if _SLURM_ZONE_FEATURE_RE.fullmatch(f_str):
+                        if _SLURM_ZONE_FEATURE_RE.fullmatch(f_str) and not is_cloud_zone_id(f_str):
                             specs.setdefault(
                                 f_str,
                                 {

@@ -273,6 +273,243 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_scnet_get_transient_retry_and_non_idempotent_no_retry(self) -> None:
+        base_exp = int(time.time() * 1000) + 3_600_000
+        valid_jwt_101 = _make_jwt(base_exp)
+        valid_jwt_202 = _make_jwt(base_exp + 1_000)
+        shutdown_ev = threading.Event()
+        counts = {
+            "center_101": 0,
+            "list_101": 0,
+            "list_202": 0,
+            "post_stop": 0,
+            "delete_job": 0,
+        }
+        modes = {
+            "list_101": "timeout_once",
+            "post_stop": "disconnect",
+            "delete_job": "status_503",
+        }
+        lock = threading.Lock()
+        server_box: list[ThreadingHTTPServer] = []
+
+        class _FlakyScnetHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _handle(self) -> None:
+                cl = int(self.headers.get("Content-Length") or "0")
+                if cl > 0:
+                    self.rfile.read(cl)
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                tok = self.headers.get("token") or ""
+                base_url = f"http://127.0.0.1:{server_box[0].server_port}"
+
+                if path == "/api/user/v3/tokens" and self.command == "POST":
+                    self._send_json(
+                        200,
+                        {
+                            "code": "0",
+                            "data": [
+                                {"clusterId": "101", "clusterName": "region-a", "token": valid_jwt_101},
+                                {"clusterId": "202", "clusterName": "region-b", "token": valid_jwt_202},
+                            ],
+                        },
+                    )
+                    return
+
+                if path == "/ac/openapi/v2/center" and self.command == "GET":
+                    if tok == valid_jwt_101:
+                        with lock:
+                            counts["center_101"] += 1
+                            attempt = counts["center_101"]
+                        if attempt == 1:
+                            # Abruptly drop TCP socket -> client sees http.client.RemoteDisconnected
+                            self.close_connection = True
+                            return
+                        self._send_json(
+                            200,
+                            {
+                                "code": "0",
+                                "data": {
+                                    "name": "center-101",
+                                    "aiUrls": [{"enable": True, "url": f"{base_url}/r101"}],
+                                    "hpcUrls": [{"enable": True, "url": f"{base_url}/r101"}],
+                                    "clusterUserInfo": {"clusterUserName": "u-alice"},
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "code": "0",
+                            "data": {
+                                "name": "center-202",
+                                "aiUrls": [{"enable": True, "url": f"{base_url}/r202"}],
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/r101/ai/openapi/v2/notebook/list" and self.command == "GET":
+                    with lock:
+                        counts["list_101"] += 1
+                        attempt = counts["list_101"]
+                        mode = modes["list_101"]
+                    if mode == "timeout_once" and attempt == 1:
+                        shutdown_ev.wait(timeout=0.9)
+                        return
+                    if mode == "timeout_always":
+                        shutdown_ev.wait(timeout=0.9)
+                        return
+                    if mode == "status_503_once" and attempt == 1:
+                        self._send_json(503, {"code": "503", "msg": "transient unavailable"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "code": "0",
+                            "data": {
+                                "total": 1,
+                                "records": [
+                                    {
+                                        "id": "nb-101",
+                                        "notebookName": "dcu-101",
+                                        "notebookStatus": "Running",
+                                        "acceleratorMode": "BW1000",
+                                        "acceleratorNumber": 2,
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/r202/ai/openapi/v2/notebook/list" and self.command == "GET":
+                    with lock:
+                        counts["list_202"] += 1
+                    self._send_json(
+                        200,
+                        {
+                            "code": "0",
+                            "data": {
+                                "total": 1,
+                                "records": [
+                                    {
+                                        "id": "nb-202",
+                                        "notebookName": "dcu-202",
+                                        "notebookStatus": "Running",
+                                        "acceleratorMode": "BW1000",
+                                        "acceleratorNumber": 1,
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    return
+
+                if path == "/r101/ai/openapi/v2/notebook/actions/stop" and self.command == "POST":
+                    with lock:
+                        counts["post_stop"] += 1
+                        mode = modes["post_stop"]
+                    if mode == "disconnect":
+                        self.close_connection = True
+                        return
+                    if mode == "timeout":
+                        shutdown_ev.wait(timeout=0.9)
+                        return
+                    self._send_json(503, {"code": "503", "msg": "gateway error"})
+                    return
+
+                if path == "/r101/hpc/openapi/v2/jobs" and self.command == "DELETE":
+                    with lock:
+                        counts["delete_job"] += 1
+                        mode = modes["delete_job"]
+                    if mode == "disconnect":
+                        self.close_connection = True
+                        return
+                    self._send_json(503, {"code": "503", "msg": "transient unavailable"})
+                    return
+
+                self._send_json(404, {"code": "404", "msg": "not found"})
+
+            do_GET = _handle
+            do_POST = _handle
+            do_DELETE = _handle
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyScnetHandler)
+        server_box.append(srv)
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            prov = SCNetProvider(
+                user="u-alice",
+                access_key="AK-TEST",
+                secret_key="SK-TEST",
+                api_base=base_url,
+                www_base=base_url,
+                timeout_s=0.35,
+                get_retries=1,
+                retry_backoff_s=0.05,
+            )
+
+            # 1. GET transient RemoteDisconnected (center_101) AND GET transient timeout (list_101)
+            # BOTH retry once and succeed!
+            res1 = prov.list_instances()
+            self.assertEqual({i["id"] for i in res1["instances"]}, {"nb-101", "nb-202"})
+            self.assertNotIn("regionErrors", res1)
+            self.assertEqual(counts["center_101"], 2)
+            self.assertEqual(counts["list_101"], 2)
+
+            # 2. GET transient HTTP 503 retries once and succeeds!
+            counts["list_101"] = 0
+            modes["list_101"] = "status_503_once"
+            res_503 = prov.list_instances()
+            self.assertEqual({i["id"] for i in res_503["instances"]}, {"nb-101", "nb-202"})
+            self.assertEqual(counts["list_101"], 2)
+
+            # 3. Persistent timeout on region 101 records clean RuntimeError in regionErrors (NO 502 crash)
+            # while region 202 still returns its healthy instance!
+            counts["list_101"] = 0
+            modes["list_101"] = "timeout_always"
+            res_partial = prov.list_instances()
+            self.assertEqual([i["id"] for i in res_partial["instances"]], ["nb-202"])
+            self.assertEqual(counts["list_101"], 2)  # 1 initial + 1 retry
+            self.assertIn("101", res_partial.get("regionErrors") or {})
+            self.assertIn("timeout", res_partial["regionErrors"]["101"].lower())
+
+            # 4. Non-idempotent POST MUST NEVER retry on RemoteDisconnected, timeout, or 503!
+            for post_mode in ("disconnect", "timeout", "status_503"):
+                counts["post_stop"] = 0
+                modes["post_stop"] = post_mode
+                with self.assertRaises(RuntimeError):
+                    prov.power_action("nb-101", "off", cluster_id="101")
+                self.assertEqual(counts["post_stop"], 1, f"POST must NEVER retry on {post_mode}")
+
+            # 5. Non-idempotent DELETE MUST NEVER retry on 503 or RemoteDisconnected!
+            for del_mode in ("status_503", "disconnect"):
+                counts["delete_job"] = 0
+                modes["delete_job"] = del_mode
+                with self.assertRaises(RuntimeError):
+                    prov.cancel_hpc_job("101", "jm-1", "9001")
+                self.assertEqual(counts["delete_job"], 1, f"DELETE must NEVER retry on {del_mode}")
+        finally:
+            shutdown_ev.set()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3.0)
+
     def test_mornai_ok_false_ssrf_guard_billing_false_and_safe_ports(self) -> None:
         # file:// SSRF MUST be rejected immediately
         with self.assertRaises(ValueError):

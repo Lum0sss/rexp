@@ -1,5 +1,14 @@
 // Pure helpers for the cloud page: no React / lucide imports, so they run under `node --test`.
-import type { Capabilities, CloudInstance, CloudPowerAction, CloudRegionErrors, CloudSshInfo } from "../../types";
+import type {
+  Capabilities,
+  CloudInstance,
+  CloudPowerAction,
+  CloudRegionErrors,
+  CloudSlurmAttachment,
+  CloudSlurmAttachmentsResponse,
+  CloudSlurmAttachPayload,
+  CloudSshInfo,
+} from "../../types";
 
 export const PROVIDER_SHORT: Record<string, string> = { autodl: "AutoDL", scnet: "SCNet", mornai: "MornAI" };
 
@@ -237,4 +246,199 @@ export function webTerminalHint(info: Partial<CloudSshInfo> | null | undefined):
   const hint = String(info?.commandHint ?? "").trim();
   if (!hint || /^ssh\b/.test(hint)) return null;
   return clip(hint.replace(/[^\w .:/@-]/g, ""), 40) || null;
+}
+
+// ── Cloud instance → Slurm node ──────────────────────────────────────────────
+// `GET /api/plugins/cloud/slurm-attachments` + admin `…/slurm-attach` / `…/slurm-detach`
+// (rexp/hub/slurm_cloud.py). Whatever shape a Hub answers, the page only ever sees the normalised
+// records below: missing / partial fields can never crash a card.
+
+/** Partition a Hub attaches cloud instances to unless configured otherwise. */
+export const DEFAULT_SLURM_CLOUD_PARTITION = "zone-cloud";
+
+/** Statuses that still own a Slurm node, an SSH tunnel or both (`detached` owns nothing). */
+const SLURM_ACTIVE: ReadonlySet<string> = new Set(["attached", "attaching", "error"]);
+
+function text(v: unknown): string {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
+function intIn(v: unknown, min: number, max: number): number | null {
+  const n = typeof v === "number" ? v : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : Number.NaN;
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
+function record(v: unknown): Record<string, unknown> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+
+/**
+ * One attachment from any Hub version (camelCase, or the snake_case of a raw DB row), or null
+ * without a provider + instance id. A missing status means "attached": the Hub lists only
+ * non-detached rows unless `includeDetached` is asked for.
+ */
+export function normalizeSlurmAttachment(raw: unknown): CloudSlurmAttachment | null {
+  const r = record(raw);
+  const provider = text(r.provider).toLowerCase();
+  const instanceId = text(r.instanceId ?? r.instance_id);
+  if (!provider || !instanceId) return null;
+  return {
+    provider,
+    instanceId,
+    nodeName: text(r.nodeName ?? r.node_name),
+    partition: text(r.partition),
+    localPort: intIn(r.localPort ?? r.local_port, 1, 65535),
+    sshHost: text(r.sshHost ?? r.ssh_host),
+    sshPort: intIn(r.sshPort ?? r.ssh_port, 1, 65535),
+    sshUser: text(r.sshUser ?? r.ssh_user),
+    jumpHost: text(r.jumpHost ?? r.jump_host),
+    gpuType: text(r.gpuType ?? r.gpu_type),
+    gpuCount: intIn(r.gpuCount ?? r.gpu_count, 0, 1024) ?? 0,
+    status: text(r.status).toLowerCase() || "attached",
+    tunnelPid: intIn(r.tunnelPid ?? r.tunnel_pid, 1, 2 ** 31),
+    attachedAtMs: intIn(r.attachedAtMs ?? r.attached_at_ms, 1, Number.MAX_SAFE_INTEGER),
+    updatedAtMs: intIn(r.updatedAtMs ?? r.updated_at_ms, 1, Number.MAX_SAFE_INTEGER),
+    lastError: clip(text(r.lastError ?? r.last_error), 240),
+    createdBy: text(r.createdBy ?? r.created_by),
+    mock: r.mock === true,
+  };
+}
+
+/** The list answer with safe defaults; `enabled` is fail-closed (anything but `true` hides 接入 Slurm). */
+export function normalizeSlurmAttachments(raw: unknown): CloudSlurmAttachmentsResponse {
+  const r = record(raw);
+  const rows = Array.isArray(r.attachments) ? r.attachments : [];
+  return {
+    enabled: r.enabled === true,
+    mock: r.mock === true,
+    autoAttachProviders: Array.isArray(r.autoAttachProviders) ? r.autoAttachProviders.map(text).filter(Boolean) : [],
+    partition: text(r.partition) || DEFAULT_SLURM_CLOUD_PARTITION,
+    attachments: rows.map(normalizeSlurmAttachment).filter((a): a is CloudSlurmAttachment => a !== null),
+  };
+}
+
+/** Same `provider:id` identity as `instKey`, case-folded on the provider (the Hub lower-cases it). */
+export function slurmKey(provider: string, instanceId: string): string {
+  return `${String(provider ?? "").trim().toLowerCase()}:${String(instanceId ?? "").trim()}`;
+}
+
+/** Still owns a Slurm node / tunnel: attached, attaching, or failed half-way (`error`). */
+export function isSlurmActive(att: Pick<CloudSlurmAttachment, "status"> | null | undefined): boolean {
+  return Boolean(att) && SLURM_ACTIVE.has(String(att?.status ?? ""));
+}
+
+/** Active attachments by `slurmKey`; a duplicate keeps the most recently updated row. */
+export function indexSlurmAttachments(
+  list: ReadonlyArray<CloudSlurmAttachment> | null | undefined
+): ReadonlyMap<string, CloudSlurmAttachment> {
+  const out = new Map<string, CloudSlurmAttachment>();
+  for (const att of list ?? []) {
+    if (!isSlurmActive(att)) continue;
+    const key = slurmKey(att.provider, att.instanceId);
+    const prev = out.get(key);
+    if (!prev || (att.updatedAtMs ?? 0) > (prev.updatedAtMs ?? 0)) out.set(key, att);
+  }
+  return out;
+}
+
+/** The active attachment of one instance, or null. */
+export function slurmAttachmentOf(
+  index: ReadonlyMap<string, CloudSlurmAttachment>,
+  inst: Pick<CloudInstance, "provider" | "id">
+): CloudSlurmAttachment | null {
+  return index.get(slurmKey(String(inst.provider), inst.id)) ?? null;
+}
+
+/**
+ * Whether 接入 Slurm may be offered: the Hub has cloud-to-Slurm enabled, the instance runs with its
+ * GPUs (`billing`: never no-GPU mode, a transition, a failure or shut down), and it is not already
+ * attached / attaching (a failed `error` attachment may be retried). A `--mock` demo instance is
+ * attachable only on a mock Hub, whose Slurm side is simulated too.
+ */
+export function canAttachToSlurm(
+  inst: Pick<CloudInstance, "status" | "startMode" | "nonGpuMode" | "mock">,
+  att: Pick<CloudSlurmAttachment, "status"> | null | undefined,
+  slurm: Pick<CloudSlurmAttachmentsResponse, "enabled" | "mock"> | null | undefined
+): boolean {
+  if (!slurm || slurm.enabled !== true) return false;
+  if (phaseOfInstance(inst) !== "billing") return false;
+  if (inst.mock === true && slurm.mock !== true) return false;
+  const s = String(att?.status ?? "");
+  return s !== "attached" && s !== "attaching";
+}
+
+/**
+ * Whether 移出 Slurm may be offered: any active attachment. Not gated on `enabled` — the Hub still
+ * detaches a node attached before cloud-to-Slurm was switched off, and nothing else could clean it up.
+ */
+export function canDetachFromSlurm(att: Pick<CloudSlurmAttachment, "status"> | null | undefined): boolean {
+  return isSlurmActive(att);
+}
+
+export type SlurmTone = "accent" | "warn" | "crit" | "standby";
+
+const SLURM_STATUS_META: Record<string, { label: string; tone: SlurmTone }> = {
+  attached: { label: "Slurm 已接入", tone: "accent" },
+  attaching: { label: "Slurm 接入中", tone: "warn" },
+  error: { label: "Slurm 接入异常", tone: "crit" },
+  detached: { label: "Slurm 已移出", tone: "standby" },
+};
+
+/** Badge label + tone of an attachment status (unknown statuses stay readable, neutral). */
+export function slurmStatusMeta(status: string | null | undefined): { label: string; tone: SlurmTone } {
+  const s = String(status ?? "").trim().toLowerCase();
+  return SLURM_STATUS_META[s] ?? { label: s ? `Slurm ${clip(s, 24)}` : "Slurm 状态未知", tone: "standby" };
+}
+
+/** The partition the node sits in: its own, else the Hub default, else `zone-cloud`. */
+export function slurmPartitionOf(att: Pick<CloudSlurmAttachment, "partition"> | null | undefined, fallback?: string | null): string {
+  return text(att?.partition) || text(fallback) || DEFAULT_SLURM_CLOUD_PARTITION;
+}
+
+/** Hub-side tunnel port as text ("16818"), or null when the Hub did not report a valid one. */
+export function slurmPortText(att: Pick<CloudSlurmAttachment, "localPort"> | null | undefined): string | null {
+  const p = att?.localPort;
+  return typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535 ? String(p) : null;
+}
+
+/** One-line summary for tooltips / toasts: "node / zone-cloud / 端口 16818" (never a middle dot). */
+export function slurmSummary(att: Pick<CloudSlurmAttachment, "nodeName" | "partition" | "localPort">, fallbackPartition?: string | null): string {
+  const port = slurmPortText(att);
+  return [att.nodeName || "—", slurmPartitionOf(att, fallbackPartition), port ? `端口 ${port}` : null].filter(Boolean).join(" / ");
+}
+
+/** 接入 Slurm, or 重新接入 after a failed attempt. */
+export function slurmAttachLabel(att: Pick<CloudSlurmAttachment, "status"> | null | undefined): string {
+  return String(att?.status ?? "") === "error" ? "重新接入" : "接入 Slurm";
+}
+
+/**
+ * The attach body actually sent: only meaningful fields (non-empty trimmed strings, a GPU count in
+ * 0..64); everything else is left for the Hub to derive from the instance.
+ */
+export function slurmAttachBody(payload: CloudSlurmAttachPayload | null | undefined): CloudSlurmAttachPayload {
+  const p = payload ?? {};
+  const out: CloudSlurmAttachPayload = {};
+  for (const k of ["nodeName", "partition", "gpuType", "jumpHost", "sshKey"] as const) {
+    const v = typeof p[k] === "string" ? (p[k] as string).trim() : "";
+    if (v) out[k] = v;
+  }
+  if (typeof p.gpuCount === "number" && Number.isInteger(p.gpuCount) && p.gpuCount >= 0 && p.gpuCount <= 64) out.gpuCount = p.gpuCount;
+  return out;
+}
+
+/**
+ * The list with `att` put in place of the same instance's row (or appended) — the attach / detach
+ * answer shown at once, before the next poll. `null` (a Hub without the routes) stays `null`.
+ */
+export function withSlurmAttachment(
+  resp: CloudSlurmAttachmentsResponse | null,
+  att: CloudSlurmAttachment | null | undefined
+): CloudSlurmAttachmentsResponse | null {
+  if (!resp || !att) return resp;
+  const key = slurmKey(att.provider, att.instanceId);
+  const rest = resp.attachments.filter((a) => slurmKey(a.provider, a.instanceId) !== key);
+  return { ...resp, attachments: [att, ...rest] };
 }

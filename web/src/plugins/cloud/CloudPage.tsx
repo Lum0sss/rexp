@@ -6,16 +6,19 @@ import {
   FlaskConical,
   KeyRound,
   MapPin,
+  Network,
   Play,
   Power,
   RefreshCw,
   Trash2,
   TriangleAlert,
+  Unplug,
   Wallet,
+  X,
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CopyField } from "../../components/ui/CopyButton";
-import { ConfirmDialog } from "../../components/ui/Dialog";
+import { ConfirmDialog, Dialog, DialogTitle } from "../../components/ui/Dialog";
 import { Pill } from "../../components/ui/Pill";
 import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
@@ -29,12 +32,18 @@ import type {
   CloudPowerAction,
   CloudProviderState,
   CloudProviderStatus,
+  CloudSlurmAttachment,
+  CloudSlurmAttachmentsResponse,
+  CloudSlurmAttachPayload,
   CloudWallet,
 } from "../../types";
 import {
   burnByCurrency,
+  canAttachToSlurm,
+  canDetachFromSlurm,
   canNonGpuOf,
   inBillingLane,
+  indexSlurmAttachments,
   instKey,
   money,
   moneyList,
@@ -44,10 +53,18 @@ import {
   PROVIDER_SHORT,
   regionErrorList,
   scaleTotals,
+  slurmAttachLabel,
+  slurmAttachmentOf,
+  slurmPartitionOf,
+  slurmPortText,
+  slurmStatusMeta,
+  slurmSummary,
   sshCommandOf,
   undoActionOf,
   webTerminalHint,
+  withSlurmAttachment,
   type Phase,
+  type SlurmTone,
 } from "./cloud-model";
 import { ColabPanel } from "./ColabPanel";
 import { ScnetHpcPanel } from "./ScnetHpcPanel";
@@ -75,6 +92,21 @@ interface SshLookup {
 
 type CapsById = Record<string, Partial<Capabilities> | undefined>;
 
+/** The instance a 移出 Slurm confirmation is about, with the attachment as shown when it was asked. */
+interface DetachTarget {
+  inst: CloudInstance;
+  att: CloudSlurmAttachment;
+}
+
+/** `prev` with `key` switched on / off; the same set back when nothing changes (no re-render). */
+function toggled(prev: ReadonlySet<string>, key: string, on: boolean): ReadonlySet<string> {
+  if (prev.has(key) === on) return prev;
+  const next = new Set(prev);
+  if (on) next.add(key);
+  else next.delete(key);
+  return next;
+}
+
 export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [providers, setProviders] = useState<CloudProviderStatus[]>([]);
   const [providerStates, setProviderStates] = useState<Record<string, CloudProviderState>>({});
@@ -87,7 +119,12 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [sshLookups, setSshLookups] = useState<Record<string, SshLookup>>({});
   const [releaseTarget, setReleaseTarget] = useState<CloudInstance | null>(null);
+  // Cloud → Slurm: null = the Hub has no such routes (older Hub), so no Slurm control is rendered.
+  const [slurm, setSlurm] = useState<CloudSlurmAttachmentsResponse | null>(null);
+  const [slurmBusyIds, setSlurmBusyIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [detachTarget, setDetachTarget] = useState<DetachTarget | null>(null);
   const isAdmin = ctx.user?.role === "admin";
+  const refreshSnapshot = ctx.refreshSnapshot;
   const visible = usePageVisible();
   // Race guards: the 20 s poll, manual refresh and post-action refreshes overlap; only the newest
   // request may write state, and nothing (including a toast's 撤销) writes after unmount.
@@ -103,13 +140,12 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const setBusy = useCallback((key: string, on: boolean) => {
     if (!mountedRef.current) return;
-    setBusyIds((prev) => {
-      if (prev.has(key) === on) return prev;
-      const next = new Set(prev);
-      if (on) next.add(key);
-      else next.delete(key);
-      return next;
-    });
+    setBusyIds((prev) => toggled(prev, key, on));
+  }, []);
+
+  const setSlurmBusy = useCallback((key: string, on: boolean) => {
+    if (!mountedRef.current) return;
+    setSlurmBusyIds((prev) => toggled(prev, key, on));
   }, []);
 
   const load = useCallback(async () => {
@@ -118,13 +154,22 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     const current = () => mountedRef.current && seq === reqSeqRef.current;
     setRefreshing(true);
     try {
-      const [p, inst] = await Promise.all([api.getCloudProviders(), api.getCloudInstances()]);
+      const [p, inst, slurmRes] = await Promise.all([
+        api.getCloudProviders(),
+        api.getCloudInstances(),
+        // Never fails the page: an older Hub resolves null, a transient error keeps the last list.
+        api.listCloudSlurmAttachments().then(
+          (r) => ({ ok: true as const, r }),
+          () => ({ ok: false as const, r: null })
+        ),
+      ]);
       if (!current()) return;
       const list = p.providers ?? [];
       const insts = inst.instances ?? [];
       setProviders(list);
       setProviderStates(inst.providers ?? {});
       setInstances(insts);
+      if (slurmRes.ok) setSlurm(slurmRes.r);
       // A looked-up SSH endpoint is only valid while that instance stays up (ports change on restart).
       const live = new Set(insts.filter((i) => inBillingLane(phaseOfInstance(i))).map(instKey));
       setSshLookups((prev) => {
@@ -253,6 +298,72 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   }, []);
 
+  /** Admin 接入 Slurm: the badge shows the Hub's answer at once, then the list + fleet snapshot reload. */
+  const attachSlurm = useCallback(
+    async (inst: CloudInstance, payload: CloudSlurmAttachPayload = {}) => {
+      const key = instKey(inst);
+      setSlurmBusy(key, true);
+      try {
+        const res = await api.attachCloudSlurm(String(inst.provider), inst.id, payload);
+        const att = res.attachment;
+        if (att && mountedRef.current) setSlurm((prev) => withSlurmAttachment(prev, att));
+        const node = att?.nodeName || inst.name;
+        const meta = slurmStatusMeta(att?.status ?? "attached");
+        const port = att ? slurmPortText(att) : null;
+        toast.push(
+          att?.status === "error"
+            ? { tone: "crit", text: `${inst.name} 接入 Slurm 未完成`, detail: att.lastError || "Hub 未返回原因，可稍后重新接入" }
+            : {
+                tone: "ok",
+                text: `${meta.label}：${node}`,
+                detail: `分区 ${slurmPartitionOf(att, payload.partition)}${port ? `，隧道端口 ${port}` : ""}；立即可在作业选卡中选用`,
+              }
+        );
+        // The new node card comes from the fleet snapshot: refresh it now instead of waiting for SSE.
+        if (mountedRef.current) await Promise.all([load(), refreshSnapshot().catch(() => undefined)]);
+      } catch (err) {
+        toast.push({ tone: "crit", text: `${inst.name} 接入 Slurm 失败`, detail: errorText(err) });
+      } finally {
+        setSlurmBusy(key, false);
+      }
+    },
+    [load, refreshSnapshot, setSlurmBusy]
+  );
+
+  /** Only after the dialog's explicit confirmation: dismissing it never reaches this. */
+  const confirmDetach = async () => {
+    const target = detachTarget;
+    if (!target) return;
+    const { inst, att } = target;
+    const key = instKey(inst);
+    // Undo = attach again under the same name and partition (only while the Hub still allows attaching).
+    const canUndo = slurm?.enabled === true;
+    setSlurmBusy(key, true);
+    try {
+      const res = await api.detachCloudSlurm(String(inst.provider), inst.id);
+      const node = res.nodeName || att.nodeName || inst.name;
+      if (mountedRef.current) {
+        setSlurm((prev) => withSlurmAttachment(prev, { ...(res.attachment ?? att), status: "detached" }));
+        setDetachTarget(null);
+      }
+      toast.push({
+        tone: "ok",
+        text: `已移出 Slurm：${node}`,
+        detail: "SSH 隧道已停止，节点已移除；云实例仍在运行并计费",
+        action: canUndo
+          ? { label: "撤销", run: () => void attachSlurm(inst, { nodeName: att.nodeName, partition: att.partition }) }
+          : undefined,
+      });
+      if (mountedRef.current) await Promise.all([load(), refreshSnapshot().catch(() => undefined)]);
+    } catch (err) {
+      toast.push({ tone: "crit", text: `${att.nodeName || inst.name} 移出 Slurm 失败`, detail: errorText(err) });
+    } finally {
+      setSlurmBusy(key, false);
+    }
+  };
+
+  const slurmIndex = useMemo(() => indexSlurmAttachments(slurm?.attachments), [slurm]);
+
   const configuredById = useMemo(
     () => Object.fromEntries(providers.map((p) => [String(p.id), p.configured])) as Record<string, boolean | undefined>,
     [providers]
@@ -278,6 +389,11 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     onPower: power,
     onRelease: setReleaseTarget,
     onLookupSsh: lookupSsh,
+    slurm,
+    slurmIndex,
+    slurmBusyIds,
+    onAttachSlurm: attachSlurm,
+    onDetachSlurm: (inst: CloudInstance, att: CloudSlurmAttachment) => setDetachTarget({ inst, att }),
   };
 
   return (
@@ -391,9 +507,162 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         onConfirm={() => void confirmRelease()}
         onClose={() => setReleaseTarget(null)}
       />
+
+      <SlurmDetachDialog
+        target={detachTarget}
+        fallbackPartition={slurm?.partition}
+        busy={detachTarget !== null && slurmBusyIds.has(instKey(detachTarget.inst))}
+        onConfirm={() => void confirmDetach()}
+        onClose={() => setDetachTarget(null)}
+      />
     </div>
   );
 };
+
+/**
+ * 移出 Slurm asks first (shared Radix dialog): what stops, what is removed, and — the question every
+ * admin has — that the cloud VM keeps running and billing. Dismissing (保留 / Esc / overlay / ✕)
+ * sends nothing; only 移出 Slurm POSTs `{ confirm: true }`.
+ */
+function SlurmDetachDialog({
+  target,
+  fallbackPartition,
+  busy,
+  onConfirm,
+  onClose,
+}: {
+  target: DetachTarget | null;
+  fallbackPartition: string | undefined;
+  busy: boolean;
+  onConfirm: () => void;
+  onClose: () => void;
+}) {
+  const att = target?.att;
+  const partition = slurmPartitionOf(att, fallbackPartition);
+  const port = att ? slurmPortText(att) : null;
+  return (
+    <Dialog open={target !== null} onClose={busy ? () => {} : onClose} className="max-w-[480px]" testId="cloud-slurm-detach-dialog">
+      {target && att && (
+        <>
+          <div className="flex items-start gap-3">
+            <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-warn/10 ring-1 ring-inset ring-warn/25">
+              <Unplug className="size-[18px] text-warn" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="break-words text-[15px] font-semibold tracking-[-0.01em] text-ink [overflow-wrap:anywhere]">
+                将 {target.inst.name} 移出 Slurm？
+              </DialogTitle>
+              <p className="mt-1 text-[12.5px] text-ink-3">确认后立即生效，之后可随时重新接入</p>
+            </div>
+            <Button size="icon-sm" variant="ghost" icon={X} onClick={onClose} disabled={busy} aria-label="关闭（Esc）" />
+          </div>
+
+          <ul className="mt-4 space-y-2.5 text-[12.5px] leading-snug text-ink-2" data-testid="cloud-slurm-detach-effects">
+            <li className="flex min-w-0 items-start gap-2">
+              <Unplug className="mt-px size-3.5 shrink-0 text-warn" />
+              <span className="min-w-0">
+                停止 Hub 到该实例的 SSH 隧道
+                {port && (
+                  <>
+                    （端口 <span className="font-mono tabular-nums text-ink">{port}</span>）
+                  </>
+                )}
+              </span>
+            </li>
+            <li className="flex min-w-0 items-start gap-2">
+              <Network className="mt-px size-3.5 shrink-0 text-warn" />
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                从分区 <span className="font-mono text-ink">{partition}</span> 和节点监控中移除节点{" "}
+                <span className="font-mono text-ink">{att.nodeName || "—"}</span>，移出前请确认该节点上没有正在运行的作业
+              </span>
+            </li>
+            <li className="flex min-w-0 items-start gap-2">
+              <Wallet className="mt-px size-3.5 shrink-0 text-ink-3" />
+              <span className="min-w-0">
+                <b className="font-medium text-ink">不会关机</b>：云实例继续运行并按量计费
+              </span>
+            </li>
+          </ul>
+
+          <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" size="md" onClick={onClose} disabled={busy} data-testid="cloud-slurm-detach-keep">
+              保留
+            </Button>
+            <Button
+              variant="danger"
+              size="md"
+              icon={Unplug}
+              iconClassName={busy ? "opacity-40" : undefined}
+              onClick={onConfirm}
+              disabled={busy}
+              data-testid="cloud-slurm-detach-confirm"
+            >
+              {busy ? "移出中…" : "移出 Slurm"}
+            </Button>
+          </div>
+        </>
+      )}
+    </Dialog>
+  );
+}
+
+const SLURM_TONE: Record<SlurmTone, { box: string; text: string }> = {
+  accent: { box: "bg-accent/[0.05] ring-accent/20", text: "text-accent" },
+  warn: { box: "bg-warn/[0.05] ring-warn/25", text: "text-warn" },
+  crit: { box: "bg-crit/[0.05] ring-crit/25", text: "text-crit" },
+  standby: { box: "bg-surface-2 ring-line", text: "text-ink-3" },
+};
+
+/**
+ * The instance's Slurm membership, apart from billing: a tinted strip (status label + icon, then the
+ * node name, partition and tunnel port as separate labelled tokens) so "which Slurm node is this VM"
+ * reads at a glance. Spans the whole row on desktop; sits under the billing status on phones.
+ */
+function SlurmStrip({ att, fallbackPartition }: { att: CloudSlurmAttachment; fallbackPartition: string | undefined }) {
+  const meta = slurmStatusMeta(att.status);
+  const tone = SLURM_TONE[meta.tone];
+  const partition = slurmPartitionOf(att, fallbackPartition);
+  const port = slurmPortText(att);
+  return (
+    <div
+      data-testid="cloud-slurm-badge"
+      data-status={att.status}
+      data-node={att.nodeName}
+      title={`${meta.label}：${slurmSummary(att, fallbackPartition)}`}
+      className={cn(
+        "flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-lg px-2.5 py-1.5 text-[11.5px] ring-1 ring-inset lg:order-last lg:col-span-full",
+        tone.box
+      )}
+    >
+      <span className={cn("inline-flex shrink-0 items-center gap-1.5 font-medium", tone.text)}>
+        <Network className="size-3.5 shrink-0" />
+        {meta.label}
+      </span>
+      <span className="min-w-0 font-mono text-ink [overflow-wrap:anywhere]" data-testid="cloud-slurm-node">
+        {att.nodeName || "—"}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1 text-ink-3">
+        分区
+        <span className="font-mono text-ink-2" data-testid="cloud-slurm-partition">
+          {partition}
+        </span>
+      </span>
+      {port && (
+        <span className="inline-flex shrink-0 items-center gap-1 text-ink-3">
+          隧道端口
+          <span className="font-mono tabular-nums text-ink-2" data-testid="cloud-slurm-port">
+            {port}
+          </span>
+        </span>
+      )}
+      {att.status === "error" && att.lastError && (
+        <span className="line-clamp-2 w-full min-w-0 break-words text-[11px] text-crit [overflow-wrap:anywhere]" title={att.lastError}>
+          {att.lastError}
+        </span>
+      )}
+    </div>
+  );
+}
 
 const PLACEHOLDER: CloudProviderStatus[] = [
   { id: "autodl", name: "AutoDL", configured: false, enabled: true },
@@ -534,6 +803,12 @@ interface LaneSharedProps {
   onPower: (inst: CloudInstance, action: CloudPowerAction) => void;
   onRelease: (inst: CloudInstance) => void;
   onLookupSsh: (inst: CloudInstance) => void;
+  /** null = a Hub without the cloud-to-Slurm routes: no badge, no button. */
+  slurm: CloudSlurmAttachmentsResponse | null;
+  slurmIndex: ReadonlyMap<string, CloudSlurmAttachment>;
+  slurmBusyIds: ReadonlySet<string>;
+  onAttachSlurm: (inst: CloudInstance) => void;
+  onDetachSlurm: (inst: CloudInstance, att: CloudSlurmAttachment) => void;
 }
 
 function InstanceLane({
@@ -550,6 +825,11 @@ function InstanceLane({
   onPower,
   onRelease,
   onLookupSsh,
+  slurm,
+  slurmIndex,
+  slurmBusyIds,
+  onAttachSlurm,
+  onDetachSlurm,
 }: LaneSharedProps & {
   title: string;
   hint: string;
@@ -581,6 +861,7 @@ function InstanceLane({
           {items.map((inst) => {
             const key = instKey(inst);
             const pid = String(inst.provider);
+            const att = slurm ? slurmAttachmentOf(slurmIndex, inst) : null;
             return (
               <InstanceRow
                 key={key}
@@ -593,6 +874,13 @@ function InstanceLane({
                 onPower={onPower}
                 onRelease={onRelease}
                 onLookupSsh={onLookupSsh}
+                slurmAtt={att}
+                slurmPartition={slurm?.partition}
+                canAttachSlurm={isAdmin && canAttachToSlurm(inst, att, slurm)}
+                canDetachSlurm={isAdmin && canDetachFromSlurm(att)}
+                slurmBusy={slurmBusyIds.has(key)}
+                onAttachSlurm={onAttachSlurm}
+                onDetachSlurm={onDetachSlurm}
               />
             );
           })}
@@ -614,6 +902,13 @@ function InstanceRow({
   onPower,
   onRelease,
   onLookupSsh,
+  slurmAtt,
+  slurmPartition,
+  canAttachSlurm,
+  canDetachSlurm,
+  slurmBusy,
+  onAttachSlurm,
+  onDetachSlurm,
 }: {
   inst: CloudInstance;
   busy: boolean;
@@ -625,6 +920,14 @@ function InstanceRow({
   onPower: (inst: CloudInstance, action: CloudPowerAction) => void;
   onRelease: (inst: CloudInstance) => void;
   onLookupSsh: (inst: CloudInstance) => void;
+  /** Active Slurm attachment (attached / attaching / error), or null. */
+  slurmAtt: CloudSlurmAttachment | null;
+  slurmPartition: string | undefined;
+  canAttachSlurm: boolean;
+  canDetachSlurm: boolean;
+  slurmBusy: boolean;
+  onAttachSlurm: (inst: CloudInstance) => void;
+  onDetachSlurm: (inst: CloudInstance, att: CloudSlurmAttachment) => void;
 }) {
   const phase = phaseOfInstance(inst);
   const meta = PHASE_META[phase];
@@ -720,6 +1023,8 @@ function InstanceRow({
         </div>
       </div>
 
+      {slurmAtt && <SlurmStrip att={slurmAtt} fallbackPartition={slurmPartition} />}
+
       <div className="min-w-0" data-testid="cloud-ssh">
         {listedCmd || lookup?.cmd ? (
           <div className="min-w-0">
@@ -765,7 +1070,41 @@ function InstanceRow({
       </div>
 
       {isAdmin ? (
-        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end" aria-busy={busy || undefined}>
+        <div className="flex flex-wrap items-center justify-start gap-1.5 lg:justify-end" aria-busy={busy || slurmBusy || undefined}>
+          {/* 接入 / 移出 Slurm toggle in one place; billing actions follow. */}
+          {canAttachSlurm && (
+            <Button
+              size="xs"
+              variant="secondary"
+              icon={Network}
+              iconClassName={slurmBusy ? "opacity-40" : undefined}
+              disabled={slurmBusy}
+              onClick={() => onAttachSlurm(inst)}
+              data-testid="cloud-slurm-attach"
+              title={
+                slurmBusy
+                  ? "正在接入 Slurm…"
+                  : `注册为 Slurm 节点（分区 ${slurmPartitionOf(slurmAtt, slurmPartition)}）：立即出现在节点监控与作业选卡，云实例计费不变`
+              }
+            >
+              {slurmBusy ? "接入中…" : slurmAttachLabel(slurmAtt)}
+            </Button>
+          )}
+          {canDetachSlurm && slurmAtt && (
+            <Button
+              size="xs"
+              variant="ghost"
+              icon={Unplug}
+              iconClassName={slurmBusy ? "opacity-40" : undefined}
+              disabled={slurmBusy}
+              onClick={() => onDetachSlurm(inst, slurmAtt)}
+              data-testid="cloud-slurm-detach"
+              className="ring-1 ring-inset ring-line"
+              title={slurmBusy ? "处理中…" : "停止 SSH 隧道，把节点移出 Slurm 与节点监控（需确认，不会关机）"}
+            >
+              {slurmBusy ? "处理中…" : "移出 Slurm"}
+            </Button>
+          )}
           {canPower &&
             (phase === "off" || phase === "failed" ? (
               <Button

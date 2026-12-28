@@ -90,29 +90,61 @@ export function isZoneId(z: unknown): z is ZoneId {
   return typeof z === "string" && ZONE_IDS.has(z);
 }
 
-/** A physical zone carried as a Slurm partition / feature tag (`zone-*`; `cloud` is never a tag). */
-function isZoneTag(t: string): t is ZoneId {
-  return t.startsWith("zone-") && isZoneId(t);
+/**
+ * Slurm spellings of the cloud zone: the `zone-cloud` partition a Hub attaches cloud instances to
+ * (`rexp/hub/slurm_cloud.py` DEFAULT_CLOUD_PARTITION) and the bare `cloud` feature every attached
+ * node carries (also the only cloud marker when an admin picks a custom partition).
+ */
+const CLOUD_ZONE_TAGS: ReadonlySet<string> = new Set(["zone-cloud", "cloud"]);
+
+/**
+ * The zone a Slurm partition / feature tag (or a node's `zone` field) names: `zone-a` / `zone-b` /
+ * `zone-c` verbatim, `zone-cloud` / `cloud` → `cloud`; anything else (`gpu`, `zone-x`) → null.
+ * Case-insensitive and trimmed.
+ */
+export function zoneOfTag(tag: unknown): ZoneId | null {
+  if (typeof tag !== "string") return null;
+  const t = tag.trim().toLowerCase();
+  if (CLOUD_ZONE_TAGS.has(t)) return "cloud";
+  return t.startsWith("zone-") && isZoneId(t) ? t : null;
+}
+
+/** First tag of the list that names a zone (`zoneOfTag`), else null. */
+function firstZoneOf(tags: ReadonlyArray<string> | null | undefined): ZoneId | null {
+  for (const t of tags ?? []) {
+    const z = zoneOfTag(t);
+    if (z) return z;
+  }
+  return null;
 }
 
 const CLOUD_PROVIDERS = new Set(["autodl", "scnet", "mornai"]);
 
+/**
+ * A node's zone: its `zone` field (an id, or a partition spelling such as `zone-cloud`), else a
+ * provider-native cloud node, else its first zone feature tag (a cloud instance attached to Slurm
+ * registers as a `static-ssh` / `mock` node tagged `zone-cloud` + `cloud`), else Zone A.
+ */
 export function nodeZone(node: Pick<NodeSnapshot, "zone" | "provider" | "features">): ZoneId {
-  const z = String(node.zone ?? "").toLowerCase();
-  if (isZoneId(z)) return z;
+  const fromField = zoneOfTag(node.zone);
+  if (fromField) return fromField;
   if (CLOUD_PROVIDERS.has(node.provider)) return "cloud";
-  return (node.features ?? []).find(isZoneTag) ?? "zone-a";
+  return firstZoneOf(node.features) ?? "zone-a";
 }
 
-/** First `zone-*` partition of a Slurm node (zones double as partitions), else Zone A. */
+/** First zone partition of a Slurm node (zones double as partitions; `zone-cloud` → cloud), else Zone A. */
 export function partitionZone(partitions: ReadonlyArray<string>): ZoneId {
-  return partitions.find(isZoneTag) ?? "zone-a";
+  return firstZoneOf(partitions) ?? "zone-a";
 }
 
-/** "Zone C（独立网）", "Zone A" (no tier configured), "Zone B（<configured name>）"; unknown ids verbatim. */
+/**
+ * "Zone C（独立网）", "Zone A" (no tier configured), "Zone B（<configured name>）"; a partition spelling
+ * reads as its zone (`zone-cloud` → 云端); unknown ids verbatim.
+ */
 export function zoneLabel(z: string, zoneLabels?: ZoneLabels | null): string {
-  const base = zoneMeta(z)?.label ?? z;
-  const tier = zoneDisplayTier(z, zoneLabels);
+  const id = zoneOfTag(z) ?? z;
+  const base = zoneMeta(id)?.label ?? id;
+  const tier = zoneDisplayTier(id, zoneLabels);
   return tier ? `${base}（${tier}）` : base;
 }
 
@@ -296,7 +328,8 @@ export function featureLabel(f: string): string {
   if (/^pcie\d$/.test(k)) return `PCIe ${k.slice(4)}.0`;
   const vram = /^vram(\d+)g$/.exec(k);
   if (vram) return `${vram[1]}G 显存`;
-  if (isZoneTag(k)) return ZONES.find((z) => z.id === k)?.label ?? k;
+  const zone = zoneOfTag(k);
+  if (zone) return zoneMeta(zone)?.label ?? k;
   if (/^(rtx|gtx|tesla|[avhlb])\d/.test(k)) return gpuTypeLabel(k);
   return f;
 }
@@ -311,7 +344,8 @@ export function featureKind(f: string): FeatureKind {
   const k = f.toLowerCase();
   if ((CAPABILITY_FEATURES as readonly string[]).includes(k) || k === "fp64" || /^pcie\d$/.test(k)) return "capability";
   if (/^vram\d+g$/.test(k)) return "vram";
-  if (k.startsWith("zone-")) return "zone";
+  // `zone-*` partitions plus the bare `cloud` feature: the zone is shown on its own, never as a tag pill.
+  if (k.startsWith("zone-") || zoneOfTag(k) !== null) return "zone";
   if (/^(rtx|gtx|tesla|[avhlb])\d/.test(k)) return "model";
   return "other";
 }

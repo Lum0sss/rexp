@@ -1203,31 +1203,63 @@ def sanitize_node_for_client(node: Mapping[str, Any]) -> dict[str, Any]:
 
 DEFAULT_EXTERNAL_FREE_MEM_MIB = 16384.0
 DEFAULT_EXTERNAL_FREE_MEM_PCT = 75.0
-DEFAULT_EXTERNAL_MAX_UTIL = 5.0
+DEFAULT_EXTERNAL_MAX_SM_PCT = 5.0
+DEFAULT_EXTERNAL_MAX_MEM_PCT = 5.0
+DEFAULT_EXTERNAL_MAX_UTIL = DEFAULT_EXTERNAL_MAX_SM_PCT
 
 
 @dataclass(frozen=True)
 class ExternalThresholdPolicy:
-    """Free-VRAM availability threshold for tolerating light external GPU processes.
+    """Free-VRAM + process-level compute threshold for tolerating light external GPU processes.
+
+    Device-level NVML `GPU-Util` and `POWER` are NEVER used for occupancy or
+    light-occupied classification. Compute activity is evaluated strictly from
+    per-process `nvidia-smi pmon` SM (`max_sm_pct`) and memory-controller
+    (`max_mem_pct`) percentages alongside VRAM availability.
 
     When both `free_mem_mib > 0` and `free_mem_pct > 0`:
     - GPUs with `memTotalMiB > free_mem_mib` require `freeMiB >= free_mem_mib`.
     - GPUs with `memTotalMiB <= free_mem_mib` (e.g. 12 GiB / 16 GiB cards)
       automatically degrade to requiring `freePct >= free_mem_pct`.
-    Compute utilization must also satisfy `util <= max_util`.
     Setting both `free_mem_mib` and `free_mem_pct` to `0` or `None` disables
     tolerance (strict mode).
     """
 
     free_mem_mib: float | None = DEFAULT_EXTERNAL_FREE_MEM_MIB
     free_mem_pct: float | None = DEFAULT_EXTERNAL_FREE_MEM_PCT
-    max_util: float = DEFAULT_EXTERNAL_MAX_UTIL
+    max_sm_pct: float = DEFAULT_EXTERNAL_MAX_SM_PCT
+    max_mem_pct: float = DEFAULT_EXTERNAL_MAX_MEM_PCT
+
+    def __init__(
+        self,
+        free_mem_mib: float | None = DEFAULT_EXTERNAL_FREE_MEM_MIB,
+        free_mem_pct: float | None = DEFAULT_EXTERNAL_FREE_MEM_PCT,
+        max_sm_pct: float | None = None,
+        max_mem_pct: float = DEFAULT_EXTERNAL_MAX_MEM_PCT,
+        *,
+        max_util: float | None = None,
+    ) -> None:
+        eff_sm = (
+            max_sm_pct
+            if max_sm_pct is not None
+            else (max_util if max_util is not None else DEFAULT_EXTERNAL_MAX_SM_PCT)
+        )
+        object.__setattr__(self, "free_mem_mib", free_mem_mib)
+        object.__setattr__(self, "free_mem_pct", free_mem_pct)
+        object.__setattr__(self, "max_sm_pct", eff_sm)
+        object.__setattr__(self, "max_mem_pct", max_mem_pct)
+
+    @property
+    def max_util(self) -> float:
+        return self.max_sm_pct
 
     def to_dict(self) -> dict[str, float | None]:
         return {
             "freeMemMiB": self.free_mem_mib,
             "freeMemPct": self.free_mem_pct,
-            "maxUtil": self.max_util,
+            "maxSmPct": self.max_sm_pct,
+            "maxMemPct": self.max_mem_pct,
+            "maxUtil": self.max_sm_pct,
         }
 
 
@@ -1242,6 +1274,47 @@ def parse_finite_float(raw: Any) -> float | None:
     if not math.isfinite(val):
         return None
     return val
+
+
+def aggregate_process_compute_activity(
+    processes: Sequence[Mapping[str, Any]],
+) -> tuple[float | None, float | None]:
+    """Aggregate per-process `pmon` `(max_sm_pct, max_mem_pct)` across non-exempt GPU processes.
+
+    Returns:
+    - `(0.0, 0.0)` when `processes` is empty.
+    - `(None, None)` when processes exist without numeric `pmon` SM/MEM readings.
+    - `(float("nan"), ...)` for any axis carrying an explicitly malformed non-numeric/bool reading,
+      causing `evaluate_external_gpu_threshold` to fail closed.
+    """
+    if not processes:
+        return (0.0, 0.0)
+    max_sm: float | None = None
+    max_mem: float | None = None
+    sm_invalid = False
+    mem_invalid = False
+    for proc in processes:
+        if not isinstance(proc, Mapping):
+            continue
+        raw_sm = proc.get("smPct") if "smPct" in proc else proc.get("sm_pct")
+        if raw_sm is not None:
+            sm_val = parse_finite_float(raw_sm)
+            if sm_val is None:
+                sm_invalid = True
+            else:
+                sm_clamped = max(0.0, sm_val)
+                max_sm = sm_clamped if max_sm is None else max(max_sm, sm_clamped)
+        raw_mem = proc.get("memPct") if "memPct" in proc else proc.get("mem_pct")
+        if raw_mem is not None:
+            mem_val = parse_finite_float(raw_mem)
+            if mem_val is None:
+                mem_invalid = True
+            else:
+                mem_clamped = max(0.0, mem_val)
+                max_mem = mem_clamped if max_mem is None else max(max_mem, mem_clamped)
+    out_sm: float | None = float("nan") if sm_invalid else max_sm
+    out_mem: float | None = float("nan") if mem_invalid else max_mem
+    return (out_sm, out_mem)
 
 
 def extract_external_threshold_overrides(
@@ -1308,41 +1381,71 @@ def parse_external_threshold_policy(
         DEFAULT_EXTERNAL_FREE_MEM_PCT,
         allow_none=True,
     )
-    max_util = _extract_threshold_float(
+    max_sm_pct = _extract_threshold_float(
         sources,
-        ("externalMaxUtil", "external_max_util", "maxUtil", "max_util"),
-        DEFAULT_EXTERNAL_MAX_UTIL,
+        (
+            "externalMaxSmPct",
+            "external_max_sm_pct",
+            "maxSmPct",
+            "max_sm_pct",
+            "externalMaxUtil",
+            "external_max_util",
+            "maxUtil",
+            "max_util",
+        ),
+        DEFAULT_EXTERNAL_MAX_SM_PCT,
+        allow_none=False,
+    )
+    max_mem_pct = _extract_threshold_float(
+        sources,
+        ("externalMaxMemPct", "external_max_mem_pct", "maxMemPct", "max_mem_pct"),
+        DEFAULT_EXTERNAL_MAX_MEM_PCT,
         allow_none=False,
     )
     return ExternalThresholdPolicy(
         free_mem_mib=free_mem_mib,
         free_mem_pct=free_mem_pct,
-        max_util=DEFAULT_EXTERNAL_MAX_UTIL if max_util is None else float(max_util),
+        max_sm_pct=DEFAULT_EXTERNAL_MAX_SM_PCT if max_sm_pct is None else float(max_sm_pct),
+        max_mem_pct=DEFAULT_EXTERNAL_MAX_MEM_PCT if max_mem_pct is None else float(max_mem_pct),
     )
 
 
 def evaluate_external_gpu_threshold(
     mem_used_mib: float | int | None,
     mem_total_mib: float | int | None,
-    util: float | int | None,
-    has_procs: bool,
+    util: float | int | None = None,
+    has_procs: bool = False,
     policy: ExternalThresholdPolicy | None = None,
     *,
     busy_mem_mib: float = 500.0,
-    busy_util: float = 5.0,
+    busy_util: float | None = None,
+    sm_active: float | int | None = None,
+    dram_active: float | int | None = None,
+    busy_sm_pct: float = 5.0,
+    busy_mem_pct: float = 5.0,
+    pmon_available: bool = False,
 ) -> dict[str, Any]:
     """Classify a non-Slurm GPU into `idle`, `light_occupied`, or `external`.
 
+    Device-level NVML `GPU-Util` (`util` / `busy_util`) and `POWER` are NEVER used
+    in occupancy or light-occupied decisions. Only real process-level compute
+    signals (`has_procs`, `mem_used_mib`, and `pmon` `sm_active` / `dram_active`)
+    participate in classification.
+
     Fail-safe guarantees:
     - Unknown/non-positive `memTotalMiB <= 0` NEVER exempts an occupied GPU (`external`).
-    - Missing, bool, non-numeric, or non-finite VRAM/util readings NEVER exempt an occupied GPU (`external`).
-    - Compute utilization above `policy.max_util` always resolves to `external`.
+    - Missing, bool, non-numeric, or non-finite `mem_used_mib` fails closed (`external`).
+    - Malformed (bool/non-numeric/non-finite) `sm_active` or `dram_active` fails closed (`external`).
+    - Process-level `sm_active > policy.max_sm_pct` or `dram_active > policy.max_mem_pct`
+      always resolves to `external`.
     """
+    _ = (util, busy_util, pmon_available)
     eff_policy = policy if policy is not None else ExternalThresholdPolicy()
 
     used = parse_finite_float(mem_used_mib)
     total = parse_finite_float(mem_total_mib)
-    u = parse_finite_float(util)
+    sm = parse_finite_float(sm_active)
+    dram = parse_finite_float(dram_active)
 
     free_mib: float | None = None
     free_pct: float | None = None
@@ -1352,32 +1455,67 @@ def evaluate_external_gpu_threshold(
         raw_free_pct = (free_mib / total) * 100.0
         free_pct = round(raw_free_pct, 2)
 
-    used_invalid = (mem_used_mib is not None) and (used is None)
-    util_invalid = (util is not None) and (u is None)
+    sm_invalid = (sm_active is not None) and (sm is None)
+    dram_invalid = (dram_active is not None) and (dram is None)
     occupied = (
         bool(has_procs)
-        or used_invalid
-        or (used is not None and used > float(busy_mem_mib))
-        or util_invalid
-        or (u is not None and u > float(busy_util))
+        or (used is None)
+        or (used > float(busy_mem_mib))
+        or sm_invalid
+        or (sm is not None and sm > float(busy_sm_pct))
+        or dram_invalid
+        or (dram is not None and dram > float(busy_mem_pct))
     )
     if not occupied:
-        return {"status": "idle", "freeMiB": free_mib, "freePct": free_pct}
+        return {
+            "status": "idle",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": sm,
+            "dramActive": dram,
+        }
 
-    # Fail-closed: unknown/missing/invalid VRAM or util cannot be exempted
-    if free_mib is None or raw_free_pct is None or u is None:
-        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+    # Fail-closed: unknown/missing/invalid VRAM or malformed process-level SM/DRAM reading cannot be exempted
+    if free_mib is None or raw_free_pct is None or sm_invalid or dram_invalid:
+        return {
+            "status": "external",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": sm,
+            "dramActive": dram,
+        }
 
-    max_util_val = parse_finite_float(eff_policy.max_util)
-    if max_util_val is None or u > max_util_val:
-        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+    max_sm_val = parse_finite_float(eff_policy.max_sm_pct)
+    max_mem_val = parse_finite_float(eff_policy.max_mem_pct)
+    if max_sm_val is None or max_mem_val is None:
+        return {
+            "status": "external",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": sm,
+            "dramActive": dram,
+        }
+    if (sm is not None and sm > max_sm_val) or (dram is not None and dram > max_mem_val):
+        return {
+            "status": "external",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": sm,
+            "dramActive": dram,
+        }
 
     req_mib_val = parse_finite_float(eff_policy.free_mem_mib)
     req_pct_val = parse_finite_float(eff_policy.free_mem_pct)
     if (eff_policy.free_mem_mib is not None and req_mib_val is None) or (
         eff_policy.free_mem_pct is not None and req_pct_val is None
     ):
-        return {"status": "external", "freeMiB": free_mib, "freePct": free_pct}
+        return {
+            "status": "external",
+            "freeMiB": free_mib,
+            "freePct": free_pct,
+            "smActive": sm,
+            "dramActive": dram,
+        }
 
     req_mib = req_mib_val if (req_mib_val is not None and req_mib_val > 0.0) else 0.0
     req_pct = req_pct_val if (req_pct_val is not None and req_pct_val > 0.0) else 0.0
@@ -1398,6 +1536,8 @@ def evaluate_external_gpu_threshold(
         "status": "light_occupied" if passed else "external",
         "freeMiB": free_mib,
         "freePct": free_pct,
+        "smActive": sm,
+        "dramActive": dram,
     }
 
 

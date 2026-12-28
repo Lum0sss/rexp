@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Any
 
+from rexp.hub.kernel.contracts import parse_strict_int, validate_slurm_ident
+from rexp.hub.kernel.ssh_runner import validate_ssh_host, validate_ssh_jump_host, validate_ssh_user
 from rexp.hub.plugins.collectors.health_probe import parse_gpu_health_output
 from rexp.hub.plugins.providers.scnet import (
     BW1000_MIN_PPN,
@@ -20,6 +22,15 @@ from rexp.hub.plugins.providers.scnet import (
     _is_bw1000_target,
     _validate_efile_path,
     _validate_hpc_ident,
+)
+from rexp.hub.slurm_cloud import (
+    DEFAULT_CLOUD_PARTITION,
+    infer_slurm_gpu_type,
+    sanitize_cloud_node_name,
+    validate_cloud_instance_id,
+    validate_cloud_provider,
+    validate_slurm_gpu_type,
+    validate_ssh_identity_path,
 )
 
 _MOCK_NODE_IDS = ("node-flagship", "node-main", "node-mixed-a", "node-win-b")
@@ -55,6 +66,9 @@ class MockProvider:
         self._thread: threading.Thread | None = None
         self._tick = 0
         self._ctx: Any = None
+        self._slurm_attachments: dict[tuple[str, str], dict[str, Any]] = {}
+        self._slurm_next_port = 16818
+        self._slurm_node_ids: set[str] = set()
         self._scnet_next_job_id = 900103
         self._scnet_jobs: list[dict[str, Any]] = [
             {
@@ -527,6 +541,225 @@ class MockProvider:
             },
         ]
 
+    def list_mock_slurm_attachments(self, *, include_detached: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = [
+                dict(rec)
+                for rec in self._slurm_attachments.values()
+                if include_detached or rec.get("status") != "detached"
+            ]
+        rows.sort(key=lambda r: int(r.get("updatedAtMs") or 0), reverse=True)
+        return rows
+
+    def mock_slurm_attach(
+        self,
+        ctx: Any,
+        provider: str,
+        instance_id: str,
+        *,
+        node_name: str | None = None,
+        partition: str | None = None,
+        gpu_type: str | None = None,
+        gpu_count: int | None = None,
+        jump_host: str | None = None,
+        ssh_key: str | None = None,
+        ssh_host: str | None = None,
+        ssh_port: int | None = None,
+        ssh_user: str | None = None,
+        allow_non_running: bool = False,
+        allow_non_gpu: bool = False,
+        created_by: str = "admin",
+    ) -> dict[str, Any]:
+        clean_prov = validate_cloud_provider(provider)
+        clean_id = validate_cloud_instance_id(instance_id)
+        clean_node = sanitize_cloud_node_name(clean_prov, clean_id, custom_name=node_name)
+        clean_part = validate_slurm_ident(partition or DEFAULT_CLOUD_PARTITION, label="partition")
+
+        mock_inst = next(
+            (i for i in self.get_mock_cloud_instances() if i["provider"] == clean_prov and i["id"] == clean_id),
+            None,
+        )
+        if mock_inst is not None:
+            inst_status = str(mock_inst.get("status") or "").strip().lower()
+            if inst_status and inst_status != "running" and not allow_non_running:
+                raise ValueError(
+                    f"Cloud instance {clean_prov}/{clean_id} is not running (status={mock_inst.get('status')!r}); "
+                    "pass allowNonRunning=true to override"
+                )
+            is_non_gpu = bool(mock_inst.get("nonGpuMode")) or str(mock_inst.get("startMode") or "").strip().lower() == "non_gpu"
+            if is_non_gpu and not allow_non_gpu:
+                raise ValueError(
+                    f"Cloud instance {clean_prov}/{clean_id} is in non-GPU mode; pass allowNonGpu=true to override"
+                )
+
+        inst_ssh = (mock_inst or {}).get("ssh") or {}
+        eff_host_raw = str(ssh_host or inst_ssh.get("host") or f"{clean_node}.example.invalid").strip()
+        eff_host = validate_ssh_host(eff_host_raw, "host")
+        eff_port = parse_strict_int(ssh_port if ssh_port is not None else inst_ssh.get("port", 22), "port", default=22)
+        if not (1 <= eff_port <= 65535):
+            raise ValueError(f"SSH port out of range (1..65535): {eff_port}")
+        eff_user = validate_ssh_user(str(ssh_user or inst_ssh.get("user") or "root").strip() or "root", "user")
+        eff_jump = validate_ssh_jump_host(str(jump_host).strip(), "jumpHost") if str(jump_host or "").strip() else ""
+        if ssh_key is not None and str(ssh_key).strip():
+            validate_ssh_identity_path(str(ssh_key).strip(), "sshKey")
+
+        eff_gpu_name = str((mock_inst or {}).get("gpuName") or "RTX 4090D")
+        eff_gpu_count = parse_strict_int(
+            gpu_count if gpu_count is not None else (mock_inst or {}).get("gpuCount", 1),
+            "gpuCount",
+            default=1,
+        )
+        if eff_gpu_count < 0 or eff_gpu_count > 64:
+            raise ValueError(f"gpuCount must be between 0 and 64, got {eff_gpu_count}")
+        if gpu_type is not None and str(gpu_type).strip() != "":
+            eff_gpu_type = validate_slurm_gpu_type(gpu_type)
+        elif eff_gpu_count > 0:
+            eff_gpu_type = infer_slurm_gpu_type(eff_gpu_name)
+        else:
+            eff_gpu_type = ""
+
+        now = int(time.time() * 1000)
+        key = (clean_prov, clean_id)
+        old_node_to_remove: str | None = None
+        with self._lock:
+            for other_key, other_rec in self._slurm_attachments.items():
+                if (
+                    other_key != key
+                    and other_rec.get("status") in ("attached", "attaching")
+                    and other_rec.get("nodeName") == clean_node
+                ):
+                    raise ValueError(f"Node name {clean_node!r} is already attached in mock mode")
+            prev = self._slurm_attachments.get(key)
+            if prev is not None and prev.get("status") in ("attached", "attaching"):
+                local_port = int(prev["localPort"])
+                prev_node = str(prev.get("nodeName") or "")
+                if prev_node and prev_node != clean_node:
+                    old_node_to_remove = prev_node
+                    self._slurm_node_ids.discard(prev_node)
+            else:
+                local_port = self._slurm_next_port
+                self._slurm_next_port += 1
+
+            record = {
+                "provider": clean_prov,
+                "instanceId": clean_id,
+                "nodeName": clean_node,
+                "partition": clean_part,
+                "localPort": local_port,
+                "sshHost": eff_host,
+                "sshPort": eff_port,
+                "sshUser": eff_user,
+                "jumpHost": eff_jump,
+                "gpuType": eff_gpu_type,
+                "gpuCount": eff_gpu_count,
+                "status": "attached",
+                "tunnelPid": 40000 + (local_port % 1000),
+                "attachedAtMs": now,
+                "updatedAtMs": now,
+                "lastError": "",
+                "createdBy": str(created_by or "admin"),
+                "mock": True,
+            }
+            self._slurm_attachments[key] = record
+            self._slurm_node_ids.add(clean_node)
+
+        if ctx is not None:
+            if old_node_to_remove:
+                try:
+                    ctx.remove_node(old_node_to_remove)
+                except Exception:
+                    pass
+            feats = [clean_part, "cloud", clean_prov]
+            if eff_gpu_type:
+                feats.append(eff_gpu_type)
+            ctx.upsert_node(
+                {
+                    "id": clean_node,
+                    "provider": self.id,
+                    "name": clean_node,
+                    "group": f"Cloud / {clean_prov.upper()}",
+                    "region": str((mock_inst or {}).get("region") or clean_prov),
+                    "zone": clean_part,
+                    "status": "running",
+                    "os": "linux",
+                    "accelerator": "dcu" if eff_gpu_type == "bw1000" else ("nvidia" if eff_gpu_count > 0 else "none"),
+                    "noGpu": eff_gpu_count <= 0,
+                    "protected": False,
+                    "ssh": {"host": eff_host, "port": eff_port, "user": eff_user, "commandHint": f"ssh {clean_node}"},
+                    "slurmNode": clean_node,
+                    "features": feats,
+                    "tags": ["cloud", clean_prov, "slurm-attached", "mock"],
+                    "capabilities": self.capabilities,
+                }
+            )
+            if eff_gpu_count > 0:
+                vram_mib = 98304 if eff_gpu_type == "rtx_pro_6000" else (65536 if eff_gpu_type == "bw1000" else 24576)
+                mock_gpus = [
+                    {
+                        "index": idx,
+                        "uuid": f"GPU-MOCK-CLOUD-{clean_node}-{idx}",
+                        "name": eff_gpu_name,
+                        "util": 0,
+                        "memUsedMiB": 0,
+                        "memTotalMiB": vram_mib,
+                        "powerW": 35,
+                        "powerLimitW": 450,
+                        "tempC": 38,
+                        "fanPct": 30,
+                        "clockGrMHz": 210,
+                        "pstate": "P8",
+                    }
+                    for idx in range(eff_gpu_count)
+                ]
+                ctx.store.update_gpus(clean_node, mock_gpus, now_ms=now)
+            ctx.store.update_cpu(
+                clean_node,
+                {"usedCores": 1.2, "cores": 16, "memUsedBytes": 6 * 1024**3, "memTotalBytes": 64 * 1024**3, "load1": "0.18", "isContainer": True},
+                now_ms=now,
+            )
+            ctx.store.update_slurm_node_state(
+                clean_node,
+                slurm_state=["IDLE"],
+                features=feats,
+                drained_gpus=[],
+                gpu_owners={},
+                gpus_total=eff_gpu_count,
+                slurm_zone=clean_part,
+            )
+        return {"ok": True, "mock": True, "attachment": dict(record)}
+
+    def mock_slurm_detach(self, ctx: Any, provider: str, instance_id: str) -> dict[str, Any]:
+        clean_prov = validate_cloud_provider(provider)
+        clean_id = validate_cloud_instance_id(instance_id)
+        key = (clean_prov, clean_id)
+        now = int(time.time() * 1000)
+        with self._lock:
+            existing = self._slurm_attachments.get(key)
+            if existing is None or existing.get("status") == "detached":
+                raise KeyError(f"Mock cloud Slurm attachment not found: {clean_prov}/{clean_id}")
+            node_name = str(existing["nodeName"])
+            updated = dict(existing)
+            updated["status"] = "detached"
+            updated["tunnelPid"] = None
+            updated["updatedAtMs"] = now
+            self._slurm_attachments[key] = updated
+            self._slurm_node_ids.discard(node_name)
+
+        if ctx is not None:
+            try:
+                ctx.remove_node(node_name)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "mock": True,
+            "provider": clean_prov,
+            "instanceId": clean_id,
+            "nodeName": node_name,
+            "attachment": dict(updated),
+            "cleaned": {"nodeRemoved": True, "slurmReloaded": True},
+        }
+
     def get_mock_scnet_hpc_clusters(self, *, cluster_id: str | None = None) -> dict[str, Any]:
         cid = _validate_hpc_ident(cluster_id, "clusterId") if cluster_id else None
         regions = [{"clusterId": _MOCK_SCNET_CLUSTER_ID, "clusterName": _MOCK_SCNET_CLUSTER_NAME}]
@@ -873,7 +1106,10 @@ class MockProvider:
         if t and t.is_alive():
             t.join(timeout=2.0)
         if ctx is not None:
-            for nid in _MOCK_NODE_IDS:
+            with self._lock:
+                extra_ids = list(self._slurm_node_ids)
+                self._slurm_node_ids.clear()
+            for nid in (*_MOCK_NODE_IDS, *extra_ids):
                 try:
                     ctx.remove_node(nid)
                 except Exception:

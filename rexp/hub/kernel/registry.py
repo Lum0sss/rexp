@@ -80,11 +80,41 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
                 "drainGuardIntervalSec": 30,
                 "externalFreeMemMiB": 16384,
                 "externalFreeMemPct": 75,
+                "externalMaxSmPct": 5,
+                "externalMaxMemPct": 5,
                 "externalMaxUtil": 5,
                 "externalThresholdOverrides": {},
             },
             "nodes-admin": {"enabled": True},
-            "cloud": {"enabled": True},
+            "cloud": {
+                "enabled": True,
+                "slurmCloud": {
+                    "enabled": False,
+                    "clusterName": "rexp",
+                    "partition": "zone-cloud",
+                    "controllerHost": "",
+                    "controllerIp": "",
+                    "slurmctldPort": 6817,
+                    "slurmdPort": 6818,
+                    "portRange": [16818, 16899],
+                    "sshConfigPath": "",
+                    "sshKey": "",
+                    "jumpHost": "",
+                    "slurmConfPath": "/etc/slurm/slurm.conf",
+                    "gresConfPath": "/etc/slurm/gres.conf",
+                    "slurmKeyPath": "/etc/slurm/slurm.key",
+                    "debBundlePath": "",
+                    "syncUsers": [],
+                    "autoAttachProviders": [],
+                    "reconcileIntervalSeconds": 60,
+                    "useSudo": True,
+                    "sudoBin": "sudo",
+                    "scontrolBin": "scontrol",
+                    "sshBin": "ssh",
+                    "scpBin": "scp",
+                    "hubConfigPath": "",
+                },
+            },
             "ai-mcp": {"enabled": True},
             "colab": {"enabled": True},
             "preemption": {"enabled": True},
@@ -127,6 +157,34 @@ def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, 
         else:
             out[k] = copy.deepcopy(v)
     return out
+
+
+_JOBS_SM_KEYS = ("externalMaxSmPct", "external_max_sm_pct", "maxSmPct", "max_sm_pct")
+_JOBS_LEGACY_UTIL_KEYS = ("externalMaxUtil", "external_max_util", "maxUtil", "max_util")
+
+
+def _sync_jobs_threshold_aliases_dict(dst_jobs: dict[str, Any], ov_jobs: Mapping[str, Any]) -> None:
+    """Keep legacy `externalMaxUtil` and canonical `externalMaxSmPct` aligned across config layers."""
+    ov_sm_key = next((k for k in _JOBS_SM_KEYS if k in ov_jobs), None)
+    ov_util_key = next((k for k in _JOBS_LEGACY_UTIL_KEYS if k in ov_jobs), None)
+    if ov_util_key is not None and ov_sm_key is None:
+        dst_jobs["externalMaxSmPct"] = copy.deepcopy(ov_jobs[ov_util_key])
+    elif ov_sm_key is not None and ov_util_key is None:
+        dst_jobs["externalMaxUtil"] = copy.deepcopy(ov_jobs[ov_sm_key])
+
+
+def _merge_manifest_layer(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    merged = _deep_merge(base, override)
+    ov_plugins = override.get("plugins")
+    if isinstance(ov_plugins, Mapping):
+        ov_modules = ov_plugins.get("modules")
+        if isinstance(ov_modules, Mapping):
+            ov_jobs = ov_modules.get("jobs")
+            if isinstance(ov_jobs, Mapping):
+                dst_jobs = merged.get("plugins", {}).get("modules", {}).get("jobs")
+                if isinstance(dst_jobs, dict):
+                    _sync_jobs_threshold_aliases_dict(dst_jobs, ov_jobs)
+    return merged
 
 
 def _extract_raw_allowed_hosts(manifest: Mapping[str, Any]) -> tuple[str, ...]:
@@ -201,7 +259,7 @@ class PluginRegistry:
         self._cached_allowed_hosts = _extract_raw_allowed_hosts(self._manifest)
 
     def _apply_runtime_patches_locked(self, base: dict[str, Any]) -> dict[str, Any]:
-        merged = _deep_merge(base, self._runtime_patches) if self._runtime_patches else copy.deepcopy(base)
+        merged = _merge_manifest_layer(base, self._runtime_patches) if self._runtime_patches else copy.deepcopy(base)
         if self._runtime_replaced_plugins:
             rt_plugins = self._runtime_patches.get("plugins")
             if isinstance(rt_plugins, Mapping):
@@ -219,9 +277,9 @@ class PluginRegistry:
         """Build clean persistable manifest excluding ephemeral CLI flags and error sentinels."""
         merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
         if self._inline_overrides:
-            merged = _deep_merge(merged, self._inline_overrides)
+            merged = _merge_manifest_layer(merged, self._inline_overrides)
         if self._file_manifest:
-            merged = _deep_merge(merged, self._file_manifest)
+            merged = _merge_manifest_layer(merged, self._file_manifest)
         if self._runtime_patches:
             merged = self._apply_runtime_patches_locked(merged)
         auth_sec = merged.get("auth")
@@ -234,7 +292,7 @@ class PluginRegistry:
         with self._lock:
             merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
             if self._inline_overrides:
-                merged = _deep_merge(merged, self._inline_overrides)
+                merged = _merge_manifest_layer(merged, self._inline_overrides)
 
             errors: list[dict[str, Any]] = []
             loaded_file = False
@@ -281,7 +339,7 @@ class PluginRegistry:
                                 })
                             else:
                                 parsed_file = copy.deepcopy(dict(parsed))
-                                merged = _deep_merge(merged, parsed_file)
+                                merged = _merge_manifest_layer(merged, parsed_file)
                                 loaded_file = True
                 except Exception as exc:
                     errors.append({
@@ -321,7 +379,7 @@ class PluginRegistry:
             elif self._runtime_patches:
                 merged = self._apply_runtime_patches_locked(merged)
             if self._cli_overrides:
-                merged = _deep_merge(merged, self._cli_overrides)
+                merged = _merge_manifest_layer(merged, self._cli_overrides)
 
             self._manifest = merged
             self._refresh_cached_fields_locked()
@@ -400,6 +458,8 @@ class PluginRegistry:
                 self._runtime_replaced_plugins.add((category, plugin_id))
             else:
                 updated_persist = _deep_merge(existing_persist, patch)
+                if category == "modules" and plugin_id == "jobs":
+                    _sync_jobs_threshold_aliases_dict(updated_persist, patch)
 
             rt_plugins = self._runtime_patches.setdefault("plugins", {})
             rt_cat = rt_plugins.setdefault(category, {})

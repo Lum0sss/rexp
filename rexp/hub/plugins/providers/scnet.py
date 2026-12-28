@@ -9,9 +9,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
+import socket
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -22,6 +24,7 @@ from urllib.request import Request, urlopen
 SCNET_API = "https://api.scnet.cn"
 SCNET_WWW = "https://www.scnet.cn"
 _MAX_PAGES = 50
+_TRANSIENT_HTTP_STATUS = frozenset({502, 503, 504})
 BW1000_MIN_PPN = 15
 _BW1000_TOKENS = ("bw1000", "bw-1", "bw1", "kshd", "dcu", "gfx936")
 _PROTECTED_GAP_KEYS = frozenset(
@@ -201,8 +204,11 @@ def _default_http_json(
     headers: Mapping[str, str] | None = None,
     body: Any = None,
     timeout_s: float = 20.0,
+    get_retries: int = 1,
+    retry_backoff_s: float = 0.35,
 ) -> dict[str, Any]:
     safe_url = _validate_http_url(url)
+    eff_method = str(method or "GET").strip().upper()
     req_headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
     if body is None:
         payload = None
@@ -212,23 +218,64 @@ def _default_http_json(
         payload = body.encode("utf-8")
     else:
         payload = json.dumps(body).encode("utf-8")
-    req = Request(safe_url, data=payload, headers=req_headers, method=method)
-    try:
-        with urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            if not raw.strip():
-                return {}
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise RuntimeError("SCNet returned non-object JSON payload")
-            return parsed
-    except HTTPError as exc:
-        err_text = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"SCNet HTTP {exc.code}: {err_text}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"SCNet network error: {exc.reason}") from exc
-    except ValueError as exc:
-        raise RuntimeError(f"SCNet invalid JSON response: {exc}") from exc
+
+    # Strictly retry ONLY idempotent GET requests on transient transport/5xx errors; NEVER retry POST/DELETE!
+    max_retries = max(0, int(get_retries)) if eff_method == "GET" else 0
+    backoff_s = max(0.0, float(retry_backoff_s))
+
+    for attempt in range(max_retries + 1):
+        req = Request(safe_url, data=payload, headers=req_headers, method=eff_method)
+        try:
+            with urlopen(req, timeout=timeout_s) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return {}
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise RuntimeError("SCNet returned non-object JSON payload")
+                return parsed
+        except HTTPError as exc:
+            try:
+                err_text = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                err_text = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            if exc.code in _TRANSIENT_HTTP_STATUS and attempt < max_retries:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (attempt + 1))
+                continue
+            raise RuntimeError(f"SCNet HTTP {exc.code}: {err_text}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            if attempt < max_retries:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (attempt + 1))
+                continue
+            raise RuntimeError(f"SCNet timeout error: {exc}") from exc
+        except http.client.HTTPException as exc:
+            if attempt < max_retries:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (attempt + 1))
+                continue
+            raise RuntimeError(f"SCNet HTTP protocol error: {exc}") from exc
+        except URLError as exc:
+            if attempt < max_retries:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (attempt + 1))
+                continue
+            raise RuntimeError(f"SCNet network error: {exc.reason}") from exc
+        except OSError as exc:
+            if attempt < max_retries:
+                if backoff_s > 0.0:
+                    time.sleep(backoff_s * (attempt + 1))
+                continue
+            raise RuntimeError(f"SCNet socket error: {exc}") from exc
+        except ValueError as exc:
+            raise RuntimeError(f"SCNet invalid JSON response: {exc}") from exc
+    raise RuntimeError("SCNet request exhausted retries")
 
 
 class SCNetProvider:
@@ -260,6 +307,8 @@ class SCNetProvider:
         api_base: str | None = None,
         www_base: str | None = None,
         timeout_s: float = 20.0,
+        get_retries: int = 1,
+        retry_backoff_s: float = 0.35,
         http_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._explicit_user = user
@@ -268,6 +317,9 @@ class SCNetProvider:
         self._api_base = _validate_http_url(api_base).rstrip("/") if api_base else SCNET_API
         self._www_base = _validate_http_url(www_base).rstrip("/") if www_base else SCNET_WWW
         self.timeout_s = timeout_s
+        self.get_retries = max(0, int(get_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._custom_http = http_client is not None
         self._http = http_client or _default_http_json
         self._lock = threading.RLock()
         self._token_fetch_lock = threading.Lock()
@@ -303,7 +355,18 @@ class SCNetProvider:
             req_headers["token"] = token
         if headers:
             req_headers.update(headers)
-        res = self._http(url, method=method, headers=req_headers, body=body, timeout_s=self.timeout_s)
+        if self._custom_http:
+            res = self._http(url, method=method, headers=req_headers, body=body, timeout_s=self.timeout_s)
+        else:
+            res = _default_http_json(
+                url,
+                method=method,
+                headers=req_headers,
+                body=body,
+                timeout_s=self.timeout_s,
+                get_retries=self.get_retries,
+                retry_backoff_s=self.retry_backoff_s,
+            )
         if str(res.get("code")) != "0":
             raise RuntimeError(f"SCNet {_strip_url_query(url)}: {res.get('code')} {res.get('msg')}")
         return res.get("data")

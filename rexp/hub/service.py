@@ -849,7 +849,7 @@ class HubService:
                     self._initialized_nodes.add(node["node_id"])
                 for r, new_st in transitions:
                     ev = "completed" if new_st == "COMPLETED" else "failed"
-                    title = f"[REXP] 实验{'完成' if new_st == 'COMPLETED' else '失败'} · {node['node_id']}/{r.get('run_id')}"
+                    title = f"[REXP] 实验{'完成' if new_st == 'COMPLETED' else '失败'} / {node['node_id']}/{r.get('run_id')}"
                     lines = [
                         f"项目：{r.get('project')} ({r.get('version') or 'v1'})",
                         f"说明：{r.get('description') or '无'}",
@@ -950,7 +950,7 @@ class HubService:
                                         owner_uid=active_run.get("owner_uid"),
                                         owner_name=active_run.get("owner_name"),
                                         event_key="stalled",
-                                        title=f"[REXP] 疑似卡死告警 · {node['node_id']}/{active_run['run_id']}",
+                                        title=f"[REXP] 疑似卡死告警 / {node['node_id']}/{active_run['run_id']}",
                                         body=f"节点 {node['node_id']} 的 GPU #{idx} 已连续 {mins} 分钟算力为 0%，请检查实验 {active_run['run_id']} ({active_run.get('project')}) 是否死锁或卡住。",
                                     )
                         elif isinstance(idx, int):

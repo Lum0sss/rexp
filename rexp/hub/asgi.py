@@ -2,7 +2,7 @@
 
 Provides a production-ready ASGI application (`create_hub_asgi_app`) that:
 - Mounts official `mcp.server.fastmcp.FastMCP` (`stateless_http=True`, `json_response=True`)
-  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 24 unified micro-kernel tools
+  at `/mcp` (and `/mcp/` without 307 redirects) backed by all 26 unified micro-kernel tools
   with per-request `AuthContext` RBAC enforcement and mandatory `confirm=true` guardrails.
 - Delegates `/api/*` (micro-kernel `/api/me`, `/api/plugins/*`, `/api/ai/*`, `/api/preemption/*`,
   `/api/healthz`, plus legacy `/api/v1/hub/*`) to `HubKernel` / `HubApi` off the event loop.
@@ -513,6 +513,60 @@ def build_kernel_fastmcp(
             "zone_storage_reset",
             {
                 "zone": zone,
+                "confirm": confirm,
+            },
+        )
+
+    @fastmcp.tool(
+        name="cloud_slurm_attach",
+        description=_description_for("cloud_slurm_attach"),
+        annotations=_annotations_for("cloud_slurm_attach"),
+    )
+    async def cloud_slurm_attach(
+        provider: str,
+        instance_id: str,
+        node_name: Optional[str] = None,
+        partition: Optional[str] = None,
+        gpu_type: Optional[str] = None,
+        gpu_count: Optional[int] = None,
+        jump_host: Optional[str] = None,
+        ssh_key: Optional[str] = None,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        user: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "cloud_slurm_attach",
+            {
+                "provider": provider,
+                "instance_id": instance_id,
+                "node_name": node_name,
+                "partition": partition,
+                "gpu_type": gpu_type,
+                "gpu_count": gpu_count,
+                "jump_host": jump_host,
+                "ssh_key": ssh_key,
+                "host": host,
+                "port": port,
+                "user": user,
+            },
+        )
+
+    @fastmcp.tool(
+        name="cloud_slurm_detach",
+        description=_description_for("cloud_slurm_detach"),
+        annotations=_annotations_for("cloud_slurm_detach"),
+    )
+    async def cloud_slurm_detach(
+        provider: str,
+        instance_id: str,
+        confirm: StrictBool = False,
+    ) -> CallToolResult:
+        return await _invoke(
+            "cloud_slurm_detach",
+            {
+                "provider": provider,
+                "instance_id": instance_id,
                 "confirm": confirm,
             },
         )

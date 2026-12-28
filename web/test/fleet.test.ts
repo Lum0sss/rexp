@@ -4,6 +4,7 @@ import {
   ACCELERATOR_CHOICES,
   acceleratorCollected,
   acceleratorLabel,
+  featureKind,
   featureLabel,
   gibText,
   gpuFreeMiB,
@@ -20,6 +21,7 @@ import {
   zoneLabel,
   zoneLabelsKey,
   zoneMeta,
+  zoneOfTag,
 } from "../src/lib/fleet.ts";
 
 // Same shape as the hub's `capabilities.gpuTypeFeatures` table.
@@ -181,7 +183,54 @@ test("nodeZone / partitionZone recognise zone-c from the field, the tag or the p
   assert.equal(nodeZone({ provider: "static", features: ["zone-x"] }), "zone-a", "unknown tags fall back to Zone A");
   assert.equal(partitionZone(["gpu", "zone-c"]), "zone-c");
   assert.equal(partitionZone(["zone-b", "zone-c"]), "zone-b", "first zone partition wins");
-  assert.equal(partitionZone(["cloud", "gpu"]), "zone-a", "cloud is never a partition tag");
+  assert.equal(partitionZone(["gpu", "debug"]), "zone-a", "no zone partition falls back to Zone A");
+});
+
+test("zone-cloud: cloud instances attached to Slurm are filed under 云端, never Zone A", () => {
+  // Real Hub: the attached instance registers as a static-ssh host in the zone-cloud partition.
+  assert.equal(nodeZone({ id: "autodl-pro6000-1", zone: "zone-cloud", provider: "static-ssh", features: ["zone-cloud", "cloud", "autodl"] }), "cloud");
+  // --mock Hub: same shape under the mock provider.
+  assert.equal(
+    nodeZone({ zone: "zone-cloud", provider: "mock", features: ["zone-cloud", "cloud", "autodl", "rtx4090d"] }),
+    "cloud",
+    "mock-attached node"
+  );
+  assert.equal(nodeZone({ zone: "ZONE-CLOUD ", provider: "static-ssh" }), "cloud", "case / whitespace-insensitive field");
+  assert.equal(nodeZone({ provider: "static-ssh", features: ["fp16", "zone-cloud"] }), "cloud", "zone-cloud feature tag");
+  assert.equal(nodeZone({ provider: "static-ssh", features: ["fp16", "cloud"] }), "cloud", "bare cloud feature tag");
+  assert.equal(
+    nodeZone({ zone: "gpu-cloud", provider: "static-ssh", features: ["gpu-cloud", "cloud", "scnet"] }),
+    "cloud",
+    "custom partition: the bare cloud feature still files it under 云端"
+  );
+  assert.equal(nodeZone({ zone: "cloud", provider: "static" }), "cloud", "the zone id itself");
+  assert.equal(partitionZone(["zone-cloud"]), "cloud");
+  assert.equal(partitionZone(["gpu", "zone-cloud"]), "cloud");
+  assert.equal(partitionZone(["cloud", "gpu"]), "cloud", "the bare cloud spelling is the cloud zone too");
+
+  // Zone A / B / C stay exactly as before.
+  assert.equal(nodeZone({ zone: "zone-a", provider: "static-ssh", features: ["cloud"] }), "zone-a", "an explicit zone field wins");
+  assert.equal(nodeZone({ provider: "static-ssh", features: ["zone-b", "cloud"] }), "zone-b", "first zone tag wins");
+  assert.equal(nodeZone({ provider: "static-ssh", features: ["zone-cloudy", "cloudx"] }), "zone-a", "look-alikes are not zones");
+  assert.equal(partitionZone(["zone-a", "zone-cloud"]), "zone-a");
+
+  assert.equal(zoneOfTag("zone-cloud"), "cloud");
+  assert.equal(zoneOfTag(" Cloud "), "cloud");
+  assert.equal(zoneOfTag("zone-c"), "zone-c");
+  assert.equal(zoneOfTag("zone-x"), null);
+  assert.equal(zoneOfTag("gpu"), null);
+  assert.equal(zoneOfTag(undefined), null);
+  assert.equal(zoneOfTag(42), null);
+
+  // Tags: the cloud spellings read as the zone (shown on its own, never as a capability pill).
+  assert.equal(featureLabel("zone-cloud"), "云端");
+  assert.equal(featureLabel("cloud"), "云端");
+  assert.equal(featureKind("zone-cloud"), "zone");
+  assert.equal(featureKind("cloud"), "zone");
+  assert.equal(featureKind("zone-x"), "zone", "unknown zone-* stays a zone tag");
+  assert.equal(featureKind("autodl"), "other");
+  assert.equal(zoneLabel("zone-cloud"), zoneLabel("cloud"), "a host configured with zone-cloud reads as 云端");
+  assert.ok(zoneLabel("zone-cloud").startsWith("云端"));
 });
 
 test("zones: Zone A / B ship no room names; a Hub injects them through zoneLabels", () => {

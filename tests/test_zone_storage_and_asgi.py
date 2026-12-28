@@ -361,7 +361,7 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (24)", md)
+        self.assertIn("Available MCP Tools (26)", md)
         self.assertNotIn("水位", md)
         self.assertNotIn("watermark", md.lower())
         self.assertEqual(len(sk["capabilitiesSummary"]["zoneStorage"]), 3)
@@ -1075,6 +1075,130 @@ class TestZoneSharedStorage(unittest.TestCase):
                 resp.close()
             conn.close()
 
+    def test_zone_cloud_and_cloud_tagged_nodes_excluded_from_shared_storage_probing(self) -> None:
+        """Cloud containers (`zone-cloud` / `cloud`-tagged zones & scheduler features) are NEVER probed for /mnt/zone-shared."""
+        cloud_ssh_log = self.root / "cloud_zone_ssh.log"
+        cloud_ssh_bin = _install_fake_ssh_mount_probe(self.root / "cloud_bin", cloud_ssh_log)
+
+        class _StubSlurmScheduler:
+            id = "slurm"
+
+            def is_available(self) -> bool:
+                return True
+
+            def list_nodes(self) -> list[dict]:
+                return [
+                    {
+                        "name": "cloud-autodl-p6000",
+                        "partitions": ["zone-cloud"],
+                        "features": ["zone-cloud", "cloud", "autodl", "rtx_pro_6000"],
+                        "state": ["IDLE"],
+                    },
+                    {
+                        "name": "cloud-autodl-burst",
+                        "partitions": ["zone-burst"],
+                        "features": ["zone-burst", "cloud", "autodl"],
+                        "state": ["IDLE"],
+                    },
+                    {
+                        "name": "node-a-local",
+                        "partitions": ["zone-a"],
+                        "features": ["zone-a", "fp16"],
+                        "state": ["IDLE"],
+                    },
+                ]
+
+        cfg = {
+            "ssh": {"binary": str(cloud_ssh_bin)},
+            "plugins": {
+                "providers": {
+                    "static-ssh": {
+                        "enabled": True,
+                        "hosts": [
+                            {
+                                "id": "node-a-local",
+                                "name": "Zone A Local",
+                                "local": True,
+                                "os": "linux",
+                                "accelerator": "none",
+                                "noGpu": True,
+                                "zone": "zone-a",
+                            },
+                            {
+                                "id": "cloud-autodl-p6000",
+                                "name": "Cloud AutoDL PRO 6000",
+                                "host": "198.51.100.77",
+                                "user": "root",
+                                "port": 28123,
+                                "os": "linux",
+                                "accelerator": "nvidia",
+                                "zone": "zone-cloud",
+                                "features": ["zone-cloud", "cloud", "autodl"],
+                                "tags": ["cloud", "autodl", "slurm-attached"],
+                            },
+                            {
+                                "id": "cloud-autodl-burst",
+                                "name": "Cloud Burst Container",
+                                "host": "198.51.100.78",
+                                "user": "root",
+                                "port": 28124,
+                                "os": "linux",
+                                "accelerator": "nvidia",
+                                "zone": "zone-burst",
+                                "features": ["zone-burst", "cloud", "autodl"],
+                                "tags": ["cloud", "autodl", "slurm-attached"],
+                            },
+                        ],
+                    },
+                    "slurm-nodes": {"enabled": False},
+                    "mock": {"enabled": False},
+                },
+                "modules": {
+                    "zones": {
+                        "enabled": True,
+                        "defaultMountPath": "/mnt/zone-shared",
+                        "cacheTtlSeconds": 0,
+                        "zones": {
+                            "zone-a": {
+                                "label": "Zone A Local",
+                                "mountPath": str(self.zone_a_dir),
+                                "local": True,
+                            }
+                        },
+                    }
+                },
+            },
+        }
+        kernel = create_hub_kernel(
+            mock_mode=False,
+            monitoring_mode="on-demand",
+            sqlite_path=":memory:",
+            config_dict=cfg,
+        )
+        try:
+            # Register our deterministic scheduler returning both zone-cloud and zone-a nodes
+            kernel.plugin_host.register_scheduler(_StubSlurmScheduler(), enabled=True)
+            kernel.plugin_host._refresh_schedulers()
+            app = create_hub_asgi_app(kernel=kernel, enable_legacy_api=False)
+            with TestClient(app) as client:
+                r = client.get("/api/plugins/zones/storage")
+                self.assertEqual(r.status_code, 200, r.text)
+                zone_ids = [z["zone"] for z in r.json()["zones"]]
+                self.assertEqual(zone_ids, ["zone-a"])
+                self.assertNotIn("zone-cloud", zone_ids)
+                self.assertNotIn("zone-burst", zone_ids)
+                self.assertNotIn("cloud", zone_ids)
+
+                # Explicit lookup for unconfigured zone-cloud -> 404 ZONE_NOT_FOUND
+                r_cloud = client.get("/api/plugins/zones/storage?zone=zone-cloud")
+                self.assertEqual(r_cloud.status_code, 404, r_cloud.text)
+                self.assertEqual(r_cloud.json()["errorDetail"]["code"], "ZONE_NOT_FOUND")
+
+                # Zero SSH probes were ever issued to cloud containers for /mnt/zone-shared!
+                self.assertFalse(cloud_ssh_log.exists(), "Cloud containers must never be probed via SSH for /mnt/zone-shared")
+        finally:
+            kernel.stop()
+
 
 class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
     def setUp(self) -> None:
@@ -1182,7 +1306,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 24 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 26 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -1192,7 +1316,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 24, sorted(names))
+            self.assertEqual(len(tools), 26, sorted(names))
             self.assertIn("zone_storage_info", names)
             self.assertIn("zone_storage_update", names)
             self.assertIn("zone_storage_reset", names)
@@ -1203,6 +1327,8 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertIn("scnet_hpc_submit", names)
             self.assertIn("scnet_hpc_cancel", names)
             self.assertIn("scnet_efile_ls", names)
+            self.assertIn("cloud_slurm_attach", names)
+            self.assertIn("cloud_slurm_detach", names)
             by_name = {t["name"]: t for t in tools}
             self.assertTrue(by_name["zone_storage_info"]["annotations"]["readOnlyHint"])
             self.assertTrue(by_name["slurm_cancel_job"]["annotations"]["destructiveHint"])

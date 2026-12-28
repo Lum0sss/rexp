@@ -1,21 +1,38 @@
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
+import { api, attachCloudSlurm, detachCloudSlurm, listCloudSlurmAttachments } from "../src/lib/api.ts";
 import {
   burnByCurrency,
+  canAttachToSlurm,
+  canDetachFromSlurm,
   canNonGpuOf,
+  DEFAULT_SLURM_CLOUD_PARTITION,
   inBillingLane,
+  indexSlurmAttachments,
+  isSlurmActive,
   countsTowardBurn,
   moneyList,
   noGpuBurnByCurrency,
   noGpuHourlyOf,
+  normalizeSlurmAttachment,
+  normalizeSlurmAttachments,
   phaseOf,
   phaseOfInstance,
   regionErrorList,
   safeSshCommand,
   scaleTotals,
+  slurmAttachBody,
+  slurmAttachLabel,
+  slurmAttachmentOf,
+  slurmKey,
+  slurmPartitionOf,
+  slurmPortText,
+  slurmStatusMeta,
+  slurmSummary,
   sshCommandOf,
   undoActionOf,
   webTerminalHint,
+  withSlurmAttachment,
 } from "../src/plugins/cloud/cloud-model.ts";
 
 test("phaseOf: no-GPU mode, transitions and settled states", () => {
@@ -157,4 +174,265 @@ test("undo is computed from the pre-action phase: undoing a no-GPU shutdown neve
   // AutoDL Pro: even a (mis-reported) no-GPU instance can only be undone without non_gpu → no undo.
   const pro = { provider: "autodl", tier: "pro" };
   assert.equal(undoActionOf("off", "nogpu", canNonGpuOf({ nonGpu: true }, pro)), null);
+});
+
+// ── Cloud instance → Slurm node ──────────────────────────────────────────────
+
+/** The Hub's mock attachment, verbatim (`GET /api/plugins/cloud/slurm-attachments`). */
+const MOCK_ATT = {
+  provider: "autodl",
+  instanceId: "autodl-mock-4090d",
+  nodeName: "cloud-autodl-autodl-mock-4090d",
+  partition: "zone-cloud",
+  localPort: 16818,
+  sshHost: "connect.autodl.example",
+  sshPort: 28123,
+  sshUser: "root",
+  jumpHost: "",
+  gpuType: "rtx4090d",
+  gpuCount: 1,
+  status: "attached",
+  tunnelPid: 40818,
+  attachedAtMs: 1735000000000,
+  updatedAtMs: 1735000000000,
+  lastError: "",
+  createdBy: "admin",
+  mock: true,
+};
+
+const RUNNING_GPU = { id: "autodl-mock-4090d", provider: "autodl", name: "autodl-4090d-sft", status: "running", gpuCount: 1 };
+const ON = { enabled: true, mock: false };
+
+test("normalizeSlurmAttachment: the Hub record passes through; partial / snake_case / junk never crash", () => {
+  assert.deepEqual(normalizeSlurmAttachment(MOCK_ATT), MOCK_ATT, "a complete record is kept as is");
+
+  const partial = normalizeSlurmAttachment({ provider: "AutoDL", instanceId: "i-1" });
+  assert.equal(partial.provider, "autodl", "provider case-folded like the Hub");
+  assert.equal(partial.status, "attached", "a listed row without status is attached");
+  assert.equal(partial.nodeName, "");
+  assert.equal(partial.localPort, null);
+  assert.equal(partial.gpuCount, 0);
+  assert.equal(partial.mock, false);
+  assert.equal(partial.lastError, "");
+
+  const snake = normalizeSlurmAttachment({ provider: "scnet", instance_id: "s-9", node_name: "cloud-scnet-s-9", local_port: "16820", status: "ERROR", last_error: "x".repeat(500) });
+  assert.equal(snake.instanceId, "s-9");
+  assert.equal(snake.nodeName, "cloud-scnet-s-9");
+  assert.equal(snake.localPort, 16820, "numeric strings are accepted");
+  assert.equal(snake.status, "error", "status lower-cased");
+  assert.ok(snake.lastError.length <= 240, "long Hub errors are clipped");
+
+  assert.equal(normalizeSlurmAttachment({ ...MOCK_ATT, localPort: 70000 }).localPort, null, "out-of-range port is dropped");
+  assert.equal(normalizeSlurmAttachment({ ...MOCK_ATT, localPort: -1 }).localPort, null);
+  assert.equal(normalizeSlurmAttachment({ ...MOCK_ATT, gpuCount: "lots" }).gpuCount, 0);
+  for (const bad of [null, undefined, "x", 7, [], {}, { provider: "autodl" }, { instanceId: "i-1" }]) {
+    assert.equal(normalizeSlurmAttachment(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("normalizeSlurmAttachments: enabled is fail-closed, defaults fill everything else", () => {
+  const mock = normalizeSlurmAttachments({ enabled: true, mock: true, autoAttachProviders: [], partition: "zone-cloud", attachments: [MOCK_ATT, { junk: 1 }] });
+  assert.equal(mock.enabled, true);
+  assert.equal(mock.mock, true);
+  assert.equal(mock.attachments.length, 1, "unusable rows are dropped");
+  assert.deepEqual(mock.attachments[0], MOCK_ATT);
+
+  const empty = normalizeSlurmAttachments({});
+  assert.deepEqual(empty, { enabled: false, mock: false, autoAttachProviders: [], partition: DEFAULT_SLURM_CLOUD_PARTITION, attachments: [] });
+  assert.equal(normalizeSlurmAttachments({ enabled: "true" }).enabled, false, "only a real true enables 接入 Slurm");
+  assert.deepEqual(normalizeSlurmAttachments({ autoAttachProviders: ["autodl", "", 3, null] }).autoAttachProviders, ["autodl", "3"]);
+  assert.deepEqual(normalizeSlurmAttachments(null).attachments, []);
+  assert.deepEqual(normalizeSlurmAttachments({ attachments: "nope" }).attachments, []);
+});
+
+test("indexSlurmAttachments: active rows by provider:id, detached skipped, newest duplicate wins", () => {
+  const detached = { ...MOCK_ATT, instanceId: "gone", status: "detached" };
+  const older = { ...MOCK_ATT, nodeName: "old", updatedAtMs: 1 };
+  const index = indexSlurmAttachments([older, MOCK_ATT, detached]);
+  assert.equal(index.size, 1);
+  assert.equal(index.get(slurmKey("autodl", "autodl-mock-4090d")).nodeName, MOCK_ATT.nodeName);
+  assert.equal(slurmAttachmentOf(index, RUNNING_GPU).nodeName, MOCK_ATT.nodeName);
+  assert.equal(slurmAttachmentOf(index, { provider: "AUTODL", id: "autodl-mock-4090d" }).nodeName, MOCK_ATT.nodeName, "provider case-folded");
+  assert.equal(slurmAttachmentOf(index, { provider: "scnet", id: "autodl-mock-4090d" }), null, "ids are only unique per provider");
+  assert.equal(slurmAttachmentOf(index, { provider: "autodl", id: "gone" }), null, "a detached row is no attachment");
+  assert.equal(indexSlurmAttachments(undefined).size, 0);
+  assert.equal(slurmKey(" AutoDL ", " i-1 "), "autodl:i-1");
+
+  for (const s of ["attached", "attaching", "error"]) assert.equal(isSlurmActive({ status: s }), true, s);
+  for (const s of ["detached", "", "weird"]) assert.equal(isSlurmActive({ status: s }), false, s);
+  assert.equal(isSlurmActive(null), false);
+});
+
+test("canAttachToSlurm: only GPU-running, not-yet-attached instances on a Hub with the feature on", () => {
+  assert.equal(canAttachToSlurm(RUNNING_GPU, null, ON), true);
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, status: "Running" }, null, ON), true);
+
+  // Phase gates: never no-GPU mode, transitions, failures or stopped instances.
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, startMode: "non_gpu", nonGpuMode: true }, null, ON), false, "no-GPU mode");
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, status: "non_gpu" }, null, ON), false);
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, status: "starting" }, null, ON), false, "transition");
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, status: "failed" }, null, ON), false);
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, status: "shutdown" }, null, ON), false);
+
+  // Already attached / attaching: no second attach; a failed attempt may be retried.
+  assert.equal(canAttachToSlurm(RUNNING_GPU, { status: "attached" }, ON), false);
+  assert.equal(canAttachToSlurm(RUNNING_GPU, { status: "attaching" }, ON), false);
+  assert.equal(canAttachToSlurm(RUNNING_GPU, { status: "error" }, ON), true, "error = 重新接入");
+  assert.equal(canAttachToSlurm(RUNNING_GPU, { status: "detached" }, ON), true);
+
+  // Hub gates: older Hub (null), feature off, enabled not strictly true.
+  assert.equal(canAttachToSlurm(RUNNING_GPU, null, null), false, "older Hub without the routes");
+  assert.equal(canAttachToSlurm(RUNNING_GPU, null, { enabled: false, mock: false }), false, "slurmCloud disabled");
+  assert.equal(canAttachToSlurm(RUNNING_GPU, null, { enabled: "true" }), false);
+
+  // --mock demo instances: only on a mock Hub, whose Slurm side is simulated too.
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, mock: true }, null, { enabled: true, mock: true }), true);
+  assert.equal(canAttachToSlurm({ ...RUNNING_GPU, mock: true }, null, ON), false);
+});
+
+test("canDetachFromSlurm: any active attachment, even with the feature switched off", () => {
+  assert.equal(canDetachFromSlurm({ status: "attached" }), true);
+  assert.equal(canDetachFromSlurm({ status: "attaching" }), true);
+  assert.equal(canDetachFromSlurm({ status: "error" }), true, "a half-attached node can be cleaned up");
+  assert.equal(canDetachFromSlurm({ status: "detached" }), false);
+  assert.equal(canDetachFromSlurm(null), false);
+});
+
+test("Slurm strip text: status label + tone, partition, tunnel port, summary — never a middle dot", () => {
+  assert.deepEqual(slurmStatusMeta("attached"), { label: "Slurm 已接入", tone: "accent" });
+  assert.deepEqual(slurmStatusMeta("ATTACHING"), { label: "Slurm 接入中", tone: "warn" });
+  assert.deepEqual(slurmStatusMeta("error"), { label: "Slurm 接入异常", tone: "crit" });
+  assert.deepEqual(slurmStatusMeta("detached"), { label: "Slurm 已移出", tone: "standby" });
+  assert.deepEqual(slurmStatusMeta("draining"), { label: "Slurm draining", tone: "standby" }, "unknown status stays readable");
+  assert.deepEqual(slurmStatusMeta(""), { label: "Slurm 状态未知", tone: "standby" });
+
+  assert.equal(slurmPartitionOf(MOCK_ATT), "zone-cloud");
+  assert.equal(slurmPartitionOf({ partition: "" }, "gpu-cloud"), "gpu-cloud", "Hub default partition");
+  assert.equal(slurmPartitionOf(null), DEFAULT_SLURM_CLOUD_PARTITION);
+
+  assert.equal(slurmPortText(MOCK_ATT), "16818");
+  assert.equal(slurmPortText({ localPort: null }), null);
+  assert.equal(slurmPortText({ localPort: 0 }), null);
+  assert.equal(slurmPortText(undefined), null);
+
+  assert.equal(slurmSummary(MOCK_ATT), "cloud-autodl-autodl-mock-4090d / zone-cloud / 端口 16818");
+  assert.equal(slurmSummary({ nodeName: "", partition: "", localPort: null }), "— / zone-cloud");
+  assert.ok(!slurmSummary(MOCK_ATT).includes(String.fromCharCode(0xb7)));
+
+  assert.equal(slurmAttachLabel(null), "接入 Slurm");
+  assert.equal(slurmAttachLabel({ status: "detached" }), "接入 Slurm");
+  assert.equal(slurmAttachLabel({ status: "error" }), "重新接入");
+});
+
+test("slurmAttachBody: only meaningful fields are sent; the Hub derives the rest", () => {
+  assert.deepEqual(slurmAttachBody(undefined), {});
+  assert.deepEqual(slurmAttachBody({}), {});
+  assert.deepEqual(
+    slurmAttachBody({ nodeName: " gpu-a ", partition: "zone-cloud", gpuType: "", jumpHost: "  ", sshKey: undefined, gpuCount: 2 }),
+    { nodeName: "gpu-a", partition: "zone-cloud", gpuCount: 2 }
+  );
+  assert.deepEqual(slurmAttachBody({ gpuCount: 0 }), { gpuCount: 0 }, "0 GPUs is a real value");
+  for (const bad of [-1, 65, 1.5, Number.NaN]) assert.deepEqual(slurmAttachBody({ gpuCount: bad }), {}, String(bad));
+});
+
+test("withSlurmAttachment: the attach / detach answer replaces the instance's row; null stays null", () => {
+  const list = normalizeSlurmAttachments({ enabled: true, attachments: [{ ...MOCK_ATT, instanceId: "other", nodeName: "n-other" }] });
+  const added = withSlurmAttachment(list, MOCK_ATT);
+  assert.equal(added.attachments.length, 2);
+  assert.equal(list.attachments.length, 1, "pure: the previous list is untouched");
+  assert.equal(slurmAttachmentOf(indexSlurmAttachments(added.attachments), RUNNING_GPU).nodeName, MOCK_ATT.nodeName);
+
+  const detached = withSlurmAttachment(added, { ...MOCK_ATT, status: "detached" });
+  assert.equal(detached.attachments.length, 2, "replaced, not duplicated");
+  assert.equal(slurmAttachmentOf(indexSlurmAttachments(detached.attachments), RUNNING_GPU), null, "detached: no strip");
+  assert.equal(canAttachToSlurm(RUNNING_GPU, slurmAttachmentOf(indexSlurmAttachments(detached.attachments), RUNNING_GPU), ON), true, "接入 Slurm comes back");
+
+  assert.equal(withSlurmAttachment(null, MOCK_ATT), null, "older Hub: nothing to merge into");
+  assert.equal(withSlurmAttachment(list, null), list);
+});
+
+// ── API wire (`fetch` stubbed) ───────────────────────────────────────────────
+
+const realFetch = globalThis.fetch;
+let calls = [];
+
+/** Replace `fetch` with a stub answering `status` + JSON `body`, recording every call. */
+function stubFetch(status, body) {
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  };
+}
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  calls = [];
+});
+
+test("listCloudSlurmAttachments: normalised list; null on an older Hub (404 / 405 / 501); other failures reject", async () => {
+  assert.equal(api.listCloudSlurmAttachments, listCloudSlurmAttachments, "exposed on the api object");
+  stubFetch(200, { enabled: true, mock: true, autoAttachProviders: [], partition: "zone-cloud", attachments: [MOCK_ATT] });
+  const res = await listCloudSlurmAttachments();
+  assert.equal(calls[0].url, "/api/plugins/cloud/slurm-attachments");
+  assert.equal(calls[0].init.method, undefined, "a GET");
+  assert.equal(res.enabled, true);
+  assert.deepEqual(res.attachments, [MOCK_ATT]);
+
+  calls = [];
+  await listCloudSlurmAttachments({ includeDetached: true });
+  assert.equal(calls[0].url, "/api/plugins/cloud/slurm-attachments?includeDetached=1");
+
+  for (const status of [404, 405, 501]) {
+    stubFetch(status, { error: "Not Found" });
+    assert.equal(await listCloudSlurmAttachments(), null, `HTTP ${status} = older Hub`);
+  }
+  stubFetch(500, { error: "boom" });
+  await assert.rejects(listCloudSlurmAttachments(), /boom/);
+  stubFetch(403, { error: "Forbidden", errorDetail: { code: "FORBIDDEN" } });
+  await assert.rejects(listCloudSlurmAttachments(), (err) => err.status === 403);
+});
+
+test("attachCloudSlurm: POSTs the cleaned payload, answers the normalised attachment", async () => {
+  assert.equal(api.attachCloudSlurm, attachCloudSlurm);
+  stubFetch(200, { ok: true, mock: true, attachment: MOCK_ATT });
+  const res = await attachCloudSlurm("autodl", "autodl-mock-4090d");
+  assert.equal(calls[0].url, "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach");
+  assert.equal(calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].init.body), {}, "no payload: the Hub derives everything");
+  assert.deepEqual(res, { ok: true, attachment: MOCK_ATT });
+
+  calls = [];
+  stubFetch(200, { ok: true, attachment: MOCK_ATT });
+  await attachCloudSlurm("autodl", "id/with space", { nodeName: "gpu-a", jumpHost: "", gpuCount: 1 });
+  assert.equal(calls[0].url, "/api/plugins/cloud/autodl/instances/id%2Fwith%20space/slurm-attach", "ids are URL-encoded");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { nodeName: "gpu-a", gpuCount: 1 });
+
+  stubFetch(200, { ok: true });
+  assert.deepEqual(await attachCloudSlurm("autodl", "i-1"), { ok: true, attachment: null }, "a missing attachment never crashes");
+  stubFetch(200, { ok: false, message: "tunnel refused" });
+  await assert.rejects(attachCloudSlurm("autodl", "i-1"), /tunnel refused/, "ok: false is a refusal");
+  stubFetch(503, { error: "Cloud Slurm provisioning is disabled", errorDetail: { code: "CLOUD_SLURM_DISABLED" } });
+  await assert.rejects(attachCloudSlurm("autodl", "i-1"), (err) => err.code === "CLOUD_SLURM_DISABLED");
+});
+
+test("detachCloudSlurm: always sends the strict confirm: true", async () => {
+  assert.equal(api.detachCloudSlurm, detachCloudSlurm);
+  const detached = { ...MOCK_ATT, status: "detached", tunnelPid: null };
+  stubFetch(200, { ok: true, mock: true, provider: "autodl", instanceId: "autodl-mock-4090d", nodeName: MOCK_ATT.nodeName, attachment: detached });
+  const res = await detachCloudSlurm("autodl", "autodl-mock-4090d");
+  assert.equal(calls[0].url, "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-detach");
+  assert.equal(calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { confirm: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.nodeName, MOCK_ATT.nodeName);
+  assert.equal(res.attachment.status, "detached");
+
+  stubFetch(200, { ok: true });
+  assert.deepEqual(
+    await detachCloudSlurm("autodl", "i-1"),
+    { ok: true, provider: "autodl", instanceId: "i-1", nodeName: "", attachment: null },
+    "a bare ok answer falls back to the request"
+  );
+  stubFetch(400, { error: "Detaching a cloud instance from Slurm requires explicit confirm=true", errorDetail: { code: "CONFIRMATION_REQUIRED" } });
+  await assert.rejects(detachCloudSlurm("autodl", "i-1"), (err) => err.code === "CONFIRMATION_REQUIRED");
 });

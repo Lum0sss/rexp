@@ -1,0 +1,2006 @@
+"""Comprehensive stdlib unittest suite for Cloud-to-Slurm 26.11 provisioning, HTTP API, RBAC, and MCP."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import yaml
+
+from rexp.hub.kernel.app import create_hub_kernel
+from rexp.hub.kernel.contracts import AuthContext
+from rexp.hub.kernel.host import RouteError
+from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS, execute_mcp_tool
+from rexp.hub.slurm_cloud import (
+    CloudSlurmManager,
+    CommandResult,
+    SshTunnelHandle,
+    _verify_linux_tunnel_pid,
+    build_ssh_tunnel_argv,
+    infer_slurm_gpu_type,
+    parse_slurmd_c_topology,
+    remove_gres_conf_node,
+    remove_managed_block,
+    remove_slurm_conf_node,
+    render_container_cgroup_conf,
+    render_container_gres_conf,
+    render_container_slurm_conf,
+    render_remote_bootstrap_script,
+    render_ssh_config_block,
+    sanitize_cloud_node_name,
+    upsert_gres_conf_node,
+    upsert_managed_block,
+    upsert_slurm_conf_node,
+    validate_slurm_gpu_type,
+    validate_sync_users,
+)
+from rexp.hub.store import HubStore
+
+
+class _FakeTunnelHandle:
+    def __init__(self, argv: list[str], pid: int) -> None:
+        self.argv = list(argv)
+        self.pid = pid
+        self.start_error = None
+        self.stopped = False
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class TestCloudSlurmPureHelpers(unittest.TestCase):
+    def test_parse_slurmd_c_topology_variants_and_memory_scaling(self) -> None:
+        out_spb = (
+            "NodeName=autodl-pro6000 CPUs=32 Boards=1 SocketsPerBoard=2 "
+            "CoresPerSocket=8 ThreadsPerCore=2 RealMemory=128725\n"
+            "UpTime=0-01:23:45\n"
+        )
+        topo = parse_slurmd_c_topology(out_spb)
+        self.assertEqual(topo["cpus"], 32)
+        self.assertEqual(topo["boards"], 1)
+        self.assertEqual(topo["sockets"], 2)
+        self.assertEqual(topo["sockets_per_board"], 2)
+        self.assertEqual(topo["cores_per_socket"], 8)
+        self.assertEqual(topo["threads_per_core"], 2)
+        self.assertEqual(topo["raw_real_memory"], 128725)
+        self.assertEqual(topo["real_memory"], int(128725 * 0.92))
+
+        out_sock = "NodeName=n1 CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000"
+        topo2 = parse_slurmd_c_topology(out_sock)
+        self.assertEqual(topo2["sockets"], 1)
+        self.assertEqual(topo2["real_memory"], int(64000 * 0.92))
+
+        # Multi-board SocketsPerBoard multiplies by Boards
+        out_multi = "CPUs=64 Boards=2 SocketsPerBoard=2 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=256000"
+        self.assertEqual(parse_slurmd_c_topology(out_multi)["sockets"], 4)
+
+        # RealMemory floor of 1024 MiB
+        out_small = "CPUs=4 Sockets=1 CoresPerSocket=4 ThreadsPerCore=1 RealMemory=1024"
+        self.assertEqual(parse_slurmd_c_topology(out_small)["real_memory"], 1024)
+
+        # Missing required fields raise ValueError
+        with self.assertRaises(ValueError):
+            parse_slurmd_c_topology("CPUs=8 CoresPerSocket=4 ThreadsPerCore=2 RealMemory=16000")
+        with self.assertRaises(ValueError):
+            parse_slurmd_c_topology("CPUs=abc Sockets=1 CoresPerSocket=4 ThreadsPerCore=1 RealMemory=16000")
+
+    def test_gpu_type_inference_and_strict_injection_validation(self) -> None:
+        cases = [
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtx_pro_6000"),
+            ("RTX PRO 6000", "rtx_pro_6000"),
+            ("NVIDIA GeForce RTX 4090D", "rtx4090d"),
+            ("RTX 4090", "rtx4090"),
+            ("NVIDIA GeForce RTX 5090", "rtx5090"),
+            ("NVIDIA A100-SXM4-80GB", "a100"),
+            ("NVIDIA H100 80GB HBM3", "h100"),
+            ("BW-1 DCU", "bw1000"),
+            ("Hygon BW1000", "bw1000"),
+        ]
+        for raw, expected in cases:
+            inferred = infer_slurm_gpu_type(raw)
+            self.assertEqual(inferred, expected, f"{raw} -> {inferred}")
+            self.assertRegex(inferred, r"^[a-z0-9_]{1,32}$")
+
+        # Strict custom node name & gpu_type validation rejects command injection
+        self.assertEqual(sanitize_cloud_node_name("autodl", "inst-1234"), "cloud-autodl-inst-1234")
+        self.assertEqual(sanitize_cloud_node_name("autodl", "autodl-mock-4090d"), "cloud-autodl-mock-4090d")
+        self.assertEqual(sanitize_cloud_node_name("autodl", "id1", custom_name="autodl-pro6000-01"), "autodl-pro6000-01")
+
+        # Long instance IDs stay <= 48 chars and remain strictly valid
+        long_name = sanitize_cloud_node_name("autodl", "very-long-instance-uuid-" + "a" * 80)
+        self.assertLessEqual(len(long_name), 48)
+        self.assertRegex(long_name, r"^[a-z0-9][a-z0-9-]{1,47}$")
+
+        for bad_node in ("-bad", "bad;rm -rf /", "$(id)", "bad_underscore", "UPPER", "a", "a" * 49, "../etc", "a\nb"):
+            with self.assertRaises(ValueError, msg=f"Should reject node_name={bad_node!r}"):
+                sanitize_cloud_node_name("autodl", "ok1", custom_name=bad_node)
+
+        for bad_gpu in ("rtx4090;id", "$(whoami)", "rtx-4090", "", "a" * 33, "gpu\nLine"):
+            with self.assertRaises(ValueError, msg=f"Should reject gpu_type={bad_gpu!r}"):
+                validate_slurm_gpu_type(bad_gpu)
+
+    def test_container_configs_and_bootstrap_invariants(self) -> None:
+        topo = parse_slurmd_c_topology(
+            "NodeName=x CPUs=32 Boards=1 SocketsPerBoard=2 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=128725"
+        )
+        cgroup_conf = render_container_cgroup_conf()
+        self.assertIn("CgroupPlugin=disabled", cgroup_conf)
+
+        slurm_conf = render_container_slurm_conf(
+            node_name="cloud-autodl-p6000",
+            controller_host="hub-ctrl",
+            topology=topo,
+            partition="zone-cloud",
+            gpu_type="rtx_pro_6000",
+            gpu_count=1,
+            features=["zone-cloud", "cloud", "autodl"],
+        )
+        self.assertIn("AuthType=auth/slurm", slurm_conf)
+        self.assertIn("CredType=cred/slurm", slurm_conf)
+        self.assertIn("ProctrackType=proctrack/linuxproc", slurm_conf)
+        self.assertIn("TaskPlugin=task/none", slurm_conf)
+        self.assertIn("JobAcctGatherType=jobacct_gather/none", slurm_conf)
+        self.assertIn("SlurmctldHost=hub-ctrl(127.0.0.1)", slurm_conf)
+        self.assertIn("CPUs=32 Sockets=2 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=118427", slurm_conf)
+        self.assertIn("Gres=gpu:rtx_pro_6000:1", slurm_conf)
+        self.assertIn("Prolog=/usr/local/lib/rexp/prolog.sh", slurm_conf)
+        self.assertIn("Epilog=/usr/local/lib/rexp/epilog.sh", slurm_conf)
+        self.assertIn("TaskProlog=/usr/local/lib/rexp/task_prolog.sh", slurm_conf)
+
+        gres_1 = render_container_gres_conf("cloud-autodl-p6000", "rtx_pro_6000", 1)
+        self.assertEqual(gres_1.strip(), "NodeName=cloud-autodl-p6000 Name=gpu Type=rtx_pro_6000 File=/dev/nvidia0")
+        gres_4 = render_container_gres_conf("cloud-autodl-4x", "rtx4090", 4)
+        self.assertEqual(gres_4.strip(), "NodeName=cloud-autodl-4x Name=gpu Type=rtx4090 File=/dev/nvidia[0-3]")
+
+        script = render_remote_bootstrap_script(
+            container_cgroup_conf=cgroup_conf,
+            container_slurm_conf=slurm_conf,
+            container_gres_conf=gres_1,
+            sync_users=[("alice", 2101), ("root", 0), ("bob", 2102)],
+            slurm_key_b64=base64.b64encode(b"secret-key-bytes").decode("ascii"),
+        )
+        self.assertIn("chown root:root /run/slurm /var/spool/slurmd", script)
+        self.assertIn("chmod 0755 /run/slurm /var/spool/slurmd", script)
+        self.assertIn("chown slurm:slurm /etc/slurm/slurm.key", script)
+        self.assertIn("chmod 0600 /etc/slurm/slurm.key", script)
+        self.assertIn("for hook in prolog epilog task_prolog", script)
+        self.assertIn("exit 0", script)
+        self.assertIn("useradd -m -u 2101 -s /bin/bash alice", script)
+        self.assertIn("useradd -m -u 2102 -s /bin/bash bob", script)
+        # System user `root` MUST be filtered out!
+        self.assertNotIn("useradd -m -u 0", script)
+        # Base64-encoded cgroup.conf decodes cleanly to CgroupPlugin=disabled
+        m_cg = re.search(r"printf '%s' '?([A-Za-z0-9+/=]+)'? \| base64 -d > /etc/slurm/cgroup\.conf", script)
+        self.assertIsNotNone(m_cg)
+        self.assertIn("CgroupPlugin=disabled", base64.b64decode(m_cg.group(1)).decode("utf-8"))
+
+    def test_managed_blocks_slurm_conf_and_gres_conf_multi_node_lifecycle(self) -> None:
+        topo = parse_slurmd_c_topology(
+            "CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000"
+        )
+        base_slurm = (
+            "ClusterName=rexp\n"
+            "NodeName=node-local CPUs=32 State=UNKNOWN\n"
+            "PartitionName=zone-a Nodes=node-local Default=YES State=UP\n"
+        )
+        s1 = upsert_slurm_conf_node(
+            base_slurm,
+            node_name="cloud-autodl-a",
+            controller_ip="198.51.100.10",
+            local_port=16818,
+            topology=topo,
+            partition="zone-cloud",
+            gpu_type="rtx4090d",
+            gpu_count=1,
+            features=["zone-cloud", "cloud"],
+        )
+        self.assertIn("# BEGIN REXP_CLOUD cloud-autodl-a", s1)
+        self.assertIn("NodeName=cloud-autodl-a NodeAddr=198.51.100.10 Port=16818", s1)
+        self.assertIn("PartitionName=zone-cloud Nodes=cloud-autodl-a", s1)
+
+        s2 = upsert_slurm_conf_node(
+            s1,
+            node_name="cloud-autodl-b",
+            controller_ip="198.51.100.10",
+            local_port=16819,
+            topology=topo,
+            partition="zone-cloud",
+            gpu_type="rtx_pro_6000",
+            gpu_count=1,
+        )
+        self.assertIn("PartitionName=zone-cloud Nodes=cloud-autodl-a,cloud-autodl-b", s2)
+
+        # Removing node-a leaves node-b intact in partition
+        s3 = remove_slurm_conf_node(s2, node_name="cloud-autodl-a", partition="zone-cloud")
+        self.assertNotIn("cloud-autodl-a", s3)
+        self.assertIn("NodeName=cloud-autodl-b", s3)
+        self.assertIn("PartitionName=zone-cloud Nodes=cloud-autodl-b", s3)
+        self.assertIn("PartitionName=zone-a Nodes=node-local", s3)
+
+        # Removing last node cleanly deletes empty managed zone-cloud partition block
+        s4 = remove_slurm_conf_node(s3, node_name="cloud-autodl-b", partition="zone-cloud")
+        self.assertNotIn("cloud-autodl-b", s4)
+        self.assertNotIn("PartitionName=zone-cloud", s4)
+        self.assertIn("NodeName=node-local", s4)
+
+        # GRES conf upsert & clean removal
+        g0 = "NodeName=node-local Name=gpu Type=rtx4090 File=/dev/nvidia[0-1]\n"
+        g1 = upsert_gres_conf_node(g0, node_name="cloud-autodl-a", gpu_type="rtx4090d", gpu_count=1)
+        self.assertIn("NodeName=cloud-autodl-a Name=gpu Type=rtx4090d File=/dev/nvidia0", g1)
+        g2 = remove_gres_conf_node(g1, node_name="cloud-autodl-a")
+        self.assertNotIn("cloud-autodl-a", g2)
+        self.assertIn("NodeName=node-local", g2)
+
+        # SSH block idempotency
+        blk = render_ssh_config_block(
+            node_name="cloud-autodl-a",
+            ssh_host="connect.example.invalid",
+            ssh_port=28123,
+            ssh_user="root",
+            jump_host="bastion-edge",
+        )
+        self.assertIn("ProxyJump bastion-edge", blk)
+        cfg1 = upsert_managed_block("Host existing\n    HostName 198.51.100.5\n", "cloud-autodl-a", blk)
+        cfg2 = upsert_managed_block(cfg1, "cloud-autodl-a", blk)
+        self.assertEqual(cfg1, cfg2)
+        cfg3 = remove_managed_block(cfg2, "cloud-autodl-a")
+        self.assertNotIn("cloud-autodl-a", cfg3)
+        self.assertIn("Host existing", cfg3)
+
+    def test_ssh_tunnel_argv(self) -> None:
+        argv = build_ssh_tunnel_argv(
+            ssh_config_path="/tmp/config.hub",
+            controller_ip="198.51.100.10",
+            local_port=16818,
+            node_name="cloud-autodl-p6000",
+        )
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("-F", argv)
+        self.assertIn("-N", argv)
+        self.assertIn("ExitOnForwardFailure=yes", argv)
+        self.assertIn("198.51.100.10:16818:127.0.0.1:6818", argv)
+        self.assertIn("127.0.0.1:6817:198.51.100.10:6817", argv)
+        self.assertEqual(argv[-1], "cloud-autodl-p6000")
+
+
+class TestCloudSlurmManagerLifecycle(unittest.TestCase):
+    def _build_env(self, tmp_path: Path, *, auto_attach_providers: tuple[str, ...] = (), tcp_reachable: bool = False):
+        hub_dir = tmp_path / "hub"
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        hub_store = HubStore(hub_dir)
+        # Seed wildcard `*` user_node_bindings (simulating forward-auth lab users with unified 2100+ UIDs)
+        hub_store._conn.execute(
+            """
+            INSERT INTO user_node_bindings(
+                username, node_id, node_instance_id, uid, verified_at,
+                server_username, auth_provider, linked_legacy_user, updated_at
+            ) VALUES (?, '*', '', ?, '2026-01-01T00:00:00Z', ?, 'forward-auth', NULL, '2026-01-01T00:00:00Z')
+            """,
+            ("alice", 2101, "alice"),
+        )
+        hub_store._conn.execute(
+            """
+            INSERT INTO user_node_bindings(
+                username, node_id, node_instance_id, uid, verified_at,
+                server_username, auth_provider, linked_legacy_user, updated_at
+            ) VALUES (?, '*', '', ?, '2026-01-01T00:00:00Z', ?, 'forward-auth', NULL, '2026-01-01T00:00:00Z')
+            """,
+            ("bob", 2102, "bob"),
+        )
+        hub_store._conn.commit()
+
+        plugins_yaml = tmp_path / "plugins.yaml"
+        hub_config_json = tmp_path / "config.json"
+        hub_config_json.write_text(json.dumps({"plugins": {"providers": {"static-ssh": {"hosts": []}}}}), encoding="utf-8")
+
+        kernel = create_hub_kernel(
+            mock_mode=False,
+            monitoring_mode="standby",
+            sqlite_path=":memory:",
+            plugins_config_path=plugins_yaml,
+            hub_store=hub_store,
+            config_dict={
+                "plugins": {
+                    "providers": {
+                        "static-ssh": {"enabled": True, "hosts": []},
+                        "slurm-nodes": {"enabled": False},
+                    }
+                }
+            },
+        )
+
+        slurm_conf = tmp_path / "slurm.conf"
+        slurm_conf.write_text(
+            "ClusterName=rexp\nNodeName=node-lan CPUs=16 State=UNKNOWN\nPartitionName=zone-a Nodes=node-lan Default=YES State=UP\n",
+            encoding="utf-8",
+        )
+        gres_conf = tmp_path / "gres.conf"
+        gres_conf.write_text("NodeName=node-lan Name=gpu Type=rtx4090 File=/dev/nvidia0\n", encoding="utf-8")
+        ssh_cfg = tmp_path / "config.hub"
+        slurm_key = tmp_path / "slurm.key"
+        slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+        commands: list[tuple[list[str], str | None]] = []
+        tunnels: list[_FakeTunnelHandle] = []
+
+        def fake_cmd_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+            argv_list = list(argv)
+            commands.append((argv_list, input_text))
+            joined = " ".join(argv_list)
+            if "test -x /usr/sbin/slurmd" in joined:
+                return CommandResult(0, stdout="INSTALLED\n")
+            if "/usr/sbin/slurmd -C" in joined:
+                return CommandResult(
+                    0,
+                    stdout="NodeName=remote CPUs=32 Boards=1 SocketsPerBoard=2 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=128725\n",
+                )
+            if argv_list[-2:] == ["sh", "-s"]:
+                return CommandResult(0, stdout="4321\n")
+            if "scontrol" in joined and "reconfigure" in joined:
+                return CommandResult(0, stdout="")
+            return CommandResult(0, stdout="")
+
+        def fake_tunnel_starter(argv):
+            h = _FakeTunnelHandle(list(argv), pid=50000 + len(tunnels))
+            tunnels.append(h)
+            return h
+
+        mgr = CloudSlurmManager(
+            enabled=True,
+            db_path=tmp_path / "cloud_slurm.db",
+            partition="zone-cloud",
+            controller_host="hub-ctrl",
+            controller_ip="198.51.100.10",
+            port_range=(16818, 16830),
+            ssh_config_path=ssh_cfg,
+            ssh_key="/tmp/fake_id_ed25519",
+            jump_host="campus-jump",
+            slurm_conf_path=slurm_conf,
+            gres_conf_path=gres_conf,
+            slurm_key_path=slurm_key,
+            sync_users=[{"username": "carol", "uid": 2103}],
+            auto_attach_providers=auto_attach_providers,
+            reconcile_interval_s=0.0,
+            use_sudo=False,
+            hub_config_path=hub_config_json,
+            hub_store=hub_store,
+            registry=kernel.registry,
+            telemetry_store=kernel.store,
+            plugin_host=kernel.plugin_host,
+            cmd_runner=fake_cmd_runner,
+            tcp_prober=lambda _h, _p, _t: tcp_reachable,
+            port_prober=lambda _ip, _port: True,
+            tunnel_starter=fake_tunnel_starter,
+        )
+        return {
+            "mgr": mgr,
+            "kernel": kernel,
+            "hub_store": hub_store,
+            "slurm_conf": slurm_conf,
+            "gres_conf": gres_conf,
+            "ssh_cfg": ssh_cfg,
+            "hub_config_json": hub_config_json,
+            "commands": commands,
+            "tunnels": tunnels,
+        }
+
+    def test_full_attach_list_reconcile_auto_detach_and_auto_attach(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._build_env(Path(tmp), auto_attach_providers=("autodl",), tcp_reachable=False)
+            mgr: CloudSlurmManager = env["mgr"]
+            kernel = env["kernel"]
+            hub_store: HubStore = env["hub_store"]
+            try:
+                # 1. Attach instance (direct TCP unreachable -> falls back to ProxyJump campus-jump)
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-4090d-1",
+                    ssh_host="connect.example.invalid",
+                    ssh_port=28123,
+                    ssh_user="root",
+                    gpu_name="RTX 4090D",
+                    gpu_count=1,
+                    region="westDC3",
+                    created_by="admin",
+                )
+                self.assertTrue(res["ok"])
+                att = res["attachment"]
+                node_name = att["nodeName"]
+                self.assertEqual(node_name, "cloud-autodl-inst-4090d-1")
+                self.assertEqual(att["status"], "attached")
+                self.assertEqual(att["localPort"], 16818)
+                self.assertEqual(att["jumpHost"], "campus-jump")
+                self.assertEqual(att["gpuType"], "rtx4090d")
+                self.assertEqual(res["bindingsCopied"], 2)
+
+                # Verify SSH config has ProxyJump and managed markers
+                ssh_txt = env["ssh_cfg"].read_text(encoding="utf-8")
+                self.assertIn(f"# BEGIN REXP_CLOUD {node_name}", ssh_txt)
+                self.assertIn("ProxyJump campus-jump", ssh_txt)
+                self.assertIn("Port 28123", ssh_txt)
+
+                # Verify remote bootstrap script invariants (CgroupPlugin=disabled, root:root /run/slurm, 2100+ users)
+                boot_calls = [stdin for argv, stdin in env["commands"] if argv[-2:] == ["sh", "-s"]]
+                self.assertEqual(len(boot_calls), 1)
+                self.assertIn("chown root:root /run/slurm /var/spool/slurmd", boot_calls[0])
+                self.assertIn("useradd -m -u 2101 -s /bin/bash alice", boot_calls[0])
+                self.assertIn("useradd -m -u 2102 -s /bin/bash bob", boot_calls[0])
+                self.assertIn("useradd -m -u 2103 -s /bin/bash carol", boot_calls[0])
+
+                # Verify bidirectional tunnel argv
+                self.assertEqual(len(env["tunnels"]), 1)
+                t_argv = env["tunnels"][0].argv
+                self.assertIn("-L", t_argv)
+                self.assertIn("198.51.100.10:16818:127.0.0.1:6818", t_argv)
+                self.assertIn("-R", t_argv)
+                self.assertIn("127.0.0.1:6817:198.51.100.10:6817", t_argv)
+
+                # Verify Hub slurm.conf, gres.conf, static-ssh host, user_node_bindings, and scontrol reconfigure
+                self.assertIn(f"NodeName={node_name}", env["slurm_conf"].read_text(encoding="utf-8"))
+                self.assertIn(f"PartitionName=zone-cloud Nodes={node_name}", env["slurm_conf"].read_text(encoding="utf-8"))
+                self.assertIn(f"NodeName={node_name} Name=gpu Type=rtx4090d File=/dev/nvidia0", env["gres_conf"].read_text(encoding="utf-8"))
+                self.assertEqual(len(hub_store.list_user_node_bindings(node_id=node_name)), 2)
+                self.assertIsNotNone(kernel.store.get_node(node_name))
+                scontrol_calls = [argv for argv, _ in env["commands"] if "scontrol" in argv]
+                self.assertEqual(len(scontrol_calls), 1)
+
+                # 2. Reconcile while running -> stays attached; skips nonGpuMode=True; auto-attaches new full-GPU running instance
+                rec1 = mgr.reconcile_once(
+                    [
+                        {
+                            "id": "inst-4090d-1",
+                            "provider": "autodl",
+                            "status": "running",
+                            "gpuName": "RTX 4090D",
+                            "gpuCount": 1,
+                            "nonGpuMode": False,
+                            "ssh": {"host": "connect.example.invalid", "port": 28123, "user": "root"},
+                        },
+                        {
+                            "id": "inst-nogpu-skip",
+                            "provider": "autodl",
+                            "status": "running",
+                            "gpuName": "RTX 4090",
+                            "gpuCount": 4,
+                            "nonGpuMode": True,
+                            "ssh": {"host": "connect.example.invalid", "port": 28124, "user": "root"},
+                        },
+                        {
+                            "id": "inst-auto-2",
+                            "provider": "autodl",
+                            "status": "running",
+                            "gpuName": "RTX 5090",
+                            "gpuCount": 2,
+                            "nonGpuMode": False,
+                            "ssh": {"host": "connect.example.invalid", "port": 28125, "user": "root"},
+                        },
+                    ],
+                    provider_states={"autodl": {"configured": True}},
+                )
+                self.assertTrue(rec1["ok"])
+                self.assertEqual(len(rec1["detached"]), 0)
+                self.assertEqual(len(rec1["attached"]), 1)
+                self.assertEqual(rec1["attached"][0]["attachment"]["instanceId"], "inst-auto-2")
+                self.assertEqual(len(mgr.list_attachments()), 2)
+
+                # 3. Reconcile when provider errored -> MUST NOT falsely detach missing instances
+                rec_err = mgr.reconcile_once(
+                    [],
+                    provider_states={"autodl": {"configured": True, "error": "upstream timeout"}},
+                )
+                self.assertEqual(len(rec_err["detached"]), 0)
+                self.assertEqual(len(mgr.list_attachments()), 2)
+
+                # 4. Reconcile when inst-4090d-1 is shutdown and inst-auto-2 is missing from healthy provider -> BOTH auto-detached!
+                rec2 = mgr.reconcile_once(
+                    [
+                        {
+                            "id": "inst-4090d-1",
+                            "provider": "autodl",
+                            "status": "shutdown",
+                            "gpuName": "RTX 4090D",
+                            "gpuCount": 1,
+                            "ssh": {"host": "connect.example.invalid", "port": 28123, "user": "root"},
+                        }
+                    ],
+                    provider_states={"autodl": {"configured": True}},
+                )
+                self.assertTrue(rec2["ok"])
+                self.assertEqual(len(rec2["detached"]), 2)
+                self.assertEqual(mgr.list_attachments(), [])
+                self.assertEqual(len(mgr.list_attachments(include_detached=True)), 2)
+
+                # Verify ALL tunnels stopped and ALL files/stores/bindings cleaned so zero NOT_RESPONDING ghosts linger
+                self.assertTrue(all(t.stopped for t in env["tunnels"]))
+                self.assertNotIn(node_name, env["slurm_conf"].read_text(encoding="utf-8"))
+                self.assertNotIn("PartitionName=zone-cloud", env["slurm_conf"].read_text(encoding="utf-8"))
+                self.assertNotIn(node_name, env["gres_conf"].read_text(encoding="utf-8"))
+                self.assertNotIn(node_name, env["ssh_cfg"].read_text(encoding="utf-8"))
+                self.assertEqual(hub_store.list_user_node_bindings(node_id=node_name), [])
+                # Wildcard `*` bindings MUST remain untouched!
+                self.assertEqual(len(hub_store.list_user_node_bindings(node_id="*")), 2)
+                self.assertIsNone(kernel.store.get_node(node_name))
+                static_hosts = (kernel.registry.get_plugin_config("providers", "static-ssh") or {}).get("hosts") or []
+                self.assertEqual(static_hosts, [])
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
+
+    def test_direct_tcp_probe_skips_jump_host_when_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._build_env(Path(tmp), tcp_reachable=True)
+            mgr: CloudSlurmManager = env["mgr"]
+            try:
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="direct-1",
+                    ssh_host="direct.example.invalid",
+                    ssh_port=22022,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertEqual(res["attachment"]["jumpHost"], "")
+                self.assertNotIn("ProxyJump", env["ssh_cfg"].read_text(encoding="utf-8"))
+            finally:
+                mgr.stop()
+                env["kernel"].stop()
+                env["hub_store"].close()
+
+    def test_missing_slurmd_installs_deb_bundle_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._build_env(tmp_path, tcp_reachable=True)
+            mgr: CloudSlurmManager = env["mgr"]
+            deb_dir = tmp_path / "debs"
+            deb_dir.mkdir()
+            (deb_dir / "slurm-26.11.deb").write_bytes(b"fake-deb")
+            mgr.deb_bundle_path = deb_dir
+            base_runner = mgr._cmd_runner
+
+            def _missing_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                if "test -x /usr/sbin/slurmd" in " ".join(argv):
+                    env["commands"].append((list(argv), input_text))
+                    return CommandResult(0, stdout="MISSING\n")
+                return base_runner(argv, input_text=input_text, input_bytes=input_bytes, timeout_s=timeout_s)
+
+            mgr._cmd_runner = _missing_runner
+            try:
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="fresh-node-1",
+                    ssh_host="fresh.example.invalid",
+                    ssh_port=22222,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res["ok"])
+                cmd_strings = [" ".join(a) for a, _ in env["commands"]]
+                scp_cmds = [a for a, _ in env["commands"] if a and a[0] == "scp"]
+                self.assertEqual(len(scp_cmds), 1)
+                self.assertIn("BatchMode=yes", scp_cmds[0])
+                self.assertIn("ConnectTimeout=15", scp_cmds[0])
+                self.assertIn("--", scp_cmds[0])
+                self.assertTrue(any("slurm-26.11.deb" in c for c in cmd_strings))
+                install_cmds = [c for c in cmd_strings if "dpkg -i /tmp/rexp-slurm-debs/*.deb" in c]
+                self.assertEqual(len(install_cmds), 1)
+                self.assertIn("DEBIAN_FRONTEND=noninteractive", install_cmds[0])
+                self.assertIn("rm -rf /tmp/rexp-slurm-debs", install_cmds[0])
+                self.assertIn("test -x /usr/sbin/slurmd", install_cmds[0])
+            finally:
+                mgr.stop()
+                env["kernel"].stop()
+                env["hub_store"].close()
+
+
+class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
+    def test_http_routes_rbac_confirm_guard_audit_and_mcp_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_store = HubStore(Path(tmp) / "hub")
+            kernel = create_hub_kernel(
+                mock_mode=True,
+                monitoring_mode="always",
+                sqlite_path=":memory:",
+                hub_store=hub_store,
+            )
+            try:
+                router = kernel.router
+                viewer = AuthContext(user_id="bob", name="Bob", role="viewer", strategy="forward-auth")
+                writer = AuthContext(user_id="alice", name="Alice", role="writer", strategy="forward-auth")
+                admin = AuthContext(user_id="admin", name="Admin", role="admin", strategy="forward-auth")
+
+                # 1. GET /api/plugins/cloud/slurm-attachments -> unauthenticated 401, viewer+ 200
+                with self.assertRaises(RouteError) as cm_unauth:
+                    router.dispatch("GET", "/api/plugins/cloud/slurm-attachments", user=None)
+                self.assertEqual(cm_unauth.exception.status, 401)
+
+                _, listed0 = router.dispatch("GET", "/api/plugins/cloud/slurm-attachments", user=viewer)
+                self.assertTrue(listed0["enabled"])
+                self.assertTrue(listed0["mock"])
+                self.assertEqual(listed0["partition"], "zone-cloud")
+                self.assertEqual(listed0["attachments"], [])
+
+                # 2. RBAC on slurm-attach: viewer & writer -> 403 FORBIDDEN
+                for non_admin in (viewer, writer):
+                    with self.assertRaises(RouteError) as cm_forb:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                            body={},
+                            user=non_admin,
+                        )
+                    self.assertEqual(cm_forb.exception.status, 403)
+
+                # 3. Invalid nodeName (shell injection) -> 400 INVALID_PARAMETER
+                with self.assertRaises(RouteError) as cm_bad:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                        body={"nodeName": "bad;id"},
+                        user=admin,
+                    )
+                self.assertEqual(cm_bad.exception.status, 400)
+
+                # 4. Admin mock slurm-attach -> 200, visible in attachments + TelemetryStore + audit log
+                _, att_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                    body={"nodeName": "cloud-autodl-demo", "partition": "zone-cloud"},
+                    user=admin,
+                )
+                self.assertTrue(att_res["ok"])
+                self.assertEqual(att_res["attachment"]["nodeName"], "cloud-autodl-demo")
+                self.assertEqual(att_res["attachment"]["gpuType"], "rtx4090d")
+
+                _, listed1 = router.dispatch("GET", "/api/plugins/cloud/slurm-attachments", user=viewer)
+                self.assertEqual(len(listed1["attachments"]), 1)
+                self.assertEqual(listed1["attachments"][0]["nodeName"], "cloud-autodl-demo")
+                self.assertIsNotNone(kernel.store.get_node("cloud-autodl-demo"))
+                self.assertEqual(kernel.store.get_node("cloud-autodl-demo")["zone"], "zone-cloud")
+
+                # Verify audit recorded in both HubStore and TelemetryStore
+                audits = hub_store.list_audit(limit=10)
+                self.assertTrue(any(a["action"] == "cloud.slurm.attach" and a["target_node"] == "cloud-autodl-demo" for a in audits))
+
+                # 5. RBAC & strict confirm=true guard on slurm-detach
+                for non_admin in (viewer, writer):
+                    with self.assertRaises(RouteError) as cm_forb_det:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-detach",
+                            body={"confirm": True},
+                            user=non_admin,
+                        )
+                    self.assertEqual(cm_forb_det.exception.status, 403)
+
+                for bad_confirm in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": 1}):
+                    with self.assertRaises(RouteError) as cm_conf:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-detach",
+                            body=bad_confirm,
+                            user=admin,
+                        )
+                    self.assertEqual(cm_conf.exception.status, 400)
+                    self.assertEqual(cm_conf.exception.code, "CONFIRMATION_REQUIRED")
+
+                _, det_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-detach",
+                    body={"confirm": True},
+                    user=admin,
+                )
+                self.assertTrue(det_res["ok"])
+                self.assertIsNone(kernel.store.get_node("cloud-autodl-demo"))
+                _, listed2 = router.dispatch("GET", "/api/plugins/cloud/slurm-attachments", user=viewer)
+                self.assertEqual(listed2["attachments"], [])
+                audits_after = hub_store.list_audit(limit=10)
+                self.assertTrue(any(a["action"] == "cloud.slurm.detach" and a["target_node"] == "cloud-autodl-demo" for a in audits_after))
+
+                # 6. MCP tool inventory (26 tools: 13 read, 7 write, 6 admin) + annotations + RBAC + confirm guard
+                self.assertEqual(len(MCP_TOOL_SPECS), 26)
+                by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 13)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 7)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "admin"), 6)
+
+                self.assertEqual(by_name["cloud_slurm_attach"]["requiredRole"], "admin")
+                self.assertTrue(by_name["cloud_slurm_attach"]["annotations"]["openWorldHint"])
+                self.assertFalse(by_name["cloud_slurm_attach"]["annotations"]["destructiveHint"])
+
+                self.assertEqual(by_name["cloud_slurm_detach"]["requiredRole"], "admin")
+                self.assertTrue(by_name["cloud_slurm_detach"]["annotations"]["openWorldHint"])
+                self.assertTrue(by_name["cloud_slurm_detach"]["annotations"]["destructiveHint"])
+
+                # Non-admin MCP calls -> FORBIDDEN
+                for non_admin in (viewer, writer):
+                    r_forb = execute_mcp_tool(
+                        router,
+                        "cloud_slurm_attach",
+                        {"provider": "autodl", "instance_id": "autodl-mock-4090d"},
+                        non_admin,
+                        validate_args=True,
+                    )
+                    self.assertTrue(r_forb["isError"])
+                    self.assertEqual(json.loads(r_forb["content"][0]["text"])["code"], "FORBIDDEN")
+
+                # Admin MCP attach -> succeeds
+                r_att = execute_mcp_tool(
+                    router,
+                    "cloud_slurm_attach",
+                    {
+                        "provider": "autodl",
+                        "instance_id": "autodl-mock-4090d",
+                        "node_name": "cloud-mcp-node",
+                    },
+                    admin,
+                    validate_args=True,
+                )
+                self.assertFalse(r_att["isError"])
+                att_payload = json.loads(r_att["content"][0]["text"])
+                self.assertTrue(att_payload["ok"])
+                self.assertEqual(att_payload["attachment"]["nodeName"], "cloud-mcp-node")
+
+                # Admin MCP detach without confirm=True -> CONFIRMATION_REQUIRED
+                r_no_conf = execute_mcp_tool(
+                    router,
+                    "cloud_slurm_detach",
+                    {"provider": "autodl", "instance_id": "autodl-mock-4090d"},
+                    admin,
+                    validate_args=True,
+                )
+                self.assertTrue(r_no_conf["isError"])
+                self.assertEqual(json.loads(r_no_conf["content"][0]["text"])["code"], "CONFIRMATION_REQUIRED")
+
+                # Admin MCP detach with confirm=True -> succeeds
+                r_det = execute_mcp_tool(
+                    router,
+                    "cloud_slurm_detach",
+                    {"provider": "autodl", "instance_id": "autodl-mock-4090d", "confirm": True},
+                    admin,
+                    validate_args=True,
+                )
+                self.assertFalse(r_det["isError"])
+                self.assertTrue(json.loads(r_det["content"][0]["text"])["ok"])
+
+                # Dynamic SKILL.md and /api/ai/config reflect 26 tools including cloud_slurm_*
+                _, ai_cfg = router.dispatch("GET", "/api/ai/config", user=admin)
+                self.assertEqual(ai_cfg["toolsCount"], 26)
+                _, sk = router.dispatch("GET", "/api/ai/skill", query={"format": "json"}, user=admin)
+                self.assertIn("Available MCP Tools (26)", sk["markdown"])
+                self.assertIn("cloud_slurm_attach", sk["markdown"])
+                self.assertIn("cloud_slurm_detach", sk["markdown"])
+            finally:
+                kernel.stop()
+                hub_store.close()
+
+    def test_fastmcp_asgi_parity_for_cloud_slurm_tools(self) -> None:
+        try:
+            from fastapi.testclient import TestClient
+            from rexp.hub.asgi import create_hub_asgi_app
+        except ImportError:
+            self.skipTest("fastapi/mcp optional dependencies not installed")
+
+        app = create_hub_asgi_app(mock_mode=True, monitoring_mode="always", enable_legacy_api=False)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        with TestClient(app) as client:
+            r_list = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers=headers,
+            )
+            self.assertEqual(r_list.status_code, 200, r_list.text)
+            tools = r_list.json()["result"]["tools"]
+            self.assertEqual(len(tools), 26)
+            by_name = {t["name"]: t for t in tools}
+            self.assertIn("cloud_slurm_attach", by_name)
+            self.assertIn("cloud_slurm_detach", by_name)
+            self.assertTrue(by_name["cloud_slurm_attach"]["annotations"]["openWorldHint"])
+            self.assertTrue(by_name["cloud_slurm_detach"]["annotations"]["destructiveHint"])
+
+            r_att = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cloud_slurm_attach",
+                        "arguments": {
+                            "provider": "autodl",
+                            "instance_id": "autodl-mock-4090d",
+                            "node_name": "cloud-asgi-demo",
+                        },
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_att.status_code, 200, r_att.text)
+            res_att = r_att.json()["result"]
+            self.assertFalse(res_att["isError"])
+            self.assertEqual(json.loads(res_att["content"][0]["text"])["attachment"]["nodeName"], "cloud-asgi-demo")
+
+            r_det_no_confirm = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cloud_slurm_detach",
+                        "arguments": {"provider": "autodl", "instance_id": "autodl-mock-4090d"},
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_det_no_confirm.status_code, 200, r_det_no_confirm.text)
+            res_no = r_det_no_confirm.json()["result"]
+            self.assertTrue(res_no["isError"])
+            self.assertEqual(json.loads(res_no["content"][0]["text"])["code"], "CONFIRMATION_REQUIRED")
+
+            r_det_ok = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cloud_slurm_detach",
+                        "arguments": {
+                            "provider": "autodl",
+                            "instance_id": "autodl-mock-4090d",
+                            "confirm": True,
+                        },
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(r_det_ok.status_code, 200, r_det_ok.text)
+            res_ok = r_det_ok.json()["result"]
+            self.assertFalse(res_ok["isError"])
+            self.assertTrue(json.loads(res_ok["content"][0]["text"])["ok"])
+
+    def test_disabled_cloud_slurm_returns_503_in_non_mock_mode(self) -> None:
+        kernel = create_hub_kernel(
+            mock_mode=False,
+            monitoring_mode="standby",
+            sqlite_path=":memory:",
+            config_dict={
+                "plugins": {
+                    "providers": {
+                        "static-ssh": {"enabled": False},
+                        "slurm-nodes": {"enabled": False},
+                    }
+                }
+            },
+        )
+        try:
+            admin = AuthContext(user_id="admin", name="Admin", role="admin", strategy="forward-auth")
+            _, listed = kernel.router.dispatch("GET", "/api/plugins/cloud/slurm-attachments", user=admin)
+            self.assertFalse(listed["enabled"])
+            self.assertEqual(listed["attachments"], [])
+
+            with self.assertRaises(RouteError) as cm:
+                kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/inst-1/slurm-attach",
+                    body={"host": "example.invalid", "port": 22000},
+                    user=admin,
+                )
+            self.assertEqual(cm.exception.status, 503)
+            self.assertEqual(cm.exception.code, "CLOUD_SLURM_DISABLED")
+        finally:
+            kernel.stop()
+
+
+class _PermissionDeniedPath(type(Path())):
+    """Real Path subclass deterministically raising PermissionError on read/write (cross-platform Windows & Linux)."""
+
+    def read_text(self, *args, **kwargs):
+        raise PermissionError(f"Permission denied: {self}")
+
+    def read_bytes(self):
+        raise PermissionError(f"Permission denied: {self}")
+
+    def write_text(self, *args, **kwargs):
+        raise PermissionError(f"Permission denied: {self}")
+
+
+class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
+    def test_bootstrap_dash_n_umask_group_and_dead_slurmd_detection(self) -> None:
+        topo = parse_slurmd_c_topology(
+            "CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000"
+        )
+        cgroup_conf = render_container_cgroup_conf()
+        slurm_conf = render_container_slurm_conf(
+            node_name="cloud-autodl-deadchk",
+            controller_host="hub-ctrl",
+            topology=topo,
+            partition="zone-cloud",
+            gpu_type="rtx4090",
+            gpu_count=1,
+        )
+        gres_conf = render_container_gres_conf("cloud-autodl-deadchk", "rtx4090", 1)
+        script = render_remote_bootstrap_script(
+            node_name="cloud-autodl-deadchk",
+            container_cgroup_conf=cgroup_conf,
+            container_slurm_conf=slurm_conf,
+            container_gres_conf=gres_conf,
+            slurm_key_b64=base64.b64encode(b"secret-key-0123456789abcdef").decode("ascii"),
+        )
+        # 1. Explicit -N <node_name> passed to slurmd
+        self.assertIn("/usr/sbin/slurmd -N cloud-autodl-deadchk -f /etc/slurm/slurm.conf", script)
+        # 2. (umask 077; ...) wraps slurm.key creation BEFORE chown/chmod
+        umask_pos = script.find("(umask 077;")
+        chown_pos = script.find("chown slurm:slurm /etc/slurm/slurm.key")
+        self.assertGreater(umask_pos, 0)
+        self.assertGreater(chown_pos, umask_pos)
+        # 3. Handles pre-existing slurm group
+        self.assertIn("useradd -r -M -g slurm -s /usr/sbin/nologin slurm", script)
+        # 4. Real liveness failure exits non-zero with log tail on stderr (no `|| true` on final check!)
+        self.assertIn("tail -n 50 /var/log/slurmd.log >&2", script)
+        self.assertIn("exit 1", script)
+        self.assertNotIn("pgrep -x slurmd | head -n 1 || true; fi", script)
+
+        # 5. Execute the exact liveness check section under real POSIX `sh` when available
+        sh_bin = shutil.which("sh")
+        if sh_bin:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                fake_slurmd = root / "fake_slurmd.sh"
+                fake_slurmd.write_text(
+                    "#!/bin/sh\necho 'fatal: auth/slurm key mismatch' >&2\nexit 2\n",
+                    encoding="utf-8",
+                )
+                try:
+                    fake_slurmd.chmod(0o755)
+                except OSError:
+                    pass
+                log_file = root / "slurmd.log"
+                pid_file = root / "slurmd.pid"
+
+                def _to_posix(p: Path) -> str:
+                    if os.name != "nt":
+                        return str(p)
+                    rcyg = subprocess.run([sh_bin, "-c", 'cygpath -u "$1"', "--", str(p)], capture_output=True, text=True, timeout=5)
+                    if rcyg.returncode == 0 and rcyg.stdout.strip().startswith("/"):
+                        return rcyg.stdout.strip()
+                    posix_s = p.as_posix()
+                    return f"/{posix_s[0].lower()}{posix_s[2:]}"
+
+                # Extract from the nohup launch line through the end and point paths at our temp files
+                launch_idx = script.index("nohup /usr/sbin/slurmd ")
+                liveness_snippet = "set -eu\n" + script[launch_idx:]
+                liveness_snippet = (
+                    liveness_snippet.replace("/usr/sbin/slurmd", _to_posix(fake_slurmd))
+                    .replace("/var/log/slurmd.log", _to_posix(log_file))
+                    .replace("/run/slurm/slurmd.pid", _to_posix(pid_file))
+                    .replace("pgrep -x slurmd", "false")
+                )
+                res_dead = subprocess.run(
+                    [sh_bin, "-s"],
+                    input=liveness_snippet,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(res_dead.returncode, 0, "Dead slurmd must fail with non-zero exit code")
+                self.assertIn("fatal: auth/slurm key mismatch", res_dead.stderr)
+
+    def test_dcu_gres_sync_users_crlf_ssh_config_and_strict_config_validation(self) -> None:
+        # 1. DCU (bw1000) gres.conf never emits /dev/nvidia*
+        g_dcu1 = render_container_gres_conf("cloud-scnet-dcu1", "bw1000", 1)
+        self.assertIn("File=/dev/kfd", g_dcu1)
+        self.assertNotIn("/dev/nvidia", g_dcu1)
+        g_dcu4 = render_container_gres_conf("cloud-scnet-dcu4", "bw1000", 4)
+        self.assertIn("AutoDetect=rsmi", g_dcu4)
+        self.assertNotIn("/dev/nvidia", g_dcu4)
+
+        # 2. validate_sync_users merges preferring concrete uid >= 1000 over None & rejects uid < 1000
+        merged = validate_sync_users(
+            [
+                {"username": "alice", "uid": None},
+                {"username": "alice", "uid": 2101},
+                {"username": "bob", "uid": 2102},
+                {"username": "bob", "uid": None},
+                {"username": "lowuid", "uid": 500},
+                {"username": "baduid", "uid": "abc"},
+                {"username": "booluid", "uid": True},
+                {"username": "root", "uid": 0},
+                {"username": "nouid"},
+            ]
+        )
+        self.assertEqual(merged, [("alice", 2101), ("bob", 2102), ("nouid", None)])
+
+        # 3. CRLF tolerance in upsert_managed_block & remove_managed_block
+        crlf_cfg = (
+            "Host existing\r\n"
+            "    HostName 198.51.100.5\r\n\r\n"
+            "# BEGIN REXP_CLOUD cloud-crlf-1\r\n"
+            "Host cloud-crlf-1\r\n"
+            "    Port 22001\r\n"
+            "# END REXP_CLOUD cloud-crlf-1\r\n"
+        )
+        updated = upsert_managed_block(crlf_cfg, "cloud-crlf-1", "Host cloud-crlf-1\r\n    Port 22002\r\n")
+        self.assertEqual(updated.count("# BEGIN REXP_CLOUD cloud-crlf-1"), 1)
+        self.assertIn("Port 22002", updated)
+        self.assertNotIn("Port 22001", updated)
+        self.assertNotIn("\r", updated)
+        removed = remove_managed_block(crlf_cfg, "cloud-crlf-1")
+        self.assertNotIn("cloud-crlf-1", removed)
+        self.assertIn("Host existing", removed)
+
+        # 4. OpenSSH IdentityFile quoting, ssh_key injection rejection, and Include ~/.ssh/config for short alias jumpHost
+        blk_alias = render_ssh_config_block(
+            node_name="cloud-autodl-j1",
+            ssh_host="connect.example.invalid",
+            ssh_port=28123,
+            ssh_user="root",
+            ssh_key="/tmp/rexp_ed25519",
+            jump_host="bastion-edge",
+        )
+        self.assertIn('IdentityFile "/tmp/rexp_ed25519"', blk_alias)
+        self.assertIn("Host bastion-edge\n    Include ~/.ssh/config", blk_alias)
+        self.assertIn("ProxyJump bastion-edge", blk_alias)
+
+        blk_explicit = render_ssh_config_block(
+            node_name="cloud-autodl-j2",
+            ssh_host="connect.example.invalid",
+            ssh_port=28123,
+            jump_host="jumpuser@198.51.100.2:2222",
+        )
+        self.assertNotIn("Include ~/.ssh/config", blk_explicit)
+        self.assertIn("ProxyJump jumpuser@198.51.100.2:2222", blk_explicit)
+
+        for bad_key in ("/tmp/my key", '/tmp/key"inject', "/tmp/key'q", "/tmp/key#comment", "-oProxyCommand=id"):
+            with self.assertRaises(ValueError, msg=f"Should reject ssh_key={bad_key!r}"):
+                render_ssh_config_block(
+                    node_name="cloud-autodl-k",
+                    ssh_host="connect.example.invalid",
+                    ssh_port=22,
+                    ssh_key=bad_key,
+                )
+
+        # 5. Strict validation in CloudSlurmManager.__init__ & from_config
+        for bad_kw in (
+            {"sudo_bin": "sudo; id"},
+            {"scontrol_bin": "-bad"},
+            {"ssh_bin": "ssh -o ProxyCommand=id"},
+            {"scp_bin": ""},
+            {"cluster_name": "bad;cluster"},
+            {"slurmctld_port": True},
+            {"slurmd_port": 70000},
+            {"port_range": (16820, 16810)},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject __init__ kwargs={bad_kw!r}"):
+                CloudSlurmManager(**bad_kw)
+
+        with self.assertRaises(ValueError):
+            CloudSlurmManager.from_config({"portRange": [True, 16850]})
+        with self.assertRaises(ValueError):
+            CloudSlurmManager.from_config({"sudoBin": "sudo && rm -rf /"})
+
+    def test_unreadable_slurm_conf_atomic_sudo_install_and_slurm_key_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sudo_calls: list[list[str]] = []
+            staged_contents: list[str] = []
+            staged_paths: list[Path] = []
+
+            def _sudo_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                av = list(argv)
+                sudo_calls.append(av)
+                if av[:3] == ["sudo", "-n", "cat"]:
+                    return CommandResult(0, stdout="ClusterName=rexp\nNodeName=lan1 CPUs=8 State=UNKNOWN\n")
+                if av[:3] == ["sudo", "-n", "install"]:
+                    # Verify staged temp file exists at install time and capture its contents
+                    src_p = Path(av[-2])
+                    staged_paths.append(src_p)
+                    staged_contents.append(src_p.read_text(encoding="utf-8"))
+                    return CommandResult(0, stdout="")
+                if av[:4] == ["sudo", "-n", "base64", "-w"]:
+                    return CommandResult(1, stderr="sudo: a password is required\n")
+                return CommandResult(0, stdout="")
+
+            # 1. _read_text_file distinguishes FileNotFoundError vs PermissionError (fail-closed when use_sudo=False)
+            mgr_no_sudo = CloudSlurmManager(
+                enabled=True,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                use_sudo=False,
+                slurm_key_path=tmp_path / "missing.key",
+                cmd_runner=_sudo_runner,
+            )
+            try:
+                self.assertEqual(mgr_no_sudo._read_text_file(tmp_path / "does_not_exist.conf"), "")
+                denied_path = _PermissionDeniedPath(tmp_path / "slurm.conf")
+                with self.assertRaises(RuntimeError) as cm_perm:
+                    mgr_no_sudo._read_text_file(denied_path, allow_sudo=True)
+                self.assertIn("Permission denied", str(cm_perm.exception))
+
+                # Missing configured slurm.key MUST fail fast (fail-closed)
+                with self.assertRaises(RuntimeError) as cm_key:
+                    mgr_no_sudo._read_slurm_key_b64()
+                self.assertIn("slurm.key", str(cm_key.exception))
+
+                # Unreadable slurm.key with use_sudo=False MUST fail fast
+                mgr_no_sudo.slurm_key_path = _PermissionDeniedPath(tmp_path / "slurm.key")
+                with self.assertRaises(RuntimeError):
+                    mgr_no_sudo._read_slurm_key_b64()
+
+                # Explicit empty slurm_key_path="" is allowed as unit-test opt-out
+                mgr_empty_key = CloudSlurmManager(enabled=True, slurm_key_path="")
+                try:
+                    self.assertIsNone(mgr_empty_key.slurm_key_path)
+                    self.assertIsNone(mgr_empty_key._read_slurm_key_b64())
+                finally:
+                    mgr_empty_key.stop()
+            finally:
+                mgr_no_sudo.stop()
+
+            # 2. With use_sudo=True: _read_text_file falls back to `sudo -n cat`; _write_text_file uses `sudo -n install` & cleans tmp
+            mgr_sudo = CloudSlurmManager(
+                enabled=True,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                use_sudo=True,
+                slurm_key_path=_PermissionDeniedPath(tmp_path / "slurm.key"),
+                cmd_runner=_sudo_runner,
+            )
+            try:
+                denied_conf = _PermissionDeniedPath(tmp_path / "slurm.conf")
+                txt = mgr_sudo._read_text_file(denied_conf, allow_sudo=True)
+                self.assertIn("ClusterName=rexp", txt)
+
+                # Simulate PermissionError on direct write by pointing to an unwritable parent path subclass
+                class _UnwritableParentPath(type(Path())):
+                    @property
+                    def parent(self):
+                        class _DeniedParent:
+                            def mkdir(self, *a, **kw):
+                                raise PermissionError("read-only /etc/slurm")
+                        return _DeniedParent()
+
+                mgr_sudo._write_text_file(
+                    _UnwritableParentPath(tmp_path / "etc_slurm_conf"),
+                    "NodeName=cloud-test CPUs=8\n",
+                    mode=0o644,
+                    allow_sudo=True,
+                )
+                install_invocations = [c for c in sudo_calls if c[:3] == ["sudo", "-n", "install"]]
+                self.assertEqual(len(install_invocations), 1)
+                self.assertEqual(install_invocations[0][3:9], ["-m", "0644", "-o", "root", "-g", "root"])
+                self.assertEqual(staged_contents, ["NodeName=cloud-test CPUs=8\n"])
+                # Staged temp file MUST be deleted in finally!
+                self.assertFalse(staged_paths[0].exists())
+                # NEVER uses sudo tee
+                self.assertFalse(any("tee" in c for c in sudo_calls))
+
+                # Failing `sudo -n base64 -w 0` on slurm.key MUST fail closed!
+                mgr_sudo.slurm_key_path = _PermissionDeniedPath(tmp_path / "slurm.key")
+                with self.assertRaises(RuntimeError) as cm_skey:
+                    mgr_sudo._read_slurm_key_b64()
+                self.assertIn("sudo base64", str(cm_skey.exception))
+            finally:
+                mgr_sudo.stop()
+
+    def test_partial_attach_full_rollback_port_and_name_reuse_and_reattach_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub_store = HubStore(tmp_path / "hub")
+            hub_store._conn.execute(
+                """
+                INSERT INTO user_node_bindings(
+                    username, node_id, node_instance_id, uid, verified_at,
+                    server_username, auth_provider, linked_legacy_user, updated_at
+                ) VALUES ('alice', '*', '', 2101, '2026-01-01T00:00:00Z', 'alice', 'forward-auth', NULL, '2026-01-01T00:00:00Z')
+                """
+            )
+            hub_store._conn.commit()
+
+            plugins_yaml = tmp_path / "plugins.yaml"
+            hub_config_yaml = tmp_path / "hub_config.yaml"
+            hub_config_yaml.write_text(
+                yaml.safe_dump({"plugins": {"providers": {"static-ssh": {"hosts": []}}}}),
+                encoding="utf-8",
+            )
+
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                plugins_config_path=plugins_yaml,
+                hub_store=hub_store,
+                config_dict={
+                    "plugins": {
+                        "providers": {
+                            "static-ssh": {"enabled": True, "hosts": []},
+                            "slurm-nodes": {"enabled": False},
+                        }
+                    }
+                },
+            )
+            slurm_conf = tmp_path / "slurm.conf"
+            slurm_conf.write_text(
+                "ClusterName=rexp\nNodeName=node-lan CPUs=16 State=UNKNOWN\nPartitionName=zone-a Nodes=node-lan Default=YES State=UP\n",
+                encoding="utf-8",
+            )
+            gres_conf = tmp_path / "gres.conf"
+            gres_conf.write_text("NodeName=node-lan Name=gpu Type=rtx4090 File=/dev/nvidia0\n", encoding="utf-8")
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+            fail_first_scontrol = {"remaining": 1}
+            scontrol_calls: list[list[str]] = []
+            tunnels: list[_FakeTunnelHandle] = []
+
+            def _runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                av = list(argv)
+                joined = " ".join(av)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout="NodeName=c CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000\n",
+                    )
+                if av[-2:] == ["sh", "-s"]:
+                    return CommandResult(0, stdout="9999\n")
+                if "scontrol" in av:
+                    scontrol_calls.append(av)
+                    if fail_first_scontrol["remaining"] > 0:
+                        fail_first_scontrol["remaining"] -= 1
+                        return CommandResult(1, stderr="slurmctld busy")
+                    return CommandResult(0, stdout="")
+                return CommandResult(0, stdout="")
+
+            def _starter(argv):
+                h = _FakeTunnelHandle(list(argv), pid=51000 + len(tunnels))
+                tunnels.append(h)
+                return h
+
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=tmp_path / "cloud_slurm.db",
+                partition="zone-cloud",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                port_range=(16818, 16820),
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                reconcile_interval_s=0.0,
+                use_sudo=False,
+                hub_config_path=hub_config_yaml,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=_starter,
+            )
+            try:
+                # 1. Step 9 (`scontrol reconfigure`) fails -> full declarative rollback of Steps 1..8 + rollback reload!
+                with self.assertRaises(RuntimeError):
+                    mgr.attach(
+                        provider="autodl",
+                        instance_id="inst-fail",
+                        node_name="cloud-reusable-node",
+                        ssh_host="fail.example.invalid",
+                        ssh_port=22001,
+                        gpu_name="RTX 4090",
+                        gpu_count=1,
+                    )
+
+                # Every Hub artifact rolled back cleanly
+                self.assertEqual(len(tunnels), 1)
+                self.assertTrue(tunnels[0].stopped, "Tunnel must be stopped on rollback")
+                self.assertNotIn("cloud-reusable-node", slurm_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("PartitionName=zone-cloud", slurm_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("cloud-reusable-node", gres_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("cloud-reusable-node", ssh_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(hub_store.list_user_node_bindings(node_id="cloud-reusable-node"), [])
+                self.assertEqual(len(hub_store.list_user_node_bindings(node_id="*")), 1)
+                self.assertIsNone(kernel.store.get_node("cloud-reusable-node"))
+                # Rollback called best-effort scontrol reconfigure (1 failed attach call + 1 rollback call = 2)
+                self.assertEqual(len(scontrol_calls), 2)
+                # plugins.yaml MUST NOT be clobbered by _upsert_static_ssh_host!
+                self.assertFalse(plugins_yaml.exists(), "registry.save() must NOT clobber plugins.yaml")
+                # YAML hubConfigPath cleaned on rollback
+                cfg_yaml_data = yaml.safe_load(hub_config_yaml.read_text(encoding="utf-8"))
+                self.assertEqual(cfg_yaml_data["plugins"]["providers"]["static-ssh"]["hosts"], [])
+
+                # Row status is 'error'
+                err_row = mgr.get_attachment("autodl", "inst-fail")
+                self.assertIsNotNone(err_row)
+                self.assertEqual(err_row["status"], "error")
+
+                # 2. `'error'` row does NOT permanently lock local_port (16818) or node_name!
+                res2 = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-good",
+                    node_name="cloud-reusable-node",
+                    ssh_host="good.example.invalid",
+                    ssh_port=22002,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["attachment"]["nodeName"], "cloud-reusable-node")
+                self.assertEqual(res2["attachment"]["localPort"], 16818)
+                # YAML hubConfigPath persisted cleanly without touching plugins.yaml
+                self.assertFalse(plugins_yaml.exists())
+                cfg_yaml_after = yaml.safe_load(hub_config_yaml.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [h["id"] for h in cfg_yaml_after["plugins"]["providers"]["static-ssh"]["hosts"]],
+                    ["cloud-reusable-node"],
+                )
+
+                # 3. Re-attach same instance with DIFFERENT node_name & partition -> old node cleanly removed!
+                res3 = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-good",
+                    node_name="cloud-renamed-node",
+                    partition="zone-cloud-v2",
+                    ssh_host="good.example.invalid",
+                    ssh_port=22002,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["attachment"]["nodeName"], "cloud-renamed-node")
+                self.assertEqual(res3["attachment"]["partition"], "zone-cloud-v2")
+                self.assertNotIn("cloud-reusable-node", slurm_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("PartitionName=zone-cloud ", slurm_conf.read_text(encoding="utf-8"))
+                self.assertIn("cloud-renamed-node", slurm_conf.read_text(encoding="utf-8"))
+                self.assertIn("PartitionName=zone-cloud-v2 Nodes=cloud-renamed-node", slurm_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("cloud-reusable-node", gres_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("cloud-reusable-node", ssh_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(hub_store.list_user_node_bindings(node_id="cloud-reusable-node"), [])
+                self.assertEqual(len(hub_store.list_user_node_bindings(node_id="cloud-renamed-node")), 1)
+                self.assertIsNone(kernel.store.get_node("cloud-reusable-node"))
+                self.assertIsNotNone(kernel.store.get_node("cloud-renamed-node"))
+                cfg_yaml_renamed = yaml.safe_load(hub_config_yaml.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [h["id"] for h in cfg_yaml_renamed["plugins"]["providers"]["static-ssh"]["hosts"]],
+                    ["cloud-renamed-node"],
+                )
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
+
+    def test_real_ssh_tunnel_handle_stderr_flood_early_exit_tcp_readiness_and_stop_race(self) -> None:
+        # 1. >100KB stderr flood does NOT deadlock child subprocess; stderr_tail stays bounded <= 4096 chars
+        with tempfile.TemporaryDirectory() as td:
+            done_marker = Path(td) / "flood_done.txt"
+            flood_script = (
+                "import pathlib, sys, time\n"
+                "sys.stderr.write('X' * 140000 + 'TAIL_MARKER_END\\n')\n"
+                "sys.stderr.flush()\n"
+                f"pathlib.Path({str(done_marker)!r}).write_text('ok', encoding='utf-8')\n"
+                "time.sleep(15)\n"
+            )
+            h_flood = SshTunnelHandle([sys.executable, "-c", flood_script], ready_timeout_s=3.0)
+            try:
+                self.assertIsNone(h_flood.start_error)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not done_marker.exists():
+                    time.sleep(0.05)
+                self.assertTrue(done_marker.exists(), "Subprocess deadlocked on stderr pipe!")
+                deadline_tail = time.monotonic() + 3.0
+                while time.monotonic() < deadline_tail and "TAIL_MARKER_END" not in h_flood.stderr_tail:
+                    time.sleep(0.05)
+                self.assertIn("TAIL_MARKER_END", h_flood.stderr_tail)
+                self.assertLessEqual(len(h_flood.stderr_tail), 4096)
+            finally:
+                h_flood.stop()
+
+        # 2. Early exit captures stderr tail in start_error
+        early_script = (
+            "import sys\n"
+            "sys.stderr.write('Permission denied (publickey).\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(255)\n"
+        )
+        h_early = SshTunnelHandle([sys.executable, "-c", early_script], ready_timeout_s=2.0)
+        try:
+            self.assertIsNotNone(h_early.start_error)
+            self.assertIn("255", h_early.start_error)
+            self.assertIn("Permission denied (publickey)", h_early.start_error)
+        finally:
+            h_early.stop()
+
+        # 3. Real TCP readiness wait: subprocess binds 127.0.0.1:<port> after 0.25s delay
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            free_port = int(probe_sock.getsockname()[1])
+
+        bind_script = (
+            "import socket, time\n"
+            "time.sleep(0.25)\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            f"s.bind(('127.0.0.1', {free_port}))\n"
+            "s.listen(4)\n"
+            "time.sleep(15)\n"
+        )
+        t0 = time.monotonic()
+        h_ready = SshTunnelHandle(
+            [sys.executable, "-c", bind_script],
+            ready_host="127.0.0.1",
+            ready_port=free_port,
+            ready_timeout_s=5.0,
+        )
+        elapsed = time.monotonic() - t0
+        try:
+            self.assertIsNone(h_ready.start_error)
+            self.assertTrue(h_ready.is_alive)
+            self.assertGreaterEqual(elapsed, 0.2, "Should wait until TCP port is actually listening")
+            with socket.create_connection(("127.0.0.1", free_port), timeout=1.0):
+                pass
+        finally:
+            h_ready.stop()
+
+        # 4. Readiness timeout fails cleanly and terminates child when port never opens
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock2:
+            probe_sock2.bind(("127.0.0.1", 0))
+            unused_port = int(probe_sock2.getsockname()[1])
+        h_timeout = SshTunnelHandle(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            ready_host="127.0.0.1",
+            ready_port=unused_port,
+            ready_timeout_s=0.35,
+        )
+        try:
+            self.assertIsNotNone(h_timeout.start_error)
+            self.assertIn("did not become ready", h_timeout.start_error)
+            self.assertFalse(h_timeout.is_alive)
+        finally:
+            h_timeout.stop()
+
+        # 5. Concurrent stop() vs _spawn() leaves zero orphan processes
+        for _ in range(3):
+            h_race = SshTunnelHandle([sys.executable, "-c", "import time; time.sleep(15)"], ready_timeout_s=0.1)
+            h_race.stop()
+            self.assertFalse(h_race.is_alive)
+            self.assertIsNone(h_race.pid)
+
+    def test_hub_restart_tunnel_respawn_and_pid_identity_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_file = tmp_path / "cloud_slurm.db"
+            slurm_conf = tmp_path / "slurm.conf"
+            slurm_conf.write_text("ClusterName=rexp\n", encoding="utf-8")
+            gres_conf = tmp_path / "gres.conf"
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+            def _runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                joined = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout="NodeName=x CPUs=8 Sockets=1 CoresPerSocket=4 ThreadsPerCore=2 RealMemory=32000\n",
+                    )
+                return CommandResult(0, stdout="1234\n")
+
+            tunnels_1: list[_FakeTunnelHandle] = []
+            mgr1 = CloudSlurmManager(
+                enabled=True,
+                db_path=db_file,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                port_range=(16818, 16825),
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                reconcile_interval_s=0.0,
+                use_sudo=False,
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: (tunnels_1.append(_FakeTunnelHandle(list(argv), pid=61001)) or tunnels_1[-1]),
+            )
+            try:
+                res = mgr1.attach(
+                    provider="autodl",
+                    instance_id="persist-1",
+                    ssh_host="persist.example.invalid",
+                    ssh_port=22011,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertEqual(res["attachment"]["tunnelPid"], 61001)
+            finally:
+                mgr1.stop()
+
+            # Simulate Hub restart with a fresh CloudSlurmManager on the same SQLite DB
+            tunnels_2: list[_FakeTunnelHandle] = []
+            proc_root = tmp_path / "fake_proc"
+            proc_root.mkdir()
+            mgr2 = CloudSlurmManager(
+                enabled=True,
+                db_path=db_file,
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                port_range=(16818, 16825),
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                reconcile_interval_s=0.0,
+                use_sudo=False,
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: (tunnels_2.append(_FakeTunnelHandle(list(argv), pid=62002)) or tunnels_2[-1]),
+                proc_root=proc_root,
+            )
+            try:
+                mgr2.start()
+                self.assertEqual(len(tunnels_2), 1, "start() must automatically respawn persisted attached tunnels")
+                self.assertEqual(tunnels_2[0].argv[-1], "cloud-autodl-persist-1")
+                att_after = mgr2.get_attachment("autodl", "persist-1")
+                self.assertEqual(att_after["tunnelPid"], 62002)
+
+                # PID identity safety verification against /proc/<pid>/cmdline
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+                try:
+                    pid_dir = proc_root / str(child.pid)
+                    pid_dir.mkdir(parents=True)
+                    # Unrelated process cmdline -> MUST NOT match or kill!
+                    (pid_dir / "cmdline").write_bytes(b"/usr/bin/python3\x00worker.py\x00")
+                    self.assertFalse(_verify_linux_tunnel_pid(child.pid, "cloud-autodl-persist-1", proc_root=proc_root))
+                    killed_wrong = mgr2._stop_tunnel_for(
+                        ("autodl", "other-inst"),
+                        child.pid,
+                        expected_node_name="cloud-autodl-persist-1",
+                    )
+                    self.assertFalse(killed_wrong)
+                    self.assertIsNone(child.poll(), "Unrelated process must NOT be killed on PID reuse!")
+
+                    # Matching ssh but DIFFERENT node_name -> MUST NOT match!
+                    (pid_dir / "cmdline").write_bytes(b"/usr/bin/ssh\x00-N\x00cloud-autodl-different\x00")
+                    self.assertFalse(_verify_linux_tunnel_pid(child.pid, "cloud-autodl-persist-1", proc_root=proc_root))
+
+                    # Matching ssh AND exact node_name -> verified!
+                    (pid_dir / "cmdline").write_bytes(b"/usr/bin/ssh\x00-N\x00cloud-autodl-persist-1\x00")
+                    self.assertTrue(_verify_linux_tunnel_pid(child.pid, "cloud-autodl-persist-1", proc_root=proc_root))
+                finally:
+                    child.terminate()
+                    child.wait(timeout=3.0)
+            finally:
+                mgr2.stop()
+
+    def test_reconcile_race_guard_non_gpu_detach_backoff_and_clean_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            slurm_conf = tmp_path / "slurm.conf"
+            slurm_conf.write_text("ClusterName=rexp\n", encoding="utf-8")
+            gres_conf = tmp_path / "gres.conf"
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+            attach_attempts = {"bad-auto": 0}
+
+            def _runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                joined = " ".join(argv)
+                if "cloud-autodl-bad-auto" in joined and "test -x /usr/sbin/slurmd" in joined:
+                    attach_attempts["bad-auto"] += 1
+                    return CommandResult(255, stderr="Connection refused")
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout="NodeName=x CPUs=8 Sockets=1 CoresPerSocket=4 ThreadsPerCore=2 RealMemory=32000\n",
+                    )
+                return CommandResult(0, stdout="1234\n")
+
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=tmp_path / "cloud_slurm.db",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                port_range=(16818, 16825),
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                auto_attach_providers=("autodl",),
+                auto_attach_max_retries=2,
+                auto_attach_backoff_base_s=60.0,
+                reconcile_interval_s=0.05,
+                use_sudo=False,
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(list(argv), pid=63000),
+                cloud_instances_fetcher=lambda: ([], {"autodl": {"configured": False}}),
+            )
+            try:
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="race-1",
+                    ssh_host="race.example.invalid",
+                    ssh_port=22012,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                att_ms = int(res["attachment"]["attachedAtMs"])
+
+                # 1. Stale fetch (`fetch_started_ms <= attachedAtMs`) MUST NOT auto-detach!
+                r_stale = mgr.reconcile_once(
+                    [],
+                    provider_states={"autodl": {"configured": True}},
+                    fetch_started_ms=att_ms - 500,
+                )
+                self.assertEqual(r_stale["detached"], [])
+                self.assertEqual(len(mgr.list_attachments()), 1)
+
+                # 2. Missing provider_states or unconfigured provider MUST NOT auto-detach missing instance!
+                r_no_state = mgr.reconcile_once([], provider_states=None, fetch_started_ms=att_ms + 5000)
+                self.assertEqual(r_no_state["detached"], [])
+                r_unconf = mgr.reconcile_once([], provider_states={"autodl": {"configured": False}}, fetch_started_ms=att_ms + 5000)
+                self.assertEqual(r_unconf["detached"], [])
+
+                # 3. Transition to nonGpuMode=True auto-detaches attached instance!
+                r_nongpu = mgr.reconcile_once(
+                    [
+                        {
+                            "id": "race-1",
+                            "provider": "autodl",
+                            "status": "running",
+                            "nonGpuMode": True,
+                            "gpuCount": 1,
+                        }
+                    ],
+                    provider_states={"autodl": {"configured": True}},
+                    fetch_started_ms=att_ms + 5000,
+                )
+                self.assertEqual(len(r_nongpu["detached"]), 1)
+                self.assertEqual(r_nongpu["detached"][0]["reason"], "reconcile_non_gpu")
+
+                # 4. Auto-attach failure backoff + malformed instance parsing resilience
+                bad_list = [
+                    {
+                        "id": "bad-auto",
+                        "provider": "autodl",
+                        "status": "running",
+                        "gpuName": "RTX 4090",
+                        "gpuCount": 1,
+                        "ssh": {"host": "down.example.invalid", "port": 22013, "user": "root"},
+                    },
+                    {
+                        "id": "malformed-inst",
+                        "provider": "autodl",
+                        "status": "running",
+                        "gpuCount": "not-an-int",
+                        "ssh": {"host": "m.example.invalid", "port": "badport"},
+                    },
+                ]
+                r_fail1 = mgr.reconcile_once(bad_list, provider_states={"autodl": {"configured": True}})
+                self.assertEqual(attach_attempts["bad-auto"], 1)
+                self.assertTrue(any(e["instanceId"] == "malformed-inst" for e in r_fail1["errors"]))
+
+                # Second immediate tick is suppressed by exponential backoff (zero attach storm!)
+                r_fail2 = mgr.reconcile_once(bad_list, provider_states={"autodl": {"configured": True}})
+                self.assertEqual(attach_attempts["bad-auto"], 1)
+                self.assertEqual(r_fail2["attached"], [])
+
+                # 5. Background reconciler start() + stop() completes cleanly without deadlock or closed-DB errors
+                mgr.start()
+                time.sleep(0.12)
+                mgr.stop()
+                self.assertEqual(mgr.list_attachments(), [])
+            finally:
+                mgr.stop()
+
+    def test_cloud_module_disabled_hot_reload_get_ssh_fallback_validation_and_power_auto_detach(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            plugins_yaml = tmp_path / "plugins.yaml"
+            slurm_conf = tmp_path / "slurm.conf"
+            slurm_conf.write_text("ClusterName=rexp\n", encoding="utf-8")
+            gres_conf = tmp_path / "gres.conf"
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_key.write_bytes(b"0123456789abcdef0123456789abcdef")
+
+            # 1. Disabled cloud module MUST NOT start CloudSlurmManager reconciler
+            plugins_yaml.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "plugins": {
+                            "providers": {"static-ssh": {"enabled": False}, "slurm-nodes": {"enabled": False}, "mock": {"enabled": False}},
+                            "modules": {
+                                "cloud": {
+                                    "enabled": False,
+                                    "slurmCloud": {
+                                        "enabled": True,
+                                        "partition": "zone-cloud",
+                                        "controllerHost": "hub-ctrl",
+                                        "controllerIp": "198.51.100.10",
+                                        "reconcileIntervalSeconds": 1,
+                                    },
+                                }
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            kernel_dis = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                plugins_config_path=plugins_yaml,
+            )
+            try:
+                cloud_mod = kernel_dis.plugin_host.modules["cloud"]["plugin"]
+                self.assertIsNone(cloud_mod._slurm_manager, "Disabled cloud module must NOT start CloudSlurmManager!")
+
+                # 2. Hot-reloading plugins.yaml enables cloud + updates partition dynamically!
+                plugins_yaml.write_text(
+                    yaml.safe_dump(
+                        {
+                            "schemaVersion": 1,
+                            "plugins": {
+                                "providers": {"static-ssh": {"enabled": False}, "slurm-nodes": {"enabled": False}, "mock": {"enabled": False}},
+                                "modules": {
+                                    "cloud": {
+                                        "enabled": True,
+                                        "slurmCloud": {
+                                            "enabled": True,
+                                            "partition": "zone-cloud-hot",
+                                            "controllerHost": "hub-ctrl",
+                                            "controllerIp": "198.51.100.10",
+                                            "reconcileIntervalSeconds": 0,
+                                        },
+                                    }
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                kernel_dis.plugin_host.reload_manifest()
+                self.assertIsNotNone(cloud_mod._slurm_manager)
+                self.assertEqual(cloud_mod._slurm_manager.partition, "zone-cloud-hot")
+            finally:
+                kernel_dis.stop()
+
+            # 3. Live provider fallback to get_ssh_info(), non-running/nonGpuMode guard, and power_instance(off) auto-detach
+            class _StubCloudProvider:
+                id = "autodl"
+                name = "Stub AutoDL"
+                version = "0.1.0"
+                description = "Stub provider"
+                capabilities = {"listInstances": True, "power": True, "release": True, "nonGpu": True}
+
+                def __init__(self) -> None:
+                    self.power_actions: list[tuple[str, str]] = []
+                    self.ssh_fallback_calls: list[str] = []
+
+                def is_configured(self) -> bool:
+                    return True
+
+                def provider_status(self) -> dict:
+                    return {"id": self.id, "configured": True}
+
+                def list_instances(self) -> dict:
+                    return {
+                        "configured": True,
+                        "instances": [
+                            {
+                                "id": "inst-need-ssh",
+                                "provider": "autodl",
+                                "status": "running",
+                                "gpuName": "RTX 4090",
+                                "gpuCount": 1,
+                                "region": "westDC3",
+                                # Deliberately omit `ssh` so slurm_attach_instance MUST fall back to get_ssh_info()!
+                            },
+                            {
+                                "id": "inst-stopped",
+                                "provider": "autodl",
+                                "status": "shutdown",
+                                "gpuName": "RTX 4090",
+                                "gpuCount": 1,
+                                "ssh": {"host": "stopped.example.invalid", "port": 22020, "user": "root"},
+                            },
+                            {
+                                "id": "inst-nongpu",
+                                "provider": "autodl",
+                                "status": "running",
+                                "nonGpuMode": True,
+                                "gpuName": "RTX 4090",
+                                "gpuCount": 1,
+                                "ssh": {"host": "nongpu.example.invalid", "port": 22021, "user": "root"},
+                            },
+                        ],
+                    }
+
+                def get_ssh_info(self, instance_id: str) -> dict:
+                    self.ssh_fallback_calls.append(instance_id)
+                    if instance_id == "inst-need-ssh":
+                        return {
+                            "configured": True,
+                            "ssh": {"host": "fallback.example.invalid", "port": 22099, "user": "root"},
+                        }
+                    raise KeyError(instance_id)
+
+                def power_action(self, instance_id: str, action: str, *, tier=None) -> dict:
+                    self.power_actions.append((instance_id, action))
+                    return {"configured": True, "ok": True, "provider": "autodl", "instanceId": instance_id, "action": action}
+
+                def start(self, ctx) -> None:
+                    pass
+
+                def stop(self) -> None:
+                    pass
+
+            def _ok_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                joined = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in joined:
+                    return CommandResult(0, stdout="INSTALLED\n")
+                if "/usr/sbin/slurmd -C" in joined:
+                    return CommandResult(
+                        0,
+                        stdout="NodeName=x CPUs=8 Sockets=1 CoresPerSocket=4 ThreadsPerCore=2 RealMemory=32000\n",
+                    )
+                return CommandResult(0, stdout="2222\n")
+
+            hub_store = HubStore(tmp_path / "hub2")
+            stub_prov = _StubCloudProvider()
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="standby",
+                sqlite_path=":memory:",
+                hub_store=hub_store,
+                config_dict={
+                    "plugins": {
+                        "providers": {"static-ssh": {"enabled": False}, "slurm-nodes": {"enabled": False}, "mock": {"enabled": False}},
+                    }
+                },
+            )
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=tmp_path / "cloud_slurm_live.db",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                port_range=(16818, 16825),
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                reconcile_interval_s=0.0,
+                use_sudo=False,
+                hub_store=hub_store,
+                registry=kernel.registry,
+                telemetry_store=kernel.store,
+                plugin_host=kernel.plugin_host,
+                cmd_runner=_ok_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(list(argv), pid=64000),
+            )
+            try:
+                cloud_mod = kernel.plugin_host.modules["cloud"]["plugin"]
+                cloud_mod._explicit_slurm_manager = mgr
+                cloud_mod._slurm_manager = mgr
+                kernel.plugin_host.register_provider(stub_prov, enabled=True)
+                admin = AuthContext(user_id="admin", name="Admin", role="admin", strategy="forward-auth")
+
+                # Reject non-running instance unless allowNonRunning=true
+                with self.assertRaises(RouteError) as cm_stop:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/autodl/instances/inst-stopped/slurm-attach",
+                        body={},
+                        user=admin,
+                    )
+                self.assertEqual(cm_stop.exception.status, 400)
+
+                # Reject nonGpuMode instance unless allowNonGpu=true
+                with self.assertRaises(RouteError) as cm_ng:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/autodl/instances/inst-nongpu/slurm-attach",
+                        body={},
+                        user=admin,
+                    )
+                self.assertEqual(cm_ng.exception.status, 400)
+
+                # Fallback to prov.get_ssh_info() when list_instances() lacks ssh!
+                _, att_res = kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/inst-need-ssh/slurm-attach",
+                    body={},
+                    user=admin,
+                )
+                self.assertTrue(att_res["ok"])
+                self.assertEqual(stub_prov.ssh_fallback_calls, ["inst-need-ssh"])
+                self.assertEqual(att_res["attachment"]["sshHost"], "fallback.example.invalid")
+                self.assertEqual(att_res["attachment"]["sshPort"], 22099)
+
+                # power_instance(action="off") automatically detaches attached instance!
+                _, pwr_res = kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/inst-need-ssh/power",
+                    body={"action": "off"},
+                    user=admin,
+                )
+                self.assertTrue(pwr_res["ok"])
+                self.assertTrue(pwr_res["slurmDetached"])
+                self.assertEqual(mgr.list_attachments(), [])
+                audits = hub_store.list_audit(limit=10)
+                self.assertTrue(any(a["action"] == "cloud.slurm.detach" for a in audits))
+            finally:
+                mgr.stop()
+                kernel.stop()
+                hub_store.close()
+
+            # 4. Mock mode validates sshKey & cleans up old node name on re-attach rename!
+            kernel_mock = create_hub_kernel(mock_mode=True, monitoring_mode="standby", sqlite_path=":memory:")
+            try:
+                admin = AuthContext(user_id="admin", name="Admin", role="admin", strategy="forward-auth")
+                with self.assertRaises(RouteError) as cm_bad_key:
+                    kernel_mock.router.dispatch(
+                        "POST",
+                        "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                        body={"sshKey": "/tmp/bad key with space"},
+                        user=admin,
+                    )
+                self.assertEqual(cm_bad_key.exception.status, 400)
+
+                _, r1 = kernel_mock.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                    body={"nodeName": "cloud-mock-old"},
+                    user=admin,
+                )
+                self.assertTrue(r1["ok"])
+                self.assertIsNotNone(kernel_mock.store.get_node("cloud-mock-old"))
+
+                _, r2 = kernel_mock.router.dispatch(
+                    "POST",
+                    "/api/plugins/cloud/autodl/instances/autodl-mock-4090d/slurm-attach",
+                    body={"nodeName": "cloud-mock-new"},
+                    user=admin,
+                )
+                self.assertTrue(r2["ok"])
+                self.assertIsNone(kernel_mock.store.get_node("cloud-mock-old"))
+                self.assertIsNotNone(kernel_mock.store.get_node("cloud-mock-new"))
+            finally:
+                kernel_mock.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,6 +8,10 @@ import type {
   CloudPowerAction,
   CloudPowerResult,
   CloudProviderStatus,
+  CloudSlurmAttachmentsResponse,
+  CloudSlurmAttachPayload,
+  CloudSlurmAttachResult,
+  CloudSlurmDetachResult,
   CloudSshInfo,
   CloudWallet,
   ColabCancelResult,
@@ -61,6 +65,7 @@ import {
   normalizeColabStatus,
   normalizeLiveSession,
 } from "../plugins/cloud/colab-model";
+import { normalizeSlurmAttachment, normalizeSlurmAttachments, slurmAttachBody } from "../plugins/cloud/cloud-model";
 import {
   normalizeEfileListing,
   normalizeHpcClusters,
@@ -256,6 +261,12 @@ export const api = {
         ...(opts.confirm ? { confirm: true } : {}),
       })
     ),
+  /** Cloud instance → Slurm node: `null` on a Hub without the routes (the page then hides 接入 / 移出 Slurm). */
+  listCloudSlurmAttachments,
+  /** Admin: register a running GPU instance as a Slurm node (SSH tunnel + slurm.conf + dashboard card). */
+  attachCloudSlurm,
+  /** Admin: stop the tunnel and remove the node from Slurm and the dashboard; always sends `confirm: true`. */
+  detachCloudSlurm,
 
   // ── Google Colab (`/api/plugins/colab/*`, see the named exports below) ─────
   getColabStatus: fetchColabStatus,
@@ -598,6 +609,63 @@ export async function scnetEfileMkdir(opts: { clusterId: string; path: string; c
   );
   assertOk(raw, "新建 efile 文件夹失败");
   return { path: typeof raw.path === "string" && raw.path ? raw.path : opts.path };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cloud instance → Slurm node (`/api/plugins/cloud/slurm-attachments`, `…/slurm-attach`,
+// `…/slurm-detach`; rexp/hub/plugins/modules/cloud.py over rexp/hub/slurm_cloud.py). The list needs
+// any signed-in user; attach / detach are admin only (403 `FORBIDDEN`), detach always sends the
+// strict `confirm: true` (400 `CONFIRMATION_REQUIRED` otherwise), attach on a Hub with the feature
+// off answers 503 `CLOUD_SLURM_DISABLED`. Every answer goes through plugins/cloud/cloud-model.ts.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const CLOUD = "/api/plugins/cloud";
+
+/**
+ * `GET /slurm-attachments[?includeDetached=1]`. Resolves `null` on a Hub without the route (older
+ * Hub: 404 / 405 / 501) so the page hides every Slurm control; any other failure rejects.
+ */
+export async function listCloudSlurmAttachments(
+  opts: { includeDetached?: boolean } = {}
+): Promise<CloudSlurmAttachmentsResponse | null> {
+  try {
+    return normalizeSlurmAttachments(await apiJson<unknown>(`${CLOUD}/slurm-attachments${opts.includeDetached ? "?includeDetached=1" : ""}`));
+  } catch (err) {
+    if (err instanceof ApiError && PREEMPTION_ABSENT.has(err.status)) return null;
+    throw err;
+  }
+}
+
+/** `POST /:provider/instances/:id/slurm-attach` (admin); only the non-empty payload fields are sent. */
+export async function attachCloudSlurm(
+  provider: string,
+  instanceId: string,
+  payload: CloudSlurmAttachPayload = {}
+): Promise<CloudSlurmAttachResult> {
+  const raw = await apiJson<{ ok?: boolean; attachment?: unknown }>(
+    `${CLOUD}/${enc(provider)}/instances/${enc(instanceId)}/slurm-attach`,
+    post(slurmAttachBody(payload))
+  );
+  assertOk(raw, "接入 Slurm 失败");
+  return { ok: true, attachment: normalizeSlurmAttachment(raw?.attachment) };
+}
+
+/** `POST /:provider/instances/:id/slurm-detach` (admin) with the explicit `{ confirm: true }`. */
+export async function detachCloudSlurm(provider: string, instanceId: string): Promise<CloudSlurmDetachResult> {
+  const raw = await apiJson<{ ok?: boolean; provider?: unknown; instanceId?: unknown; nodeName?: unknown; attachment?: unknown }>(
+    `${CLOUD}/${enc(provider)}/instances/${enc(instanceId)}/slurm-detach`,
+    post({ confirm: true })
+  );
+  assertOk(raw, "移出 Slurm 失败");
+  const attachment = normalizeSlurmAttachment(raw?.attachment);
+  const str = (v: unknown, d: string) => (typeof v === "string" && v.trim() ? v.trim() : d);
+  return {
+    ok: true,
+    provider: str(raw?.provider, provider),
+    instanceId: str(raw?.instanceId, instanceId),
+    nodeName: str(raw?.nodeName, attachment?.nodeName ?? ""),
+    attachment,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

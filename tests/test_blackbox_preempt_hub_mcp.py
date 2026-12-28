@@ -456,7 +456,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                         "node-borrow-a",
                         [
                             {"gpuUuid": "GPU-BORR-0", "pid": 42424, "name": "python", "usedMemoryMiB": 12000, "user": "borrower"},
-                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser"},
+                            {"gpuUuid": "GPU-BORR-1", "pid": 99999, "name": "vllm", "usedMemoryMiB": 8000, "user": "wilduser", "smPct": 75.0, "memPct": 40.0},
                         ],
                         now_ms=now_ms,
                     )

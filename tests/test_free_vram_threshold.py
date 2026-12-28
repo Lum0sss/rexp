@@ -12,8 +12,10 @@ from __future__ import annotations
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
+import time
 from typing import Any
 import unittest
 from urllib.parse import urlencode
@@ -24,18 +26,27 @@ from rexp.hub.kernel.app import create_hub_kernel
 from rexp.hub.kernel.contracts import (
     DEFAULT_EXTERNAL_FREE_MEM_MIB,
     DEFAULT_EXTERNAL_FREE_MEM_PCT,
+    DEFAULT_EXTERNAL_MAX_MEM_PCT,
+    DEFAULT_EXTERNAL_MAX_SM_PCT,
     DEFAULT_EXTERNAL_MAX_UTIL,
     ExternalThresholdPolicy,
+    aggregate_process_compute_activity,
     evaluate_external_gpu_threshold,
     evaluate_node_free_vram,
     extract_external_threshold_overrides,
     parse_external_threshold_policy,
 )
 from rexp.hub.kernel.event_bus import EventBus
-from rexp.hub.kernel.registry import DEFAULT_PLUGIN_MANIFEST
+from rexp.hub.kernel.registry import DEFAULT_PLUGIN_MANIFEST, PluginRegistry
 from rexp.hub.kernel.store import TelemetryStore
+from rexp.hub.plugins.collectors.nvidia_smi import (
+    NvidiaSmiCollector,
+    _PMON_MARKER,
+    _PS_MARKER,
+    parse_nvidia_smi_line,
+)
 from rexp.hub.plugins.modules.jobs import run_drain_guard_reconcile
-from rexp.hub.plugins.schedulers.drain_guard import SingleGpuDrainGuard
+from rexp.hub.plugins.schedulers.drain_guard import SingleGpuDrainGuard, _is_windows_wddm_gui_proc
 from rexp.hub.plugins.schedulers.preemption import MockPreemptionPlugin
 from rexp.preempt.daemon import PreemptDaemon
 from rexp.preempt.models import GpuPreemptState, PreemptConfig
@@ -82,19 +93,33 @@ class TestExternalThresholdPolicyMath(unittest.TestCase):
     def test_defaults_and_manifest(self) -> None:
         self.assertEqual(DEFAULT_EXTERNAL_FREE_MEM_MIB, 16384.0)
         self.assertEqual(DEFAULT_EXTERNAL_FREE_MEM_PCT, 75.0)
+        self.assertEqual(DEFAULT_EXTERNAL_MAX_SM_PCT, 5.0)
+        self.assertEqual(DEFAULT_EXTERNAL_MAX_MEM_PCT, 5.0)
         self.assertEqual(DEFAULT_EXTERNAL_MAX_UTIL, 5.0)
 
         jobs_manifest = DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["jobs"]
         self.assertEqual(jobs_manifest["externalFreeMemMiB"], 16384)
         self.assertEqual(jobs_manifest["externalFreeMemPct"], 75)
+        self.assertEqual(jobs_manifest["externalMaxSmPct"], 5)
+        self.assertEqual(jobs_manifest["externalMaxMemPct"], 5)
         self.assertEqual(jobs_manifest["externalMaxUtil"], 5)
         self.assertEqual(jobs_manifest["externalThresholdOverrides"], {})
+        self.assertEqual(
+            DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["cloud"]["slurmCloud"]["clusterName"],
+            "rexp",
+        )
 
         parsed = parse_external_threshold_policy(jobs_manifest)
-        self.assertEqual(parsed, ExternalThresholdPolicy(16384.0, 75.0, 5.0))
+        self.assertEqual(parsed, ExternalThresholdPolicy(16384.0, 75.0, 5.0, 5.0))
         self.assertEqual(
             parsed.to_dict(),
-            {"freeMemMiB": 16384.0, "freeMemPct": 75.0, "maxUtil": 5.0},
+            {
+                "freeMemMiB": 16384.0,
+                "freeMemPct": 75.0,
+                "maxSmPct": 5.0,
+                "maxMemPct": 5.0,
+                "maxUtil": 5.0,
+            },
         )
 
     def test_24g_and_32g_absolute_threshold_boundaries(self) -> None:
@@ -147,49 +172,109 @@ class TestExternalThresholdPolicyMath(unittest.TestCase):
     def test_util_cap_fail_safe_and_modes(self) -> None:
         policy = ExternalThresholdPolicy()
 
-        # High compute utilization always counts as external regardless of abundant free VRAM
+        # PRO 6000 Blackwell R595 idle scenario: device-level util=100 MUST NEVER cause external/drain
+        # when has_procs=False, memUsedMiB=0, sm_active=0, dram_active=0!
+        r_pro6000_idle = evaluate_external_gpu_threshold(
+            0,
+            97887,
+            100.0,
+            False,
+            policy,
+            sm_active=0.0,
+            dram_active=0.0,
+            pmon_available=True,
+        )
+        self.assertEqual(r_pro6000_idle["status"], "idle")
+        self.assertEqual(r_pro6000_idle["freeMiB"], 97887.0)
+        self.assertEqual(r_pro6000_idle["smActive"], 0.0)
+        self.assertEqual(r_pro6000_idle["dramActive"], 0.0)
+
+        # Light-occupied process with spurious device-level util=100 but pmon sm=0, mem=0 -> light_occupied!
+        r_light_spurious_util = evaluate_external_gpu_threshold(
+            2048,
+            32768,
+            100.0,
+            True,
+            policy,
+            sm_active=0.0,
+            dram_active=0.0,
+            pmon_available=True,
+        )
+        self.assertEqual(r_light_spurious_util["status"], "light_occupied")
+        self.assertEqual(r_light_spurious_util["freeMiB"], 30720.0)
+
+        # High process-level pmon SM or DRAM activity ALWAYS counts as external regardless of abundant free VRAM
+        r_active_sm = evaluate_external_gpu_threshold(
+            1024,
+            97887,
+            0,
+            True,
+            policy,
+            sm_active=85.0,
+            dram_active=67.0,
+            pmon_available=True,
+        )
+        self.assertEqual(r_active_sm["status"], "external")
+        self.assertEqual(r_active_sm["smActive"], 85.0)
+        self.assertEqual(r_active_sm["dramActive"], 67.0)
+
         self.assertEqual(
-            evaluate_external_gpu_threshold(1024, 24576, 6, True, policy)["status"],
+            evaluate_external_gpu_threshold(1024, 24576, 0, True, policy, sm_active=5.1, dram_active=0.0)["status"],
             "external",
         )
         self.assertEqual(
-            evaluate_external_gpu_threshold(1024, 24576, 5.1, True, policy)["status"],
+            evaluate_external_gpu_threshold(1024, 24576, 0, True, policy, sm_active=0.0, dram_active=5.1)["status"],
             "external",
+        )
+        self.assertEqual(
+            evaluate_external_gpu_threshold(1024, 24576, 100.0, True, policy, sm_active=5.0, dram_active=5.0)["status"],
+            "light_occupied",
         )
 
         # Unknown / zero / negative / NaN total VRAM MUST fail-safe to external
         for bad_total in (0, -100, None, float("nan")):
-            res = evaluate_external_gpu_threshold(200, bad_total, 0, True, policy)
+            res = evaluate_external_gpu_threshold(200, bad_total, 0, True, policy, sm_active=0.0, dram_active=0.0)
             self.assertEqual(res["status"], "external", f"bad total={bad_total!r} must fail-safe")
             self.assertIsNone(res["freeMiB"])
 
-        # Idle card with no processes and low VRAM/util -> idle
-        r_idle = evaluate_external_gpu_threshold(18, 24576, 0, False, policy)
+        # Idle card with no processes and low VRAM -> idle
+        r_idle = evaluate_external_gpu_threshold(18, 24576, 0, False, policy, sm_active=0.0, dram_active=0.0)
         self.assertEqual(r_idle["status"], "idle")
 
         # Strict mode (both disabled) -> always external when occupied
-        strict = ExternalThresholdPolicy(free_mem_mib=0, free_mem_pct=0, max_util=5.0)
+        strict = ExternalThresholdPolicy(free_mem_mib=0, free_mem_pct=0, max_sm_pct=5.0, max_mem_pct=5.0)
         self.assertEqual(
-            evaluate_external_gpu_threshold(1024, 24576, 0, True, strict)["status"],
+            evaluate_external_gpu_threshold(1024, 24576, 0, True, strict, sm_active=0.0, dram_active=0.0)["status"],
             "external",
         )
 
         # Percentage-only policy & MiB-only policy
-        pct_only = ExternalThresholdPolicy(free_mem_mib=None, free_mem_pct=80.0, max_util=5.0)
+        pct_only = ExternalThresholdPolicy(free_mem_mib=None, free_mem_pct=80.0, max_sm_pct=5.0)
         self.assertEqual(
-            evaluate_external_gpu_threshold(4000, 24576, 0, True, pct_only)["status"],
+            evaluate_external_gpu_threshold(4000, 24576, 0, True, pct_only, sm_active=0.0, dram_active=0.0)["status"],
             "light_occupied",
         )
         self.assertEqual(
-            evaluate_external_gpu_threshold(6000, 24576, 0, True, pct_only)["status"],
+            evaluate_external_gpu_threshold(6000, 24576, 0, True, pct_only, sm_active=0.0, dram_active=0.0)["status"],
             "external",
         )
 
-        mib_only = ExternalThresholdPolicy(free_mem_mib=16384.0, free_mem_pct=None, max_util=5.0)
+        mib_only = ExternalThresholdPolicy(free_mem_mib=16384.0, free_mem_pct=None, max_sm_pct=5.0)
         # 16 GiB card cannot satisfy 16384 MiB free when 1024 MiB is used and pct fallback is disabled
         self.assertEqual(
-            evaluate_external_gpu_threshold(1024, 16384, 0, True, mib_only)["status"],
+            evaluate_external_gpu_threshold(1024, 16384, 0, True, mib_only, sm_active=0.0, dram_active=0.0)["status"],
             "external",
+        )
+
+        # aggregate_process_compute_activity edge cases
+        self.assertEqual(aggregate_process_compute_activity([]), (0.0, 0.0))
+        self.assertEqual(aggregate_process_compute_activity([{"pid": 1}]), (None, None))
+        self.assertEqual(
+            aggregate_process_compute_activity([
+                {"pid": 1, "smPct": 2.0, "memPct": None},
+                {"pid": 2, "smPct": 85.0, "memPct": 67.0},
+            ]),
+            (85.0, 67.0),
         )
 
     def test_per_node_override_parsing(self) -> None:
@@ -218,15 +303,20 @@ class TestExternalThresholdPolicyMath(unittest.TestCase):
     def test_fail_closed_malformed_telemetry_overrides_and_unmapped_slurm_index(self) -> None:
         policy = ExternalThresholdPolicy()
 
-        # Missing/bool/non-finite memUsedMiB or util on an occupied GPU MUST fail-closed to external
+        # Missing/bool/non-finite memUsedMiB or malformed pmon SM/DRAM MUST fail-closed to external
         r_none_used = evaluate_external_gpu_threshold(None, 24576, 0, True, policy)
         self.assertEqual(r_none_used["status"], "external")
         self.assertIsNone(r_none_used["freeMiB"])
         self.assertIsNone(r_none_used["freePct"])
 
-        for bad_util in (None, False, True, float("nan"), float("inf"), "bad"):
-            r_u = evaluate_external_gpu_threshold(2048, 24576, bad_util, True, policy)
-            self.assertEqual(r_u["status"], "external", f"bad util={bad_util!r} must fail-closed")
+        r_none_used_idle = evaluate_external_gpu_threshold(None, 24576, 0, False, policy)
+        self.assertEqual(r_none_used_idle["status"], "external")
+
+        for bad_compute in (False, True, float("nan"), float("inf"), "bad"):
+            r_sm = evaluate_external_gpu_threshold(2048, 24576, 0, True, policy, sm_active=bad_compute)
+            self.assertEqual(r_sm["status"], "external", f"bad sm_active={bad_compute!r} must fail-closed")
+            r_dram = evaluate_external_gpu_threshold(2048, 24576, 0, True, policy, dram_active=bad_compute)
+            self.assertEqual(r_dram["status"], "external", f"bad dram_active={bad_compute!r} must fail-closed")
 
         for bad_used in (False, True, float("nan"), float("inf"), "N/A"):
             r_m = evaluate_external_gpu_threshold(bad_used, 24576, 0, False, policy)
@@ -289,7 +379,7 @@ class TestExternalThresholdPolicyMath(unittest.TestCase):
 class TestDrainGuardAndStoreThreshold(unittest.TestCase):
     def test_drain_guard_light_occupied_non_drain_and_safe_auto_resume(self) -> None:
         sched = _InMemoryScheduler(
-            nodes=[{"name": "gpu-node", "gpusTotal": 3, "drainedGpus": [], "allocatedGpuIndices": []}]
+            nodes=[{"name": "gpu-node", "gpusTotal": 5, "drainedGpus": [], "allocatedGpuIndices": []}]
         )
         guard = SingleGpuDrainGuard(sched)
 
@@ -299,7 +389,7 @@ class TestDrainGuardAndStoreThreshold(unittest.TestCase):
             "util": 0,
             "memUsedMiB": 2048,
             "memTotalMiB": 24576,
-            "processes": [{"pid": 18299, "user": "carol", "name": "jupyter", "usedMiB": 2048}],
+            "processes": [{"pid": 18299, "user": "carol", "name": "jupyter", "usedMiB": 2048, "smPct": 0.0, "memPct": 0.0}],
         }
         heavy_gpu = {
             "index": 1,
@@ -307,24 +397,48 @@ class TestDrainGuardAndStoreThreshold(unittest.TestCase):
             "util": 0,
             "memUsedMiB": 12000,
             "memTotalMiB": 24576,
-            "processes": [{"pid": 18204, "user": "alice", "name": "python3", "usedMiB": 12000}],
+            "processes": [{"pid": 18204, "user": "alice", "name": "python3", "usedMiB": 12000, "smPct": 0.0, "memPct": 0.0}],
         }
-        active_util_gpu = {
+        active_pmon_gpu = {
             "index": 2,
             "uuid": "GPU-2",
-            "util": 12,
+            "util": 0,
             "memUsedMiB": 1024,
             "memTotalMiB": 24576,
-            "processes": [{"pid": 19001, "user": "bob", "name": "python3", "usedMiB": 1024}],
+            "processes": [{"pid": 19001, "user": "bob", "name": "python3", "usedMiB": 1024, "smPct": 85.0, "memPct": 67.0}],
+        }
+        # PRO 6000 Blackwell R595 idle card: spurious device-level util=100, 0 MiB VRAM, 0 procs -> MUST stay idle!
+        pro6000_idle_gpu = {
+            "index": 3,
+            "uuid": "GPU-3",
+            "util": 100,
+            "memUsedMiB": 0,
+            "memTotalMiB": 97887,
+            "pmonAvailable": True,
+            "pmonSmPct": 0.0,
+            "pmonMemPct": 0.0,
+            "processes": [],
+        }
+        # Light-occupied card with spurious device-level util=100 but pmon sm=0, mem=0 -> external_light, NOT drained!
+        light_spurious_util_gpu = {
+            "index": 4,
+            "uuid": "GPU-4",
+            "util": 100,
+            "memUsedMiB": 2048,
+            "memTotalMiB": 32768,
+            "pmonAvailable": True,
+            "pmonSmPct": 0.0,
+            "pmonMemPct": 0.0,
+            "processes": [{"pid": 19999, "user": "dave", "name": "jupyter", "usedMiB": 2048, "smPct": 0.0, "memPct": 0.0}],
         }
 
         res = guard.reconcile_node(
             "gpu-node",
-            gpus=[light_gpu, heavy_gpu, active_util_gpu],
+            gpus=[light_gpu, heavy_gpu, active_pmon_gpu, pro6000_idle_gpu, light_spurious_util_gpu],
             slurm_nodes=sched.list_nodes(),
             slurm_jobs=[],
         )
-        # GPU 0 is NOT drained; GPU 1 and GPU 2 ARE drained
+        # GPU 0, 3, 4 are NOT drained; GPU 1 (heavy VRAM) and GPU 2 (active pmon SM/MEM) ARE drained
         self.assertEqual([c[1] for c in sched.drained_calls], [1, 2])
         self.assertEqual(res["gpuOwners"]["0"]["source"], "external_light")
         self.assertEqual(res["gpuOwners"]["0"]["user"], "carol")
@@ -334,19 +448,21 @@ class TestDrainGuardAndStoreThreshold(unittest.TestCase):
         self.assertEqual(res["gpuOwners"]["0"]["memFreeMiB"], 22528)
         self.assertEqual(res["gpuOwners"]["1"]["source"], "external")
         self.assertEqual(res["gpuOwners"]["2"]["source"], "external")
+        self.assertNotIn("3", res["gpuOwners"])
+        self.assertEqual(res["gpuOwners"]["4"]["source"], "external_light")
 
-        # When GPU 1 drops to light occupancy (free VRAM >= 16 GiB, util <= 5%), external_process: drain auto-resumes!
+        # When GPU 1 drops to light occupancy (free VRAM >= 16 GiB, pmon sm/mem <= 5%), external_process: drain auto-resumes!
         gpu1_now_light = {
             "index": 1,
             "uuid": "GPU-1",
-            "util": 0,
+            "util": 100,
             "memUsedMiB": 2048,
             "memTotalMiB": 24576,
-            "processes": [{"pid": 18204, "user": "alice", "name": "python3", "usedMiB": 2048}],
+            "processes": [{"pid": 18204, "user": "alice", "name": "python3", "usedMiB": 2048, "smPct": 0.0, "memPct": 0.0}],
         }
         res2 = guard.reconcile_node(
             "gpu-node",
-            gpus=[light_gpu, gpu1_now_light, active_util_gpu],
+            gpus=[light_gpu, gpu1_now_light, active_pmon_gpu, pro6000_idle_gpu, light_spurious_util_gpu],
             slurm_nodes=sched.list_nodes(),
             slurm_jobs=[],
         )
@@ -597,7 +713,13 @@ class TestDrainGuardAndStoreThreshold(unittest.TestCase):
 
             self.assertEqual(
                 snap["externalThreshold"],
-                {"freeMemMiB": 16384.0, "freeMemPct": 75.0, "maxUtil": 5.0},
+                {
+                    "freeMemMiB": 16384.0,
+                    "freeMemPct": 75.0,
+                    "maxSmPct": 5.0,
+                    "maxMemPct": 5.0,
+                    "maxUtil": 5.0,
+                },
             )
             self.assertEqual(snap["summary"]["lightOccupiedGpus"], 1)
             self.assertEqual(snap["summary"]["freeVramMiB"], 22528 + 2576 + 22528)
@@ -730,6 +852,293 @@ class TestDrainGuardAndStoreThreshold(unittest.TestCase):
             finally:
                 kernel.stop()
 
+    def test_drain_guard_standby_probe_with_pmon_and_pro6000_idle(self) -> None:
+        seen_cmds: list[str] = []
+
+        class _PmonStandbyRunner:
+            def exec(self, _ssh: Any, cmd: str, timeout_s: float = 10.0) -> dict[str, Any]:
+                _ = timeout_s
+                seen_cmds.append(cmd)
+                if "--query-gpu=" in cmd:
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": "\n".join(
+                            [
+                                "0, GPU-PRO6K-0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 100, 0, 97887, 25.0, 600.0, 34, 30, 210, P8",
+                                "1, GPU-PRO6K-1, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 0, 1024, 97887, 140.0, 600.0, 52, 40, 2200, P0",
+                                "2, GPU-32G-2, NVIDIA GeForce RTX 5090, 100, 2048, 32768, 38.0, 575.0, 38, 30, 210, P8",
+                            ]
+                        )
+                        + "\n",
+                        "stderr": "",
+                    }
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": (
+                        "GPU-PRO6K-1, 22222, /usr/bin/python3, 1024\n"
+                        "GPU-32G-2, 33333, /usr/bin/jupyter, 2048\n"
+                        f"{_PS_MARKER}:0\n"
+                        "22222 alice\n"
+                        "33333 carol\n"
+                        f"{_PMON_MARKER}\n"
+                        "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+                        "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+                        "    0           -      -      -      -      -      -      -      -  -\n"
+                        "    1       22222      C     85     67      0      0      0      0  python3\n"
+                        "    2       33333      C      0      0      0      0      0      0  jupyter\n"
+                    ),
+                    "stderr": "",
+                }
+
+        sched = _InMemoryScheduler(
+            nodes=[
+                {
+                    "name": "node-blackwell",
+                    "gpusTotal": 3,
+                    "drainedGpus": [],
+                    "allocatedGpuIndices": [],
+                    "state": ["IDLE"],
+                    "features": ["zone-a"],
+                }
+            ]
+        )
+        store = TelemetryStore(sqlite_path=":memory:", stall_threshold_ms=1000)
+        now = 1_700_000_000_000
+        try:
+            store.upsert_node(
+                {
+                    "id": "node-blackwell",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-blackwell",
+                    "os": "linux",
+                    "accelerator": "nvidia",
+                    "ssh": {"host": "198.51.100.40", "user": "tester"},
+                }
+            )
+            guard = SingleGpuDrainGuard(sched, ssh_runner=_PmonStandbyRunner())
+            res = guard.reconcile_all(store, require_fresh=True, now_ms=now)
+            self.assertTrue(res["ok"])
+            self.assertTrue(any("pmon -c 1 -s u" in c for c in seen_cmds))
+
+            # Only GPU 1 (pmon sm=85, mem=67) is drained; GPU 0 (util=100 idle) and GPU 2 (util=100 light) are NOT drained!
+            self.assertEqual([c[1] for c in sched.drained_calls], [1])
+            self.assertIn("external_process:alice_pid22222", sched.drained_calls[0][2])
+
+            snap = store.build_snapshot(now_ms=now + 60_000)
+            gpus = snap["nodes"][0]["gpus"]
+            # GPU 0: idle despite util=100
+            self.assertFalse(gpus[0]["drained"])
+            self.assertFalse(gpus[0]["lightOccupied"])
+            self.assertFalse(gpus[0]["stalled"])
+            self.assertIsNotNone(gpus[0]["idleSince"])
+            self.assertTrue(gpus[0]["pmonAvailable"])
+            self.assertEqual(gpus[0]["pmonSmPct"], 0.0)
+            self.assertEqual(gpus[0]["pmonMemPct"], 0.0)
+            # GPU 1: active external compute (sm=85, mem=67) -> drained, NOT stalled
+            self.assertTrue(gpus[1]["drained"])
+            self.assertFalse(gpus[1]["lightOccupied"])
+            self.assertFalse(gpus[1]["stalled"])
+            self.assertEqual(gpus[1]["pmonSmPct"], 85.0)
+            self.assertEqual(gpus[1]["pmonMemPct"], 67.0)
+            # GPU 2: light-occupied (sm=0, mem=0, 30720 MiB free despite util=100) -> lightOccupied, NOT drained/stalled
+            self.assertFalse(gpus[2]["drained"])
+            self.assertTrue(gpus[2]["lightOccupied"])
+            self.assertFalse(gpus[2]["stalled"])
+            self.assertEqual(gpus[2]["owner"]["source"], "external_light")
+            # Summary: idle PRO 6000 is counted in idleGpus, NOT activeGpus
+            self.assertEqual(snap["summary"]["idleGpus"], 1)
+            self.assertEqual(snap["summary"]["activeGpus"], 2)
+        finally:
+            store.close()
+
+    def test_windows_wddm_elevated_used_mib_not_ignored(self) -> None:
+        # P1 fix: _is_windows_wddm_gui_proc MUST read `usedMiB` (collector field name), not only `memMiB`!
+        elevated_proc = {"pid": 4444, "name": "[Insufficient Permissions]", "usedMiB": 600}
+        dwm_heavy = {"pid": 2080, "name": r"C:\Windows\System32\dwm.exe", "usedMiB": 600}
+        dwm_benign = {"pid": 2080, "name": r"C:\Windows\System32\dwm.exe", "usedMiB": 120}
+        elevated_compute = {"pid": 5555, "name": "[Insufficient Permissions]", "usedMiB": 0, "pmonType": "C", "smPct": 72.0, "memPct": 40.0}
+        self.assertFalse(_is_windows_wddm_gui_proc(elevated_proc))
+        self.assertFalse(_is_windows_wddm_gui_proc(dwm_heavy))
+        self.assertTrue(_is_windows_wddm_gui_proc(dwm_benign))
+        self.assertFalse(_is_windows_wddm_gui_proc(elevated_compute))
+
+        sched = _InMemoryScheduler(
+            nodes=[{"name": "win-ws", "gpusTotal": 1, "drainedGpus": [], "allocatedGpuIndices": []}]
+        )
+        strict_guard = SingleGpuDrainGuard(
+            sched,
+            external_threshold=ExternalThresholdPolicy(free_mem_mib=0, free_mem_pct=0),
+        )
+        strict_guard.reconcile_node(
+            "win-ws",
+            gpus=[
+                {
+                    "index": 0,
+                    "uuid": "GPU-WIN-0",
+                    "util": 0,
+                    "memUsedMiB": 1800,
+                    "memTotalMiB": 24576,
+                    "processes": [elevated_proc],
+                }
+            ],
+            slurm_nodes=sched.list_nodes(),
+            slurm_jobs=[],
+            node_os="windows",
+        )
+        self.assertEqual([(n, idx) for n, idx, _ in sched.drained_calls], [("win-ws", 0)])
+
+    def test_store_persist_rollup_handles_none_telemetry_and_prunes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "rollup.db"
+            store = TelemetryStore(sqlite_path=db_path, retention_days=1)
+            now = 1_700_000_000_000
+            old_ts = now - 5 * 86400 * 1000
+            try:
+                store.upsert_node({"id": "n-na", "provider": "static-ssh", "slurmNode": "n-na"})
+                # Feed a real [N/A] line parsed by parse_nvidia_smi_line -> util=None, memUsedMiB=None
+                na_gpu = parse_nvidia_smi_line(
+                    "0, GPU-NA-0, NVIDIA RTX 4090, [N/A], [N/A], 24576, [N/A], 450.0, [N/A], [N/A], [N/A], [N/A]"
+                )
+                self.assertIsNotNone(na_gpu)
+                assert na_gpu is not None
+                self.assertIsNone(na_gpu["util"])
+                self.assertIsNone(na_gpu["memUsedMiB"])
+
+                store.update_gpus("n-na", [na_gpu], now_ms=now)
+                store.update_cpu(
+                    "n-na",
+                    {"usedCores": None, "cores": 16, "memUsedBytes": None, "memTotalBytes": 64 * 1024**3},
+                    now_ms=now,
+                )
+                # Insert an expired rollup row to verify pruning still runs cleanly
+                with store._db_lock:
+                    with store._conn:
+                        store._conn.execute(
+                            "INSERT INTO rollup_1m (ts, node_id, cpu_pct, mem_pct, gpu_avg_util, gpu_avg_mem_pct, gpu_max_temp, gpu_total_power, gpus_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (old_ts, "stale-node", 10.0, 20.0, 30.0, 40.0, 50.0, 100.0, "[]"),
+                        )
+
+                written = store.persist_rollup(now_ms=now)
+                self.assertEqual(written, 1)
+                snap = store.build_snapshot(now_ms=now)
+                self.assertEqual(snap["nodes"][0]["gpus"][0]["util"], None)
+                self.assertEqual(snap["nodes"][0]["gpus"][0]["memUsedMiB"], None)
+            finally:
+                store.close()
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute("SELECT node_id, cpu_pct, gpu_avg_util, gpu_avg_mem_pct FROM rollup_1m").fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0], ("n-na", None, None, None))
+            finally:
+                conn.close()
+
+    def test_nvidia_smi_collector_no_double_flush_and_pmon_integration(self) -> None:
+        bus = EventBus()
+        gpu_events: list[dict[str, Any]] = []
+        bus.on("telemetry:gpu", lambda ev: gpu_events.append(dict(ev)))
+        store = TelemetryStore(sqlite_path=":memory:", event_bus=bus)
+        registry = PluginRegistry(inline_overrides={})
+
+        stream_callbacks: dict[str, Any] = {}
+        exec_cmds: list[str] = []
+        proc_polled = threading.Event()
+
+        class _DeterministicRunner:
+            def stream(self, _target: Any, _cmd: str, *, on_line: Any, on_state: Any, on_error: Any) -> Any:
+                stream_callbacks["on_line"] = on_line
+                stream_callbacks["on_state"] = on_state
+                stream_callbacks["on_error"] = on_error
+                on_state("connected", {})
+
+                class _Handle:
+                    def stop(self) -> None:
+                        pass
+
+                return _Handle()
+
+            def exec(self, _target: Any, cmd: str, timeout_s: float = 10.0) -> dict[str, Any]:
+                _ = timeout_s
+                exec_cmds.append(cmd)
+                proc_polled.set()
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": (
+                        "GPU-C-1, 41001, /usr/bin/python3, 4096\n"
+                        f"{_PS_MARKER}:0\n"
+                        "41001 alice\n"
+                        f"{_PMON_MARKER}\n"
+                        "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa  command\n"
+                        "# Idx           #    C/G      %      %      %      %      %      %  name\n"
+                        "    0           -      -      -      -      -      -      -      -  -\n"
+                        "    1       41001      C     74     51      0      0      0      0  python3\n"
+                    ),
+                    "stderr": "",
+                }
+
+        class _Ctx:
+            def __init__(self) -> None:
+                self.store = store
+                self.registry = registry
+                self.ssh_runner = _DeterministicRunner()
+
+            def get_plugin_config(self) -> dict[str, Any]:
+                return {"intervalMs": 2000, "processPollMs": 20000}
+
+        try:
+            node = {
+                "id": "n-stream",
+                "provider": "static-ssh",
+                "slurmNode": "n-stream",
+                "os": "linux",
+                "accelerator": "nvidia",
+                "ssh": {"host": "198.51.100.41", "user": "tester"},
+            }
+            store.upsert_node(node)
+            handle = NvidiaSmiCollector().attach(node, _Ctx())
+            try:
+                on_line = stream_callbacks["on_line"]
+                # Cycle 1: GPU 0 and GPU 1 arrive
+                on_line("0, GPU-C-0, NVIDIA RTX PRO 6000, 100, 0, 97887, 25.0, 600.0, 32, 30, 210, P8")
+                on_line("1, GPU-C-1, NVIDIA RTX PRO 6000, 75, 4096, 97887, 220.0, 600.0, 62, 50, 2400, P0")
+                # Wait past 120ms batch flush timer -> Cycle 1 flushes ONCE
+                time.sleep(0.24)
+                self.assertEqual(len(gpu_events), 1, f"Cycle 1 should flush exactly once, got {len(gpu_events)}")
+                self.assertTrue(proc_polled.wait(timeout=3.0))
+
+                # Cycle 2: GPU 0 arrives (idx <= last_idx) -> MUST NOT re-flush Cycle 1!
+                on_line("0, GPU-C-0, NVIDIA RTX PRO 6000, 100, 0, 97887, 26.0, 600.0, 33, 30, 210, P8")
+                self.assertEqual(
+                    len(gpu_events),
+                    1,
+                    f"Cycle 2 GPU 0 must NOT re-flush already-flushed Cycle 1 (double-flush bug!), got {len(gpu_events)}",
+                )
+                on_line("1, GPU-C-1, NVIDIA RTX PRO 6000, 78, 4096, 97887, 225.0, 600.0, 63, 50, 2400, P0")
+                time.sleep(0.24)
+                self.assertEqual(len(gpu_events), 2, f"Expected exactly 2 total flushes for 2 cycles, got {len(gpu_events)}")
+
+                # Verify pmon command & per-GPU pmon state in snapshot
+                self.assertTrue(exec_cmds and "pmon -c 1 -s u" in exec_cmds[0])
+                snap = store.build_snapshot()
+                gpus = snap["nodes"][0]["gpus"]
+                self.assertTrue(gpus[0]["pmonAvailable"])
+                self.assertEqual(gpus[0]["pmonSmPct"], 0.0)
+                self.assertEqual(gpus[0]["pmonMemPct"], 0.0)
+                self.assertIsNotNone(gpus[0]["idleSince"])
+                self.assertTrue(gpus[1]["pmonAvailable"])
+                self.assertEqual(gpus[1]["pmonSmPct"], 74.0)
+                self.assertEqual(gpus[1]["pmonMemPct"], 51.0)
+                self.assertEqual(gpus[1]["processes"][0]["smPct"], 74.0)
+                self.assertEqual(gpus[1]["processes"][0]["memPct"], 51.0)
+            finally:
+                handle.stop()
+        finally:
+            store.close()
+
 
 class TestPreemptDaemonNeverBorrowsLightExternalGpu(unittest.TestCase):
     def test_real_preempt_daemon_marks_light_external_gpu_disabled(self) -> None:
@@ -853,7 +1262,13 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(
             snap["externalThreshold"],
-            {"freeMemMiB": 16384.0, "freeMemPct": 75.0, "maxUtil": 5.0},
+            {
+                "freeMemMiB": 16384.0,
+                "freeMemPct": 75.0,
+                "maxSmPct": 5.0,
+                "maxMemPct": 5.0,
+                "maxUtil": 5.0,
+            },
         )
         self.assertGreaterEqual(snap["summary"]["lightOccupiedGpus"], 1)
         self.assertGreater(snap["summary"]["freeVramMiB"], 0)
@@ -1055,7 +1470,7 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
             self.assertEqual((err_bad.get("errorDetail") or {}).get("code"), "INVALID_MIN_FREE_VRAM")
 
     def test_mcp_and_client_min_free_vram_and_skill_copy(self) -> None:
-        # 1. MCP initialize & tools/list (must keep 24 tools: 13 read / 7 write / 4 admin)
+        # 1. MCP initialize & tools/list (must keep 26 tools: 13 read / 7 write / 6 admin)
         st, hdrs, init_res = self._mcp_rpc(
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
         )
@@ -1066,7 +1481,7 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
         st, _, list_res = self._mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid)
         self.assertEqual(st, 200)
         tools = list_res["result"]["tools"]
-        self.assertEqual(len(tools), 24)
+        self.assertEqual(len(tools), 26)
         tools_by_name = {t["name"]: t for t in tools}
         self.assertIn("min_free_vram_gb", tools_by_name["monitor_snapshot"]["inputSchema"]["properties"])
         self.assertIn("min_free_vram_gb", tools_by_name["slurm_capabilities"]["inputSchema"]["properties"])
@@ -1153,7 +1568,13 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
             snap = custom_kernel.store.build_snapshot()
             self.assertEqual(
                 snap["externalThreshold"],
-                {"freeMemMiB": 8192.0, "freeMemPct": 60.0, "maxUtil": 10.0},
+                {
+                    "freeMemMiB": 8192.0,
+                    "freeMemPct": 60.0,
+                    "maxSmPct": 10.0,
+                    "maxMemPct": 5.0,
+                    "maxUtil": 10.0,
+                },
             )
         finally:
             custom_kernel.stop()

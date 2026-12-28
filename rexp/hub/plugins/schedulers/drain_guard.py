@@ -1,14 +1,16 @@
 """Single-GPU Drain Guard for zero-disruption coexistence with external GPU processes.
 
 Safety invariants:
-1. Detects non-Slurm compute processes OR high-VRAM/active-compute occupancy
-   (`mem > busy_mem_mib OR util > busy_util`) on a Slurm-managed GPU and automatically
-   calls `scheduler.drain_gpu(node, slurm_idx, "external_process:<user>_pid<pid>")`.
+1. Detects non-Slurm compute processes OR real compute/VRAM occupancy
+   (`mem > busy_mem_mib`, non-exempt compute processes, or process-level `pmon`
+   `smPct > busy_sm_pct` / `memPct > busy_mem_pct` — NEVER device-level `GPU-Util`
+   or `POWER`) on a Slurm-managed GPU and automatically calls
+   `scheduler.drain_gpu(node, slurm_idx, "external_process:<user>_pid<pid>")`.
 2. When the external process exits (verified against fresh `gpuUpdatedAt` & `processesUpdatedAt`),
    automatically calls `scheduler.resume_gpu(...)` ONLY if the Drain reason starts with
    `external_process:`.
 3. NEVER auto-resumes GPUs drained with `manual_exclude:` or `hardware_fault:`.
-4. Works even in `on-demand` standby via lightweight one-shot `nvidia-smi` + `ps` probes.
+4. Works even in `on-demand` standby via lightweight one-shot `nvidia-smi` + `ps` + `pmon` probes.
 5. Preserves 1-to-1 physical-to-Slurm mapping when `gres.conf` includes faulty GPUs
    (e.g. `v100_faulty` at idx 0 + healthy GPU at idx 1 -> `gpusTotal == 2`).
 6. Applies a 2-tick post-Slurm release debounce so stale process readings right after a
@@ -24,6 +26,7 @@ from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import (
     ExternalThresholdPolicy,
+    aggregate_process_compute_activity,
     compute_physical_to_slurm_index,
     evaluate_external_gpu_threshold,
     parse_external_threshold_policy,
@@ -32,8 +35,10 @@ from rexp.hub.kernel.contracts import (
 from rexp.hub.plugins.collectors.nvidia_smi import (
     GPU_FIELDS,
     _NVML_ERROR_RE,
+    _PMON_MARKER,
     _PS_MARKER,
-    parse_combined_compute_apps_with_rc,
+    build_compute_apps_probe_cmd,
+    parse_combined_compute_apps_and_pmon,
     parse_nvidia_smi_line,
 )
 from rexp.hub.plugins.schedulers.slurm import expand_slurm_hostlist
@@ -78,14 +83,22 @@ _WIN_WDDM_DESKTOP_BASE_NAMES = frozenset({
     "[insufficient permissions]",
 })
 _WIN_WDDM_BUSY_MEM_MIB = 4096.0
-_WIN_WDDM_BUSY_UTIL = 15.0
 
 
 def _is_windows_wddm_gui_proc(proc: Mapping[str, Any]) -> bool:
     """Return True if a Windows WDDM process entry is benign desktop/GUI noise."""
-    mem = proc.get("memMiB")
-    if isinstance(mem, (int, float)) and not isinstance(mem, bool) and float(mem) > 500.0:
+    raw_mem = proc.get("usedMiB")
+    if raw_mem is None:
+        raw_mem = proc.get("memMiB")
+    mem = parse_finite_float(raw_mem)
+    if mem is not None and mem > 500.0:
         return False
+    pmon_type = {p.strip() for p in str(proc.get("pmonType") or "").upper().split("+") if p.strip()}
+    if "C" in pmon_type:
+        sm = parse_finite_float(proc.get("smPct"))
+        dram = parse_finite_float(proc.get("memPct"))
+        if (sm is not None and sm > 5.0) or (dram is not None and dram > 5.0):
+            return False
     raw_name = str(proc.get("name") or "").strip()
     base = raw_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
     if not base or base in _WIN_WDDM_DESKTOP_BASE_NAMES:
@@ -126,12 +139,15 @@ class SingleGpuDrainGuard:
         hardware_fault_gpus: Mapping[str, Sequence[int]] | None = None,
         physical_to_slurm_index: Mapping[str, Mapping[int, int]] | None = None,
         busy_mem_mib: float = 500.0,
-        busy_util: float = 5.0,
+        busy_util: float | None = None,
+        busy_sm_pct: float = 5.0,
+        busy_mem_pct: float = 5.0,
         external_threshold: ExternalThresholdPolicy | None = None,
         external_threshold_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         ssh_runner: Any = None,
         post_slurm_debounce_ticks: int = 2,
     ) -> None:
+        _ = busy_util  # Deprecated; device-level GPU-Util is never used.
         self.scheduler = scheduler
         self.ssh_runner = ssh_runner
         self._init_faults: dict[str, set[int]] = {
@@ -145,7 +161,8 @@ class SingleGpuDrainGuard:
         self.hardware_fault_gpus: dict[str, set[int]] = {k: set(v) for k, v in self._init_faults.items()}
         self.physical_to_slurm_index: dict[str, dict[int, int]] = {k: dict(v) for k, v in self._init_phys_map.items()}
         self.busy_mem_mib = float(busy_mem_mib)
-        self.busy_util = float(busy_util)
+        self.busy_sm_pct = float(busy_sm_pct)
+        self.busy_mem_pct = float(busy_mem_pct)
         self.external_threshold: ExternalThresholdPolicy = (
             external_threshold if external_threshold is not None else ExternalThresholdPolicy()
         )
@@ -177,22 +194,24 @@ class SingleGpuDrainGuard:
                 }
 
     def _policy_for_node(self, node_name: str, *, node_id: str | None = None) -> ExternalThresholdPolicy:
-        if not self.external_threshold_overrides:
-            return self.external_threshold
-        override_key = None
-        if node_name in self.external_threshold_overrides:
-            override_key = node_name
-        elif node_id and node_id in self.external_threshold_overrides:
-            override_key = node_id
-        if override_key is None:
-            return self.external_threshold
-        base_cfg: dict[str, Any] = {
-            "externalFreeMemMiB": self.external_threshold.free_mem_mib,
-            "externalFreeMemPct": self.external_threshold.free_mem_pct,
-            "externalMaxUtil": self.external_threshold.max_util,
-            "externalThresholdOverrides": self.external_threshold_overrides,
-        }
-        return parse_external_threshold_policy(base_cfg, node_name=override_key)
+        with self._state_lock:
+            if not self.external_threshold_overrides:
+                return self.external_threshold
+            override_key = None
+            if node_name in self.external_threshold_overrides:
+                override_key = node_name
+            elif node_id and node_id in self.external_threshold_overrides:
+                override_key = node_id
+            if override_key is None:
+                return self.external_threshold
+            base_cfg: dict[str, Any] = {
+                "externalFreeMemMiB": self.external_threshold.free_mem_mib,
+                "externalFreeMemPct": self.external_threshold.free_mem_pct,
+                "externalMaxSmPct": self.external_threshold.max_sm_pct,
+                "externalMaxMemPct": self.external_threshold.max_mem_pct,
+                "externalThresholdOverrides": self.external_threshold_overrides,
+            }
+            return parse_external_threshold_policy(base_cfg, node_name=override_key)
 
     def _resolve_node_mapping(
         self,
@@ -285,36 +304,41 @@ class SingleGpuDrainGuard:
 
         # Only query healthy GPUs when excludedGpus is configured so broken cards are never poked
         healthy_idxs = sorted(int(g["index"]) for g in gpus if not g.get("excluded"))
+        uuid_to_index = {
+            str(g["uuid"]): int(g["index"])
+            for g in gpus
+            if g.get("uuid") and not g.get("excluded")
+        }
+        index_to_uuid = {idx_v: u for u, idx_v in uuid_to_index.items()}
+        pmon_available = False
         if excluded_gpus and not healthy_idxs:
             procs: list[dict[str, Any]] = []
         else:
             idx_flag = f" -i {','.join(str(i) for i in healthy_idxs)}" if (excluded_gpus and healthy_idxs) else ""
-            base_apps_cmd = (
-                f"nvidia-smi{idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
-                "--format=csv,noheader,nounits"
+            proc_cmd = build_compute_apps_probe_cmd(idx_flag, is_windows=is_windows)
+            proc_res = self.ssh_runner.exec(ssh, proc_cmd, timeout_s=10.0)
+            if proc_res.get("returncode") == -1:
+                return None
+            proc_out = str(proc_res.get("stdout") or "")
+            if not is_windows and _PS_MARKER not in proc_out:
+                return None
+            procs, apps_rc, apps_part, _, pmon_available = parse_combined_compute_apps_and_pmon(
+                proc_out,
+                uuid_to_index=uuid_to_index,
+                index_to_uuid=index_to_uuid,
             )
-            if is_windows:
-                proc_res = self.ssh_runner.exec(ssh, base_apps_cmd, timeout_s=10.0)
-                if proc_res.get("returncode") == -1:
-                    return None
-                proc_out = str(proc_res.get("stdout") or "")
-                procs, _, apps_part = parse_combined_compute_apps_with_rc(proc_out)
-                if not procs and (not proc_res.get("ok") or _NVML_ERROR_RE.search(apps_part)):
-                    return None
-            else:
-                proc_cmd = f"{base_apps_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64="
-                proc_res = self.ssh_runner.exec(ssh, proc_cmd, timeout_s=10.0)
-                if proc_res.get("returncode") == -1:
-                    return None
-                proc_out = str(proc_res.get("stdout") or "")
-                if _PS_MARKER not in proc_out:
-                    return None
-                procs, apps_rc, apps_part = parse_combined_compute_apps_with_rc(proc_out)
-                if not procs and ((apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part)):
-                    return None
+            if not procs:
+                if is_windows:
+                    if _NVML_ERROR_RE.search(apps_part):
+                        return None
+                    if _PMON_MARKER not in proc_out and not proc_res.get("ok"):
+                        return None
+                else:
+                    if (apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part):
+                        return None
 
         node_id = str(node["id"])
-        store.update_processes(node_id, procs, now_ms=now_ms)
+        store.update_processes(node_id, procs, now_ms=now_ms, pmon_available=pmon_available)
         store.update_gpus(node_id, gpus, now_ms=now_ms)
         if hasattr(store, "get_node_gpus"):
             return store.get_node_gpus(node_id, now_ms=now_ms)
@@ -441,11 +465,9 @@ class SingleGpuDrainGuard:
             if is_windows_node:
                 procs = [p for p in raw_procs if not _is_windows_wddm_gui_proc(p)]
                 eff_busy_mem = max(self.busy_mem_mib, _WIN_WDDM_BUSY_MEM_MIB)
-                eff_busy_util = max(self.busy_util, _WIN_WDDM_BUSY_UTIL)
             else:
                 procs = raw_procs
                 eff_busy_mem = self.busy_mem_mib
-                eff_busy_util = self.busy_util
 
             # Exempt active `rexp-preemptd` borrower PIDs on free GPUs so Slurm does not
             # mistakenly treat managed borrow workloads as wild external processes.
@@ -477,14 +499,19 @@ class SingleGpuDrainGuard:
             else:
                 procs = non_exempt_procs
                 node_policy = self._policy_for_node(node_name, node_id=node_id)
+                ext_sm_active, ext_dram_active = aggregate_process_compute_activity(procs)
                 eval_res = evaluate_external_gpu_threshold(
                     gpu.get("memUsedMiB"),
                     gpu.get("memTotalMiB"),
-                    gpu.get("util"),
+                    None,
                     bool(procs),
                     node_policy,
                     busy_mem_mib=eff_busy_mem,
-                    busy_util=eff_busy_util,
+                    sm_active=ext_sm_active,
+                    dram_active=ext_dram_active,
+                    busy_sm_pct=self.busy_sm_pct,
+                    busy_mem_pct=self.busy_mem_pct,
+                    pmon_available=bool(gpu.get("pmonAvailable")),
                 )
                 ext_status = eval_res["status"]
                 if ext_status == "external":
@@ -676,8 +703,9 @@ class SingleGpuDrainGuard:
             raw_map = node.get("physicalToSlurmIndex") or {}
             if isinstance(raw_map, Mapping) and raw_map:
                 fresh_explicit[sname] = {int(k): int(v) for k, v in raw_map.items()}
-        self.hardware_fault_gpus = fresh_faults
-        self.physical_to_slurm_index = fresh_explicit
+        with self._state_lock:
+            self.hardware_fault_gpus = fresh_faults
+            self.physical_to_slurm_index = fresh_explicit
 
         for node in snapshot.get("nodes") or []:
             slurm_name = str(node.get("slurmNode") or node["id"])

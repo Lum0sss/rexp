@@ -27,9 +27,14 @@ GPU_FIELDS = ",".join(
 )
 
 _NVML_ERROR_RE = re.compile(r"NVML|Unknown Error|Failed to initialize|NVIDIA-SMI has failed", re.IGNORECASE)
+_PMON_ERROR_RE = re.compile(
+    r"NVML|Unknown Error|Failed to initialize|NVIDIA-SMI has failed|Unable to determine|not supported",
+    re.IGNORECASE,
+)
 _NO_PROCS_RE = re.compile(r"No running processes", re.IGNORECASE)
 _PSTATE_RE = re.compile(r"^P\d+$")
 _PS_MARKER = "---REXP-PS---"
+_PMON_MARKER = "---REXP-PMON---"
 
 
 def _parse_csv_line(line: str) -> list[str]:
@@ -112,13 +117,17 @@ def parse_nvidia_smi_line(
     raw_pstate = cols[11].strip().upper() if len(cols) >= 12 and cols[11].strip() else ""
     pstate = raw_pstate if _PSTATE_RE.fullmatch(raw_pstate) else None
 
+    util_num = num_or_null(cols[3])
+    mem_used_num = num_or_null(cols[4])
+    mem_total_num = num_or_null(cols[5])
+
     return {
         "index": idx,
         "uuid": cols[1] or f"gpu-{idx}",
         "name": name,
-        "util": int(round(num_or_null(cols[3]) or 0)),
-        "memUsedMiB": int(round(num_or_null(cols[4]) or 0)),
-        "memTotalMiB": int(round(num_or_null(cols[5]) or 0)),
+        "util": int(round(util_num)) if util_num is not None else None,
+        "memUsedMiB": int(round(mem_used_num)) if mem_used_num is not None else None,
+        "memTotalMiB": int(round(mem_total_num)) if mem_total_num is not None else 0,
         "powerW": num_or_null(cols[6]),
         "powerLimitW": num_or_null(cols[7]),
         "tempC": num_or_null(cols[8]),
@@ -174,28 +183,260 @@ def parse_ps_users_output(stdout: str) -> dict[int, str]:
     return mapping
 
 
-def parse_combined_compute_apps_with_rc(stdout: str) -> tuple[list[dict[str, Any]], int | None, str]:
-    """Parse combined `nvidia-smi --query-compute-apps ...; rc=$?; echo ---REXP-PS---:$rc; ps -eo pid=,user:64=`."""
+def _merge_pmon_type(prev: str, curr: str) -> str:
+    tokens: list[str] = []
+    for raw in (prev, curr):
+        for part in str(raw or "").upper().split("+"):
+            clean = part.strip()
+            if clean and clean != "-" and clean not in tokens:
+                tokens.append(clean)
+    return "+".join(tokens) if tokens else "-"
+
+
+def parse_pmon_output(text: str) -> tuple[dict[tuple[int, int], dict[str, Any]], bool]:
+    """Parse `nvidia-smi pmon -c 1 -s u` output into `({(gpu_idx, pid): {...}}, pmon_available)`.
+
+    Handles `#` header lines (both 8-column and 10-column driver variants), `-` sentinels -> `None`,
+    `C`/`G`/`C+G` process types, idle GPU rows (`0 - - ...`), multi-word Windows command names,
+    and empty/unsupported/NVML-error output gracefully (`({}, False)`).
+    """
+    entries: dict[tuple[int, int], dict[str, Any]] = {}
+    raw_text = str(text or "")
+    if not raw_text.strip():
+        return entries, False
+
+    gpu_col = 0
+    pid_col = 1
+    type_col = 2
+    sm_col = 3
+    mem_col = 4
+    cmd_col: int | None = None
+    saw_header = False
+    saw_valid_row = False
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            hdr_tokens = [tok.lower() for tok in line.lstrip("#").strip().split()]
+            if "gpu" in hdr_tokens and "pid" in hdr_tokens and "sm" in hdr_tokens and "mem" in hdr_tokens:
+                saw_header = True
+                gpu_col = hdr_tokens.index("gpu")
+                pid_col = hdr_tokens.index("pid")
+                type_col = hdr_tokens.index("type") if "type" in hdr_tokens else 2
+                sm_col = hdr_tokens.index("sm")
+                mem_col = hdr_tokens.index("mem")
+                cmd_col = hdr_tokens.index("command") if "command" in hdr_tokens else None
+            continue
+
+        head_tok = line.split(None, 1)[0]
+        gpu_val = num_or_null(head_tok)
+        if gpu_val is None:
+            if _PMON_ERROR_RE.search(line):
+                return {}, False
+            continue
+
+        if cmd_col is not None:
+            parts = line.split(None, cmd_col)
+        else:
+            parts = line.split()
+        min_cols = max(gpu_col, pid_col, type_col, sm_col, mem_col) + 1
+        if len(parts) < min_cols:
+            if _PMON_ERROR_RE.search(line):
+                return {}, False
+            continue
+
+        gpu_idx_f = num_or_null(parts[gpu_col])
+        if gpu_idx_f is None or gpu_idx_f < 0:
+            continue
+        gpu_idx = int(gpu_idx_f)
+
+        pid_tok = parts[pid_col].strip()
+        if pid_tok == "-":
+            saw_valid_row = True
+            continue
+        pid_f = num_or_null(pid_tok)
+        if pid_f is None or pid_f <= 0:
+            continue
+        pid = int(pid_f)
+        saw_valid_row = True
+
+        proc_type = parts[type_col].strip().upper() or "-"
+        sm_pct = num_or_null(parts[sm_col])
+        mem_pct = num_or_null(parts[mem_col])
+
+        cmd_name = ""
+        if cmd_col is not None and len(parts) > cmd_col:
+            raw_cmd = parts[cmd_col].strip()
+            cmd_name = "" if raw_cmd == "-" else raw_cmd
+        elif len(parts) > min_cols:
+            tail = parts[min_cols:]
+            idx_cmd = 0
+            while idx_cmd < len(tail) and (tail[idx_cmd] == "-" or num_or_null(tail[idx_cmd]) is not None):
+                idx_cmd += 1
+            if idx_cmd < len(tail):
+                raw_cmd = " ".join(tail[idx_cmd:]).strip()
+                cmd_name = "" if raw_cmd == "-" else raw_cmd
+
+        key = (gpu_idx, pid)
+        prev = entries.get(key)
+        if prev is None:
+            entries[key] = {
+                "gpuIndex": gpu_idx,
+                "pid": pid,
+                "type": proc_type,
+                "smPct": sm_pct,
+                "memPct": mem_pct,
+                "command": cmd_name,
+            }
+        else:
+            prev["type"] = _merge_pmon_type(str(prev.get("type") or ""), proc_type)
+            if sm_pct is not None:
+                prev_sm = prev.get("smPct")
+                prev["smPct"] = sm_pct if prev_sm is None else max(float(prev_sm), sm_pct)
+            if mem_pct is not None:
+                prev_mem = prev.get("memPct")
+                prev["memPct"] = mem_pct if prev_mem is None else max(float(prev_mem), mem_pct)
+            if not prev.get("command") and cmd_name:
+                prev["command"] = cmd_name
+
+    return entries, (saw_header or saw_valid_row)
+
+
+def build_compute_apps_probe_cmd(idx_flag: str = "", *, is_windows: bool = False) -> str:
+    """Build combined `nvidia-smi --query-compute-apps` (+ `ps` on Linux) + `pmon -c 1 -s u` command."""
+    base_proc_cmd = (
+        f"nvidia-smi{idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
+        "--format=csv,noheader,nounits"
+    )
+    if is_windows:
+        # Run pmon only when compute-apps exits 0 so compute-apps failures stay fail-closed
+        # even if pmon itself is unsupported on an older Windows GPU.
+        return f"{base_proc_cmd} && (echo {_PMON_MARKER} & nvidia-smi{idx_flag} pmon -c 1 -s u 2>nul)"
+    # Capture nvidia-smi exit code so a broken/timed-out probe NEVER wipes active process list!
+    return (
+        f"{base_proc_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64=; "
+        f"echo '{_PMON_MARKER}'; nvidia-smi{idx_flag} pmon -c 1 -s u 2>/dev/null || true"
+    )
+
+
+def parse_combined_compute_apps_and_pmon(
+    stdout: str,
+    *,
+    uuid_to_index: Mapping[str, int] | None = None,
+    index_to_uuid: Mapping[int, str] | None = None,
+) -> tuple[list[dict[str, Any]], int | None, str, dict[tuple[int, int], dict[str, Any]], bool]:
+    """Parse combined compute-apps (+ Linux `ps`) + `pmon -c 1 -s u` output.
+
+    Returns `(processes, apps_rc, apps_part, pmon_map, pmon_available)`.
+    Attaches `smPct`, `memPct`, and `pmonType` to matched compute processes, and
+    preserves active pmon-only compute processes (`C` in type with positive `smPct`/`memPct`).
+    """
     text = str(stdout or "")
-    if _PS_MARKER in text:
-        apps_part, rest = text.split(_PS_MARKER, 1)
+    pmon_part = ""
+    head = text
+    if _PMON_MARKER in text:
+        head, pmon_rest = text.split(_PMON_MARKER, 1)
+        first_pmon_nl = pmon_rest.find("\n")
+        pmon_part = pmon_rest[first_pmon_nl + 1 :] if first_pmon_nl != -1 else ""
+
+    apps_rc: int | None = None
+    pid_users: dict[int, str] = {}
+    if _PS_MARKER in head:
+        apps_part, rest = head.split(_PS_MARKER, 1)
         first_nl = rest.find("\n")
         if first_nl == -1:
             rc_token, ps_part = rest.strip(), ""
         else:
             rc_token, ps_part = rest[:first_nl].strip(), rest[first_nl + 1 :]
-        apps_rc: int | None = None
         if rc_token.startswith(":"):
             rc_str = rc_token[1:].strip()
             if rc_str.lstrip("-").isdigit():
                 apps_rc = int(rc_str)
         pid_users = parse_ps_users_output(ps_part)
-        return parse_compute_apps_output(apps_part, pid_users=pid_users), apps_rc, apps_part
-    return parse_compute_apps_output(text), None, text
+    else:
+        apps_part = head
+
+    procs = parse_compute_apps_output(apps_part, pid_users=pid_users or None)
+    pmon_map, pmon_available = parse_pmon_output(pmon_part)
+
+    u2i = dict(uuid_to_index or {})
+    i2u = dict(index_to_uuid or {})
+    if u2i and not i2u:
+        i2u = {int(idx): str(uuid) for uuid, idx in u2i.items()}
+    elif i2u and not u2i:
+        u2i = {str(uuid): int(idx) for idx, uuid in i2u.items()}
+
+    pmon_by_pid: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    for (g_idx, pid), pm in pmon_map.items():
+        pmon_by_pid.setdefault(pid, []).append((g_idx, pm))
+
+    matched_keys: set[tuple[int, int]] = set()
+    for proc in procs:
+        pid = int(proc["pid"])
+        gpu_uuid = str(proc.get("gpuUuid") or "").strip()
+        gpu_idx = u2i.get(gpu_uuid) if gpu_uuid else None
+        pm_match: dict[str, Any] | None = None
+        if gpu_idx is not None and (gpu_idx, pid) in pmon_map:
+            pm_match = pmon_map[(gpu_idx, pid)]
+            matched_keys.add((gpu_idx, pid))
+            proc["gpuIndex"] = gpu_idx
+        elif gpu_idx is None:
+            candidates = pmon_by_pid.get(pid) or []
+            if len(candidates) == 1:
+                cand_idx, cand_pm = candidates[0]
+                pm_match = cand_pm
+                matched_keys.add((cand_idx, pid))
+                proc["gpuIndex"] = cand_idx
+        if pm_match is not None:
+            proc["smPct"] = pm_match["smPct"]
+            proc["memPct"] = pm_match["memPct"]
+            proc["pmonType"] = pm_match["type"]
+
+    # Preserve active pmon-only compute processes (type containing 'C' with positive smPct or memPct)
+    for (g_idx, pid), pm in sorted(pmon_map.items()):
+        if (g_idx, pid) in matched_keys:
+            continue
+        type_parts = {p.strip() for p in str(pm.get("type") or "").upper().split("+") if p.strip()}
+        if "C" not in type_parts:
+            continue
+        sm_val = pm.get("smPct")
+        mem_val = pm.get("memPct")
+        has_positive_compute = (sm_val is not None and float(sm_val) > 0.0) or (
+            mem_val is not None and float(mem_val) > 0.0
+        )
+        if not has_positive_compute:
+            continue
+        raw_cmd = str(pm.get("command") or "").strip()
+        short_name = re.split(r"[/\\]", raw_cmd)[-1] if raw_cmd else f"pid-{pid}"
+        entry: dict[str, Any] = {
+            "gpuUuid": i2u.get(g_idx, ""),
+            "gpuIndex": g_idx,
+            "pid": pid,
+            "name": short_name or f"pid-{pid}",
+            "fullName": raw_cmd or short_name or f"pid-{pid}",
+            "usedMiB": 0,
+            "smPct": sm_val,
+            "memPct": mem_val,
+            "pmonType": pm["type"],
+            "pmonOnly": True,
+        }
+        if pid in pid_users:
+            entry["user"] = pid_users[pid]
+        procs.append(entry)
+
+    return procs, apps_rc, apps_part, pmon_map, pmon_available
+
+
+def parse_combined_compute_apps_with_rc(stdout: str) -> tuple[list[dict[str, Any]], int | None, str]:
+    """Parse combined `nvidia-smi --query-compute-apps` (+ `ps` + optional `pmon`) returning 3-tuple."""
+    procs, apps_rc, apps_part, _, _ = parse_combined_compute_apps_and_pmon(stdout)
+    return procs, apps_rc, apps_part
 
 
 def parse_combined_compute_apps_output(stdout: str) -> list[dict[str, Any]]:
-    """Parse combined `nvidia-smi --query-compute-apps` + `ps` output."""
+    """Parse combined `nvidia-smi --query-compute-apps` + `ps` (+ optional `pmon`) output."""
     procs, _, _ = parse_combined_compute_apps_with_rc(stdout)
     return procs
 
@@ -237,8 +478,10 @@ class NvidiaSmiCollector:
         ssh_target = node["ssh"]
         by_idx: dict[int, dict[str, Any]] = {}
         seen_in_cycle: set[int] = set()
+        cycle_dirty_box: list[bool] = [False]
         last_idx_box: list[int] = [-1]
         flush_timer_box: list[threading.Timer | None] = [None]
+        timer_gen_box: list[int] = [0]
         state_lock = threading.Lock()
         connected_flag = [False]
         first_cycle_polled = [False]
@@ -260,21 +503,43 @@ class NvidiaSmiCollector:
                 first_cycle_polled[0] = True
                 poll_now_event.set()
 
-        def _flush_batch() -> None:
+        def _take_pending_snapshot_locked() -> list[dict[str, Any]] | None:
+            t = flush_timer_box[0]
+            if t is not None:
+                t.cancel()
+                flush_timer_box[0] = None
+                timer_gen_box[0] += 1
+            if not cycle_dirty_box[0] or not by_idx:
+                cycle_dirty_box[0] = False
+                return None
+            if seen_in_cycle:
+                for stale_k in [k for k in by_idx if k not in seen_in_cycle]:
+                    by_idx.pop(stale_k, None)
+            ordered = [dict(by_idx[k]) for k in sorted(by_idx.keys())]
+            cycle_dirty_box[0] = False
+            return ordered
+
+        def _flush_batch(expected_gen: int) -> None:
             with state_lock:
-                t = flush_timer_box[0]
-                if t is not None:
-                    t.cancel()
-                    flush_timer_box[0] = None
-                if not by_idx:
+                if expected_gen != timer_gen_box[0]:
                     return
-                ordered = [dict(by_idx[k]) for k in sorted(by_idx.keys())]
-            _flush_snapshot(ordered)
+                ordered = _take_pending_snapshot_locked()
+            if ordered:
+                _flush_snapshot(ordered)
 
         def _on_state(state: str, detail: dict[str, Any]) -> None:
             connected_flag[0] = state == "connected"
             if not connected_flag[0]:
                 first_cycle_polled[0] = False
+                with state_lock:
+                    t = flush_timer_box[0]
+                    if t is not None:
+                        t.cancel()
+                        flush_timer_box[0] = None
+                    timer_gen_box[0] += 1
+                    seen_in_cycle.clear()
+                    cycle_dirty_box[0] = False
+                    last_idx_box[0] = -1
             retry_ms = detail.get("retryInMs")
             err_msg = "" if state == "connected" else (f"重连中 ({round(retry_ms / 1000)}s)" if retry_ms else "")
             ctx.store.set_channel_status(
@@ -316,21 +581,17 @@ class NvidiaSmiCollector:
             with state_lock:
                 idx = int(parsed["index"])
                 if last_idx_box[0] >= 0 and idx <= last_idx_box[0]:
-                    # Flush PREVIOUS completed cycle BEFORE mutating `by_idx[idx]` (no torn frames!)
-                    if seen_in_cycle:
-                        for stale_k in [k for k in by_idx if k not in seen_in_cycle]:
-                            by_idx.pop(stale_k, None)
-                    prev_cycle_snapshot = [dict(by_idx[k]) for k in sorted(by_idx.keys())]
-                    t = flush_timer_box[0]
-                    if t is not None:
-                        t.cancel()
-                        flush_timer_box[0] = None
+                    # Flush PREVIOUS cycle ONLY if it has not already been flushed by the 120ms timer!
+                    prev_cycle_snapshot = _take_pending_snapshot_locked()
                     seen_in_cycle.clear()
                 by_idx[idx] = parsed
                 seen_in_cycle.add(idx)
+                cycle_dirty_box[0] = True
                 last_idx_box[0] = idx
                 if flush_timer_box[0] is None and not stop_event.is_set():
-                    timer = threading.Timer(0.12, _flush_batch)
+                    timer_gen_box[0] += 1
+                    my_gen = timer_gen_box[0]
+                    timer = threading.Timer(0.12, _flush_batch, args=(my_gen,))
                     timer.daemon = True
                     flush_timer_box[0] = timer
                     timer.start()
@@ -369,14 +630,7 @@ class NvidiaSmiCollector:
             if (has_excluded or cfg_excluded) and not healthy_idxs:
                 return None, has_any_gpu
             idx_flag = f" -i {','.join(str(i) for i in healthy_idxs)}" if ((has_excluded or cfg_excluded) and healthy_idxs) else ""
-            base_proc_cmd = (
-                f"nvidia-smi{idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
-                "--format=csv,noheader,nounits"
-            )
-            if is_windows:
-                return base_proc_cmd, False
-            # Capture nvidia-smi exit code so a broken/timed-out probe NEVER wipes active process list!
-            return f"{base_proc_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64=", False
+            return build_compute_apps_probe_cmd(idx_flag, is_windows=is_windows), False
 
         def _poll_processes() -> None:
             while not stop_event.is_set():
@@ -394,6 +648,7 @@ class NvidiaSmiCollector:
                             [],
                             idle_util_threshold=idle_util,
                             idle_mem_mib_threshold=idle_mem,
+                            pmon_available=False,
                         )
                     continue
                 res = ctx.ssh_runner.exec(ssh_target, proc_cmd, timeout_s=10.0)
@@ -402,17 +657,34 @@ class NvidiaSmiCollector:
                 stdout = str(res.get("stdout") or "")
                 if not is_windows and _PS_MARKER not in stdout:
                     continue
-                procs, apps_rc, apps_part = parse_combined_compute_apps_with_rc(stdout)
+                with state_lock:
+                    uuid_to_index = {
+                        str(v["uuid"]): int(k)
+                        for k, v in by_idx.items()
+                        if v.get("uuid") and not v.get("excluded")
+                    }
+                    index_to_uuid = {idx_v: u for u, idx_v in uuid_to_index.items()}
+                procs, apps_rc, apps_part, _, pmon_available = parse_combined_compute_apps_and_pmon(
+                    stdout,
+                    uuid_to_index=uuid_to_index,
+                    index_to_uuid=index_to_uuid,
+                )
                 if not procs:
-                    if is_windows and (not res.get("ok") or _NVML_ERROR_RE.search(apps_part)):
-                        continue
-                    if not is_windows and ((apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part)):
-                        continue
+                    if is_windows:
+                        # When _PMON_MARKER is present, compute-apps exited 0 (via `&&`) even if pmon returned non-zero.
+                        if _NVML_ERROR_RE.search(apps_part):
+                            continue
+                        if _PMON_MARKER not in stdout and not res.get("ok"):
+                            continue
+                    else:
+                        if (apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part):
+                            continue
                 ctx.store.update_processes(
                     node_id,
                     procs,
                     idle_util_threshold=idle_util,
                     idle_mem_mib_threshold=idle_mem,
+                    pmon_available=pmon_available,
                 )
 
         proc_thread = threading.Thread(
@@ -429,6 +701,7 @@ class NvidiaSmiCollector:
                 if flush_timer_box[0] is not None:
                     flush_timer_box[0].cancel()
                     flush_timer_box[0] = None
+                timer_gen_box[0] += 1
             stream.stop()
             if proc_thread.is_alive():
                 proc_thread.join(timeout=2.0)

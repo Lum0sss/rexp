@@ -3,8 +3,8 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 24 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, `zone_storage_*`, and `scnet_*`) with strict
-  viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on job cancellation
+- 26 unified in-process MCP tools (including `slurm_job_logs`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
+  viewer/writer/admin role boundaries, MCP tool annotations, and mandatory `confirm=true` on destructive cancellations and cloud detachment
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
 """
@@ -827,6 +827,125 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "cloud_slurm_attach",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "summary": "管理员：将运行中的云算力实例一键接入 Slurm（默认 zone-cloud）并注册仪表盘遥测。",
+        "description": (
+            "Admin-only: attach a running cloud compute instance (AutoDL / SCNet / MornAI) to Slurm "
+            "(default partition zone-cloud) via a bidirectional SSH tunnel, sync container Slurm 26.11 "
+            "configs and execution accounts, and register live dashboard telemetry."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["autodl", "scnet", "mornai"],
+                    "description": "Cloud provider identifier.",
+                },
+                "instance_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Cloud instance identifier.",
+                },
+                "node_name": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 48,
+                    "description": "Optional Slurm node name override (^[a-z0-9][a-z0-9-]{1,47}$).",
+                },
+                "partition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional target Slurm partition (defaults to zone-cloud).",
+                },
+                "gpu_type": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Optional Slurm GRES GPU type override (^[a-z0-9_]{1,32}$).",
+                },
+                "gpu_count": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 64,
+                    "description": "Optional GPU count override.",
+                },
+                "jump_host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Optional SSH ProxyJump fallback host.",
+                },
+                "ssh_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "Optional SSH IdentityFile path on Hub.",
+                },
+                "host": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Optional SSH hostname override.",
+                },
+                "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Optional SSH port override.",
+                },
+                "user": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional SSH login username override.",
+                },
+            },
+            "required": ["provider", "instance_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cloud_slurm_detach",
+        "access": "admin",
+        "requiredRole": "admin",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+        "summary": "管理员：将云算力实例从 Slurm 与仪表盘安全卸载并清理隧道与配置（须 confirm=true）。",
+        "description": (
+            "Admin-only: detach an attached cloud compute instance from Slurm, stop its SSH tunnel, "
+            "remove Hub slurm.conf/gres.conf/SSH/static-ssh/binding entries, and reload slurmctld. "
+            "SAFETY GUARD: MUST pass confirm=true after explicit admin confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {
+                    "type": "string",
+                    "enum": ["autodl", "scnet", "mornai"],
+                    "description": "Cloud provider identifier.",
+                },
+                "instance_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Cloud instance identifier to detach.",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "MUST be explicitly set to true after admin confirmation.",
+                },
+            },
+            "required": ["provider", "instance_id"],
+            "additionalProperties": False,
+        },
+    },
 )
 
 _TOOLS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
@@ -1085,7 +1204,7 @@ def _render_dynamic_skill_markdown(
         "",
         "## Mandatory Safety Redlines",
         "",
-        "- **NO unconfirmed cancellation**: `slurm_cancel_job`, `preemption_cancel_borrow`, `scnet_hpc_cancel`, and `zone_storage_reset` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job.",
+        "- **NO unconfirmed cancellation**: `slurm_cancel_job`, `preemption_cancel_borrow`, `scnet_hpc_cancel`, `zone_storage_reset`, and `cloud_slurm_detach` strictly enforce `confirm: true` — always ask the user for explicit confirmation before cancelling any running or queued job or detaching a cloud node.",
         "- **NO destructive cloud instance actions via MCP**: Cloud instance `release` and power control are intentionally excluded from MCP (`cloud_instances`, `cloud_wallet`, `scnet_hpc_queues`, `scnet_hpc_jobs`, and `scnet_efile_ls` are read-only; `scnet_hpc_submit` enforces the BW1000 `ppn >= 15` cgroup OOM guard).",
         "- **Role boundaries**: Under `forward-auth`, `viewer` accounts may only invoke read-only tools; write tools require non-viewer roles; single-GPU Drain/Resume require `admin`.",
         "- **Zero secret / private-IP leakage**: Never write RFC1918 private IPs, SSH keys, or cloud API tokens into code, logs, or prompts.",
@@ -1136,7 +1255,7 @@ def _render_dynamic_skill_markdown(
         "",
         "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
         "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_cancel_job` (`confirm: true` required), `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
-        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset`",
+        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset` (`confirm: true` required), `cloud_slurm_attach`, `cloud_slurm_detach` (`confirm: true` required)",
         "",
     ])
 
@@ -1516,6 +1635,70 @@ def execute_mcp_tool(
             if args_dict.get("path"):
                 q_params["path"] = str(args_dict["path"]).strip()
             data = _dispatch_internal("GET", "/api/plugins/cloud/scnet/efile/ls", query=q_params)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "cloud_slurm_attach":
+            provider = str(args_dict["provider"]).strip().lower()
+            if provider not in _ALLOWED_CLOUD_PROVIDERS:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PROVIDER", "error": f"Unsupported cloud provider: {provider!r}"},
+                    is_error=True,
+                )
+            inst_id = str(args_dict["instance_id"]).strip()
+            if not inst_id or "/" in inst_id or "\\" in inst_id or ".." in inst_id:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PARAMETER", "error": f"Invalid instance_id: {inst_id!r}"},
+                    is_error=True,
+                )
+            attach_body: dict[str, Any] = {}
+            key_map = (
+                ("node_name", "nodeName"),
+                ("partition", "partition"),
+                ("gpu_type", "gpuType"),
+                ("gpu_count", "gpuCount"),
+                ("jump_host", "jumpHost"),
+                ("ssh_key", "sshKey"),
+                ("host", "host"),
+                ("port", "port"),
+                ("user", "user"),
+            )
+            for src_k, dst_k in key_map:
+                if args_dict.get(src_k) is not None:
+                    attach_body[dst_k] = args_dict[src_k]
+            data = _dispatch_internal(
+                "POST",
+                f"/api/plugins/cloud/{provider}/instances/{quote(inst_id, safe='')}/slurm-attach",
+                body=attach_body,
+            )
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "cloud_slurm_detach":
+            if args_dict.get("confirm") is not True:
+                return _tool_result(
+                    {
+                        "ok": False,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": "Refusing to detach cloud instance from Slurm without explicit confirm=true",
+                    },
+                    is_error=True,
+                )
+            provider = str(args_dict["provider"]).strip().lower()
+            if provider not in _ALLOWED_CLOUD_PROVIDERS:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PROVIDER", "error": f"Unsupported cloud provider: {provider!r}"},
+                    is_error=True,
+                )
+            inst_id = str(args_dict["instance_id"]).strip()
+            if not inst_id or "/" in inst_id or "\\" in inst_id or ".." in inst_id:
+                return _tool_result(
+                    {"ok": False, "code": "INVALID_PARAMETER", "error": f"Invalid instance_id: {inst_id!r}"},
+                    is_error=True,
+                )
+            data = _dispatch_internal(
+                "POST",
+                f"/api/plugins/cloud/{provider}/instances/{quote(inst_id, safe='')}/slurm-detach",
+                body={"confirm": True},
+            )
             return _tool_result(data, is_error=False)
 
         return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
