@@ -4,8 +4,12 @@ import {
   burnByCurrency,
   canNonGpuOf,
   inBillingLane,
+  countsTowardBurn,
   moneyList,
+  noGpuBurnByCurrency,
+  noGpuHourlyOf,
   phaseOf,
+  phaseOfInstance,
   regionErrorList,
   safeSshCommand,
   scaleTotals,
@@ -49,6 +53,54 @@ test("burn is summed per currency, never mixed; no-GPU mode is not GPU burn", ()
   assert.equal(moneyList(burn), "¥4.00 + $0.80");
   assert.equal(moneyList(scaleTotals(burn, 24)), "¥96.00 + $19.20");
   assert.equal(moneyList([]), "—");
+});
+
+test("AutoDL no-GPU mode via startMode / nonGpuMode: running is nogpu (never billing), shutdown stays off", () => {
+  // Live AutoDL Standard payload shape: plain "running", no-GPU flagged beside the status.
+  const live = {
+    id: "n1",
+    provider: "autodl",
+    name: "n1",
+    status: "running",
+    startMode: "non_gpu",
+    nonGpuMode: true,
+    gpuName: "RTX 4090",
+    gpuCount: 4,
+    hourlyPrice: 0.1,
+    gpuHourlyPrice: 8.7,
+    currency: "CNY",
+  };
+  assert.equal(phaseOf("running", "non_gpu"), "nogpu");
+  assert.equal(phaseOf("running", undefined, true), "nogpu");
+  assert.equal(phaseOf("Running", "NON-GPU"), "nogpu");
+  assert.equal(phaseOf("running", "cpu_only"), "nogpu");
+  assert.equal(phaseOfInstance(live), "nogpu");
+  assert.equal(countsTowardBurn(phaseOfInstance(live)), false);
+  assert.deepEqual(burnByCurrency([live]), [], "no-GPU instance adds nothing to GPU burn");
+  assert.equal(noGpuHourlyOf(live), 0.1, "the real no-GPU rate, not the 8.7 GPU rate");
+  assert.equal(moneyList(noGpuBurnByCurrency([live])), "¥0.10");
+
+  // startMode survives shutdown: a stopped instance is off, whatever mode it last ran in.
+  assert.equal(phaseOf("shutdown", "non_gpu", true), "off");
+  assert.equal(phaseOf("stopped", "non_gpu"), "off");
+  assert.equal(phaseOfInstance({ ...live, status: "shutdown" }), "off");
+  assert.deepEqual(noGpuBurnByCurrency([{ ...live, status: "shutdown" }]), []);
+
+  // Full-GPU start: billing, counted at the GPU rate.
+  const gpu = { ...live, id: "g1", startMode: "gpu", nonGpuMode: false, hourlyPrice: 8.7 };
+  assert.equal(phaseOf("running", "gpu", false), "billing");
+  assert.equal(phaseOfInstance(gpu), "billing");
+  assert.equal(countsTowardBurn(phaseOfInstance(gpu)), true);
+  assert.deepEqual(burnByCurrency([live, gpu]), [["CNY", 8.7]]);
+  assert.equal(phaseOf("running", ""), "billing", "empty startMode = GPU mode");
+  assert.equal(phaseOf("running"), "billing", "one-argument calls keep working");
+
+  // Undo of a no-GPU shutdown judged from the instance must go back to non_gpu, never `on`.
+  assert.equal(undoActionOf("off", phaseOfInstance(live), true), "non_gpu");
+
+  // Legacy status-only no-GPU rows: the price is not Hub-flagged as the no-GPU rate, so no number is claimed.
+  assert.equal(noGpuHourlyOf({ hourlyPrice: 9 }), null);
+  assert.equal(phaseOf("non_gpu"), "nogpu");
 });
 
 test("SSH: ready commands pass, provider shapes are normalised, injection is refused", () => {

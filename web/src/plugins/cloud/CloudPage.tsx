@@ -38,7 +38,9 @@ import {
   instKey,
   money,
   moneyList,
-  phaseOf,
+  noGpuBurnByCurrency,
+  noGpuHourlyOf,
+  phaseOfInstance,
   PROVIDER_SHORT,
   regionErrorList,
   scaleTotals,
@@ -124,7 +126,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       setProviderStates(inst.providers ?? {});
       setInstances(insts);
       // A looked-up SSH endpoint is only valid while that instance stays up (ports change on restart).
-      const live = new Set(insts.filter((i) => inBillingLane(phaseOf(i.status))).map(instKey));
+      const live = new Set(insts.filter((i) => inBillingLane(phaseOfInstance(i))).map(instKey));
       setSshLookups((prev) => {
         const kept = Object.entries(prev).filter(([k]) => live.has(k));
         return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
@@ -172,7 +174,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     async (inst: CloudInstance, action: CloudPowerAction, undo = false) => {
       const key = instKey(inst);
       // `inst` is the row as it was when clicked: its phase is the pre-action phase the undo returns to.
-      const prevPhase = phaseOf(inst.status);
+      const prevPhase = phaseOfInstance(inst);
       setBusy(key, true);
       try {
         const res = await api.cloudPower(String(inst.provider), inst.id, action, { clusterId: inst.clusterId, tier: inst.tier });
@@ -257,14 +259,15 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   );
 
   const lanes = useMemo(() => {
-    const billing = instances.filter((i) => inBillingLane(phaseOf(i.status)));
-    const off = instances.filter((i) => !inBillingLane(phaseOf(i.status)));
+    const billing = instances.filter((i) => inBillingLane(phaseOfInstance(i)));
+    const off = instances.filter((i) => !inBillingLane(phaseOfInstance(i)));
     return { billing, off };
   }, [instances]);
 
   const burn = useMemo(() => burnByCurrency(lanes.billing), [lanes.billing]);
+  const noGpuBurn = useMemo(() => noGpuBurnByCurrency(lanes.billing), [lanes.billing]);
   const burning = burn.some(([, v]) => v > 0);
-  const noGpuCount = lanes.billing.filter((i) => phaseOf(i.status) === "nogpu").length;
+  const noGpuCount = lanes.billing.filter((i) => phaseOfInstance(i) === "nogpu").length;
 
   const laneProps = {
     busyIds,
@@ -320,7 +323,17 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         <div className="min-w-0 text-[12px] text-ink-3">
           <span className="tabular-nums text-ink-2">{lanes.billing.length - noGpuCount}</span> 台计费中，照此运行 24 小时约{" "}
           <span className="tabular-nums text-ink-2">{moneyList(scaleTotals(burn, 24))}</span>
-          {noGpuCount > 0 && <span className="text-ink-4">（{noGpuCount} 台无卡运行未计入）</span>}
+          {noGpuCount > 0 && (
+            <span className="text-ink-4" data-testid="cloud-burn-nogpu">
+              ；另有 <span className="tabular-nums text-ink-2">{noGpuCount}</span> 台无卡运行（
+              {noGpuBurn.length > 0 && (
+                <>
+                  约 <span className="tabular-nums text-ink-2">{moneyList(noGpuBurn)}</span>/时，
+                </>
+              )}
+              不计入 GPU 计费）
+            </span>
+          )}
         </div>
         <span className="ml-auto flex items-center gap-2">
           <span className="text-[11px] text-ink-4">每 20 秒刷新</span>
@@ -399,7 +412,7 @@ function ProviderCard({
   wallet: CloudWallet | undefined;
   instances: CloudInstance[];
 }) {
-  const running = instances.filter((i) => inBillingLane(phaseOf(i.status))).length;
+  const running = instances.filter((i) => inBillingLane(phaseOfInstance(i))).length;
   const mock = instances.filter((i) => i.mock).length;
   const burn = burnByCurrency(instances);
   const caps: Partial<Capabilities> = p.capabilities ?? {};
@@ -613,14 +626,17 @@ function InstanceRow({
   onRelease: (inst: CloudInstance) => void;
   onLookupSsh: (inst: CloudInstance) => void;
 }) {
-  const phase = phaseOf(inst.status);
+  const phase = phaseOfInstance(inst);
   const meta = PHASE_META[phase];
   const provider = String(inst.provider);
   const live = inBillingLane(phase);
   const listedCmd = sshCommandOf(inst.ssh ?? null);
   const listedHint = listedCmd ? null : webTerminalHint(inst.ssh ?? null);
   const locked = Boolean(inst.mock);
-  const gpu = `${(inst.gpuName ?? "GPU").trim()}${inst.gpuCount ? ` ×${inst.gpuCount}` : ""}`;
+  const noGpu = phase === "nogpu";
+  const noGpuPrice = noGpu ? noGpuHourlyOf(inst) : null;
+  // No-GPU mode mounts no card: the spec must not read as N active GPUs.
+  const gpu = `${(inst.gpuName || "GPU").trim()}${inst.gpuCount ? ` ×${inst.gpuCount}` : ""}${noGpu ? "（无卡）" : ""}`;
 
   const canPower = caps?.power !== false;
   // AutoDL Pro rejects `non_gpu` with HTTP 400: never offer it there.
@@ -657,7 +673,9 @@ function InstanceRow({
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-ink-2 lg:block">
         <div className="flex min-w-0 items-center gap-1.5">
           <Cpu className="size-3.5 shrink-0 text-ink-4" />
-          <span className="truncate">{gpu}</span>
+          <span className={cn("truncate", noGpu && "text-ink-3")} title={noGpu ? "无卡模式：只开 CPU，未挂载 GPU" : undefined}>
+            {gpu}
+          </span>
         </div>
         {inst.region && (
           <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-ink-3 lg:mt-0.5">
@@ -675,10 +693,20 @@ function InstanceRow({
           </span>
         </div>
         <div className="text-[12px] tabular-nums text-ink-2 lg:mt-0.5">
-          {phase === "nogpu" ? (
-            <span className="text-ink-4" title="无卡模式只开 CPU，按厂商无卡价格计费，不计 GPU 单价">
-              无卡价
-            </span>
+          {noGpu ? (
+            noGpuPrice !== null ? (
+              <span
+                data-testid="cloud-nogpu-price"
+                title={`无卡模式按厂商无卡价格计费${inst.gpuHourlyPrice ? `，有卡单价 ${money(inst.gpuHourlyPrice, inst.currency)}/h 不适用` : ""}`}
+              >
+                {money(noGpuPrice, inst.currency)}
+                <span className="text-ink-4"> /h</span>
+              </span>
+            ) : (
+              <span className="text-ink-4" title="无卡模式只开 CPU，按厂商无卡价格计费，不计 GPU 单价">
+                无卡价
+              </span>
+            )
           ) : inst.hourlyPrice ? (
             <>
               {money(inst.hourlyPrice, inst.currency)}

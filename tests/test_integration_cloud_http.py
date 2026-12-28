@@ -81,8 +81,20 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
                                     "gpu_name": "RTX 4090",
                                     "req_gpu_amount": 1,
                                     "payg_price": 2380,
+                                    "start_mode": "gpu",
                                     "proxy_host": "connect.autodl.example:28123",
-                                }
+                                },
+                                {
+                                    "uuid": "std-nogpu",
+                                    "machine_alias": "278-nogpu",
+                                    "region_name": "bj-B1",
+                                    "status": "running",
+                                    "snapshot_gpu_alias_name": "RTX 4090",
+                                    "req_gpu_amount": 4,
+                                    "payg_price": 8700,
+                                    "start_mode": "non_gpu",
+                                    "proxy_host": "connect.autodl.example:41039",
+                                },
                             ],
                         },
                     }
@@ -131,13 +143,25 @@ class TestRealCloudProvidersHttp(unittest.TestCase):
             self.assertTrue(status["capabilities"]["hasWebToken"])
             self.assertTrue(status["capabilities"]["hasDevToken"])
 
-            res = prov.list_instances(page_size=1)
-            self.assertEqual({i["id"] for i in res["instances"]}, {"std-1", "pro-1"})
+            res = prov.list_instances(page_size=2)
+            self.assertEqual({i["id"] for i in res["instances"]}, {"std-1", "std-nogpu", "pro-1"})
             std_inst = next(i for i in res["instances"] if i["id"] == "std-1")
             # proxy_host:port split cleanly!
             self.assertEqual(std_inst["ssh"]["host"], "connect.autodl.example")
             self.assertEqual(std_inst["ssh"]["port"], 28123)
             self.assertEqual(std_inst["hourlyPrice"], 2.38)
+            self.assertEqual(std_inst["gpuHourlyPrice"], 2.38)
+            self.assertFalse(std_inst["nonGpuMode"])
+
+            # AutoDL non_gpu mode uses nonGpuPrice (0.1 CNY/h), NOT full 4-GPU payg_price (8.7),
+            # and reads snapshot_gpu_alias_name when gpu_name is absent!
+            ng_inst = next(i for i in res["instances"] if i["id"] == "std-nogpu")
+            self.assertEqual(ng_inst["gpuName"], "RTX 4090")
+            self.assertEqual(ng_inst["gpuCount"], 4)
+            self.assertEqual(ng_inst["startMode"], "non_gpu")
+            self.assertTrue(ng_inst["nonGpuMode"])
+            self.assertEqual(ng_inst["hourlyPrice"], 0.1)
+            self.assertEqual(ng_inst["gpuHourlyPrice"], 8.7)
 
             # Standard expiry does NOT block Pro instances!
             state["fail_standard"] = True

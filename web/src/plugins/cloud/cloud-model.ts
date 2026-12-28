@@ -13,21 +13,55 @@ export const PROVIDER_SHORT: Record<string, string> = { autodl: "AutoDL", scnet:
 export type Phase = "billing" | "nogpu" | "transition" | "failed" | "off";
 
 const RUNNING = new Set(["running", "run", "active", "started", "on", "online"]);
+const NON_GPU_RE = /(non_?gpu|no_?gpu|without_?gpu|cpu_?only)/;
 // Only the *-ing forms: "stopped" / "released" / "terminated" are settled states, not transitions.
 const TRANSITION_RE =
   /(start|boot|creat|pending|init|restart|stopping|shutting|releasing|terminating|suspending|deleting|queu|waiting|deploy|resum|upgrad|scheduling)/;
 
-export function phaseOf(status: string | null | undefined): Phase {
-  const s = String(status ?? "")
+function norm(v: string | null | undefined): string {
+  return String(v ?? "")
     .trim()
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
+}
+
+/** The Hub flags no-GPU mode on the instance (`nonGpuMode` / AutoDL `startMode: "non_gpu"`), whatever its status. */
+function flaggedNonGpu(startMode: string | null | undefined, nonGpuMode: boolean | null | undefined): boolean {
+  return nonGpuMode === true || NON_GPU_RE.test(norm(startMode));
+}
+
+/**
+ * AutoDL reports a no-GPU instance as plain `status: "running"` plus `startMode: "non_gpu"` /
+ * `nonGpuMode: true`: only a *running* status turns that into `nogpu`. A shut-down instance keeps its
+ * last `startMode`, so `shutdown` + `non_gpu` is still `off`.
+ */
+export function phaseOf(
+  status: string | null | undefined,
+  startMode?: string | null,
+  nonGpuMode?: boolean | null
+): Phase {
+  const s = norm(status);
   if (!s) return "off";
-  if (/(non_?gpu|no_?gpu|without_?gpu|cpu_?only)/.test(s)) return "nogpu";
-  if (RUNNING.has(s)) return "billing";
+  if (NON_GPU_RE.test(s)) return "nogpu";
+  if (RUNNING.has(s)) return flaggedNonGpu(startMode, nonGpuMode) ? "nogpu" : "billing";
   if (/(fail|error|abnormal|exception)/.test(s)) return "failed";
   if (TRANSITION_RE.test(s)) return "transition";
   return "off";
+}
+
+export function phaseOfInstance(inst: Pick<CloudInstance, "status" | "startMode" | "nonGpuMode">): Phase {
+  return phaseOf(inst.status, inst.startMode, inst.nonGpuMode);
+}
+
+/**
+ * Real hourly cost of a no-GPU instance. Only trusted when the Hub flags the mode itself: it then
+ * puts the no-GPU rate in `hourlyPrice` (the GPU rate moves to `gpuHourlyPrice`). Null otherwise.
+ */
+export function noGpuHourlyOf(
+  inst: Pick<CloudInstance, "startMode" | "nonGpuMode" | "hourlyPrice">
+): number | null {
+  const p = inst.hourlyPrice;
+  return flaggedNonGpu(inst.startMode, inst.nonGpuMode) && typeof p === "number" && Number.isFinite(p) && p > 0 ? p : null;
 }
 
 /** The "运行中" lane: anything that is (or may soon be) billing. */
@@ -83,17 +117,28 @@ export function money(v: number | null | undefined, currency = "CNY"): string {
 
 export type CurrencyTotals = Array<[currency: string, amount: number]>;
 
-/** Hourly burn per currency — mixing ¥ and $ into one number would be a lie. CNY first. */
-export function burnByCurrency(instances: readonly CloudInstance[]): CurrencyTotals {
+function sumByCurrency(
+  instances: readonly CloudInstance[],
+  priceOf: (inst: CloudInstance) => number | null | undefined
+): CurrencyTotals {
   const sums = new Map<string, number>();
   for (const inst of instances) {
-    if (!countsTowardBurn(phaseOf(inst.status))) continue;
-    const price = inst.hourlyPrice;
+    const price = priceOf(inst);
     if (typeof price !== "number" || !Number.isFinite(price) || price <= 0) continue;
     const c = (inst.currency || "CNY").toUpperCase();
     sums.set(c, (sums.get(c) ?? 0) + price);
   }
   return [...sums.entries()].sort(([a], [b]) => (a === "CNY" ? -1 : b === "CNY" ? 1 : a.localeCompare(b)));
+}
+
+/** Hourly GPU burn per currency — mixing ¥ and $ into one number would be a lie. CNY first. */
+export function burnByCurrency(instances: readonly CloudInstance[]): CurrencyTotals {
+  return sumByCurrency(instances, (i) => (countsTowardBurn(phaseOfInstance(i)) ? i.hourlyPrice : null));
+}
+
+/** Hourly cost of the instances running in no-GPU mode (Hub-priced ones only), per currency. */
+export function noGpuBurnByCurrency(instances: readonly CloudInstance[]): CurrencyTotals {
+  return sumByCurrency(instances, (i) => (phaseOfInstance(i) === "nogpu" ? noGpuHourlyOf(i) : null));
 }
 
 export function scaleTotals(totals: CurrencyTotals, k: number): CurrencyTotals {

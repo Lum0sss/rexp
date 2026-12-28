@@ -846,7 +846,14 @@ export interface CloudInstance {
   status: string;
   gpuName?: string;
   gpuCount?: number;
+  /** Effective rate: for a no-GPU AutoDL instance this is already the no-GPU price. */
   hourlyPrice?: number | null;
+  /** Full-GPU rate, reported separately by AutoDL Standard (kept even in no-GPU mode). */
+  gpuHourlyPrice?: number | null;
+  /** AutoDL `start_mode` of the last start (`gpu` / `non_gpu`); survives shutdown. */
+  startMode?: string;
+  /** Hub-derived `startMode === "non_gpu"`; only meaningful while the status is running. */
+  nonGpuMode?: boolean;
   currency?: string;
   tier?: string;
   clusterId?: string;

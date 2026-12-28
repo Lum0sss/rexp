@@ -52,7 +52,7 @@ def _default_http_json(
     method: str = "GET",
     headers: Mapping[str, str] | None = None,
     body: Any = None,
-    timeout_s: float = 15.0,
+    timeout_s: float = 25.0,
 ) -> dict[str, Any]:
     safe_url = _validate_http_url(url)
     req_headers = {"Content-Type": "application/json", **(dict(headers) if headers else {})}
@@ -102,7 +102,8 @@ class AutoDLProvider:
         app_version: str = "0.0.0",
         www_base: str | None = None,
         dev_base: str | None = None,
-        timeout_s: float = 15.0,
+        timeout_s: float = 25.0,
+        non_gpu_price: float = 0.1,
         http_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._explicit_web_token = web_token
@@ -111,6 +112,7 @@ class AutoDLProvider:
         self._dev_base = _validate_http_url(dev_base).rstrip("/") if dev_base else AUTODL_DEV
         self.app_version = app_version
         self.timeout_s = timeout_s
+        self.default_non_gpu_price = max(0.0, float(non_gpu_price))
         self._http = http_client or _default_http_json
         self._cfg: dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -152,6 +154,15 @@ class AutoDLProvider:
             or self._read_token_file(self._cfg.get("devTokenFile"))
             or os.environ.get("AUTODL_DEV_TOKEN", "").strip()
         )
+
+    def _non_gpu_price(self) -> float:
+        raw = self._cfg.get("nonGpuPrice")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+            return float(raw)
+        return self.default_non_gpu_price
+
+    def _app_version(self) -> str:
+        return str(self._cfg.get("appVersion") or "").strip() or self.app_version
 
     def is_configured(self) -> bool:
         return bool(self._web_token() or self._dev_token())
@@ -209,7 +220,7 @@ class AutoDLProvider:
                         method="POST",
                         body={"page_index": cur_page, "page_size": eff_page_size},
                         token=web_tok,
-                        extra_headers={"AppVersion": self.app_version},
+                        extra_headers={"AppVersion": self._app_version()},
                     )
                     rows = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
                     added = 0
@@ -228,6 +239,16 @@ class AutoDLProvider:
                         )
                         raw_price = r.get("payg_price")
                         price_milli = float(raw_price) if (isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool)) else 0.0
+                        start_mode = str(r.get("start_mode") or "").strip()
+                        is_non_gpu = start_mode.lower() == "non_gpu"
+                        gpu_hourly = round(price_milli / 1000.0, 3)
+                        eff_hourly = round(self._non_gpu_price(), 3) if is_non_gpu else gpu_hourly
+                        gpu_name = str(
+                            r.get("snapshot_gpu_alias_name")
+                            or r.get("gpu_name")
+                            or r.get("user_define_gpu_name")
+                            or ""
+                        ).strip()
                         instances.append(
                             {
                                 "id": inst_id,
@@ -236,11 +257,13 @@ class AutoDLProvider:
                                 "name": str(r.get("machine_alias") or inst_id),
                                 "region": str(r.get("region_name") or r.get("region_sign") or ""),
                                 "status": str(r.get("status") or "unknown"),
-                                "gpuName": str(r.get("gpu_name") or ""),
+                                "gpuName": gpu_name,
                                 "gpuCount": int(r.get("req_gpu_amount") or r.get("gpu_count") or 0),
-                                "hourlyPrice": round(price_milli / 1000.0, 3),
+                                "hourlyPrice": eff_hourly,
+                                "gpuHourlyPrice": gpu_hourly,
+                                "nonGpuMode": is_non_gpu,
                                 "currency": "CNY",
-                                "startMode": str(r.get("start_mode") or ""),
+                                "startMode": start_mode,
                                 "machineId": str(r.get("machine_id") or ""),
                                 "ssh": {
                                     "host": host,
@@ -280,6 +303,13 @@ class AutoDLProvider:
                         seen_ids.add(inst_id)
                         self._set_tier(inst_id, "pro")
                         added += 1
+                        pro_start_mode = str(r.get("start_mode") or "").strip()
+                        pro_gpu_name = str(
+                            r.get("snapshot_gpu_alias_name")
+                            or r.get("gpu_name")
+                            or r.get("gpu_type")
+                            or ""
+                        ).strip()
                         instances.append(
                             {
                                 "id": inst_id,
@@ -288,8 +318,10 @@ class AutoDLProvider:
                                 "name": str(r.get("name") or inst_id),
                                 "region": str(r.get("data_center") or ""),
                                 "status": str(r.get("status") or "unknown"),
-                                "gpuName": str(r.get("gpu_name") or ""),
+                                "gpuName": pro_gpu_name,
                                 "gpuCount": int(r.get("gpu_count") or 0),
+                                "startMode": pro_start_mode,
+                                "nonGpuMode": pro_start_mode.lower() == "non_gpu",
                                 "currency": "CNY",
                                 "ssh": {"commandHint": str(r.get("ssh_command") or "")},
                             }
@@ -325,7 +357,7 @@ class AutoDLProvider:
             "/api/v1/wallet",
             method="GET",
             token=web_tok,
-            extra_headers={"AppVersion": self.app_version},
+            extra_headers={"AppVersion": self._app_version()},
         )
         raw_assets = (data or {}).get("assets") if isinstance(data, Mapping) else 0
         assets_milli = float(raw_assets) if (isinstance(raw_assets, (int, float)) and not isinstance(raw_assets, bool)) else 0.0
@@ -351,7 +383,7 @@ class AutoDLProvider:
             method="POST",
             body=body,
             token=web_tok,
-            extra_headers={"AppVersion": self.app_version},
+            extra_headers={"AppVersion": self._app_version()},
         )
         raw_rows = data.get("list") if isinstance(data, Mapping) else []
         normalized: list[dict[str, Any]] = []
@@ -398,7 +430,7 @@ class AutoDLProvider:
 
         if not web_tok:
             raise RuntimeError("AUTODL_WEB_TOKEN is required for AutoDL Standard instances")
-        hdrs = {"AppVersion": self.app_version}
+        hdrs = {"AppVersion": self._app_version()}
         if act == "on":
             data = self._call(self._www_base, "/api/v1/instance/power_on", method="POST", body={"instance_uuid": instance_uuid}, token=web_tok, extra_headers=hdrs)
         elif act == "non_gpu":
