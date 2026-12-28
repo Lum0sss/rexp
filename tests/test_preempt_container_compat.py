@@ -489,18 +489,29 @@ class TestStandalonePreemptCli(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX") and sys.platform != "win32", "requires POSIX AF_UNIX")
     def test_posix_end_to_end_cli_against_real_daemon_and_timeout_exit_3(self) -> None:
+        import pwd
+
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)
             run_dir = tmp / "run"
             log_dir = tmp / "logs"
+            fake_ckpt = tmp / "cuda-checkpoint"
+            fake_ckpt.write_text("#!/bin/sh\necho running\nexit 0\n", encoding="utf-8")
+            fake_ckpt.chmod(0o755)
+            fake_gate = tmp / "librexp_gpu_gate.so"
+            fake_gate.write_bytes(b"\x7fELF")
+            cur_user = pwd.getpwuid(os.getuid()).pw_name
             cfg = PreemptConfig(
                 node_id="cli-e2e",
                 enabled_gpus=[0],
                 slurm_to_physical_gpu={3: 0},
+                cuda_checkpoint_bin=str(fake_ckpt),
+                gate_lib_path=str(fake_gate),
                 runtime_dir=str(run_dir),
                 state_db_path=str(tmp / "state.db"),
                 borrow_log_dir=str(log_dir),
                 use_systemd_scope=False,
+                default_borrow_user=cur_user,
                 allow_root_borrow=True,
             )
             daemon = PreemptDaemon(cfg)
@@ -509,7 +520,7 @@ class TestStandalonePreemptCli(unittest.TestCase):
             try:
                 # 1. status
                 p_st = self._run_cli(["preempt", "status", "--socket", sock, "--json"])
-                self.assertEqual(p_st.returncode, EXIT_OK, p_st.stderr)
+                self.assertEqual(p_st.returncode, EXIT_OK, f"{p_st.stdout}\n{p_st.stderr}")
                 st_data = json.loads(p_st.stdout)
                 self.assertEqual(st_data["nodeId"], "cli-e2e")
 
@@ -533,7 +544,7 @@ class TestStandalonePreemptCli(unittest.TestCase):
                         "--json",
                     ]
                 )
-                self.assertEqual(p_reg.returncode, EXIT_OK, p_reg.stderr)
+                self.assertEqual(p_reg.returncode, EXIT_OK, f"{p_reg.stdout}\n{p_reg.stderr}")
                 reg_data = json.loads(p_reg.stdout)
                 self.assertEqual(reg_data["gpuIndex"], 0)
                 self.assertTrue(Path(reg_data["shmPath"]).name == "job_888_gpu3.shm")
@@ -556,7 +567,7 @@ class TestStandalonePreemptCli(unittest.TestCase):
                         "--json",
                     ]
                 )
-                self.assertEqual(p_rec.returncode, EXIT_OK, p_rec.stderr)
+                self.assertEqual(p_rec.returncode, EXIT_OK, f"{p_rec.stdout}\n{p_rec.stderr}")
                 rec_data = json.loads(p_rec.stdout)
                 self.assertEqual(rec_data["gpuIndex"], 0)
                 self.assertTrue(rec_data["reclaimed"])
@@ -568,6 +579,7 @@ class TestStandalonePreemptCli(unittest.TestCase):
                         "command": "echo borrow_ok && sleep 30",
                         "gpu_index": 0,
                         "workdir": str(tmp),
+                        "user": cur_user,
                         "auto_requeue": False,
                         "env": {"DEMO_KEY": "demo_val"},
                     }
@@ -576,7 +588,7 @@ class TestStandalonePreemptCli(unittest.TestCase):
                     ["preempt", "submit-borrow", "--socket", sock, "--json", "--json-stdin"],
                     stdin_text=submit_body,
                 )
-                self.assertEqual(p_sub.returncode, EXIT_OK, p_sub.stderr)
+                self.assertEqual(p_sub.returncode, EXIT_OK, f"{p_sub.stdout}\n{p_sub.stderr}")
                 sub_data = json.loads(p_sub.stdout)
                 borrow_id = sub_data["borrowId"]
                 self.assertTrue(borrow_id)

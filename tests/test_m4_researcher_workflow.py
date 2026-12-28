@@ -2485,6 +2485,10 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                 secret_file.write_text("SHOULD_FAIL_CLOSED\n", encoding="utf-8")
 
                 store = HubStore(root / "hub.db")
+                # Bind alice -> alice_exec WITHOUT a numeric uid so ownership passes, while
+                # job_uid == hub_euid is stripped and alice_exec is absent from /etc/passwd ->
+                # resolved_local_uids is empty and local read MUST fail closed (403 FORBIDDEN_LOG_PATH)!
+                store.upsert_user_node_binding("alice", "localhost", "alice_exec")
 
                 class _SubmitAsUserNoUidSlurm:
                     def __init__(self, inner: MockSlurmSchedulerPlugin) -> None:
@@ -2503,7 +2507,7 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                     hub.scheduler._inner._jobs["9910"] = {
                         "jobId": "9910",
                         "name": "no-uid-job",
-                        "user": "alice",
+                        "user": "alice_exec",
                         "userId": os.geteuid(),
                         "state": "running",
                         "slurmStates": ["RUNNING"],
@@ -2515,7 +2519,7 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                         "stderr": "",
                     }
                     hub.store.save_job_meta(
-                        "9910", user="alice", node="localhost", stdout=secret_file.as_posix()
+                        "9910", user="alice_exec", node="localhost", stdout=secret_file.as_posix()
                     )
                     with self.assertRaises(RouteError) as cm_fc:
                         hub.router.dispatch("GET", "/api/plugins/jobs/9910/logs", user=ALICE_WRITER)
