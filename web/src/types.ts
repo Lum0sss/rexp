@@ -1132,3 +1132,49 @@ export interface CloudPowerResult {
   action?: string;
   message?: string;
 }
+
+export type HubPlaceholderStatus = "ok" | "missing" | "conflict" | "unknown";
+
+export interface AccountBinding {
+  username: string;
+  nodeId: string;
+  serverUsername: string;
+  uid: number | null;
+  authProvider: string;
+  linkedLegacyUser?: string | null;
+  verifiedAt?: string;
+  updatedAt?: string;
+  hubStatus?: HubPlaceholderStatus;
+  hubLocalUser?: string | null;
+  suggestedPlaceholder?: string | null;
+  createCommand?: string | null;
+}
+
+export interface MyBindingsResponse {
+  ok: boolean;
+  username: string;
+  role: string;
+  authStrategy: string;
+  defaultServerUsername: string;
+  linkedLegacyUser?: string | null;
+  bindings: AccountBinding[];
+  nodeUsernames: Record<string, string>;
+}
+
+export interface AllBindingsResponse {
+  ok: boolean;
+  bindings: AccountBinding[];
+  total: number;
+}
+
+export interface ProbeNodeUidResult {
+  ok: boolean;
+  nodeId: string;
+  serverUsername: string;
+  uid: number;
+  source: string;
+  hubStatus: HubPlaceholderStatus;
+  hubLocalUser?: string | null;
+  suggestedPlaceholder?: string | null;
+  createCommand?: string | null;
+}

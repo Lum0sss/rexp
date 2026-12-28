@@ -16,6 +16,12 @@ Reuses the existing `user_node_bindings` and `user_api_keys` tables in `HubStore
 """
 from __future__ import annotations
 
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows
+    pwd = None  # type: ignore[assignment]
+import shlex
+import subprocess
 from typing import Any, Mapping
 
 from rexp.hub.kernel.host import RouteError
@@ -72,16 +78,113 @@ def _extract_field(
     return False, None
 
 
+_HUB_PROTECTED_USERS = frozenset(
+    {
+        "root",
+        "arc",
+        "ubuntu",
+        "debian",
+        "admin",
+        "slurm",
+        "munge",
+        "nobody",
+        "daemon",
+        "www-data",
+        "sync",
+        "bin",
+        "sys",
+    }
+)
+
+
+def _inspect_hub_uid(uid: int | None, server_username: str) -> dict[str, Any]:
+    """Check whether `uid` (or `server_username`) is ready, missing, or conflicting on the Hub OS."""
+    if pwd is None:
+        return {
+            "hubStatus": "unknown",
+            "hubLocalUser": None,
+            "suggestedPlaceholder": f"rexp_u{uid}" if uid else None,
+            "createCommand": f"sudo useradd -M -s /usr/sbin/nologin -u {uid} rexp_u{uid}" if uid else None,
+        }
+    entry = None
+    if uid is not None:
+        try:
+            entry = pwd.getpwuid(uid)
+        except KeyError:
+            entry = None
+        if entry is None:
+            if uid < 1000:
+                return {
+                    "hubStatus": "conflict",
+                    "hubLocalUser": None,
+                    "suggestedPlaceholder": f"rexp_u{uid}",
+                    "createCommand": None,
+                }
+            placeholder = f"rexp_u{uid}"
+            return {
+                "hubStatus": "missing",
+                "hubLocalUser": None,
+                "suggestedPlaceholder": placeholder,
+                "createCommand": f"sudo useradd -M -s /usr/sbin/nologin -u {uid} {placeholder}",
+            }
+        local_name = str(entry.pw_name or "").strip()
+        if uid < 1000 or local_name.lower() in _HUB_PROTECTED_USERS:
+            return {
+                "hubStatus": "conflict",
+                "hubLocalUser": local_name,
+                "suggestedPlaceholder": f"rexp_u{uid}",
+                "createCommand": None,
+            }
+        return {
+            "hubStatus": "ok",
+            "hubLocalUser": local_name,
+            "suggestedPlaceholder": local_name,
+            "createCommand": None,
+        }
+
+    # No explicit UID recorded yet: check if server_username already exists locally on Hub.
+    try:
+        entry = pwd.getpwnam(server_username)
+    except KeyError:
+        entry = None
+    if entry is None:
+        return {
+            "hubStatus": "unknown",
+            "hubLocalUser": None,
+            "suggestedPlaceholder": None,
+            "createCommand": None,
+        }
+    local_uid = int(entry.pw_uid)
+    local_name = str(entry.pw_name or "").strip()
+    if local_uid < 1000 or local_name.lower() in _HUB_PROTECTED_USERS:
+        return {
+            "hubStatus": "conflict",
+            "hubLocalUser": local_name,
+            "suggestedPlaceholder": None,
+            "createCommand": None,
+        }
+    return {
+        "hubStatus": "ok",
+        "hubLocalUser": local_name,
+        "suggestedPlaceholder": local_name,
+        "createCommand": None,
+    }
+
+
 def _serialize_binding(item: Mapping[str, Any]) -> dict[str, Any]:
+    uid_val = item.get("uid")
+    server_user = str(item["server_username"])
+    hub_info = _inspect_hub_uid(uid_val if isinstance(uid_val, int) else None, server_user)
     return {
         "username": item["username"],
         "nodeId": item["node_id"],
-        "serverUsername": item["server_username"],
-        "uid": item.get("uid"),
+        "serverUsername": server_user,
+        "uid": uid_val,
         "authProvider": item.get("auth_provider") or "local",
         "linkedLegacyUser": item.get("linked_legacy_user"),
         "verifiedAt": item.get("verified_at") or "",
         "updatedAt": item.get("updated_at") or item.get("verified_at") or "",
+        **hub_info,
     }
 
 
@@ -533,10 +636,123 @@ class AccountBindingsModulePlugin:
                 raise RouteError(404, "API key not found or not authorized", code="NOT_FOUND")
             return {"ok": True, "revoked": True}
 
+        def probe_node_uid(req: dict[str, Any]) -> dict[str, Any]:
+            _require_admin(req)
+            body = req.get("body")
+            if not isinstance(body, Mapping):
+                raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
+            has_node, raw_node_id = _extract_field(body, "nodeId", "node_id")
+            has_server, raw_server_user = _extract_field(body, "serverUsername", "server_username")
+            if not has_node or raw_node_id is None:
+                raise RouteError(400, "nodeId is required", code="INVALID_NODE_ID")
+            if not has_server or raw_server_user is None:
+                raise RouteError(400, "serverUsername is required", code="INVALID_SERVER_USERNAME")
+            try:
+                clean_node = validate_node_id(raw_node_id)
+                clean_server = validate_posix_username(
+                    raw_server_user,
+                    label="serverUsername",
+                    forbid_system=True,
+                )
+            except AccountBindingError as exc:
+                raise RouteError(exc.status, str(exc), code=exc.code) from exc
+
+            if clean_node == "*":
+                raise RouteError(400, "Specify a concrete nodeId to probe UID", code="INVALID_NODE_ID")
+
+            store = getattr(ctx, "store", None)
+            node_rec = None
+            if store is not None:
+                if hasattr(store, "get_node"):
+                    node_rec = store.get_node(clean_node)
+                if node_rec is None and hasattr(store, "snapshot"):
+                    snap = store.snapshot() or {}
+                    for n in snap.get("nodes") or []:
+                        if isinstance(n, Mapping) and str(n.get("id") or "") == clean_node:
+                            node_rec = n
+                            break
+
+            if node_rec is None:
+                raise RouteError(404, f"Node '{clean_node}' not found", code="NODE_NOT_FOUND")
+
+            provider = str(node_rec.get("provider") or "").strip().lower()
+            ssh_cfg = node_rec.get("ssh") if isinstance(node_rec.get("ssh"), Mapping) else None
+            is_local = bool(node_rec.get("local")) or (ssh_cfg and bool(ssh_cfg.get("local")))
+            is_mock = provider == "mock" or (
+                not is_local and not ssh_cfg and bool(getattr(ctx.host, "mock_mode", False))
+            )
+
+            uid_val: int | None = None
+            source = "ssh"
+            if is_mock:
+                source = "mock"
+                uid_val = 2000 + (sum(ord(ch) for ch in clean_server) % 500)
+            elif is_local:
+                source = "local"
+                try:
+                    proc = subprocess.run(
+                        ["id", "-u", clean_server],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                        shell=False,
+                    )
+                except Exception as exc:
+                    raise RouteError(503, f"Local UID probe failed: {exc}", code="PROBE_FAILED") from exc
+                if proc.returncode != 0:
+                    raise RouteError(
+                        404,
+                        f"Linux user '{clean_server}' not found on local node '{clean_node}'",
+                        code="NODE_USER_NOT_FOUND",
+                    )
+                try:
+                    uid_val = int((proc.stdout or "").strip())
+                except ValueError as exc:
+                    raise RouteError(502, f"Unexpected id -u output: {proc.stdout!r}", code="PROBE_FAILED") from exc
+            elif ssh_cfg and getattr(ctx, "ssh_runner", None) is not None:
+                try:
+                    res = ctx.ssh_runner.exec(ssh_cfg, f"id -u {shlex.quote(clean_server)}", timeout_s=10.0)
+                except Exception as exc:
+                    raise RouteError(503, f"SSH UID probe failed on '{clean_node}': {exc}", code="PROBE_FAILED") from exc
+                exit_code = getattr(res, "exit_code", getattr(res, "returncode", 1))
+                if exit_code != 0:
+                    err_msg = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+                    if "no such user" in err_msg.lower() or exit_code == 1:
+                        raise RouteError(
+                            404,
+                            f"Linux user '{clean_server}' not found on node '{clean_node}'",
+                            code="NODE_USER_NOT_FOUND",
+                        )
+                    raise RouteError(503, f"SSH UID probe error on '{clean_node}': {err_msg}", code="PROBE_FAILED")
+                try:
+                    uid_val = int(str(getattr(res, "stdout", "") or "").strip().splitlines()[-1].strip())
+                except (ValueError, IndexError) as exc:
+                    raise RouteError(502, "Unexpected id -u output from remote node", code="PROBE_FAILED") from exc
+            else:
+                raise RouteError(
+                    400,
+                    f"Node '{clean_node}' has no SSH or local execution configured for UID probe",
+                    code="NODE_UNREACHABLE",
+                )
+
+            if uid_val is None or uid_val <= 0:
+                raise RouteError(400, f"Refused non-positive or root UID ({uid_val})", code="INVALID_UID")
+
+            return {
+                "ok": True,
+                "nodeId": clean_node,
+                "serverUsername": clean_server,
+                "uid": uid_val,
+                "source": source,
+                **_inspect_hub_uid(uid_val, clean_server),
+            }
+
         router.get("/api/plugins/auth/bindings/me", get_my_bindings)
         router.get("/api/plugins/auth/bindings", list_all_bindings)
         router.put("/api/plugins/auth/bindings", upsert_binding)
         router.delete("/api/plugins/auth/bindings", delete_binding)
+        router.post("/api/plugins/auth/bindings/probe-uid", probe_node_uid)
         router.post("/api/plugins/auth/link-legacy", link_legacy)
         router.get("/api/plugins/account-bindings/api-keys", list_api_keys)
         router.post("/api/plugins/account-bindings/api-keys", create_api_key)

@@ -216,6 +216,52 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         self.assertEqual(st_ok, 200, b_ok)
         self.assertEqual(b_ok["details"]["submittedAs"], "alice_v100")
 
+    def test_admin_probe_uid_and_hub_status(self) -> None:
+        from types import SimpleNamespace
+
+        self.kernel.plugin_host.store.upsert_node(
+            {
+                "id": "kss",
+                "name": "kss",
+                "provider": "static-ssh",
+                "ssh": {"host": "kss", "user": "arc"},
+            }
+        )
+        orig_exec = self.kernel.plugin_host.ssh_runner.exec
+        self.kernel.plugin_host.ssh_runner.exec = (  # type: ignore[method-assign]
+            lambda _cfg, _cmd, timeout_s=10.0: SimpleNamespace(returncode=0, exit_code=0, stdout="2005\n", stderr="")
+        )
+        self.addCleanup(lambda: setattr(self.kernel.plugin_host.ssh_runner, "exec", orig_exec))
+
+        # Non-admin cannot probe
+        headers_bob = self._headers("bob", groups="members")
+        auth_bob = self.kernel.plugin_host.authenticate(headers_bob, remote_addr="127.0.0.1")
+        with self.assertRaises(Exception):
+            self.kernel.router.dispatch(
+                "POST",
+                "/api/plugins/auth/bindings/probe-uid",
+                headers=headers_bob,
+                body={"nodeId": "kss", "serverUsername": "bob_kss"},
+                user=auth_bob,
+            )
+
+        # Admin can probe and gets hubStatus + createCommand
+        headers_adm = self._headers("admin_user", groups="admin")
+        auth_adm = self.kernel.plugin_host.authenticate(headers_adm, remote_addr="127.0.0.1")
+        handled, res = self.kernel.router.dispatch(
+            "POST",
+            "/api/plugins/auth/bindings/probe-uid",
+            headers=headers_adm,
+            body={"nodeId": "kss", "serverUsername": "bob_kss"},
+            user=auth_adm,
+        )
+        self.assertTrue(handled)
+        self.assertEqual(res["uid"], 2005)
+        self.assertEqual(res["source"], "ssh")
+        self.assertIn(res["hubStatus"], ("missing", "ok", "conflict", "unknown"))
+        if res["hubStatus"] == "missing":
+            self.assertIn("useradd -M -s /usr/sbin/nologin -u 2005 rexp_u2005", res["createCommand"])
+
 
 if __name__ == "__main__":
     unittest.main()

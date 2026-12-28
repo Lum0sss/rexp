@@ -1656,6 +1656,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   // 插件与节点 + AI CLI integration (5th nav item)
   await nav(page, 4);
   await page.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
+  await page.waitForSelector('[data-testid="account-bindings"]', { timeout: 15_000 });
   await checkAiCard(page, "desktop system");
   await page.locator('[data-testid="ai-tool-tiers"] button', { hasText: "slurm_cancel_job" }).click();
   check((await page.getByText(/confirm=true 二次确认）/).count()) >= 1, "tool chip reveals its purpose (slurm_cancel_job)");

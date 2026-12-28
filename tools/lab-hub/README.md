@@ -25,3 +25,21 @@ sudo systemctl status rexp-lab-hub
 sudo journalctl -u rexp-lab-hub -f
 sudo systemctl list-timers rexp-lab-hub-backup.timer
 ```
+
+## 多用户 Slurm 提交提权配置（需管理员确认后手动执行）
+
+开启 `forward-auth` 多用户登录后，Hub 进程默认以普通系统用户（如 `arc`）运行，Slurm 按提交者的真实数字 UID 调度计算节点进程。为使成员作业具备各自 `0750` 目录读写权限且不授予 Hub `root` 权限，请在 **Hub 所在主机** 经管理员确认后按以下步骤配置：
+
+1. **配置最小权限 sudoers**（新建 `/etc/sudoers.d/rexp-lab-hub`，权限 `0440`）：
+   ```sudoers
+   arc ALL=(ALL, !root) NOPASSWD: SETENV: /usr/bin/sbatch, /usr/bin/scancel
+   ```
+   > 仅允许 `arc` 以**非 `root`** 用户身份执行 `sbatch` 与 `scancel`。
+
+2. **在 Hub 主机创建占位账号（与计算节点 UID 对齐，推荐 `2000+` 避开系统账号）**：
+   ```bash
+   # 例：为 UID=2001 的成员创建无家目录、禁止登录的占位号
+   sudo useradd -M -s /usr/sbin/nologin -u 2001 rexp_u2001
+   ```
+   - 也可以在 Web UI **「插件与节点 → 用户与节点 UID 绑定」** 中点击 **「探测 UID」** 自动查出节点 UID 并复制对应的 `useradd` 命令；
+   - （可选）若后续希望由管理员在 Web UI 一键创建占位号，可在确认安全后另行部署受限包装脚本 `/usr/local/sbin/rexp-ensure-uid`（仅放行 `UID >= 2000` 且拒绝已存在非占位号），并在 sudoers 中单独放行该脚本，**切勿直接向 `arc` 放行无约束的 `useradd`**。

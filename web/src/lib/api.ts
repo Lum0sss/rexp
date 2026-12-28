@@ -1,6 +1,7 @@
 import type {
   AiConfig,
   AiSkill,
+  AllBindingsResponse,
   ApiKeyInfo,
   AuthUser,
   CloudInstancesResponse,
@@ -26,10 +27,12 @@ import type {
   JobReport,
   MonitoringState,
   MonitorSnapshot,
+  MyBindingsResponse,
   OkEnvelope,
   CancelBorrowResult,
   PluginManifestStatus,
   PluginStatuses,
+  ProbeNodeUidResult,
   PreemptionClusterStatus,
   ReclaimGpuResult,
   SchedulerStatus,
@@ -262,6 +265,28 @@ export const api = {
   listApiKeys,
   createApiKey,
   revokeApiKey,
+
+  // ── Account bindings & per-node UID probe (`/api/plugins/auth/bindings*`) ─
+  getMyBindings: () => apiJson<MyBindingsResponse>("/api/plugins/auth/bindings/me"),
+  listAccountBindings: () => apiJson<AllBindingsResponse>("/api/plugins/auth/bindings"),
+  upsertAccountBinding: (payload: {
+    username: string;
+    nodeId: string;
+    serverUsername: string;
+    uid?: number | null;
+    authProvider?: string;
+  }) =>
+    apiJson<{ ok: boolean; binding: AllBindingsResponse["bindings"][number] }>("/api/plugins/auth/bindings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteAccountBinding: (payload: { username: string; nodeId: string; serverUsername?: string }) =>
+    apiJson<{ ok: boolean; deleted: boolean }>("/api/plugins/auth/bindings", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    }),
+  probeBindingUid: (payload: { nodeId: string; serverUsername: string }) =>
+    apiJson<ProbeNodeUidResult>("/api/plugins/auth/bindings/probe-uid", post(payload)),
 
   // ── Zone shared folders (`/api/plugins/zones/storage`, viewer+) ───────────
   /** Mount health + 1-level listing per Zone; `null` on a Hub without the zones module. */

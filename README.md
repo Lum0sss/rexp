@@ -84,6 +84,7 @@ rexp hub serve --dir ~/.rexp-hub --host 0.0.0.0 --port 8800 --allow-http
 启动后浏览器打开 `http://<HUB_IP>:8800/` 进入控制台。
 
 > 若未配置 Slurm 集群，可在网页 **「系统管理 → 新增主机」** 填写目标机器的 SSH Alias / IP，Hub 即刻开启免 Agent 显卡与硬件健康监控；如需启用作业调度与单卡借用抢占，请在 Linux 管理机与算力节点部署 Slurm 26.11（`.github/workflows/build-slurm-debs.yml` 提供自动构建的 `.deb` 包）。
+> 若开启 `forward-auth` 多用户登录并需要按各成员真实 Linux UID 提交 Slurm 作业，请在管理员确认后按 [tools/lab-hub/README.md](tools/lab-hub/README.md#多用户-slurm-提交提权配置需管理员确认后手动执行) 在 Hub 主机配置最小权限 `sudoers` 与 `nologin` 占位账号。
 
 ### 3. 接入 AI Agent（MCP）
 

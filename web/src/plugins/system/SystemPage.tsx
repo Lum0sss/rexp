@@ -45,6 +45,7 @@ import type {
   StaticHostConfig,
 } from "../../types";
 import { AiIntegrationCard } from "./AiIntegrationCard";
+import { AccountBindingsCard } from "./AccountBindingsCard";
 import { HostEditor } from "./HostEditor";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -619,6 +620,9 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         accountBindingsReloadKey={accountBindingsReloadKey}
         serverOffsetMs={ctx.serverOffsetMs}
       />
+
+      {/* ── User ↔ node Linux account / UID bindings ──────────── */}
+      <AccountBindingsCard user={ctx.user} hosts={hosts} reloadKey={accountBindingsReloadKey} />
 
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (
