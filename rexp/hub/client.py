@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import ssl
@@ -95,10 +96,11 @@ def _seg(value: object) -> str:
 
 
 class HubClientError(RuntimeError):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, code: str | None = None):
         super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
         self.message = message
+        self.code = code
 
 
 class HubClient:
@@ -177,7 +179,11 @@ class HubClient:
         data = None
         if m_upper == "POST" or (m_upper in ("PUT", "PATCH", "DELETE") and body is not None):
             headers["Content-Type"] = "application/json; charset=utf-8"
-            data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(
+                body if body is not None else {},
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
         req = Request(url, data=data, headers=headers, method=m_upper)
         eff_timeout = self.timeout if timeout is None else float(timeout)
         try:
@@ -191,13 +197,23 @@ class HubClient:
                 return json.loads(raw.decode("utf-8"))
         except HTTPError as exc:
             message = f"Hub returned HTTP {exc.code}"
+            err_code: str | None = None
             try:
                 err = json.loads(exc.read().decode("utf-8"))
-                if isinstance(err, dict) and err.get("error"):
-                    message = str(err["error"])
+                if isinstance(err, dict):
+                    if err.get("error"):
+                        message = str(err["error"])
+                    err_detail = err.get("errorDetail")
+                    raw_code = (
+                        err_detail.get("code")
+                        if isinstance(err_detail, dict) and err_detail.get("code")
+                        else err.get("code")
+                    )
+                    if raw_code:
+                        err_code = str(raw_code)
             except Exception:
                 pass
-            raise HubClientError(exc.code, message) from exc
+            raise HubClientError(exc.code, message, code=err_code) from exc
         except (URLError, TimeoutError, OSError, ValueError) as exc:
             raise HubClientError(0, f"Hub unreachable: {exc}") from exc
 
@@ -730,8 +746,11 @@ class HubClient:
     def slurm_interactive(self, spec: dict) -> dict:
         return self.request("POST", "/api/plugins/jobs/interactive", body=spec)
 
-    def slurm_cancel(self, job_id: str) -> dict:
-        return self.request("POST", f"/api/plugins/jobs/{_seg(job_id)}/cancel", body={})
+    def slurm_cancel(self, job_id: str, *, only_if_own_pending: bool = False) -> dict:
+        if not isinstance(only_if_own_pending, bool):
+            raise ValueError("only_if_own_pending must be a boolean")
+        body: dict = {"onlyIfOwnPending": True} if only_if_own_pending else {}
+        return self.request("POST", f"/api/plugins/jobs/{_seg(job_id)}/cancel", body=body)
 
     def slurm_update_job(
         self,
@@ -764,15 +783,34 @@ class HubClient:
         poll_interval_seconds: float = 2.0,
         mode: str = "any",
     ) -> dict:
-        eff_timeout = max(self.timeout, float(timeout_seconds) + 15.0)
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(float(timeout_seconds))
+            or not (1.0 <= float(timeout_seconds) <= 300.0)
+        ):
+            raise ValueError("timeout_seconds must be a finite number between 1 and 300")
+        if (
+            isinstance(poll_interval_seconds, bool)
+            or not isinstance(poll_interval_seconds, (int, float))
+            or not math.isfinite(float(poll_interval_seconds))
+            or not (0.5 <= float(poll_interval_seconds) <= 10.0)
+        ):
+            raise ValueError("poll_interval_seconds must be a finite number between 0.5 and 10")
+        clean_mode = str(mode or "").strip().lower()
+        if clean_mode not in ("any", "all"):
+            raise ValueError("mode must be 'any' or 'all'")
+        timeout_val = float(timeout_seconds)
+        poll_val = float(poll_interval_seconds)
+        eff_timeout = max(self.timeout, timeout_val + 15.0)
         return self.request(
             "POST",
             "/api/plugins/jobs/wait",
             body={
                 "jobIds": [str(jid) for jid in job_ids],
-                "timeoutSeconds": float(timeout_seconds),
-                "pollIntervalSeconds": float(poll_interval_seconds),
-                "mode": str(mode),
+                "timeoutSeconds": timeout_val,
+                "pollIntervalSeconds": poll_val,
+                "mode": clean_mode,
             },
             timeout=eff_timeout,
         )

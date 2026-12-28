@@ -1,9 +1,32 @@
 """Shared caller identity, node alias resolution, and ownership helpers for Hub modules."""
 from __future__ import annotations
 
+import os
+try:
+    import pwd
+except ImportError:  # pragma: no cover - Windows
+    pwd = None  # type: ignore[assignment]
 from typing import Any, Collection, Mapping
 
 from rexp.hub.kernel.host import RouteError
+
+_PROTECTED_IDENTITY_USERS = frozenset(
+    {
+        "root",
+        "ubuntu",
+        "debian",
+        "admin",
+        "slurm",
+        "munge",
+        "nobody",
+        "daemon",
+        "www-data",
+        "sync",
+        "bin",
+        "sys",
+        "local-admin",
+    }
+)
 
 
 def caller_identity(caller: Any) -> tuple[str, str, bool]:
@@ -126,6 +149,115 @@ def resolve_preferred_bound_username(
     """Return the preferred bound POSIX username for `(caller_id, node_name)` or `None` if unbound."""
     matches = resolve_bound_server_usernames(ctx, caller_id, node_name=node_name)
     return matches[0] if matches else None
+
+
+def resolve_caller_identities(
+    ctx: Any,
+    caller_id: str,
+    node_name: str | Collection[str] | None = None,
+) -> dict[str, Any]:
+    """Return caller's resolved identity sets across bound `server_usernames`, `hub_placeholders`, and `uids`.
+
+    When `node_name` is a non-empty string or non-empty collection of node names, restricts
+    matching bindings to each target node's aliases (falling back to `*` only when a target
+    node has no exact binding). Never expands to unrelated node bindings.
+    """
+    clean_id = str(caller_id or "").strip()
+    server_usernames: set[str] = set()
+    hub_placeholders: set[str] = set()
+    uids: set[int] = set()
+    if not clean_id:
+        return {
+            "caller_id": "",
+            "server_usernames": server_usernames,
+            "hub_placeholders": hub_placeholders,
+            "uids": uids,
+        }
+
+    bindings = list_caller_node_bindings(ctx, clean_id)
+    if not bindings:
+        return {
+            "caller_id": clean_id,
+            "server_usernames": server_usernames,
+            "hub_placeholders": hub_placeholders,
+            "uids": uids,
+        }
+
+    target_nodes: list[str] = []
+    if isinstance(node_name, str):
+        clean_node = node_name.strip()
+        if clean_node:
+            target_nodes.append(clean_node)
+    elif node_name is not None:
+        for item in node_name:
+            clean_node = str(item or "").strip()
+            if clean_node and clean_node not in target_nodes:
+                target_nodes.append(clean_node)
+
+    matched_rows: list[dict[str, Any]] = []
+    if not target_nodes:
+        matched_rows = list(bindings)
+    else:
+        wildcard_rows = [row for row in bindings if str(row.get("node_id") or "").strip() == "*"]
+        seen_keys: set[tuple[str, str, int | None]] = set()
+        for tnode in target_nodes:
+            aliases = resolve_node_aliases(ctx, tnode)
+            exact = [row for row in bindings if str(row.get("node_id") or "").strip() in aliases]
+            chosen = exact if exact else wildcard_rows
+            for row in chosen:
+                raw_u = row.get("uid")
+                uid_key = raw_u if (isinstance(raw_u, int) and not isinstance(raw_u, bool)) else None
+                row_key = (
+                    str(row.get("node_id") or "").strip(),
+                    str(row.get("server_username") or "").strip(),
+                    uid_key,
+                )
+                if row_key not in seen_keys:
+                    seen_keys.add(row_key)
+                    matched_rows.append(row)
+
+    hub_os_user: str | None = None
+    if pwd is not None and hasattr(os, "geteuid"):
+        try:
+            hub_os_user = str(pwd.getpwuid(os.geteuid()).pw_name or "").strip() or None
+        except (KeyError, OSError):
+            hub_os_user = None
+
+    for row in matched_rows:
+        b_srv = str(row.get("server_username") or "").strip()
+        if b_srv and b_srv.lower() not in _PROTECTED_IDENTITY_USERS:
+            server_usernames.add(b_srv)
+        raw_uid = row.get("uid")
+        if isinstance(raw_uid, int) and not isinstance(raw_uid, bool) and raw_uid >= 1000:
+            if pwd is not None:
+                try:
+                    pw_entry = pwd.getpwuid(raw_uid)
+                except KeyError:
+                    pw_entry = None
+                if pw_entry is not None:
+                    pw_name = str(getattr(pw_entry, "pw_name", "") or "").strip()
+                    pw_uid = int(getattr(pw_entry, "pw_uid", -1))
+                    if (
+                        pw_name
+                        and pw_uid >= 1000
+                        and pw_name.lower() not in _PROTECTED_IDENTITY_USERS
+                        and (not hub_os_user or pw_name != hub_os_user or clean_id == hub_os_user)
+                    ):
+                        hub_placeholders.add(pw_name)
+                        uids.add(raw_uid)
+                else:
+                    uids.add(raw_uid)
+                    hub_placeholders.add(f"rexp_u{raw_uid}")
+            else:
+                uids.add(raw_uid)
+                hub_placeholders.add(f"rexp_u{raw_uid}")
+
+    return {
+        "caller_id": clean_id,
+        "server_usernames": server_usernames,
+        "hub_placeholders": hub_placeholders,
+        "uids": uids,
+    }
 
 
 def allowed_owner_usernames(

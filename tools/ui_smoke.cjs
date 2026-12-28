@@ -47,9 +47,13 @@
 // guard, plus element review shots. The AI card asserts 30 MCP tools (14 read / 10 write / 6 admin),
 // incl. `slurm_stage_files`, read-tier `slurm_wait_jobs`, write-tier `slurm_update_job` / `slurm_reserve_node`
 // and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
-// "Available MCP Tools (30)". Provider cards keep their detail line localised (no raw "disabled" /
-// "not configured"). Job cards with a `project` tag / live `SM … W` readout and candidate rows with a
-// project reservation are checked for overflow and the middle dot whenever the hub sends them.
+// "Available MCP Tools (30)"; a clicked tool chip shows exactly the live `GET /api/ai/config`
+// summary (slurm_cancel_job: PENDING + confirm=true). Provider cards keep their detail line localised
+// (no raw "disabled" / "not configured"). Job cards with a `project` tag / live `SM … W` readout and
+// candidate rows with a project reservation are checked for overflow and the middle dot whenever
+// the hub sends them; on the desktop the smoke reserves a candidate host itself
+// (`PUT /api/plugins/jobs/reservations/:node`), checks the rendered 预留 tag and releases it with
+// `DELETE` before any submit, leaving the mock as found.
 // Also covers cloud instance → Slurm node at 1440 and 390 against the mock's running GPU instance
 // (`autodl-mock-4090d`, `/api/plugins/cloud/slurm-attachments` + `…/slurm-attach` / `…/slurm-detach`):
 // 接入 Slurm only on GPU-running rows, the Slurm 已接入 strip (node name, zone-cloud, tunnel port), the
@@ -200,6 +204,30 @@ async function checkAiCard(page, tag) {
 }
 
 /**
+ * Clicking a tool chip reveals the Hub's own one-line summary of that tool. The expected text is
+ * read from the live `GET /api/ai/config` (`tools[].description`, the spec's `summary`), never
+ * hard-coded, so refining a tool's wording cannot break the smoke; `mustMention` pins the few
+ * words the summary has to keep (e.g. the confirm rule of a destructive tool).
+ */
+async function checkToolPurpose(page, tag, name, mustMention = []) {
+  const r = await page.request.get(`${BASE}/api/ai/config`).catch(() => null);
+  const body = r && r.ok() ? await r.json().catch(() => null) : null;
+  const data = body && typeof body === "object" ? { ...body, ...(body.details || {}), ...(body.data || {}) } : {};
+  const spec = (Array.isArray(data.tools) ? data.tools : []).find((t) => t && t.name === name);
+  const want = String((spec && (spec.summary || spec.description)) || "").replace(/\s+/g, " ").trim();
+  check(Boolean(want), `${tag}: GET /api/ai/config describes ${name} (HTTP ${r ? r.status() : 0})`);
+  const chip = page.locator('[data-testid="ai-tool-tiers"] button', { hasText: name });
+  await chip.click();
+  check((await chip.getAttribute("aria-pressed")) === "true", `${tag}: ${name} chip is pressed`);
+  const shown = (await page.locator('[data-testid="ai-tool-tiers"] [aria-live="polite"]').innerText()).replace(/\s+/g, " ").trim();
+  check(
+    Boolean(want) && shown.startsWith(name) && shown.includes(want),
+    `tool chip reveals its purpose (${name}) as the live /api/ai/config summary (${shown || "nothing shown"})`
+  );
+  check(mustMention.every((w) => shown.includes(w)), `${tag}: ${name} purpose mentions ${mustMention.join(" + ")}`);
+}
+
+/**
  * P2-19 regression: every provider card's detail line is localised. The hub's raw status words
  * ("disabled", "… not configured") may only live in the hover title, never in the visible text.
  */
@@ -252,6 +280,57 @@ async function checkJobExtras(page, tag) {
     `${tag}: live GPU readouts only on running cards`
   );
   await noMiddleDot(page, `${tag} job extras`);
+}
+
+/**
+ * Project reservation round trip on the live --mock Hub: reserve the first candidate host for a
+ * throwaway project (`PUT /api/plugins/jobs/reservations/:node`), 刷新 re-reads the capabilities
+ * and that row shows its 预留 tag (project + tooltip; inside the row and middle-dot free via
+ * checkJobExtras), then `DELETE` releases it and the next 刷新 drops the tag. It all happens
+ * before any submit on this page, so the Hub's reservation guard never sees one of the smoke's
+ * jobs and the mock is left as found. A host somebody else already reserved is left alone.
+ */
+async function reservationRoundTrip(page, tag) {
+  const PROJECT = "ui-smoke-proj";
+  const NOTE = "ui smoke round trip";
+  const node = await page.locator('[data-testid="candidate-row"]').first().getAttribute("data-node").catch(() => null);
+  if (!node) return check(false, `${tag}: a candidate row to reserve`);
+  const list = await page.request.get(`${BASE}/api/plugins/jobs/reservations`).catch(() => null);
+  const body = list && list.ok() ? await list.json().catch(() => null) : null;
+  if (!body || !Array.isArray(body.reservations)) {
+    return check(false, `${tag}: GET /api/plugins/jobs/reservations lists the reservations (HTTP ${list ? list.status() : 0})`);
+  }
+  if (body.reservations.some((r) => r && r.node === node)) {
+    notes.push(`skip ${tag}: ${node} already carries a reservation, round trip not run`);
+    return;
+  }
+  const url = `${BASE}/api/plugins/jobs/reservations/${encodeURIComponent(node)}`;
+  const refresh = page.locator('section[aria-label="调度器"]').getByRole("button", { name: "刷新" });
+  const chip = page.locator(`[data-testid="candidate-row"][data-node="${node}"] [data-testid="candidate-reserved"]`);
+  let reserved = false;
+  try {
+    const put = await page.request.put(url, { data: { project: PROJECT, note: NOTE } }).catch(() => null);
+    reserved = Boolean(put) && put.status() === 200;
+    check(reserved, `${tag}: PUT reserves ${node} for ${PROJECT} (HTTP ${put ? put.status() : 0})`);
+    if (!reserved) return;
+    await refresh.click();
+    const seen = await chip.waitFor({ timeout: 15_000 }).then(() => true, () => false);
+    check(seen, `${tag}: candidate row ${node} shows its 预留 tag after 刷新`);
+    if (!seen) return;
+    const text = (await chip.innerText()).replace(/\s+/g, " ").trim();
+    const title = (await chip.getAttribute("title")) || "";
+    check((await chip.getAttribute("data-project")) === PROJECT && text.includes("预留") && text.includes(PROJECT), `${tag}: 预留 tag names the project (${text})`);
+    check(title.includes(`已预留给项目 ${PROJECT}`) && title.includes(`备注：${NOTE}`), `${tag}: 预留 tag tooltip explains the reservation and its note`);
+    await checkJobExtras(page, `${tag} (${node} reserved)`);
+  } finally {
+    if (reserved) {
+      const del = await page.request.delete(url).catch(() => null);
+      check(Boolean(del) && del.status() === 200, `${tag}: DELETE releases the ${node} reservation (HTTP ${del ? del.status() : 0})`);
+      await refresh.click().catch(() => {});
+      await chip.waitFor({ state: "detached", timeout: 15_000 }).catch(() => {});
+      check((await chip.count()) === 0, `${tag}: 预留 tag gone after the release + 刷新`);
+    }
+  }
 }
 
 /** A full personal API key (`rexp_` + 48 hex). The 12-char `keyPrefix` shown in lists never matches. */
@@ -1834,6 +1913,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   check((await page.locator('[data-testid="jobs-list-error"]').count()) === 0, "job list loaded without error");
   check((await page.locator('[data-testid="job-logs-button"]').count()) === (await page.locator('[data-testid="job-card"]').count()), "every job card offers 日志");
   await checkJobExtras(page, "desktop jobs");
+  await reservationRoundTrip(page, "desktop jobs");
   await zeroIdleGpu(page, "desktop jobs");
 
   // Zone 公共目录 strip under the candidates: one row per mock Zone (A, B) with the default shared
@@ -2192,8 +2272,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForSelector('[data-testid="account-bindings"]', { timeout: 15_000 });
   await checkSystemAdminSplit(page, "desktop system");
   await checkAiCard(page, "desktop system");
-  await page.locator('[data-testid="ai-tool-tiers"] button', { hasText: "slurm_cancel_job" }).click();
-  check((await page.getByText(/confirm=true 二次确认）/).count()) >= 1, "tool chip reveals its purpose (slurm_cancel_job)");
+  await checkToolPurpose(page, "desktop system", "slurm_cancel_job", ["PENDING", "confirm=true"]);
   check((await page.locator('[data-testid="ai-snippet"] pre').innerText()).startsWith("claude mcp add --transport http rexp "), "Claude Code snippet is the real command");
   await radio(page, "AI 客户端", 2);
   await page.waitForTimeout(300);

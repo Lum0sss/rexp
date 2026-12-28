@@ -4,6 +4,7 @@ import {
   buildGpuMappers,
   cleanReason,
   gpuMappingSignature,
+  isInteractiveJob,
   jobFailed,
   jobGpuLive,
   jobGpuLiveTitle,
@@ -140,6 +141,19 @@ test("queue cards: an interactive job with interactive=null resolves its node fr
   const placed = jobInteractiveSession(job("80", "running", { interactive: stale, batchHost: "node-c" }));
   assert.equal(placed.node, "node-c");
   assert.equal(placed.pending, false);
+});
+
+test("interactive jobs: bare or project-tagged rexp:interactive comment, never a look-alike", () => {
+  const withComment = (comment) => job("90", "running", { comment, interactive: null });
+  assert.equal(isInteractiveJob(withComment("rexp:interactive")), true);
+  assert.equal(isInteractiveJob(withComment("  REXP:Interactive  ")), true, "trimmed, case-insensitive");
+  assert.equal(isInteractiveJob(withComment("rexp:interactive:proj=vision-mae")), true, "format_rexp_comment with a project");
+  assert.equal(isInteractiveJob(withComment("rexp:interactive2")), false, "a longer kind is not interactive");
+  assert.equal(isInteractiveJob(withComment("rexp:command:proj=interactive")), false, "project named interactive on a command job");
+  assert.equal(isInteractiveJob(withComment("rexp:command")), false);
+  assert.equal(isInteractiveJob(withComment(null)), false);
+  assert.equal(isInteractiveJob(withComment(undefined)), false);
+  assert.equal(isInteractiveJob(job("91", "running", { comment: "rexp:command", interactive: { jobId: "91" } })), true, "the hub's interactive block wins");
 });
 
 test("safeVscodeUri refuses whitespace and ASCII control characters anywhere in the link", () => {

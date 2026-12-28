@@ -1547,6 +1547,116 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
             slurm.get_job_detail = orig_get_detail
             slurm.submit_as_user = orig_submit_as_user
 
+    def test_p0_4_empty_nodelist_cannot_bypass_candidate_nodes_binding_and_p1_1_patch_binding(self) -> None:
+        slurm = self.kernel.plugin_host.get_active_scheduler()
+        assert isinstance(slurm, SlurmSchedulerPlugin)
+        store = self.kernel.store
+        hub_store = self.hub_store
+        store.upsert_node({"id": "node-a", "slurmNode": "node-a", "provider": "static-ssh", "zone": "zone-a", "partitions": ["zone-a"]})
+        store.upsert_node({"id": "node-a2", "slurmNode": "node-a2", "provider": "static-ssh", "zone": "zone-a", "partitions": ["zone-a"]})
+        store.upsert_node({"id": "node-b", "slurmNode": "node-b", "provider": "static-ssh", "zone": "zone-a", "partitions": ["zone-a"]})
+        store.upsert_node({"id": "node-flagship", "slurmNode": "node-flagship", "provider": "static-ssh", "zone": "zone-a", "partitions": ["zone-a"]})
+        store.upsert_node({"id": "node-unbound-z", "slurmNode": "node-unbound-z", "provider": "static-ssh", "zone": "zone-z", "partitions": ["zone-z"]})
+
+        # Alice is bound on node-a (uid 2102), node-a2 (same uid 2102), node-b (DIFFERENT uid 2103),
+        # and has NO binding on node-flagship or zone-z!
+        hub_store.upsert_user_node_binding("alice", "node-a", "remote_alice", uid=2102)
+        hub_store.upsert_user_node_binding("alice", "node-a2", "remote_alice2", uid=2102)
+        hub_store.upsert_user_node_binding("alice", "node-b", "other_alice", uid=2103)
+
+        fake_pwd = _FakePwd({"hubowner": 1000, "rexp_u2102": 2102, "rexp_u2103": 2103})
+        from rexp.hub.kernel import ownership as ownership_mod
+
+        orig_own_pwd = ownership_mod.pwd
+        orig_jobs_pwd = jobs_mod.pwd
+        orig_slurm_pwd = slurm_mod.pwd
+        orig_jobs_os = jobs_mod.resolve_local_os_user
+        orig_slurm_os = slurm_mod.resolve_local_os_user
+        orig_get_detail = slurm.get_job_detail
+        orig_list_nodes = slurm.list_nodes
+        try:
+            ownership_mod.pwd = fake_pwd  # type: ignore[assignment]
+            jobs_mod.pwd = fake_pwd  # type: ignore[assignment]
+            slurm_mod.pwd = fake_pwd  # type: ignore[assignment]
+            jobs_mod.resolve_local_os_user = lambda: "hubowner"
+            slurm_mod.resolve_local_os_user = lambda: "hubowner"
+            slurm.list_nodes = lambda: [
+                {"name": "node-a", "partitions": ["zone-a"], "state": ["IDLE"]},
+                {"name": "node-a2", "partitions": ["zone-a"], "state": ["IDLE"]},
+                {"name": "node-b", "partitions": ["zone-a"], "state": ["IDLE"]},
+                {"name": "node-flagship", "partitions": ["zone-a"], "state": ["IDLE"]},
+                {"name": "node-unbound-z", "partitions": ["zone-z"], "state": ["IDLE"]},
+            ]
+
+            # 1. P0-4: `{"nodelist": [], "candidate_nodes": ["node-flagship"]}` MUST NOT bypass node binding!
+            st_bypass, b_bypass = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {
+                    "name": "bypass-attempt",
+                    "command": "echo hi",
+                    "nodelist": [],
+                    "candidate_nodes": ["node-flagship"],
+                },
+            )
+            self.assertEqual(st_bypass, 403, b_bypass)
+            self.assertEqual(b_bypass["errorDetail"]["code"], "NO_NODE_BINDING")
+
+            # 2. Submit valid job on node-a (resolves to rexp_u2102)
+            st_ok, b_ok = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {"name": "bound-job", "command": "echo ok", "nodelist": ["node-a"]},
+            )
+            self.assertEqual(st_ok, 200, b_ok)
+            jid = str(b_ok["jobId"])
+
+            # Live Slurm reports the pending job under remote_alice (userId=2102)
+            slurm.get_job_detail = lambda _jid: {
+                "jobId": jid,
+                "user": "remote_alice",
+                "userId": 2102,
+                "state": "queued",
+                "slurmStates": ["PENDING"],
+                "partition": "zone-a",
+                "requiredNodes": "node-a",
+                "excludedNodes": "",
+                "startTime": None,
+            }
+
+            # 3. P1-1: PATCH to unbound node-flagship -> 403 NO_NODE_BINDING
+            st_unb, b_unb = self._call("PATCH", f"/api/plugins/jobs/{jid}", "alice", {"nodelist": ["node-flagship"]})
+            self.assertEqual(st_unb, 403, b_unb)
+            self.assertEqual(b_unb["errorDetail"]["code"], "NO_NODE_BINDING")
+
+            # 4. P1-1: PATCH to node-b (DIFFERENT UID 2103 vs original 2102) -> 403 NO_NODE_BINDING
+            st_diff, b_diff = self._call("PATCH", f"/api/plugins/jobs/{jid}", "alice", {"nodelist": ["node-b"]})
+            self.assertEqual(st_diff, 403, b_diff)
+            self.assertEqual(b_diff["errorDetail"]["code"], "NO_NODE_BINDING")
+
+            # 5. P1-1: PATCH to unbound partition zone-z -> 403 NO_NODE_BINDING
+            st_part, b_part = self._call("PATCH", f"/api/plugins/jobs/{jid}", "alice", {"partition": "zone-z"})
+            self.assertEqual(st_part, 403, b_part)
+            self.assertEqual(b_part["errorDetail"]["code"], "NO_NODE_BINDING")
+
+            # 6. P1-1: PATCH to node-a2 (matching UID 2102) succeeds AND runs sudo -u rexp_u2102 scontrol update!
+            self.calls.clear()
+            st_match, b_match = self._call("PATCH", f"/api/plugins/jobs/{jid}", "alice", {"nodelist": ["node-a2"]})
+            self.assertEqual(st_match, 200, b_match)
+            upd_calls = [c for c in self.calls if "scontrol" in c and "update" in c]
+            self.assertTrue(upd_calls, f"Expected scontrol update call, got {self.calls}")
+            self.assertEqual(upd_calls[-1][:4], [slurm.sudo_bin, "-n", "-u", "rexp_u2102"])
+        finally:
+            ownership_mod.pwd = orig_own_pwd
+            jobs_mod.pwd = orig_jobs_pwd
+            slurm_mod.pwd = orig_slurm_pwd
+            jobs_mod.resolve_local_os_user = orig_jobs_os
+            slurm_mod.resolve_local_os_user = orig_slurm_os
+            slurm.get_job_detail = orig_get_detail
+            slurm.list_nodes = orig_list_nodes
+
 
 if __name__ == "__main__":
     unittest.main()

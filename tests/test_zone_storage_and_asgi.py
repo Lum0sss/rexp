@@ -2556,6 +2556,197 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             server.should_exit = True
             t.join(timeout=10.0)
 
+    def test_asgi_native_async_wait_45_concurrent_nonblocking_429_and_cancel_slot_release(self) -> None:
+        """P0-3 regression: 45 concurrent ASGI waits must not block event loop/thread pool, enforce 429 cap, and release slots on cancel."""
+        import asyncio
+        import httpx
+        from rexp.hub.plugins.modules.jobs import get_job_wait_broker
+
+        proxy_secret = "p0-3-wait-secret"
+        fa_yaml = self.root / "p0-3-wait-plugins.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["127.0.0.1/32"],
+                                "sharedSecret": proxy_secret,
+                                "adminGroups": ["admins"],
+                            }
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        app = create_hub_asgi_app(
+            self.root / "hub-p0-3-wait",
+            mock_mode=True,
+            monitoring_mode="always",
+            plugins_config_path=fa_yaml,
+            sse_coalesce_ms=50,
+            sse_heartbeat_ms=250,
+        )
+
+        srv = _UvicornThread(app)
+        srv.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.port}"
+            broker = get_job_wait_broker(app.state.hub_kernel)
+
+            def _user_headers(idx: int) -> dict[str, str]:
+                return {
+                    "X-Rexp-Proxy-Secret": proxy_secret,
+                    "X-Auth-Request-User": f"waiter-{idx}",
+                    "X-Auth-Request-Groups": "admins",
+                    "Content-Type": "application/json",
+                }
+
+            async def _exercise() -> None:
+                limits = httpx.Limits(max_connections=80, max_keepalive_connections=80)
+                async with httpx.AsyncClient(base_url=base_url, timeout=15.0, limits=limits) as client:
+                    # Launch 45 concurrent waits across 9 users (5 each -> 32 global slots active, 13 excess return 429)
+                    # Job 101 stays RUNNING in MockSlurm for the entire 4s window.
+                    wait_body = {
+                        "jobIds": ["101"],
+                        "timeoutSeconds": 4,
+                        "pollIntervalSeconds": 2,
+                        "mode": "all",
+                    }
+
+                    async def _start_wait(i: int) -> httpx.Response:
+                        return await client.post(
+                            "/api/plugins/jobs/wait",
+                            json=wait_body,
+                            headers=_user_headers(i % 9),
+                        )
+
+                    tasks = [asyncio.create_task(_start_wait(i)) for i in range(45)]
+
+                    # Wait briefly until excess requests have returned 429 and active slots hit cap (32)
+                    ready_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < ready_deadline:
+                        done_count = sum(1 for t in tasks if t.done())
+                        if done_count >= 13 and broker._active_total >= 32:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    # 1. Verify GET /api/plugins/jobs/status stays fast (< 500ms) while all 32 waiters are active
+                    probe_t0 = time.monotonic()
+                    status_resp = await client.get("/api/plugins/jobs/status", headers=_user_headers(0))
+                    probe_elapsed = time.monotonic() - probe_t0
+                    self.assertEqual(status_resp.status_code, 200, status_resp.text)
+                    self.assertLess(
+                        probe_elapsed,
+                        0.5,
+                        f"GET /api/plugins/jobs/status took {probe_elapsed:.3f}s (>= 0.5s) during 32 active ASGI waits",
+                    )
+
+                    # 2. Verify excess waiters received 429 TOO_MANY_REQUESTS
+                    done_tasks = [t for t in tasks if t.done()]
+                    pending_tasks = [t for t in tasks if not t.done()]
+                    statuses_done = [t.result().status_code for t in done_tasks]
+                    count_429 = sum(1 for s in statuses_done if s == 429)
+                    self.assertEqual(
+                        count_429,
+                        13,
+                        f"Expected 13 excess waiters to get 429 (45 - 32 global cap), got {count_429}; done={statuses_done}",
+                    )
+                    self.assertEqual(len(pending_tasks), 32, f"Expected 32 active waits, got {len(pending_tasks)}")
+
+                    # 3. Verify FastMCP slurm_wait_jobs also shares the same broker (returns 429 isError while saturated)
+                    mcp_resp = await client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 901,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "slurm_wait_jobs",
+                                "arguments": {
+                                    "job_ids": ["101"],
+                                    "timeout_seconds": 1,
+                                    "poll_interval_seconds": 0.5,
+                                    "mode": "any",
+                                },
+                            },
+                        },
+                        headers={
+                            **_user_headers(0),
+                            "Accept": "application/json, text/event-stream",
+                        },
+                    )
+                    self.assertEqual(mcp_resp.status_code, 200, mcp_resp.text)
+                    mcp_doc = mcp_resp.json()
+                    self.assertTrue(mcp_doc["result"]["isError"], mcp_doc)
+                    self.assertIn("TOO_MANY_REQUESTS", mcp_doc["result"]["content"][0]["text"])
+
+                    # 4. Cancel all 32 active client wait tasks and verify slots are cleanly released well before 4s timeout
+                    cancel_t0 = time.monotonic()
+                    for t in pending_tasks:
+                        t.cancel()
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+                    release_deadline = time.monotonic() + 2.5
+                    while broker._active_total > 0 and time.monotonic() < release_deadline:
+                        await asyncio.sleep(0.05)
+                    release_elapsed = time.monotonic() - cancel_t0
+                    self.assertEqual(
+                        broker._active_total,
+                        0,
+                        f"Waiter slots leaked after cancel: active_total={broker._active_total}, by_user={broker._active_by_user}",
+                    )
+                    self.assertEqual(broker._active_by_user, {})
+                    self.assertLess(release_elapsed, 2.5, f"Cancelled waits took too long to release slots: {release_elapsed:.3f}s")
+
+                    # 5. Fresh HTTP wait AND FastMCP slurm_wait_jobs succeed immediately after slot release!
+                    fresh_http = await client.post(
+                        "/api/plugins/jobs/wait",
+                        json={"jobIds": ["101"], "timeoutSeconds": 1, "pollIntervalSeconds": 0.5, "mode": "all"},
+                        headers=_user_headers(0),
+                    )
+                    self.assertEqual(fresh_http.status_code, 200, fresh_http.text)
+                    self.assertTrue(fresh_http.json().get("ok"))
+                    self.assertTrue(fresh_http.json().get("timedOut"))
+
+                    fresh_mcp = await client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 902,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "slurm_wait_jobs",
+                                "arguments": {
+                                    "job_ids": ["101"],
+                                    "timeout_seconds": 1,
+                                    "poll_interval_seconds": 0.5,
+                                    "mode": "all",
+                                },
+                            },
+                        },
+                        headers={
+                            **_user_headers(0),
+                            "Accept": "application/json, text/event-stream",
+                        },
+                    )
+                    self.assertEqual(fresh_mcp.status_code, 200, fresh_mcp.text)
+                    fresh_mcp_doc = fresh_mcp.json()
+                    self.assertFalse(fresh_mcp_doc["result"]["isError"], fresh_mcp_doc)
+                    self.assertTrue(json.loads(fresh_mcp_doc["result"]["content"][0]["text"]).get("ok"))
+
+                    # Final slot check: 0 slots held
+                    self.assertEqual(broker._active_total, 0)
+
+            asyncio.run(_exercise())
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

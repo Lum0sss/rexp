@@ -822,8 +822,13 @@ def slurm_reserve_cmd(
     from rexp.hub.client import HubClient, HubClientError
 
     clean_project = str(project or "").strip()
+    clean_note = str(note or "").strip()
+    if release and (clean_project or clean_note):
+        raise typer.BadParameter("Cannot combine --release with --project or --note.")
     if not release and not clean_project:
-        raise typer.BadParameter("Specify --project <name> to reserve a node, or pass --release to release it.")
+        raise typer.BadParameter(
+            "Specify a non-empty --project to reserve a node, or pass --release to release an existing reservation."
+        )
     try:
         client = HubClient(base_url=hub_url)
         if release:

@@ -859,234 +859,242 @@ class TestCLI(PlatformTestCase):
                 store.close()
 
     def test_hub_slurm_m4_cli_update_wait_reserve_and_submit_flags(self) -> None:
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path
+        import tempfile
         import threading
-        from urllib.parse import urlparse
         from rexp.hub.client import HubClient
+        from rexp.hub.http_api import make_hub_server
 
-        recorded: list[tuple[str, str, dict | None]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = make_hub_server(
+                str(Path(tmp) / "hub-cli-m4"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="always",
+                sqlite_path=":memory:",
+            )
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = HubClient(base_url=hub_url, token="")
 
-        class _M4SlurmHandler(BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args) -> None:
-                return
+                # 1. reserve claim + safe reservation validation guards
+                r_res = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "reserve",
+                    "node-flagship",
+                    "--project",
+                    "proj-alpha",
+                    "--note",
+                    "ablation sweep",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_res.returncode, 0, r_res.stderr)
+                res_doc = json.loads(r_res.stdout)
+                self.assertTrue(res_doc.get("ok"), res_doc)
+                self.assertEqual(res_doc["reservation"]["node"], "node-flagship")
+                self.assertEqual(res_doc["reservation"]["project"], "proj-alpha")
+                self.assertEqual(res_doc["reservation"]["note"], "ablation sweep")
 
-            def _read_json(self) -> dict | None:
-                length = int(self.headers.get("Content-Length") or "0")
-                if length <= 0:
-                    return None
-                return json.loads(self.rfile.read(length).decode("utf-8"))
+                # Unsafe / contradictory CLI reserve calls MUST fail and NEVER release existing reservation
+                for bad_args in (
+                    ("hub", "slurm", "reserve", "node-flagship", "--hub-url", hub_url),
+                    ("hub", "slurm", "reserve", "node-flagship", "--project", "   ", "--hub-url", hub_url),
+                    ("hub", "slurm", "reserve", "node-flagship", "--release", "--project", "proj-alpha", "--hub-url", hub_url),
+                    ("hub", "slurm", "reserve", "node-flagship", "--release", "--note", "oops", "--hub-url", hub_url),
+                ):
+                    r_bad = self.run_cli(*bad_args, check=False)
+                    self.assertNotEqual(r_bad.returncode, 0, f"Expected non-zero exit for {bad_args}")
+                rsvs_after_bad = cli.slurm_list_reservations()
+                self.assertTrue(
+                    any(r.get("node") == "node-flagship" and r.get("project") == "proj-alpha" for r in (rsvs_after_bad.get("reservations") or [])),
+                    f"Existing reservation must remain intact after rejected CLI calls: {rsvs_after_bad!r}",
+                )
 
-            def _send(self, code: int, body: dict) -> None:
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-            def do_GET(self) -> None:
-                parsed = urlparse(self.path)
-                recorded.append(("GET", self.path, None))
-                if parsed.path == "/api/plugins/jobs/capabilities":
-                    self._send(200, {"available": True, "nodes": []})
-                    return
-                if parsed.path == "/api/plugins/jobs/reservations":
-                    self._send(200, {"ok": True, "reservations": [{"node": "node-flagship", "project": "proj-alpha"}]})
-                    return
-                self._send(404, {"ok": False})
-
-            def do_POST(self) -> None:
-                body = self._read_json()
-                recorded.append(("POST", self.path, body))
-                if self.path == "/api/plugins/jobs/submit":
-                    self._send(200, {"ok": True, "jobId": "9101", "status": "queued"})
-                    return
-                if self.path == "/api/plugins/jobs/wait":
-                    self._send(
-                        200,
-                        {
-                            "ok": True,
-                            "mode": (body or {}).get("mode", "any"),
-                            "timedOut": False,
-                            "elapsedSec": 0.4,
-                            "completed": [{"jobId": "101", "state": "completed"}],
-                            "remaining": [],
-                        },
+                # Verify capabilities(include_env=True) reflects reservation and real envProfile shape
+                caps_env = cli.slurm_capabilities(include_env=True)
+                self.assertTrue(caps_env.get("available"))
+                flagship = next((n for n in (caps_env.get("nodes") or []) if n.get("name") == "node-flagship"), None)
+                self.assertIsNotNone(flagship)
+                assert flagship is not None
+                self.assertEqual(flagship.get("reservedProject"), "proj-alpha")
+                self.assertTrue(
+                    {"recommendedPython", "pythonCandidates", "venvs", "modelDirs", "models", "notes", "source"}.issubset(
+                        (flagship.get("envProfile") or {}).keys()
                     )
-                    return
-                self._send(404, {"ok": False})
+                )
 
-            def do_PATCH(self) -> None:
-                body = self._read_json()
-                recorded.append(("PATCH", self.path, body))
-                if self.path.startswith("/api/plugins/jobs/"):
-                    jid = self.path.rsplit("/", 1)[-1]
-                    self._send(200, {"ok": True, "jobId": jid, "updated": body or {}})
-                    return
-                self._send(404, {"ok": False})
+                # 2. submit with --candidate-nodes and --project against real Hub (queues PENDING on drained node-mixed-a)
+                r_sub = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "submit",
+                    "--name",
+                    "m4-cand-job",
+                    "--command",
+                    "python train.py",
+                    "--partition",
+                    "zone-a",
+                    "--candidate-nodes",
+                    "node-mixed-a",
+                    "--gpu-count",
+                    "1",
+                    "--project",
+                    "proj-alpha",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
+                sub_doc = json.loads(r_sub.stdout)
+                job_id = str(sub_doc["jobId"])
+                self.assertEqual(sub_doc.get("state"), "queued", sub_doc)
 
-            def do_PUT(self) -> None:
-                body = self._read_json()
-                recorded.append(("PUT", self.path, body))
-                if self.path.startswith("/api/plugins/jobs/reservations/"):
-                    node = self.path.rsplit("/", 1)[-1]
-                    self._send(
-                        200,
-                        {
-                            "ok": True,
-                            "reservation": {
-                                "node": node,
-                                "project": (body or {}).get("project"),
-                                "note": (body or {}).get("note"),
-                            },
-                        },
-                    )
-                    return
-                self._send(404, {"ok": False})
+                # 3. update <job_id>: valid separate --candidate-nodes call, valid separate --nodelist call,
+                #    and explicit conflict rejection when combining --nodelist + --candidate-nodes
+                r_upd_cand = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "update",
+                    job_id,
+                    "--candidate-nodes",
+                    "node-mixed-a,node-flagship",
+                    "--exclude-nodes",
+                    "node-main",
+                    "--partition",
+                    "zone-a",
+                    "--time-limit",
+                    "06:00:00",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_upd_cand.returncode, 0, r_upd_cand.stderr)
+                upd_cand_doc = json.loads(r_upd_cand.stdout)
+                self.assertTrue(upd_cand_doc.get("ok"), upd_cand_doc)
+                self.assertEqual(upd_cand_doc["updated"].get("timeLimit"), "06:00:00")
 
-            def do_DELETE(self) -> None:
-                recorded.append(("DELETE", self.path, None))
-                if self.path.startswith("/api/plugins/jobs/reservations/"):
-                    node = self.path.rsplit("/", 1)[-1]
-                    self._send(200, {"ok": True, "node": node, "released": True})
-                    return
-                self._send(404, {"ok": False})
+                r_upd_node = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "update",
+                    job_id,
+                    "--nodelist",
+                    "node-mixed-a",
+                    "--time-limit",
+                    "07:00:00",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_upd_node.returncode, 0, r_upd_node.stderr)
+                upd_node_doc = json.loads(r_upd_node.stdout)
+                self.assertTrue(upd_node_doc.get("ok"), upd_node_doc)
+                self.assertEqual(upd_node_doc["updated"].get("nodelist"), ["node-mixed-a"])
+                self.assertEqual(upd_node_doc["updated"].get("timeLimit"), "07:00:00")
 
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _M4SlurmHandler)
-        hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            # 1. submit with --candidate-nodes (comma + repeatable) and --project
-            r_sub = self.run_cli(
-                "hub",
-                "slurm",
-                "submit",
-                "--name",
-                "m4-cand-job",
-                "--command",
-                "python train.py",
-                "--candidate-nodes",
-                "node-a,node-b",
-                "--candidate-nodes",
-                "node-c",
-                "--project",
-                "proj-alpha",
-                "--hub-url",
-                hub_url,
-                "--json",
-            )
-            self.assertEqual(r_sub.returncode, 0, r_sub.stderr)
-            self.assertEqual(json.loads(r_sub.stdout)["jobId"], "9101")
-            self.assertEqual(recorded[-1][0], "POST")
-            self.assertEqual(recorded[-1][1], "/api/plugins/jobs/submit")
-            self.assertEqual(recorded[-1][2]["candidateNodes"], ["node-a", "node-b", "node-c"])
-            self.assertEqual(recorded[-1][2]["project"], "proj-alpha")
+                r_upd_conflict = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "update",
+                    job_id,
+                    "--nodelist",
+                    "node-mixed-a",
+                    "--candidate-nodes",
+                    "node-mixed-a,node-flagship",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                    check=False,
+                )
+                self.assertNotEqual(r_upd_conflict.returncode, 0, "Combining --nodelist and --candidate-nodes must fail on real Hub")
 
-            # 2. update <job_id>
-            r_upd = self.run_cli(
-                "hub",
-                "slurm",
-                "update",
-                "9101",
-                "--nodelist",
-                "node-a",
-                "--candidate-nodes",
-                "node-a,node-b",
-                "--exclude-nodes",
-                "node-bad",
-                "--partition",
-                "zone-a",
-                "--time-limit",
-                "06:00:00",
-                "--hub-url",
-                hub_url,
-                "--json",
-            )
-            self.assertEqual(r_upd.returncode, 0, r_upd.stderr)
-            self.assertEqual(recorded[-1][0], "PATCH")
-            self.assertEqual(recorded[-1][1], "/api/plugins/jobs/9101")
-            self.assertEqual(
-                recorded[-1][2],
-                {
-                    "nodelist": ["node-a"],
-                    "candidateNodes": ["node-a", "node-b"],
-                    "excludeNodes": ["node-bad"],
-                    "partition": "zone-a",
-                    "timeLimit": "06:00:00",
-                },
-            )
+                # 4. wait <job_id> while PENDING (times out cleanly), then cancel and wait again (completes cleanly)
+                r_wait_to = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "wait",
+                    job_id,
+                    "--timeout",
+                    "1",
+                    "--poll-interval",
+                    "0.5",
+                    "--mode",
+                    "all",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_wait_to.returncode, 0, r_wait_to.stderr)
+                wait_to_doc = json.loads(r_wait_to.stdout)
+                self.assertTrue(wait_to_doc.get("ok"), wait_to_doc)
+                self.assertTrue(wait_to_doc.get("timedOut"), wait_to_doc)
+                self.assertEqual([r["jobId"] for r in wait_to_doc["remaining"]], [job_id])
 
-            # 3. wait <job_ids...>
-            r_wait = self.run_cli(
-                "hub",
-                "slurm",
-                "wait",
-                "101",
-                "102",
-                "--timeout",
-                "15",
-                "--poll-interval",
-                "1.5",
-                "--mode",
-                "all",
-                "--hub-url",
-                hub_url,
-                "--json",
-            )
-            self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
-            self.assertEqual(recorded[-1][0], "POST")
-            self.assertEqual(recorded[-1][1], "/api/plugins/jobs/wait")
-            self.assertEqual(
-                recorded[-1][2],
-                {
-                    "jobIds": ["101", "102"],
-                    "timeoutSeconds": 15.0,
-                    "pollIntervalSeconds": 1.5,
-                    "mode": "all",
-                },
-            )
+                cli.slurm_cancel(job_id)
+                r_wait_done = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "wait",
+                    job_id,
+                    "--timeout",
+                    "5",
+                    "--poll-interval",
+                    "0.5",
+                    "--mode",
+                    "all",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_wait_done.returncode, 0, r_wait_done.stderr)
+                wait_done_doc = json.loads(r_wait_done.stdout)
+                self.assertTrue(wait_done_doc.get("ok"), wait_done_doc)
+                self.assertFalse(wait_done_doc.get("timedOut"), wait_done_doc)
+                self.assertEqual([c["jobId"] for c in wait_done_doc["completed"]], [job_id])
 
-            # 4. reserve claim & release
-            r_res = self.run_cli(
-                "hub",
-                "slurm",
-                "reserve",
-                "node-flagship",
-                "--project",
-                "proj-alpha",
-                "--note",
-                "ablation sweep",
-                "--hub-url",
-                hub_url,
-                "--json",
-            )
-            self.assertEqual(r_res.returncode, 0, r_res.stderr)
-            self.assertEqual(recorded[-1][0], "PUT")
-            self.assertEqual(recorded[-1][1], "/api/plugins/jobs/reservations/node-flagship")
-            self.assertEqual(recorded[-1][2], {"project": "proj-alpha", "note": "ablation sweep"})
+                # 5. reserve --release explicitly releases the reservation
+                r_rel = self.run_cli(
+                    "hub",
+                    "slurm",
+                    "reserve",
+                    "node-flagship",
+                    "--release",
+                    "--hub-url",
+                    hub_url,
+                    "--json",
+                )
+                self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+                rel_doc = json.loads(r_rel.stdout)
+                self.assertTrue(rel_doc.get("ok") and rel_doc.get("released"), rel_doc)
+                rsvs_after_rel = cli.slurm_list_reservations()
+                self.assertFalse(
+                    any(r.get("node") == "node-flagship" for r in (rsvs_after_rel.get("reservations") or [])),
+                    f"Reservation should be cleared after --release: {rsvs_after_rel!r}",
+                )
 
-            r_rel = self.run_cli(
-                "hub",
-                "slurm",
-                "reserve",
-                "node-flagship",
-                "--release",
-                "--hub-url",
-                hub_url,
-                "--json",
-            )
-            self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
-            self.assertEqual(recorded[-1][0], "DELETE")
-            self.assertEqual(recorded[-1][1], "/api/plugins/jobs/reservations/node-flagship")
-
-            # 5. HubClient include_env & list_reservations wire contract
-            cli = HubClient(base_url=hub_url, token="")
-            cli.slurm_capabilities(include_env=True)
-            self.assertEqual(recorded[-1][:2], ("GET", "/api/plugins/jobs/capabilities?includeEnv=1"))
-            rsvs = cli.slurm_list_reservations()
-            self.assertEqual(rsvs["reservations"][0]["project"], "proj-alpha")
-        finally:
-            srv.shutdown()
-            srv.server_close()
-            t.join(timeout=3.0)
+                # 6. HubClient allow_nan=False and slurm_wait_jobs local validation
+                for bad_float in (float("nan"), float("inf"), float("-inf")):
+                    with self.assertRaises(ValueError):
+                        cli.request("POST", "/api/plugins/jobs/wait", body={"timeoutSeconds": bad_float})
+                    with self.assertRaises(ValueError):
+                        cli.slurm_wait_jobs([job_id], timeout_seconds=bad_float)
+                    with self.assertRaises(ValueError):
+                        cli.slurm_wait_jobs([job_id], poll_interval_seconds=bad_float)
+                for bad_timeout in (True, False, 0.5, 301.0):
+                    with self.assertRaises(ValueError):
+                        cli.slurm_wait_jobs([job_id], timeout_seconds=bad_timeout)  # type: ignore[arg-type]
+                for bad_poll in (True, False, 0.2, 11.0):
+                    with self.assertRaises(ValueError):
+                        cli.slurm_wait_jobs([job_id], poll_interval_seconds=bad_poll)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    cli.slurm_wait_jobs([job_id], mode="invalid")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=3.0)

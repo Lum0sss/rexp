@@ -1466,6 +1466,62 @@ class TestHubClientAndStdioMcpJobStaging(unittest.TestCase):
                 thread.join(timeout=3.0)
                 store.close()
 
+    def test_p2_2_dedup_hit_backfills_md5_on_pre_m4_cached_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStageStore(Path(tmp) / "stages", default_ttl_s=600)
+            try:
+                content = "print('hello')\r\n"
+                expected_md5 = hashlib.md5(content.encode("utf-8")).hexdigest()
+                first = store.stage_files(
+                    [{"path": "train.py", "content": content}],
+                    created_by="alice",
+                    label="pre-m4",
+                )
+                stage_id = first["stageId"]
+                self.assertEqual(first["files"][0]["md5"], expected_md5)
+
+                # Simulate a pre-M4 cached stage row whose files_json lacked `md5`
+                legacy_files = [{"path": "train.py", "size": len(content.encode("utf-8")), "sha256": first["files"][0]["sha256"]}]
+                store._conn.execute(
+                    "UPDATE job_stages SET files_json = ? WHERE stage_id = ?",
+                    (json.dumps(legacy_files, separators=(",", ":")), stage_id),
+                )
+                store._conn.commit()
+                before = store.get_stage(stage_id, owner="alice")
+                self.assertNotIn("md5", before["files"][0])
+
+                # Branch 1 (fast-path dedup hit): re-staging identical files backfills `md5`!
+                dedup1 = store.stage_files(
+                    [{"path": "train.py", "content": content}],
+                    created_by="alice",
+                    label="post-m4",
+                )
+                self.assertTrue(dedup1["deduplicated"])
+                self.assertEqual(dedup1["files"][0]["md5"], expected_md5)
+                persisted1 = store.get_stage(stage_id, owner="alice")
+                self.assertEqual(persisted1["files"][0]["md5"], expected_md5)
+
+                # Branch 2 (raced INSERT OR IGNORE dedup hit when blob was missing during initial check):
+                store._conn.execute(
+                    "UPDATE job_stages SET files_json = ? WHERE stage_id = ?",
+                    (json.dumps(legacy_files, separators=(",", ":")), stage_id),
+                )
+                store._conn.commit()
+                blob_path = store._blob_path_for(stage_id)
+                blob_path.unlink()
+
+                dedup2 = store.stage_files(
+                    [{"path": "train.py", "content": content}],
+                    created_by="bob",
+                    label="raced-post-m4",
+                )
+                self.assertTrue(dedup2["deduplicated"])
+                self.assertEqual(dedup2["files"][0]["md5"], expected_md5)
+                persisted2 = store.get_stage(stage_id, owner="bob")
+                self.assertEqual(persisted2["files"][0]["md5"], expected_md5)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

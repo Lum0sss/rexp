@@ -32,9 +32,9 @@ sudo systemctl list-timers rexp-lab-hub-backup.timer
 
 1. **配置最小权限 sudoers**（新建 `/etc/sudoers.d/rexp-lab-hub`，权限 `0440`）：
    ```sudoers
-   arc ALL=(ALL, !root) NOPASSWD: SETENV: /usr/bin/sbatch, /usr/bin/scancel
+   arc ALL=(ALL, !root) NOPASSWD: SETENV: /usr/bin/sbatch, /usr/bin/scancel, /usr/bin/scontrol
    ```
-   > 仅允许 `arc` 以**非 `root`** 用户身份执行 `sbatch` 与 `scancel`。
+   > 仅允许 `arc` 以**非 `root`** 用户身份执行 `sbatch`、`scancel` 与 `scontrol`（排队作业修改）。
 
 2. **在 Hub 主机创建占位账号（与计算节点 UID 对齐，推荐 `2000+` 避开系统账号）**：
    ```bash

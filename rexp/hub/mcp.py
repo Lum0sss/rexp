@@ -6,6 +6,8 @@ Pass `include_legacy=False` to expose only the 30 unified micro-kernel tools.
 """
 from __future__ import annotations
 
+import functools
+import inspect
 from typing import Optional
 
 try:
@@ -13,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - defensive fallback
     StrictBool = bool  # type: ignore[misc, assignment]
 
-from rexp.hub.client import HubClient
+from rexp.hub.client import HubClient, HubClientError
 from rexp.hub.plugins.modules import ai_mcp as _ai_mcp
 
 
@@ -33,11 +35,17 @@ def _tool_description(tool_name: str) -> str:
     return str(spec.get("description") or "")
 
 
+def _tool_input_schema(tool_name: str) -> dict:
+    return _ai_mcp.get_mcp_tool_input_schema(tool_name)
+
+
 def build_hub_mcp(
     *,
     base_url: str | None = None,
     verify_tls: bool | None = None,
     include_legacy: bool = True,
+    token: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ):
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
@@ -45,14 +53,40 @@ def build_hub_mcp(
     mcp = FastMCP("rexp-lab-hub")
 
     def _client() -> HubClient:
-        return HubClient(base_url=base_url, verify_tls=verify_tls)
+        return HubClient(
+            base_url=base_url,
+            token=token,
+            verify_tls=verify_tls,
+            extra_headers=extra_headers,
+        )
 
     def _unified_tool(tool_name: str):
-        return mcp.tool(
+        base_decorator = mcp.tool(
             name=tool_name,
             description=_tool_description(tool_name),
             annotations=ToolAnnotations(**_tool_annotations_dict(tool_name)),
         )
+
+        def _register(fn):
+            sig = inspect.signature(fn)
+
+            @functools.wraps(fn)
+            def _validated(*args, **kwargs):
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                clean_args = {k: v for k, v in bound.arguments.items() if v is not None}
+                validation_err = _ai_mcp.validate_mcp_tool_arguments(tool_name, clean_args)
+                if validation_err is not None:
+                    raise ValueError(f"INVALID_PARAMS: {validation_err}")
+                return fn(*args, **kwargs)
+
+            registered = base_decorator(_validated)
+            tool_obj = mcp._tool_manager.get_tool(tool_name)
+            if tool_obj is not None:
+                tool_obj.parameters = _tool_input_schema(tool_name)
+            return registered
+
+        return _register
 
     # ---------------- 30 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
 
@@ -162,53 +196,15 @@ def build_hub_mcp(
     def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> dict:
         if not isinstance(confirm, bool):
             raise ValueError(f"confirm must be a boolean when cancelling Slurm job {job_id}")
-        cli = _client()
-        if confirm is not True:
-            allow_direct = False
-            try:
-                from rexp.hub.plugins.schedulers.slurm import resolve_local_os_user
-
-                me_doc = cli.request("GET", "/api/me")
-                jobs_doc = cli.slurm_jobs()
-                u_obj = me_doc.get("user") if isinstance(me_doc, dict) else {}
-                u_obj = u_obj if isinstance(u_obj, dict) else {}
-                caller_id = str(u_obj.get("id") or "").strip()
-                strategy = str(u_obj.get("strategy") or (me_doc.get("authStrategy") if isinstance(me_doc, dict) else "") or "none").strip().lower()
-                clean_jid = str(job_id).strip()
-                target_job = next(
-                    (
-                        j
-                        for j in (jobs_doc.get("jobs") or [])
-                        if isinstance(j, dict) and str(j.get("jobId") or "").strip() == clean_jid
-                    ),
-                    None,
-                )
-                if target_job is not None and _ai_mcp._is_job_pending_state(target_job):
-                    allowed: set[str] = set()
-                    if caller_id:
-                        allowed.add(caller_id)
-                    try:
-                        b_doc = cli.request("GET", "/api/plugins/auth/bindings/me")
-                        for row in (b_doc.get("bindings") or []) if isinstance(b_doc, dict) else []:
-                            if isinstance(row, dict) and str(row.get("server_username") or "").strip():
-                                allowed.add(str(row["server_username"]).strip())
-                    except Exception:
-                        pass
-                    if strategy == "none":
-                        local_os = str(resolve_local_os_user() or "").strip()
-                        if local_os:
-                            allowed.add(local_os)
-                    job_user = str(target_job.get("user") or "").strip()
-                    if job_user and job_user in allowed:
-                        allow_direct = True
-            except Exception:
-                allow_direct = False
-            if not allow_direct:
-                raise ValueError(
-                    f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id} "
-                    "(only your own PENDING jobs may be cancelled without confirm=True)"
-                )
-        return cli.slurm_cancel(job_id)
+        try:
+            return _client().slurm_cancel(job_id, only_if_own_pending=(confirm is not True))
+        except HubClientError as exc:
+            if exc.status == 409:
+                msg = exc.message or f"Confirmation required to cancel Slurm job {job_id}"
+                if "CONFIRMATION_REQUIRED" not in msg:
+                    msg = f"CONFIRMATION_REQUIRED: {msg}"
+                raise ValueError(msg) from exc
+            raise
 
     @_unified_tool("slurm_update_job")
     def slurm_update_job(
@@ -235,12 +231,12 @@ def build_hub_mcp(
         note: Optional[str] = None,
         release: StrictBool = False,
     ) -> dict:
-        if not isinstance(release, bool):
-            raise ValueError("release must be a boolean")
-        clean_project = str(project or "").strip()
-        if release or not clean_project:
+        reserve_err = _ai_mcp.validate_slurm_reserve_args(project, note, release)
+        if reserve_err is not None:
+            raise ValueError(f"INVALID_PARAMS: {reserve_err}")
+        if release is True:
             return _client().slurm_release_reservation(node)
-        return _client().slurm_reserve_node(node, clean_project, note=note)
+        return _client().slurm_reserve_node(node, str(project).strip(), note=note)
 
     @_unified_tool("slurm_drain_gpu")
     def slurm_drain_gpu(
@@ -317,7 +313,7 @@ def build_hub_mcp(
         return _client().preemption_cancel_borrow(bid, node=node)
 
     @_unified_tool("zone_storage_info")
-    def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False, subpath: Optional[str] = None) -> dict:
+    def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False, subpath: Optional[str] = "") -> dict:
         return _client().zone_storage(zone=zone, refresh=refresh, subpath=subpath or None)
 
     @_unified_tool("zone_storage_update")
@@ -370,12 +366,12 @@ def build_hub_mcp(
         queue: str,
         cmd: str,
         workDir: str,
-        jobName: Optional[str] = None,
+        jobName: Optional[str] = "rexp-hpc-job",
         jobManagerId: Optional[str] = None,
         nnodes: int = 1,
         ppn: Optional[int] = None,
         dcu: int = 1,
-        wallTime: Optional[str] = None,
+        wallTime: Optional[str] = "02:00:00",
         acceleratorType: Optional[str] = None,
         allowLowPpn: StrictBool = False,
     ) -> dict:

@@ -159,8 +159,37 @@ if cmd == "sbatch":
     sys.exit(0)
 
 if cmd == "scancel":
-    for jid in args:
-        st["jobs"] = [j for j in st["jobs"] if str(j["job_id"]) != str(jid)]
+    st.setdefault("scancel_calls", []).append(list(args))
+    pending_only = False
+    jids = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--state="):
+            pending_only = a.split("=", 1)[1].strip().upper() == "PENDING"
+            i += 1
+        elif a == "--state" and i + 1 < len(args):
+            pending_only = args[i + 1].strip().upper() == "PENDING"
+            i += 2
+        elif a.startswith("-"):
+            i += 1
+        else:
+            jids.append(str(a))
+            i += 1
+    kept = []
+    for j in st["jobs"]:
+        if str(j["job_id"]) in jids:
+            if j.pop("flip_to_running_on_scancel", False):
+                j["job_state"] = ["RUNNING"]
+            raw_states = [str(s).strip().upper() for s in (j.get("job_state") or []) if str(s).strip()]
+            if pending_only:
+                if raw_states == ["PENDING"]:
+                    continue
+                kept.append(j)
+                continue
+            continue
+        kept.append(j)
+    st["jobs"] = kept
     save_state(st)
     sys.exit(0)
 """
@@ -203,7 +232,7 @@ def _raw_tcp(host: str, port: int, payload: bytes, *, half_close: bool = False) 
 
 class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
     def setUp(self) -> None:
-        self._td = tempfile.TemporaryDirectory()
+        self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self._td.name)
         self.bin_dir = self.root / "bin"
         self.log_dir = self.root / "logs"
@@ -276,7 +305,17 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = self._orig_env[k]
-        self._td.cleanup()
+        import gc
+
+        gc.collect()
+        for attempt in range(5):
+            try:
+                self._td.cleanup()
+                return
+            except OSError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.08)
 
     def test_http11_keepalive_chunked_partial_dup_headers_head_options_csrf(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10.0)
@@ -1350,6 +1389,219 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
                 fa_thread.join(timeout=3.0)
         finally:
             conn.close()
+
+    def test_mcp_own_pending_cancel_strict_states_toctou_and_stdio_bound_user(self) -> None:
+        """P0-2 & P1-2 black-box regression: SUSPENDED/CONFIGURING/TOCTOU blocked, stdio submitAsUser=False + bound user own-PENDING cancel succeeds."""
+        import asyncio
+        from mcp.server.fastmcp.exceptions import ToolError
+        from rexp.hub.mcp import build_hub_mcp
+
+        fa_yaml = self.root / "fa_cancel_guard.yaml"
+        fa_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "schemaVersion": 1,
+                    "auth": {"strategy": "forward-auth"},
+                    "plugins": {
+                        "auth": {
+                            "forward-auth": {
+                                "enabled": True,
+                                "trustProxyHeaders": True,
+                                "trustedProxies": ["127.0.0.1/32"],
+                                "adminGroups": ["admins"],
+                                "writerGroups": ["researchers"],
+                            }
+                        },
+                        "schedulers": {
+                            "slurm": {
+                                "enabled": True,
+                                "submitAsUser": False,
+                            }
+                        },
+                    },
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        fa_srv = make_hub_server(
+            str(self.root / "fa-cancel-hub"),
+            "127.0.0.1",
+            0,
+            plugins_config_path=fa_yaml,
+            sqlite_path=":memory:",
+        )
+        fa_port = fa_srv.server_port
+        fa_thread = threading.Thread(target=fa_srv.serve_forever, daemon=True)
+        fa_thread.start()
+        try:
+            alice_h = {"X-Auth-Request-User": "alice", "X-Auth-Request-Groups": "researchers"}
+            bob_h = {"X-Auth-Request-User": "bob", "X-Auth-Request-Groups": "researchers"}
+            admin_h = {"X-Auth-Request-User": "labadmin", "X-Auth-Request-Groups": "admins"}
+
+            # Bind alice -> linux_alice on the Hub store so bound-user ownership is exercised
+            fa_srv._hub_kernel.hub_store.upsert_user_node_binding("alice", "node-mixed-a", "linux_alice")
+
+            now = int(time.time())
+            state = json.loads(self.state_file.read_text(encoding="utf-8")) if self.state_file.is_file() else {
+                "next_id": 950,
+                "nodes": [
+                    {
+                        "name": "node-mixed-a",
+                        "hostname": "node-mixed-a",
+                        "state": ["IDLE"],
+                        "partitions": ["zone-a"],
+                        "features": ["fp16", "zone-a"],
+                        "active_features": ["fp16", "zone-a"],
+                        "cpus": 32,
+                        "real_memory": 128000,
+                        "gres": "gpu:rtx4080s:1(S:0)",
+                        "gres_used": "gpu:rtx4080s:0(IDX:N/A)",
+                        "drained_tres": [],
+                        "boot_time": {"set": True, "infinite": False, "number": now - 3600},
+                        "slurmd_start_time": {"set": True, "infinite": False, "number": now - 3500},
+                        "version": "26.11.1",
+                    }
+                ],
+                "jobs": [],
+                "history": [],
+            }
+
+            def _mk_job(jid: int, user_name: str, states: list[str], *, toctou: bool = False) -> dict:
+                rec = {
+                    "job_id": jid,
+                    "name": f"job-{jid}",
+                    "user_name": user_name,
+                    "partition": "zone-a",
+                    "job_state": states,
+                    "state_reason": "Resources" if states == ["PENDING"] else "None",
+                    "nodes": "node-mixed-a",
+                    "batch_host": "node-mixed-a",
+                    "cpus": {"set": True, "number": 1},
+                    "memory_per_node": {"set": True, "number": 1024},
+                    "submit_time": {"set": True, "number": now},
+                    "start_time": {"set": True, "number": 0 if states == ["PENDING"] else now},
+                    "standard_output": str(self.log_dir / f"job-{jid}.out"),
+                    "command": "sleep 60",
+                    "comment": "",
+                    "current_working_directory": str(self.log_dir),
+                }
+                if toctou:
+                    rec["flip_to_running_on_scancel"] = True
+                return rec
+
+            from rexp.hub.plugins.schedulers.slurm import resolve_local_os_user
+
+            hub_os_user = str(resolve_local_os_user() or "alice")
+
+            # Seed 6 jobs under submitAsUser=False:
+            # 951: alice's SUSPENDED job -> MUST block without confirm=True (never invoke scancel)
+            # 952: alice's CONFIGURING job -> MUST block without confirm=True (never invoke scancel)
+            # 953: alice's PENDING job that flips to RUNNING right before scancel (TOCTOU!) -> invokes scancel --state=PENDING, fails 409/CONFIRMATION_REQUIRED, stays RUNNING
+            # 954: alice's PENDING job running under Hub OS service user (submitAsUser=False, job_meta.user=alice) -> stdio own-PENDING cancel succeeds
+            # 955: alice's PENDING job running under bound Linux user linux_alice (job_meta.user=alice) -> stdio own-PENDING cancel succeeds
+            # 956: service-account PENDING job with NO job_meta -> fails closed even for alice!
+            state["jobs"] = [
+                _mk_job(951, hub_os_user, ["SUSPENDED"]),
+                _mk_job(952, hub_os_user, ["CONFIGURING"]),
+                _mk_job(953, hub_os_user, ["PENDING"], toctou=True),
+                _mk_job(954, hub_os_user, ["PENDING"]),
+                _mk_job(955, "linux_alice", ["PENDING"]),
+                _mk_job(956, hub_os_user, ["PENDING"]),
+            ]
+            state["scancel_calls"] = []
+            self.state_file.write_text(json.dumps(state), encoding="utf-8")
+            for alice_jid in ("951", "952", "953", "954", "955"):
+                fa_srv._hub_kernel.store.save_job_meta(alice_jid, user="alice", node="node-mixed-a")
+
+            def _mcp_call(name: str, arguments: dict, headers: dict, req_id: int) -> dict:
+                c = http.client.HTTPConnection("127.0.0.1", fa_port, timeout=10.0)
+                try:
+                    c.request(
+                        "POST",
+                        "/mcp",
+                        body=json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "tools/call",
+                                "params": {"name": name, "arguments": arguments},
+                            }
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json", **headers},
+                    )
+                    r = c.getresponse()
+                    raw = r.read()
+                    self.assertEqual(r.status, 200, raw)
+                    return json.loads(raw)
+                finally:
+                    c.close()
+
+            # 1. SUSPENDED (951) and CONFIGURING (952) MUST be rejected without confirm=True
+            for jid in ("951", "952"):
+                doc = _mcp_call("slurm_cancel_job", {"job_id": jid, "confirm": False}, alice_h, req_id=1)
+                self.assertTrue(doc["result"]["isError"], f"Job {jid} must require confirm=True: {doc}")
+                self.assertIn("CONFIRMATION_REQUIRED", doc["result"]["content"][0]["text"])
+            st_after_sc = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertEqual(st_after_sc.get("scancel_calls"), [], "scancel must not run for SUSPENDED/CONFIGURING")
+            alive_ids = {str(j["job_id"]) for j in st_after_sc["jobs"]}
+            self.assertTrue({"951", "952"}.issubset(alive_ids))
+
+            # 2. TOCTOU (953): job is PENDING during check, flips to RUNNING at scancel --state=PENDING -> MUST fail 409/CONFIRMATION_REQUIRED and remain RUNNING!
+            doc_toctou = _mcp_call("slurm_cancel_job", {"job_id": "953", "confirm": False}, alice_h, req_id=2)
+            self.assertTrue(doc_toctou["result"]["isError"], f"TOCTOU job 953 must fail closed: {doc_toctou}")
+            self.assertIn("CONFIRMATION_REQUIRED", doc_toctou["result"]["content"][0]["text"])
+            st_after_toctou = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any("--state=PENDING" in call and "953" in call for call in st_after_toctou.get("scancel_calls", [])),
+                f"Expected atomic scancel --state=PENDING 953 call: {st_after_toctou.get('scancel_calls')}",
+            )
+            j953 = next((j for j in st_after_toctou["jobs"] if str(j["job_id"]) == "953"), None)
+            self.assertIsNotNone(j953, "TOCTOU job 953 must NOT have been killed after flipping to RUNNING")
+            assert j953 is not None
+            self.assertEqual(j953["job_state"], ["RUNNING"])
+
+            # 3. Bob (403 FORBIDDEN) and Admin (409 CONFIRMATION_REQUIRED) CANNOT cancel Alice's own PENDING jobs (954, 955) without confirm=True
+            for expected_code, other_h in (("FORBIDDEN", bob_h), ("CONFIRMATION_REQUIRED", admin_h)):
+                for jid in ("954", "955"):
+                    doc_other = _mcp_call("slurm_cancel_job", {"job_id": jid, "confirm": False}, other_h, req_id=3)
+                    self.assertTrue(doc_other["result"]["isError"], doc_other)
+                    self.assertIn(expected_code, doc_other["result"]["content"][0]["text"])
+
+            # 4. Stdio MCP (SSOT server-side check): Alice CAN cancel BOTH 954 (submitAsUser=False -> Hub OS user, job_meta.user=alice)
+            #    AND 955 (bound Linux user linux_alice) without confirm=True, while STILL blocked on 951/952/953 and unowned 956!
+            stdio_alice = build_hub_mcp(
+                base_url=f"http://127.0.0.1:{fa_port}",
+                include_legacy=False,
+                extra_headers=alice_h,
+            )
+            for blocked_jid in ("951", "952", "953"):
+                with self.assertRaises(ToolError) as ctx_err:
+                    asyncio.run(stdio_alice.call_tool("slurm_cancel_job", {"job_id": blocked_jid, "confirm": False}))
+                self.assertIn("CONFIRMATION_REQUIRED", str(ctx_err.exception))
+            with self.assertRaises(ToolError):
+                asyncio.run(stdio_alice.call_tool("slurm_cancel_job", {"job_id": "956", "confirm": False}))
+
+            for own_pending_jid in ("954", "955"):
+                res_stdio = asyncio.run(
+                    stdio_alice.call_tool("slurm_cancel_job", {"job_id": own_pending_jid, "confirm": False})
+                )
+                payload = (
+                    res_stdio[1]
+                    if isinstance(res_stdio, tuple) and len(res_stdio) == 2 and isinstance(res_stdio[1], dict)
+                    else json.loads((res_stdio[0] if isinstance(res_stdio, tuple) else res_stdio)[0].text)
+                )
+                self.assertTrue(payload.get("ok"), f"Stdio cancel of own PENDING job {own_pending_jid} failed: {payload}")
+
+            st_final = json.loads(self.state_file.read_text(encoding="utf-8"))
+            final_ids = {str(j["job_id"]) for j in st_final["jobs"]}
+            self.assertNotIn("954", final_ids)
+            self.assertNotIn("955", final_ids)
+            self.assertTrue({"951", "952", "953", "956"}.issubset(final_ids))
+        finally:
+            fa_srv.shutdown()
+            fa_srv.server_close()
+            fa_thread.join(timeout=3.0)
 
 
 if __name__ == "__main__":

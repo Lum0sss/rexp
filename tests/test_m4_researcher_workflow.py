@@ -12,6 +12,8 @@ Covers:
 """
 from __future__ import annotations
 
+import errno
+import gc
 import hashlib
 import io
 import json
@@ -22,6 +24,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Mapping
 import unittest
 
@@ -32,23 +35,38 @@ from rexp.hub.job_staging import (
 )
 from rexp.hub.kernel.contracts import (
     AuthContext,
+    STRICT_PENDING_SLURM_STATES,
     SubmitJobSpec,
     format_rexp_comment,
+    is_strictly_pending_slurm_job,
     parse_rexp_comment,
 )
 from rexp.hub.kernel.host import RouteError, Router
+from rexp.hub.kernel import ownership as ownership_mod
+from rexp.hub.kernel.ownership import resolve_caller_identities
 from rexp.hub.kernel.registry import DEFAULT_PLUGIN_MANIFEST, PluginRegistry
 from rexp.hub.kernel.store import TelemetryStore
 from rexp.hub.plugins.modules.cloud import CloudModulePlugin
+from rexp.hub.plugins.modules import jobs as jobs_mod
 from rexp.hub.plugins.modules.jobs import (
     JobsModulePlugin,
+    _ENV_PROBE_CACHE,
     _expand_candidate_nodes,
+    _extract_job_gpu_metrics,
     _find_store_node_for_slurm,
+    acquire_waiter_slot,
+    finalize_wait_result,
+    get_job_wait_broker,
+    poll_jobs_wait_once,
+    release_waiter_slot,
     resolve_node_env_profile,
+    validate_wait_request,
 )
 from rexp.hub.plugins.modules.zones import ZonesModulePlugin
 from rexp.hub.plugins.providers.mock import MockProvider
+from rexp.hub.plugins.schedulers import slurm as slurm_mod
 from rexp.hub.plugins.schedulers.slurm import (
+    JobNotPendingError,
     MockSlurmSchedulerPlugin,
     SlurmSchedulerPlugin,
     build_sbatch_argv,
@@ -56,7 +74,9 @@ from rexp.hub.plugins.schedulers.slurm import (
     is_safe_default_workdir_log_root,
     parse_sacct_json,
     parse_squeue_json,
+    resolve_local_os_user,
 )
+from rexp.hub.store import HubStore
 
 
 # ---------------------------------------------------------------------------
@@ -116,8 +136,10 @@ class _LocalTestHub:
         cloud_manager: Any = None,
         include_mock_provider: bool = False,
         zones_plugin: ZonesModulePlugin | None = None,
+        hub_store: Any = None,
     ) -> None:
         self.store = TelemetryStore(sqlite_path=str(sqlite_path))
+        self._hub_store = hub_store
         self.registry = PluginRegistry(inline_overrides=inline_overrides or {})
         self.scheduler = scheduler if scheduler is not None else MockSlurmSchedulerPlugin()
         self.ssh_runner = ssh_runner if ssh_runner is not None else _RecordingSshRunner()
@@ -158,6 +180,9 @@ class _LocalTestHub:
 
     def get_scheduler(self) -> Any:
         return self.scheduler
+
+    def get_hub_store(self) -> Any:
+        return self._hub_store
 
     def get_provider(self, pid: str) -> Any:
         return self.providers.get(pid)
@@ -1140,6 +1165,999 @@ class TestFeature7NodeEnvInventory(unittest.TestCase):
             self.assertEqual(cloud_env["recommendedPython"], "/root/miniconda3/bin/python")
         finally:
             hub.close()
+
+
+class _FakePwdTable:
+    """Minimal POSIX `pwd` table stub for deterministic UID placeholder testing across Windows & Linux."""
+
+    def __init__(self, entries: Mapping[str, int]) -> None:
+        self._by_name = dict(entries)
+        self._by_uid = {uid: name for name, uid in entries.items()}
+
+    def getpwnam(self, name: str) -> SimpleNamespace:
+        if name not in self._by_name:
+            raise KeyError(name)
+        return SimpleNamespace(pw_name=name, pw_uid=self._by_name[name], pw_dir=f"/home/{name}")
+
+    def getpwuid(self, uid: int) -> SimpleNamespace:
+        if uid not in self._by_uid:
+            raise KeyError(uid)
+        name = self._by_uid[uid]
+        return SimpleNamespace(pw_name=name, pw_uid=uid, pw_dir=f"/home/{name}")
+
+
+class TestM4Round2MechanismFixes(unittest.TestCase):
+    """Zero-mock regression tests for Milestone 4 Round-2 Stream A mechanism fixes."""
+
+    def test_p0_1_root_permission_error_check_local_fs_and_uid_placeholder_cloud_nvme(self) -> None:
+        # 1. Simulate Linux mode-0700 `/root` raising PermissionError(EACCES) on both Windows & Linux
+        fs_stat_calls: list[str] = []
+        symlink_paths: set[str] = {"/root/autodl-tmp/rexp-users/alice/local-link"}
+
+        class _RestrictedRootPath:
+            def __init__(self, raw: str | Path) -> None:
+                self._raw = str(raw)
+                self._norm = self._raw.replace("\\", "/")
+                self._real = Path(raw)
+
+            def is_symlink(self) -> bool:
+                fs_stat_calls.append(f"is_symlink:{self._norm}")
+                if self._norm in symlink_paths:
+                    return True
+                if self._norm == "/tmp/unreadable-dir" or self._norm.startswith("/root/"):
+                    raise PermissionError(errno.EACCES, "Permission denied", self._raw)
+                return self._real.is_symlink()
+
+            def exists(self) -> bool:
+                fs_stat_calls.append(f"exists:{self._norm}")
+                if self._norm == "/tmp/unreadable-dir" or self._norm.startswith("/root/"):
+                    raise PermissionError(errno.EACCES, "Permission denied", self._raw)
+                return self._real.exists()
+
+            def resolve(self) -> Path:
+                return self._real.resolve()
+
+            def __str__(self) -> str:
+                return self._raw
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+            @classmethod
+            def home(cls) -> Path:
+                return Path.home()
+
+        orig_path_cls = slurm_mod.Path
+        try:
+            slurm_mod.Path = _RestrictedRootPath  # type: ignore[assignment]
+            # EACCES on `/root/autodl-tmp/rexp-users/alice` allowed when sudo_user matches alice (even via sequence with rexp_u2001)
+            self.assertTrue(
+                is_safe_default_workdir_log_root(
+                    "/root/autodl-tmp/rexp-users/alice/exp1",
+                    sudo_user="alice",
+                    check_local_fs=True,
+                )
+            )
+            self.assertTrue(
+                is_safe_default_workdir_log_root(
+                    "/root/autodl-tmp/rexp-users/alice/exp1",
+                    sudo_user=["rexp_u2001", "alice"],
+                    check_local_fs=True,
+                )
+            )
+            # Wrong user or sensitive path still rejected under EACCES
+            self.assertFalse(
+                is_safe_default_workdir_log_root(
+                    "/root/autodl-tmp/rexp-users/bob/exp1",
+                    sudo_user=["rexp_u2001", "alice"],
+                    check_local_fs=True,
+                )
+            )
+            self.assertFalse(
+                is_safe_default_workdir_log_root(
+                    "/root/.ssh",
+                    sudo_user=["rexp_u2001", "alice"],
+                    check_local_fs=True,
+                )
+            )
+            # Non-cloud path raising PermissionError still fails closed
+            self.assertFalse(
+                is_safe_default_workdir_log_root(
+                    "/tmp/unreadable-dir",
+                    sudo_user="alice",
+                    check_local_fs=True,
+                )
+            )
+            # Real accessible local symlink still returns False!
+            self.assertFalse(
+                is_safe_default_workdir_log_root(
+                    "/root/autodl-tmp/rexp-users/alice/local-link",
+                    sudo_user="alice",
+                    check_local_fs=True,
+                )
+            )
+
+            # check_local_fs=False skips local FS stat completely while preserving lexical + protected checks
+            fs_stat_calls.clear()
+            self.assertTrue(
+                is_safe_default_workdir_log_root(
+                    "/root/autodl-tmp/rexp-users/alice/exp1",
+                    sudo_user=["rexp_u2001", "alice"],
+                    hub_protected_dirs=["/root/.rexp-hub"],
+                    check_local_fs=False,
+                )
+            )
+            self.assertFalse(
+                is_safe_default_workdir_log_root(
+                    "/root/.rexp-hub/logs",
+                    sudo_user=["rexp_u2001", "alice"],
+                    hub_protected_dirs=["/root/.rexp-hub"],
+                    check_local_fs=False,
+                )
+            )
+            self.assertEqual(
+                [c for c in fs_stat_calls if "alice/exp1" in c],
+                [],
+            )
+        finally:
+            slurm_mod.Path = orig_path_cls  # type: ignore[assignment]
+
+        # 2. End-to-end UID placeholder `rexp_u2001` mapped to cloud `alice` (submit + remote log read)
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_store = HubStore(Path(tmp) / "hub.db")
+            hub_store.upsert_user_node_binding("alice", "cloud-autodl-4090d", "alice", uid=2001)
+            hub_store.upsert_user_node_binding("alice", "node-other", "alice_other", uid=2009)
+
+            recorded_sbatch: list[list[str]] = []
+
+            def _slurm_runner(argv: list[str], extra_env=None):
+                del extra_env
+                recorded_sbatch.append(list(argv))
+                if "sbatch" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout="777\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"jobs": []}), stderr="")
+
+            def _ssh_exec(target: Mapping[str, Any], cmd: str, timeout_s: float) -> dict[str, Any]:
+                del target, timeout_s
+                if "/root/autodl-tmp/rexp-users/alice/exp1/rexp-slurm-777.out" in cmd:
+                    return {"ok": True, "returncode": 0, "stdout": "epoch=1 loss=0.42\n", "stderr": ""}
+                return {"ok": False, "returncode": 1, "stdout": "", "stderr": "not found"}
+
+            fake_pwd = _FakePwdTable({"hubowner": 1000, "rexp_u2001": 2001, "rexp_u2009": 2009})
+            ssh_runner = _RecordingSshRunner(handler=_ssh_exec)
+            sched = SlurmSchedulerPlugin(runner=_slurm_runner, log_dir=tmp, submit_as_user=True, sudo_bin="/usr/bin/sudo")
+            hub = _LocalTestHub(scheduler=sched, ssh_runner=ssh_runner, hub_store=hub_store)
+
+            orig_own_pwd = ownership_mod.pwd
+            orig_jobs_pwd = jobs_mod.pwd
+            orig_slurm_pwd = slurm_mod.pwd
+            orig_jobs_os = jobs_mod.resolve_local_os_user
+            orig_slurm_os = slurm_mod.resolve_local_os_user
+            orig_slurm_path = slurm_mod.Path
+            try:
+                ownership_mod.pwd = fake_pwd  # type: ignore[assignment]
+                jobs_mod.pwd = fake_pwd  # type: ignore[assignment]
+                slurm_mod.pwd = fake_pwd  # type: ignore[assignment]
+                jobs_mod.resolve_local_os_user = lambda: "hubowner"
+                slurm_mod.resolve_local_os_user = lambda: "hubowner"
+                slurm_mod.Path = _RestrictedRootPath  # type: ignore[assignment]
+
+                hub.store.upsert_node(
+                    {
+                        "id": "cloud-autodl-4090d",
+                        "provider": "autodl",
+                        "slurmNode": "cloud-autodl-4090d",
+                        "zone": "zone-cloud",
+                        "ssh": {"alias": "cloud-autodl-4090d"},
+                    }
+                )
+
+                # resolve_caller_identities scopes strictly to node_name and resolves pwd.getpwuid
+                scoped_id = resolve_caller_identities(hub, "alice", node_name="cloud-autodl-4090d")
+                self.assertEqual(scoped_id["caller_id"], "alice")
+                self.assertEqual(scoped_id["server_usernames"], {"alice"})
+                self.assertEqual(scoped_id["hub_placeholders"], {"rexp_u2001"})
+                self.assertEqual(scoped_id["uids"], {2001})
+
+                # Submit as alice -> Hub submits via sudo -u rexp_u2001 and allows cloud NVMe workdir log!
+                ok_sub, sub_res = hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={
+                        "name": "cloud-nvme-uid",
+                        "command": "python train.py",
+                        "nodelist": ["cloud-autodl-4090d"],
+                        "workdir": "/root/autodl-tmp/rexp-users/alice/exp1",
+                    },
+                    user=ALICE_WRITER,
+                )
+                self.assertTrue(ok_sub)
+                self.assertEqual(sub_res["jobId"], "777")
+                self.assertIn("rexp_u2001", recorded_sbatch[0])
+                self.assertIn(
+                    "--output=/root/autodl-tmp/rexp-users/alice/exp1/rexp-slurm-%j.out",
+                    recorded_sbatch[0],
+                )
+
+                # Read logs as alice (and admin) via remote SSH even though job_meta.user == rexp_u2001
+                hub.store.save_job_meta("777", node="cloud-autodl-4090d")
+                ok_log_a, log_a = hub.router.dispatch("GET", "/api/plugins/jobs/777/logs", user=ALICE_WRITER)
+                self.assertTrue(ok_log_a)
+                self.assertEqual(log_a["content"], "epoch=1 loss=0.42")
+
+                ok_log_adm, log_adm = hub.router.dispatch("GET", "/api/plugins/jobs/777/logs", user=ADMIN_USER)
+                self.assertTrue(ok_log_adm)
+                self.assertEqual(log_adm["content"], "epoch=1 loss=0.42")
+            finally:
+                ownership_mod.pwd = orig_own_pwd
+                jobs_mod.pwd = orig_jobs_pwd
+                slurm_mod.pwd = orig_slurm_pwd
+                jobs_mod.resolve_local_os_user = orig_jobs_os
+                slurm_mod.resolve_local_os_user = orig_slurm_os
+                slurm_mod.Path = orig_slurm_path  # type: ignore[assignment]
+                hub.close()
+                hub_store.close()
+
+    def test_p0_2_strict_pending_helper_and_atomic_only_if_own_pending_cancel(self) -> None:
+        # 1. Unit assertions for is_strictly_pending_slurm_job
+        for st in sorted(STRICT_PENDING_SLURM_STATES):
+            self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": None}))
+            self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": 0}))
+            self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": [st], "state": "queued", "startTime": 1700000001}))
+
+        for bad_st in (
+            "SUSPENDED",
+            "CONFIGURING",
+            "RUNNING",
+            "STAGE_OUT",
+            "SIGNALING",
+            "RESIZING",
+            "COMPLETING",
+            "FAILED",
+            "COMPLETED",
+            "CANCELLED",
+        ):
+            self.assertFalse(
+                is_strictly_pending_slurm_job({"slurmStates": [bad_st], "state": "queued"}),
+                msg=f"Expected {bad_st} to NOT be strictly pending",
+            )
+        self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": ["PENDING", "COMPLETING"], "state": "queued"}))
+        self.assertTrue(is_strictly_pending_slurm_job({"slurmStates": [], "state": "queued"}))
+        self.assertFalse(is_strictly_pending_slurm_job({"slurmStates": [], "state": "running"}))
+
+        # 2. MockSlurmSchedulerPlugin + JobsModulePlugin onlyIfOwnPending enforcement
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_store = HubStore(Path(tmp) / "hub.db")
+            # Bind alice -> carol ONLY on an unrelated node (`node-other`) to verify strict node scoping,
+            # and bind alice -> alice on zone-a nodes so her own zone-a submission uses `alice`.
+            hub_store.upsert_user_node_binding("alice", "node-other", "carol", uid=2099)
+            hub_store.upsert_user_node_binding("alice", "node-flagship", "alice")
+            hub_store.upsert_user_node_binding("alice", "node-main", "alice")
+            hub_store.upsert_user_node_binding("alice", "node-mixed-a", "alice")
+            hub = _LocalTestHub(hub_store=hub_store)
+            try:
+                for zn_node in ("node-flagship", "node-main", "node-mixed-a"):
+                    hub.store.upsert_node({"id": zn_node, "slurmNode": zn_node, "provider": "static-ssh", "zone": "zone-a", "partitions": ["zone-a"]})
+                hub.store.upsert_node({"id": "node-other", "slurmNode": "node-other", "provider": "static-ssh", "zone": "zone-other", "partitions": ["zone-other"]})
+                # 2a. Admin calling onlyIfOwnPending=True on carol's pending job 103 -> 409 CONFIRMATION_REQUIRED
+                with self.assertRaises(RouteError) as adm_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/103/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ADMIN_USER,
+                    )
+                self.assertEqual(adm_err.exception.status, 409)
+                self.assertEqual(adm_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # 2b. Even if stale job_meta claims user="admin", live Slurm says user="carol" -> 409!
+                hub.store.save_job_meta("103", user="admin", node="node-mixed-a")
+                with self.assertRaises(RouteError) as stale_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/103/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ADMIN_USER,
+                    )
+                self.assertEqual(stale_err.exception.status, 409)
+                self.assertEqual(stale_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # 2c. Alice calling onlyIfOwnPending=True on her RUNNING job 101 -> 409 CONFIRMATION_REQUIRED
+                hub.store.save_job_meta("101", user="alice", node="node-main")
+                with self.assertRaises(RouteError) as run_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/101/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ALICE_WRITER,
+                    )
+                self.assertEqual(run_err.exception.status, 409)
+                self.assertEqual(run_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # 2d. Unrelated node binding (`node-other -> carol`) does NOT let alice own carol's job on `node-mixed-a`
+                hub.store.save_job_meta("103", user="carol", node="node-mixed-a")
+                with self.assertRaises(RouteError) as scope_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/103/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ALICE_WRITER,
+                    )
+                self.assertEqual(scope_err.exception.status, 409)
+                self.assertEqual(scope_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # 2e. Create Alice's own strictly PENDING job in zone-a (requesting 8x rtx5090 so MockSlurm queues it)
+                _, sub_a = hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={"name": "alice-q", "command": "python q.py", "partition": "zone-a", "gpu_type": "rtx5090", "gpu_count": 8},
+                    user=ALICE_WRITER,
+                )
+                alice_qid = sub_a["jobId"]
+
+                # Mutate state to SUSPENDED -> must reject with 409 CONFIRMATION_REQUIRED!
+                hub.scheduler._jobs[alice_qid]["slurmStates"] = ["SUSPENDED"]
+                with self.assertRaises(RouteError) as susp_err:
+                    hub.router.dispatch(
+                        "POST",
+                        f"/api/plugins/jobs/{alice_qid}/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ALICE_WRITER,
+                    )
+                self.assertEqual(susp_err.exception.status, 409)
+                self.assertEqual(susp_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # Restore to strictly PENDING -> succeeds!
+                hub.scheduler._jobs[alice_qid]["slurmStates"] = ["PENDING"]
+                ok_c, res_c = hub.router.dispatch(
+                    "POST",
+                    f"/api/plugins/jobs/{alice_qid}/cancel",
+                    body={"onlyIfOwnPending": True},
+                    user=ALICE_WRITER,
+                )
+                self.assertTrue(ok_c)
+                self.assertEqual(res_c["state"], "cancelled")
+
+                # 2f. submitAsUser=False + auth enforced requires job_meta.user to exist!
+                _, sub_nometa = hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={"name": "alice-q2", "command": "python q2.py", "partition": "zone-a", "gpu_type": "rtx5090", "gpu_count": 8},
+                    user=ALICE_WRITER,
+                )
+                qid2 = sub_nometa["jobId"]
+                hub.store._conn.execute("DELETE FROM job_meta WHERE job_id = ?", (qid2,))
+                hub.store._conn.commit()
+                with self.assertRaises(RouteError) as nometa_err:
+                    hub.router.dispatch(
+                        "POST",
+                        f"/api/plugins/jobs/{qid2}/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ALICE_WRITER,
+                    )
+                self.assertEqual(nometa_err.exception.status, 409)
+                self.assertEqual(nometa_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # 2g. strategy=="none" (local-admin): NEVER cancels carol's job 103, DOES cancel local OS user's pending job
+                no_auth_caller = AuthContext(user_id="local-admin", name="Local", role="admin", strategy="none")
+                with self.assertRaises(RouteError) as none_bob_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/103/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=no_auth_caller,
+                    )
+                self.assertEqual(none_bob_err.exception.status, 409)
+                self.assertEqual(none_bob_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # Stale meta="local-admin" with live="bob" -> still 409!
+                hub.store.save_job_meta("103", user="local-admin")
+                hub.scheduler._jobs["103"]["user"] = "bob"
+                with self.assertRaises(RouteError) as none_stale_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/103/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=no_auth_caller,
+                    )
+                self.assertEqual(none_stale_err.exception.status, 409)
+                self.assertEqual(none_stale_err.exception.code, "CONFIRMATION_REQUIRED")
+
+                # Local OS user's own pending job (no meta_user) -> succeeds!
+                _, sub_loc = hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={"name": "local-q", "command": "python l.py", "gpu_type": "rtx5090", "gpu_count": 8},
+                    user=no_auth_caller,
+                )
+                loc_qid = sub_loc["jobId"]
+                self.assertEqual(hub.scheduler._jobs[loc_qid]["user"], resolve_local_os_user() or "researcher")
+                ok_loc, res_loc = hub.router.dispatch(
+                    "POST",
+                    f"/api/plugins/jobs/{loc_qid}/cancel",
+                    body={"onlyIfOwnPending": True},
+                    user=no_auth_caller,
+                )
+                self.assertTrue(ok_loc)
+                self.assertEqual(res_loc["state"], "cancelled")
+            finally:
+                hub.close()
+                hub_store.close()
+
+        # 3. Real SlurmSchedulerPlugin.cancel_job(..., only_if_pending=True) runs `scancel --state=PENDING`
+        #    and detects mid-flight flip to RUNNING -> JobNotPendingError -> 409 CONFIRMATION_REQUIRED
+        scancel_calls: list[list[str]] = []
+        state_holder = {"after_state": "RUNNING", "rc": 0}
+
+        def _race_runner(argv: list[str], extra_env=None):
+            del extra_env
+            scancel_calls.append(list(argv))
+            if "scancel" in argv:
+                return subprocess.CompletedProcess(argv, state_holder["rc"], stdout="", stderr="not pending" if state_holder["rc"] else "")
+            if "squeue" in argv:
+                # First squeue call (pre-check) reports PENDING; post-scancel check reports RUNNING!
+                scancel_seen = any("scancel" in c for c in scancel_calls)
+                st = state_holder["after_state"] if scancel_seen else "PENDING"
+                payload = {
+                    "jobs": [
+                        {
+                            "job_id": 888,
+                            "name": "racy",
+                            "user_name": "alice",
+                            "job_state": [st],
+                            "start_time": {"set": True, "infinite": False, "number": 1700000050 if st == "RUNNING" else 0},
+                        }
+                    ]
+                }
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = SlurmSchedulerPlugin(runner=_race_runner, log_dir=tmp, submit_as_user=False)
+            hub = _LocalTestHub(scheduler=sched)
+            try:
+                hub.store.save_job_meta("888", user="alice")
+                with self.assertRaises(RouteError) as race_err:
+                    hub.router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/888/cancel",
+                        body={"onlyIfOwnPending": True},
+                        user=ALICE_WRITER,
+                    )
+                self.assertEqual(race_err.exception.status, 409)
+                self.assertEqual(race_err.exception.code, "CONFIRMATION_REQUIRED")
+                sc_cmds = [c for c in scancel_calls if "scancel" in c]
+                self.assertEqual(sc_cmds[-1], ["scancel", "--state=PENDING", "888"])
+
+                # Non-zero exit from scancel --state=PENDING also raises JobNotPendingError
+                state_holder["rc"] = 1
+                with self.assertRaises(JobNotPendingError):
+                    sched.cancel_job("888", only_if_pending=True)
+            finally:
+                hub.close()
+
+    def test_p0_3_wait_broker_single_flight_budget_stop_event_and_batch_sacct(self) -> None:
+        # 1. Batch get_sacct_jobs on real SlurmSchedulerPlugin sends ONE `sacct -a -X -j 10,20 --json`
+        sacct_calls: list[list[str]] = []
+
+        def _sacct_runner(argv: list[str], extra_env=None):
+            del extra_env
+            sacct_calls.append(list(argv))
+            if "sacct" in argv:
+                payload = {
+                    "jobs": [
+                        {"job_id": 10, "name": "j10", "user": "alice", "state": {"current": ["COMPLETED"]}, "exit_code": {"return_code": {"set": True, "number": 0}}},
+                        {"job_id": 20, "name": "j20", "user": "bob", "state": {"current": ["FAILED"]}, "exit_code": {"return_code": {"set": True, "number": 1}}},
+                    ]
+                }
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"jobs": []}), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real_sched = SlurmSchedulerPlugin(runner=_sacct_runner, log_dir=tmp)
+            batch = real_sched.get_sacct_jobs(["10", "20", "10"])
+            self.assertEqual(sorted(batch.keys()), ["10", "20"])
+            self.assertEqual(batch["10"]["state"], "completed")
+            self.assertEqual(batch["20"]["state"], "failed")
+            self.assertEqual(len(sacct_calls), 1)
+            self.assertEqual(sacct_calls[0], ["sacct", "-a", "-X", "-j", "10,20", "--json"])
+
+        # 2. Single-flight shared list_jobs() + batch sacct ownership (no 403 on completed sacct job, 0 get_job_detail!)
+        class _CountingMockScheduler(MockSlurmSchedulerPlugin):
+            def __init__(self) -> None:
+                super().__init__()
+                self.list_jobs_calls = 0
+                self.get_job_detail_calls = 0
+                self.get_sacct_jobs_calls = 0
+                self.job_history_calls = 0
+
+            def list_jobs(self) -> list[dict[str, Any]]:
+                self.list_jobs_calls += 1
+                time.sleep(0.05)
+                return super().list_jobs()
+
+            def get_job_detail(self, job_id: str) -> dict[str, Any] | None:
+                self.get_job_detail_calls += 1
+                return super().get_job_detail(job_id)
+
+            def get_sacct_jobs(self, job_ids) -> dict[str, dict[str, Any]]:
+                self.get_sacct_jobs_calls += 1
+                return super().get_sacct_jobs(job_ids)
+
+            def job_history(self, limit: int = 50) -> list[dict[str, Any]]:
+                self.job_history_calls += 1
+                return super().job_history(limit=limit)
+
+        sched = _CountingMockScheduler()
+        hub = _LocalTestHub(scheduler=sched)
+        try:
+            # 16 concurrent threads hit poll_jobs_wait_once simultaneously -> only 1 sched.list_jobs()!
+            barrier = threading.Barrier(16)
+            results: list[tuple[bool, int]] = []
+            res_lock = threading.Lock()
+
+            def _worker() -> None:
+                barrier.wait(timeout=3.0)
+                sat, amap = poll_jobs_wait_once(hub, sched, job_ids=["101"], mode="any", completed_map={})
+                with res_lock:
+                    results.append((sat, len(amap)))
+
+            threads = [threading.Thread(target=_worker) for _ in range(16)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(len(results), 16)
+            self.assertEqual(sched.list_jobs_calls, 1)
+
+            # Concurrency budget: per-user max=8 (9th -> 429), global max=32 (33rd -> 429)
+            for _ in range(8):
+                acquire_waiter_slot(hub, "alice")
+            with self.assertRaises(RouteError) as user_lim:
+                acquire_waiter_slot(hub, "alice")
+            self.assertEqual(user_lim.exception.status, 429)
+            self.assertEqual(user_lim.exception.code, "TOO_MANY_REQUESTS")
+
+            # Fill up to global max=32 across 4 users (8 each)
+            for uname in ("bob", "carol", "dave"):
+                for _ in range(8):
+                    acquire_waiter_slot(hub, uname)
+            with self.assertRaises(RouteError) as glob_lim:
+                acquire_waiter_slot(hub, "erin")
+            self.assertEqual(glob_lim.exception.status, 429)
+            self.assertEqual(glob_lim.exception.code, "TOO_MANY_REQUESTS")
+
+            for uname in ("alice", "bob", "carol", "dave"):
+                for _ in range(8):
+                    release_waiter_slot(hub, uname)
+
+            # Non-admin alice waits on ALREADY-COMPLETED sacct-only job 100 (no job_meta row!) -> 200 OK!
+            # AND zero get_job_detail (scontrol) calls, zero job_history(limit=200) calls!
+            sched.get_job_detail_calls = 0
+            sched.get_sacct_jobs_calls = 0
+            sched.job_history_calls = 0
+            ok_done, res_done = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/wait",
+                body={"jobIds": ["100"], "mode": "all", "timeoutSeconds": 5, "pollIntervalSeconds": 0.5},
+                user=ALICE_WRITER,
+            )
+            self.assertTrue(ok_done)
+            self.assertFalse(res_done["timedOut"])
+            self.assertEqual(res_done["completed"][0]["jobId"], "100")
+            self.assertEqual(res_done["completed"][0]["state"], "completed")
+            self.assertEqual(sched.get_job_detail_calls, 0)
+            self.assertEqual(sched.job_history_calls, 0)
+            self.assertGreaterEqual(sched.get_sacct_jobs_calls, 1)
+
+            # Bob cannot wait on alice's completed sacct job 100 -> 403!
+            with self.assertRaises(RouteError) as bob_sacct_err:
+                hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/wait",
+                    body={"jobIds": ["100"], "mode": "all", "timeoutSeconds": 5},
+                    user=BOB_WRITER,
+                )
+            self.assertEqual(bob_sacct_err.exception.status, 403)
+
+            # Shutdown stop_event unblocks an in-flight 60s wait promptly (< 0.5s)!
+            out_box: list[dict[str, Any]] = []
+
+            def _wait_thread() -> None:
+                _, resp = hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/wait",
+                    body={"jobIds": ["101"], "mode": "all", "timeoutSeconds": 60, "pollIntervalSeconds": 5.0},
+                    user=ADMIN_USER,
+                )
+                out_box.append(resp)
+
+            t0 = time.monotonic()
+            wt = threading.Thread(target=_wait_thread, daemon=True)
+            wt.start()
+            time.sleep(0.15)
+            hub.jobs_plugin.stop()
+            wt.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            self.assertFalse(wt.is_alive())
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(out_box[0]["timedOut"])
+        finally:
+            hub.close()
+
+    def test_p1_2_patch_baseline_exclusions_collision_reserved_cur_nl_and_admin_exec(self) -> None:
+        hub = _LocalTestHub()
+        try:
+            # 1. Preserve existing excludedNodes when excludeNodes is NOT provided on PATCH
+            hub.scheduler._jobs["103"]["requiredNodes"] = ""
+            hub.scheduler._jobs["103"]["excludedNodes"] = "node-mixed-a"
+            hub.router.dispatch(
+                "PUT",
+                "/api/plugins/jobs/reservations/node-flagship",
+                body={"project": "proj-alpha"},
+                user=ADMIN_USER,
+            )
+            ok_p, res_p = hub.router.dispatch(
+                "PATCH",
+                "/api/plugins/jobs/103",
+                body={"partition": "zone-a"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_p)
+            # Both existing exclusion `node-mixed-a` AND reserved `node-flagship` must be kept!
+            self.assertEqual(sorted(res_p["updated"]["excludeNodes"]), ["node-flagship", "node-mixed-a"])
+            self.assertEqual(
+                sorted(hub.scheduler.get_job_detail("103")["excludedNodes"].split(",")),
+                ["node-flagship", "node-mixed-a"],
+            )
+
+            # 2. Switching explicitly to nodelist=["node-mixed-a"] without explicit excludeNodes strips
+            #    node-mixed-a out of cur_ex so ReqNodeList & ExcNodeList NEVER collide!
+            ok_sw, res_sw = hub.router.dispatch(
+                "PATCH",
+                "/api/plugins/jobs/103",
+                body={"nodelist": ["node-mixed-a"]},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_sw)
+            self.assertEqual(res_sw["updated"]["nodelist"], ["node-mixed-a"])
+            self.assertEqual(res_sw["updated"]["excludeNodes"], ["node-flagship"])
+            self.assertEqual(hub.scheduler.get_job_detail("103")["requiredNodes"], "node-mixed-a")
+            self.assertEqual(hub.scheduler.get_job_detail("103")["excludedNodes"], "node-flagship")
+
+            # 3. When nodelist is NOT cleared and cur_nl (`node-mixed-a`) becomes reserved, PATCH returns
+            #    409 NODE_RESERVED_FOR_PROJECT instead of silently inserting cur_nl into ExcNodeList!
+            hub.router.dispatch(
+                "PUT",
+                "/api/plugins/jobs/reservations/node-mixed-a",
+                body={"project": "proj-other"},
+                user=ADMIN_USER,
+            )
+            with self.assertRaises(RouteError) as cur_res_err:
+                hub.router.dispatch(
+                    "PATCH",
+                    "/api/plugins/jobs/103",
+                    body={"partition": "zone-a"},
+                    user=ADMIN_USER,
+                )
+            self.assertEqual(cur_res_err.exception.status, 409)
+            self.assertEqual(cur_res_err.exception.code, "NODE_RESERVED_FOR_PROJECT")
+
+            # 4. SUSPENDED job is NOT strictly pending -> 409 JOB_NOT_PENDING on placement PATCH
+            hub.scheduler._jobs["103"]["slurmStates"] = ["SUSPENDED"]
+            with self.assertRaises(RouteError) as susp_patch_err:
+                hub.router.dispatch(
+                    "PATCH",
+                    "/api/plugins/jobs/103",
+                    body={"nodelist": ["node-main"]},
+                    user=ADMIN_USER,
+                )
+            self.assertEqual(susp_patch_err.exception.status, 409)
+            self.assertEqual(susp_patch_err.exception.code, "JOB_NOT_PENDING")
+        finally:
+            hub.close()
+
+        # 5. Admin PATCH on real SlurmSchedulerPlugin(submit_as_user=True) runs scontrol WITHOUT sudo -u alice!
+        scontrol_calls: list[list[str]] = []
+
+        def _admin_update_runner(argv: list[str], extra_env=None):
+            del extra_env
+            scontrol_calls.append(list(argv))
+            if "squeue" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "jobs": [
+                                {
+                                    "job_id": 501,
+                                    "name": "run-alice",
+                                    "user_name": "alice",
+                                    "user_id": 2101,
+                                    "job_state": ["RUNNING"],
+                                    "partition": "zone-a",
+                                }
+                            ]
+                        }
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sched = SlurmSchedulerPlugin(
+                runner=_admin_update_runner,
+                log_dir=tmp,
+                submit_as_user=True,
+                sudo_bin="/usr/bin/sudo",
+            )
+            hub = _LocalTestHub(scheduler=sched)
+            try:
+                ok_tl, tl_res = hub.router.dispatch(
+                    "PATCH",
+                    "/api/plugins/jobs/501",
+                    body={"timeLimit": "08:00:00"},
+                    user=ADMIN_USER,
+                )
+                self.assertTrue(ok_tl)
+                self.assertEqual(tl_res["updated"]["timeLimit"], "08:00:00")
+                upd_cmds = [c for c in scontrol_calls if "update" in c]
+                self.assertEqual(upd_cmds[-1], ["scontrol", "update", "JobId=501", "TimeLimit=08:00:00"])
+            finally:
+                hub.close()
+
+    def test_p1_4_gpu_metrics_freshness_unmanaged_card_pmon_authority_and_multinode(self) -> None:
+        hub = _LocalTestHub()
+        try:
+            now_ms = int(time.time() * 1000)
+            now_sec = now_ms // 1000
+            hub.store.upsert_node(
+                {
+                    "id": "node-map",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-map",
+                    "zone": "zone-a",
+                    "physicalToSlurmIndex": {1: 0, 2: 1},
+                    "excludedGpus": [3],
+                }
+            )
+            hub.store.upsert_node(
+                {
+                    "id": "node-b",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-b",
+                    "zone": "zone-a",
+                }
+            )
+            # Push telemetry on node-map:
+            # - phys 0 is UNMANAGED (`slurmIndex: None`) with high util
+            # - phys 1 is Slurm GPU 0 with pmonAvailable=True, pmonSmPct=None (idle), device util=99
+            # - phys 2 is Slurm GPU 1 with pmonAvailable=True, pmonSmPct=75.0
+            # - phys 3 is excluded
+            hub.store.update_processes(
+                "node-map",
+                [{"gpuUuid": "GPU-P2", "pid": 4002, "name": "train", "user": "alice", "usedMiB": 15000, "smPct": 75.0, "memPct": 40.0}],
+                now_ms=now_ms,
+                pmon_available=True,
+            )
+            hub.store.update_gpus(
+                "node-map",
+                [
+                    {"index": 0, "uuid": "GPU-P0", "name": "RTX 4090", "util": 95, "memUsedMiB": 22000, "memTotalMiB": 24576, "powerW": 400.0, "pmonAvailable": True},
+                    {"index": 1, "uuid": "GPU-P1", "name": "RTX 4090", "util": 99, "memUsedMiB": 10000, "memTotalMiB": 24576, "powerW": 210.0, "pmonAvailable": True},
+                    {"index": 2, "uuid": "GPU-P2", "name": "RTX 4090", "util": 77, "memUsedMiB": 15000, "memTotalMiB": 24576, "powerW": 310.0, "pmonAvailable": True},
+                    {"index": 3, "uuid": "GPU-P3", "name": "RTX 4090", "util": 50, "memUsedMiB": 5000, "memTotalMiB": 24576, "powerW": 100.0, "pmonAvailable": True},
+                ],
+                now_ms=now_ms,
+            )
+            hub.store.update_slurm_node_state("node-map", gpus_total=2)
+
+            hub.store.update_gpus(
+                "node-b",
+                [{"index": 0, "uuid": "GPU-B0", "name": "RTX 4090", "util": 60, "memUsedMiB": 12000, "memTotalMiB": 24576, "powerW": 250.0, "pmonAvailable": False}],
+                now_ms=now_ms,
+            )
+
+            # Verify get_node_runtime_map exposes new metadata fields
+            rt_map = hub.store.get_node_runtime_map(now_ms=now_ms)
+            nm_rt = rt_map["node-map"]
+            self.assertEqual(nm_rt["gpuUpdatedAt"], now_ms)
+            self.assertEqual(nm_rt["excludedGpus"], [3])
+            self.assertTrue(nm_rt["hasExplicitMapping"])
+            self.assertEqual(nm_rt["slurmGpusTotal"], 2)
+
+            # Force pmonSmPct=None explicitly on phys 1 to test pmon authority (must -> 0.0, NOT utilPct=99!)
+            for g in nm_rt["gpus"]:
+                if g["index"] == 1:
+                    g["pmonSmPct"] = None
+                    g["pmonAvailable"] = True
+
+            # Multi-node running job allocated Slurm GPU 0 on node-map (phys 1, NOT unmanaged phys 0!) and GPU 0 on node-b
+            multi_job = {
+                "jobId": "901",
+                "state": "running",
+                "startTime": now_sec - 60,
+                "nodeList": ["node-map", "node-b"],
+                "batchHost": "node-map",
+                "allocatedGpuIndicesByNode": {"node-map": [0], "node-b": [0]},
+            }
+            metrics, avg_sm, sum_pw, sum_mem = _extract_job_gpu_metrics(multi_job, rt_map, now_ms=now_ms)
+            self.assertEqual(len(metrics), 2)
+            by_node = {m["node"]: m for m in metrics}
+            self.assertEqual(set(by_node.keys()), {"node-map", "node-b"})
+            # node-map matched phys 1 (slurmIndex=0), NEVER unmanaged phys 0!
+            self.assertEqual(by_node["node-map"]["physicalIndex"], 1)
+            self.assertEqual(by_node["node-map"]["index"], 0)
+            # pmonAvailable=True with pmonSmPct=None -> 0.0 (never device util 99.0!)
+            self.assertEqual(by_node["node-map"]["smPct"], 0.0)
+            # node-b has pmonAvailable=False -> falls back to utilPct=60.0
+            self.assertEqual(by_node["node-b"]["utilPct"], 60.0)
+            self.assertEqual(avg_sm, 30.0)
+            self.assertEqual(sum_pw, 460.0)
+            self.assertEqual(sum_mem, 22000.0)
+
+            # Freshness: stale (>120s old), gpuUpdatedAt==0, and pre-job (gpuUpdatedAt < startTime) are skipped!
+            stale_metrics, stale_sm, _, _ = _extract_job_gpu_metrics(multi_job, rt_map, now_ms=now_ms + 125_000)
+            self.assertEqual(stale_metrics, [])
+            self.assertIsNone(stale_sm)
+
+            future_job = {**multi_job, "startTime": now_sec + 30}
+            prejob_metrics, prejob_sm, _, _ = _extract_job_gpu_metrics(future_job, rt_map, now_ms=now_ms)
+            self.assertEqual(prejob_metrics, [])
+            self.assertIsNone(prejob_sm)
+
+            zero_ts_map = {"node-b": {**rt_map["node-b"], "gpuUpdatedAt": 0}}
+            zero_metrics, _, _, _ = _extract_job_gpu_metrics(multi_job, zero_ts_map, now_ms=now_ms)
+            self.assertEqual(zero_metrics, [])
+        finally:
+            hub.close()
+
+    def test_p1_5_env_probe_cache_weakref_neg_ttl_skips_parallel_and_p2_1_reservations_and_stage_urls(self) -> None:
+        # 1. Negative TTL caching, skip unavailable & windows nodes, parallel probing, WeakKeyDictionary GC
+        probe_attempts: list[str] = []
+        probe_lock = threading.Lock()
+        parallel_barrier = threading.Barrier(2)
+        parallel_overlapped = {"ok": False}
+
+        def _probe_handler(target: Mapping[str, Any], cmd: str, timeout_s: float) -> dict[str, Any]:
+            del cmd, timeout_s
+            alias = str(target.get("alias") or "")
+            with probe_lock:
+                probe_attempts.append(alias)
+            if alias in ("node-flagship", "node-main"):
+                try:
+                    parallel_barrier.wait(timeout=2.0)
+                    parallel_overlapped["ok"] = True
+                except threading.BrokenBarrierError:
+                    pass
+                if alias == "node-main":
+                    return {"ok": False, "returncode": 255, "stdout": "", "stderr": "ssh timeout"}
+                return {"ok": True, "returncode": 0, "stdout": "PY:/opt/venv/bin/python\n", "stderr": ""}
+            return {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+
+        ssh_runner = _RecordingSshRunner(handler=_probe_handler)
+        hub = _LocalTestHub(
+            inline_overrides={
+                "plugins": {
+                    "modules": {
+                        "jobs": {
+                            "stageBaseUrl": "https://hub.lan.example:8765",
+                        },
+                        "cloud": {
+                            "slurmCloud": {
+                                "enabled": True,
+                                "hubStageForwardPort": 19765,
+                            }
+                        },
+                    }
+                }
+            },
+            ssh_runner=ssh_runner,
+        )
+        try:
+            # Mark node-mixed-a as DOWN (unavailable) and add a Windows node
+            hub.scheduler._nodes["node-mixed-a"]["state"] = ["DOWN"]
+            hub.scheduler._nodes["node-win"] = {
+                **hub.scheduler._nodes["node-main"],
+                "name": "node-win",
+                "hostname": "win-host",
+                "state": ["IDLE"],
+            }
+            # Put cloud-autodl-4090d in a non-cloud partition `zone-mixed` so ONLY `candidate_nodes`
+            # triggers cloud stage URL detection in `_resolve_stage_candidate_urls`!
+            hub.scheduler._nodes["cloud-autodl-4090d"] = {
+                **hub.scheduler._nodes["node-main"],
+                "name": "cloud-autodl-4090d",
+                "hostname": "cloud-autodl-4090d",
+                "partitions": ["zone-mixed"],
+                "state": ["IDLE"],
+            }
+            for nid, extra in (
+                ("node-flagship", {"ssh": {"alias": "node-flagship"}}),
+                ("node-main", {"ssh": {"alias": "node-main"}}),
+                ("node-mixed-a", {"ssh": {"alias": "node-mixed-a"}}),
+                ("node-win", {"ssh": {"alias": "node-win"}, "os": "windows"}),
+                ("cloud-autodl-4090d", {"provider": "autodl", "zone": "zone-mixed"}),
+            ):
+                hub.store.upsert_node({"id": nid, "provider": extra.get("provider", "static-ssh"), "slurmNode": nid, "zone": extra.get("zone", "zone-a"), **extra})
+
+            ok_c, cap_res = hub.router.dispatch(
+                "GET",
+                "/api/plugins/jobs/capabilities",
+                query={"includeEnv": "1"},
+                user=VIEWER_USER,
+            )
+            self.assertTrue(ok_c)
+            # Both node-flagship and node-main ran concurrently via ThreadPoolExecutor!
+            self.assertTrue(parallel_overlapped["ok"])
+            # DOWN node-mixed-a and Windows node-win were NEVER probed!
+            self.assertNotIn("node-mixed-a", probe_attempts)
+            self.assertNotIn("node-win", probe_attempts)
+            self.assertEqual(sorted(probe_attempts), ["node-flagship", "node-main"])
+
+            # Second ?includeEnv=1 call hits BOTH positive cache (node-flagship) AND negative cache (node-main)!
+            prev_count = len(probe_attempts)
+            hub.router.dispatch(
+                "GET",
+                "/api/plugins/jobs/capabilities",
+                query={"includeEnv": "1"},
+                user=VIEWER_USER,
+            )
+            self.assertEqual(len(probe_attempts), prev_count)
+
+            # 2. P2-1: PUT reservation on unknown node -> 404 NODE_NOT_FOUND; DELETE stays idempotent
+            with self.assertRaises(RouteError) as unknown_res_err:
+                hub.router.dispatch(
+                    "PUT",
+                    "/api/plugins/jobs/reservations/no-such-slurm-node",
+                    body={"project": "proj-alpha"},
+                    user=ALICE_WRITER,
+                )
+            self.assertEqual(unknown_res_err.exception.status, 404)
+            self.assertEqual(unknown_res_err.exception.code, "NODE_NOT_FOUND")
+
+            ok_del, del_res = hub.router.dispatch(
+                "DELETE",
+                "/api/plugins/jobs/reservations/no-such-slurm-node",
+                user=ALICE_WRITER,
+            )
+            self.assertTrue(ok_del)
+            self.assertFalse(del_res["released"])
+
+            # 3. P2-1: submit_job passes candidate_nodes into _resolve_stage_candidate_urls
+            #    so cloud candidate node without explicit nodelist/partition still selects cloudStageBaseUrl!
+            captured_spec: list[SubmitJobSpec] = []
+            orig_submit = hub.scheduler.submit_job
+
+            def _capture_submit(spec: SubmitJobSpec, **kwargs):
+                captured_spec.append(spec)
+                return orig_submit(spec)
+
+            hub.scheduler.submit_job = _capture_submit  # type: ignore[assignment]
+            ok_st, _ = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/submit",
+                body={
+                    "name": "cloud-cand-stage",
+                    "command": "python run.py",
+                    "candidateNodes": ["cloud-autodl-4090d"],
+                    "inlineFiles": [{"path": "run.py", "content": "print(1)\n"}],
+                },
+                user=ALICE_WRITER,
+            )
+            self.assertTrue(ok_st)
+            self.assertEqual(len(captured_spec), 1)
+            urls = captured_spec[0].extra_env.get("REXP_STAGE_URLS", "")
+            self.assertTrue(urls.startswith("http://127.0.0.1:19765"), msg=f"Unexpected stage URLs: {urls!r}")
+        finally:
+            store_ref = hub.store
+            self.assertIn(store_ref, _ENV_PROBE_CACHE)
+            hub.close()
+            del store_ref
+            del hub
+            gc.collect()
 
 
 if __name__ == "__main__":

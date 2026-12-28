@@ -200,6 +200,52 @@ def map_slurm_state(slurm_states: str | Sequence[str] | None) -> str:
     return best if best is not None else "orphaned"
 
 
+STRICT_PENDING_SLURM_STATES: frozenset[str] = frozenset(
+    {
+        "PENDING",
+        "REQUEUED",
+        "RESV_DEL_HOLD",
+        "REQUEUE_FED",
+        "REQUEUE_HOLD",
+    }
+)
+
+
+def is_strictly_pending_slurm_job(job: Mapping[str, Any]) -> bool:
+    """Return True iff `job` is strictly pending in Slurm and has not started running.
+
+    Rejects `SUSPENDED`, `CONFIGURING`, `RUNNING`, `STAGE_OUT`, `SIGNALING`, `RESIZING`,
+    `COMPLETING`, `FAILED`, `COMPLETED`, `CANCELLED`, and any job with a positive `startTime`.
+    """
+    if not isinstance(job, Mapping):
+        return False
+    raw_start = job.get("startTime")
+    if raw_start is not None and not isinstance(raw_start, bool):
+        try:
+            start_num = float(raw_start)
+            if math.isfinite(start_num) and start_num > 0:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    raw_states = job.get("slurmStates")
+    parsed_states: list[str] = []
+    if isinstance(raw_states, str):
+        raw_text = raw_states.strip()
+        if raw_text:
+            parsed_states.append(raw_text.upper().split()[0].rstrip("+*~#$@^!"))
+    elif isinstance(raw_states, (list, tuple, set, frozenset)):
+        for raw in raw_states:
+            raw_text = str(raw or "").strip()
+            if not raw_text:
+                continue
+            parsed_states.append(raw_text.upper().split()[0].rstrip("+*~#$@^!"))
+
+    if parsed_states:
+        return all(st in STRICT_PENDING_SLURM_STATES for st in parsed_states)
+    return str(job.get("state") or "").strip().lower() == "queued"
+
+
 # ---------------------------------------------------------------------------
 # Strict security validators for Slurm & scheduler arguments (anti-injection)
 # ---------------------------------------------------------------------------

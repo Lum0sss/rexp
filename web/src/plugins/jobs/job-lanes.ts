@@ -72,9 +72,12 @@ export function queueCounts(active: SlurmJob[]): QueueCounts {
   return { running, queued, gpusInUse };
 }
 
-/** A job started as a `gpu-dev` interactive allocation. */
+/**
+ * A job started as a `gpu-dev` interactive allocation. The hub's `format_rexp_comment` writes
+ * `rexp:interactive`, or `rexp:interactive:proj=<project>` for a project-tagged job.
+ */
 export function isInteractiveJob(j: Pick<SlurmJob, "interactive" | "comment">): boolean {
-  return Boolean(j.interactive) || String(j.comment ?? "").trim().toLowerCase() === "rexp:interactive";
+  return Boolean(j.interactive) || /^rexp:interactive(?::|$)/i.test(String(j.comment ?? "").trim());
 }
 
 /** `srun` line that opens a shell inside an existing allocation (works before SSH is reachable). */

@@ -71,16 +71,25 @@ from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_
 from rexp.hub.plugins.modules.ai_mcp import (
     JSONRPC_PARSE_ERROR,
     MCP_SERVER_NAME,
+    MCP_TOOL_SPECS,
     _reject_non_finite_float,
+    _tool_result,
     execute_mcp_tool,
     get_mcp_tool_annotations_dict,
     get_mcp_tool_description,
+    get_mcp_tool_input_schema,
+    validate_mcp_tool_arguments,
 )
 from rexp.hub.plugins.modules.jobs import (
     STAGE_DOWNLOAD_TOKEN_RE,
+    acquire_waiter_slot,
     check_stage_head,
+    finalize_wait_result,
     get_stage_store,
     handle_stage_download,
+    poll_jobs_wait_once,
+    release_waiter_slot,
+    validate_wait_request,
 )
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
@@ -112,6 +121,102 @@ def _to_call_tool_result(raw_result: Mapping[str, Any]) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
         isError=bool(raw_result.get("isError")),
+    )
+
+
+async def _async_wait_jobs(
+    hub_kernel: HubKernel,
+    auth_user: Any,
+    body: Mapping[str, Any],
+    *,
+    is_disconnected: Any = None,
+) -> dict[str, Any]:
+    """Native async wait for `/api/plugins/jobs/wait` & FastMCP `slurm_wait_jobs` without blocking worker threads."""
+    if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+        raise RouteError(404, "Not found: POST /api/plugins/jobs/wait", code="NOT_FOUND")
+    jobs_ctx = PluginContext(hub_kernel.plugin_host, "modules", "jobs")
+    req_obj: dict[str, Any] = {
+        "user": auth_user,
+        "body": dict(body) if isinstance(body, Mapping) else {},
+    }
+    acquired_caller: list[str | None] = [None]
+
+    def _validate_and_acquire() -> tuple[Any, dict[str, Any]]:
+        sched = jobs_ctx.get_scheduler()
+        if sched is None:
+            raise RouteError(503, "No scheduler plugin is enabled", code="SCHEDULER_UNAVAILABLE")
+        validated = validate_wait_request(jobs_ctx, sched, req_obj)
+        caller_id = str(validated["caller_id"])
+        acquire_waiter_slot(jobs_ctx, caller_id)
+        acquired_caller[0] = caller_id
+        return sched, validated
+
+    try:
+        sched, validated = await anyio.to_thread.run_sync(_validate_and_acquire)
+        job_ids = validated["job_ids"]
+        timeout_s = float(validated["timeout_s"])
+        poll_s = float(validated["poll_s"])
+        mode = str(validated["mode"])
+        completed_map: dict[str, dict[str, Any]] = dict(validated.get("completed_map") or {})
+        stop_event = validated["stop_event"]
+
+        start_mono = time.monotonic()
+        deadline = start_mono + timeout_s
+        timed_out = False
+        active_map: dict[str, dict[str, Any]] = dict(validated.get("active_map") or {})
+
+        while True:
+            done, active_map = await anyio.to_thread.run_sync(
+                lambda: poll_jobs_wait_once(
+                    jobs_ctx,
+                    sched,
+                    job_ids=job_ids,
+                    mode=mode,
+                    completed_map=completed_map,
+                )
+            )
+            if done:
+                timed_out = False
+                break
+            if stop_event.is_set():
+                timed_out = True
+                break
+            if is_disconnected is not None and await is_disconnected():
+                timed_out = True
+                break
+            rem_s = deadline - time.monotonic()
+            if rem_s <= 0.0:
+                timed_out = True
+                break
+            sleep_target = min(poll_s, rem_s)
+            slept = 0.0
+            while slept < sleep_target:
+                step = min(0.5, sleep_target - slept)
+                await asyncio.sleep(step)
+                slept += step
+                if stop_event.is_set():
+                    timed_out = True
+                    break
+                if is_disconnected is not None and await is_disconnected():
+                    timed_out = True
+                    break
+            if timed_out:
+                break
+    finally:
+        if acquired_caller[0] is not None:
+            release_waiter_slot(jobs_ctx, acquired_caller[0])
+
+    return await anyio.to_thread.run_sync(
+        lambda: finalize_wait_result(
+            jobs_ctx,
+            sched,
+            job_ids=job_ids,
+            mode=mode,
+            started_monotonic=start_mono,
+            timed_out=timed_out,
+            active_map=active_map,
+            completed_map=completed_map,
+        )
     )
 
 
@@ -214,15 +319,60 @@ def build_kernel_fastmcp(
         poll_interval_seconds: Optional[float] = 2.0,
         mode: str = "any",
     ) -> CallToolResult:
-        return await _invoke(
-            "slurm_wait_jobs",
-            {
-                "job_ids": job_ids,
-                "timeout_seconds": timeout_seconds,
-                "poll_interval_seconds": poll_interval_seconds,
-                "mode": mode,
-            },
-        )
+        user = auth_context_var.get()
+        raw_args: dict[str, Any] = {
+            "job_ids": job_ids,
+            "timeout_seconds": timeout_seconds,
+            "poll_interval_seconds": poll_interval_seconds,
+            "mode": mode,
+        }
+        clean_args = {k: v for k, v in raw_args.items() if v is not None}
+        validation_err = validate_mcp_tool_arguments("slurm_wait_jobs", clean_args)
+        if validation_err is not None:
+            return _to_call_tool_result(
+                _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": validation_err}, is_error=True)
+            )
+        if user is None:
+            return _to_call_tool_result(
+                _tool_result({"ok": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, is_error=True)
+            )
+        wait_body: dict[str, Any] = {"jobIds": [str(jid) for jid in job_ids]}
+        if timeout_seconds is not None:
+            wait_body["timeoutSeconds"] = float(timeout_seconds)
+        if poll_interval_seconds is not None:
+            wait_body["pollIntervalSeconds"] = float(poll_interval_seconds)
+        if mode is not None:
+            wait_body["mode"] = str(mode).strip().lower()
+        try:
+            data = await _async_wait_jobs(hub_kernel, user, wait_body)
+            return _to_call_tool_result(_tool_result(data, is_error=False))
+        except RouteError as exc:
+            if exc.status == 404 and exc.code == "NOT_FOUND":
+                return _to_call_tool_result(
+                    _tool_result(
+                        {
+                            "ok": False,
+                            "code": "MODULE_UNAVAILABLE",
+                            "error": "Internal module route unavailable: POST /api/plugins/jobs/wait",
+                            "status": 503,
+                        },
+                        is_error=True,
+                    )
+                )
+            return _to_call_tool_result(
+                _tool_result(
+                    {"ok": False, "code": exc.code, "error": exc.message, "status": exc.status},
+                    is_error=True,
+                )
+            )
+        except (ValueError, KeyError) as exc:
+            return _to_call_tool_result(
+                _tool_result({"ok": False, "code": "INVALID_ARGUMENT", "error": str(exc)}, is_error=True)
+            )
+        except Exception as exc:
+            return _to_call_tool_result(
+                _tool_result({"ok": False, "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
+            )
 
     @fastmcp.tool(
         name="cloud_instances",
@@ -256,7 +406,7 @@ def build_kernel_fastmcp(
     async def zone_storage_info(
         zone: Optional[str] = None,
         refresh: StrictBool = False,
-        subpath: Optional[str] = None,
+        subpath: Optional[str] = "",
     ) -> CallToolResult:
         return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh, "subpath": subpath})
 
@@ -501,12 +651,12 @@ def build_kernel_fastmcp(
         queue: str,
         cmd: str,
         workDir: str,
-        jobName: Optional[str] = None,
+        jobName: Optional[str] = "rexp-hpc-job",
         jobManagerId: Optional[str] = None,
         nnodes: int = 1,
         ppn: Optional[int] = None,
         dcu: int = 1,
-        wallTime: Optional[str] = None,
+        wallTime: Optional[str] = "02:00:00",
         acceleratorType: Optional[str] = None,
         allowLowPpn: StrictBool = False,
     ) -> CallToolResult:
@@ -686,6 +836,12 @@ def build_kernel_fastmcp(
                 "confirm": confirm,
             },
         )
+
+    for spec in MCP_TOOL_SPECS:
+        t_name = spec["name"]
+        tool_obj = fastmcp._tool_manager.get_tool(t_name)
+        if tool_obj is not None:
+            tool_obj.parameters = get_mcp_tool_input_schema(t_name)
 
     return fastmcp
 
@@ -1632,6 +1788,19 @@ def create_hub_asgi_app(
                     return _json_resp(200, payload if isinstance(payload, dict) else {"data": payload})
 
                 body = await _read_json_obj()
+                if method == "POST" and norm_path == "/api/plugins/jobs/wait":
+                    if not hub_kernel.plugin_host.is_module_enabled("jobs"):
+                        return _json_resp(
+                            404,
+                            err_envelope("NOT_FOUND", f"Not found: POST {norm_path}", status=404),
+                        )
+                    wait_payload = await _async_wait_jobs(
+                        hub_kernel,
+                        auth_ctx,
+                        body,
+                        is_disconnected=request.is_disconnected,
+                    )
+                    return _json_resp(200, wait_payload)
                 dispatch_method = "GET" if method == "HEAD" else method
                 handled, payload = await anyio.to_thread.run_sync(
                     lambda: hub_kernel.router.dispatch(

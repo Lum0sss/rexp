@@ -768,6 +768,38 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     stdio_props = set((stdio_obj.inputSchema.get("properties") or {}).keys())
                     self.assertEqual(http_props, asgi_props, f"HTTP vs ASGI properties mismatch for {tname}")
                     self.assertEqual(http_props, stdio_props, f"HTTP vs Stdio properties mismatch for {tname}")
+                    self.assertEqual(
+                        asgi_obj.inputSchema,
+                        http_obj["inputSchema"],
+                        f"HTTP vs ASGI full inputSchema drift for {tname}",
+                    )
+                    self.assertEqual(
+                        stdio_obj.inputSchema,
+                        http_obj["inputSchema"],
+                        f"HTTP vs Stdio full inputSchema drift for {tname}",
+                    )
+
+                # Verify slurm_capabilities include_env description reflects real envProfile fields
+                caps_inc_desc = http_by_name["slurm_capabilities"]["inputSchema"]["properties"]["include_env"]["description"]
+                for env_field in ("recommendedPython", "pythonCandidates", "venvs", "modelDirs", "models", "notes", "source"):
+                    self.assertIn(env_field, caps_inc_desc)
+                self.assertNotIn("container runtime", caps_inc_desc)
+
+                # Verify Stdio MCP validates schema constraints locally before calling Hub
+                for bad_tool, bad_args in (
+                    ("slurm_reserve_node", {"node": "node-flagship", "project": ""}),
+                    ("slurm_reserve_node", {"node": "node-flagship"}),
+                    ("slurm_reserve_node", {"node": "node-flagship", "project": "p1", "release": True}),
+                    ("slurm_reserve_node", {"node": "node-flagship", "note": "n1", "release": True}),
+                    ("slurm_wait_jobs", {"job_ids": ["101"], "timeout_seconds": 999.0}),
+                    ("slurm_wait_jobs", {"job_ids": ["101"], "poll_interval_seconds": 0.1}),
+                    ("slurm_wait_jobs", {"job_ids": ["101"], "mode": "invalid"}),
+                    ("slurm_wait_jobs", {"job_ids": []}),
+                    ("slurm_history", {"limit": 0}),
+                    ("slurm_job_logs", {"job_id": "101", "stream": "both"}),
+                ):
+                    with self.assertRaises(ToolError, msg=f"Stdio {bad_tool}({bad_args}) should fail validation"):
+                        asyncio.run(stdio_unified.call_tool(bad_tool, bad_args))
 
                 # Verify Milestone 4 parameter extensions across all 3 transports
                 for props_src in (
@@ -974,6 +1006,66 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 rsv_list = cli.slurm_list_reservations()
                 self.assertTrue(
                     any(r.get("node") == "node-flagship" and r.get("project") == "proj-m4-mcp" for r in (rsv_list.get("reservations") or []))
+                )
+
+                # Safe slurm_reserve_node semantics across HTTP /mcp, ASGI FastMCP, and Stdio MCP:
+                # missing/blank project (with release=False) and release=True with project/note MUST be rejected
+                # and MUST NEVER silently delete the active reservation!
+                for bad_rsv_args in (
+                    {"node": "node-flagship"},
+                    {"node": "node-flagship", "release": False},
+                    {"node": "node-flagship", "project": "proj-m4-mcp", "release": True},
+                    {"node": "node-flagship", "note": "contradictory", "release": True},
+                ):
+                    st_br, _, doc_br = _http_json(
+                        port,
+                        "POST",
+                        "/mcp",
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 210,
+                            "method": "tools/call",
+                            "params": {"name": "slurm_reserve_node", "arguments": bad_rsv_args},
+                        },
+                    )
+                    self.assertEqual(st_br, 200, doc_br)
+                    self.assertTrue(doc_br["result"]["isError"], f"HTTP slurm_reserve_node({bad_rsv_args}) must fail")
+                    self.assertIn("INVALID_PARAMS", doc_br["result"]["content"][0]["text"])
+                    with self.assertRaises(ToolError):
+                        asyncio.run(stdio_unified.call_tool("slurm_reserve_node", bad_rsv_args))
+
+                # Empty/whitespace project rejected via JSON-RPC -32602 on HTTP /mcp and ToolError on Stdio
+                for empty_proj in ("", "   "):
+                    st_ep, _, doc_ep = _http_json(
+                        port,
+                        "POST",
+                        "/mcp",
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 211,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "slurm_reserve_node",
+                                "arguments": {"node": "node-flagship", "project": empty_proj},
+                            },
+                        },
+                    )
+                    self.assertEqual(st_ep, 200, doc_ep)
+                    self.assertIn("error", doc_ep, f"Expected JSON-RPC -32602 for project={empty_proj!r}")
+                    self.assertEqual(doc_ep["error"]["code"], -32602)
+                    with self.assertRaises(ToolError):
+                        asyncio.run(
+                            stdio_unified.call_tool(
+                                "slurm_reserve_node",
+                                {"node": "node-flagship", "project": empty_proj},
+                            )
+                        )
+
+                # Confirm existing reservation survived all rejected calls untouched
+                rsv_still = cli.slurm_list_reservations()
+                self.assertTrue(
+                    any(r.get("node") == "node-flagship" and r.get("project") == "proj-m4-mcp" for r in (rsv_still.get("reservations") or [])),
+                    f"Active reservation must survive rejected calls: {rsv_still!r}",
                 )
 
                 caps_env = _call_stdio("slurm_capabilities", {"include_env": True})
@@ -1209,20 +1301,30 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 self.assertFalse(sub_a["result"]["isError"], sub_a)
                 alice_pend_id = str(json.loads(sub_a["result"]["content"][0]["text"])["jobId"])
 
-                # Bob and Admin CANNOT cancel Alice's PENDING job without confirm=True
-                for other_name, other_h in (("bob", bob_h), ("admin", admin_h)):
-                    st, res_other = _mcp_call(
-                        port,
-                        "slurm_cancel_job",
-                        {"job_id": alice_pend_id, "confirm": False},
-                        headers=other_h,
-                        req_id=11,
-                    )
-                    self.assertEqual(st, 200, res_other)
-                    self.assertTrue(res_other["result"]["isError"], f"{other_name} must require confirm=True for alice's PENDING job")
-                    self.assertIn("CONFIRMATION_REQUIRED", res_other["result"]["content"][0]["text"])
+                # Bob (non-owner researcher) is FORBIDDEN (403); Admin CANNOT cancel Alice's PENDING job without confirm=True (409 CONFIRMATION_REQUIRED)
+                st, res_bob = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": alice_pend_id, "confirm": False},
+                    headers=bob_h,
+                    req_id=11,
+                )
+                self.assertEqual(st, 200, res_bob)
+                self.assertTrue(res_bob["result"]["isError"], "bob must be denied cancelling alice's PENDING job")
+                self.assertIn("FORBIDDEN", res_bob["result"]["content"][0]["text"])
 
-                # Alice CANNOT cancel carol's PENDING job 103 without confirm=True
+                st, res_admin = _mcp_call(
+                    port,
+                    "slurm_cancel_job",
+                    {"job_id": alice_pend_id, "confirm": False},
+                    headers=admin_h,
+                    req_id=11,
+                )
+                self.assertEqual(st, 200, res_admin)
+                self.assertTrue(res_admin["result"]["isError"], "admin must require confirm=True for alice's PENDING job")
+                self.assertIn("CONFIRMATION_REQUIRED", res_admin["result"]["content"][0]["text"])
+
+                # Alice CANNOT cancel carol's PENDING job 103 (403 FORBIDDEN)
                 st, res_carol = _mcp_call(
                     port,
                     "slurm_cancel_job",
@@ -1232,7 +1334,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 )
                 self.assertEqual(st, 200, res_carol)
                 self.assertTrue(res_carol["result"]["isError"])
-                self.assertIn("CONFIRMATION_REQUIRED", res_carol["result"]["content"][0]["text"])
+                self.assertIn("FORBIDDEN", res_carol["result"]["content"][0]["text"])
 
                 # Alice CAN cancel her own PENDING job without confirm=True!
                 st, res_self = _mcp_call(

@@ -1243,8 +1243,8 @@ class JobStageStore:
                 ):
                     merged_exp = max(int(existing["expires_at"]), new_expires)
                     self._conn.execute(
-                        "UPDATE job_stages SET expires_at = ? WHERE stage_id = ?",
-                        (merged_exp, archive_sha),
+                        "UPDATE job_stages SET expires_at = ?, files_json = ? WHERE stage_id = ?",
+                        (merged_exp, files_json, archive_sha),
                     )
                     own_label, own_created = self._upsert_stage_owner_locked(
                         archive_sha, clean_creator, clean_label, now
@@ -1317,8 +1317,8 @@ class JobStageStore:
                         ):
                             merged_exp = max(int(raced["expires_at"]), new_expires)
                             self._conn.execute(
-                                "UPDATE job_stages SET expires_at = ? WHERE stage_id = ?",
-                                (merged_exp, archive_sha),
+                                "UPDATE job_stages SET expires_at = ?, files_json = ? WHERE stage_id = ?",
+                                (merged_exp, files_json, archive_sha),
                             )
                             deduplicated = True
                         else:

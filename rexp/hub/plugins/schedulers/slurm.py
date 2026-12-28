@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 try:
     import pwd
@@ -31,6 +31,7 @@ from rexp.hub.kernel.contracts import (
     build_allowed_log_roots,
     format_rexp_comment,
     is_safe_local_log_path,
+    is_strictly_pending_slurm_job,
     map_slurm_state,
     ok_envelope,
     parse_rexp_comment,
@@ -43,6 +44,10 @@ from rexp.hub.kernel.contracts import (
     validate_slurm_ident,
     validate_time_limit,
 )
+
+
+class JobNotPendingError(RuntimeError):
+    """Raised when an atomic pending-only cancel cannot proceed because the job is not strictly PENDING."""
 
 # Slurm sentinel for unset unsigned 32-bit/64-bit numbers (e.g. sacct time.start = 4294967294)
 SLURM_NO_VAL = 4294967294
@@ -196,29 +201,54 @@ def collect_hub_protected_dirs(
 _CLOUD_USER_NVME_BASE = "/root/autodl-tmp/rexp-users"
 
 
-def is_safe_cloud_user_nvme_dir(path_or_norm: str | None, sudo_user: str | None) -> bool:
-    """Return True iff `path_or_norm` is strictly inside `/root/autodl-tmp/rexp-users/<sudo_user>`."""
+def _normalize_sudo_user_candidates(sudo_user: str | Collection[str] | None) -> list[str]:
+    if sudo_user is None:
+        return []
+    if isinstance(sudo_user, str):
+        clean = sudo_user.strip()
+        return [clean] if clean else []
+    out: list[str] = []
+    for raw_item in sudo_user:
+        if isinstance(raw_item, str):
+            clean = raw_item.strip()
+            if clean and clean not in out:
+                out.append(clean)
+    return out
+
+
+def is_safe_cloud_user_nvme_dir(
+    path_or_norm: str | None,
+    sudo_user: str | Collection[str] | None,
+) -> bool:
+    """Return True iff `path_or_norm` is strictly inside `/root/autodl-tmp/rexp-users/<user>` for a valid user."""
     if not path_or_norm or not sudo_user:
         return False
-    try:
-        clean_user = _validate_sudo_target_user(sudo_user)
-    except ValueError:
+    candidates = _normalize_sudo_user_candidates(sudo_user)
+    if not candidates:
         return False
     norm = _normalize_dir_for_compare(path_or_norm)
     if not norm or not norm.startswith("/"):
         return False
     if ".ssh" in {p.lower() for p in norm.split("/")}:
         return False
-    user_root = f"{_CLOUD_USER_NVME_BASE}/{clean_user}"
-    return norm == user_root or norm.startswith(user_root + "/")
+    for raw_u in candidates:
+        try:
+            clean_user = _validate_sudo_target_user(raw_u)
+        except ValueError:
+            continue
+        user_root = f"{_CLOUD_USER_NVME_BASE}/{clean_user}"
+        if norm == user_root or norm.startswith(user_root + "/"):
+            return True
+    return False
 
 
 def is_safe_default_workdir_log_root(
     workdir: str | None,
     *,
     hub_protected_dirs: Sequence[str | Path] = (),
-    sudo_user: str | None = None,
+    sudo_user: str | Collection[str] | None = None,
     allowed_roots: Sequence[str] = (),
+    check_local_fs: bool = True,
 ) -> bool:
     """Return True iff `workdir` is safe to host auto-generated `rexp-slurm-<jobId>.(out|err)` logs."""
     raw = str(workdir or "").strip()
@@ -233,7 +263,8 @@ def is_safe_default_workdir_log_root(
     if ".ssh" in {p.lower() for p in parts}:
         return False
 
-    allow_cloud_nvme = is_safe_cloud_user_nvme_dir(norm, sudo_user)
+    sudo_users = _normalize_sudo_user_candidates(sudo_user)
+    allow_cloud_nvme = is_safe_cloud_user_nvme_dir(norm, sudo_users)
     low = norm.lower()
     check_posix = low[2:] if (len(low) >= 3 and low[1] == ":" and low[2] == "/") else low
     if check_posix in _UNSAFE_WORKDIR_EXACT:
@@ -244,27 +275,34 @@ def is_safe_default_workdir_log_root(
 
     # Reject local symlinks and resolve existing paths to check target safety
     resolved_norm: str | None = None
-    p = Path(raw)
-    try:
-        if p.is_symlink():
+    if check_local_fs:
+        p = Path(raw)
+        try:
+            if p.is_symlink():
+                return False
+            if p.exists():
+                res_p = p.resolve()
+                resolved_norm = _normalize_dir_for_compare(res_p)
+                if not resolved_norm or resolved_norm == "/":
+                    return False
+                res_low = resolved_norm.lower()
+                res_posix = res_low[2:] if (len(res_low) >= 3 and res_low[1] == ":" and res_low[2] == "/") else res_low
+                if ".ssh" in {pt.lower() for pt in resolved_norm.split("/")}:
+                    return False
+                res_allow_cloud_nvme = is_safe_cloud_user_nvme_dir(resolved_norm, sudo_users)
+                if res_posix in _UNSAFE_WORKDIR_EXACT or (
+                    any(res_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES)
+                    and not res_allow_cloud_nvme
+                ):
+                    return False
+        except PermissionError:
+            if not allow_cloud_nvme:
+                return False
+            # Non-root Hub service user cannot stat under local `/root` (mode 0700); treat as
+            # non-traversable remote cloud container path and continue lexical + protected checks.
+            resolved_norm = None
+        except OSError:
             return False
-        if p.exists():
-            res_p = p.resolve()
-            resolved_norm = _normalize_dir_for_compare(res_p)
-            if not resolved_norm or resolved_norm == "/":
-                return False
-            res_low = resolved_norm.lower()
-            res_posix = res_low[2:] if (len(res_low) >= 3 and res_low[1] == ":" and res_low[2] == "/") else res_low
-            if ".ssh" in {pt.lower() for pt in resolved_norm.split("/")}:
-                return False
-            res_allow_cloud_nvme = is_safe_cloud_user_nvme_dir(resolved_norm, sudo_user)
-            if res_posix in _UNSAFE_WORKDIR_EXACT or (
-                any(res_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES)
-                and not res_allow_cloud_nvme
-            ):
-                return False
-    except OSError:
-        return False
 
     # Determine whether workdir is already inside an admin-configured allowed root
     in_admin_root = False
@@ -291,13 +329,14 @@ def is_safe_default_workdir_log_root(
             except OSError:
                 pass
 
-    if sudo_user and pwd is not None:
-        try:
-            su_entry = pwd.getpwnam(str(sudo_user).strip())
-            if int(su_entry.pw_uid) < 1000:
-                return False
-        except KeyError:
-            pass
+    if sudo_users and pwd is not None:
+        for su in sudo_users:
+            try:
+                su_entry = pwd.getpwnam(su)
+                if int(su_entry.pw_uid) < 1000:
+                    return False
+            except KeyError:
+                pass
         if not in_admin_root:
             cur_os = resolve_local_os_user()
             if cur_os:
@@ -1876,22 +1915,39 @@ class SlurmSchedulerPlugin:
                 continue
         return None
 
+    def get_sacct_jobs(self, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Batch-query specific jobs from a single `sacct -a -X -j <csv> --json` call."""
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in job_ids or ():
+            cid = validate_job_id(raw_id)
+            if cid not in seen:
+                seen.add(cid)
+                clean_ids.append(cid)
+        if not clean_ids:
+            return {}
+        if not self.is_available():
+            return {}
+        if not callable(self._runner) and not shutil.which("sacct"):
+            return {}
+        try:
+            res = self._run(["sacct", "-a", "-X", "-j", ",".join(clean_ids), "--json"])
+            if res.returncode == 0 and (res.stdout or "").strip():
+                jobs = parse_sacct_json(json.loads(res.stdout))
+                out: dict[str, dict[str, Any]] = {}
+                for item in jobs:
+                    jid = str(item.get("jobId") or "").strip()
+                    if jid and jid not in out:
+                        out[jid] = item
+                return out
+        except Exception:
+            pass
+        return {}
+
     def get_sacct_job(self, job_id: str) -> dict[str, Any] | None:
         """Query a specific job from `sacct -a -X -j <id> --json`."""
         clean_id = validate_job_id(job_id)
-        if not self.is_available():
-            return None
-        if not callable(self._runner) and not shutil.which("sacct"):
-            return None
-        try:
-            res = self._run(["sacct", "-a", "-X", "-j", clean_id, "--json"])
-            if res.returncode == 0 and (res.stdout or "").strip():
-                jobs = parse_sacct_json(json.loads(res.stdout))
-                if jobs:
-                    return jobs[0]
-        except Exception:
-            pass
-        return None
+        return self.get_sacct_jobs([clean_id]).get(clean_id)
 
     def read_job_logs(
         self,
@@ -1990,7 +2046,12 @@ class SlurmSchedulerPlugin:
                 return last_seen
             time.sleep(min(self.interactive_poll_interval_s, max(0.01, deadline - time.monotonic())))
 
-    def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
+    def submit_job(
+        self,
+        spec: SubmitJobSpec,
+        *,
+        workdir_log_users: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         env_keys = sorted(spec.extra_env.keys()) if spec.extra_env else []
         sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
         allowed_roots = self.allowed_log_roots()
@@ -2022,10 +2083,16 @@ class SlurmSchedulerPlugin:
             # is typically unwritable by the target user; write auto-generated logs inside their workdir
             # ONLY when workdir passes strict safety checks (otherwise fall back to /tmp).
             hub_protected = collect_hub_protected_dirs(log_dir=self.log_dir)
+            log_user_candidates: list[str] = [eff_sudo_user]
+            if workdir_log_users:
+                for raw_u in workdir_log_users:
+                    cu = str(raw_u or "").strip()
+                    if cu and cu not in log_user_candidates:
+                        log_user_candidates.append(cu)
             if is_safe_default_workdir_log_root(
                 spec.workdir,
                 hub_protected_dirs=hub_protected,
-                sudo_user=eff_sudo_user,
+                sudo_user=log_user_candidates,
                 allowed_roots=allowed_roots,
             ):
                 effective_log_dir = spec.workdir
@@ -2093,64 +2160,25 @@ class SlurmSchedulerPlugin:
         spec.job_kind = "interactive"
         return self.submit_job(spec)
 
-    def update_job(
+    def _resolve_sudo_user_from_detail(
         self,
-        job_id: str,
+        user: str | None,
+        detail: Mapping[str, Any] | None,
         *,
-        nodelist: Sequence[str] | None = None,
-        exclude_nodes: Sequence[str] | None = None,
-        partition: str | None = None,
-        time_limit: str | None = None,
-        user: str | None = None,
-    ) -> dict[str, Any]:
-        """Update a pending Slurm job via `scontrol update JobId=<id> ...` (`shell=False`)."""
-        clean_id = validate_job_id(job_id)
-        base_argv = build_update_job_argv(
-            clean_id,
-            nodelist=nodelist,
-            exclude_nodes=exclude_nodes,
-            partition=partition,
-            time_limit=time_limit,
-        )
-        if not self.is_available():
-            raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
-        sudo_prefix, _ = self._sudo_prefix(user)
-        exec_argv = [*sudo_prefix, *base_argv] if sudo_prefix else base_argv
-        res = self._run(exec_argv)
-        if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout or f"scontrol update exited {res.returncode}").strip())
-        updated: dict[str, Any] = {}
-        if nodelist is not None:
-            updated["nodelist"] = validate_node_list(nodelist, label="nodelist")
-        if exclude_nodes is not None:
-            updated["excludeNodes"] = validate_node_list(exclude_nodes, label="exclude_nodes")
-        if partition is not None:
-            updated["partition"] = validate_slurm_ident(partition, label="partition")
-        if time_limit is not None:
-            updated["timeLimit"] = validate_time_limit(time_limit)
-        return ok_envelope(
-            job_id=clean_id,
-            message=f"Updated Slurm job {clean_id}",
-            details={"argv": exec_argv, "updated": updated},
-        )
-
-    def cancel_job(
-        self,
-        job_id: str,
-        *,
-        user: str | None = None,
-        detail: Mapping[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        clean_id = validate_job_id(job_id)
-        if not self.is_available():
-            raise RuntimeError("Slurm CLI (scancel) is not available on this host")
+        job_id: str | None = None,
+        allow_detail_lookup: bool = False,
+        action: str = "cancel_job",
+    ) -> str | None:
+        """Resolve local Hub sudo target user (supporting `rexp_u<uid>` UID placeholder fallback)."""
         target_user = str(user or "").strip() or None
         job_detail = detail
-        if not target_user and self.submit_as_user:
-            if job_detail is None:
-                job_detail = self.get_job_detail(clean_id)
+        if not target_user and allow_detail_lookup and self.submit_as_user:
+            if job_detail is None and job_id:
+                job_detail = self.get_job_detail(job_id)
             if job_detail and job_detail.get("user"):
                 target_user = str(job_detail["user"]).strip() or None
+        if not target_user and not allow_detail_lookup:
+            return None
         if self.submit_as_user and pwd is not None and job_detail is not None:
             current_os = resolve_local_os_user()
             target_exists_locally = False
@@ -2176,7 +2204,7 @@ class SlurmSchedulerPlugin:
                 if uid_val is not None:
                     if uid_val < 1000:
                         raise ValueError(
-                            f"Refused unsafe system UID fallback ({uid_val}) for Slurm cancel_job"
+                            f"Refused unsafe system UID fallback ({uid_val}) for Slurm {action}"
                         )
                     try:
                         pw_entry = pwd.getpwuid(uid_val)
@@ -2199,11 +2227,94 @@ class SlurmSchedulerPlugin:
                                 f"Refused UID fallback to Hub service user {current_os!r} (uid={uid_val})"
                             )
                         target_user = pw_name
+        return target_user
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        nodelist: Sequence[str] | None = None,
+        exclude_nodes: Sequence[str] | None = None,
+        partition: str | None = None,
+        time_limit: str | None = None,
+        user: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Update a pending Slurm job via `scontrol update JobId=<id> ...` (`shell=False`)."""
+        clean_id = validate_job_id(job_id)
+        base_argv = build_update_job_argv(
+            clean_id,
+            nodelist=nodelist,
+            exclude_nodes=exclude_nodes,
+            partition=partition,
+            time_limit=time_limit,
+        )
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
+        target_user = self._resolve_sudo_user_from_detail(
+            user,
+            detail,
+            job_id=clean_id,
+            allow_detail_lookup=False,
+            action="update_job",
+        )
         sudo_prefix, _ = self._sudo_prefix(target_user)
-        argv = [*sudo_prefix, "scancel", clean_id]
+        exec_argv = [*sudo_prefix, *base_argv] if sudo_prefix else base_argv
+        res = self._run(exec_argv)
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"scontrol update exited {res.returncode}").strip())
+        updated: dict[str, Any] = {}
+        if nodelist is not None:
+            updated["nodelist"] = validate_node_list(nodelist, label="nodelist")
+        if exclude_nodes is not None:
+            updated["excludeNodes"] = validate_node_list(exclude_nodes, label="exclude_nodes")
+        if partition is not None:
+            updated["partition"] = validate_slurm_ident(partition, label="partition")
+        if time_limit is not None:
+            updated["timeLimit"] = validate_time_limit(time_limit)
+        return ok_envelope(
+            job_id=clean_id,
+            message=f"Updated Slurm job {clean_id}",
+            details={"argv": exec_argv, "updated": updated},
+        )
+
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        user: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+        only_if_pending: bool = False,
+    ) -> dict[str, Any]:
+        clean_id = validate_job_id(job_id)
+        if not self.is_available():
+            raise RuntimeError("Slurm CLI (scancel) is not available on this host")
+        target_user = self._resolve_sudo_user_from_detail(
+            user,
+            detail,
+            job_id=clean_id,
+            allow_detail_lookup=True,
+            action="cancel_job",
+        )
+        sudo_prefix, _ = self._sudo_prefix(target_user)
+        if only_if_pending:
+            argv = [*sudo_prefix, "scancel", "--state=PENDING", clean_id]
+        else:
+            argv = [*sudo_prefix, "scancel", clean_id]
         res = self._run(argv)
         if res.returncode != 0:
-            raise RuntimeError((res.stderr or res.stdout or f"scancel exited {res.returncode}").strip())
+            err_msg = (res.stderr or res.stdout or f"scancel exited {res.returncode}").strip()
+            if only_if_pending:
+                raise JobNotPendingError(err_msg)
+            raise RuntimeError(err_msg)
+        if only_if_pending:
+            after = self.get_job_detail(clean_id)
+            if after is not None:
+                after_state = str(after.get("state") or "").strip().lower()
+                if after_state != "cancelled" and not is_strictly_pending_slurm_job(after):
+                    raise JobNotPendingError(
+                        f"Slurm job {clean_id} is still active in non-pending state '{after_state}'"
+                    )
         return ok_envelope(
             job_id=clean_id,
             state="cancelling",
@@ -2619,17 +2730,32 @@ class MockSlurmSchedulerPlugin:
                 item["project"] = parsed_proj
             return item
 
+    def get_sacct_jobs(self, job_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in job_ids or ():
+            cid = validate_job_id(raw_id)
+            if cid not in seen:
+                seen.add(cid)
+                clean_ids.append(cid)
+        if not clean_ids:
+            return {}
+        wanted = set(clean_ids)
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for h in self._history:
+                jid = str(h.get("jobId") or "")
+                if jid in wanted and jid not in out:
+                    item = json.loads(json.dumps(h))
+                    if "project" not in item:
+                        _, parsed_proj = parse_rexp_comment(item.get("comment"))
+                        item["project"] = parsed_proj
+                    out[jid] = item
+        return out
+
     def get_sacct_job(self, job_id: str) -> dict[str, Any] | None:
         clean_id = validate_job_id(job_id)
-        with self._lock:
-            job = next((h for h in self._history if str(h.get("jobId")) == clean_id), None)
-            if job is None:
-                return None
-            item = json.loads(json.dumps(job))
-            if "project" not in item:
-                _, parsed_proj = parse_rexp_comment(item.get("comment"))
-                item["project"] = parsed_proj
-            return item
+        return self.get_sacct_jobs([clean_id]).get(clean_id)
 
     def job_history(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -2873,8 +2999,9 @@ class MockSlurmSchedulerPlugin:
         partition: str | None = None,
         time_limit: str | None = None,
         user: str | None = None,
+        detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del user
+        del user, detail
         clean_id = validate_job_id(job_id)
         argv = build_update_job_argv(
             clean_id,
@@ -2914,12 +3041,27 @@ class MockSlurmSchedulerPlugin:
             details={"argv": argv, "updated": updated},
         )
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_job(
+        self,
+        job_id: str,
+        *,
+        user: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+        only_if_pending: bool = False,
+    ) -> dict[str, Any]:
+        del user, detail
         clean_id = validate_job_id(job_id)
         with self._lock:
-            job = self._jobs.pop(clean_id, None)
+            job = self._jobs.get(clean_id)
             if job is None:
+                if only_if_pending:
+                    raise JobNotPendingError(f"Mock Slurm job {clean_id} is not active in pending queue")
                 raise KeyError(f"Job not found: {clean_id}")
+            if only_if_pending and not is_strictly_pending_slurm_job(job):
+                raise JobNotPendingError(
+                    f"Mock Slurm job {clean_id} is not strictly PENDING (state={job.get('state')})"
+                )
+            self._jobs.pop(clean_id, None)
             node_name = job.get("batchHost") or job.get("nodes")
             if node_name and node_name in self._nodes and job.get("allocatedGpuIndices"):
                 n = self._nodes[node_name]

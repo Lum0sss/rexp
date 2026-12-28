@@ -417,7 +417,7 @@ class LiveClusterRunner:
         return "chunked JSON, partial-body 400, duplicate headers 400, CSRF/Host 403/415, SPA/404 verified"
 
     # ------------------------------------------------------------------
-    # 2. Streamable HTTP `/mcp` Full Lifecycle (16 tools)
+    # 2. Streamable HTTP `/mcp` Full Lifecycle (30 tools)
     # ------------------------------------------------------------------
 
     def check_mcp_full_lifecycle(self) -> str:
@@ -596,6 +596,258 @@ class LiveClusterRunner:
             if st != 200 or not data.get("result", {}).get("isError"):
                 raise BlackBoxFailure(f"slurm_cancel_job(confirm=false) should return isError=true: {data!r}")
 
+            # 8) Milestone 4 E2E: slurm_wait_jobs, slurm_capabilities(include_env=True),
+            #    slurm_reserve_node (guard + reserve + release), and slurm_update_job
+            st, _, wait_data, _ = _json_req(
+                conn,
+                "POST",
+                "/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "slurm_wait_jobs",
+                        "arguments": {
+                            "job_ids": [job_id],
+                            "timeout_seconds": 15,
+                            "poll_interval_seconds": 0.5,
+                            "mode": "all",
+                        },
+                    },
+                },
+                extra_headers=s_hdrs,
+            )
+            if st != 200 or wait_data.get("result", {}).get("isError"):
+                raise BlackBoxFailure(f"MCP slurm_wait_jobs failed: {st} {wait_data!r}")
+            wait_payload = json.loads(wait_data["result"]["content"][0]["text"])
+            if not wait_payload.get("ok") or wait_payload.get("timedOut"):
+                raise BlackBoxFailure(f"MCP slurm_wait_jobs did not finish cleanly: {wait_payload!r}")
+            completed_ids = {str(item.get("jobId") or "") for item in (wait_payload.get("completed") or [])}
+            if job_id not in completed_ids:
+                raise BlackBoxFailure(f"MCP slurm_wait_jobs missing job {job_id} in completed: {wait_payload!r}")
+
+            st, _, caps_env_data, _ = _json_req(
+                conn,
+                "POST",
+                "/mcp",
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "slurm_capabilities", "arguments": {"include_env": True}},
+                },
+                extra_headers=s_hdrs,
+            )
+            if st != 200 or caps_env_data.get("result", {}).get("isError"):
+                raise BlackBoxFailure(f"MCP slurm_capabilities(include_env=True) failed: {st} {caps_env_data!r}")
+            caps_env_payload = json.loads(caps_env_data["result"]["content"][0]["text"])
+            cap_nodes = caps_env_payload.get("nodes") or []
+            if cap_nodes:
+                env_prof = cap_nodes[0].get("envProfile")
+                if not isinstance(env_prof, dict) or not {
+                    "recommendedPython",
+                    "pythonCandidates",
+                    "venvs",
+                    "modelDirs",
+                    "models",
+                    "notes",
+                    "source",
+                }.issubset(env_prof.keys()):
+                    raise BlackBoxFailure(f"MCP slurm_capabilities(include_env=True) invalid envProfile: {cap_nodes[0]!r}")
+
+                unreserved = [n for n in cap_nodes if not n.get("reservedProject")]
+                rsv_node = str((unreserved[0] if unreserved else cap_nodes[0]).get("name") or "")
+                prev_rsv = None if unreserved else cap_nodes[0].get("reservation")
+                if rsv_node:
+                    # Unsafe omit project with release=False must fail closed (never silently DELETE)
+                    st, _, bad_rsv_data, _ = _json_req(
+                        conn,
+                        "POST",
+                        "/mcp",
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 9,
+                            "method": "tools/call",
+                            "params": {"name": "slurm_reserve_node", "arguments": {"node": rsv_node}},
+                        },
+                        extra_headers=s_hdrs,
+                    )
+                    if st != 200 or not bad_rsv_data.get("result", {}).get("isError"):
+                        raise BlackBoxFailure(f"slurm_reserve_node without project/release must fail: {bad_rsv_data!r}")
+
+                    try:
+                        st, _, set_rsv_data, _ = _json_req(
+                            conn,
+                            "POST",
+                            "/mcp",
+                            body={
+                                "jsonrpc": "2.0",
+                                "id": 10,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "slurm_reserve_node",
+                                    "arguments": {
+                                        "node": rsv_node,
+                                        "project": "rexp-e2e-probe",
+                                        "note": "live-cluster-test",
+                                    },
+                                },
+                            },
+                            extra_headers=s_hdrs,
+                        )
+                        if st != 200 or set_rsv_data.get("result", {}).get("isError"):
+                            raise BlackBoxFailure(f"MCP slurm_reserve_node claim failed: {st} {set_rsv_data!r}")
+                        set_rsv_payload = json.loads(set_rsv_data["result"]["content"][0]["text"])
+                        if (set_rsv_payload.get("reservation") or {}).get("project") != "rexp-e2e-probe":
+                            raise BlackBoxFailure(f"Unexpected slurm_reserve_node payload: {set_rsv_payload!r}")
+
+                        # Contradictory release=True + project must fail closed
+                        st, _, conflict_rsv, _ = _json_req(
+                            conn,
+                            "POST",
+                            "/mcp",
+                            body={
+                                "jsonrpc": "2.0",
+                                "id": 11,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "slurm_reserve_node",
+                                    "arguments": {
+                                        "node": rsv_node,
+                                        "project": "rexp-e2e-probe",
+                                        "release": True,
+                                    },
+                                },
+                            },
+                            extra_headers=s_hdrs,
+                        )
+                        if st != 200 or not conflict_rsv.get("result", {}).get("isError"):
+                            raise BlackBoxFailure(f"slurm_reserve_node(release=true, project=...) must fail: {conflict_rsv!r}")
+                    finally:
+                        if isinstance(prev_rsv, dict) and prev_rsv.get("project"):
+                            restore_args: dict[str, Any] = {
+                                "node": rsv_node,
+                                "project": str(prev_rsv["project"]),
+                            }
+                            if prev_rsv.get("note"):
+                                restore_args["note"] = str(prev_rsv["note"])
+                            _json_req(
+                                conn,
+                                "POST",
+                                "/mcp",
+                                body={
+                                    "jsonrpc": "2.0",
+                                    "id": 12,
+                                    "method": "tools/call",
+                                    "params": {"name": "slurm_reserve_node", "arguments": restore_args},
+                                },
+                                extra_headers=s_hdrs,
+                            )
+                        else:
+                            st, _, rel_rsv_data, _ = _json_req(
+                                conn,
+                                "POST",
+                                "/mcp",
+                                body={
+                                    "jsonrpc": "2.0",
+                                    "id": 12,
+                                    "method": "tools/call",
+                                    "params": {"name": "slurm_reserve_node", "arguments": {"node": rsv_node, "release": True}},
+                                },
+                                extra_headers=s_hdrs,
+                            )
+                            if st != 200 or rel_rsv_data.get("result", {}).get("isError"):
+                                raise BlackBoxFailure(f"MCP slurm_reserve_node release failed: {st} {rel_rsv_data!r}")
+
+            # Verify slurm_update_job round-trip (on a PENDING job when a full GPU node exists, else structured error on finished job)
+            busy_gpu_nodes = [
+                n for n in cap_nodes
+                if int(n.get("gpusTotal") or 0) > 0 and int(n.get("availableGpus") or 0) == 0
+            ]
+            if busy_gpu_nodes:
+                busy_name = str(busy_gpu_nodes[0]["name"])
+                pend_jid = ""
+                try:
+                    st, _, pend_sub, _ = _json_req(
+                        conn,
+                        "POST",
+                        "/mcp",
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 13,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "slurm_submit_job",
+                                "arguments": {
+                                    "name": "rexp-e2e-update-pend",
+                                    "command": "sleep 30",
+                                    "nodelist": [busy_name],
+                                    "gpu_count": 1,
+                                    "cpus": 1,
+                                    "mem_mb": 256,
+                                    "time_limit": "00:05:00",
+                                },
+                            },
+                        },
+                        extra_headers=s_hdrs,
+                    )
+                    if st == 200 and not pend_sub.get("result", {}).get("isError"):
+                        pend_payload = json.loads(pend_sub["result"]["content"][0]["text"])
+                        pend_jid = str(pend_payload.get("jobId") or "")
+                        if pend_jid and pend_payload.get("state") == "queued":
+                            st, _, upd_data, _ = _json_req(
+                                conn,
+                                "POST",
+                                "/mcp",
+                                body={
+                                    "jsonrpc": "2.0",
+                                    "id": 14,
+                                    "method": "tools/call",
+                                    "params": {
+                                        "name": "slurm_update_job",
+                                        "arguments": {"job_id": pend_jid, "time_limit": "00:08:00"},
+                                    },
+                                },
+                                extra_headers=s_hdrs,
+                            )
+                            if st != 200 or upd_data.get("result", {}).get("isError"):
+                                raise BlackBoxFailure(f"MCP slurm_update_job on PENDING job failed: {st} {upd_data!r}")
+                finally:
+                    if pend_jid:
+                        _json_req(
+                            conn,
+                            "POST",
+                            "/mcp",
+                            body={
+                                "jsonrpc": "2.0",
+                                "id": 15,
+                                "method": "tools/call",
+                                "params": {"name": "slurm_cancel_job", "arguments": {"job_id": pend_jid, "confirm": True}},
+                            },
+                            extra_headers=s_hdrs,
+                        )
+            else:
+                st, _, upd_done, _ = _json_req(
+                    conn,
+                    "POST",
+                    "/mcp",
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 14,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_update_job",
+                            "arguments": {"job_id": job_id, "time_limit": "00:08:00"},
+                        },
+                    },
+                    extra_headers=s_hdrs,
+                )
+                if st != 200 or not upd_done.get("result", {}).get("isError"):
+                    raise BlackBoxFailure(
+                        f"MCP slurm_update_job on finished job {job_id} expected structured isError=true, got {st} {upd_done!r}"
+                    )
+
             # DELETE /mcp closes session -> 204; subsequent request with old sid -> 404
             st, _, _, _ = _json_req(conn, "DELETE", "/mcp", extra_headers=s_hdrs)
             if st != 204:
@@ -604,13 +856,17 @@ class LiveClusterRunner:
                 conn,
                 "POST",
                 "/mcp",
-                body={"jsonrpc": "2.0", "id": 8, "method": "ping"},
+                body={"jsonrpc": "2.0", "id": 16, "method": "ping"},
                 extra_headers=s_hdrs,
             )
             if st != 404:
                 raise BlackBoxFailure(f"Deleted MCP session returned {st}, expected 404")
 
-            return f"{len(tools)} MCP tools + slurm_job_logs(job {job_id}) + 202/204/404 session lifecycle verified"
+            return (
+                f"{len(tools)} MCP tools + slurm_job_logs/slurm_wait_jobs(job {job_id}) + "
+                f"slurm_capabilities(include_env) + slurm_reserve_node + slurm_update_job + "
+                f"202/204/404 session lifecycle verified"
+            )
         finally:
             conn.close()
 

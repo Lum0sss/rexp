@@ -1651,6 +1651,13 @@ class TelemetryStore:
                     g_copy.pop("_syntheticExcluded", None)
                     gpus_clean.append(g_copy)
                 slurm_node = str(desc.get("slurmNode") or "").strip() or node_id
+                explicit_mapping = desc.get("physicalToSlurmIndex") or desc.get("physical_to_slurm_index") or {}
+                raw_slurm_total = rt.get("slurmGpusTotal")
+                slurm_gpus_total = (
+                    int(raw_slurm_total)
+                    if isinstance(raw_slurm_total, int) and not isinstance(raw_slurm_total, bool)
+                    else None
+                )
                 entry = {
                     "id": node_id,
                     "slurmNode": slurm_node,
@@ -1658,6 +1665,9 @@ class TelemetryStore:
                     "gpuOwners": copy.deepcopy(rt.get("gpuOwners") or {}),
                     "gpuUpdatedAt": int(rt.get("gpuUpdatedAt") or 0),
                     "pmonAvailable": bool(rt.get("pmonAvailable")),
+                    "excludedGpus": list(desc.get("excludedGpus") or []),
+                    "hasExplicitMapping": bool(explicit_mapping),
+                    "slurmGpusTotal": slurm_gpus_total,
                 }
                 existing_by_id = out.get(node_id)
                 if existing_by_id is None or (gpus_clean and not existing_by_id.get("gpus")):

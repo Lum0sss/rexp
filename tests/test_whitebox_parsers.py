@@ -767,12 +767,20 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         only_names = {t.name for t in asyncio.run(mcp_unified_only.list_tools())}
         self.assertEqual(only_names, unified_30)
 
-        # P2-4: slurm_cancel_job MUST strictly require confirm is True (reject truthy non-bools like "false" or 1)
+        # P2-4 / M4-R2: slurm_cancel_job rejects non-boolean confirm values locally (e.g. "false", "true", 1)
+        # while confirm=False delegates own-PENDING vs confirmation check to the Hub's single-source-of-truth
+        # `POST /api/plugins/jobs/:id/cancel` (`onlyIfOwnPending=True`). Always-confirm tools like
+        # `preemption_cancel_borrow` and `cloud_slurm_detach` still reject False + non-bools locally.
         cancel_tool = mcp_default._tool_manager.get_tool("slurm_cancel_job")
         self.assertIsNotNone(cancel_tool)
-        for bad_confirm in (False, "false", "true", 1):
+        for bad_confirm in ("false", "true", 1):
             with self.assertRaises(ValueError):
                 cancel_tool.fn(job_id="123", confirm=bad_confirm)
+        detach_tool = mcp_default._tool_manager.get_tool("cloud_slurm_detach")
+        self.assertIsNotNone(detach_tool)
+        for bad_confirm in (False, "false", "true", 1):
+            with self.assertRaises(ValueError):
+                detach_tool.fn(provider="autodl", instance_id="inst-1", confirm=bad_confirm)
 
     def test_audit_p2_guards_record_event_collectors_providers_and_modules(self) -> None:
         from rexp.hub.kernel.contracts import AuthContext
