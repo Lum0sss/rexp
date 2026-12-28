@@ -2865,6 +2865,115 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
                 live_proc.terminate()
                 live_proc.wait(timeout=3.0)
 
+    def test_non_zero_and_non_contiguous_container_nvidia_devices_discovered_into_gres_conf(self) -> None:
+        from rexp.hub.slurm_cloud import (
+            _GPU_DEV_MARKER,
+            parse_remote_gpu_devices,
+            render_container_gres_conf,
+            render_container_slurm_conf,
+            upsert_gres_conf_node,
+        )
+
+        # 1. Pure parser + multi-GPU non-contiguous container devices (e.g. AutoDL host GPU 3 or 2+5)
+        raw_out = (
+            "NodeName=autodl-container-xyz CPUs=128 Boards=1 SocketsPerBoard=2 CoresPerSocket=32 "
+            f"ThreadsPerCore=2 RealMemory=949167\n{_GPU_DEV_MARKER}\n/dev/nvidia5\n/dev/nvidiactl\n/dev/nvidia2\n"
+        )
+        devs = parse_remote_gpu_devices(raw_out)
+        self.assertEqual(devs, ["/dev/nvidia2", "/dev/nvidia5"])
+
+        gres_single = render_container_gres_conf("cloud-autodl-gpu3", "rtx4090", 1, device_files=["/dev/nvidia3"])
+        self.assertEqual(gres_single, "NodeName=cloud-autodl-gpu3 Name=gpu Type=rtx4090 File=/dev/nvidia3\n")
+        self.assertNotIn("/dev/nvidia0", gres_single)
+
+        gres_multi = render_container_gres_conf("cloud-autodl-gpu25", "rtx4090", 2, device_files=devs)
+        self.assertEqual(
+            gres_multi,
+            "NodeName=cloud-autodl-gpu25 Name=gpu Type=rtx4090 File=/dev/nvidia2\n"
+            "NodeName=cloud-autodl-gpu25 Name=gpu Type=rtx4090 File=/dev/nvidia5\n",
+        )
+        hub_gres = upsert_gres_conf_node("", node_name="cloud-autodl-gpu3", gpu_type="rtx4090", gpu_count=1, device_files=["/dev/nvidia3"])
+        self.assertIn("File=/dev/nvidia3", hub_gres)
+
+        # 2. Container slurm.conf includes SlurmdLogFile=/var/log/slurmd.log
+        sconf = render_container_slurm_conf(
+            node_name="cloud-autodl-gpu3",
+            controller_host="hub-ctrl",
+            topology={"cpus": 128, "sockets": 2, "cores_per_socket": 32, "threads_per_core": 2, "real_memory": 873233},
+            gpu_type="rtx4090",
+            gpu_count=1,
+        )
+        self.assertIn("SlurmdLogFile=/var/log/slurmd.log", sconf)
+
+        # 3. Full attach() with remote container exposing ONLY /dev/nvidia3 writes /dev/nvidia3 into BOTH Hub & container gres.conf
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            slurm_conf = tmp_path / "slurm.conf"
+            gres_conf = tmp_path / "gres.conf"
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_conf.write_text("ClusterName=rexp-lab\n", encoding="utf-8")
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg.write_text("", encoding="utf-8")
+            slurm_key.write_bytes(b"real-slurm-key-bytes")
+
+            captured_boot: list[str] = []
+
+            def _runner(argv, *, input_text=None, timeout_s=30.0):
+                cmd = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in cmd:
+                    return CommandResult(returncode=0, stdout="INSTALLED\n", stderr="")
+                if "/usr/sbin/slurmd -C" in cmd:
+                    return CommandResult(
+                        returncode=0,
+                        stdout=f"NodeName=autodl-c CPUs=128 Boards=1 SocketsPerBoard=2 CoresPerSocket=32 ThreadsPerCore=2 RealMemory=949167\n{_GPU_DEV_MARKER}\n/dev/nvidia3\n",
+                        stderr="",
+                    )
+                if argv[-2:] == ["sh", "-s"]:
+                    captured_boot.append(str(input_text or ""))
+                    return CommandResult(returncode=0, stdout="12345\n", stderr="")
+                return CommandResult(returncode=0, stdout="", stderr="")
+
+            mgr = CloudSlurmManager(
+                enabled=True,
+                db_path=tmp_path / "cloud.db",
+                controller_host="hub-ctrl",
+                controller_ip="198.51.100.10",
+                ssh_config_path=ssh_cfg,
+                slurm_conf_path=slurm_conf,
+                gres_conf_path=gres_conf,
+                slurm_key_path=slurm_key,
+                use_sudo=False,
+                cmd_runner=_runner,
+                tcp_prober=lambda _h, _p, _t: True,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(list(argv), pid=41234),
+            )
+            try:
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-gpu3",
+                    ssh_host="gpu3.example.invalid",
+                    ssh_port=39893,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res["ok"])
+                self.assertIn("File=/dev/nvidia3", gres_conf.read_text(encoding="utf-8"))
+                self.assertNotIn("File=/dev/nvidia0", gres_conf.read_text(encoding="utf-8"))
+                self.assertEqual(len(captured_boot), 1)
+                self.assertIn("Waiting for gres", captured_boot[0])
+                # Verify container gres.conf payload inside base64 carries /dev/nvidia3
+                import base64 as _b64
+                import re as _re
+                b64_matches = _re.findall(r"printf '%s' '?([A-Za-z0-9+/=]+)'? \| base64 -d > /etc/slurm/gres\.conf", captured_boot[0])
+                self.assertEqual(len(b64_matches), 1)
+                decoded_gres = _b64.b64decode(b64_matches[0]).decode("utf-8")
+                self.assertIn("File=/dev/nvidia3", decoded_gres)
+                self.assertNotIn("File=/dev/nvidia0", decoded_gres)
+            finally:
+                mgr.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

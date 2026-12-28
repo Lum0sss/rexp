@@ -464,6 +464,26 @@ def parse_slurmd_c_topology(output: str) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+_GPU_DEV_MARKER = "---REXP-GPU-DEVS---"
+_NVIDIA_DEV_RE = re.compile(r"^/dev/nvidia(\d+)$")
+
+
+def parse_remote_gpu_devices(output: str) -> list[str]:
+    """Extract sorted real `/dev/nvidia<N>` container device paths after `_GPU_DEV_MARKER`."""
+    text = str(output or "")
+    if _GPU_DEV_MARKER not in text:
+        return []
+    _, tail = text.split(_GPU_DEV_MARKER, 1)
+    found: dict[int, str] = {}
+    for line in tail.splitlines():
+        clean = line.strip()
+        m = _NVIDIA_DEV_RE.fullmatch(clean)
+        if m:
+            idx = int(m.group(1))
+            found[idx] = f"/dev/nvidia{idx}"
+    return [found[k] for k in sorted(found)]
+
+
 def render_container_cgroup_conf() -> str:
     """Render container `/etc/slurm/cgroup.conf` with `CgroupPlugin=disabled`."""
     return (
@@ -472,8 +492,14 @@ def render_container_cgroup_conf() -> str:
     )
 
 
-def render_container_gres_conf(node_name: str, gpu_type: str, gpu_count: int) -> str:
-    """Render `gres.conf` line(s) for a Slurm node (NVIDIA `/dev/nvidia*` or DCU `/dev/kfd` / `AutoDetect=rsmi`)."""
+def render_container_gres_conf(
+    node_name: str,
+    gpu_type: str,
+    gpu_count: int,
+    *,
+    device_files: Sequence[str] | None = None,
+) -> str:
+    """Render `gres.conf` line(s) for a Slurm node using real container GPU device paths."""
     clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
     count = parse_strict_int(gpu_count, "gpu_count", default=0)
     if count < 0 or count > 64:
@@ -485,6 +511,25 @@ def render_container_gres_conf(node_name: str, gpu_type: str, gpu_count: int) ->
         if count == 1:
             return f"NodeName={clean_node} Name=gpu Type={clean_type} File=/dev/kfd\n"
         return f"NodeName={clean_node} AutoDetect=rsmi\n"
+    if device_files:
+        valid_devs: dict[int, str] = {}
+        for raw in device_files:
+            clean_dev = str(raw or "").strip()
+            m = _NVIDIA_DEV_RE.fullmatch(clean_dev)
+            if not m:
+                raise ValueError(f"Invalid NVIDIA device file path: {raw!r}")
+            idx = int(m.group(1))
+            valid_devs[idx] = f"/dev/nvidia{idx}"
+        ordered = [valid_devs[k] for k in sorted(valid_devs)]
+        if len(ordered) < count:
+            raise ValueError(
+                f"Container exposed {len(ordered)} NVIDIA device(s) ({ordered}) but gpu_count={count}"
+            )
+        selected = ordered[:count]
+        return "".join(
+            f"NodeName={clean_node} Name=gpu Type={clean_type} File={dev}\n"
+            for dev in selected
+        )
     dev_file = "/dev/nvidia0" if count == 1 else f"/dev/nvidia[0-{count - 1}]"
     return f"NodeName={clean_node} Name=gpu Type={clean_type} File={dev_file}\n"
 
@@ -581,6 +626,7 @@ def render_container_slurm_conf(
         "SlurmUser=slurm",
         "SlurmdUser=root",
         "SlurmdPidFile=/run/slurm/slurmd.pid",
+        "SlurmdLogFile=/var/log/slurmd.log",
         "SlurmdSpoolDir=/var/spool/slurmd",
         "StateSaveLocation=/var/spool/slurmctld",
         "SwitchType=switch/none",
@@ -847,13 +893,14 @@ def upsert_gres_conf_node(
     node_name: str,
     gpu_type: str,
     gpu_count: int,
+    device_files: Sequence[str] | None = None,
 ) -> str:
     """Upsert Hub `gres.conf` managed block for a cloud node (or remove when `gpu_count == 0`)."""
     clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
     count = parse_strict_int(gpu_count, "gpu_count", default=0)
     if count <= 0:
         return remove_gres_conf_node(content, node_name=clean_node)
-    line = render_container_gres_conf(clean_node, gpu_type, count)
+    line = render_container_gres_conf(clean_node, gpu_type, count, device_files=device_files)
     return upsert_managed_block(content, clean_node, line, prefix="REXP_CLOUD")
 
 
@@ -1068,9 +1115,15 @@ def render_remote_bootstrap_script(
             '        SLURMD_PID="$SLURMD_BG_PID"',
             "    fi",
             "fi",
-            'if [ -z "$SLURMD_PID" ]; then',
+            "if [ -z \"$SLURMD_PID\" ]; then",
             '    echo "slurmd failed to stay alive after launch:" >&2',
             "    tail -n 50 /var/log/slurmd.log >&2 || true",
+            "    exit 1",
+            "fi",
+            "if grep -qiE 'Waiting for gres\\.conf|fatal:' /var/log/slurmd.log 2>/dev/null; then",
+            '    echo "slurmd reported startup error in /var/log/slurmd.log:" >&2',
+            "    tail -n 50 /var/log/slurmd.log >&2 || true",
+            '    kill "$SLURMD_PID" >/dev/null 2>&1 || true',
             "    exit 1",
             "fi",
             'echo "$SLURMD_PID"',
@@ -3177,8 +3230,14 @@ class CloudSlurmManager:
 
                     # A3. Verify SSH reachability, ensure slurmd binary, and inspect container topology
                     self._ensure_remote_slurmd(clean_node)
+                    topo_cmd = "/usr/sbin/slurmd -C"
+                    if clean_gpu_count > 0 and clean_gpu_type != "bw1000":
+                        topo_cmd = (
+                            f"/usr/sbin/slurmd -C && printf '\\n{_GPU_DEV_MARKER}\\n' "
+                            "&& (ls -1 /dev/nvidia[0-9]* 2>/dev/null || true)"
+                        )
                     topo_res = self._cmd_runner(
-                        [*self._ssh_base_argv(clean_node), "/usr/sbin/slurmd -C"],
+                        [*self._ssh_base_argv(clean_node), topo_cmd],
                         timeout_s=20.0,
                     )
                     if topo_res.returncode != 0:
@@ -3187,6 +3246,17 @@ class CloudSlurmManager:
                             f"{topo_res.stderr.strip() or topo_res.stdout.strip()}"
                         )
                     topology = parse_slurmd_c_topology(topo_res.stdout)
+                    discovered_gpu_devices = parse_remote_gpu_devices(topo_res.stdout)
+                    if (
+                        clean_gpu_count > 0
+                        and clean_gpu_type != "bw1000"
+                        and _GPU_DEV_MARKER in topo_res.stdout
+                        and len(discovered_gpu_devices) < clean_gpu_count
+                    ):
+                        raise RuntimeError(
+                            f"Container {clean_node} exposed {len(discovered_gpu_devices)} NVIDIA device(s) "
+                            f"({discovered_gpu_devices}), fewer than requested gpu_count={clean_gpu_count}"
+                        )
                 except Exception as exc:
                     preflight_tx.rollback()
                     # If an active healthy attachment already existed, leave it 100% intact (zero disruption!).
@@ -3302,7 +3372,12 @@ class CloudSlurmManager:
                         slurmd_port=self.slurmd_port,
                         features=features,
                     )
-                    container_gres_conf = render_container_gres_conf(clean_node, clean_gpu_type, clean_gpu_count)
+                    container_gres_conf = render_container_gres_conf(
+                        clean_node,
+                        clean_gpu_type,
+                        clean_gpu_count,
+                        device_files=discovered_gpu_devices or None,
+                    )
                     exec_users = self._collect_execution_users()
                     bootstrap_script = render_remote_bootstrap_script(
                         node_name=clean_node,
@@ -3376,6 +3451,7 @@ class CloudSlurmManager:
                         node_name=clean_node,
                         gpu_type=clean_gpu_type,
                         gpu_count=clean_gpu_count,
+                        device_files=discovered_gpu_devices or None,
                     )
                     self._write_text_file(self.gres_conf_path, updated_gres, mode=0o644, allow_sudo=True)
                     tx.register_undo(
