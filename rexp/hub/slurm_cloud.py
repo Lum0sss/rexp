@@ -1613,6 +1613,7 @@ class CloudSlurmManager:
         ssh_config_path: str | Path = "",
         ssh_key: str = "",
         jump_host: str = "",
+        force_jump_host: bool = False,
         slurm_conf_path: str | Path = "/etc/slurm/slurm.conf",
         gres_conf_path: str | Path = "/etc/slurm/gres.conf",
         slurm_key_path: str | Path | None = "/etc/slurm/slurm.key",
@@ -1680,6 +1681,7 @@ class CloudSlurmManager:
         self.ssh_key = validate_ssh_identity_path(raw_ssh_key, "sshKey") if raw_ssh_key else ""
         raw_jump_host = str(jump_host or "").strip()
         self.jump_host = validate_ssh_jump_host(raw_jump_host, "jumpHost") if raw_jump_host else ""
+        self.force_jump_host = bool(force_jump_host)
 
         self.slurm_conf_path = Path(str(slurm_conf_path)).expanduser()
         self.gres_conf_path = Path(str(gres_conf_path)).expanduser()
@@ -1810,6 +1812,7 @@ class CloudSlurmManager:
         )
         enabled = parse_strict_bool(c.get("enabled"), "enabled", default=False)
         use_sudo = parse_strict_bool(c.get("useSudo"), "useSudo", default=True)
+        force_jump_host = parse_strict_bool(c.get("forceJumpHost"), "forceJumpHost", default=False)
         slurm_key_path = c["slurmKeyPath"] if "slurmKeyPath" in c else "/etc/slurm/slurm.key"
 
         return cls(
@@ -1824,6 +1827,7 @@ class CloudSlurmManager:
             ssh_config_path=str(c.get("sshConfigPath") or ""),
             ssh_key=str(c.get("sshKey") or ""),
             jump_host=str(c.get("jumpHost") or ""),
+            force_jump_host=force_jump_host,
             slurm_conf_path=str(c.get("slurmConfPath") or "/etc/slurm/slurm.conf"),
             gres_conf_path=str(c.get("gresConfPath") or "/etc/slurm/gres.conf"),
             slurm_key_path=slurm_key_path,
@@ -3107,7 +3111,7 @@ class CloudSlurmManager:
         ssh_key: str | None = None,
         region: str = "",
         created_by: str = "admin",
-        force_jump_host: bool = False,
+        force_jump_host: bool | None = None,
         force: bool = False,
         skip_if_active: bool = False,
     ) -> dict[str, Any]:
@@ -3139,8 +3143,9 @@ class CloudSlurmManager:
 
         raw_jump = str(jump_host if jump_host is not None else self.jump_host or "").strip()
         candidate_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
+        eff_force_jump = self.force_jump_host if force_jump_host is None else bool(force_jump_host)
         if candidate_jump:
-            if force_jump_host:
+            if eff_force_jump:
                 effective_jump = candidate_jump
             else:
                 effective_jump = "" if self._tcp_prober(clean_ssh_host, clean_ssh_port, 3.0) else candidate_jump

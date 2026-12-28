@@ -951,6 +951,27 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
 _TOOLS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
 
 
+def get_mcp_tool_annotations_dict(tool_name: str) -> dict[str, Any]:
+    """Return MCP tool annotation hints dict from `MCP_TOOL_SPECS` (stdlib-only single source of truth)."""
+    spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
+    raw = spec.get("annotations") if isinstance(spec, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+        if key in raw and raw[key] is not None:
+            out[key] = bool(raw[key])
+    return out
+
+
+def get_mcp_tool_description(tool_name: str) -> str:
+    """Return canonical MCP tool description from `MCP_TOOL_SPECS` (stdlib-only single source of truth)."""
+    spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
+    if not isinstance(spec, Mapping):
+        return ""
+    return str(spec.get("description") or "")
+
+
 def _jsonrpc_ok(req_id: Any, result: Any) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 

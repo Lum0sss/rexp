@@ -32,7 +32,7 @@ def trial_presentation(row, search, index):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if not isinstance(value, str) else value
     keys = [key for key in search.get("space", {}) if key in parameters]
     keys.extend(sorted(set(parameters) - set(keys)))
-    summary = " · ".join(f"{labels.get(key, key)}={display(parameters[key])}" for key in keys)
+    summary = " | ".join(f"{labels.get(key, key)}={display(parameters[key])}" for key in keys)
     template = search.get("trial_description")
     description = None
     if template:

@@ -120,7 +120,11 @@ jobs:
             tests/test_free_vram_threshold.py \
             tests/test_zone_storage_and_asgi.py \
             tests/test_colab_and_scnet_bw1000.py \
-            tests/test_cloud_slurm_attach.py -v
+            tests/test_cloud_slurm_attach.py \
+            tests/test_slurm_submit_as_user.py \
+            tests/test_cli.py \
+            tests/test_hub.py \
+            tests/test_bundled_resources.py -v
 
   frontend-build:
     name: Frontend Unit Tests, Typecheck & Vite Build (Multi-Layer Cached)

@@ -27,6 +27,7 @@ from typing import Any, Mapping
 from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.schedulers.slurm import _HUB_PROTECTED_USERS, resolve_local_os_user
 from rexp.hub.store import (
+    MIN_NON_SYSTEM_UID,
     AccountBindingError,
     validate_api_key_name,
     validate_auth_provider,
@@ -260,8 +261,12 @@ def _extra_privileged_usernames(ctx: Any) -> set[str]:
 def _parse_optional_uid(raw: Any) -> int | None:
     if raw is None:
         return None
-    if type(raw) is not int or raw < 1000:
-        raise RouteError(400, "uid must be a non-system Linux UID (>= 1000)", code="INVALID_UID")
+    if type(raw) is not int or raw < MIN_NON_SYSTEM_UID:
+        raise RouteError(
+            400,
+            f"uid must be a non-system Linux UID (>= {MIN_NON_SYSTEM_UID})",
+            code="INVALID_UID",
+        )
     return raw
 
 
@@ -810,8 +815,12 @@ class AccountBindingsModulePlugin:
                     code="NODE_UNREACHABLE",
                 )
 
-            if uid_val is None or uid_val <= 0:
-                raise RouteError(400, f"Refused non-positive or root UID ({uid_val})", code="INVALID_UID")
+            if uid_val is None or uid_val < MIN_NON_SYSTEM_UID:
+                raise RouteError(
+                    400,
+                    f"Refused system or root UID ({uid_val}); uid must be >= {MIN_NON_SYSTEM_UID}",
+                    code="INVALID_UID",
+                )
 
             return {
                 "ok": True,

@@ -27,6 +27,7 @@ _NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _AUTH_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _API_KEY_RAW_RE = re.compile(r"^rexp_[0-9a-f]{48}$")
 _LEGACY_LINKS_SETTING_KEY = "auth_legacy_links"
+MIN_NON_SYSTEM_UID = 1000
 
 FORBIDDEN_SYSTEM_SERVER_USERNAMES: frozenset[str] = frozenset({
     "root",
@@ -879,9 +880,9 @@ class HubStore:
         clean_provider = validate_auth_provider(auth_provider)
 
         if uid is not None:
-            if type(uid) is not int or uid <= 0:
+            if type(uid) is not int or uid < MIN_NON_SYSTEM_UID:
                 raise AccountBindingError(
-                    "uid must be a positive non-root Linux UID",
+                    f"uid must be a non-system Linux UID (>= {MIN_NON_SYSTEM_UID})",
                     code="INVALID_UID",
                     status=400,
                 )
@@ -920,7 +921,11 @@ class HubStore:
                     prev_srv = (existing_row["server_username"] or "").strip() or existing_row["username"]
                     if prev_srv == clean_server_user and (uid is None or existing_row["uid"] == uid):
                         node_instance_id = existing_row["node_instance_id"]
-                        if uid is None and type(existing_row["uid"]) is int and existing_row["uid"] > 0:
+                        if (
+                            uid is None
+                            and type(existing_row["uid"]) is int
+                            and existing_row["uid"] >= MIN_NON_SYSTEM_UID
+                        ):
                             stored_uid = existing_row["uid"]
 
                 self._conn.execute(

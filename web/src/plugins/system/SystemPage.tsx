@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   CircleCheck,
@@ -31,6 +31,7 @@ import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
 import { acceleratorCollected, acceleratorLabel, featureKind, featureLabel, sortFeatures, zoneLabel, type ZoneLabels } from "../../lib/fleet";
+import { serverNow } from "../../lib/format";
 import { spring } from "../../lib/motion";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
@@ -44,9 +45,21 @@ import type {
   PluginStatuses,
   StaticHostConfig,
 } from "../../types";
+import { isStreamFrozen } from "../monitor/node-state";
 import { AiIntegrationCard } from "./AiIntegrationCard";
 import { AccountBindingsCard } from "./AccountBindingsCard";
 import { HostEditor } from "./HostEditor";
+import {
+  bindingNodeOptionsFromKey,
+  bindingNodeOptionsKey,
+  canManageStaticHosts,
+  nodeOverview,
+  nodeOverviewKey,
+  resolveBindingNodeOptions,
+  shouldFetchStaticHosts,
+  staticHostsView,
+  type OverviewZone,
+} from "./system-model";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -147,10 +160,10 @@ function ConfirmDeleteButton({ onConfirm, name }: { onConfirm: () => void; name:
   );
 }
 
+/** One configured host in the admin editor (the host config is admin-only, so are these rows). */
 function HostRow({
   host,
   node,
-  isAdmin,
   editing,
   onEdit,
   onDelete,
@@ -158,7 +171,6 @@ function HostRow({
 }: {
   host: StaticHostConfig;
   node: NodeSnapshot | undefined;
-  isAdmin: boolean;
   editing: boolean;
   onEdit: () => void;
   onDelete: () => void;
@@ -227,17 +239,80 @@ function HostRow({
           )}
         </div>
       </div>
-      {isAdmin && (
-        <div className="flex shrink-0 items-center justify-end gap-1">
-          <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
-            编辑
-          </Button>
-          <ConfirmDeleteButton name={host.name || host.id} onConfirm={onDelete} />
-        </div>
-      )}
+      <div className="flex shrink-0 items-center justify-end gap-1">
+        <Button size="sm" variant="ghost" icon={Pencil} onClick={onEdit}>
+          编辑
+        </Button>
+        <ConfirmDeleteButton name={host.name || host.id} onConfirm={onDelete} />
+      </div>
     </motion.li>
   );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Read-only node overview (viewer / writer): from the snapshot, never the host config
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Who is in the fleet, grouped by zone, with the Monitor's status dot. Names and Slurm node names
+ * only: the SSH targets stay in the admin-only host config. Receives a key-stable `zones`, so the
+ * SSE ticks that change nothing visible skip it.
+ */
+const NodeOverview = memo(function NodeOverview({ zones, zoneLabels }: { zones: OverviewZone[]; zoneLabels?: ZoneLabels }) {
+  const total = zones.reduce((n, z) => n + z.nodes.length, 0);
+  const trouble = zones.reduce((n, z) => n + z.nodes.filter((x) => x.tone === "crit" || x.tone === "warn").length, 0);
+  return (
+    <section data-testid="node-overview" aria-labelledby="node-overview-title" className="rounded-xl border border-line bg-surface shadow-card">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-3.5">
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-2 ring-1 ring-inset ring-line">
+          <Server className="size-4 text-ink-3" />
+        </span>
+        <h2 id="node-overview-title" className="flex min-w-0 flex-1 items-baseline gap-2 text-[14px] font-semibold text-ink">
+          节点
+          <span className="text-[12px] font-normal tabular-nums text-ink-3">{total} 台</span>
+        </h2>
+        {trouble > 0 && (
+          <Pill tone="warn" icon={TriangleAlert}>
+            {trouble} 台需关注
+          </Pill>
+        )}
+        <Pill tone="neutral" icon={ShieldCheck} title="增删或修改节点需要管理员权限">
+          只读
+        </Pill>
+      </header>
+      {total === 0 ? (
+        <div className="px-4 py-8 text-center text-[12px] text-ink-3">暂无可见节点</div>
+      ) : (
+        <div className="divide-y divide-line">
+          {zones.map((z) => (
+            <div key={z.zone} data-zone={z.zone} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-start sm:gap-4">
+              <div className="inline-flex shrink-0 items-center gap-1.5 text-[11.5px] text-ink-3 sm:w-36 sm:pt-1">
+                <MapPin className="size-3.5 shrink-0 text-ink-4" />
+                <span className="min-w-0 truncate">{zoneLabel(z.zone, zoneLabels)}</span>
+                <span className="tabular-nums text-ink-4">{z.nodes.length}</span>
+              </div>
+              <ul className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+                {z.nodes.map((n) => (
+                  <li
+                    key={n.id}
+                    data-testid="node-overview-item"
+                    title={n.label}
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg bg-surface-2/60 px-2 py-1 ring-1 ring-inset ring-line"
+                  >
+                    <StatusDot tone={n.tone} title={n.label} />
+                    <span className="min-w-0 truncate text-[12px] text-ink">{n.name}</span>
+                    {n.slurmNode && <span className="shrink-0 font-mono text-[10.5px] text-ink-4">{n.slurmNode}</span>}
+                    {n.note && <span className={cn("shrink-0 text-[11px]", n.tone === "crit" ? "text-crit" : n.tone === "warn" ? "text-warn" : "text-ink-3")}>{n.note}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+});
 
 /** Scheduling identity of a host: zone, Slurm node name, capability tags and masked cards. */
 function HostScheduling({ host, zoneLabels }: { host: StaticHostConfig; zoneLabels?: ZoneLabels }) {
@@ -480,7 +555,10 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     };
   }, []);
 
-  const isAdmin = ctx.user?.role === "admin";
+  const isAdmin = canManageStaticHosts(ctx.user);
+  // The host config (SSH targets) is admin-only on the Hub: never request it for anyone else.
+  const fetchHosts = shouldFetchStaticHosts(ctx.user);
+  const hostsView = staticHostsView(ctx.user);
   const monitoring = ctx.snapshot?.monitoring;
   // Stable across SSE frames: only changes when the Hub's configured zone names change.
   const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
@@ -493,6 +571,14 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     if (!mountedRef.current) return;
     // Save / delete / undo / reload can overlap: only the newest read may write the list.
     const seq = ++hostsSeqRef.current;
+    if (!fetchHosts) {
+      // Not an admin (or identity not known yet): nothing is sent, and the bumped sequence drops
+      // any read still in flight from an earlier admin session.
+      setHosts([]);
+      setFutureProviders([]);
+      setHostsLoaded(false);
+      return;
+    }
     const current = () => mountedRef.current && seq === hostsSeqRef.current;
     try {
       const res = await api.getStaticHosts();
@@ -504,7 +590,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     } finally {
       if (current()) setHostsLoaded(true);
     }
-  }, [pushToast]);
+  }, [pushToast, fetchHosts]);
 
   useEffect(() => {
     void loadHosts();
@@ -600,7 +686,17 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   };
 
-  const nodeById = new Map((ctx.snapshot?.nodes ?? []).map((n) => [n.id, n] as const));
+  const snapshotNodes = ctx.snapshot?.nodes;
+  // Binding targets: admin host config merged with the viewer+ snapshot (snapshot alone otherwise).
+  // Rebuilt from a primitive key so the memoised bindings card skips SSE frames that change nothing.
+  const bindingOptionsKey = bindingNodeOptionsKey(resolveBindingNodeOptions(hosts, snapshotNodes));
+  const bindingOptions = useMemo(() => bindingNodeOptionsFromKey(bindingOptionsKey), [bindingOptionsKey]);
+  // Read-only overview for non-admins, same status wording as the Monitor (Hub clock).
+  const overviewKey =
+    hostsView === "overview" ? nodeOverviewKey(nodeOverview(snapshotNodes, serverNow(ctx.serverOffsetMs), isStreamFrozen(ctx))) : "[]";
+  const overviewZones = useMemo(() => JSON.parse(overviewKey) as OverviewZone[], [overviewKey]);
+
+  const nodeById = new Map((snapshotNodes ?? []).map((n) => [n.id, n] as const));
   // Mask board size for the host being edited: what the live node reports (max physical index + 1).
   const editingNode = editing ? nodeById.get(editing.id) : undefined;
   const editingGpuSlots = (editingNode?.gpus ?? []).reduce((m, g) => Math.max(m, (Number.isFinite(g.index) ? g.index : -1) + 1), 0);
@@ -622,7 +718,7 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       />
 
       {/* ── User ↔ node Linux account / UID bindings ──────────── */}
-      <AccountBindingsCard user={ctx.user} hosts={hosts} reloadKey={accountBindingsReloadKey} />
+      <AccountBindingsCard user={ctx.user} nodeOptions={bindingOptions} reloadKey={accountBindingsReloadKey} />
 
       {/* ── Collection policy: make the standby rule visible ─────── */}
       {monitoring && (
@@ -651,18 +747,18 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         </section>
       )}
 
-      {/* ── Hosts ─────────────────────────────────────────────── */}
-      <section className="rounded-xl border border-line bg-surface shadow-card">
-        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
-          <div className="min-w-0">
-            <h2 className="flex items-center gap-2 text-[14px] font-semibold text-ink">
-              主机节点
-              <span className="font-mono text-[11px] font-normal text-ink-4">static-ssh</span>
-              {hostsLoaded && <span className="text-[12px] font-normal tabular-nums text-ink-3">{hosts.length} 台</span>}
-            </h2>
-            <p className="mt-0.5 text-[12px] text-ink-3">保存后当前会话立即热重载生效，采集连接即时重建；Hub 重启后以配置文件为准。</p>
-          </div>
-          {isAdmin && (
+      {/* ── Hosts: admin edits the static-ssh config; everyone else sees the snapshot ── */}
+      {hostsView === "manage" && (
+        <section data-testid="static-hosts" className="rounded-xl border border-line bg-surface shadow-card">
+          <header className="flex flex-wrap items-start justify-between gap-3 border-b border-line px-4 py-3.5">
+            <div className="min-w-0">
+              <h2 className="flex items-center gap-2 text-[14px] font-semibold text-ink">
+                主机节点
+                <span className="font-mono text-[11px] font-normal text-ink-4">static-ssh</span>
+                {hostsLoaded && <span className="text-[12px] font-normal tabular-nums text-ink-3">{hosts.length} 台</span>}
+              </h2>
+              <p className="mt-0.5 text-[12px] text-ink-3">保存后当前会话立即热重载生效，采集连接即时重建；Hub 重启后以配置文件为准。</p>
+            </div>
             <div className="flex items-center gap-2">
               <Button
                 size="sm"
@@ -679,50 +775,38 @@ export const SystemPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
                 新增主机
               </Button>
             </div>
-          )}
-        </header>
+          </header>
 
-        {!hostsLoaded ? (
-          <div className="px-4 py-8 text-center text-[12px] text-ink-3">正在读取主机列表…</div>
-        ) : hosts.length === 0 ? (
-          <div className="px-4 py-10 text-center">
-            <div className="text-[13px] font-medium text-ink">还没有配置主机</div>
-            <p className="mt-1 text-[12px] text-ink-3">
-              {isAdmin ? (
-                <>
-                  <span className="inline-block">点击「新增主机」添加一台 SSH 主机，</span>
-                  <span className="inline-block">或选择「本机直采」。</span>
-                </>
-              ) : (
-                "请联系管理员添加主机。"
-              )}
-            </p>
-          </div>
-        ) : (
-          <ul className="divide-y divide-line">
-            <AnimatePresence initial={false}>
-              {hosts.map((h) => (
-                <HostRow
-                  key={h.id}
-                  host={h}
-                  node={nodeById.get(h.id)}
-                  isAdmin={isAdmin}
-                  editing={editorOpen && editing?.id === h.id}
-                  onEdit={() => openEditor(h)}
-                  onDelete={() => void handleDelete(h)}
-                  zoneLabels={zoneLabels}
-                />
-              ))}
-            </AnimatePresence>
-          </ul>
-        )}
-        {!isAdmin && (
-          <div className="flex items-center gap-2 border-t border-line px-4 py-2.5 text-[12px] text-ink-3">
-            <ShieldCheck className="size-3.5 text-ink-4" />
-            只读视图：修改主机需要管理员权限。
-          </div>
-        )}
-      </section>
+          {!hostsLoaded ? (
+            <div className="px-4 py-8 text-center text-[12px] text-ink-3">正在读取主机列表…</div>
+          ) : hosts.length === 0 ? (
+            <div className="px-4 py-10 text-center">
+              <div className="text-[13px] font-medium text-ink">还没有配置主机</div>
+              <p className="mt-1 text-[12px] text-ink-3">
+                <span className="inline-block">点击「新增主机」添加一台 SSH 主机，</span>
+                <span className="inline-block">或选择「本机直采」。</span>
+              </p>
+            </div>
+          ) : (
+            <ul className="divide-y divide-line">
+              <AnimatePresence initial={false}>
+                {hosts.map((h) => (
+                  <HostRow
+                    key={h.id}
+                    host={h}
+                    node={nodeById.get(h.id)}
+                    editing={editorOpen && editing?.id === h.id}
+                    onEdit={() => openEditor(h)}
+                    onDelete={() => void handleDelete(h)}
+                    zoneLabels={zoneLabels}
+                  />
+                ))}
+              </AnimatePresence>
+            </ul>
+          )}
+        </section>
+      )}
+      {hostsView === "overview" && <NodeOverview zones={overviewZones} zoneLabels={zoneLabels} />}
 
       {/* ── Plugin matrix ─────────────────────────────────────── */}
       <section>

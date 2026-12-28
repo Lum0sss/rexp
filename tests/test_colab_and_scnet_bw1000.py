@@ -3054,6 +3054,319 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 sched.close()
                 store.close()
 
+    def test_round2_colab_session_dispatch_pooled_isolation_and_inlock_cancel(self) -> None:
+        """Round-2 regression: create_session dispatch, pooled owner isolation, in-lock cancel_job, and Hygon live discovery."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_cli = _write_fake_colab_cli(tmp_path)
+            cfg_dir = tmp_path / "acct-r2"
+            _write_oauth_token(cfg_dir, ccu_balance=80.0, burn_rate=1.0)
+
+            prov = ColabProvider(
+                binary=str(fake_cli),
+                default_account="r2acct",
+                accounts={"r2acct": {"configDir": str(cfg_dir), "maxConcurrency": 1}},
+            )
+            sched = ColabScheduler(
+                prov,
+                db_path=":memory:",
+                auto_start=False,
+            )
+            store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            host = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store,
+                ssh_runner=SshRunner(),
+            )
+            host.register_provider(prov, enabled=True)
+            router = Router()
+            ColabModulePlugin(provider=prov, scheduler=sched).register_routes(
+                router,
+                PluginContext(host, "modules", "colab"),
+            )
+            alice = _writer_user("alice")
+            bob = _writer_user("bob")
+            admin = _admin_user()
+            try:
+                # 1. create_session() success MUST NOT dispatch a queued job while the new session is active;
+                #    only failure or stopping the session dispatches queued jobs!
+                (cfg_dir / "new_delay_s").write_text("0.20", encoding="utf-8")
+                create_started = threading.Event()
+                orig_create = prov.create_session
+
+                def _sig_create(*a, **kw):
+                    create_started.set()
+                    return orig_create(*a, **kw)
+
+                prov.create_session = _sig_create  # type: ignore[method-assign]
+                created_box: list[dict] = []
+                queued_job_box: list[dict] = []
+                try:
+                    def _run_create() -> None:
+                        _, res = router.dispatch(
+                            "POST",
+                            "/api/plugins/colab/sessions",
+                            body={"name": "alice-live-sess", "gpu": "T4", "account": "r2acct"},
+                            user=alice,
+                        )
+                        created_box.append(res)
+
+                    t_cr = threading.Thread(target=_run_create)
+                    t_cr.start()
+                    self.assertTrue(create_started.wait(timeout=5.0))
+
+                    # Submit a job while create_session holds the pending slot -> stays queued
+                    _, qj = router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/jobs/submit",
+                        body={
+                            "mode": "ephemeral",
+                            "command": "print('after-stop')",
+                            "account": "r2acct",
+                        },
+                        user=alice,
+                    )
+                    queued_job_box.append(qj["job"])
+                    self.assertEqual(qj["job"]["status"], "queued")
+                    t_cr.join(timeout=15.0)
+                    self.assertEqual(len(created_box), 1)
+                finally:
+                    prov.create_session = orig_create  # type: ignore[method-assign]
+                    (cfg_dir / "new_delay_s").unlink(missing_ok=True)
+
+                # Immediately after create_session succeeded, queued job MUST STILL be queued (not crashed/dispatched!)
+                time.sleep(0.15)
+                q_after_create = sched.get_job(queued_job_box[0]["jobId"])
+                assert q_after_create is not None
+                self.assertEqual(
+                    q_after_create["status"],
+                    "queued",
+                    f"Successful create_session must NOT dispatch queued job: {q_after_create}",
+                )
+
+                # Stopping alice-live-sess frees the account and immediately dispatches the queued job -> completed!
+                router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions/alice-live-sess/stop",
+                    body={"confirm": True, "account": "r2acct"},
+                    user=alice,
+                )
+                done_q = sched.wait_for_job(queued_job_box[0]["jobId"], timeout_s=15.0)
+                self.assertEqual(done_q["status"], "completed", done_q)
+
+                # 2. Pooled session isolation:
+                #    Alice creates pooled session `alice-pool` with idleTimeoutSeconds=600.
+                _, alice_pool = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/sessions",
+                    body={
+                        "name": "alice-pool",
+                        "gpu": "T4",
+                        "account": "r2acct",
+                        "pooled": True,
+                        "idleTimeoutSeconds": 600,
+                    },
+                    user=alice,
+                )
+                self.assertEqual(alice_pool["name"], "alice-pool")
+
+                # Bob explicitly targeting Alice's pooled sessionName MUST be rejected with 403 FORBIDDEN!
+                with self.assertRaises(RouteError) as bob_explicit_err:
+                    router.dispatch(
+                        "POST",
+                        "/api/plugins/colab/jobs/submit",
+                        body={
+                            "mode": "pooled",
+                            "command": "echo hijack",
+                            "account": "r2acct",
+                            "sessionName": "alice-pool",
+                            "idleTimeoutSeconds": 1,
+                        },
+                        user=bob,
+                    )
+                self.assertEqual(bob_explicit_err.exception.status, 403)
+                self.assertEqual(bob_explicit_err.exception.code, "FORBIDDEN")
+
+                # Bob submitting pooled job WITHOUT sessionName MUST NOT reuse or mutate or stop Alice's pooled session!
+                _, bob_auto = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "pooled",
+                        "command": "echo bob-auto",
+                        "account": "r2acct",
+                        "gpu": "T4",
+                        "idleTimeoutSeconds": 5,
+                    },
+                    user=bob,
+                )
+                bob_done = sched.wait_for_job(bob_auto["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(bob_done["status"], "failed", bob_done)
+                self.assertIsNone(bob_done["sessionName"])
+                # Verify Alice's pooled session is still ready with original idleTimeoutSeconds=600!
+                pools = sched.list_pooled_sessions(account="r2acct", include_stopped=True)
+                ap = next(p for p in pools if p["name"] == "alice-pool")
+                self.assertEqual(ap["status"], "ready")
+                self.assertEqual(ap["idleTimeoutSeconds"], 600.0)
+
+                # Alice submitting pooled job WITHOUT sessionName DOES reuse her own `alice-pool`!
+                _, alice_reuse = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "pooled",
+                        "command": "echo alice-reused",
+                        "account": "r2acct",
+                        "gpu": "T4",
+                    },
+                    user=alice,
+                )
+                alice_done = sched.wait_for_job(alice_reuse["job"]["jobId"], timeout_s=10.0)
+                self.assertEqual(alice_done["status"], "completed", alice_done)
+                self.assertEqual(alice_done["sessionName"], "alice-pool")
+
+                # 3. cancel_job(stopSession=True) performs ownership verification INSIDE ColabScheduler._state_lock
+                #    Verify bob cannot cancel+stop alice's running pooled job directly via scheduler OR router!
+                _, alice_long = router.dispatch(
+                    "POST",
+                    "/api/plugins/colab/jobs/submit",
+                    body={
+                        "mode": "pooled",
+                        "command": "python -c 'import time; time.sleep(10)'",
+                        "args": ["--sleep", "10.0"],
+                        "account": "r2acct",
+                        "sessionName": "alice-pool",
+                    },
+                    user=alice,
+                )
+                alice_long_id = alice_long["job"]["jobId"]
+
+                with self.assertRaises(RouteError) as bob_stop_err:
+                    router.dispatch(
+                        "POST",
+                        f"/api/plugins/colab/jobs/{alice_long_id}/cancel",
+                        body={"confirm": True, "stopSession": True},
+                        user=bob,
+                    )
+                self.assertEqual(bob_stop_err.exception.status, 403)
+                self.assertEqual(bob_stop_err.exception.code, "FORBIDDEN")
+
+                # Admin CAN cancel+stop Alice's pooled job & session cleanly
+                _, adm_stop_res = router.dispatch(
+                    "POST",
+                    f"/api/plugins/colab/jobs/{alice_long_id}/cancel",
+                    body={"confirm": True, "stopSession": True},
+                    user=admin,
+                )
+                self.assertEqual(adm_stop_res["job"]["status"], "cancelled")
+                self.assertTrue(adm_stop_res.get("sessionStopped"))
+            finally:
+                sched.close()
+                store.close()
+
+        # 4. Hygon DCU TelemetryStore.get_known_real_gpu_indices activates dynamic `-d <healthy_idxs>`
+        #    on live-discovered DCUs WITHOUT static gpuCount or physicalToSlurmIndex!
+        with tempfile.TemporaryDirectory() as tmp2:
+            tmp_path2 = Path(tmp2)
+            argv_log2 = tmp_path2 / "dcu_live_argv.log"
+            fake_ssh_py2 = tmp_path2 / "_fake_dcu_live_ssh.py"
+            all_cards_payload = {
+                "card0": {
+                    "DCU use (%)": "12",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "2147483648",
+                    "Unique ID": "0xbw-0",
+                    "Card series": "BW1000",
+                },
+                "card1": {
+                    "DCU use (%)": "0",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "0",
+                    "Unique ID": "0xbw-1",
+                    "Card series": "BW1000",
+                },
+                "card2": {
+                    "DCU use (%)": "55",
+                    "VRAM Total Memory (B)": "68719476736",
+                    "VRAM Total Used Memory (B)": "8589934592",
+                    "Unique ID": "0xbw-2",
+                    "Card series": "BW1000",
+                },
+            }
+            healthy_only_payload = {"card0": all_cards_payload["card0"], "card2": all_cards_payload["card2"]}
+            fake_ssh_py2.write_text(
+                "import json, pathlib, sys\n"
+                "cmdline = ' '.join(sys.argv[1:])\n"
+                f"with pathlib.Path({str(argv_log2)!r}).open('a', encoding='utf-8') as f:\n"
+                "    f.write(cmdline + '\\n')\n"
+                "if '-d 0,2' in cmdline:\n"
+                f"    print(json.dumps({healthy_only_payload!r}))\n"
+                "else:\n"
+                f"    print(json.dumps({all_cards_payload!r}))\n"
+                "print('---REXP-PS---:0')\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                ssh_shim2 = tmp_path2 / "dcu_live_ssh.cmd"
+                ssh_shim2.write_text(f'@echo off\r\n"{sys.executable}" "{fake_ssh_py2}" %*\r\n', encoding="utf-8")
+            else:
+                ssh_shim2 = tmp_path2 / "dcu_live_ssh"
+                ssh_shim2.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_ssh_py2}" "$@"\n', encoding="utf-8")
+                ssh_shim2.chmod(0o755)
+
+            store2 = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+            ssh_runner2 = SshRunner(binary=str(ssh_shim2))
+            host2 = PluginHost(
+                registry=PluginRegistry(inline_overrides={}),
+                event_bus=EventBus(),
+                store=store2,
+                ssh_runner=ssh_runner2,
+            )
+            node2 = store2.upsert_node(
+                {
+                    "id": "node-bw-dynamic",
+                    "name": "BW1000 Dynamic Discovery",
+                    "provider": "static-ssh",
+                    "accelerator": "dcu",
+                    "excludedGpus": [1],
+                    "excludedGpuReasons": {"1": "bad_hbm"},
+                    "ssh": {"host": "198.51.100.68", "user": "tester"},
+                }
+            )
+            ctx2 = PluginContext(host2, "collectors", "hygon-dcu")
+            coll2 = HygonDcuCollector()
+            try:
+                # Cold start: TelemetryStore has synthetic placeholder for card 1 only -> known real GPUs MUST be []
+                self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [])
+                self.assertNotIn("gpus", store2.get_node("node-bw-dynamic") or {})
+
+                # Poll 1: initial discovery runs WITHOUT -d (not falsely skipped as all_excluded!)
+                g1, _ = coll2.poll_once(node2, ctx2)
+                self.assertEqual([g["index"] for g in g1], [0, 1, 2])
+                self.assertTrue(g1[1]["excluded"])
+                lines1 = argv_log2.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines1), 1)
+                self.assertNotIn("-d ", lines1[0])
+
+                # After Poll 1, TelemetryStore.get_known_real_gpu_indices reports live-discovered GPUs!
+                self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 1, 2])
+
+                # Poll 2: dynamic `-d 0,2` shielding activates automatically!
+                g2, _ = coll2.poll_once(node2, ctx2)
+                self.assertEqual([g["index"] for g in g2], [0, 1, 2])
+                self.assertTrue(g2[1]["excluded"])
+                self.assertEqual(g2[1]["excludedReason"], "bad_hbm")
+                lines2 = argv_log2.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines2), 2)
+                self.assertIn("-d 0,2", lines2[1])
+
+                # Synthetic placeholder for card 1 from Poll 2 must NOT corrupt known_real_gpu_indices
+                self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 2])
+            finally:
+                ssh_runner2.stop_all()
+                store2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

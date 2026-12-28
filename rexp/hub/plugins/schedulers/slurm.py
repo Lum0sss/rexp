@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -45,6 +46,258 @@ SLURM_NO_VAL = 4294967294
 _HUB_SECRET_ENV_PREFIXES: tuple[str, ...] = ("AUTODL_", "SCNET_", "MORNAI_")
 _HUB_SECRET_ENV_EXACT: frozenset[str] = frozenset({"REXP_HUB_TOKEN"})
 _SLURM_PATH_TOKEN_RE = re.compile(r"%(%|j|J|N|x|u)")
+_UNSAFE_WORKDIR_EXACT: frozenset[str] = frozenset({
+    "/",
+    "/home",
+    "/users",
+    "/root",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/boot",
+    "/dev",
+    "/var",
+    "/opt",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/run",
+})
+_UNSAFE_WORKDIR_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/proc/",
+    "/sys/",
+    "/boot/",
+    "/dev/",
+    "/var/lib/",
+    "/root/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/run/",
+)
+_SHARED_TEMP_ROOTS: frozenset[str] = frozenset({"/tmp", "/var/tmp", "/private/tmp"})
+
+
+def _normalize_dir_for_compare(raw: str | Path | None) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return None
+    if "\\" in s and os.name != "nt":
+        return None
+    norm = re.sub(r"/+", "/", s.replace("\\", "/"))
+    parts = norm.split("/")
+    if ".." in parts or "." in parts:
+        return None
+    is_posix_abs = norm.startswith("/")
+    is_win_abs = len(norm) >= 3 and norm[1] == ":" and norm[2] == "/"
+    if is_posix_abs:
+        collapsed = posixpath.normpath(norm)
+        return collapsed if collapsed.startswith("/") else None
+    if is_win_abs and os.name == "nt":
+        tail = posixpath.normpath(norm[2:])
+        if not tail.startswith("/"):
+            return None
+        return f"{norm[:2].lower()}{tail}"
+    return None
+
+
+def _dir_overlaps(a: str, b: str) -> bool:
+    ca = a.lower() if os.name == "nt" else a
+    cb = b.lower() if os.name == "nt" else b
+    if ca == "/" or cb == "/":
+        return True
+    return ca == cb or ca.startswith(cb + "/") or cb.startswith(ca + "/")
+
+
+def _dir_is_same_or_inside(path_norm: str, root_norm: str) -> bool:
+    cp = path_norm.lower() if os.name == "nt" else path_norm
+    cr = root_norm.lower() if os.name == "nt" else root_norm
+    if cr == "/":
+        return True
+    return cp == cr or cp.startswith(cr + "/")
+
+
+def collect_hub_protected_dirs(
+    *,
+    log_dir: str | None = None,
+    hub_dir: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> list[str]:
+    """Collect Hub home, config, and state directories that untrusted job workdirs must never overlap."""
+    candidates: list[str | Path] = []
+    try:
+        home_p = Path.home()
+        candidates.append(home_p)
+        candidates.append(home_p / ".rexp-hub")
+    except Exception:
+        pass
+    if pwd is not None:
+        cur_user = resolve_local_os_user()
+        if cur_user:
+            try:
+                pw_entry = pwd.getpwnam(cur_user)
+                pw_dir = str(getattr(pw_entry, "pw_dir", "") or "").strip()
+                if pw_dir:
+                    candidates.append(pw_dir)
+                    candidates.append(f"{pw_dir.rstrip('/')}/.rexp-hub")
+            except KeyError:
+                pass
+    env_hub = os.environ.get("REXP_HUB_DIR", "").strip()
+    if env_hub:
+        candidates.append(env_hub)
+    if hub_dir:
+        candidates.append(hub_dir)
+    if config_path:
+        cfg_file = _normalize_dir_for_compare(Path(str(config_path)).expanduser())
+        if cfg_file:
+            candidates.append(cfg_file)
+    if log_dir:
+        norm_ld = _normalize_dir_for_compare(log_dir)
+        if norm_ld:
+            parent_ld = _normalize_dir_for_compare(Path(norm_ld).parent)
+            if parent_ld and parent_ld.lower() not in _SHARED_TEMP_ROOTS:
+                # Protect log_dir's parent when log_dir lives inside Hub home or .rexp-hub
+                # (excluding OS temp dirs such as Windows AppData\Local\Temp)
+                temp_norm = _normalize_dir_for_compare(tempfile.gettempdir())
+                in_os_temp = bool(temp_norm and _dir_is_same_or_inside(norm_ld, temp_norm))
+                home_norm = _normalize_dir_for_compare(Path.home())
+                hub_norm = _normalize_dir_for_compare(hub_dir) if hub_dir else None
+                if not in_os_temp and (
+                    (home_norm and _dir_is_same_or_inside(norm_ld, home_norm))
+                    or (hub_norm and _dir_is_same_or_inside(norm_ld, hub_norm))
+                    or ".rexp-hub" in norm_ld.lower().split("/")
+                ):
+                    candidates.append(parent_ld)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        norm = _normalize_dir_for_compare(item)
+        if not norm or norm == "/":
+            continue
+        key = norm.lower() if os.name == "nt" else norm
+        if key not in seen:
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
+def is_safe_default_workdir_log_root(
+    workdir: str | None,
+    *,
+    hub_protected_dirs: Sequence[str | Path] = (),
+    sudo_user: str | None = None,
+    allowed_roots: Sequence[str] = (),
+) -> bool:
+    """Return True iff `workdir` is safe to host auto-generated `rexp-slurm-<jobId>.(out|err)` logs."""
+    raw = str(workdir or "").strip()
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False
+    if "\\" in raw and os.name != "nt":
+        return False
+    norm = _normalize_dir_for_compare(raw)
+    if not norm or norm == "/":
+        return False
+    parts = norm.split("/")
+    if ".ssh" in {p.lower() for p in parts}:
+        return False
+
+    low = norm.lower()
+    check_posix = low[2:] if (len(low) >= 3 and low[1] == ":" and low[2] == "/") else low
+    if check_posix in _UNSAFE_WORKDIR_EXACT:
+        return False
+    if any(check_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES):
+        return False
+
+    # Reject local symlinks and resolve existing paths to check target safety
+    resolved_norm: str | None = None
+    p = Path(raw)
+    try:
+        if p.is_symlink():
+            return False
+        if p.exists():
+            res_p = p.resolve()
+            resolved_norm = _normalize_dir_for_compare(res_p)
+            if not resolved_norm or resolved_norm == "/":
+                return False
+            res_low = resolved_norm.lower()
+            res_posix = res_low[2:] if (len(res_low) >= 3 and res_low[1] == ":" and res_low[2] == "/") else res_low
+            if ".ssh" in {pt.lower() for pt in resolved_norm.split("/")}:
+                return False
+            if res_posix in _UNSAFE_WORKDIR_EXACT or any(res_posix.startswith(pfx) for pfx in _UNSAFE_WORKDIR_PREFIXES):
+                return False
+    except OSError:
+        return False
+
+    # Determine whether workdir is already inside an admin-configured allowed root
+    in_admin_root = False
+    for r in allowed_roots:
+        r_norm = _normalize_dir_for_compare(r)
+        if not r_norm or r_norm.lower() in _SHARED_TEMP_ROOTS:
+            continue
+        if _dir_is_same_or_inside(norm, r_norm):
+            in_admin_root = True
+            break
+
+    # Reject any overlap (equal, descendant, OR ancestor such as `/home`) with Hub protected dirs
+    all_protected: list[str] = []
+    for pd in hub_protected_dirs:
+        p_norm = _normalize_dir_for_compare(pd)
+        if p_norm and p_norm != "/":
+            all_protected.append(p_norm)
+            try:
+                pp = Path(str(pd))
+                if pp.exists():
+                    pr = _normalize_dir_for_compare(pp.resolve())
+                    if pr and pr != "/" and pr not in all_protected:
+                        all_protected.append(pr)
+            except OSError:
+                pass
+
+    if sudo_user and pwd is not None:
+        try:
+            su_entry = pwd.getpwnam(str(sudo_user).strip())
+            if int(su_entry.pw_uid) < 1000:
+                return False
+        except KeyError:
+            pass
+        if not in_admin_root:
+            cur_os = resolve_local_os_user()
+            if cur_os:
+                try:
+                    hub_pw_entry = pwd.getpwnam(cur_os)
+                    raw_hub_dir = str(getattr(hub_pw_entry, "pw_dir", "") or "").strip()
+                    hub_pw_dir = _normalize_dir_for_compare(raw_hub_dir) if raw_hub_dir else None
+                    if hub_pw_dir and hub_pw_dir not in all_protected:
+                        all_protected.append(hub_pw_dir)
+                except KeyError:
+                    pass
+
+    # On Windows, OS temp dir lives inside Path.home() (AppData/Local/Temp); avoid false overlap
+    # with bare Path.home() for OS temp workdirs while keeping .rexp-hub / hub_dir / config_path strict.
+    home_norm_skip: str | None = None
+    if os.name == "nt":
+        home_n = _normalize_dir_for_compare(Path.home())
+        temp_n = _normalize_dir_for_compare(tempfile.gettempdir())
+        if home_n and temp_n and _dir_is_same_or_inside(temp_n, home_n) and _dir_is_same_or_inside(norm, temp_n):
+            home_norm_skip = home_n.lower()
+
+    for prot in all_protected:
+        if home_norm_skip and prot.lower() == home_norm_skip:
+            continue
+        if _dir_overlaps(norm, prot):
+            return False
+        if resolved_norm and _dir_overlaps(resolved_norm, prot):
+            return False
+
+    return True
 
 
 def _expand_slurm_path_tokens(
@@ -1525,18 +1778,27 @@ class SlurmSchedulerPlugin:
     def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
         env_keys = sorted(spec.extra_env.keys()) if spec.extra_env else []
         sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
-        effective_log_dir = self.log_dir
-        if eff_sudo_user and not spec.output_path and spec.workdir:
-            # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by the Hub user)
-            # is typically unwritable by the target user; write job logs inside their workdir.
-            effective_log_dir = spec.workdir
-        argv = build_sbatch_argv(spec, default_log_dir=effective_log_dir)
-        extra_roots = [*self.extra_log_roots, *([spec.workdir] if spec.workdir else [])]
-        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=extra_roots)
+        allowed_roots = self.allowed_log_roots()
         if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
         if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
             raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
+        effective_log_dir = self.log_dir
+        if eff_sudo_user and not spec.output_path and spec.workdir:
+            # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by the Hub user)
+            # is typically unwritable by the target user; write auto-generated logs inside their workdir
+            # ONLY when workdir passes strict safety checks (otherwise fall back to /tmp).
+            hub_protected = collect_hub_protected_dirs(log_dir=self.log_dir)
+            if is_safe_default_workdir_log_root(
+                spec.workdir,
+                hub_protected_dirs=hub_protected,
+                sudo_user=eff_sudo_user,
+                allowed_roots=allowed_roots,
+            ):
+                effective_log_dir = spec.workdir
+            else:
+                effective_log_dir = "/tmp"
+        argv = build_sbatch_argv(spec, default_log_dir=effective_log_dir)
         if not self.is_available():
             raise RuntimeError("Slurm CLI (sbatch) is not available on this host")
         exec_argv = [*sudo_prefix, *argv] if sudo_prefix else argv
@@ -2169,8 +2431,7 @@ class MockSlurmSchedulerPlugin:
 
     def submit_job(self, spec: SubmitJobSpec) -> dict[str, Any]:
         argv = build_sbatch_argv(spec, default_log_dir=self.log_dir)
-        extra_roots = [*self.extra_log_roots, *([spec.workdir] if spec.workdir else [])]
-        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=extra_roots)
+        allowed_roots = build_allowed_log_roots(log_dir=self.log_dir, extra_log_roots=self.extra_log_roots)
         if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
             raise ValueError(f"output_path must be inside an allowed log root: {spec.output_path!r}")
         if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):

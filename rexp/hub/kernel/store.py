@@ -384,6 +384,53 @@ class TelemetryStore:
             node = self.nodes.get(node_id)
             return copy.deepcopy(node) if node else None
 
+    def get_known_real_gpu_indices(self, node_id: str) -> list[int]:
+        """Return sorted non-negative real GPU indices known for `node_id` (excluding synthetic excluded placeholders)."""
+        with self._lock:
+            known: set[int] = set()
+            rt = self.runtime.get(node_id)
+            if isinstance(rt, Mapping):
+                for g in rt.get("gpus") or ():
+                    if not isinstance(g, Mapping) or g.get("_syntheticExcluded"):
+                        continue
+                    raw_idx = g.get("index")
+                    if raw_idx is None or isinstance(raw_idx, bool):
+                        continue
+                    try:
+                        idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        continue
+                    if idx >= 0:
+                        known.add(idx)
+            node = self.nodes.get(node_id)
+            if isinstance(node, Mapping):
+                pmap = node.get("physicalToSlurmIndex") or node.get("physical_to_slurm_index")
+                if isinstance(pmap, Mapping):
+                    for k in pmap.keys():
+                        if isinstance(k, bool):
+                            continue
+                        try:
+                            ki = int(k)
+                        except (TypeError, ValueError):
+                            continue
+                        if ki >= 0:
+                            known.add(ki)
+                raw_cnt = node.get("gpuCount")
+                if raw_cnt is None:
+                    raw_cnt = node.get("gpu_count")
+                if raw_cnt is None and isinstance(node.get("meta"), Mapping):
+                    raw_cnt = node["meta"].get("gpuCount")
+                    if raw_cnt is None:
+                        raw_cnt = node["meta"].get("gpu_count")
+                if raw_cnt is not None and not isinstance(raw_cnt, bool):
+                    try:
+                        cnt = int(raw_cnt)
+                    except (TypeError, ValueError):
+                        cnt = 0
+                    if cnt > 0:
+                        known.update(range(cnt))
+            return sorted(known)
+
     def list_nodes(self) -> list[dict[str, Any]]:
         with self._lock:
             return [copy.deepcopy(n) for n in self.nodes.values()]
@@ -908,8 +955,10 @@ class TelemetryStore:
             out_gpus: list[dict[str, Any]] = []
             for raw_g in gpus:
                 g = dict(raw_g)
-                g.pop("_syntheticExcluded", None)
+                is_synthetic_excl = bool(g.pop("_syntheticExcluded", False))
                 idx = int(g["index"])
+                if is_synthetic_excl and idx in excluded_set:
+                    g["_syntheticExcluded"] = True
                 uuid = str(g.get("uuid") or "").strip()
                 if isinstance(g.get("processes"), list):
                     procs = [dict(p) for p in g["processes"]]

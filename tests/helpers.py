@@ -53,8 +53,24 @@ class PlatformTestCase(unittest.TestCase):
     def run_cli(self, *args, root=None, timeout=180, check=True):
         cmd = [sys.executable, "-m", "rexp", *args]
         env = {**os.environ, "PLATFORM_ROOT": str(root or self.root)}
+        env.pop("FORCE_COLOR", None)
+        env.pop("CLICOLOR_FORCE", None)
+        env["NO_COLOR"] = "1"
+        env["CLICOLOR"] = "0"
+        env["TERM"] = "dumb"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         env.setdefault("REXP_HOME", str(Path(self._tmp.name) / "user-config"))
-        r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(
+            cmd,
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
         if check:
             self.assertEqual(
                 r.returncode, 0,

@@ -14,6 +14,23 @@ except ImportError:  # pragma: no cover - defensive fallback
     StrictBool = bool  # type: ignore[misc, assignment]
 
 from rexp.hub.client import HubClient
+from rexp.hub.plugins.modules import ai_mcp as _ai_mcp
+
+
+def _tool_annotations_dict(tool_name: str) -> dict:
+    helper = getattr(_ai_mcp, "get_mcp_tool_annotations_dict", None)
+    if callable(helper):
+        return dict(helper(tool_name))
+    spec = next((s for s in _ai_mcp.MCP_TOOL_SPECS if s["name"] == tool_name), None) or {}
+    return dict(spec.get("annotations") or {})
+
+
+def _tool_description(tool_name: str) -> str:
+    helper = getattr(_ai_mcp, "get_mcp_tool_description", None)
+    if callable(helper):
+        return str(helper(tool_name))
+    spec = next((s for s in _ai_mcp.MCP_TOOL_SPECS if s["name"] == tool_name), None) or {}
+    return str(spec.get("description") or "")
 
 
 def build_hub_mcp(
@@ -23,48 +40,50 @@ def build_hub_mcp(
     include_legacy: bool = True,
 ):
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
 
     mcp = FastMCP("rexp-lab-hub")
 
     def _client() -> HubClient:
         return HubClient(base_url=base_url, verify_tls=verify_tls)
 
+    def _unified_tool(tool_name: str):
+        return mcp.tool(
+            name=tool_name,
+            description=_tool_description(tool_name),
+            annotations=ToolAnnotations(**_tool_annotations_dict(tool_name)),
+        )
+
     # ---------------- 26 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
 
-    @mcp.tool()
+    @_unified_tool("monitor_snapshot")
     def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> dict:
-        """Return the unified real-time GPU/CPU/Slurm fleet snapshot, with optional real-time free-VRAM filtering (`min_free_vram_gb` in GiB)."""
         return _client().monitor_snapshot(min_free_vram_gb=min_free_vram_gb)
 
-    @mcp.tool()
+    @_unified_tool("node_health_check")
     def node_health_check(node_id: str) -> dict:
-        """Run a zero-load read-only GPU health inspection (NVML, PCIe link with P8 idle power-saving awareness, ECC, row remapper)."""
         return _client().node_health_check(node_id)
 
-    @mcp.tool()
+    @_unified_tool("slurm_capabilities")
     def slurm_capabilities(min_free_vram_gb: Optional[float] = None) -> dict:
-        """List available Slurm partitions, nodes, GPU models, real-time free VRAM, and hardware features (fp16/bf16/fp8/fp4/nvlink/vram) for job selection."""
         return _client().slurm_capabilities(min_free_vram_gb=min_free_vram_gb)
 
-    @mcp.tool()
+    @_unified_tool("slurm_jobs")
     def slurm_jobs() -> dict:
-        """List active Slurm jobs mapped onto canonical JOB_STATES alongside raw Slurm states."""
         return _client().slurm_jobs()
 
-    @mcp.tool()
+    @_unified_tool("slurm_history")
     def slurm_history(limit: Optional[int] = 50) -> dict:
-        """Query recent finished Slurm accounting history (sacct)."""
         return _client().slurm_history(limit=50 if limit is None else limit)
 
-    @mcp.tool()
+    @_unified_tool("slurm_job_logs")
     def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> dict:
-        """Tail stdout or stderr logs for an active or finished Slurm job."""
         return _client().slurm_job_logs(job_id, lines=lines, stream=stream)
 
-    @mcp.tool()
+    @_unified_tool("slurm_submit_job")
     def slurm_submit_job(
         name: str,
-        command: str = "",
+        command: Optional[str] = None,
         job_kind: str = "command",
         partition: Optional[str] = None,
         nodelist: Optional[list[str]] = None,
@@ -81,11 +100,9 @@ def build_hub_mcp(
         signal_before_end: Optional[str] = None,
         extra_env: Optional[dict[str, str]] = None,
     ) -> dict:
-        """Submit a Slurm command/interactive/experiment job with machine selection, precision features (fp16/bf16/fp8), and node/feature exclusion."""
-        spec = {
+        spec: dict = {
             "job_kind": job_kind,
             "name": name,
-            "command": command,
             "partition": partition,
             "nodelist": nodelist or [],
             "exclude_nodes": exclude_nodes or [],
@@ -101,18 +118,19 @@ def build_hub_mcp(
             "signal_before_end": signal_before_end,
             "extra_env": extra_env or {},
         }
+        if command is not None:
+            spec["command"] = command
         if job_kind == "interactive":
             return _client().slurm_interactive(spec)
         return _client().slurm_submit(spec)
 
-    @mcp.tool()
+    @_unified_tool("slurm_cancel_job")
     def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> dict:
-        """Cancel an active Slurm job by job_id (requires confirm=True)."""
         if confirm is not True:
             raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel Slurm job {job_id}")
         return _client().slurm_cancel(job_id)
 
-    @mcp.tool()
+    @_unified_tool("slurm_drain_gpu")
     def slurm_drain_gpu(
         node: str,
         gpu_index: int,
@@ -120,20 +138,18 @@ def build_hub_mcp(
         kind: str = "manual",
         index_space: str = "physical",
     ) -> dict:
-        """Manually exclude a single GPU from Slurm scheduling (protected from Drain Guard auto-resume)."""
         return _client().slurm_drain_gpu(node, gpu_index, reason, kind=kind, index_space=index_space)
 
-    @mcp.tool()
+    @_unified_tool("slurm_resume_gpu")
     def slurm_resume_gpu(
         node: str,
         gpu_index: int,
         force: StrictBool = False,
         index_space: str = "physical",
     ) -> dict:
-        """Return a drained single GPU to Slurm scheduling (hardware_fault requires force=True)."""
         return _client().slurm_resume_gpu(node, gpu_index, force=force, index_space=index_space)
 
-    @mcp.tool()
+    @_unified_tool("slurm_report_job")
     def slurm_report_job(
         job_id: str,
         progress: Optional[float] = None,
@@ -141,25 +157,21 @@ def build_hub_mcp(
         message: Optional[str] = None,
         metrics: Optional[dict] = None,
     ) -> dict:
-        """Report lightweight progress, stage, or scalar metrics for a running Slurm job."""
         return _client().slurm_report_job(job_id, progress=progress, stage=stage, message=message, metrics=metrics)
 
-    @mcp.tool()
+    @_unified_tool("cloud_instances")
     def cloud_instances() -> dict:
-        """List read-only cloud compute instances across configured AutoDL, SCNet, and MornAI providers."""
         return _client().cloud_instances()
 
-    @mcp.tool()
+    @_unified_tool("cloud_wallet")
     def cloud_wallet(provider: str) -> dict:
-        """Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai)."""
         return _client().cloud_wallet(provider)
 
-    @mcp.tool()
+    @_unified_tool("preemption_status")
     def preemption_status() -> dict:
-        """Query cluster-wide event-driven transparent GPU borrowing status, per-GPU states, borrowable jobs, and recent reclaim history."""
         return _client().preemption_status()
 
-    @mcp.tool()
+    @_unified_tool("preemption_submit_borrow")
     def preemption_submit_borrow(
         name: str,
         command: str,
@@ -169,7 +181,6 @@ def build_hub_mcp(
         auto_requeue: StrictBool = True,
         env: Optional[dict[str, str]] = None,
     ) -> dict:
-        """Submit a single-GPU transparent borrowable job that runs on idle/lent GPUs and is automatically frozen into host RAM upon Owner CUDA activity."""
         return _client().preemption_submit_borrow(
             name=name,
             command=command,
@@ -180,13 +191,12 @@ def build_hub_mcp(
             env=env,
         )
 
-    @mcp.tool()
+    @_unified_tool("preemption_cancel_borrow")
     def preemption_cancel_borrow(
         borrow_id: str,
         node: Optional[str] = None,
         confirm: StrictBool = False,
     ) -> dict:
-        """Safely cancel a borrowable job by borrow_id (enforcing NVIDIA #53 suspend-before-kill; requires confirm=True)."""
         if confirm is not True:
             raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel borrow job {borrow_id}")
         bid = str(borrow_id).strip()
@@ -194,34 +204,30 @@ def build_hub_mcp(
             raise ValueError(f"Invalid borrow_id: {borrow_id!r}")
         return _client().preemption_cancel_borrow(bid, node=node)
 
-    @mcp.tool()
+    @_unified_tool("zone_storage_info")
     def zone_storage_info(zone: Optional[str] = None, refresh: StrictBool = False, subpath: Optional[str] = None) -> dict:
-        """Inspect Zone shared storage mount paths (/mnt/zone-shared), live mount health, disk usage, multi-level read-only listing, and HF_HUB_OFFLINE hints."""
         return _client().zone_storage(zone=zone, refresh=refresh, subpath=subpath or None)
 
-    @mcp.tool()
+    @_unified_tool("zone_storage_update")
     def zone_storage_update(
         zone: str,
         mount_path: str,
         probe_node: Optional[str] = None,
         note: Optional[str] = None,
     ) -> dict:
-        """Admin-only: update and persist a Zone's shared storage configuration (mount_path, optional probe_node, optional note)."""
         return _client().zone_storage_update(zone, mount_path, probe_node=probe_node, note=note)
 
-    @mcp.tool()
+    @_unified_tool("zone_storage_reset")
     def zone_storage_reset(zone: str, confirm: StrictBool = False) -> dict:
-        """Admin-only: remove a Zone's custom shared storage override and restore defaults (requires confirm=True)."""
         if confirm is not True:
             raise ValueError(f"Pass confirm=True after explicit admin confirmation to reset zone storage {zone}")
         return _client().zone_storage_reset(zone)
 
-    @mcp.tool()
+    @_unified_tool("scnet_hpc_queues")
     def scnet_hpc_queues(
         clusterId: Optional[str] = None,
         jobManagerId: Optional[str] = None,
     ) -> dict:
-        """Query read-only SCNet HPC/Slurm clusters and queues (freeNodes, totalNodes, maxCpus, maxDcu, maxWallTime). Auto-discovers authorized regions and jobManagerId when omitted."""
         cli = _client()
         clusters_res = cli.scnet_hpc_clusters(cluster_id=clusterId)
         if not clusters_res.get("configured"):
@@ -238,16 +244,15 @@ def build_hub_mcp(
         merged.setdefault("clusters", clusters_res.get("clusters") or [])
         return merged
 
-    @mcp.tool()
+    @_unified_tool("scnet_hpc_jobs")
     def scnet_hpc_jobs(
         clusterId: Optional[str] = None,
         jobManagerId: Optional[str] = None,
         limit: Optional[int] = 50,
     ) -> dict:
-        """List read-only SCNet HPC/Slurm jobs with state, queue, nodes, ppn, dcu, and workDir."""
         return _client().scnet_hpc_jobs(cluster_id=clusterId, job_manager_id=jobManagerId, limit=limit)
 
-    @mcp.tool()
+    @_unified_tool("scnet_hpc_submit")
     def scnet_hpc_submit(
         clusterId: str,
         queue: str,
@@ -262,7 +267,6 @@ def build_hub_mcp(
         acceleratorType: Optional[str] = None,
         allowLowPpn: StrictBool = False,
     ) -> dict:
-        """Submit an SCNet HPC/Slurm BW1000/DCU job via OpenAPI v2 (enforces ppn >= 15 by default unless allowLowPpn=True)."""
         return _client().scnet_hpc_submit(
             cluster_id=clusterId,
             queue=queue,
@@ -278,14 +282,13 @@ def build_hub_mcp(
             allow_low_ppn=allowLowPpn,
         )
 
-    @mcp.tool()
+    @_unified_tool("scnet_hpc_cancel")
     def scnet_hpc_cancel(
         clusterId: str,
         jobId: str,
         confirm: StrictBool = False,
         jobManagerId: Optional[str] = None,
     ) -> dict:
-        """Cancel an active SCNet HPC/Slurm job by jobId on clusterId (requires confirm=True)."""
         if confirm is not True:
             raise ValueError(f"Pass confirm=True after explicit user confirmation to cancel SCNet HPC job {jobId}")
         jid = str(jobId).strip()
@@ -293,15 +296,14 @@ def build_hub_mcp(
             raise ValueError(f"Invalid jobId: {jobId!r}")
         return _client().scnet_hpc_cancel(clusterId, jid, confirm=True, job_manager_id=jobManagerId)
 
-    @mcp.tool()
+    @_unified_tool("scnet_efile_ls")
     def scnet_efile_ls(
         clusterId: str,
         path: Optional[str] = None,
     ) -> dict:
-        """List read-only entries in a remote SCNet HPC efile shared storage directory."""
         return _client().scnet_efile_ls(clusterId, path=path)
 
-    @mcp.tool()
+    @_unified_tool("cloud_slurm_attach")
     def cloud_slurm_attach(
         provider: str,
         instance_id: str,
@@ -315,7 +317,6 @@ def build_hub_mcp(
         port: Optional[int] = None,
         user: Optional[str] = None,
     ) -> dict:
-        """Admin-only: attach a running cloud compute instance (AutoDL / SCNet / MornAI) to Slurm (default partition zone-cloud) and register dashboard telemetry."""
         prov = str(provider).strip().lower()
         if prov not in ("autodl", "scnet", "mornai"):
             raise ValueError(f"Unsupported cloud provider: {provider!r}")
@@ -336,13 +337,12 @@ def build_hub_mcp(
             user=user,
         )
 
-    @mcp.tool()
+    @_unified_tool("cloud_slurm_detach")
     def cloud_slurm_detach(
         provider: str,
         instance_id: str,
         confirm: StrictBool = False,
     ) -> dict:
-        """Admin-only: detach an attached cloud compute instance from Slurm and clean up tunnel and config entries (requires confirm=True)."""
         if confirm is not True:
             raise ValueError(
                 f"Pass confirm=True after explicit admin confirmation to detach cloud instance {provider}/{instance_id}"

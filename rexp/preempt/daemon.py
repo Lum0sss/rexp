@@ -287,6 +287,42 @@ def _read_host_boot_id() -> str:
         return ""
 
 
+def _collect_borrow_env_pids(borrow_id: str, *, proc_root: Path = Path("/proc")) -> list[int]:
+    """Return all live non-zombie PIDs carrying `REXP_BORROW_ID=<borrow_id>` in `/proc/<pid>/environ`."""
+    clean_id = str(borrow_id or "").strip()
+    if not clean_id:
+        return []
+    if proc_root == Path("/proc") and sys.platform != "linux":
+        return []
+    marker = f"REXP_BORROW_ID={clean_id}".encode("utf-8", errors="ignore")
+    found: list[int] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    self_pid = os.getpid()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        p = int(entry.name)
+        if p <= 0 or p == self_pid:
+            continue
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen < 0:
+                continue
+            fields = stat_txt[rparen + 2 :].split()
+            if not fields or fields[0] == "Z":
+                continue
+            env_raw = (entry / "environ").read_bytes()
+            if marker in env_raw.split(b"\x00"):
+                found.append(p)
+        except (OSError, ValueError):
+            continue
+    return sorted(found)
+
+
 def _pgid_has_borrow_member(pgid: int, borrow_id: str) -> bool:
     """Return True iff at least one live process in `pgid` carries `REXP_BORROW_ID=<borrow_id>`."""
     if sys.platform != "linux" or pgid <= 1 or not borrow_id:
@@ -1477,6 +1513,32 @@ class PreemptDaemon:
             if t.is_alive():
                 t.join(timeout=3.0)
         self._threads = []
+        # Symmetrically reclaim all BORROWED_FROM_OWNER / checkpointed owner GPUs so borrowers
+        # are terminated (respecting #53 suspend-before-kill) and live Slurm owners are restored
+        # (shm reset to REXP_STATE_ACTIVE, checkpointed=0) BEFORE removing sockets.
+        with self._lock:
+            owner_reclaim_gpus = sorted(
+                {
+                    g_idx
+                    for g_idx, sm in self._machines.items()
+                    if sm.state == GpuPreemptState.BORROWED_FROM_OWNER
+                }
+                | {
+                    g_idx
+                    for g_idx, owner in self._owners.items()
+                    if owner.lent or owner.checkpointed
+                }
+            )
+        for g_idx in owner_reclaim_gpus:
+            try:
+                self.reclaim_gpu(
+                    g_idx,
+                    reason="daemon_shutdown",
+                    trigger="daemon_shutdown",
+                    terminate_borrower=True,
+                )
+            except Exception:
+                _LOG.exception("Failed to reclaim lent/checkpointed owner on GPU %d during stop()", g_idx)
         # Cleanly terminate active BORROWED_FROM_FREE borrowers (respecting #53 suspend-before-kill)
         # so stopping rexp-preemptd NEVER leaves orphaned borrowers colliding with future Slurm jobs.
         with self._lock:
@@ -2280,6 +2342,7 @@ class PreemptDaemon:
         *,
         reason: str = "manual_reclaim",
         trigger: str = "admin_api",
+        terminate_borrower: bool = False,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         glock = self._get_gpu_lock(gpu_index)
@@ -2302,7 +2365,11 @@ class PreemptDaemon:
                     "state": cur_state.value,
                 }
 
-            if cur_state in (GpuPreemptState.IDLE_FREE, GpuPreemptState.DISABLED) and borr is None:
+            if (
+                cur_state in (GpuPreemptState.IDLE_FREE, GpuPreemptState.DISABLED)
+                and borr is None
+                and not (owner is not None and (owner.lent or owner.checkpointed))
+            ):
                 return {
                     "node": self.node_id,
                     "gpuIndex": gpu_index,
@@ -2315,9 +2382,36 @@ class PreemptDaemon:
                 if sm.can_transition(GpuPreemptState.RECLAIMING):
                     sm.transition(GpuPreemptState.RECLAIMING, reason=reason)
 
-            # Step 1: Freeze (or safely evict) active borrower strictly under glock (NO self._lock held!)
+            should_terminate = bool(terminate_borrower or trigger == "daemon_shutdown")
+            # Step 1: Freeze (or terminate on daemon_shutdown / freeze fallback) active borrower strictly under glock (NO self._lock held!)
             if borr is not None and borr.state == BorrowJobState.RUNNING:
-                if _pid_matches_starttime(borr.pid, borr.pid_starttime_ticks):
+                if should_terminate:
+                    self._terminate_borrower_locked(borr, suspend_before_kill=True, gpu_index=gpu_index)
+                    now = _now_ms()
+                    with self._lock:
+                        borr.state = BorrowJobState.QUEUED if borr.auto_requeue else BorrowJobState.CANCELLED
+                        borr.pid = None
+                        borr.pgid = None
+                        borr.pid_starttime_ticks = None
+                        borr.cuda_pids = []
+                        borr.cuda_pid_starttimes = {}
+                        borr.scope_unit = ""
+                        borr.last_error = reason
+                        borr.updated_at_ms = now
+                        if borr.state in TERMINAL_BORROW_STATES:
+                            borr.finished_at_ms = now
+                        self.db.upsert_borrow_job(borr)
+                        if borr.state in TERMINAL_BORROW_STATES:
+                            self._prune_terminal_jobs_locked()
+                    self._record_event(
+                        gpu_index=gpu_index,
+                        event="EVICT_BORROWER",
+                        trigger=trigger,
+                        borrow_id=borr.borrow_id,
+                        owner_job_id=owner.job_id if owner else None,
+                        detail=f"Terminated borrower during {trigger} (requeued={borr.state == BorrowJobState.QUEUED})",
+                    )
+                elif _pid_matches_starttime(borr.pid, borr.pid_starttime_ticks):
                     borr_vram = self._borrower_vram_mib(gpu_index, borr)
                     headroom = check_memory_headroom(
                         borr_vram,
@@ -3183,14 +3277,32 @@ class PreemptDaemon:
 
         root_verified = bool(job.pid and _pid_matches_starttime(job.pid, job.pid_starttime_ticks))
         pgid = job.pgid
-        if (
+        pgid_verified = bool(
             sys.platform != "win32"
             and pgid is not None
             and pgid > 1
             and pgid != own_pgid
-            and hasattr(os, "killpg")
             and (root_verified or _pgid_has_borrow_member(pgid, job.borrow_id))
-        ):
+        )
+
+        # Snapshot ALL managed borrower PIDs BEFORE issuing any kill so children that called
+        # setsid()/setpgid() (separate PGID from job.pgid) are also cleanly terminated.
+        managed_pids: set[int] = set(_collect_borrow_env_pids(job.borrow_id))
+        if root_verified or pgid_verified:
+            managed_pids.update(
+                _collect_process_tree_pids(
+                    job.pid if root_verified else None,
+                    pgid if pgid_verified else None,
+                )
+            )
+            if root_verified and job.pid:
+                managed_pids.add(int(job.pid))
+        for cp in job.cuda_pids:
+            if _pid_matches_starttime(cp, job.cuda_pid_starttimes.get(cp)):
+                managed_pids.add(int(cp))
+        managed_pids.discard(os.getpid())
+
+        if pgid_verified and pgid is not None and hasattr(os, "killpg"):
             try:
                 os.killpg(pgid, kill_sig)
             except ProcessLookupError:
@@ -3198,9 +3310,9 @@ class PreemptDaemon:
             except OSError as exc:
                 _LOG.debug("os.killpg(%s, %s) failed: %s", pgid, kill_sig, exc)
 
-        if root_verified and job.pid:
+        for p in sorted(managed_pids):
             try:
-                os.kill(job.pid, kill_sig)
+                os.kill(p, kill_sig)
             except OSError:
                 pass
 

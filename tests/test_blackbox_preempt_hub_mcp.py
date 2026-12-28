@@ -675,10 +675,28 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 expected_26 = {spec["name"] for spec in MCP_TOOL_SPECS}
                 self.assertEqual(len(expected_26), 26)
 
-                # 1. Exact 26-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py!
+                # 1. Exact 26-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
+                #    including tool names, descriptions, and ToolAnnotations (readOnlyHint/destructiveHint/idempotentHint/openWorldHint)!
+                from mcp.server.fastmcp.exceptions import ToolError
+
                 stdio_unified = build_hub_mcp(base_url=base_url, include_legacy=False)
-                stdio_names = {tool.name for tool in asyncio.run(stdio_unified.list_tools())}
+                stdio_tools = asyncio.run(stdio_unified.list_tools())
+                stdio_by_name = {tool.name: tool for tool in stdio_tools}
+                stdio_names = set(stdio_by_name.keys())
                 self.assertEqual(stdio_names, expected_26)
+
+                specs_by_name = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
+                for tname, spec in specs_by_name.items():
+                    tool_obj = stdio_by_name[tname]
+                    self.assertEqual(tool_obj.description, spec["description"], f"Description mismatch for {tname}")
+                    self.assertIsNotNone(tool_obj.annotations, f"Missing ToolAnnotations for stdio tool {tname}")
+                    exp_ann = spec.get("annotations") or {}
+                    for ann_key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                        self.assertEqual(
+                            getattr(tool_obj.annotations, ann_key),
+                            exp_ann.get(ann_key),
+                            f"Annotation {ann_key} mismatch for stdio tool {tname}",
+                        )
 
                 asgi_fastmcp = build_kernel_fastmcp(
                     srv._hub_kernel,
@@ -699,7 +717,11 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     blocks = res[0] if isinstance(res, tuple) else res
                     return json.loads(blocks[0].text)
 
-                # 2. Preemption round-trip via HubClient & stdio MCP (including confirm guard!)
+                # Verify slurm_submit_job accepts command=None for interactive jobs (matching HTTP/ASGI)
+                inter_res = _call_stdio("slurm_submit_job", {"name": "stdio-inter", "job_kind": "interactive"})
+                self.assertTrue(inter_res.get("ok") or inter_res.get("jobId"))
+
+                # 2. Preemption round-trip via HubClient & stdio MCP (testing StrictBool confirm via real call_tool()!)
                 cli = HubClient(base_url=base_url, token="")
                 p_st = _call_stdio("preemption_status", {})
                 self.assertTrue(p_st["data"]["enabled"])
@@ -710,10 +732,14 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     {"name": "stdio-borrow", "command": "echo ok", "node": "node-flagship", "gpu_index": 3},
                 )
                 bid = sub_res["data"]["borrowId"]
-                cancel_borrow_tool = stdio_unified._tool_manager.get_tool("preemption_cancel_borrow")
                 for bad_confirm in (False, "true", "false", 1):
-                    with self.assertRaises(ValueError):
-                        cancel_borrow_tool.fn(borrow_id=bid, confirm=bad_confirm)
+                    with self.assertRaises(ToolError):
+                        asyncio.run(
+                            stdio_unified.call_tool(
+                                "preemption_cancel_borrow",
+                                {"borrow_id": bid, "confirm": bad_confirm},
+                            )
+                        )
                 can_res = _call_stdio("preemption_cancel_borrow", {"borrow_id": bid, "node": "node-flagship", "confirm": True})
                 self.assertEqual(can_res["data"]["state"], "CANCELLED")
 
@@ -747,10 +773,14 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 self.assertTrue(hpc_sub.get("ok"))
                 hpc_jid = str(hpc_sub["jobId"])
 
-                scnet_cancel_tool = stdio_unified._tool_manager.get_tool("scnet_hpc_cancel")
-                for bad_confirm in (False, "true", 1):
-                    with self.assertRaises(ValueError):
-                        scnet_cancel_tool.fn(clusterId=cid, jobId=hpc_jid, confirm=bad_confirm)
+                for bad_confirm in (False, "true", "false", 1):
+                    with self.assertRaises(ToolError):
+                        asyncio.run(
+                            stdio_unified.call_tool(
+                                "scnet_hpc_cancel",
+                                {"clusterId": cid, "jobId": hpc_jid, "confirm": bad_confirm},
+                            )
+                        )
                 with self.assertRaises(HubClientError) as err_no_conf:
                     cli.scnet_hpc_cancel(cid, hpc_jid, confirm=False)
                 self.assertEqual(err_no_conf.exception.status, 400)
@@ -773,10 +803,14 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 atts1 = cli.cloud_slurm_attachments()
                 self.assertTrue(any(a["instanceId"] == c_id for a in atts1["attachments"]))
 
-                detach_tool = stdio_unified._tool_manager.get_tool("cloud_slurm_detach")
-                for bad_confirm in (False, "true", 1):
-                    with self.assertRaises(ValueError):
-                        detach_tool.fn(provider=c_prov, instance_id=c_id, confirm=bad_confirm)
+                for bad_confirm in (False, "true", "false", 1):
+                    with self.assertRaises(ToolError):
+                        asyncio.run(
+                            stdio_unified.call_tool(
+                                "cloud_slurm_detach",
+                                {"provider": c_prov, "instance_id": c_id, "confirm": bad_confirm},
+                            )
+                        )
                 with self.assertRaises(HubClientError) as err_det_no_conf:
                     cli.cloud_slurm_detach(c_prov, c_id, confirm=False)
                 self.assertEqual(err_det_no_conf.exception.status, 400)

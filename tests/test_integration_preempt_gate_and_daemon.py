@@ -528,6 +528,7 @@ class TestPreemptGateAndDaemonIntegration(unittest.TestCase):
         min_idle_s: float = 1.0,
         poll_interval_s: float = 0.2,
     ) -> tuple[PreemptConfig, Path, Path, Path]:
+        tmp.mkdir(parents=True, exist_ok=True)
         gpu_list = gpus if gpus is not None else [0]
         ckpt_log = tmp / "ckpt.jsonl"
         ckpt_state = tmp / "ckpt_state.json"
@@ -1450,13 +1451,105 @@ class TestPreemptGateAndDaemonIntegration(unittest.TestCase):
                 self.assertTrue(advanced, "setsid() child MUST be SIGCONTed and resume progress!")
 
                 daemon.cancel_borrow(bid)
-                # Ensure setsid child was terminated too
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                from rexp.preempt.daemon import _pid_alive
+
+                reap_deadline = time.monotonic() + 5.0
+                while time.monotonic() < reap_deadline and _pid_alive(child_pid):
+                    time.sleep(0.05)
+                self.assertFalse(
+                    _pid_alive(child_pid),
+                    "setsid() child MUST be reaped by _terminate_borrower_tree on cancel_borrow!",
+                )
             finally:
                 daemon.stop()
+
+    def test_daemon_stop_restores_borrowed_from_owner_checkpointed_gpu(self) -> None:
+        """P1-3 regression: PreemptDaemon.stop() terminates active borrower, restores checkpointed State B owner, and resets shm to ACTIVE(checkpointed=0)."""
+        from rexp.preempt.daemon import _pid_alive
+
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg, ckpt_log, _ckpt_state, probe_json = self._make_daemon_env(tmp, gpus=[0], min_idle_s=1.0, poll_interval_s=60.0)
+            daemon = PreemptDaemon(cfg)
+            daemon.start()
+            owner_proc: subprocess.Popen[str] | None = None
+            try:
+                reg = daemon.register_owner(job_id="7701", gpu_index=0, uid=os.getuid())
+                owner_shm = Path(reg["shmPath"])
+                owner_proc = subprocess.Popen(
+                    [str(self.harness_bin), str(self.driver_so), "owner_wait_usr1"],
+                    env={
+                        **os.environ,
+                        "LD_PRELOAD": str(self.gate_so),
+                        "REXP_GATE_SHM": str(owner_shm),
+                        "REXP_GATE_SOCK": str(cfg.gate_socket_path),
+                        "SLURM_JOB_ID": "7701",
+                    },
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                _wait_line(owner_proc, "READY")
+                daemon.register_owner(job_id="7701", gpu_index=0, uid=os.getuid(), pid=owner_proc.pid)
+
+                probe_json.write_text(
+                    json.dumps(
+                        {
+                            "gpus": [{"index": 0, "util": 0, "memUsedMiB": 2048, "memTotalMiB": 32768, "uuid": "GPU-0"}],
+                            "procs": [{"uuid": "GPU-0", "pid": owner_proc.pid, "usedMemoryMiB": 2048, "name": "owner"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                daemon.poll_once()
+
+                sub = daemon.submit_borrow({"name": "stop-restore-borrow", "command": "sleep 60", "gpuIndex": 0})
+                bid = sub["borrowId"]
+                owner = daemon._owners[0]
+                owner.vram_mib = 2048
+                lent_ok = daemon._try_lend_owner_gpu_locked(0, owner)
+                self.assertTrue(lent_ok, "Expected State B lend to succeed")
+
+                borr_job = daemon._borrow_jobs[bid]
+                borr_pid = borr_job.pid
+                self.assertIsNotNone(borr_pid)
+                self.assertTrue(_pid_alive(borr_pid))
+                self.assertEqual(daemon._machines[0].state, GpuPreemptState.BORROWED_FROM_OWNER)
+                self.assertTrue(owner.checkpointed)
+                shm_lent = read_shm(owner_shm)
+                self.assertEqual(shm_lent["state"], REXP_STATE_LENT_OWNER)
+                self.assertEqual(shm_lent["checkpointed"], 1)
+
+                # Stop daemon cleanly while GPU 0 is BORROWED_FROM_OWNER with checkpointed State B owner!
+                daemon.stop()
+
+                # 1. Borrower must be terminated
+                reap_deadline = time.monotonic() + 5.0
+                while time.monotonic() < reap_deadline and _pid_alive(borr_pid):
+                    time.sleep(0.05)
+                self.assertFalse(_pid_alive(borr_pid), "Borrower process must be terminated on daemon.stop()")
+
+                # 2. Owner must have been restored via cuda-checkpoint and shm reset to ACTIVE(checkpointed=0)
+                actions = [json.loads(ln) for ln in ckpt_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                owner_actions = [a["action"] for a in actions if a["pid"] == owner_proc.pid]
+                self.assertIn("restore", owner_actions)
+                self.assertIn("unlock", owner_actions)
+
+                shm_after = read_shm(owner_shm)
+                self.assertEqual(shm_after["state"], REXP_STATE_ACTIVE)
+                self.assertEqual(shm_after["checkpointed"], 0)
+                self.assertFalse(cfg.gate_socket_path.exists())
+
+                # 3. Owner process can proceed with CUDA calls even after daemon stopped!
+                os.kill(owner_proc.pid, signal.SIGUSR1)
+                _wait_line(owner_proc, "OWNER_UNBLOCKED", timeout_s=5.0)
+                self.assertEqual(owner_proc.wait(timeout=5.0), 0)
+            finally:
+                if owner_proc is not None and owner_proc.poll() is None:
+                    owner_proc.kill()
+                    owner_proc.wait(timeout=3.0)
+                if daemon._running:
+                    daemon.stop()
 
 
 if __name__ == "__main__":

@@ -779,11 +779,22 @@ def _resolve_healthy_dcu_indices(
     node: Mapping[str, Any],
     live_node: Mapping[str, Any] | None,
     excluded_set: set[int],
+    known_real_indices: Sequence[int] | None = None,
 ) -> tuple[list[int] | None, bool]:
     """Return `(healthy_indices_or_none, all_known_excluded)` when `excluded_set` is non-empty."""
     if not excluded_set:
         return None, False
     known: set[int] = set()
+    if known_real_indices is not None:
+        for raw_i in known_real_indices:
+            if isinstance(raw_i, bool):
+                continue
+            try:
+                idx_val = int(raw_i)
+            except (TypeError, ValueError):
+                continue
+            if idx_val >= 0:
+                known.add(idx_val)
     for src in (live_node, node):
         if not isinstance(src, Mapping):
             continue
@@ -829,6 +840,7 @@ def _synthesize_shielded_dcu(idx: int, excl_reasons: Mapping[str, str], default_
         "processes": [],
         "excluded": True,
         "excludedReason": excl_reasons.get(str(idx), "hardware_fault"),
+        "_syntheticExcluded": True,
     }
 
 
@@ -887,7 +899,17 @@ class HygonDcuCollector:
 
         healthy_idxs: list[int] | None = None
         if command is None and excluded_set:
-            healthy_idxs, all_excluded = _resolve_healthy_dcu_indices(node, live_node, excluded_set)
+            known_real_indices = (
+                ctx.store.get_known_real_gpu_indices(node_id)
+                if hasattr(ctx.store, "get_known_real_gpu_indices")
+                else None
+            )
+            healthy_idxs, all_excluded = _resolve_healthy_dcu_indices(
+                node,
+                live_node,
+                excluded_set,
+                known_real_indices=known_real_indices,
+            )
             if all_excluded:
                 shielded = [_synthesize_shielded_dcu(i, excl_reason_map, default_name) for i in sorted(excluded_set)]
                 ctx.store.set_channel_status(

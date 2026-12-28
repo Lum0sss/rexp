@@ -653,12 +653,30 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
             server_username="mallory_remote",
             uid=1000,
         )
-        self.hub_store.upsert_user_node_binding(
-            username="sysuser",
-            node_id="node-a",
-            server_username="sys_remote",
-            uid=500,
+        from rexp.hub.store import AccountBindingError
+
+        # HubStore.upsert_user_node_binding MUST reject system UIDs < 1000 with 400 INVALID_UID
+        with self.assertRaises(AccountBindingError) as low_uid_err:
+            self.hub_store.upsert_user_node_binding(
+                username="sysuser",
+                node_id="node-a",
+                server_username="sys_remote",
+                uid=500,
+            )
+        self.assertEqual(low_uid_err.exception.status, 400)
+        self.assertEqual(low_uid_err.exception.code, "INVALID_UID")
+
+        # Seed legacy pre-hardening uid=500 row via SQLite to prove jobs.py defense-in-depth still blocks it
+        self.hub_store._conn.execute(
+            """
+            INSERT INTO user_node_bindings(
+                username, node_id, node_instance_id, uid, verified_at,
+                server_username, auth_provider, linked_legacy_user, updated_at
+            ) VALUES (?, ?, '', ?, '2026-01-01T00:00:00Z', ?, 'forward-auth', NULL, '2026-01-01T00:00:00Z')
+            """,
+            ("sysuser", "node-a", 500, "sys_remote"),
         )
+        self.hub_store._conn.commit()
 
         with (
             mock.patch.object(account_bindings_mod, "pwd", fake_pwd),
@@ -1024,112 +1042,216 @@ class KernelSlurmMultiUserIntegrationTests(unittest.TestCase):
         finally:
             slurm.submit_as_user = orig_submit_as_user
 
-        # 2. jobs.py submit_job includes spec.workdir in allowed_roots for outputPath/errorPath
-        #    (tested with a real JobsModulePlugin router & scheduler with empty extra_log_roots
-        #     so old jobs.py fails 400 FORBIDDEN_LOG_PATH while new jobs.py passes 200).
-        from rexp.hub.kernel.host import Router
+        # 2. P0-1 Confused Deputy Slurm Log Sandbox & Cross-User report_job_progress Enforcement
+        #    Tested with REAL SlurmSchedulerPlugin + REAL MockSlurmSchedulerPlugin (ZERO stub schedulers!).
+        from rexp.hub.plugins.schedulers.slurm import MockSlurmSchedulerPlugin
 
-        submitted_specs: list[SubmitJobSpec] = []
+        hub_db_path = Path(self.hub_store.db_path)
+        hub_dir_posix = hub_db_path.parent.as_posix()
+        plugins_yaml_posix = self.manifest.as_posix()
+        hub_db_posix = hub_db_path.as_posix()
 
-        class _RecordingScheduler:
-            id = "slurm"
-            submit_as_user = False
-            log_dir = "/var/tmp/rexp-default-slurm-logs"
-            extra_log_roots: list[str] = []
+        # 2a. Non-admin writer submitting workdir="/home" or Hub dir + explicit outputPath/errorPath
+        #     targeting plugins.yaml / hub.db / /root/.bash_history MUST be rejected with 400 FORBIDDEN_LOG_PATH!
+        attack_cases = [
+            ("/home", "/home/hubowner/.rexp-hub/plugins.yaml"),
+            ("/home/hubowner", "/home/hubowner/.rexp-hub/plugins.yaml"),
+            ("/home/hubowner/.rexp-hub", "/home/hubowner/.rexp-hub/hub.db"),
+            ("/root", "/root/.bash_history"),
+            ("/data/rexp-alice-project", "/data/rexp-alice-project/secret.txt"),
+            ("/home", plugins_yaml_posix),
+            ("/home", hub_db_posix),
+        ]
+        for bad_wd, bad_out in attack_cases:
+            st_atk, b_atk = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {
+                    "name": "confused-deputy",
+                    "command": "echo hi",
+                    "workdir": bad_wd,
+                    "outputPath": bad_out,
+                },
+            )
+            self.assertEqual(st_atk, 400, f"workdir={bad_wd} outputPath={bad_out} -> {st_atk} {b_atk}")
+            self.assertIn(b_atk["errorDetail"]["code"], ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
 
-            def is_available(self) -> bool:
-                return True
+            st_err_atk, b_err_atk = self._call(
+                "POST",
+                "/api/plugins/jobs/submit",
+                "alice",
+                {
+                    "name": "confused-deputy-err",
+                    "command": "echo hi",
+                    "workdir": bad_wd,
+                    "errorPath": bad_out,
+                },
+            )
+            self.assertEqual(st_err_atk, 400, f"workdir={bad_wd} errorPath={bad_out} -> {st_err_atk} {b_err_atk}")
+            self.assertIn(b_err_atk["errorDetail"]["code"], ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
 
-            def submit_job(self, spec: SubmitJobSpec) -> dict:
-                submitted_specs.append(spec)
-                return {"ok": True, "jobId": "8899", "details": {"stdout": spec.output_path, "stderr": spec.error_path}}
+        # 2b. Direct SlurmSchedulerPlugin & MockSlurmSchedulerPlugin MUST reject explicit output_path under workdir
+        #     when not inside admin-configured allowed_log_roots!
+        for sched_inst in (slurm, MockSlurmSchedulerPlugin()):
+            spec_bad = SubmitJobSpec.from_dict(
+                {
+                    "name": "direct-sched-check",
+                    "command": "echo hi",
+                    "workdir": "/data/rexp-alice-project",
+                    "outputPath": "/data/rexp-alice-project/train.out",
+                }
+            )
+            with self.assertRaises(ValueError):
+                sched_inst.submit_job(spec_bad)
 
-        jobs_router = Router()
-        rec_sched = _RecordingScheduler()
-        jobs_ctx = SimpleNamespace(
-            store=self.kernel.plugin_host.store,
-            registry=self.kernel.registry,
-            ssh_runner=self.kernel.plugin_host.ssh_runner,
-            get_scheduler=lambda: rec_sched,
-            get_provider=lambda _pid: None,
-            get_hub_store=lambda: self.hub_store,
-            get_plugin_config=lambda: {},
-        )
-        jobs_mod.JobsModulePlugin().register_routes(jobs_router, jobs_ctx)
-
-        headers_alice = self._headers("alice", groups="members")
-        auth_alice = self.kernel.plugin_host.authenticate(headers_alice, remote_addr="127.0.0.1")
-        workdir = "/data/rexp-alice-project"
-        out_file = f"{workdir}/logs/train.out"
-        err_file = f"{workdir}/logs/train.err"
-
-        handled_ok, res_wd = jobs_router.dispatch(
+        # 2c. Unsafe workdir (/home, /root, Hub home) with NO explicit outputPath falls back to /tmp
+        #     instead of writing logs into /home or Hub home!
+        self.calls.clear()
+        st_fb_home, b_fb_home = self._call(
             "POST",
             "/api/plugins/jobs/submit",
-            headers=headers_alice,
-            body={
-                "name": "workdir-logs",
-                "command": "python train.py",
-                "workdir": workdir,
-                "outputPath": out_file,
-                "errorPath": err_file,
-            },
-            user=auth_alice,
+            "alice",
+            {"name": "unsafe-wd-home", "command": "echo hi", "workdir": "/home"},
         )
-        self.assertTrue(handled_ok)
-        self.assertEqual(res_wd["jobId"], "8899")
-        self.assertEqual(submitted_specs[-1].output_path, out_file)
-        self.assertEqual(submitted_specs[-1].error_path, err_file)
+        self.assertEqual(st_fb_home, 200, b_fb_home)
+        self.assertTrue(
+            str(b_fb_home["details"]["stdout"]).startswith("/tmp/rexp-slurm-"),
+            f"Expected /tmp fallback for unsafe workdir=/home, got {b_fb_home['details']['stdout']!r}",
+        )
 
-        # Paths outside both log_dir and spec.workdir remain rejected with 400 FORBIDDEN_LOG_PATH
-        with self.assertRaises(RouteError) as out_err:
-            jobs_router.dispatch(
+        # Safe user workdir (/home/alice_remote/proj) with submit_as_user=True uses auto-generated log in workdir
+        st_safe_wd, b_safe_wd = self._call(
+            "POST",
+            "/api/plugins/jobs/submit",
+            "alice",
+            {"name": "safe-wd-proj", "command": "echo hi", "workdir": "/home/alice_remote/proj"},
+        )
+        self.assertEqual(st_safe_wd, 200, b_safe_wd)
+        self.assertEqual(
+            b_safe_wd["details"]["stdout"],
+            f"/home/alice_remote/proj/rexp-slurm-{b_safe_wd['jobId']}.out",
+        )
+
+        # 2d. GET /api/plugins/jobs/:id/logs blocks confused-deputy reads even if DB metadata has unsafe paths!
+        store = self.kernel.plugin_host.store
+        store.save_job_meta("8910", user="alice_kss", workdir=self.root.as_posix(), stdout=plugins_yaml_posix)
+        st_log_cfg, b_log_cfg = self._call("GET", "/api/plugins/jobs/8910/logs", "alice")
+        self.assertEqual(st_log_cfg, 403, b_log_cfg)
+        self.assertEqual(b_log_cfg["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+
+        store.save_job_meta("8911", user="alice_kss", workdir=hub_dir_posix, stdout=hub_db_posix)
+        st_log_db, b_log_db = self._call("GET", "/api/plugins/jobs/8911/logs", "alice")
+        self.assertEqual(st_log_db, 403, b_log_db)
+        self.assertEqual(b_log_db["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+
+        store.save_job_meta("8912", user="alice_kss", workdir="/root", stdout="/root/.bash_history")
+        st_log_root, b_log_root = self._call("GET", "/api/plugins/jobs/8912/logs", "alice")
+        self.assertEqual(st_log_root, 403, b_log_root)
+        self.assertEqual(b_log_root["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+
+        # Safe user workdir on disk: arbitrary filename is BLOCKED (403 FORBIDDEN_LOG_PATH),
+        # while exact auto-generated `rexp-slurm-<jobId>.out` is readable by owner alice & admin,
+        # and BLOCKED (403 FORBIDDEN) for non-owner bob!
+        alice_wd = self.root / "alice_safe_wd"
+        alice_wd.mkdir(parents=True, exist_ok=True)
+        (alice_wd / "secret.txt").write_text("ALICE_PRIVATE_SECRET\n", encoding="utf-8")
+        (alice_wd / "rexp-slurm-8913.out").write_text("ALICE_AUTO_LOG_LINE\n", encoding="utf-8")
+
+        store.save_job_meta(
+            "8914",
+            user="alice_kss",
+            workdir=alice_wd.as_posix(),
+            stdout=(alice_wd / "secret.txt").as_posix(),
+        )
+        st_log_arb, b_log_arb = self._call("GET", "/api/plugins/jobs/8914/logs", "alice")
+        self.assertEqual(st_log_arb, 403, b_log_arb)
+        self.assertEqual(b_log_arb["errorDetail"]["code"], "FORBIDDEN_LOG_PATH")
+
+        store.save_job_meta(
+            "8913",
+            user="alice_kss",
+            workdir=alice_wd.as_posix(),
+            stdout=(alice_wd / "rexp-slurm-8913.out").as_posix(),
+        )
+        st_log_alice, b_log_alice = self._call("GET", "/api/plugins/jobs/8913/logs", "alice")
+        self.assertEqual(st_log_alice, 200, b_log_alice)
+        self.assertIn("ALICE_AUTO_LOG_LINE", b_log_alice["content"])
+
+        st_log_bob, b_log_bob = self._call("GET", "/api/plugins/jobs/8913/logs", "bob")
+        self.assertEqual(st_log_bob, 403, b_log_bob)
+        self.assertEqual(b_log_bob["errorDetail"]["code"], "FORBIDDEN")
+
+        st_log_adm, b_log_adm = self._call_with_groups("GET", "/api/plugins/jobs/8913/logs", "admin_user", groups="admin")
+        self.assertEqual(st_log_adm, 200, b_log_adm)
+        self.assertIn("ALICE_AUTO_LOG_LINE", b_log_adm["content"])
+
+        # 2e. Admin-configured extraLogRoots continues allowing explicit POSIX outputPath + real local log read
+        extra_dir = self.root / "admin_extra_logs"
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        extra_local_out = (extra_dir / "train.out").as_posix()
+        (extra_dir / "train.out").write_text("ADMIN_EXTRA_ROOT_OK\n", encoding="utf-8")
+        orig_extra_roots = list(slurm.extra_log_roots)
+        slurm.extra_log_roots = ["/data/admin-shared-logs", extra_dir.as_posix()]
+        try:
+            st_ex_sub, b_ex_sub = self._call(
                 "POST",
                 "/api/plugins/jobs/submit",
-                headers=headers_alice,
-                body={
-                    "name": "outside-logs",
-                    "command": "python train.py",
-                    "workdir": workdir,
-                    "outputPath": "/data/rexp-elsewhere/sneaky.out",
+                "alice",
+                {
+                    "name": "extra-root-job",
+                    "command": "echo hi",
+                    "outputPath": "/data/admin-shared-logs/train.out",
                 },
-                user=auth_alice,
             )
-        self.assertEqual(out_err.exception.status, 400)
-        self.assertEqual(out_err.exception.code, "FORBIDDEN_LOG_PATH")
+            self.assertEqual(st_ex_sub, 200, b_ex_sub)
+            self.assertEqual(b_ex_sub["details"]["stdout"], "/data/admin-shared-logs/train.out")
 
-        # Forbidden system paths under /etc and root workdir remain rejected with 400
-        with self.assertRaises(RouteError) as etc_err:
-            jobs_router.dispatch(
-                "POST",
-                "/api/plugins/jobs/submit",
-                headers=headers_alice,
-                body={
-                    "name": "etc-logs",
-                    "command": "python train.py",
-                    "workdir": "/etc",
-                    "outputPath": "/etc/evil.out",
-                },
-                user=auth_alice,
-            )
-        self.assertEqual(etc_err.exception.status, 400)
-        self.assertIn(etc_err.exception.code, ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
+            store.save_job_meta("8919", user="alice_kss", stdout=extra_local_out)
+            st_ex_log, b_ex_log = self._call("GET", "/api/plugins/jobs/8919/logs", "alice")
+            self.assertEqual(st_ex_log, 200, b_ex_log)
+            self.assertIn("ADMIN_EXTRA_ROOT_OK", b_ex_log["content"])
+        finally:
+            slurm.extra_log_roots = orig_extra_roots
 
-        with self.assertRaises(RouteError) as root_err:
-            jobs_router.dispatch(
-                "POST",
-                "/api/plugins/jobs/submit",
-                headers=headers_alice,
-                body={
-                    "name": "root-logs",
-                    "command": "python train.py",
-                    "workdir": "/",
-                    "outputPath": "/data/evil.out",
-                },
-                user=auth_alice,
-            )
-        self.assertEqual(root_err.exception.status, 400)
-        self.assertIn(root_err.exception.code, ("FORBIDDEN_LOG_PATH", "INVALID_JOB_SPEC"))
+        # 2f. Cross-user report_job_progress MUST enforce ownership (bob -> 403, alice -> 200, admin -> 200)
+        store.save_job_meta("8920", user="alice_kss")
+        st_rep_bob, b_rep_bob = self._call(
+            "POST",
+            "/api/plugins/jobs/8920/report",
+            "bob",
+            {"progress": 50, "stage": "hijack"},
+        )
+        self.assertEqual(st_rep_bob, 403, b_rep_bob)
+        self.assertEqual(b_rep_bob["errorDetail"]["code"], "FORBIDDEN")
+
+        # Missing ownership metadata on report_job_progress also fails closed 403 for non-admin
+        st_rep_unk, b_rep_unk = self._call(
+            "POST",
+            "/api/plugins/jobs/8921/report",
+            "bob",
+            {"progress": 10},
+        )
+        self.assertEqual(st_rep_unk, 403, b_rep_unk)
+        self.assertEqual(b_rep_unk["errorDetail"]["code"], "FORBIDDEN")
+
+        st_rep_alice, b_rep_alice = self._call(
+            "POST",
+            "/api/plugins/jobs/8920/report",
+            "alice",
+            {"progress": 75, "stage": "epoch-3"},
+        )
+        self.assertEqual(st_rep_alice, 200, b_rep_alice)
+        self.assertEqual(b_rep_alice["data"]["progress"], 75.0)
+
+        st_rep_adm, b_rep_adm = self._call_with_groups(
+            "POST",
+            "/api/plugins/jobs/8921/report",
+            "admin_user",
+            groups="admin",
+            body={"progress": 100, "stage": "done"},
+        )
+        self.assertEqual(st_rep_adm, 200, b_rep_adm)
 
 
 if __name__ == "__main__":

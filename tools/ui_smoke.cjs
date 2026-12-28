@@ -22,6 +22,8 @@
 // Also covers the personal API Keys band at 1440 and 390 (list, minting disabled under the mock's
 // `none` auth with its reason, MCP / REST API wording, the admin 我的 / 全员 toggle on `?all=1`, the
 // manual refresh, no overflow, no API key in any DOM attribute) with element review shots.
+// Also covers the 插件与节点 role split at 1440 and 390 (checkSystemAdminSplit): the admin host
+// editor + its admin-only config read, no read-only node overview, binding picker fed by the snapshot.
 // Also covers the Google Colab section of the cloud page at 1440 and 390: the --mock Hub mounts the
 // colab module with the provider disabled, so the section is a calm standby card (how to enable the
 // provider, the per-account concurrency note rendered from the Hub's configured limit (the disabled
@@ -70,11 +72,14 @@ const errors = [];
 const notes = [];
 /** Every `/api/plugins/colab/*` request per page (`{ page, method, path }`), for checkColab. */
 const colabRequests = [];
+/** Every read of the admin-only static-ssh host config (`GET /api/plugins/nodes-admin/hosts`) per page. */
+const hostConfigReads = [];
 
 function track(page, tag) {
   page.on("request", (r) => {
     const url = r.url();
     if (url.startsWith(BASE) && url.includes("/api/plugins/colab/")) colabRequests.push({ page, method: r.method(), path: new URL(url).pathname });
+    if (url.startsWith(BASE) && r.method() === "GET" && new URL(url).pathname === "/api/plugins/nodes-admin/hosts") hostConfigReads.push({ page });
   });
   page.on("pageerror", (e) => errors.push(`[${tag}] pageerror: ${e.message}`));
   page.on("console", (m) => {
@@ -141,6 +146,20 @@ async function insideViewport(page, selector, viewport, label) {
 }
 
 const RFC1918 = /(?<![0-9.])(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})(?![0-9.])/;
+
+/**
+ * 插件与节点 role split, admin side (the --mock Hub runs `none` auth = admin): the static-ssh host
+ * editor is shown and its admin-only config route is read; the read-only node overview a viewer /
+ * writer gets instead is absent; the binding node picker lists the snapshot's nodes too. The
+ * non-admin side (no host-config request at all) is pinned by web/test/system-model.test.ts.
+ */
+async function checkSystemAdminSplit(page, tag) {
+  await page.waitForSelector('[data-testid="static-hosts"]', { timeout: 15_000 });
+  check((await page.locator('[data-testid="node-overview"]').count()) === 0, `${tag}: admin gets the host editor, not the read-only node overview`);
+  check(hostConfigReads.some((r) => r.page === page), `${tag}: admin reads the static-ssh host config`);
+  const picks = await page.locator('[data-testid="binding-node"] option').count();
+  check(picks >= 2, `${tag}: binding node picker lists the fleet (${Math.max(0, picks - 1)} nodes besides *)`);
+}
 
 async function checkAiCard(page, tag) {
   await page.waitForSelector('[data-testid="ai-integration"] [data-testid="ai-mcp-url"]', { timeout: 15_000 });
@@ -2107,6 +2126,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await nav(page, 4);
   await page.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
   await page.waitForSelector('[data-testid="account-bindings"]', { timeout: 15_000 });
+  await checkSystemAdminSplit(page, "desktop system");
   await checkAiCard(page, "desktop system");
   await page.locator('[data-testid="ai-tool-tiers"] button', { hasText: "slurm_cancel_job" }).click();
   check((await page.getByText(/confirm=true 二次确认）/).count()) >= 1, "tool chip reveals its purpose (slurm_cancel_job)");
@@ -2352,6 +2372,8 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
 
   await nav(m, 4);
   await m.waitForSelector('[data-testid="system-page"]', { timeout: 15_000 });
+  await m.waitForSelector('[data-testid="account-bindings"]', { timeout: 15_000 });
+  await checkSystemAdminSplit(m, "mobile system");
   await checkAiCard(m, "mobile system");
   await noTruncatedRadios(m, "AI 客户端");
   await lastRadioVisible(m, "AI 客户端", 390);

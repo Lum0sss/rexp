@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   CircleCheck,
   CircleMinus,
@@ -18,7 +18,10 @@ import { ConfirmDialog } from "../../components/ui/Dialog";
 import { Pill, type PillTone } from "../../components/ui/Pill";
 import { toast } from "../../components/ui/Toast";
 import { api, ApiError, errorText } from "../../lib/api";
-import type { AccountBinding, AuthUser, ProbeNodeUidResult, StaticHostConfig } from "../../types";
+import type { AccountBinding, AuthUser, ProbeNodeUidResult } from "../../types";
+import { ALL_NODES, bindingNodeName, bindingProbeNodeId, type BindingNodeOption } from "./system-model";
+
+const NO_NODES: ReadonlyArray<BindingNodeOption> = Object.freeze([]);
 
 type LoadState =
   | { kind: "loading" }
@@ -66,11 +69,15 @@ function hubBadge(b: Pick<AccountBinding, "hubStatus" | "hubLocalUser" | "uid">)
 
 export const AccountBindingsCard = memo(function AccountBindingsCard({
   user,
-  hosts,
+  nodeOptions = NO_NODES,
   reloadKey = "",
 }: {
   user: AuthUser | null;
-  hosts: StaticHostConfig[];
+  /**
+   * Bindable nodes from `resolveBindingNodeOptions` (admin host config merged with the viewer+
+   * snapshot; snapshot alone for everyone else). Pass a stable reference: the card is memoised.
+   */
+  nodeOptions?: ReadonlyArray<BindingNodeOption>;
   reloadKey?: string;
 }) {
   const isAdmin = user?.role === "admin";
@@ -96,25 +103,9 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
     };
   }, []);
 
-  const nodeOptions = useMemo(() => {
-    const items = hosts.map((h) => ({
-      id: h.slurmNode || h.id,
-      label: h.name && h.name !== (h.slurmNode || h.id) ? `${h.name} (${h.slurmNode || h.id})` : h.slurmNode || h.id,
-    }));
-    const seen = new Set<string>();
-    const deduped: Array<{ id: string; label: string }> = [];
-    for (const it of items) {
-      if (!seen.has(it.id)) {
-        seen.add(it.id);
-        deduped.push(it);
-      }
-    }
-    return deduped;
-  }, [hosts]);
-
   useEffect(() => {
-    if (nodeId !== "*" && !nodeOptions.some((o) => o.id === nodeId)) {
-      setNodeId("*");
+    if (nodeId !== ALL_NODES && !nodeOptions.some((o) => o.id === nodeId)) {
+      setNodeId(ALL_NODES);
     }
   }, [nodeId, nodeOptions]);
 
@@ -140,10 +131,11 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
   const handleProbe = async () => {
     const cleanNode = nodeId.trim();
     const cleanServer = serverUsername.trim();
-    if (!cleanNode || cleanNode === "*" || !cleanServer || probing) return;
+    if (!cleanNode || cleanNode === ALL_NODES || !cleanServer || probing) return;
     setProbing(true);
     try {
-      const res = await api.probeBindingUid({ nodeId: cleanNode, serverUsername: cleanServer });
+      // The binding key may be a Slurm node name; the probe resolves the node by its Hub id.
+      const res = await api.probeBindingUid({ nodeId: bindingProbeNodeId(cleanNode, nodeOptions), serverUsername: cleanServer });
       if (!mountedRef.current) return;
       setProbeResult(res);
       setUidText(String(res.uid));
@@ -167,7 +159,7 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
   const handleSave = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const cleanUser = username.trim();
-    const cleanNode = nodeId.trim() || "*";
+    const cleanNode = nodeId.trim() || ALL_NODES;
     const cleanServer = serverUsername.trim();
     if (!cleanUser || !cleanServer || saving) return;
 
@@ -280,7 +272,7 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
                 }}
                 className={INPUT_CLS}
               >
-                <option value="*">*（全节点统一账号）</option>
+                <option value={ALL_NODES}>*（全节点统一账号）</option>
                 {nodeOptions.map((n) => (
                   <option key={n.id} value={n.id}>
                     {n.label}
@@ -308,9 +300,9 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
                   size="sm"
                   variant="secondary"
                   icon={Search}
-                  disabled={nodeId === "*" || !serverUsername.trim() || probing}
+                  disabled={nodeId === ALL_NODES || !serverUsername.trim() || probing}
                   onClick={() => void handleProbe()}
-                  title={nodeId === "*" ? "请选择具体节点后再探测 UID" : "通过 SSH 在目标节点执行 id -u 探测真实 UID"}
+                  title={nodeId === ALL_NODES ? "请选择具体节点后再探测 UID" : "通过 SSH 在目标节点执行 id -u 探测真实 UID"}
                   data-testid="binding-probe-uid"
                 >
                   {probing ? "探测中" : "探测 UID"}
@@ -385,6 +377,8 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
           <ul data-testid="binding-list" className="divide-y divide-line overflow-hidden rounded-lg ring-1 ring-inset ring-line">
             {bindings.map((b) => {
               const badge = hubBadge(b);
+              const allNodes = b.nodeId === ALL_NODES;
+              const nodeName = bindingNodeName(b.nodeId, nodeOptions);
               return (
                 <li
                   key={`${b.username}:${b.nodeId}`}
@@ -394,9 +388,16 @@ export const AccountBindingsCard = memo(function AccountBindingsCard({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px]">
                       <span className="font-medium text-ink">{b.username}</span>
                       <span className="text-ink-4">→</span>
-                      <span className="inline-flex items-center gap-1 font-mono text-[12px] text-ink-2">
-                        <Server className="size-3.5 text-ink-4" />
-                        {b.nodeId}
+                      <span data-testid="binding-node-name" className="inline-flex min-w-0 items-center gap-1 text-[12px] text-ink-2">
+                        <Server className="size-3.5 shrink-0 text-ink-4" />
+                        {allNodes ? (
+                          "全部节点"
+                        ) : (
+                          <>
+                            {nodeName && <span className="min-w-0 break-words">{nodeName}</span>}
+                            <span className={nodeName ? "font-mono text-[11px] text-ink-4" : "font-mono"}>{b.nodeId}</span>
+                          </>
+                        )}
                       </span>
                       <span className="rounded bg-surface-2 px-1.5 py-0.5 font-mono text-[11.5px] text-ink ring-1 ring-inset ring-line">
                         {b.serverUsername}

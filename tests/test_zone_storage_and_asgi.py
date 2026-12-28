@@ -2133,6 +2133,77 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 self.assertEqual(json.loads(raw_auth_off)["errorDetail"]["code"], "NOT_FOUND")
             finally:
                 app.state.hub_kernel.plugin_host.set_enabled("modules", "ai-mcp", True)
+
+            # 6. Triple-transport parity (Round-2):
+            #    (a) Shared stdlib MCP metadata helpers match all 26 MCP_TOOL_SPECS entries
+            from rexp.hub.plugins.modules.ai_mcp import (
+                MCP_TOOL_SPECS,
+                get_mcp_tool_annotations_dict,
+                get_mcp_tool_description,
+            )
+
+            self.assertEqual(len(MCP_TOOL_SPECS), 26)
+            for spec in MCP_TOOL_SPECS:
+                tname = spec["name"]
+                self.assertEqual(get_mcp_tool_description(tname), spec["description"])
+                self.assertEqual(get_mcp_tool_annotations_dict(tname), spec["annotations"])
+            self.assertEqual(get_mcp_tool_description("nonexistent_tool"), "")
+            self.assertEqual(get_mcp_tool_annotations_dict("nonexistent_tool"), {})
+
+            #    (b) ASGI POST /mcp rejects non-standard JSON NaN / Infinity / -Infinity with HTTP 400 -32700
+            mcp_hdrs = valid_admin + [
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ]
+            for bad_json in (
+                b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":NaN}}}',
+                b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":Infinity}}}',
+                b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"monitor_snapshot","arguments":{"min_free_vram_gb":-Infinity}}}',
+                b"\xff\xfe",
+            ):
+                st_nan, _, raw_nan = _raw_http_send(srv.port, "POST", "/mcp", mcp_hdrs, bad_json)
+                self.assertEqual(st_nan, 400, f"Expected 400 for {bad_json!r}, got {st_nan}: {raw_nan!r}")
+                parsed_nan = json.loads(raw_nan)
+                self.assertEqual(parsed_nan["jsonrpc"], "2.0")
+                self.assertIsNone(parsed_nan["id"])
+                self.assertEqual(parsed_nan["error"]["code"], -32700)
+
+            #    (c) ASGI unmatched-method POST /not-a-route returns REXP err_envelope (NOT FastAPI {"detail": ...})
+            st_405, _, raw_405 = _raw_http_send(
+                srv.port,
+                "POST",
+                "/not-a-route",
+                [("Content-Type", "application/json")],
+                b"{}",
+            )
+            self.assertEqual(st_405, 405, raw_405)
+            body_405 = json.loads(raw_405)
+            self.assertFalse(body_405["ok"])
+            self.assertEqual(body_405["errorDetail"]["code"], "METHOD_NOT_ALLOWED")
+            self.assertNotIn("detail", body_405)
+
+            #    (d) Stdlib HTTP server (make_hub_server) ALSO rejects duplicate X-Forwarded-Proto with 400
+            http_srv = make_hub_server(
+                str(self.root / "hub-http-dup-proto"),
+                "127.0.0.1",
+                0,
+                mock_mode=True,
+                monitoring_mode="on-demand",
+            )
+            http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+            http_thread.start()
+            try:
+                st_http_dup_proto, _, raw_http_dup_proto = _raw_http_send(
+                    http_srv.server_port,
+                    "GET",
+                    "/api/healthz",
+                    [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http")],
+                )
+                self.assertEqual(st_http_dup_proto, 400, raw_http_dup_proto)
+            finally:
+                http_srv.shutdown()
+                http_srv.server_close()
+                http_thread.join(timeout=3.0)
         finally:
             srv.stop()
 

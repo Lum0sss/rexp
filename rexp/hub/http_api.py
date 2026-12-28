@@ -51,6 +51,7 @@ _SINGLETON_SECURITY_HEADERS = (
     "Transfer-Encoding",
     "Mcp-Session-Id",
     "MCP-Protocol-Version",
+    "X-Forwarded-Proto",
 )
 _SECRET_TRACE_RE = re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE)
 

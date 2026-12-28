@@ -43,19 +43,60 @@ jobs:
           fi
           npm --prefix web run build
 
+      - name: Upload built frontend artifact (web/dist)
+        uses: actions/upload-artifact@v4
+        with:
+          name: publish-web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: pyproject.toml
 
-      - name: Run Python real test suite
+      - name: Run Python real test suite (3.12)
         run: |
           pip install --quiet -e .
           python -m unittest discover -s tests -p "test_*.py" -v
 
+  verify-py310:
+    name: Pre-Publish Python 3.10 Compatibility Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Run core real test suite (Python 3.10)
+        run: |
+          pip install --quiet -e .
+          python -m unittest \
+            tests/test_whitebox_parsers.py \
+            tests/test_whitebox_preempt.py \
+            tests/test_integration_kernel_io.py \
+            tests/test_integration_cloud_http.py \
+            tests/test_integration_preempt_gate_and_daemon.py \
+            tests/test_blackbox_http_mcp_slurm.py \
+            tests/test_blackbox_preempt_hub_mcp.py \
+            tests/test_account_bindings.py \
+            tests/test_api_keys.py \
+            tests/test_zone_storage_and_asgi.py \
+            tests/test_colab_and_scnet_bw1000.py \
+            tests/test_cloud_slurm_attach.py \
+            tests/test_slurm_submit_as_user.py \
+            tests/test_cli.py \
+            tests/test_hub.py \
+            tests/test_bundled_resources.py -v
+
   publish:
-    needs: [verify-before-publish]
+    needs: [verify-before-publish, verify-py310]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -63,19 +104,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Download built unified Web UI (web/dist -> rexp/hub/web)
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build unified Web UI (web/dist -> rexp/hub/web)
-        run: |
-          npm --prefix web ci --prefer-offline --no-audit
-          npm --prefix web run build
-          rm -rf rexp/hub/web
-          mkdir -p rexp/hub/web
-          cp -R web/dist/. rexp/hub/web/
+          name: publish-web-dist
+          path: rexp/hub/web
 
       - uses: actions/setup-python@v5
         with:

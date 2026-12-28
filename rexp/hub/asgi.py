@@ -30,6 +30,7 @@ from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import StrictBool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
@@ -62,9 +63,11 @@ from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_requ
 from rexp.hub.kernel.sse import format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.ai_mcp import (
+    JSONRPC_PARSE_ERROR,
     MCP_SERVER_NAME,
-    MCP_TOOL_SPECS,
     execute_mcp_tool,
+    get_mcp_tool_annotations_dict,
+    get_mcp_tool_description,
 )
 from rexp.hub.service import HubError, HubService
 from rexp.hub.store import HubStore
@@ -77,24 +80,15 @@ _CORS_PREFLIGHT_HEADERS = {
     "Access-Control-Allow-Headers": "Content-Type,Authorization,Mcp-Session-Id,MCP-Protocol-Version,Accept",
     "Access-Control-Expose-Headers": "Mcp-Session-Id",
 }
-_SPECS_BY_NAME: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in MCP_TOOL_SPECS}
 _MAX_JSON_BODY_BYTES = 1024 * 1024
 
 
 def _annotations_for(tool_name: str) -> ToolAnnotations:
-    spec = _SPECS_BY_NAME.get(tool_name) or {}
-    raw = spec.get("annotations") or {}
-    return ToolAnnotations(
-        readOnlyHint=raw.get("readOnlyHint"),
-        destructiveHint=raw.get("destructiveHint"),
-        idempotentHint=raw.get("idempotentHint"),
-        openWorldHint=raw.get("openWorldHint"),
-    )
+    return ToolAnnotations(**get_mcp_tool_annotations_dict(tool_name))
 
 
 def _description_for(tool_name: str) -> str:
-    spec = _SPECS_BY_NAME.get(tool_name) or {}
-    return str(spec.get("description") or "")
+    return get_mcp_tool_description(tool_name)
 
 
 def _to_call_tool_result(raw_result: Mapping[str, Any]) -> CallToolResult:
@@ -992,6 +986,22 @@ def create_hub_asgi_app(
                         )
                         await resp(scope, receive, send)
                         return
+                    try:
+                        json.loads(buffered_body.decode("utf-8"), parse_constant=_reject_json_constant)
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        resp = _json_resp(
+                            400,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": JSONRPC_PARSE_ERROR,
+                                    "message": f"Parse error: {exc}",
+                                },
+                            },
+                        )
+                        await resp(scope, receive, send)
+                        return
                 sent_body = False
 
                 async def _capped_receive() -> dict[str, Any]:
@@ -1050,6 +1060,44 @@ def create_hub_asgi_app(
     app.state.hub_store = hub_store
     app.state.hub_service = hub_service
     app.add_middleware(_HubSecurityMiddleware)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+        method = request.method.upper()
+        _, _, norm_path, _ = _paths_from_scope(request.scope)
+        extra_headers = dict(exc.headers or {})
+        if norm_path in ("/mcp", "/mcp/"):
+            resp = _json_resp(
+                exc.status_code,
+                err_envelope("HTTP_ERROR", str(exc.detail or "HTTP Error"), status=exc.status_code),
+                headers=extra_headers,
+            )
+        elif exc.status_code == 404:
+            resp = _json_resp(
+                404,
+                err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404),
+                headers=extra_headers,
+            )
+        elif exc.status_code == 405:
+            resp = _json_resp(
+                405,
+                err_envelope("METHOD_NOT_ALLOWED", f"Method not allowed: {method} {norm_path}", status=405),
+                headers=extra_headers,
+            )
+        else:
+            resp = _json_resp(
+                exc.status_code,
+                err_envelope("HTTP_ERROR", str(exc.detail or "HTTP Error"), status=exc.status_code),
+                headers=extra_headers,
+            )
+        if method == "HEAD":
+            return Response(
+                content=b"",
+                status_code=resp.status_code,
+                media_type=resp.media_type,
+                headers=dict(resp.headers),
+            )
+        return resp
 
     # 1. Mount official FastMCP Streamable HTTP app on both `/mcp` and `/mcp/` (zero 307 redirect!)
     #    and return 404 JSON for unknown `/mcp/<subpath>` so SPA catch-all never swallows them.

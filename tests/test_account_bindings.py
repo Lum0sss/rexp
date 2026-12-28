@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -964,6 +966,118 @@ class TestLinkLegacyServiceRowsAndLockFreePbkdf2(unittest.TestCase):
             self.assertIsNone(store_dis.get_legacy_account_link("sso_race2"))
         finally:
             store_dis.close()
+
+    def test_p2_system_uid_below_1000_rejected_in_hub_store_and_probe_uid(self) -> None:
+        from rexp.hub.kernel.app import create_hub_kernel
+        from rexp.hub.kernel.contracts import AuthContext
+        from rexp.hub.kernel.host import RouteError
+        from rexp.hub.store import MIN_NON_SYSTEM_UID
+
+        self.assertEqual(MIN_NON_SYSTEM_UID, 1000)
+        store = HubStore(self.root / "sys-uid-hub")
+        try:
+            # 1. HubStore.upsert_user_node_binding rejects UID 0, 1, 500, 999 with 400 INVALID_UID
+            for bad_uid in (-1, 0, 1, 500, 999):
+                with self.assertRaises(AccountBindingError) as cm:
+                    store.upsert_user_node_binding(
+                        "alice",
+                        "node-a",
+                        "alice_remote",
+                        uid=bad_uid,
+                    )
+                self.assertEqual(cm.exception.status, 400, f"uid={bad_uid}")
+                self.assertEqual(cm.exception.code, "INVALID_UID", f"uid={bad_uid}")
+
+            # UID >= 1000 succeeds
+            ok_row = store.upsert_user_node_binding("alice", "node-a", "alice_remote", uid=1000)
+            self.assertEqual(ok_row["uid"], 1000)
+
+            # 2. probe-uid over REAL SshRunner executable shim rejects remote UID < 1000 with 400 INVALID_UID
+            shim_py = self.root / "_fake_probe_ssh.py"
+            shim_py.write_text(
+                "import sys\n"
+                "cmd = ' '.join(sys.argv[1:])\n"
+                "if 'sys_500' in cmd:\n"
+                "    print('500')\n"
+                "elif 'sys_999' in cmd:\n"
+                "    print('999')\n"
+                "elif 'ok_2101' in cmd:\n"
+                "    print('2101')\n"
+                "else:\n"
+                "    sys.stderr.write('id: no such user\\n')\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            if os.name == "nt":
+                ssh_bin = self.root / "probe_ssh.cmd"
+                ssh_bin.write_text(f'@echo off\r\n"{sys.executable}" "{shim_py}" %*\r\n', encoding="utf-8")
+            else:
+                ssh_bin = self.root / "probe_ssh"
+                ssh_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{shim_py}" "$@"\n', encoding="utf-8")
+                ssh_bin.chmod(0o755)
+
+            kernel = create_hub_kernel(
+                mock_mode=False,
+                monitoring_mode="on-demand",
+                sqlite_path=":memory:",
+                hub_store=store,
+                config_dict={
+                    "ssh": {"binary": str(ssh_bin)},
+                    "plugins": {
+                        "providers": {
+                            "static-ssh": {
+                                "enabled": True,
+                                "hosts": [
+                                    {
+                                        "id": "node-probe",
+                                        "name": "Probe Node",
+                                        "host": "198.51.100.88",
+                                        "user": "tester",
+                                        "os": "linux",
+                                        "accelerator": "none",
+                                        "noGpu": True,
+                                    }
+                                ],
+                            },
+                            "slurm-nodes": {"enabled": False},
+                            "mock": {"enabled": False},
+                        },
+                        "modules": {"account-bindings": {"enabled": True}},
+                    },
+                },
+            )
+            try:
+                admin = AuthContext(
+                    user_id="admin1",
+                    name="admin1",
+                    role="admin",
+                    strategy="forward-auth",
+                    authenticated=True,
+                )
+                for sys_srv in ("sys_500", "sys_999"):
+                    with self.assertRaises(RouteError) as probe_err:
+                        kernel.router.dispatch(
+                            "POST",
+                            "/api/plugins/auth/bindings/probe-uid",
+                            body={"nodeId": "node-probe", "serverUsername": sys_srv},
+                            user=admin,
+                        )
+                    self.assertEqual(probe_err.exception.status, 400, sys_srv)
+                    self.assertEqual(probe_err.exception.code, "INVALID_UID", sys_srv)
+
+                handled, ok_probe = kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/auth/bindings/probe-uid",
+                    body={"nodeId": "node-probe", "serverUsername": "ok_2101"},
+                    user=admin,
+                )
+                self.assertTrue(handled)
+                self.assertEqual(ok_probe["uid"], 2101)
+                self.assertEqual(ok_probe["source"], "ssh")
+            finally:
+                kernel.stop()
+        finally:
+            store.close()
 
 
 if __name__ == "__main__":

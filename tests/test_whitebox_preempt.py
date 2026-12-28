@@ -1303,6 +1303,48 @@ class TestM2BPreemptAndPackagingHardening(unittest.TestCase):
         self.assertIn("/tmp/pkg-smoke", pub_txt)
         self.assertNotIn("-o dist/librexp_gpu_gate", pub_txt)
 
+        # Static checks on rexp-preemptd.service & install-preempt-node.sh hardening
+        svc_txt = (REPO_ROOT / "tools" / "slurm-preempt" / "rexp-preemptd.service").read_text(encoding="utf-8")
+        self.assertIn("TimeoutStopSec=90", svc_txt)
+        inst_txt = (REPO_ROOT / "tools" / "slurm-preempt" / "install-preempt-node.sh").read_text(encoding="utf-8")
+        self.assertIn("--hook-dir", inst_txt)
+        self.assertIn("--trigger", inst_txt)
+        self.assertIn("--timeout", inst_txt)
+        self.assertIn("_install_hook_atomic", inst_txt)
+
+    def test_m2b_pid_alive_and_safe_signal_target_cross_platform(self) -> None:
+        """P1-3 regression: is_process_alive / _pid_alive / _safe_signal_target handle live PIDs, dead exit-259 PIDs, and Windows CTRL_C/CTRL_BREAK safety."""
+        import subprocess
+        import sys
+        from rexp.core.process import is_process_alive
+        from rexp.preempt.daemon import _pid_alive, _safe_signal_target
+
+        # 1. Live current PID -> True; invalid PIDs -> False
+        self.assertTrue(is_process_alive(os.getpid()))
+        self.assertTrue(_pid_alive(os.getpid()))
+        for invalid_pid in (None, 0, -1):
+            self.assertFalse(is_process_alive(invalid_pid))
+            self.assertFalse(_pid_alive(invalid_pid))
+
+        # 2. Normal exited subprocess -> False
+        p_ok = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
+        p_ok.wait(timeout=5.0)
+        self.assertFalse(is_process_alive(p_ok.pid))
+        self.assertFalse(_pid_alive(p_ok.pid))
+
+        # 3. Subprocess exiting with code 259 (Windows STILL_ACTIVE sentinel) -> False, zero CTRL_C_EVENT
+        p_259 = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(259)"])
+        p_259.wait(timeout=5.0)
+        self.assertFalse(is_process_alive(p_259.pid))
+        self.assertFalse(_pid_alive(p_259.pid))
+
+        # 4. On win32, _safe_signal_target with sig=0 (CTRL_C_EVENT) or sig=1 (CTRL_BREAK_EVENT) MUST be a safe no-op
+        if sys.platform == "win32":
+            self.assertIsNone(_safe_signal_target(os.getpid(), None, 0))
+            self.assertIsNone(_safe_signal_target(os.getpid(), None, 1))
+            self.assertIsNone(_safe_signal_target(p_259.pid, None, 0))
+            self.assertIsNone(_safe_signal_target(p_259.pid, None, 1))
+
 
 class TestPreemptPrivacyAndLineEndings(unittest.TestCase):
     def test_no_private_ips_or_internal_paths_in_preempt_files(self) -> None:

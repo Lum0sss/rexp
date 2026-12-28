@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import posixpath
 try:
@@ -35,6 +36,11 @@ from rexp.hub.kernel.contracts import (
     validate_slurm_ident,
 )
 from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.ownership import (
+    caller_identity,
+    is_auth_enforced_non_admin,
+    list_caller_node_bindings,
+)
 from rexp.hub.plugins.modules.account_bindings import _HUB_PROTECTED_USERS
 from rexp.hub.plugins.schedulers.drain_guard import (
     HARDWARE_FAULT_PREFIX,
@@ -43,8 +49,12 @@ from rexp.hub.plugins.schedulers.drain_guard import (
 )
 from rexp.hub.plugins.schedulers.slurm import (
     _UNAVAILABLE_NODE_STATES,
+    _dir_is_same_or_inside,
     _expand_slurm_path_tokens,
+    _normalize_dir_for_compare,
     build_interactive_session_info,
+    collect_hub_protected_dirs,
+    is_safe_default_workdir_log_root,
     resolve_default_slurm_log_dir,
     resolve_local_os_user,
 )
@@ -252,13 +262,10 @@ def _sync_slurm_overlay(ctx: Any) -> None:
             pass
 
 
-def _allowed_log_roots(ctx: Any, sched: Any, *, extra_roots: Sequence[str] = ()) -> list[str]:
+def _allowed_log_roots(ctx: Any, sched: Any) -> list[str]:
+    """Return strictly admin-configured Slurm log roots (NEVER include untrusted user workdir)."""
     log_dir = getattr(sched, "log_dir", None) or resolve_default_slurm_log_dir()
     extra: list[str] = list(getattr(sched, "extra_log_roots", None) or [])
-    for item in extra_roots:
-        clean = str(item or "").strip()
-        if clean:
-            extra.append(clean)
     registry = getattr(ctx, "registry", None)
     if registry is not None and hasattr(registry, "get_plugin_config"):
         try:
@@ -271,17 +278,344 @@ def _allowed_log_roots(ctx: Any, sched: Any, *, extra_roots: Sequence[str] = ())
     return build_allowed_log_roots(log_dir=str(log_dir), extra_log_roots=extra)
 
 
-def _list_caller_bindings(ctx: Any, username: str) -> list[dict[str, Any]]:
+def _collect_hub_log_guards(ctx: Any, sched: Any) -> tuple[list[str], list[str], list[str], list[str]]:
+    """Return `(protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots)` for Hub log isolation."""
+    log_dir = getattr(sched, "log_dir", None) or resolve_default_slurm_log_dir()
+    explicit_admin_roots: list[str] = []
+    if log_dir:
+        explicit_admin_roots.append(str(log_dir))
+    explicit_admin_roots.extend(str(r).strip() for r in (getattr(sched, "extra_log_roots", None) or []) if str(r or "").strip())
+
+    hub_dir: str | Path | None = None
     get_hub_store = getattr(ctx, "get_hub_store", None)
-    if not callable(get_hub_store):
-        return []
-    hub_store = get_hub_store()
-    if hub_store is None or not hasattr(hub_store, "list_user_node_bindings"):
-        return []
+    if callable(get_hub_store):
+        try:
+            hs = get_hub_store()
+        except Exception:
+            hs = None
+        if hs is not None:
+            raw_hd = getattr(hs, "hub_dir", None)
+            if raw_hd:
+                hub_dir = raw_hd
+            else:
+                raw_db = getattr(hs, "db_path", None)
+                if raw_db and str(raw_db) != ":memory:":
+                    hub_dir = Path(str(raw_db)).parent
+
+    config_path: str | Path | None = None
+    registry = getattr(ctx, "registry", None)
+    if registry is not None:
+        raw_cp = getattr(registry, "config_path", None)
+        if raw_cp:
+            config_path = raw_cp
+        if hasattr(registry, "get_plugin_config"):
+            try:
+                slurm_cfg = registry.get_plugin_config("schedulers", "slurm") or {}
+                cfg_extra = slurm_cfg.get("extraLogRoots")
+                if isinstance(cfg_extra, (list, tuple)):
+                    explicit_admin_roots.extend(str(r).strip() for r in cfg_extra if str(r or "").strip())
+            except Exception:
+                pass
+
+    protected_dirs = collect_hub_protected_dirs(
+        log_dir=str(log_dir) if log_dir else None,
+        hub_dir=hub_dir,
+        config_path=config_path,
+    )
+    hub_state_dirs: list[str] = []
+    for cand in (
+        hub_dir,
+        os.environ.get("REXP_HUB_DIR", "").strip() or None,
+        Path.home() / ".rexp-hub",
+    ):
+        norm = _normalize_dir_for_compare(cand)
+        if norm and norm != "/" and norm not in hub_state_dirs:
+            hub_state_dirs.append(norm)
+    protected_files: list[str] = []
+    if config_path:
+        norm_cp = _normalize_dir_for_compare(Path(str(config_path)).expanduser())
+        if norm_cp:
+            protected_files.append(norm_cp)
+    return protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots
+
+
+def _is_hub_sensitive_log_path(
+    target_path: str,
+    *,
+    hub_state_dirs: Sequence[str],
+    protected_files: Sequence[str],
+    explicit_admin_roots: Sequence[str],
+) -> bool:
+    """Return True if `target_path` targets Hub config/state files outside explicit admin log roots."""
+    norm_t = _normalize_dir_for_compare(target_path)
+    if not norm_t:
+        return True
+    candidates = [norm_t]
     try:
-        return list(hub_store.list_user_node_bindings(username=username) or [])
-    except Exception:
-        return []
+        tp = Path(target_path)
+        if tp.exists():
+            res_t = _normalize_dir_for_compare(tp.resolve())
+            if res_t and res_t not in candidates:
+                candidates.append(res_t)
+    except OSError:
+        pass
+
+    # Explicit admin-configured log_dir / extraLogRoots remain readable
+    for adm in explicit_admin_roots:
+        adm_norm = _normalize_dir_for_compare(adm)
+        if not adm_norm or adm_norm == "/":
+            continue
+        adm_variants = [adm_norm]
+        try:
+            ap = Path(adm)
+            if ap.exists():
+                ar = _normalize_dir_for_compare(ap.resolve())
+                if ar and ar not in adm_variants:
+                    adm_variants.append(ar)
+        except OSError:
+            pass
+        for cand in candidates:
+            for av in adm_variants:
+                if cand != av and _dir_is_same_or_inside(cand, av):
+                    return False
+
+    for pf in protected_files:
+        pf_variants = [pf]
+        try:
+            pp = Path(pf)
+            if pp.exists():
+                pr = _normalize_dir_for_compare(pp.resolve())
+                if pr and pr not in pf_variants:
+                    pf_variants.append(pr)
+        except OSError:
+            pass
+        for cand in candidates:
+            for pv in pf_variants:
+                if (cand.lower() == pv.lower()) if os.name == "nt" else (cand == pv):
+                    return True
+
+    for sd in hub_state_dirs:
+        sd_variants = [sd]
+        try:
+            sp = Path(sd)
+            if sp.exists():
+                sr = _normalize_dir_for_compare(sp.resolve())
+                if sr and sr not in sd_variants:
+                    sd_variants.append(sr)
+        except OSError:
+            pass
+        for cand in candidates:
+            for sv in sd_variants:
+                if _dir_is_same_or_inside(cand, sv):
+                    return True
+    return False
+
+
+def _is_auto_generated_workdir_log(
+    target_path: str,
+    *,
+    job_id: str,
+    meta_workdir: str,
+    hub_protected_dirs: Sequence[str],
+) -> str | None:
+    """Return normalized `meta_workdir` iff `target_path` is the exact auto-generated `rexp-slurm-<jobId>.(out|err)` inside a safe workdir."""
+    if not meta_workdir:
+        return None
+    if not is_safe_default_workdir_log_root(meta_workdir, hub_protected_dirs=hub_protected_dirs):
+        return None
+    clean_wd = _normalize_dir_for_compare(meta_workdir)
+    norm_t = _normalize_dir_for_compare(target_path)
+    if not clean_wd or not norm_t:
+        return None
+    expected = (
+        f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.out",
+        f"{clean_wd.rstrip('/')}/rexp-slurm-{job_id}.err",
+    )
+    if norm_t in expected:
+        return clean_wd
+    return None
+
+
+def _list_caller_bindings(ctx: Any, username: str) -> list[dict[str, Any]]:
+    return list_caller_node_bindings(ctx, username)
+
+
+def _verify_slurm_job_ownership(
+    ctx: Any,
+    sched: Any,
+    caller: Any,
+    job_id: str,
+    *,
+    meta: Mapping[str, Any] | None = None,
+    detail: Mapping[str, Any] | None = None,
+    require_cancel_user: bool = False,
+) -> tuple[str | None, Mapping[str, Any] | None]:
+    """Fail-closed Slurm job ownership check shared by `cancel_job`, `report_job_progress`, and workdir `get_job_logs`."""
+    eff_meta = meta if meta is not None else (ctx.store.get_job_meta(job_id) or {})
+    if detail is not None:
+        eff_detail: Mapping[str, Any] | None = detail
+    elif sched is not None and hasattr(sched, "get_job_detail") and (not hasattr(sched, "is_available") or sched.is_available()):
+        eff_detail = sched.get_job_detail(job_id)
+    else:
+        eff_detail = None
+
+    meta_user = str(eff_meta.get("user") or "").strip() or None
+    detail_user = str((eff_detail or {}).get("user") or "").strip() or None
+    job_os_user = detail_user or meta_user
+    raw_job_uid = (eff_detail or {}).get("userId")
+    if raw_job_uid is None:
+        raw_job_uid = (eff_detail or {}).get("uid")
+    job_uid: int | None = None
+    if isinstance(raw_job_uid, int) and not isinstance(raw_job_uid, bool):
+        job_uid = raw_job_uid
+    elif isinstance(raw_job_uid, float) and math.isfinite(raw_job_uid) and raw_job_uid.is_integer():
+        job_uid = int(raw_job_uid)
+    elif isinstance(raw_job_uid, str):
+        stripped_job_uid = raw_job_uid.strip()
+        if stripped_job_uid and stripped_job_uid.isascii() and stripped_job_uid.isdigit():
+            job_uid = int(stripped_job_uid)
+
+    job_uid_user: str | None = None
+    job_uid_local_uid: int | None = None
+    if job_uid is not None and pwd is not None:
+        try:
+            pw_job_entry = pwd.getpwuid(job_uid)
+        except KeyError:
+            pw_job_entry = None
+        if pw_job_entry is not None:
+            job_uid_user = str(pw_job_entry.pw_name or "").strip() or None
+            job_uid_local_uid = int(pw_job_entry.pw_uid)
+
+    submit_as_user = bool(getattr(sched, "submit_as_user", False)) if sched is not None else False
+    cancel_user = job_os_user or job_uid_user
+
+    if is_auth_enforced_non_admin(caller):
+        auth_user, _, _ = caller_identity(caller)
+        if not auth_user:
+            raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
+        current_os_user = resolve_local_os_user()
+
+        def _is_safe_non_admin_user(name: str | None) -> bool:
+            clean = str(name or "").strip()
+            if not clean:
+                return False
+            if clean.lower() in _HUB_PROTECTED_USERS or clean.lower() == "local-admin":
+                return False
+            if current_os_user and clean == current_os_user:
+                return False
+            return True
+
+        def _is_safe_local_account_name(name: str) -> bool:
+            if not _is_safe_non_admin_user(name):
+                return False
+            if pwd is not None:
+                try:
+                    entry = pwd.getpwnam(name)
+                except KeyError:
+                    entry = None
+                if entry is not None:
+                    pw_name = str(entry.pw_name or "").strip()
+                    if int(entry.pw_uid) < 1000 or not _is_safe_non_admin_user(pw_name):
+                        return False
+            return True
+
+        if meta_user is None and detail_user is None and job_uid is None:
+            raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
+
+        if job_uid is not None and job_uid < 1000:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if job_uid_local_uid is not None and job_uid_local_uid < 1000:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        for src_user in (meta_user, detail_user):
+            if src_user is not None and not _is_safe_local_account_name(src_user):
+                raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+
+        bindings = _list_caller_bindings(ctx, auth_user)
+        allowed_users: set[str] = set()
+        allowed_uids: set[int] = set()
+        if (not submit_as_user or not bindings) and _is_safe_local_account_name(auth_user):
+            allowed_users.add(auth_user)
+        for b in bindings:
+            su = str(b.get("server_username") or "").strip()
+            if su and _is_safe_local_account_name(su):
+                allowed_users.add(su)
+            b_uid = _extract_binding_uid(b)
+            if b_uid is not None and b_uid >= 1000:
+                if pwd is not None:
+                    try:
+                        pw_entry = pwd.getpwuid(b_uid)
+                    except KeyError:
+                        pw_entry = None
+                    if pw_entry is not None:
+                        pw_name = str(pw_entry.pw_name or "").strip()
+                        pw_uid = int(pw_entry.pw_uid)
+                        if pw_uid >= 1000 and _is_safe_non_admin_user(pw_name):
+                            allowed_users.add(pw_name)
+                            allowed_uids.add(b_uid)
+                else:
+                    allowed_uids.add(b_uid)
+
+        # Require consistent ownership match across all present job identity sources
+        if meta_user is not None and meta_user not in allowed_users:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if detail_user is not None and detail_user not in allowed_users:
+            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+        if job_uid is not None:
+            if job_uid_user is not None:
+                uid_matches = (job_uid in allowed_uids) or (job_uid_user in allowed_users)
+                if uid_matches and pwd is not None:
+                    for src_user in (detail_user, meta_user):
+                        if not src_user:
+                            continue
+                        try:
+                            src_pw = pwd.getpwnam(src_user)
+                        except KeyError:
+                            src_pw = None
+                        if src_pw is not None and int(src_pw.pw_uid) != job_uid:
+                            uid_matches = False
+                            break
+            else:
+                if job_uid in allowed_uids:
+                    uid_matches = True
+                elif (meta_user is not None or detail_user is not None) and not allowed_uids:
+                    uid_matches = True
+                    if pwd is not None:
+                        for src_user in (detail_user, meta_user):
+                            if not src_user:
+                                continue
+                            try:
+                                src_pw = pwd.getpwnam(src_user)
+                            except KeyError:
+                                src_pw = None
+                            if src_pw is not None and int(src_pw.pw_uid) != job_uid:
+                                uid_matches = False
+                                break
+                else:
+                    uid_matches = False
+            if not uid_matches:
+                raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
+
+        if require_cancel_user and submit_as_user and not cancel_user and job_uid is not None:
+            matching_su = sorted(
+                {
+                    str(b.get("server_username") or "").strip()
+                    for b in bindings
+                    if _extract_binding_uid(b) == job_uid
+                    and _is_safe_local_account_name(str(b.get("server_username") or "").strip())
+                }
+            )
+            if len(matching_su) == 1:
+                cancel_user = matching_su[0]
+        if require_cancel_user and submit_as_user and not cancel_user:
+            raise RouteError(
+                403,
+                f"Cannot resolve target OS user to cancel job {job_id}",
+                code="FORBIDDEN",
+            )
+
+    return cancel_user, eff_detail
 
 
 def _extract_binding_uid(binding: Mapping[str, Any]) -> int | None:
@@ -1163,19 +1497,52 @@ class JobsModulePlugin:
                 ctx.store.save_job_meta(job_id, node=target_node)
 
             meta_workdir = str((stored_meta or {}).get("workdir") or "").strip()
-            allowed_roots = _allowed_log_roots(ctx, sched, extra_roots=(meta_workdir,) if meta_workdir else ())
+            allowed_roots = _allowed_log_roots(ctx, sched)
+            protected_dirs, hub_state_dirs, protected_files, explicit_admin_roots = _collect_hub_log_guards(ctx, sched)
             store_node = _find_store_node_for_slurm(ctx.store, target_node)
             is_local = _is_local_node_name(target_node, store_node)
 
+            # Never read Hub's own config/state files outside explicit admin log roots
+            if _is_hub_sensitive_log_path(
+                target_path,
+                hub_state_dirs=hub_state_dirs,
+                protected_files=protected_files,
+                explicit_admin_roots=explicit_admin_roots,
+            ):
+                raise RouteError(
+                    403,
+                    f"Refused to read protected Hub path: {target_path}",
+                    code="FORBIDDEN_LOG_PATH",
+                )
+
             # Remote-first ordering when target_node is explicitly non-local and SSH is configured
             if not is_local and store_node and store_node.get("ssh"):
+                effective_remote_roots = allowed_roots
                 if not is_safe_remote_log_path(target_path, allowed_roots=allowed_roots):
-                    raise RouteError(
-                        403,
-                        f"Refused to read log path outside allowed roots: {target_path}",
-                        code="FORBIDDEN_LOG_PATH",
+                    safe_wd = _is_auto_generated_workdir_log(
+                        target_path,
+                        job_id=job_id,
+                        meta_workdir=meta_workdir,
+                        hub_protected_dirs=protected_dirs,
                     )
-                cmd = build_safe_remote_log_tail_cmd(target_path, lines, allowed_roots=allowed_roots)
+                    if not safe_wd or not is_safe_remote_log_path(target_path, allowed_roots=[safe_wd]):
+                        raise RouteError(
+                            403,
+                            f"Refused to read log path outside allowed roots: {target_path}",
+                            code="FORBIDDEN_LOG_PATH",
+                        )
+                    if is_auth_enforced_non_admin(req.get("user")):
+                        _verify_slurm_job_ownership(
+                            ctx,
+                            sched,
+                            req.get("user"),
+                            job_id,
+                            meta=stored_meta or {},
+                            detail=live_detail,
+                            require_cancel_user=False,
+                        )
+                    effective_remote_roots = [safe_wd]
+                cmd = build_safe_remote_log_tail_cmd(target_path, lines, allowed_roots=effective_remote_roots)
                 res = ctx.ssh_runner.exec(store_node["ssh"], cmd, timeout_s=10.0)
                 if res.get("ok"):
                     raw_out = str(res.get("stdout") or "")
@@ -1200,7 +1567,7 @@ class JobsModulePlugin:
                 # Shared filesystem fallback only if local path is safe, NOT under node-local /tmp, and present
                 if (
                     not _is_under_tmp(target_path)
-                    and is_safe_local_log_path(target_path, allowed_roots=allowed_roots)
+                    and is_safe_local_log_path(target_path, allowed_roots=effective_remote_roots)
                     and Path(target_path).is_file()
                 ):
                     try:
@@ -1247,11 +1614,28 @@ class JobsModulePlugin:
                 }
 
             if not is_safe_local_log_path(target_path, allowed_roots=allowed_roots):
-                raise RouteError(
-                    403,
-                    f"Refused to read log path outside allowed roots: {target_path}",
-                    code="FORBIDDEN_LOG_PATH",
+                safe_wd = _is_auto_generated_workdir_log(
+                    target_path,
+                    job_id=job_id,
+                    meta_workdir=meta_workdir,
+                    hub_protected_dirs=protected_dirs,
                 )
+                if not safe_wd or not is_safe_local_log_path(target_path, allowed_roots=[safe_wd]):
+                    raise RouteError(
+                        403,
+                        f"Refused to read log path outside allowed roots: {target_path}",
+                        code="FORBIDDEN_LOG_PATH",
+                    )
+                if is_auth_enforced_non_admin(req.get("user")):
+                    _verify_slurm_job_ownership(
+                        ctx,
+                        sched,
+                        req.get("user"),
+                        job_id,
+                        meta=stored_meta or {},
+                        detail=live_detail,
+                        require_cancel_user=False,
+                    )
 
             p_local = Path(target_path)
             if p_local.is_file():
@@ -1319,19 +1703,31 @@ class JobsModulePlugin:
             _resolve_submission_user(ctx, sched, caller, body)
             try:
                 spec = SubmitJobSpec.from_dict(body)
-                spec_workdir = str(spec.workdir or "").strip()
-                allowed_roots = _allowed_log_roots(
-                    ctx,
-                    sched,
-                    extra_roots=(spec_workdir,) if spec_workdir else (),
-                )
-                if spec.output_path and not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots):
+                allowed_roots = _allowed_log_roots(ctx, sched)
+                _, hub_state_dirs, protected_files, explicit_admin_roots = _collect_hub_log_guards(ctx, sched)
+                if spec.output_path and (
+                    not is_safe_local_log_path(spec.output_path, allowed_roots=allowed_roots)
+                    or _is_hub_sensitive_log_path(
+                        spec.output_path,
+                        hub_state_dirs=hub_state_dirs,
+                        protected_files=protected_files,
+                        explicit_admin_roots=explicit_admin_roots,
+                    )
+                ):
                     raise RouteError(
                         400,
                         f"Refused outputPath outside allowed log roots: {spec.output_path}",
                         code="FORBIDDEN_LOG_PATH",
                     )
-                if spec.error_path and not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots):
+                if spec.error_path and (
+                    not is_safe_local_log_path(spec.error_path, allowed_roots=allowed_roots)
+                    or _is_hub_sensitive_log_path(
+                        spec.error_path,
+                        hub_state_dirs=hub_state_dirs,
+                        protected_files=protected_files,
+                        explicit_admin_roots=explicit_admin_roots,
+                    )
+                ):
                     raise RouteError(
                         400,
                         f"Refused errorPath outside allowed log roots: {spec.error_path}",
@@ -1389,169 +1785,13 @@ class JobsModulePlugin:
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
 
-            meta = ctx.store.get_job_meta(job_id) or {}
-            detail = sched.get_job_detail(job_id) if hasattr(sched, "get_job_detail") else None
-            meta_user = str(meta.get("user") or "").strip() or None
-            detail_user = str((detail or {}).get("user") or "").strip() or None
-            job_os_user = detail_user or meta_user
-            raw_job_uid = (detail or {}).get("userId")
-            if raw_job_uid is None:
-                raw_job_uid = (detail or {}).get("uid")
-            job_uid: int | None = None
-            if isinstance(raw_job_uid, int) and not isinstance(raw_job_uid, bool):
-                job_uid = raw_job_uid
-            elif isinstance(raw_job_uid, float) and math.isfinite(raw_job_uid) and raw_job_uid.is_integer():
-                job_uid = int(raw_job_uid)
-            elif isinstance(raw_job_uid, str):
-                stripped_job_uid = raw_job_uid.strip()
-                if stripped_job_uid and stripped_job_uid.isascii() and stripped_job_uid.isdigit():
-                    job_uid = int(stripped_job_uid)
-
-            job_uid_user: str | None = None
-            job_uid_local_uid: int | None = None
-            if job_uid is not None and pwd is not None:
-                try:
-                    pw_job_entry = pwd.getpwuid(job_uid)
-                except KeyError:
-                    pw_job_entry = None
-                if pw_job_entry is not None:
-                    job_uid_user = str(pw_job_entry.pw_name or "").strip() or None
-                    job_uid_local_uid = int(pw_job_entry.pw_uid)
-
-            submit_as_user = bool(getattr(sched, "submit_as_user", False))
-            cancel_user = job_os_user or job_uid_user
-            caller = req.get("user")
-            caller_strategy = (
-                str(getattr(caller, "strategy", "none") or "none").strip().lower()
-                if caller is not None
-                else "none"
+            cancel_user, detail = _verify_slurm_job_ownership(
+                ctx,
+                sched,
+                req.get("user"),
+                job_id,
+                require_cancel_user=True,
             )
-            if caller is not None and caller_strategy != "none" and getattr(caller, "role", None) != "admin":
-                auth_user = str(getattr(caller, "user_id", "") or "").strip()
-                if not auth_user:
-                    raise RouteError(401, "Unauthorized", code="UNAUTHORIZED")
-                current_os_user = resolve_local_os_user()
-
-                def _is_safe_non_admin_user(name: str | None) -> bool:
-                    clean = str(name or "").strip()
-                    if not clean:
-                        return False
-                    if clean.lower() in _HUB_PROTECTED_USERS or clean.lower() == "local-admin":
-                        return False
-                    if current_os_user and clean == current_os_user:
-                        return False
-                    return True
-
-                def _is_safe_local_account_name(name: str) -> bool:
-                    if not _is_safe_non_admin_user(name):
-                        return False
-                    if pwd is not None:
-                        try:
-                            entry = pwd.getpwnam(name)
-                        except KeyError:
-                            entry = None
-                        if entry is not None:
-                            pw_name = str(entry.pw_name or "").strip()
-                            if int(entry.pw_uid) < 1000 or not _is_safe_non_admin_user(pw_name):
-                                return False
-                    return True
-
-                if meta_user is None and detail_user is None and job_uid is None:
-                    raise RouteError(403, f"Cannot verify ownership of job {job_id}", code="FORBIDDEN")
-                else:
-                    # Explicitly block non-admin cancellation of protected, system, or Hub service user jobs
-                    if job_uid is not None and job_uid < 1000:
-                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-                    if job_uid_local_uid is not None and job_uid_local_uid < 1000:
-                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-                    if job_uid_user is not None and not _is_safe_non_admin_user(job_uid_user):
-                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-                    for src_user in (meta_user, detail_user):
-                        if src_user is not None and not _is_safe_local_account_name(src_user):
-                            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-
-                    bindings = _list_caller_bindings(ctx, auth_user)
-                    allowed_users: set[str] = set()
-                    allowed_uids: set[int] = set()
-                    if (not submit_as_user or not bindings) and _is_safe_local_account_name(auth_user):
-                        allowed_users.add(auth_user)
-                    for b in bindings:
-                        su = str(b.get("server_username") or "").strip()
-                        if su and _is_safe_local_account_name(su):
-                            allowed_users.add(su)
-                        b_uid = _extract_binding_uid(b)
-                        if b_uid is not None and b_uid >= 1000:
-                            if pwd is not None:
-                                try:
-                                    pw_entry = pwd.getpwuid(b_uid)
-                                except KeyError:
-                                    pw_entry = None
-                                if pw_entry is not None:
-                                    pw_name = str(pw_entry.pw_name or "").strip()
-                                    pw_uid = int(pw_entry.pw_uid)
-                                    if pw_uid >= 1000 and _is_safe_non_admin_user(pw_name):
-                                        allowed_users.add(pw_name)
-                                        allowed_uids.add(b_uid)
-                            else:
-                                allowed_uids.add(b_uid)
-
-                    # Require consistent ownership match across all present job identity sources
-                    if meta_user is not None and meta_user not in allowed_users:
-                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-                    if detail_user is not None and detail_user not in allowed_users:
-                        raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-                    if job_uid is not None:
-                        if job_uid_user is not None:
-                            uid_matches = (job_uid in allowed_uids) or (job_uid_user in allowed_users)
-                            if uid_matches and pwd is not None:
-                                for src_user in (detail_user, meta_user):
-                                    if not src_user:
-                                        continue
-                                    try:
-                                        src_pw = pwd.getpwnam(src_user)
-                                    except KeyError:
-                                        src_pw = None
-                                    if src_pw is not None and int(src_pw.pw_uid) != job_uid:
-                                        uid_matches = False
-                                        break
-                        else:
-                            if job_uid in allowed_uids:
-                                uid_matches = True
-                            elif (meta_user is not None or detail_user is not None) and not allowed_uids:
-                                uid_matches = True
-                                if pwd is not None:
-                                    for src_user in (detail_user, meta_user):
-                                        if not src_user:
-                                            continue
-                                        try:
-                                            src_pw = pwd.getpwnam(src_user)
-                                        except KeyError:
-                                            src_pw = None
-                                        if src_pw is not None and int(src_pw.pw_uid) != job_uid:
-                                            uid_matches = False
-                                            break
-                            else:
-                                uid_matches = False
-                        if not uid_matches:
-                            raise RouteError(403, f"Job {job_id} belongs to another user", code="FORBIDDEN")
-
-                    if submit_as_user and not cancel_user and job_uid is not None:
-                        matching_su = sorted(
-                            {
-                                str(b.get("server_username") or "").strip()
-                                for b in bindings
-                                if _extract_binding_uid(b) == job_uid
-                                and _is_safe_local_account_name(str(b.get("server_username") or "").strip())
-                            }
-                        )
-                        if len(matching_su) == 1:
-                            cancel_user = matching_su[0]
-                    if submit_as_user and not cancel_user:
-                        raise RouteError(
-                            403,
-                            f"Cannot resolve target OS user to cancel job {job_id}",
-                            code="FORBIDDEN",
-                        )
 
             try:
                 try:
@@ -1579,6 +1819,15 @@ class JobsModulePlugin:
                 job_id = validate_job_id(req["params"]["jobId"])
             except ValueError as exc:
                 raise RouteError(400, str(exc), code="INVALID_JOB_ID") from exc
+
+            sched = ctx.get_scheduler() if hasattr(ctx, "get_scheduler") else None
+            _verify_slurm_job_ownership(
+                ctx,
+                sched,
+                req.get("user"),
+                job_id,
+                require_cancel_user=False,
+            )
 
             payload: dict[str, Any] = {}
             if "progress" in body and body["progress"] is not None:

@@ -100,6 +100,7 @@ DEFAULT_PLUGIN_MANIFEST: dict[str, Any] = {
                     "sshConfigPath": "",
                     "sshKey": "",
                     "jumpHost": "",
+                    "forceJumpHost": False,
                     "slurmConfPath": "/etc/slurm/slurm.conf",
                     "gresConfPath": "/etc/slurm/gres.conf",
                     "slurmKeyPath": "/etc/slurm/slurm.key",

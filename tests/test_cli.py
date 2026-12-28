@@ -4,10 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import unittest
 from unittest import mock
 
 from rexp.cli.main import _gpu_summary
 from tests.helpers import PlatformTestCase
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _clean_cli_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("FORCE_COLOR", None)
+    env.pop("CLICOLOR_FORCE", None)
+    env["NO_COLOR"] = "1"
+    env["CLICOLOR"] = "0"
+    env["TERM"] = "dumb"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra:
+        env.update(extra)
+    return env
 
 
 class TestCLI(PlatformTestCase):
@@ -285,11 +307,11 @@ class TestCLI(PlatformTestCase):
         import tempfile
         import time
 
-        hub_help = self.run_cli("hub", "--help").stdout
+        hub_help = _strip_ansi(self.run_cli("hub", "--help").stdout)
         self.assertNotIn("headless HTTP API", hub_help)
         self.assertIn("Unified Central Hub", hub_help)
 
-        serve_help = self.run_cli("hub", "serve", "--help").stdout
+        serve_help = _strip_ansi(self.run_cli("hub", "serve", "--help").stdout)
         self.assertIn("--asgi", serve_help)
         self.assertIn("--server", serve_help)
 
@@ -304,7 +326,7 @@ class TestCLI(PlatformTestCase):
             port = s.getsockname()[1]
 
         with tempfile.TemporaryDirectory() as tmp_hub:
-            sub_env = {**os.environ, "REXP_HOME": str(Path(self._tmp.name) / "user-config")}
+            sub_env = _clean_cli_env({"REXP_HOME": str(Path(self._tmp.name) / "user-config")})
             proc = subprocess.Popen(
                 [
                     sys.executable,
@@ -325,6 +347,8 @@ class TestCLI(PlatformTestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             try:
                 ready = False
@@ -435,17 +459,20 @@ class TestCLI(PlatformTestCase):
             **{"experiment.total_samples": 200, "experiment.evaluation": [], "experiment.analysis": []},
         )
 
-        env = {
-            **os.environ,
-            "PLATFORM_ROOT": str(self.root),
-            "REXP_HOME": str(Path(self._tmp.name) / "user-config"),
-        }
+        env = _clean_cli_env(
+            {
+                "PLATFORM_ROOT": str(self.root),
+                "REXP_HOME": str(Path(self._tmp.name) / "user-config"),
+            }
+        )
         proc = subprocess.Popen(
             [sys.executable, "-m", "rexp", "exec", "p1", "v1", "--config", str(cfg), "--root", str(self.root)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         try:
             deadline = time.monotonic() + 15.0
@@ -482,6 +509,165 @@ class TestCLI(PlatformTestCase):
                 proc.kill()
                 proc.wait(timeout=3.0)
             for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SIGTERM process-group test")
+    def test_rexp_exec_sigterm_graceful_checkpoint_and_escalated_cancel(self):
+        """P1-3 regression: `rexp exec` on SIGTERM (a) allows graceful cooperative checkpoint exit with zero orphan runner, and (b) escalates to kill non-checkpointing runner/children and marks DB CANCELLED."""
+        import signal
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+        from rexp.core.paths import Paths
+        from rexp.core.process import is_process_alive
+        from rexp.core.storage import latest_checkpoint
+
+        self.create_project()
+        exp_file = Paths(self.root).project_dir("p1", "v1") / "experiment" / "experiment.py"
+        env = _clean_cli_env(
+            {
+                "PLATFORM_ROOT": str(self.root),
+                "REXP_HOME": str(Path(self._tmp.name) / "user-config"),
+            }
+        )
+
+        # (a) Graceful checkpoint exit on SIGTERM
+        graceful_marker = Path(self.root) / "sigterm_graceful.marker"
+        exp_file.write_text(
+            "import pathlib, time\n"
+            "class Experiment:\n"
+            "    def __init__(self, config, ctx):\n"
+            "        self.config = config\n"
+            "    def setup(self, ctx):\n"
+            "        pass\n"
+            "    def run(self, ctx):\n"
+            f"        pathlib.Path({str(graceful_marker)!r}).write_text('started', encoding='utf-8')\n"
+            "        for step in range(1, 200):\n"
+            "            ctx.checkpoint(float(step), {'step': step})\n"
+            "            time.sleep(0.05)\n"
+            "    def resume(self, ctx, ckpt):\n"
+            "        self.run(ctx)\n",
+            encoding="utf-8",
+        )
+        cfg_a = self.write_config(
+            name="exec-sigterm-graceful",
+            **{"experiment.total_samples": 200, "experiment.evaluation": [], "experiment.analysis": []},
+        )
+        proc_a = subprocess.Popen(
+            [sys.executable, "-m", "rexp", "exec", "p1", "v1", "--config", str(cfg_a), "--root", str(self.root)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not graceful_marker.is_file() and proc_a.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(graceful_marker.is_file(), "Graceful SIGTERM experiment did not start")
+            os.kill(proc_a.pid, signal.SIGTERM)
+            rc_a = proc_a.wait(timeout=15.0)
+            self.assertEqual(rc_a, 0, f"Expected clean cooperative exit 0 on SIGTERM: {proc_a.stderr.read() if proc_a.stderr else ''}")
+
+            st = self.store()
+            try:
+                runs = st.list_runs()
+                run_a = runs[0]
+            finally:
+                st.close()
+            self.assertEqual(run_a["status"], "PAUSED")
+            run_a_dir = Paths(self.root).run_dir_for(run_a)
+            self.assertTrue((run_a_dir / "logs" / "pause.request").is_file())
+            self.assertIsNotNone(latest_checkpoint(run_a_dir))
+            if run_a.get("pid"):
+                self.assertFalse(is_process_alive(int(run_a["pid"])), "Runner must not be orphaned after graceful SIGTERM")
+        finally:
+            if proc_a.poll() is None:
+                proc_a.kill()
+                proc_a.wait(timeout=3.0)
+            for pipe in (proc_a.stdout, proc_a.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+        # (b) Escalated SIGTERM cancel on non-checkpointing blocking experiment + child process
+        block_marker = Path(self.root) / "sigterm_block.marker"
+        child_pid_file = Path(self.root) / "sigterm_child.pid"
+        exp_file.write_text(
+            "import pathlib, subprocess, sys, time\n"
+            "class Experiment:\n"
+            "    def __init__(self, config, ctx):\n"
+            "        self.config = config\n"
+            "    def setup(self, ctx):\n"
+            "        pass\n"
+            "    def run(self, ctx):\n"
+            "        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"        pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+            f"        pathlib.Path({str(block_marker)!r}).write_text('started', encoding='utf-8')\n"
+            "        time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        cfg_b = self.write_config(
+            name="exec-sigterm-escalate",
+            **{"experiment.total_samples": 10, "experiment.evaluation": [], "experiment.analysis": []},
+        )
+        proc_b = subprocess.Popen(
+            [sys.executable, "-m", "rexp", "exec", "p1", "v1", "--config", str(cfg_b), "--root", str(self.root)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        child_pid = 0
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not (block_marker.is_file() and child_pid_file.is_file()) and proc_b.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(block_marker.is_file() and child_pid_file.is_file(), "Blocking SIGTERM experiment did not start")
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            self.assertTrue(is_process_alive(child_pid))
+
+            os.kill(proc_b.pid, signal.SIGTERM)
+            rc_b = proc_b.wait(timeout=20.0)
+            self.assertNotEqual(rc_b, 0, "Expected non-zero exit when runner is terminated by escalated SIGTERM")
+
+            st = self.store()
+            try:
+                runs = st.list_runs()
+                run_b = next(r for r in runs if r["run_id"] != run_a["run_id"])
+            finally:
+                st.close()
+            self.assertEqual(run_b["status"], "CANCELLED")
+            run_b_dir = Paths(self.root).run_dir_for(run_b)
+            self.assertTrue((run_b_dir / "logs" / "pause.request").is_file())
+
+            reap_deadline = time.monotonic() + 5.0
+            while time.monotonic() < reap_deadline and (is_process_alive(child_pid) or (run_b.get("pid") and is_process_alive(int(run_b["pid"])))):
+                time.sleep(0.05)
+            if run_b.get("pid"):
+                self.assertFalse(is_process_alive(int(run_b["pid"])), "Runner process must not be orphaned after escalated SIGTERM")
+            self.assertFalse(is_process_alive(child_pid), "Child process must not be orphaned after escalated SIGTERM")
+        finally:
+            if proc_b.poll() is None:
+                proc_b.kill()
+                proc_b.wait(timeout=3.0)
+            if child_pid > 0 and is_process_alive(child_pid):
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            for pipe in (proc_b.stdout, proc_b.stderr):
                 if pipe is not None:
                     try:
                         pipe.close()

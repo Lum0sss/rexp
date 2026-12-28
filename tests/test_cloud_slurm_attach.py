@@ -2974,6 +2974,82 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             finally:
                 mgr.stop()
 
+    def test_force_jump_host_from_config_and_registry_default_skips_tcp_prober(self) -> None:
+        from rexp.hub.kernel.registry import DEFAULT_PLUGIN_MANIFEST
+
+        slurm_cloud_defaults = DEFAULT_PLUGIN_MANIFEST["plugins"]["modules"]["cloud"]["slurmCloud"]
+        self.assertIn("forceJumpHost", slurm_cloud_defaults)
+        self.assertIs(slurm_cloud_defaults["forceJumpHost"], False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            slurm_conf = tmp_path / "slurm.conf"
+            gres_conf = tmp_path / "gres.conf"
+            ssh_cfg = tmp_path / "config.hub"
+            slurm_key = tmp_path / "slurm.key"
+            slurm_conf.write_text("ClusterName=rexp-lab\n", encoding="utf-8")
+            gres_conf.write_text("", encoding="utf-8")
+            ssh_cfg.write_text("", encoding="utf-8")
+            slurm_key.write_bytes(b"real-slurm-key-bytes")
+
+            tcp_probe_calls: list[tuple[str, int, float]] = []
+
+            def _failing_tcp_prober(host: str, port: int, timeout_s: float) -> bool:
+                tcp_probe_calls.append((host, port, timeout_s))
+                return True
+
+            def _runner(argv, *, input_text=None, timeout_s=30.0):
+                cmd = " ".join(argv)
+                if "test -x /usr/sbin/slurmd" in cmd:
+                    return CommandResult(returncode=0, stdout="INSTALLED\n", stderr="")
+                if "/usr/sbin/slurmd -C" in cmd:
+                    return CommandResult(
+                        returncode=0,
+                        stdout="NodeName=autodl-c CPUs=16 Sockets=1 CoresPerSocket=8 ThreadsPerCore=2 RealMemory=64000\n",
+                        stderr="",
+                    )
+                return CommandResult(returncode=0, stdout="43210\n", stderr="")
+
+            mgr = CloudSlurmManager.from_config(
+                {
+                    "enabled": True,
+                    "controllerHost": "hub-ctrl",
+                    "controllerIp": "198.51.100.10",
+                    "sshConfigPath": str(ssh_cfg),
+                    "slurmConfPath": str(slurm_conf),
+                    "gresConfPath": str(gres_conf),
+                    "slurmKeyPath": str(slurm_key),
+                    "jumpHost": "jump-box",
+                    "forceJumpHost": True,
+                    "useSudo": False,
+                },
+                db_path=tmp_path / "cloud_force_jump.db",
+                cmd_runner=_runner,
+                tcp_prober=_failing_tcp_prober,
+                port_prober=lambda _ip, _port: True,
+                tunnel_starter=lambda argv: _FakeTunnelHandle(list(argv), pid=43210),
+            )
+            try:
+                self.assertIs(mgr.force_jump_host, True)
+                res = mgr.attach(
+                    provider="autodl",
+                    instance_id="inst-force-jump",
+                    ssh_host="connect.example.invalid",
+                    ssh_port=28123,
+                    gpu_name="RTX 4090",
+                    gpu_count=1,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(
+                    tcp_probe_calls,
+                    [],
+                    "forceJumpHost=True MUST skip direct tcp_prober completely during attach()",
+                )
+                self.assertEqual(res["attachment"]["jumpHost"], "jump-box")
+                self.assertIn("ProxyJump jump-box", ssh_cfg.read_text(encoding="utf-8"))
+            finally:
+                mgr.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

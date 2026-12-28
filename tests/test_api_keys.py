@@ -1267,6 +1267,43 @@ class TestApiKeys(unittest.TestCase):
                         json={},
                     )
                     self.assertEqual(r_adm_ok.status_code, 200, r_adm_ok.text)
+
+                    # 4. Round-2 preemption: submit_borrow aligns with user_node_bindings + cancel_borrow resolves slurmNode alias
+                    kernel.store.upsert_node(
+                        {
+                            "id": "hub-alias-flagship",
+                            "name": "Alias Flagship",
+                            "provider": "static-ssh",
+                            "slurmNode": "node-flagship",
+                            "status": "running",
+                        }
+                    )
+                    store.upsert_user_node_binding("alice", "hub-alias-flagship", "alice_posix")
+
+                    r_sub_bound = client.post(
+                        "/api/preemption/borrow",
+                        headers=fwd_alice,
+                        json={
+                            "name": "alice-bound-borrow",
+                            "command": "echo bound",
+                            "node": "node-flagship",
+                            "gpuIndex": 3,
+                        },
+                    )
+                    self.assertEqual(r_sub_bound.status_code, 200, r_sub_bound.text)
+                    bound_data = r_sub_bound.json()["data"]
+                    bound_user = bound_data.get("user") or (bound_data.get("job") or {}).get("user")
+                    self.assertEqual(bound_user, "alice_posix", bound_data)
+                    bound_bid = bound_data["borrowId"]
+
+                    # Cancelling via Hub alias `hub-alias-flagship` matches borrow job on `node-flagship` and passes verified node!
+                    r_cancel_alias = client.post(
+                        f"/api/preemption/borrow/{bound_bid}/cancel",
+                        headers=fwd_alice,
+                        json={"node": "hub-alias-flagship"},
+                    )
+                    self.assertEqual(r_cancel_alias.status_code, 200, r_cancel_alias.text)
+                    self.assertEqual(r_cancel_alias.json()["data"]["node"], "node-flagship")
             finally:
                 kernel.stop()
                 store.close()

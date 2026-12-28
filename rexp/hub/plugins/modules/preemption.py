@@ -5,6 +5,12 @@ from typing import Any, Mapping
 
 from rexp.hub.kernel.contracts import ok_envelope, parse_strict_int
 from rexp.hub.kernel.host import RouteError
+from rexp.hub.kernel.ownership import (
+    allowed_owner_usernames,
+    caller_identity,
+    resolve_node_aliases,
+    resolve_preferred_bound_username,
+)
 
 
 def _require_authenticated(req: dict[str, Any]) -> Any:
@@ -89,7 +95,12 @@ class PreemptionModulePlugin:
             body = req.get("body")
             if not isinstance(body, dict):
                 raise RouteError(400, "Request body must be a JSON object", code="INVALID_BODY")
-            username = str(getattr(user, "user_id", "") or getattr(user, "name", "") or "rexp")
+            caller_id, strategy, _ = caller_identity(user)
+            target_node = str(body.get("node") or "").strip() or None
+            bound_user: str | None = None
+            if strategy != "none" and caller_id:
+                bound_user = resolve_preferred_bound_username(ctx, caller_id, node_name=target_node)
+            username = bound_user or caller_id or str(getattr(user, "name", "") or "rexp")
             try:
                 data = hook.submit_borrow(ctx, body, user=username)
             except Exception as exc:
@@ -111,9 +122,10 @@ class PreemptionModulePlugin:
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             query = req.get("query") if isinstance(req.get("query"), dict) else {}
             node = str(body.get("node") or query.get("node") or "").strip() or None
+            cancel_node = node
 
-            if getattr(user, "role", None) != "admin":
-                caller_id = str(getattr(user, "user_id", "") or "").strip()
+            caller_id, _, is_admin = caller_identity(user)
+            if not is_admin:
                 if not caller_id:
                     raise RouteError(401, "Authentication required", code="UNAUTHORIZED")
                 if not hasattr(hook, "get_cluster_status"):
@@ -130,6 +142,7 @@ class PreemptionModulePlugin:
                 except Exception as exc:
                     raise _map_preempt_error(exc) from exc
 
+                req_node_aliases = resolve_node_aliases(ctx, node) if node else set()
                 jobs_list = status.get("borrowJobs") if isinstance(status, Mapping) else []
                 target_job: Mapping[str, Any] | None = None
                 for bj in jobs_list or ():
@@ -137,8 +150,11 @@ class PreemptionModulePlugin:
                         continue
                     if str(bj.get("borrowId") or "") != borrow_id:
                         continue
-                    if node and str(bj.get("node") or "") != node:
-                        continue
+                    bj_node = str(bj.get("node") or "").strip()
+                    if req_node_aliases and bj_node not in req_node_aliases:
+                        bj_aliases = resolve_node_aliases(ctx, bj_node)
+                        if not (req_node_aliases & bj_aliases):
+                            continue
                     target_job = bj
                     break
 
@@ -157,45 +173,24 @@ class PreemptionModulePlugin:
                     raise RouteError(404, f"Borrow job not found: {borrow_id}", code="NOT_FOUND")
 
                 job_owner = str(target_job.get("user") or "").strip()
-                job_node = str(target_job.get("node") or node or "").strip()
-                allowed_owners: set[str] = {caller_id}
-                match_nodes: set[str] = {job_node} if job_node else set()
-                store = getattr(ctx, "store", None)
-                if job_node and store is not None and hasattr(store, "get_node"):
-                    try:
-                        sn = store.get_node(job_node)
-                    except Exception:
-                        sn = None
-                    if isinstance(sn, Mapping):
-                        for k in ("id", "slurmNode"):
-                            v = str(sn.get(k) or "").strip()
-                            if v:
-                                match_nodes.add(v)
-                get_hub_store = getattr(ctx, "get_hub_store", None)
-                hub_store = get_hub_store() if callable(get_hub_store) else None
-                if hub_store is not None and hasattr(hub_store, "list_user_node_bindings"):
-                    try:
-                        bindings = hub_store.list_user_node_bindings(username=caller_id) or []
-                    except Exception:
-                        bindings = []
-                    for b in bindings:
-                        if not isinstance(b, Mapping):
-                            continue
-                        b_node = str(b.get("node_id") or "").strip()
-                        b_srv = str(b.get("server_username") or "").strip()
-                        if not b_srv:
-                            continue
-                        if not match_nodes or b_node == "*" or b_node in match_nodes:
-                            allowed_owners.add(b_srv)
+                job_node = str(target_job.get("node") or "").strip() or node
+                allowed_owners = allowed_owner_usernames(
+                    ctx,
+                    caller_id,
+                    node_name=job_node,
+                    include_caller_id=True,
+                )
                 if not job_owner or job_owner not in allowed_owners:
                     raise RouteError(
                         403,
                         f"Only an admin or the owner of borrow job {borrow_id} can cancel it",
                         code="FORBIDDEN",
                     )
+                if job_node:
+                    cancel_node = job_node
 
             try:
-                data = hook.cancel_borrow(ctx, borrow_id, node=node)
+                data = hook.cancel_borrow(ctx, borrow_id, node=cancel_node)
             except Exception as exc:
                 raise _map_preempt_error(exc) from exc
             ctx.store.record_event(
