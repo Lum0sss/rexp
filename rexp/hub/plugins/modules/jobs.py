@@ -5170,6 +5170,7 @@ class JobsModulePlugin:
                             command_wrapper=lambda cmd: build_pyxis_srun_command(
                                 container_spec,
                                 cmd,
+                                gpu_count=spec.gpu_count,
                                 stage_mount_var="_rexp_work_dir",
                                 default_workdir=post_extract_wd,
                                 hub_state_dirs=hub_state_dirs,

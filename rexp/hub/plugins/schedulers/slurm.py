@@ -2018,6 +2018,7 @@ def build_pyxis_srun_command(
     spec: ContainerSpec | SubmitJobSpec | Mapping[str, Any],
     user_command: str,
     *,
+    gpu_count: int = 0,
     extra_mounts: Sequence[str] = (),
     stage_mount_var: str | None = None,
     default_workdir: str | None = None,
@@ -2027,10 +2028,12 @@ def build_pyxis_srun_command(
     """Build an injection-safe NVIDIA Pyxis (`spank_pyxis.so`) `srun` wrapper command.
 
     Runs inside a Slurm `sbatch` allocation (inheriting batch CPUs/GPUs without re-specifying `--gres`)
-    and unsets host `LD_PRELOAD` on BOTH the host `srun` invocation and inside the container
-    (`env -u LD_PRELOAD srun ... -- env -u LD_PRELOAD bash -lc <user_command>`) so host-compiled
-    preloads (such as `librexp_gpu_gate.so`) never enter the container's `ld.so` or trigger glibc
-    mismatches inside arbitrary OCI / Enroot images.
+    with explicit `--ntasks=1` (preventing duplicate parallel steps on hyperthreaded `CR_Core_Memory` nodes),
+    propagates `NVIDIA_VISIBLE_DEVICES` / `NVIDIA_DRIVER_CAPABILITIES` strictly according to `gpu_count`
+    (so GPU jobs on generic OCI images get isolated Slurm-allocated GPU passthrough while CPU-only jobs stay
+    isolated via `NVIDIA_VISIBLE_DEVICES=void`), and unsets host `LD_PRELOAD` on BOTH the host `srun` invocation
+    and inside the container so host-compiled preloads (such as `librexp_gpu_gate.so`) never enter the
+    container's `ld.so` or trigger glibc mismatches inside arbitrary OCI / Enroot images.
     """
     if not isinstance(user_command, str) or not user_command.strip() or "\x00" in user_command:
         raise ValueError("user_command must be a non-empty string without NUL bytes")
@@ -2056,9 +2059,19 @@ def build_pyxis_srun_command(
         "env",
         "-u",
         "LD_PRELOAD",
-        "srun",
-        f"--container-image={shlex.quote(container.container_image)}",
     ]
+    if int(gpu_count or 0) > 0:
+        parts.append('NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-void}}"')
+        parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
+    else:
+        parts.append("NVIDIA_VISIBLE_DEVICES=void")
+    parts.extend(
+        [
+            "srun",
+            "--ntasks=1",
+            f"--container-image={shlex.quote(container.container_image)}",
+        ]
+    )
 
     if stage_mount_var is not None:
         if not _SAFE_STAGE_VAR_RE.fullmatch(stage_mount_var):
@@ -2131,6 +2144,7 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     )
     if constraint:
         argv.append(f"--constraint={constraint}")
+    argv.append("--ntasks=1")
     argv.append(f"--cpus-per-task={spec.cpus}")
     argv.append(f"--mem={spec.mem_mb}M")
     if spec.time_limit:
@@ -2171,7 +2185,7 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     else:
         wrap_cmd = spec.command
     if container_spec is not None and not getattr(spec, "_container_wrapped", False):
-        wrap_cmd = build_pyxis_srun_command(container_spec, wrap_cmd)
+        wrap_cmd = build_pyxis_srun_command(container_spec, wrap_cmd, gpu_count=spec.gpu_count)
     argv.append(f"--wrap={wrap_cmd}")
     return argv
 

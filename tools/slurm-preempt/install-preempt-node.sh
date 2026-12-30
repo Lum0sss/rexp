@@ -92,7 +92,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     fi
     systemctl disable --now rexp-preemptd.service 2>/dev/null || true
     rm -f "$UNIT_DST"
-    for hook_name in task_prolog.sh prolog.sh epilog.sh; do
+    for hook_name in task_prolog.sh task_prolog_container.sh prolog.sh epilog.sh; do
         hook_path="${HOOK_DIR}/${hook_name}"
         if [ -e "$hook_path" ] || [ -L "$hook_path" ]; then
             if _is_rexp_hook_file "$hook_path"; then
@@ -102,6 +102,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
             fi
         fi
     done
+    rm -f /etc/enroot/mounts.d/50-rexp-task-prolog.fstab 2>/dev/null || true
     rmdir "$HOOK_DIR" 2>/dev/null || true
     systemctl daemon-reload
     echo "Uninstalled rexp-preemptd service and REXP Slurm hooks from ${HOOK_DIR}."
@@ -178,8 +179,17 @@ fi
 # 2. Install Slurm hook scripts atomically in target hook directory
 mkdir -p "$HOOK_DIR"
 _install_hook_atomic "$SCRIPT_DIR/task_prolog.sh" "$HOOK_DIR/task_prolog.sh"
+_install_hook_atomic "$SCRIPT_DIR/task_prolog_container.sh" "$HOOK_DIR/task_prolog_container.sh"
 _install_hook_atomic "$SCRIPT_DIR/prolog.sh" "$HOOK_DIR/prolog.sh"
 _install_hook_atomic "$SCRIPT_DIR/epilog.sh" "$HOOK_DIR/epilog.sh"
+
+# 2b. If Enroot is installed, bind-mount POSIX no-op task_prolog_container.sh into containers
+if [ -d /etc/enroot/mounts.d ]; then
+    printf '%s/task_prolog_container.sh %s/task_prolog.sh none x-create=file,bind,ro,nosuid,nodev,private 0 -1\n' \
+        "$HOOK_DIR" "$HOOK_DIR" > /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp
+    chmod 0644 /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp
+    mv -f /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp /etc/enroot/mounts.d/50-rexp-task-prolog.fstab
+fi
 
 # 3. Generate /etc/rexp/preempt.yaml if absent
 mkdir -p "$CONF_DIR" "$RUNTIME_DIR" "$STATE_DIR" "$LOG_DIR"

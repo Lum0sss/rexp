@@ -204,7 +204,7 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             container_mount_home=False,
         )
         cmd = build_pyxis_srun_command(c, "python train.py --lr 1e-4")
-        self.assertTrue(cmd.startswith("env -u LD_PRELOAD srun "))
+        self.assertTrue(cmd.startswith("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 "))
         self.assertIn("--container-image=nvcr.io/nvidia/pytorch:25.01-py3", cmd)
         self.assertIn("--container-mounts=/mnt/zone-shared:/data:ro", cmd)
         self.assertIn("--container-workdir=/workspace", cmd)
@@ -226,9 +226,15 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         )
         attach_container_spec(spec, c)
         argv = build_sbatch_argv(spec, default_log_dir="/tmp")
+        self.assertIn("--ntasks=1", argv)
         self.assertIn("--gres=gpu:rtx4090:2", argv)
         wrap_arg = next(a for a in argv if a.startswith("--wrap="))
-        self.assertIn("env -u LD_PRELOAD srun --container-image=nvcr.io/nvidia/pytorch:25.01-py3", wrap_arg)
+        self.assertIn(
+            'env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-void}}" '
+            'NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}" '
+            "srun --ntasks=1 --container-image=nvcr.io/nvidia/pytorch:25.01-py3",
+            wrap_arg,
+        )
         self.assertIn("env -u LD_PRELOAD bash -lc", wrap_arg)
         # Ensure srun wrap does not contain --gres
         self.assertNotIn("--gres", wrap_arg)
@@ -258,7 +264,7 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             stage_mount_var="_rexp_work_dir",
             default_workdir="/tmp/dlm_stage/sub",
         )
-        self.assertTrue(cmd_sub.startswith("env -u LD_PRELOAD srun "))
+        self.assertTrue(cmd_sub.startswith("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 "))
         self.assertIn("--container-workdir=/tmp/dlm_stage/sub", cmd_sub)
         self.assertNotIn('--container-workdir="${_rexp_work_dir}"', cmd_sub)
 
@@ -441,7 +447,7 @@ class TestContainerHubApiAndCli(unittest.TestCase):
             wrap_arg = next(a for a in argv if a.startswith("--wrap="))
             # Stage unpack prologue runs on host, then binds $_rexp_work_dir into Pyxis srun (no double srun!)
             self.assertIn("REXP_STAGE_DIR=", wrap_arg)
-            self.assertEqual(wrap_arg.count("srun --container-image="), 1)
+            self.assertEqual(wrap_arg.count("srun --ntasks=1 --container-image="), 1)
             self.assertIn("--container-mounts=/mnt/zone-shared:/data:ro,", wrap_arg)
             self.assertIn('"${_rexp_work_dir}:${_rexp_work_dir}:rw"', wrap_arg)
             self.assertIn('--container-workdir="${_rexp_work_dir}"', wrap_arg)
@@ -655,7 +661,7 @@ class TestContainerHubApiAndCli(unittest.TestCase):
                 )
                 self.assertTrue(sub_wd_res["ok"])
                 wrap_sub = next(a for a in sub_wd_res["details"]["argv"] if a.startswith("--wrap="))
-                self.assertIn("env -u LD_PRELOAD srun --container-image=ubuntu:22.04", wrap_sub)
+                self.assertIn("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 --container-image=ubuntu:22.04", wrap_sub)
                 self.assertIn("--container-workdir=/tmp/dlm_stage/sub", wrap_sub)
 
                 # P1-8: interactive + containerImage rejected with 400 CONTAINER_INTERACTIVE_UNSUPPORTED
