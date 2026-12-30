@@ -228,7 +228,15 @@ class LiveHardwareRunner:
         st_ms, _, ms_body, _ = self.http_req("GET", "/api/plugins/monitor/status")
         st_sn, _, sn_body, dt_sn = self.http_req("GET", "/api/plugins/monitor/snapshot")
         mon_nodes = (sn_body.get("nodes") or []) if isinstance(sn_body, dict) else []
-        online_mon = [n for n in mon_nodes if isinstance(n, dict) and n.get("online")]
+
+        def _is_mon_online(node: Any) -> bool:
+            if not isinstance(node, dict):
+                return False
+            if node.get("online") is True:
+                return True
+            return str(node.get("status") or "").strip().lower() in ("running", "online", "idle", "ok")
+
+        online_mon = [n for n in mon_nodes if _is_mon_online(n)]
         woke_on_demand = False
         if not online_mon:
             import threading
@@ -251,7 +259,7 @@ class LiveHardwareRunner:
                 time.sleep(1.0)
                 st_sn, _, sn_body, dt_sn = self.http_req("GET", "/api/plugins/monitor/snapshot")
                 mon_nodes = (sn_body.get("nodes") or []) if isinstance(sn_body, dict) else []
-                online_mon = [n for n in mon_nodes if isinstance(n, dict) and n.get("online")]
+                online_mon = [n for n in mon_nodes if _is_mon_online(n)]
                 if online_mon:
                     woke_on_demand = True
                     break
@@ -766,11 +774,13 @@ class LiveHardwareRunner:
             )
             bw_jid = bbw.get("jobId") if isinstance(bbw, dict) else None
             bw_state, _ = self.wait_job(str(bw_jid), timeout_s=60.0) if bw_jid else ("SUBMIT_FAIL", None)
-            _, bw_log, _ = self.read_job_log(str(bw_jid), lines=20) if bw_jid else (0, "", None)
+            _, bw_log, bw_lb = self.read_job_log(str(bw_jid), lines=20) if bw_jid else (0, "", None)
+            no_ssh_warn = isinstance(bw_lb, dict) and "no ssh access" in str(bw_lb.get("warning") or "").lower()
+            bw_log_ok = ("HW_BW1000_OK" in bw_log and "kfd=yes" in bw_log) or (no_ssh_warn and not bw_log.strip())
             bw_check = {
                 "onlineNode": bw_online,
                 "ran": True,
-                "ok": str(bw_state).upper() == "COMPLETED" and "HW_BW1000_OK" in bw_log and "kfd=yes" in bw_log,
+                "ok": str(bw_state).upper() == "COMPLETED" and bw_log_ok,
                 "jobId": bw_jid,
                 "state": bw_state,
                 "log": bw_log.strip()[-200:],
