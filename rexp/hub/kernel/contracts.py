@@ -652,6 +652,59 @@ def is_safe_remote_log_path(
 
 _REMOTE_LOG_OWNER_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,63}$")
 _REMOTE_LOG_FORBIDDEN_OWNERS = frozenset({"root", "slurm", "munge", "daemon", "bin", "sys", "nobody", "sshd"})
+_NETWORK_LOG_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"})
+_STRICT_UID_LOG_ROOT_EXACT = frozenset({"/tmp", "/var/tmp", "/scratch"})
+_STRICT_UID_LOG_ROOT_PREFIXES = ("/tmp/", "/var/tmp/", "/scratch/", "/root/autodl-tmp/rexp-users/")
+
+
+def _resolve_mount_fs_type(st_dev: int, *, mountinfo_path: str = "/proc/self/mountinfo") -> str:
+    """Resolve filesystem type for `st_dev` by matching `major:minor` in `/proc/self/mountinfo`."""
+    if not (hasattr(os, "major") and hasattr(os, "minor")):
+        return ""
+    dev_key = f"{os.major(st_dev)}:{os.minor(st_dev)}"
+    try:
+        with open(mountinfo_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                left_fields = left.split()
+                right_fields = right.split()
+                if len(left_fields) >= 3 and left_fields[2] == dev_key and right_fields:
+                    return right_fields[0].strip().lower()
+    except OSError:
+        return ""
+    return ""
+
+
+def _is_strict_uid_log_root(root_path: str) -> bool:
+    """Return True if `root_path` is a temp or cloud-user root that always requires exact st_uid match."""
+    norm = posixpath.normpath(str(root_path or "").replace("\\", "/"))
+    if norm in _STRICT_UID_LOG_ROOT_EXACT:
+        return True
+    return any(norm.startswith(pfx) for pfx in _STRICT_UID_LOG_ROOT_PREFIXES)
+
+
+def _is_network_fs_squashed_owner_allowed(
+    *,
+    file_st: os.stat_result,
+    dir_st: os.stat_result,
+    root_norm: str,
+    real_root: str | None = None,
+    mountinfo_path: str = "/proc/self/mountinfo",
+) -> bool:
+    """Allow non-matching non-root st_uid ONLY on verified network FS (e.g. NFSv4 all_squash) in safe dirs."""
+    if int(file_st.st_uid) == 0:
+        return False
+    if _is_strict_uid_log_root(root_norm):
+        return False
+    if real_root and _is_strict_uid_log_root(real_root):
+        return False
+    if (dir_st.st_mode & 0o002) != 0 or (dir_st.st_mode & stat.S_ISVTX) != 0:
+        return False
+    fs_type = _resolve_mount_fs_type(file_st.st_dev, mountinfo_path=mountinfo_path)
+    return fs_type in _NETWORK_LOG_FS_TYPES
+
 
 _SAFE_REMOTE_LOG_TAIL_PY = """
 import errno, os, stat, sys
@@ -668,9 +721,36 @@ raw_users = [u.strip() for u in sys.argv[5].split(",") if u.strip()]
 require_drop = sys.argv[6] == "1"
 roots = sys.argv[7:]
 
+NETWORK_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"})
+STRICT_UID_ROOT_EXACT = ("/tmp", "/var/tmp", "/scratch")
+STRICT_UID_ROOT_PREFIXES = ("/tmp/", "/var/tmp/", "/scratch/", "/root/autodl-tmp/rexp-users/")
+
 def die(msg, code):
     sys.stderr.write(msg + "\\n")
     sys.exit(code)
+
+def get_mount_fs_type(st_dev):
+    if not (hasattr(os, "major") and hasattr(os, "minor")):
+        return ""
+    dev_key = f"{os.major(st_dev)}:{os.minor(st_dev)}"
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as mf:
+            for line in mf:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                lf = left.split()
+                rf = right.split()
+                if len(lf) >= 3 and lf[2] == dev_key and rf:
+                    return rf[0].strip().lower()
+    except OSError:
+        return ""
+    return ""
+
+def is_strict_uid_root(rp):
+    if rp in STRICT_UID_ROOT_EXACT:
+        return True
+    return any(rp.startswith(p) for p in STRICT_UID_ROOT_PREFIXES)
 
 expected_uid = None
 expected_gid = None
@@ -808,7 +888,17 @@ try:
     if not stat.S_ISREG(st.st_mode):
         die("REXP_LOG_FORBIDDEN_TARGET", 44)
     if expected_uid is not None and int(st.st_uid) != int(expected_uid):
-        die("REXP_LOG_FORBIDDEN_OWNER", 44)
+        dir_st = os.fstat(cur_fd)
+        allow_net_squash = (
+            int(st.st_uid) != 0
+            and (not is_strict_uid_root(root_norm))
+            and (not is_strict_uid_root(real_root))
+            and (dir_st.st_mode & 0o002) == 0
+            and (dir_st.st_mode & stat.S_ISVTX) == 0
+            and get_mount_fs_type(st.st_dev) in NETWORK_FS_TYPES
+        )
+        if not allow_net_squash:
+            die("REXP_LOG_FORBIDDEN_OWNER", 44)
 
     size = int(st.st_size)
     if size > max_bytes:
@@ -942,11 +1032,15 @@ def read_local_log_tail(
     *,
     max_bytes: int = MAX_LOG_READ_BYTES,
     expected_uids: Sequence[int] | set[int] | frozenset[int] | None = None,
+    allowed_root: str | None = None,
+    mountinfo_path: str = "/proc/self/mountinfo",
 ) -> tuple[str, int, bool]:
     """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + fstat(fd) + bounded seek.
 
     When `expected_uids` is provided on POSIX, verifies `os.fstat(fd).st_uid` belongs to `expected_uids`
-    on the exact open file descriptor (fail-closed if empty or mismatched).
+    on the exact open file descriptor (fail-closed if empty or mismatched), allowing non-root squashed
+    ownership ONLY on verified network filesystems (e.g. NFSv4 `all_squash`) inside non-world-writable,
+    non-sticky directories outside strict temp/cloud-user roots.
     """
     p = Path(path_str)
     if p.is_symlink():
@@ -954,13 +1048,30 @@ def read_local_log_tail(
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
+    dir_fd = -1
+    fd = -1
+    use_dir_fd = (
+        expected_uids is not None
+        and hasattr(os, "geteuid")
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in getattr(os, "supports_dir_fd", set())
+    )
     try:
-        fd = os.open(path_str, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
-        raise
-    try:
+        if use_dir_fd:
+            dir_fd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fd = os.open(p.name, flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+                raise
+        else:
+            try:
+                fd = os.open(path_str, flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+                raise
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PermissionError(f"Refused to read non-regular log file: {path_str}")
@@ -969,9 +1080,25 @@ def read_local_log_tail(
                 int(u) for u in expected_uids if isinstance(u, int) and not isinstance(u, bool) and int(u) >= 0
             }
             if int(st.st_uid) not in allowed_uid_set:
-                raise PermissionError(
-                    f"Refused to read log file not owned by job user (st_uid={st.st_uid}): {path_str}"
-                )
+                allow_net_squash = False
+                if allowed_uid_set and dir_fd >= 0:
+                    dir_st = os.fstat(dir_fd)
+                    eff_root = allowed_root if allowed_root is not None else str(p.parent)
+                    try:
+                        real_root = os.path.realpath(eff_root)
+                    except OSError:
+                        real_root = None
+                    allow_net_squash = _is_network_fs_squashed_owner_allowed(
+                        file_st=st,
+                        dir_st=dir_st,
+                        root_norm=eff_root,
+                        real_root=real_root,
+                        mountinfo_path=mountinfo_path,
+                    )
+                if not allow_net_squash:
+                    raise PermissionError(
+                        f"Refused to read log file not owned by job user (st_uid={st.st_uid}): {path_str}"
+                    )
         size = int(st.st_size)
         truncated_bytes = size > max_bytes
         with os.fdopen(fd, "rb") as f:
@@ -982,6 +1109,8 @@ def read_local_log_tail(
     finally:
         if fd >= 0:
             os.close(fd)
+        if dir_fd >= 0:
+            os.close(dir_fd)
     text = raw.decode("utf-8", errors="replace")
     all_lines = text.splitlines()
     if truncated_bytes and len(all_lines) > 1:

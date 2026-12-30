@@ -245,6 +245,29 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "slurm_container_images",
+        "access": "read",
+        "requiredRole": "viewer",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "summary": "查看集群 Enroot+Pyxis 容器支持节点、本地缓存 .sqsh 镜像目录与官方预置镜像列表。",
+        "description": (
+            "Inspect Enroot+Pyxis container runtime availability across Slurm nodes (supportedNodes vs unsupportedNodes), "
+            "configured image directories, cached local .sqsh images, and curated OCI image presets."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, run live SSH probe across nodes to refresh Enroot/Pyxis and .sqsh cache.",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "slurm_wait_jobs",
         "access": "read",
         "requiredRole": "viewer",
@@ -569,8 +592,99 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "maxLength": 64,
                     "description": "Optional project tag for multi-project tracking and matching node reservations.",
                 },
+                "container_image": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "Optional Enroot/Pyxis container image (OCI URI like nvcr.io/nvidia/pytorch:25.01-py3 or absolute .sqsh path).",
+                },
+                "container_mounts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional Enroot/Pyxis bind mounts (['host_src:ctr_dst' or 'host_src:ctr_dst:ro|rw']).",
+                },
+                "container_workdir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "Optional absolute POSIX working directory inside the container.",
+                },
+                "container_writable": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, passes --container-writable to Pyxis srun.",
+                },
+                "container_remap_root": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, passes --container-remap-root (unprivileged userns root inside container).",
+                },
+                "container_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional persistent Enroot container name.",
+                },
+                "container_save": {
+                    "type": "string",
+                    "minLength": 6,
+                    "maxLength": 512,
+                    "description": "Optional absolute .sqsh output path inside an allowed image directory or job workdir.",
+                },
+                "container_mount_home": {
+                    "type": "boolean",
+                    "description": "Set false to pass --no-container-mount-home to Pyxis srun.",
+                },
             },
             "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "slurm_import_container_image",
+        "access": "write",
+        "requiredRole": "writer",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "summary": "提交轻量 CPU 作业在支持 Enroot+Pyxis 的节点上将 OCI 镜像原子导入为本地 .sqsh 文件。",
+        "description": (
+            "Submit a lightweight CPU-only Slurm job on an Enroot+Pyxis-capable node to atomically import an OCI "
+            "container image into a local .sqsh file inside a configured image directory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "image": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "OCI container image URI to import (e.g. nvcr.io/nvidia/pytorch:25.01-py3).",
+                },
+                "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Optional output .sqsh filename (validated against safe filename pattern).",
+                },
+                "target_dir": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 512,
+                    "description": "Optional target directory inside configured imageDirs.",
+                },
+                "node": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional specific container-capable Slurm node to run enroot import on.",
+                },
+                "partition": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Optional Slurm partition.",
+                },
+            },
+            "required": ["image"],
             "additionalProperties": False,
         },
     },
@@ -1216,12 +1330,119 @@ def get_mcp_tool_input_schema(tool_name: str) -> dict[str, Any]:
     return copy.deepcopy(spec["inputSchema"])
 
 
+def _to_snake_case(name: str) -> str:
+    s1 = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    s2 = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1)
+    return s2.lower()
+
+
+def _to_camel_case(name: str) -> str:
+    if "_" not in name:
+        return name
+    parts = [p for p in name.split("_") if p]
+    if not parts:
+        return name
+    return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+
+
+def _build_property_alias_map(props: Mapping[str, Any]) -> dict[str, str]:
+    """Build deterministic bidirectional camelCase <-> snake_case alias table for a tool's schema properties."""
+    canonical_keys = [str(k) for k in props.keys()]
+    canonical_set = set(canonical_keys)
+    alias_map: dict[str, str] = {k: k for k in canonical_keys}
+    candidates: dict[str, set[str]] = {}
+    for k in canonical_keys:
+        for alt in (_to_camel_case(k), _to_snake_case(k)):
+            if alt and alt != k and alt not in canonical_set:
+                candidates.setdefault(alt, set()).add(k)
+    for alt, targets in candidates.items():
+        if len(targets) == 1:
+            alias_map[alt] = next(iter(targets))
+    return alias_map
+
+
+def _values_conflict(a: Any, b: Any) -> bool:
+    if type(a) is bool or type(b) is bool:
+        return type(a) is not type(b) or a != b
+    return a != b
+
+
+def normalize_tool_arguments(
+    spec: Mapping[str, Any],
+    arguments: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Normalize camelCase <-> snake_case parameter aliases to canonical schema keys before validation.
+
+    - Maps any unambiguous camelCase or snake_case alias of a declared property to its canonical key.
+    - Rejects conflicting duplicate parameters when both canonical key and alias are supplied with different values.
+    - Preserves genuinely unknown parameters untouched so `_validate_tool_arguments` still rejects them with -32602.
+    """
+    if not isinstance(arguments, Mapping):
+        return {}, None
+    schema = spec.get("inputSchema") if isinstance(spec.get("inputSchema"), Mapping) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
+    alias_map = _build_property_alias_map(props)
+    tool_name = str(spec.get("name") or "tool")
+
+    normalized: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for raw_key, raw_val in arguments.items():
+        key_str = str(raw_key)
+        canonical = alias_map.get(key_str, key_str)
+        if canonical in normalized:
+            prev_val = normalized[canonical]
+            if _values_conflict(prev_val, raw_val):
+                prev_key = sources[canonical]
+                return (
+                    normalized,
+                    f"Conflicting duplicate parameters for {tool_name}: '{prev_key}' and '{key_str}' "
+                    f"both map to '{canonical}'",
+                )
+            continue
+        val = raw_val
+        # Normalize nested inline file dicts (`content_base64` <-> `contentBase64`)
+        if canonical in ("files", "inline_files") and isinstance(raw_val, list):
+            clean_files: list[Any] = []
+            for idx, item in enumerate(raw_val):
+                if isinstance(item, Mapping) and "content_base64" in item:
+                    if "contentBase64" in item and _values_conflict(item["contentBase64"], item["content_base64"]):
+                        return (
+                            normalized,
+                            f"Conflicting duplicate parameters for {tool_name}: '{canonical}[{idx}].contentBase64' "
+                            f"and '{canonical}[{idx}].content_base64'",
+                        )
+                    copied = dict(item)
+                    b64_val = copied.pop("content_base64")
+                    copied.setdefault("contentBase64", b64_val)
+                    clean_files.append(copied)
+                else:
+                    clean_files.append(item)
+            val = clean_files
+        normalized[canonical] = val
+        sources[canonical] = key_str
+    return normalized, None
+
+
+def normalize_mcp_tool_arguments(
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Normalize `arguments` for a named MCP tool from `MCP_TOOL_SPECS`."""
+    spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
+    if not isinstance(spec, Mapping):
+        return (dict(arguments) if isinstance(arguments, Mapping) else {}), None
+    return normalize_tool_arguments(spec, arguments)
+
+
 def validate_mcp_tool_arguments(tool_name: str, arguments: Mapping[str, Any]) -> str | None:
     """Validate `arguments` against `MCP_TOOL_SPECS[tool_name]['inputSchema']` (returns error text or None)."""
     spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
     if not isinstance(spec, dict):
         return f"Unknown tool: {tool_name}"
-    return _validate_tool_arguments(spec, dict(arguments))
+    normalized, norm_err = normalize_tool_arguments(spec, arguments)
+    if norm_err is not None:
+        return norm_err
+    return _validate_tool_arguments(spec, normalized)
 
 
 def validate_slurm_reserve_args(project: Any, note: Any, release: Any) -> str | None:
@@ -1497,6 +1718,8 @@ def _render_dynamic_skill_markdown(
         "   - **Exclusions**: `exclude_nodes` or `exclude_features` (e.g. `[\"v100\"]`) to avoid unsuitable hardware.",
         "   - **Modes**: `job_kind` supports `command` (batch script), `interactive` (returns VS Code Remote-SSH URI & `srun --jobid --overlap` attach command), and `experiment`.",
         "   - **Code & File Staging**: Use `slurm_stage_files(files=[{path, content}])` to upload scripts/configs once into Hub's content-addressed cache (returning per-file `md5` verification hashes and a reusable `stage_id`), or pass `inline_files` (and optional `stage_target_dir`) directly to `slurm_submit_job` so local and cloud compute nodes automatically pull and verify files before execution.",
+        "   - **Enroot + Pyxis Containers (Bare-Metal Linux Nodes)**: Call `slurm_container_images` to inspect which nodes support Enroot+Pyxis (`supportedNodes` vs `unsupportedNodes`), browse cached local `.sqsh` images and curated presets (`nvcr.io/nvidia/pytorch:25.01-py3`, `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime`, `vllm/vllm-openai:latest`, `nvidia/cuda:12.4.1-devel-ubuntu22.04`, `python:3.12-slim`), or call `slurm_import_container_image(image=...)` to pre-cache an OCI image as a local `.sqsh` via a lightweight CPU Slurm job. Pass `container_image` (plus optional `container_mounts`, `container_workdir`, `container_writable`, `container_remap_root`, `container_name`, `container_save`, `container_mount_home`) to `slurm_submit_job`. Staging (`stage_id`/`inline_files`) composes seamlessly with `container_image` (host extracts & verifies the stage bundle, then bind-mounts it read-write into the Enroot container). Note: nested cloud containers (`zone-cloud`) and Windows/WSL2 nodes do not support Enroot+Pyxis and fail fast with `CONTAINER_UNSUPPORTED_ON_NODE`.",
+        "   - **Parameter Casing**: All MCP tools accept both canonical `snake_case` and `camelCase` parameter names (for example `stageId`/`stage_id`, `stageTargetDir`/`stage_target_dir`, `containerImage`/`container_image`).",
         "3. Monitor, modify, and wait cleanly without wasteful polling loops:",
         "   - Call `slurm_jobs` to inspect active jobs alongside per-job live GPU telemetry (`gpuSmPct`, `gpuPowerW`) and self-reported progress/metrics.",
         "   - Call `slurm_update_job(job_id, ...)` to adjust `nodelist`, `candidate_nodes`, `exclude_nodes`, `partition`, or `time_limit` on a `PENDING` job in place without losing queue priority.",
@@ -1614,7 +1837,10 @@ def execute_mcp_tool(
     if spec is None:
         return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
 
-    args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+    raw_args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+    args_dict, norm_err = normalize_tool_arguments(spec, raw_args_dict)
+    if norm_err is not None:
+        return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": norm_err}, is_error=True)
     if validate_args:
         validation_err = _validate_tool_arguments(spec, args_dict)
         if validation_err is not None:
@@ -1785,10 +2011,30 @@ def execute_mcp_tool(
             data = _dispatch_internal("DELETE", f"/api/plugins/zones/storage/{quote(zone_id, safe='')}")
             return _tool_result(data, is_error=False)
 
+        if tool_name == "slurm_container_images":
+            ct_query: dict[str, str] = {}
+            if args_dict.get("refresh") is True:
+                ct_query["refresh"] = "1"
+            data = _dispatch_internal("GET", "/api/plugins/jobs/containers", query=ct_query or None)
+            return _tool_result(data, is_error=False)
+
         if tool_name == "slurm_submit_job":
             job_kind = str(args_dict.get("job_kind") or "command").strip()
             path = "/api/plugins/jobs/interactive" if job_kind == "interactive" else "/api/plugins/jobs/submit"
             data = _dispatch_internal("POST", path, body=args_dict)
+            return _tool_result(data, is_error=False)
+
+        if tool_name == "slurm_import_container_image":
+            imp_body: dict[str, Any] = {"image": args_dict["image"]}
+            if args_dict.get("name") is not None:
+                imp_body["name"] = args_dict["name"]
+            if args_dict.get("target_dir") is not None:
+                imp_body["targetDir"] = args_dict["target_dir"]
+            if args_dict.get("node") is not None:
+                imp_body["node"] = args_dict["node"]
+            if args_dict.get("partition") is not None:
+                imp_body["partition"] = args_dict["partition"]
+            data = _dispatch_internal("POST", "/api/plugins/jobs/containers/import", body=imp_body)
             return _tool_result(data, is_error=False)
 
         if tool_name == "slurm_stage_files":
@@ -2270,11 +2516,15 @@ class AiMcpModulePlugin:
                 else:
                     return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"), None, False
 
-                validation_err = _validate_tool_arguments(spec, arguments)
+                normalized_args, norm_err = normalize_tool_arguments(spec, arguments)
+                if norm_err is not None:
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, norm_err), None, False
+
+                validation_err = _validate_tool_arguments(spec, normalized_args)
                 if validation_err is not None:
                     return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, validation_err), None, False
 
-                call_result = _execute_tool(tool_name, arguments, user)
+                call_result = _execute_tool(tool_name, normalized_args, user)
                 return _jsonrpc_ok(req_id, call_result), None, False
 
             return _jsonrpc_err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"), None, False

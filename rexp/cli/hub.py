@@ -681,6 +681,14 @@ def slurm_submit_cmd(
     stage_dir: Optional[str] = typer.Option(None, "--stage-dir", help="Local directory or file to stage before submitting."),
     stage_target_dir: Optional[str] = typer.Option(None, "--stage-target-dir", help="Optional extraction directory on compute node."),
     no_gitignore: bool = typer.Option(False, "--no-gitignore", help="Disable root .gitignore filtering when using --stage-dir."),
+    container_image: Optional[str] = typer.Option(None, "--container-image", help="Enroot/Pyxis container image (OCI URI or absolute .sqsh path)."),
+    container_mount: Optional[list[str]] = typer.Option(None, "--container-mount", help="Container bind mount ('host_src:ctr_dst[:ro|rw]', repeatable)."),
+    container_workdir: Optional[str] = typer.Option(None, "--container-workdir", help="Working directory inside the container."),
+    container_writable: bool = typer.Option(False, "--container-writable", help="Pass --container-writable to Pyxis srun."),
+    container_remap_root: bool = typer.Option(False, "--container-remap-root", help="Pass --container-remap-root (userns root inside container)."),
+    container_name: Optional[str] = typer.Option(None, "--container-name", help="Optional persistent Enroot container name."),
+    container_save: Optional[str] = typer.Option(None, "--container-save", help="Optional output .sqsh path to save container image."),
+    no_container_mount_home: bool = typer.Option(False, "--no-container-mount-home", help="Disable mounting host $HOME into container (--no-container-mount-home)."),
     hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
     json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
 ):
@@ -718,6 +726,14 @@ def slurm_submit_cmd(
             workdir=workdir,
             stage_id=resolved_stage_id,
             stage_target_dir=stage_target_dir,
+            container_image=container_image,
+            container_mounts=list(container_mount) if container_mount else None,
+            container_workdir=container_workdir,
+            container_writable=True if container_writable else None,
+            container_remap_root=True if container_remap_root else None,
+            container_name=container_name,
+            container_save=container_save,
+            container_mount_home=False if no_container_mount_home else None,
         )
     except (HubClientError, JobStageError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -850,3 +866,71 @@ def slurm_reserve_cmd(
             f"node={rsv.get('node', node)}  project={rsv.get('project', clean_project)}  "
             f"note={rsv.get('note') or '-'}"
         )
+
+
+@slurm_app.command("containers")
+def slurm_containers_cmd(
+    refresh: bool = typer.Option(False, "--refresh", help="Run live SSH probe across nodes to refresh Enroot/Pyxis and .sqsh cache."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """List Enroot+Pyxis container-capable Slurm nodes, cached .sqsh images, and curated presets."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    try:
+        client = HubClient(base_url=hub_url)
+        res = client.slurm_containers(refresh=refresh)
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    supported = res.get("supportedNodes") or []
+    unsupported = res.get("unsupportedNodes") or []
+    typer.echo(f"engine:           {res.get('engine', 'enroot+pyxis')}  available={bool(res.get('available'))}")
+    typer.echo(f"supportedNodes:   {', '.join(supported) or '-'}")
+    typer.echo(f"unsupportedNodes: {', '.join(unsupported) or '-'}")
+    local_images = res.get("localImages") or []
+    if local_images:
+        typer.echo("localImages:")
+        for img in local_images:
+            typer.echo(f"  {img.get('name')}  bytes={img.get('sizeBytes', 0)}  path={img.get('path')}")
+    else:
+        typer.echo("localImages:      (none)")
+
+
+@slurm_app.command("import-image")
+def slurm_import_image_cmd(
+    image: str = typer.Argument(..., help="OCI container image URI to import via enroot import (e.g. nvcr.io/nvidia/pytorch:25.01-py3)."),
+    name: Optional[str] = typer.Option(None, "--name", help="Optional output .sqsh filename."),
+    target_dir: Optional[str] = typer.Option(None, "--target-dir", help="Target directory inside configured imageDirs."),
+    node: Optional[str] = typer.Option(None, "--node", help="Specific container-capable Slurm node."),
+    partition: Optional[str] = typer.Option(None, "--partition", help="Optional Slurm partition."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Submit a lightweight CPU Slurm job to atomically import an OCI image into a local .sqsh file."""
+    from rexp.hub.client import HubClient, HubClientError
+
+    try:
+        client = HubClient(base_url=hub_url)
+        res = client.slurm_import_container_image(
+            image=image,
+            name=name,
+            target_dir=target_dir,
+            node=node,
+            partition=partition,
+        )
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(f"jobId:      {res.get('jobId', '')}")
+    typer.echo(f"node:       {res.get('node', '')}")
+    typer.echo(f"image:      {res.get('image', image)}")
+    typer.echo(f"outputPath: {res.get('outputPath', '')}")

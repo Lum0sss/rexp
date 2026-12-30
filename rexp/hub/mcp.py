@@ -1,8 +1,8 @@
 """Single-entry Central Hub MCP server (stdio) aligned with Streamable HTTP `/mcp`.
 
-Exposes all 30 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
+Exposes all 32 unified Open Micro-Kernel tools (1:1 parity with `ai_mcp.py` and `asgi.py`)
 alongside legacy Node-Agent tools by default (`include_legacy=True`) for full backward compatibility.
-Pass `include_legacy=False` to expose only the 30 unified micro-kernel tools.
+Pass `include_legacy=False` to expose only the 32 unified micro-kernel tools.
 """
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def build_hub_mcp(
 
         return _register
 
-    # ---------------- 30 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
+    # ---------------- 32 Unified Open Micro-Kernel Tools (1:1 with Streamable HTTP `/mcp` & `asgi.py`) ----------------
 
     @_unified_tool("monitor_snapshot")
     def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> dict:
@@ -119,6 +119,10 @@ def build_hub_mcp(
     @_unified_tool("slurm_job_logs")
     def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> dict:
         return _client().slurm_job_logs(job_id, lines=lines, stream=stream)
+
+    @_unified_tool("slurm_container_images")
+    def slurm_container_images(refresh: StrictBool = False) -> dict:
+        return _client().slurm_containers(refresh=refresh)
 
     @_unified_tool("slurm_wait_jobs")
     def slurm_wait_jobs(
@@ -158,6 +162,14 @@ def build_hub_mcp(
         stage_target_dir: Optional[str] = None,
         inline_files: Optional[list[dict]] = None,
         project: Optional[str] = None,
+        container_image: Optional[str] = None,
+        container_mounts: Optional[list[str]] = None,
+        container_workdir: Optional[str] = None,
+        container_writable: Optional[StrictBool] = None,
+        container_remap_root: Optional[StrictBool] = None,
+        container_name: Optional[str] = None,
+        container_save: Optional[str] = None,
+        container_mount_home: Optional[StrictBool] = None,
     ) -> dict:
         return _client().slurm_submit_job(
             name=name,
@@ -182,6 +194,30 @@ def build_hub_mcp(
             stage_target_dir=stage_target_dir,
             inline_files=inline_files,
             project=project,
+            container_image=container_image,
+            container_mounts=container_mounts,
+            container_workdir=container_workdir,
+            container_writable=container_writable,
+            container_remap_root=container_remap_root,
+            container_name=container_name,
+            container_save=container_save,
+            container_mount_home=container_mount_home,
+        )
+
+    @_unified_tool("slurm_import_container_image")
+    def slurm_import_container_image(
+        image: str,
+        name: Optional[str] = None,
+        target_dir: Optional[str] = None,
+        node: Optional[str] = None,
+        partition: Optional[str] = None,
+    ) -> dict:
+        return _client().slurm_import_container_image(
+            image=image,
+            name=name,
+            target_dir=target_dir,
+            node=node,
+            partition=partition,
         )
 
     @_unified_tool("slurm_stage_files")
@@ -624,6 +660,34 @@ def build_hub_mcp(
         ) -> dict:
             """Legacy: Admin-only: mint a one-time onboarding join token and copy-paste command for a new server."""
             return _client().create_join_token(node_id=node_id, description=description, ttl_seconds=ttl_seconds)
+
+    _orig_call_tool = mcp._tool_manager.call_tool
+
+    async def _normalized_call_tool(
+        name: str,
+        arguments: dict,
+        context=None,
+        convert_result: bool = False,
+    ):
+        if name in _ai_mcp._TOOLS_BY_NAME and isinstance(arguments, dict):
+            norm_args, norm_err = _ai_mcp.normalize_mcp_tool_arguments(name, arguments)
+            if norm_err is not None:
+                from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
+
+                raise _FastMcpToolError(f"INVALID_PARAMS: {norm_err}")
+            schema = _ai_mcp._TOOLS_BY_NAME[name].get("inputSchema") or {}
+            if schema.get("additionalProperties") is False:
+                unknown = sorted(k for k in norm_args if k not in (schema.get("properties") or {}))
+                if unknown:
+                    from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
+
+                    raise _FastMcpToolError(
+                        f"INVALID_PARAMS: Unknown parameter(s) for {name}: {', '.join(unknown)}"
+                    )
+            arguments = norm_args
+        return await _orig_call_tool(name, arguments, context=context, convert_result=convert_result)
+
+    mcp._tool_manager.call_tool = _normalized_call_tool  # type: ignore[method-assign]
 
     return mcp
 

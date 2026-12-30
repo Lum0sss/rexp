@@ -1400,6 +1400,8 @@ class TestComplexPreemptScenariosLinuxOS(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
+                # 2-tick external confirmation counter before transitioning IDLE_FREE -> DISABLED
+                daemon.poll_once()
                 daemon.poll_once()
                 st = daemon.get_status()
                 g1 = next(g for g in st["gpus"] if g["index"] == 1)

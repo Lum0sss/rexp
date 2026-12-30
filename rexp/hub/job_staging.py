@@ -322,7 +322,14 @@ def build_deterministic_tar_gz(
         seen_paths.add(rel)
 
         has_text = "content" in entry and entry["content"] is not None
-        has_b64 = "contentBase64" in entry and entry["contentBase64"] is not None
+        has_b64_camel = "contentBase64" in entry and entry["contentBase64"] is not None
+        has_b64_snake = "content_base64" in entry and entry["content_base64"] is not None
+        if has_b64_camel and has_b64_snake and entry["contentBase64"] != entry["content_base64"]:
+            raise JobStageError(
+                f"File {rel!r} has conflicting duplicate keys 'contentBase64' and 'content_base64'",
+                code="INVALID_STAGE_CONTENT",
+            )
+        has_b64 = has_b64_camel or has_b64_snake
         if has_text == has_b64:
             raise JobStageError(
                 f"File {rel!r} must specify exactly one of 'content' or 'contentBase64'",
@@ -334,7 +341,7 @@ def build_deterministic_tar_gz(
                 raise JobStageError(f"File {rel!r} 'content' must be a string", code="INVALID_STAGE_CONTENT")
             data = raw_text.encode("utf-8")
         else:
-            raw_b64 = entry["contentBase64"]
+            raw_b64 = entry["contentBase64"] if has_b64_camel else entry["content_base64"]
             if not isinstance(raw_b64, str):
                 raise JobStageError(f"File {rel!r} 'contentBase64' must be a base64 string", code="INVALID_STAGE_CONTENT")
             try:
@@ -2127,6 +2134,8 @@ def build_staged_job_command(
     user_command: str,
     stage_id: str,
     stage_target_dir: str | None = None,
+    post_extract_workdir: str | None = None,
+    command_wrapper: Callable[[str], str] | None = None,
 ) -> str:
     """Wrap `user_command` in a hardened pure POSIX `/bin/sh` pull + cache + SHA-256 verify bootstrap.
 
@@ -2142,8 +2151,22 @@ def build_staged_job_command(
     """
     clean_stage_id = validate_stage_id(stage_id)
     clean_target_dir = validate_stage_target_dir(stage_target_dir)
+    clean_post_workdir = validate_stage_target_dir(post_extract_workdir) if post_extract_workdir is not None else None
+    if clean_post_workdir is not None and clean_target_dir is not None:
+        if clean_post_workdir != clean_target_dir and not clean_post_workdir.startswith(clean_target_dir.rstrip("/") + "/"):
+            raise JobStageError(
+                f"post_extract_workdir ({clean_post_workdir}) must be inside stageTargetDir ({clean_target_dir})",
+                code="INVALID_STAGE_TARGET_DIR",
+            )
     if not isinstance(user_command, str) or not user_command.strip() or "\x00" in user_command:
         raise JobStageError("user_command must be a non-empty string without NUL bytes", code="INVALID_COMMAND")
+    final_exec_cmd = command_wrapper(user_command) if callable(command_wrapper) else user_command
+    if not isinstance(final_exec_cmd, str) or not final_exec_cmd.strip() or "\x00" in final_exec_cmd:
+        raise JobStageError("Wrapped user_command must be a non-empty string without NUL bytes", code="INVALID_COMMAND")
+    post_cd_line = ""
+    if clean_post_workdir is not None and clean_post_workdir != clean_target_dir:
+        q_post_wd = shlex.quote(clean_post_workdir)
+        post_cd_line = f'mkdir -p {q_post_wd} && cd {q_post_wd} || exit 1\n'
 
     q_stage_id = shlex.quote(clean_stage_id)
     if clean_target_dir is not None:
@@ -2311,6 +2334,8 @@ def build_staged_job_command(
         'unset -f _rexp_verify_private_dir\n'
         'unset REXP_STAGE_TOKEN\n'
         'export REXP_STAGED_DIR="$_rexp_work_dir"\n'
+        'export REXP_STAGE_DIR="$_rexp_work_dir"\n'
         'cd "$_rexp_work_dir" || exit 1\n'
-        f"{user_command}"
+        f"{post_cd_line}"
+        f"{final_exec_cmd}"
     )

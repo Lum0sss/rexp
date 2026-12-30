@@ -69,6 +69,7 @@ DEFAULT_RECONCILE_INTERVAL_S = 60.0
 DEFAULT_TUNNEL_READY_TIMEOUT_S = 8.0
 DEFAULT_AUTO_ATTACH_MAX_RETRIES = 5
 DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S = 60.0
+_MAX_AUTO_ATTACH_FAILURES = 256
 DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH = "/usr/local/bin/cuda-checkpoint"
 DEFAULT_PREEMPT_GATE_LIB_PATH = "/usr/local/lib/rexp/librexp_gpu_gate.so"
 DEFAULT_PREEMPT_MIN_IDLE_S = 60.0
@@ -5020,12 +5021,14 @@ class CloudSlurmManager:
                 except Exception as exc:
                     errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
 
-            # Clear stale auto-attach backoff entries for instances that are no longer running
+            # Clear stale auto-attach backoff entries for instances that are no longer running and enforce cap
             with self._auto_attach_lock:
                 for fkey in list(self._auto_attach_failures.keys()):
                     live_f = inst_by_key.get(fkey)
                     if live_f is None or str(live_f.get("status") or "").strip().lower() != "running":
                         self._auto_attach_failures.pop(fkey, None)
+                while len(self._auto_attach_failures) > _MAX_AUTO_ATTACH_FAILURES:
+                    self._auto_attach_failures.pop(next(iter(self._auto_attach_failures)), None)
 
             if self.auto_attach_providers and not (self._stopping or self._closed):
                 now_mono = time.monotonic()
@@ -5089,6 +5092,9 @@ class CloudSlurmManager:
                             prev_count = int((self._auto_attach_failures.get((pid, iid)) or {}).get("count") or 0)
                             next_count = prev_count + 1
                             delay = min(3600.0, self.auto_attach_backoff_base_s * (2 ** (next_count - 1)))
+                            self._auto_attach_failures.pop((pid, iid), None)
+                            while len(self._auto_attach_failures) >= _MAX_AUTO_ATTACH_FAILURES:
+                                self._auto_attach_failures.pop(next(iter(self._auto_attach_failures)), None)
                             self._auto_attach_failures[(pid, iid)] = {
                                 "count": next_count,
                                 "next_retry_mono": time.monotonic() + delay,

@@ -26,9 +26,12 @@ import type {
   GpuActionDetails,
   HealthReport,
   HistoryPoint,
+  ImportContainerRequest,
+  ImportContainerResponse,
   JobCapabilities,
   JobLogResponse,
   JobReport,
+  JobsContainersResponse,
   MonitoringState,
   MonitorSnapshot,
   MyBindingsResponse,
@@ -58,6 +61,7 @@ import {
   normalizeReclaim,
   normalizeSubmitBorrow,
 } from "../plugins/jobs/preemption-model";
+import { importBody, normalizeContainers, normalizeImportResult } from "../plugins/jobs/container-model";
 import {
   normalizeColabJob,
   normalizeColabJobs,
@@ -218,6 +222,10 @@ export const api = {
   resumeGpu: (node: string, gpuIndex: number, body: { force?: boolean; indexSpace?: "physical" | "slurm" } = {}) =>
     apiJson<OkEnvelope<GpuActionDetails>>(`/api/plugins/jobs/nodes/${enc(node)}/gpus/${gpuIndex}/resume`, post(body)),
   reconcileDrainGuard: () => apiJson<OkEnvelope>("/api/plugins/jobs/drain-guard/reconcile", post()),
+  /** Enroot + Pyxis node support, cached `.sqsh` images and presets; `null` on a Hub without the route. */
+  fetchJobsContainers,
+  /** Writer: pull an OCI image into a shared `.sqsh` through a CPU Slurm job (`enroot import`). */
+  importContainerImage,
 
   // ── Event-driven GPU borrowing (`/api/preemption/*`, see the named exports below) ──
   fetchPreemptionStatus,
@@ -360,6 +368,35 @@ export function errorText(err: unknown): string {
 
 /** HTTP statuses meaning "this Hub predates the route", not "something broke". */
 const PREEMPTION_ABSENT = new Set([404, 405, 501]);
+
+/**
+ * `GET /api/plugins/jobs/containers[?refresh=1]` (any signed-in user): which nodes run Enroot +
+ * Pyxis, the cached `.sqsh` images and the Hub's image presets. `refresh` re-probes the nodes live
+ * (SSH), so only an explicit user action passes it. Resolves `null` on a Hub without the route
+ * (404 / 405 / 501); any other failure rejects.
+ */
+export async function fetchJobsContainers(refresh = false): Promise<JobsContainersResponse | null> {
+  try {
+    const raw = await apiJson<unknown>(`/api/plugins/jobs/containers${refresh ? "?refresh=1" : ""}`);
+    assertOk(raw, "镜像目录读取失败");
+    return normalizeContainers(raw);
+  } catch (err) {
+    if (err instanceof ApiError && PREEMPTION_ABSENT.has(err.status)) return null;
+    throw err;
+  }
+}
+
+/**
+ * `POST /api/plugins/jobs/containers/import` (writer): submits a CPU-only Slurm job that runs
+ * `enroot import` on an Enroot + Pyxis node into the configured image directory. Only the non-empty
+ * fields are sent; failures keep the Hub code (`INVALID_CONTAINER_IMAGE`, `FORBIDDEN_TARGET_DIR`,
+ * `CONTAINER_UNSUPPORTED_ON_NODE`, `NO_CONTAINER_CAPABLE_NODE`).
+ */
+export async function importContainerImage(payload: ImportContainerRequest): Promise<ImportContainerResponse> {
+  const raw = await apiJson<unknown>("/api/plugins/jobs/containers/import", post(importBody(payload)));
+  assertOk(raw, "镜像导入提交失败");
+  return normalizeImportResult(raw, payload.image);
+}
 
 /**
  * `GET /api/plugins/zones/storage[?zone=&refresh=1]` (viewer+): each Zone's shared folder, its

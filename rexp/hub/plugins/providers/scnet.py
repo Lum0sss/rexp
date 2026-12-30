@@ -202,7 +202,7 @@ def _default_http_json(
     method: str = "GET",
     headers: Mapping[str, str] | None = None,
     body: Any = None,
-    timeout_s: float = 20.0,
+    timeout_s: float = 10.0,
     get_retries: int = DEFAULT_IDEMPOTENT_RETRIES,
     retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
     idempotent: bool | None = None,
@@ -250,7 +250,7 @@ class SCNetProvider:
         secret_key: str | None = None,
         api_base: str | None = None,
         www_base: str | None = None,
-        timeout_s: float = 20.0,
+        timeout_s: float = 10.0,
         get_retries: int = 1,
         retry_backoff_s: float = 0.35,
         http_client: Callable[..., dict[str, Any]] | None = None,
@@ -302,21 +302,23 @@ class SCNetProvider:
         token: str = "",
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         req_headers: dict[str, str] = {}
         if token:
             req_headers["token"] = token
         if headers:
             req_headers.update(headers)
+        eff_timeout = float(self.timeout_s) if timeout_s is None else min(float(self.timeout_s), max(0.05, float(timeout_s)))
         if self._custom_http:
-            res = self._http(url, method=method, headers=req_headers, body=body, timeout_s=self.timeout_s)
+            res = self._http(url, method=method, headers=req_headers, body=body, timeout_s=eff_timeout)
         else:
             res = _default_http_json(
                 url,
                 method=method,
                 headers=req_headers,
                 body=body,
-                timeout_s=self.timeout_s,
+                timeout_s=eff_timeout,
                 get_retries=self.get_retries,
                 retry_backoff_s=self.retry_backoff_s,
                 idempotent=idempotent,
@@ -386,13 +388,17 @@ class SCNetProvider:
                 return str(item["token"])
         raise RuntimeError(f"SCNet region token unavailable for cluster {cluster_id}")
 
-    def _get_center(self, cluster_id: str) -> dict[str, Any]:
+    def _get_center(self, cluster_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
         cid = str(cluster_id)
         with self._lock:
             cached = self._centers_cache.get(cid)
             if cached and (time.time() - cached.get("_at", 0)) < 3600:
                 return dict(cached)
-        data = self._call(f"{self._www_base}/ac/openapi/v2/center", token=self._region_token(cid)) or {}
+        data = self._call(
+            f"{self._www_base}/ac/openapi/v2/center",
+            token=self._region_token(cid),
+            timeout_s=timeout_s,
+        ) or {}
 
         def _pick(items: Any) -> str:
             if not isinstance(items, list) or not items:
@@ -418,8 +424,8 @@ class SCNetProvider:
             self._centers_cache[cid] = center
         return dict(center)
 
-    def _ai_base(self, cluster_id: str) -> str:
-        raw = self._get_center(cluster_id).get("aiUrl", "").rstrip("/")
+    def _ai_base(self, cluster_id: str, *, timeout_s: float | None = None) -> str:
+        raw = self._get_center(cluster_id, timeout_s=timeout_s).get("aiUrl", "").rstrip("/")
         if not raw:
             raise RuntimeError(f"SCNet region {cluster_id} does not expose an enabled aiUrl")
         _validate_http_url(raw)
@@ -468,21 +474,43 @@ class SCNetProvider:
             return f"/public/home/{uname}"
         return "/"
 
-    def list_instances(self) -> dict[str, Any]:
+    def list_instances(self, *, total_budget_s: float | None = None) -> dict[str, Any]:
         if not self.is_configured():
             return {"configured": False, "provider": self.id, "instances": [], "message": "SCNet credentials not configured"}
+        eff_budget_s = (
+            max(0.1, float(total_budget_s))
+            if total_budget_s is not None
+            else min(25.0, max(5.0, float(self.timeout_s) * 2.5))
+        )
+        deadline = time.monotonic() + eff_budget_s
         regions = [t for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")]
         instances: list[dict[str, Any]] = []
         region_errors: dict[str, str] = {}
         for r in regions:
             cid = str(r["clusterId"])
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
+                continue
             try:
-                base = self._ai_base(cid)
+                req_timeout = min(float(self.timeout_s), max(0.05, rem))
+                base = self._ai_base(cid, timeout_s=req_timeout)
                 token = str(r["token"])
                 page = 1
                 seen: set[str] = set()
                 while page <= _MAX_PAGES:
-                    data = self._call(f"{base}/notebook/list?size=100&page={page}", token=token) or {}
+                    page_rem = deadline - time.monotonic()
+                    if page_rem <= 0.0:
+                        region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
+                        break
+                    data = (
+                        self._call(
+                            f"{base}/notebook/list?size=100&page={page}",
+                            token=token,
+                            timeout_s=min(float(self.timeout_s), max(0.05, page_rem)),
+                        )
+                        or {}
+                    )
                     records = data.get("records") or []
                     total = int(data.get("total") or len(records))
                     before = len(seen)

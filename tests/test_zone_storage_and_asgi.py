@@ -361,7 +361,7 @@ class TestZoneSharedStorage(unittest.TestCase):
         self.assertIn("zone_storage_info", md)
         self.assertIn("/mnt/zone-c-shared", md)
         self.assertIn("Qwen3-32B/", md)
-        self.assertIn("Available MCP Tools (30)", md)
+        self.assertIn("Available MCP Tools (32)", md)
         self.assertIn("slurm_stage_files", md)
         self.assertIn("slurm_wait_jobs", md)
         self.assertIn("slurm_update_job", md)
@@ -1310,7 +1310,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             init_data = r_init.json()
             self.assertEqual(init_data["result"]["serverInfo"]["name"], "rexp-lab-hub")
 
-            # Trailing slash `/mcp/` also works without redirect and returns all 30 tools + annotations
+            # Trailing slash `/mcp/` also works without redirect and returns all 32 tools + annotations
             r_list = client.post(
                 "/mcp/",
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
@@ -1320,7 +1320,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
             names = {t["name"] for t in tools}
-            self.assertEqual(len(tools), 30, sorted(names))
+            self.assertEqual(len(tools), 32, sorted(names))
             self.assertIn("slurm_stage_files", names)
             self.assertIn("slurm_wait_jobs", names)
             self.assertIn("slurm_update_job", names)
@@ -2150,7 +2150,7 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                 get_mcp_tool_description,
             )
 
-            self.assertEqual(len(MCP_TOOL_SPECS), 30)
+            self.assertEqual(len(MCP_TOOL_SPECS), 32)
             for spec in MCP_TOOL_SPECS:
                 tname = spec["name"]
                 self.assertEqual(get_mcp_tool_description(tname), spec["description"])

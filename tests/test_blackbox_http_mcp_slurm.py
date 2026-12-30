@@ -437,11 +437,13 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.assertEqual(st, 202)
             self.assertEqual(raw, b"")
 
-            # Trailing slash `/mcp/` -> 30 tools
+            # Trailing slash `/mcp/` -> 32 tools
             st, _, data, _ = _rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid, path="/mcp/")
             self.assertEqual(st, 200)
             names = [t["name"] for t in data["result"]["tools"]]
-            self.assertEqual(len(names), 30)
+            self.assertEqual(len(names), 32)
+            self.assertIn("slurm_container_images", names)
+            self.assertIn("slurm_import_container_image", names)
             self.assertIn("slurm_stage_files", names)
             self.assertIn("slurm_job_logs", names)
             self.assertIn("slurm_wait_jobs", names)

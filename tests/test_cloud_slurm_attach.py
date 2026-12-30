@@ -744,11 +744,11 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
                 audits_after = hub_store.list_audit(limit=10)
                 self.assertTrue(any(a["action"] == "cloud.slurm.detach" and a["target_node"] == "cloud-autodl-demo" for a in audits_after))
 
-                # 6. MCP tool inventory (30 tools: 14 read, 10 write, 6 admin) + annotations + RBAC + confirm guard
-                self.assertEqual(len(MCP_TOOL_SPECS), 30)
+                # 6. MCP tool inventory (32 tools: 15 read, 11 write, 6 admin) + annotations + RBAC + confirm guard
+                self.assertEqual(len(MCP_TOOL_SPECS), 32)
                 by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
-                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 14)
-                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 10)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 15)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 11)
                 self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "admin"), 6)
 
                 self.assertEqual(by_name["cloud_slurm_attach"]["requiredRole"], "admin")
@@ -810,11 +810,11 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
                 self.assertFalse(r_det["isError"])
                 self.assertTrue(json.loads(r_det["content"][0]["text"])["ok"])
 
-                # Dynamic SKILL.md and /api/ai/config reflect 30 tools including cloud_slurm_*
+                # Dynamic SKILL.md and /api/ai/config reflect 32 tools including cloud_slurm_*
                 _, ai_cfg = router.dispatch("GET", "/api/ai/config", user=admin)
-                self.assertEqual(ai_cfg["toolsCount"], 30)
+                self.assertEqual(ai_cfg["toolsCount"], 32)
                 _, sk = router.dispatch("GET", "/api/ai/skill", query={"format": "json"}, user=admin)
-                self.assertIn("Available MCP Tools (30)", sk["markdown"])
+                self.assertIn("Available MCP Tools (32)", sk["markdown"])
                 self.assertIn("cloud_slurm_attach", sk["markdown"])
                 self.assertIn("cloud_slurm_detach", sk["markdown"])
             finally:
@@ -841,7 +841,7 @@ class TestCloudSlurmHttpMockRbacAndMcp(unittest.TestCase):
             )
             self.assertEqual(r_list.status_code, 200, r_list.text)
             tools = r_list.json()["result"]["tools"]
-            self.assertEqual(len(tools), 30)
+            self.assertEqual(len(tools), 32)
             by_name = {t["name"]: t for t in tools}
             self.assertIn("cloud_slurm_attach", by_name)
             self.assertIn("cloud_slurm_detach", by_name)

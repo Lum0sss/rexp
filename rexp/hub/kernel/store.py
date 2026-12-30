@@ -396,9 +396,22 @@ class TelemetryStore:
         node = normalize_node(raw_node)
         node_id = node["id"]
         base_features = list(node.get("features") or [])
+        replaced_identity = False
         with self._lock:
+            prev_node = self.nodes.get(node_id)
             prev_rt = self.runtime.get(node_id)
-            if prev_rt is None:
+            if prev_node is not None:
+                prev_ssh = prev_node.get("ssh") if isinstance(prev_node.get("ssh"), Mapping) else {}
+                new_ssh = node.get("ssh") if isinstance(node.get("ssh"), Mapping) else {}
+                if (
+                    bool(prev_node.get("noGpu")) != bool(node.get("noGpu"))
+                    or str(prev_node.get("provider") or "") != str(node.get("provider") or "")
+                    or str(prev_ssh.get("host") or "") != str(new_ssh.get("host") or "")
+                    or prev_ssh.get("port") != new_ssh.get("port")
+                ):
+                    replaced_identity = True
+                    self._clear_node_trackers_locked(node_id)
+            if prev_rt is None or replaced_identity:
                 self.runtime[node_id] = {
                     "gpus": [],
                     "processes": [],
@@ -434,25 +447,55 @@ class TelemetryStore:
             # Re-apply excluded flag & placeholders if GPUs already exist
             self._redecorate_gpus_locked(node_id)
             out_copy = copy.deepcopy(node)
+        if replaced_identity:
+            self._delete_seen_real_gpu_indices(node_id)
         if self.event_bus:
             self.event_bus.emit("node:upsert", out_copy)
         return out_copy
 
+    def _clear_node_trackers_locked(self, node_id: str) -> None:
+        for key in [k for k in self.idle_tracker if k[0] == node_id]:
+            self.idle_tracker.pop(key, None)
+        for key in [k for k in self.stall_tracker if k[0] == node_id]:
+            self.stall_tracker.pop(key, None)
+        self._empty_gpu_poll_warn_mono.pop(node_id, None)
+        self._seen_real_gpu_indices.pop(node_id, None)
+
+    def prune_orphaned_trackers(self) -> int:
+        """Remove tracker/history entries for node IDs no longer present in `self.nodes`."""
+        removed = 0
+        with self._lock:
+            active_ids = set(self.nodes.keys())
+            for nid in [k for k in self.runtime if k not in active_ids]:
+                self.runtime.pop(nid, None)
+                removed += 1
+            for nid in [k for k in self.history if k not in active_ids]:
+                self.history.pop(nid, None)
+                removed += 1
+            for nid in [k for k in self._empty_gpu_poll_warn_mono if k not in active_ids]:
+                self._empty_gpu_poll_warn_mono.pop(nid, None)
+                removed += 1
+            for nid in [k for k in self._seen_real_gpu_indices if k not in active_ids]:
+                self._seen_real_gpu_indices.pop(nid, None)
+                removed += 1
+            for key in [k for k in self.idle_tracker if k[0] not in active_ids]:
+                self.idle_tracker.pop(key, None)
+                removed += 1
+            for key in [k for k in self.stall_tracker if k[0] not in active_ids]:
+                self.stall_tracker.pop(key, None)
+                removed += 1
+        return removed
+
     def remove_node(self, node_id: str) -> None:
         with self._lock:
-            if node_id not in self.nodes:
-                return
-            del self.nodes[node_id]
+            was_present = node_id in self.nodes
+            if was_present:
+                del self.nodes[node_id]
             self.runtime.pop(node_id, None)
             self.history.pop(node_id, None)
-            for key in [k for k in self.idle_tracker if k[0] == node_id]:
-                self.idle_tracker.pop(key, None)
-            for key in [k for k in self.stall_tracker if k[0] == node_id]:
-                self.stall_tracker.pop(key, None)
-            self._empty_gpu_poll_warn_mono.pop(node_id, None)
-            self._seen_real_gpu_indices.pop(node_id, None)
+            self._clear_node_trackers_locked(node_id)
         self._delete_seen_real_gpu_indices(node_id)
-        if self.event_bus:
+        if was_present and self.event_bus:
             self.event_bus.emit("node:remove", {"nodeId": node_id})
 
     def set_zone_labels(self, zone_labels: Mapping[str, Any] | None) -> None:

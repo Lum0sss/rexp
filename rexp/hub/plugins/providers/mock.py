@@ -173,6 +173,38 @@ class MockProvider:
 
     def _register_nodes(self, ctx: Any) -> None:
         now = int(time.time() * 1000)
+        mock_local_images = [
+            {
+                "name": "pytorch-25.01-py3.sqsh",
+                "path": "/mnt/zone-shared/images/pytorch-25.01-py3.sqsh",
+                "sizeBytes": 6442450944,
+                "mtime": 1739500000,
+            },
+            {
+                "name": "vllm-openai-latest.sqsh",
+                "path": "/mnt/zone-shared/images/vllm-openai-latest.sqsh",
+                "sizeBytes": 5153960755,
+                "mtime": 1739600000,
+            },
+        ]
+        mock_supported_ct = {
+            "supported": True,
+            "engine": "enroot+pyxis",
+            "pyxis": True,
+            "enroot": True,
+            "enrootVersion": "4.2.1",
+            "imageDirs": ["/mnt/zone-shared/images"],
+            "localImages": mock_local_images,
+        }
+        mock_unsupported_ct = {
+            "supported": False,
+            "engine": None,
+            "pyxis": False,
+            "enroot": False,
+            "enrootVersion": None,
+            "imageDirs": [],
+            "localImages": [],
+        }
         defs = [
             {
                 "id": "node-flagship",
@@ -187,6 +219,7 @@ class MockProvider:
                 "slurmNode": "node-flagship",
                 "features": ["fp16", "bf16", "fp8", "fp4", "vram32g", "rtx5090", "rtx4090", "zone-a"],
                 "tags": ["Mock", "Zone-A", "Ada", "Blackwell"],
+                "meta": {"containerRuntime": mock_supported_ct},
                 "capabilities": self.capabilities,
             },
             {
@@ -202,6 +235,7 @@ class MockProvider:
                 "slurmNode": "node-main",
                 "features": ["fp16", "bf16", "nvlink", "vram24g", "rtx3090", "zone-a"],
                 "tags": ["Mock", "Zone-A", "NVLink", "8x3090"],
+                "meta": {"containerRuntime": mock_supported_ct},
                 "capabilities": self.capabilities,
             },
             {
@@ -220,6 +254,7 @@ class MockProvider:
                 "excludedGpuReasons": {"0": "hardware_fault"},
                 "physicalToSlurmIndex": {"1": 0},
                 "tags": ["Mock", "Zone-A", "4080S", "FaultExcluded"],
+                "meta": {"containerRuntime": mock_supported_ct},
                 "capabilities": self.capabilities,
             },
             {
@@ -235,6 +270,7 @@ class MockProvider:
                 "slurmNode": "node-win-b",
                 "features": ["fp16", "bf16", "vram24g", "rtx3090", "zone-b"],
                 "tags": ["Mock", "Zone-B", "Windows"],
+                "meta": {"containerRuntime": mock_unsupported_ct},
                 "capabilities": self.capabilities,
             },
         ]
@@ -277,6 +313,26 @@ class MockProvider:
         for job_id, report in seeds.items():
             if job_id not in existing_reports:
                 ctx.store.save_job_report(job_id, report)
+        if ctx.store.get_job_meta("102") is None:
+            ctx.store.save_job_meta(
+                "102",
+                node="node-flagship",
+                job_kind="command",
+                user="bob",
+                workdir="/srv/rexp/projects/fp8-eval",
+                meta={
+                    "container": {
+                        "image": "nvcr.io/nvidia/pytorch:25.01-py3",
+                        "mounts": ["/mnt/zone-shared:/mnt/zone-shared:ro"],
+                        "workdir": "/workspace",
+                        "writable": True,
+                        "remapRoot": False,
+                        "name": None,
+                        "save": None,
+                        "mountHome": True,
+                    }
+                },
+            )
 
     @staticmethod
     def _scheduler_overlay(ctx: Any) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:

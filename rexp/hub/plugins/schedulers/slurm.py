@@ -6,13 +6,15 @@ Strictly aligned with real Slurm 26.11.1 JSON outputs (`scontrol show node --jso
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import getpass
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +37,7 @@ from rexp.hub.kernel.contracts import (
     map_slurm_state,
     ok_envelope,
     parse_rexp_comment,
+    parse_strict_bool,
     read_local_log_tail,
     validate_gpu_index,
     validate_job_id,
@@ -1521,9 +1524,574 @@ def _time_limit_to_sleep_seconds(time_limit: str | None) -> int:
     return max(60, h * 3600 + m * 60 + s)
 
 
+# ---------------------------------------------------------------------------
+# Slurm Enroot + Pyxis (spank_pyxis.so) Container Validation & Command Builder
+# ---------------------------------------------------------------------------
+
+_CONTAINER_MAX_LEN = 512
+_CONTAINER_MAX_MOUNTS = 32
+_CONTAINER_SHELL_META_CHARS = frozenset(";|&$`()<>\n\r'\"\\!*?{}[]~")
+_CONTAINER_FORBIDDEN_EXACT: frozenset[str] = frozenset({"/"})
+_CONTAINER_FORBIDDEN_ROOTS: tuple[str, ...] = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/var/spool/slurm",
+    "/run/rexp-preempt",
+    "/root/.ssh",
+)
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SQSH_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.sqsh$")
+_OCI_IMAGE_RE = re.compile(r"^(?:(?:docker|enroot)://)?[A-Za-z0-9][A-Za-z0-9._:@#/-]{0,511}$")
+_SAFE_STAGE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def _has_unsafe_container_chars(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 127 or ch.isspace() or ch in _CONTAINER_SHELL_META_CHARS:
+            return True
+    return False
+
+
+def _validate_clean_posix_container_path(
+    raw: Any,
+    *,
+    label: str,
+    allow_comma: bool = False,
+    allow_colon: bool = False,
+) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a string")
+    if not raw or len(raw) > _CONTAINER_MAX_LEN:
+        raise ValueError(f"{label} must be a non-empty path (<= {_CONTAINER_MAX_LEN} chars)")
+    if _has_unsafe_container_chars(raw):
+        raise ValueError(f"{label} contains forbidden whitespace, control, or shell metacharacters: {raw!r}")
+    if not allow_comma and "," in raw:
+        raise ValueError(f"{label} must not contain commas: {raw!r}")
+    if not allow_colon and ":" in raw:
+        raise ValueError(f"{label} must not contain colons: {raw!r}")
+    if not raw.startswith("/"):
+        raise ValueError(f"{label} must be an absolute POSIX path: {raw!r}")
+    if ".." in raw.split("/"):
+        raise ValueError(f"{label} must not contain '..' path traversal: {raw!r}")
+    norm = posixpath.normpath(raw)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
+def is_forbidden_container_host_path(
+    path: str,
+    *,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+) -> bool:
+    """Return True if a host path must NEVER be mounted into or overwritten by a container."""
+    norm = _normalize_dir_for_compare(path)
+    if not norm:
+        return True
+    if norm in _CONTAINER_FORBIDDEN_EXACT:
+        return True
+    if any(part.lower() == ".ssh" for part in PurePosixPath(norm).parts):
+        return True
+    for root in _CONTAINER_FORBIDDEN_ROOTS:
+        if _dir_overlaps(norm, root):
+            return True
+    def_state_dirs, def_prot_files = _default_hub_sensitive_guards()
+    for hs_raw in (*def_state_dirs, *(hub_state_dirs or ())):
+        hs_norm = _normalize_dir_for_compare(hs_raw)
+        if hs_norm and _dir_overlaps(norm, hs_norm):
+            return True
+    for pf_raw in (*def_prot_files, *(protected_files or ())):
+        pf_norm = _normalize_dir_for_compare(pf_raw)
+        if pf_norm and (norm == pf_norm or _dir_is_same_or_inside(pf_norm, norm)):
+            return True
+    return False
+
+
+def validate_container_image(
+    raw: Any,
+    *,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+) -> str:
+    """Validate an Enroot/Pyxis `--container-image` value (OCI URI or absolute `.sqsh` file path)."""
+    if not isinstance(raw, str):
+        raise ValueError("container_image must be a string")
+    if not raw or len(raw) > _CONTAINER_MAX_LEN:
+        raise ValueError(f"container_image must be non-empty and <= {_CONTAINER_MAX_LEN} chars")
+    if _has_unsafe_container_chars(raw):
+        raise ValueError(f"container_image contains forbidden whitespace, control, or shell metacharacters: {raw!r}")
+    if raw.startswith("-"):
+        raise ValueError(f"container_image must not start with '-': {raw!r}")
+    if ".." in raw.split("/") or ".." in raw:
+        raise ValueError(f"container_image must not contain '..': {raw!r}")
+    if raw.startswith("/"):
+        norm = _validate_clean_posix_container_path(raw, label="container_image")
+        if not norm.endswith(".sqsh"):
+            raise ValueError(f"Local container_image file path must end with '.sqsh': {raw!r}")
+        if is_forbidden_container_host_path(
+            norm,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+        ):
+            raise ValueError(f"container_image path is in a forbidden host directory: {norm!r}")
+        return norm
+    if not _OCI_IMAGE_RE.fullmatch(raw):
+        raise ValueError(f"Invalid OCI container_image URI: {raw!r}")
+    body = raw
+    for prefix in ("docker://", "enroot://"):
+        if body.startswith(prefix):
+            body = body[len(prefix):]
+            break
+    if not body or body.startswith("/") or body.endswith("/") or "//" in body:
+        raise ValueError(f"Invalid OCI container_image URI: {raw!r}")
+    return raw
+
+
+def validate_container_mounts(
+    raw: Any,
+    *,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+) -> list[str]:
+    """Validate Enroot/Pyxis `--container-mounts` entries (`host_src:ctr_dst[:ro|rw]`)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError("container_mounts must be a list of 'host_src:ctr_dst[:ro|rw]' strings")
+    if len(raw) > _CONTAINER_MAX_MOUNTS:
+        raise ValueError(f"container_mounts exceeds maximum count ({_CONTAINER_MAX_MOUNTS})")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError(f"Each container_mounts entry must be a non-empty string, got {item!r}")
+        if len(item) > (_CONTAINER_MAX_LEN * 2 + 8):
+            raise ValueError(f"container_mounts entry too long: {item!r}")
+        if _has_unsafe_container_chars(item) or "," in item:
+            raise ValueError(f"container_mounts entry contains forbidden characters: {item!r}")
+        parts = item.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(
+                f"container_mounts entry must have format 'host_src:ctr_dst' or 'host_src:ctr_dst:ro|rw': {item!r}"
+            )
+        src_raw, dst_raw = parts[0], parts[1]
+        mode = parts[2] if len(parts) == 3 else None
+        src = _validate_clean_posix_container_path(src_raw, label="container_mounts source")
+        dst = _validate_clean_posix_container_path(dst_raw, label="container_mounts destination")
+        if dst == "/":
+            raise ValueError(f"container_mounts destination cannot be '/': {item!r}")
+        if mode is not None and mode not in ("ro", "rw"):
+            raise ValueError(f"container_mounts mode must be 'ro' or 'rw', got {mode!r} in {item!r}")
+        if is_forbidden_container_host_path(
+            src,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+        ):
+            raise ValueError(f"Refused forbidden host path in container_mounts: {src!r}")
+        cleaned.append(f"{src}:{dst}:{mode}" if mode else f"{src}:{dst}")
+    return cleaned
+
+
+def validate_container_workdir(raw: Any) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw):
+        return None
+    return _validate_clean_posix_container_path(raw, label="container_workdir")
+
+
+def validate_container_name(raw: Any) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw):
+        return None
+    if not isinstance(raw, str) or not _CONTAINER_NAME_RE.fullmatch(raw):
+        raise ValueError(
+            f"container_name must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$, got {raw!r}"
+        )
+    return raw
+
+
+def validate_container_save(
+    raw: Any,
+    *,
+    allowed_dirs: Sequence[str] = (),
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+) -> str | None:
+    if raw is None or (isinstance(raw, str) and not raw):
+        return None
+    norm = _validate_clean_posix_container_path(raw, label="container_save")
+    if not norm.endswith(".sqsh"):
+        raise ValueError(f"container_save must be an absolute path ending with '.sqsh': {raw!r}")
+    if is_forbidden_container_host_path(
+        norm,
+        hub_state_dirs=hub_state_dirs,
+        protected_files=protected_files,
+    ):
+        raise ValueError(f"Refused forbidden host path in container_save: {norm!r}")
+    clean_allowed = [_normalize_dir_for_compare(d) for d in (allowed_dirs or ())]
+    clean_allowed = [d for d in clean_allowed if d]
+    if clean_allowed:
+        if not any(_dir_is_same_or_inside(norm, root) and norm != root for root in clean_allowed):
+            raise ValueError(
+                f"container_save ({norm}) must reside inside an allowed image directory or job workdir "
+                f"({', '.join(clean_allowed)})"
+            )
+    return norm
+
+
+def normalize_enroot_import_uri(image: str) -> str:
+    """Normalize an OCI image reference into Enroot's `docker://[registry#]repo[:tag]` import URI."""
+    clean = validate_container_image(image)
+    if clean.startswith("/"):
+        raise ValueError(f"enroot import requires an OCI image URI, not a local .sqsh path: {clean!r}")
+    if clean.startswith("enroot://"):
+        return clean
+    if clean.startswith("docker://"):
+        body = clean[len("docker://"):]
+    else:
+        body = clean
+    if "#" in body:
+        return f"docker://{body}"
+    if "/" in body:
+        first, rest = body.split("/", 1)
+        if "." in first or ":" in first or first == "localhost":
+            return f"docker://{first}#{rest}"
+    return f"docker://{body}"
+
+
+def derive_sqsh_filename(image: str, requested_name: str | None = None) -> str:
+    """Validate an explicit `.sqsh` filename or deterministically derive a safe `.sqsh` name from an OCI URI."""
+    if requested_name is not None and str(requested_name).strip() != "":
+        raw = str(requested_name).strip()
+        if not raw.endswith(".sqsh"):
+            raw = f"{raw}.sqsh"
+        if not _SQSH_FILENAME_RE.fullmatch(raw) or ".." in raw:
+            raise ValueError(
+                f"Invalid container image filename {requested_name!r}; must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,120}}\\.sqsh$"
+            )
+        return raw
+    base = str(image or "").strip()
+    for prefix in ("docker://", "enroot://"):
+        if base.startswith(prefix):
+            base = base[len(prefix):]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip(".-_")
+    if not base:
+        base = "container-image"
+    if not base[0].isalnum():
+        base = f"img-{base}"
+    stem = base[:115].rstrip(".-_") or "container-image"
+    fname = f"{stem}.sqsh"
+    if not _SQSH_FILENAME_RE.fullmatch(fname):
+        raise ValueError(f"Could not derive a valid .sqsh filename from image {image!r}")
+    return fname
+
+
+@dataclass
+class ContainerSpec:
+    """Validated Enroot + Pyxis (`spank_pyxis.so`) container execution options."""
+
+    container_image: str | None = None
+    container_mounts: list[str] = field(default_factory=list)
+    container_workdir: str | None = None
+    container_writable: bool = False
+    container_remap_root: bool = False
+    container_name: str | None = None
+    container_save: str | None = None
+    container_mount_home: bool | None = None
+
+    def validate(
+        self,
+        *,
+        hub_state_dirs: Sequence[str] = (),
+        protected_files: Sequence[str] = (),
+        allowed_save_dirs: Sequence[str] = (),
+    ) -> "ContainerSpec":
+        self.container_image = validate_container_image(
+            self.container_image,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+        )
+        self.container_mounts = validate_container_mounts(
+            self.container_mounts,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+        )
+        self.container_workdir = validate_container_workdir(self.container_workdir)
+        self.container_writable = parse_strict_bool(self.container_writable, "container_writable", default=False)
+        self.container_remap_root = parse_strict_bool(self.container_remap_root, "container_remap_root", default=False)
+        self.container_name = validate_container_name(self.container_name)
+        self.container_save = validate_container_save(
+            self.container_save,
+            allowed_dirs=allowed_save_dirs,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+        )
+        if self.container_mount_home is not None:
+            self.container_mount_home = parse_strict_bool(
+                self.container_mount_home,
+                "container_mount_home",
+                default=True,
+            )
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "image": self.container_image,
+            "mounts": list(self.container_mounts),
+            "workdir": self.container_workdir,
+            "writable": bool(self.container_writable),
+            "remapRoot": bool(self.container_remap_root),
+            "name": self.container_name,
+            "save": self.container_save,
+            "mountHome": True if self.container_mount_home is None else bool(self.container_mount_home),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any] | None,
+        *,
+        hub_state_dirs: Sequence[str] = (),
+        protected_files: Sequence[str] = (),
+        allowed_save_dirs: Sequence[str] = (),
+    ) -> "ContainerSpec | None":
+        if not isinstance(data, Mapping):
+            return None
+
+        def _pick(camel: str, snake: str) -> Any:
+            has_c = camel in data and data[camel] is not None
+            has_s = snake in data and data[snake] is not None
+            if has_c and has_s and data[camel] != data[snake]:
+                raise ValueError(f"Conflicting duplicate container parameters: '{camel}' and '{snake}'")
+            if has_c:
+                return data[camel]
+            if has_s:
+                return data[snake]
+            return None
+
+        nested = data.get("container") if isinstance(data.get("container"), Mapping) else None
+        raw_image = _pick("containerImage", "container_image")
+        if raw_image is None and nested is not None:
+            raw_image = nested.get("image")
+        raw_mounts = _pick("containerMounts", "container_mounts")
+        if raw_mounts is None and nested is not None:
+            raw_mounts = nested.get("mounts")
+        raw_workdir = _pick("containerWorkdir", "container_workdir")
+        if raw_workdir is None and nested is not None:
+            raw_workdir = nested.get("workdir")
+        raw_writable = _pick("containerWritable", "container_writable")
+        if raw_writable is None and nested is not None:
+            raw_writable = nested.get("writable")
+        raw_remap = _pick("containerRemapRoot", "container_remap_root")
+        if raw_remap is None and nested is not None:
+            raw_remap = nested.get("remapRoot")
+        raw_name = _pick("containerName", "container_name")
+        if raw_name is None and nested is not None:
+            raw_name = nested.get("name")
+        raw_save = _pick("containerSave", "container_save")
+        if raw_save is None and nested is not None:
+            raw_save = nested.get("save")
+        raw_mount_home = _pick("containerMountHome", "container_mount_home")
+        if raw_mount_home is None and nested is not None:
+            raw_mount_home = nested.get("mountHome")
+
+        has_aux = (
+            bool(raw_mounts)
+            or bool(raw_workdir)
+            or (raw_writable is True)
+            or (raw_remap is True)
+            or bool(raw_name)
+            or bool(raw_save)
+            or (raw_mount_home is False)
+        )
+        if raw_image is None or (isinstance(raw_image, str) and raw_image == ""):
+            if has_aux:
+                raise ValueError("container_image is required when container options are specified")
+            return None
+
+        spec = cls(
+            container_image=raw_image,
+            container_mounts=list(raw_mounts) if isinstance(raw_mounts, (list, tuple)) else ([] if raw_mounts is None else raw_mounts),  # type: ignore[arg-type]
+            container_workdir=raw_workdir,
+            container_writable=False if raw_writable is None else raw_writable,
+            container_remap_root=False if raw_remap is None else raw_remap,
+            container_name=raw_name,
+            container_save=raw_save,
+            container_mount_home=raw_mount_home,
+        )
+        return spec.validate(
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+            allowed_save_dirs=allowed_save_dirs,
+        )
+
+
+def extract_container_spec(
+    obj: Any,
+    *,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+    allowed_save_dirs: Sequence[str] = (),
+) -> ContainerSpec | None:
+    """Extract and validate a `ContainerSpec` from a `ContainerSpec`, `SubmitJobSpec`, or mapping."""
+    if obj is None:
+        return None
+    if isinstance(obj, ContainerSpec):
+        if not obj.container_image:
+            return None
+        return obj.validate(
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+            allowed_save_dirs=allowed_save_dirs,
+        )
+    if isinstance(obj, Mapping):
+        return ContainerSpec.from_dict(
+            obj,
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+            allowed_save_dirs=allowed_save_dirs,
+        )
+    attached = getattr(obj, "container", None)
+    if isinstance(attached, ContainerSpec):
+        if not attached.container_image:
+            return None
+        return attached.validate(
+            hub_state_dirs=hub_state_dirs,
+            protected_files=protected_files,
+            allowed_save_dirs=allowed_save_dirs,
+        )
+    raw_img = getattr(obj, "container_image", None)
+    raw_mounts = getattr(obj, "container_mounts", None)
+    raw_wd = getattr(obj, "container_workdir", None)
+    raw_writable = getattr(obj, "container_writable", False)
+    raw_remap = getattr(obj, "container_remap_root", False)
+    raw_name = getattr(obj, "container_name", None)
+    raw_save = getattr(obj, "container_save", None)
+    raw_mh = getattr(obj, "container_mount_home", None)
+    if raw_img is None and not (
+        raw_mounts or raw_wd or raw_writable or raw_remap or raw_name or raw_save or (raw_mh is False)
+    ):
+        return None
+    return ContainerSpec(
+        container_image=raw_img,
+        container_mounts=list(raw_mounts) if isinstance(raw_mounts, (list, tuple)) else ([] if raw_mounts is None else raw_mounts),  # type: ignore[arg-type]
+        container_workdir=raw_wd,
+        container_writable=raw_writable,
+        container_remap_root=raw_remap,
+        container_name=raw_name,
+        container_save=raw_save,
+        container_mount_home=raw_mh,
+    ).validate(
+        hub_state_dirs=hub_state_dirs,
+        protected_files=protected_files,
+        allowed_save_dirs=allowed_save_dirs,
+    )
+
+
+def attach_container_spec(spec: SubmitJobSpec, container: ContainerSpec | None) -> SubmitJobSpec:
+    """Attach validated container attributes to a `SubmitJobSpec` instance."""
+    if container is None:
+        return spec
+    setattr(spec, "container", container)
+    setattr(spec, "container_image", container.container_image)
+    setattr(spec, "container_mounts", list(container.container_mounts))
+    setattr(spec, "container_workdir", container.container_workdir)
+    setattr(spec, "container_writable", bool(container.container_writable))
+    setattr(spec, "container_remap_root", bool(container.container_remap_root))
+    setattr(spec, "container_name", container.container_name)
+    setattr(spec, "container_save", container.container_save)
+    setattr(spec, "container_mount_home", container.container_mount_home)
+    return spec
+
+
+def build_pyxis_srun_command(
+    spec: ContainerSpec | SubmitJobSpec | Mapping[str, Any],
+    user_command: str,
+    *,
+    extra_mounts: Sequence[str] = (),
+    stage_mount_var: str | None = None,
+    hub_state_dirs: Sequence[str] = (),
+    protected_files: Sequence[str] = (),
+) -> str:
+    """Build an injection-safe NVIDIA Pyxis (`spank_pyxis.so`) `srun` wrapper command.
+
+    Runs inside a Slurm `sbatch` allocation (inheriting batch CPUs/GPUs without re-specifying `--gres`)
+    and unsets host `LD_PRELOAD` (`env -u LD_PRELOAD`) before starting `bash -lc <user_command>` so
+    host-compiled preloads (such as `librexp_gpu_gate.so`) never trigger glibc mismatches inside
+    arbitrary OCI / Enroot images.
+    """
+    if not isinstance(user_command, str) or not user_command.strip() or "\x00" in user_command:
+        raise ValueError("user_command must be a non-empty string without NUL bytes")
+    container = extract_container_spec(
+        spec,
+        hub_state_dirs=hub_state_dirs,
+        protected_files=protected_files,
+    )
+    if container is None or not container.container_image:
+        raise ValueError("container_image is required to build a Pyxis srun command")
+
+    static_mounts = list(container.container_mounts)
+    if extra_mounts:
+        static_mounts.extend(
+            validate_container_mounts(
+                list(extra_mounts),
+                hub_state_dirs=hub_state_dirs,
+                protected_files=protected_files,
+            )
+        )
+
+    parts: list[str] = ["srun", f"--container-image={shlex.quote(container.container_image)}"]
+
+    if stage_mount_var is not None:
+        if not _SAFE_STAGE_VAR_RE.fullmatch(stage_mount_var):
+            raise ValueError(f"Invalid stage_mount_var: {stage_mount_var!r}")
+        stage_expr = f'"${{{stage_mount_var}}}:${{{stage_mount_var}}}:rw"'
+        if static_mounts:
+            parts.append(f"--container-mounts={shlex.quote(','.join(static_mounts))},{stage_expr}")
+        else:
+            parts.append(f"--container-mounts={stage_expr}")
+    elif static_mounts:
+        parts.append(f"--container-mounts={shlex.quote(','.join(static_mounts))}")
+
+    if container.container_workdir:
+        parts.append(f"--container-workdir={shlex.quote(container.container_workdir)}")
+    elif stage_mount_var is not None:
+        parts.append(f'--container-workdir="${{{stage_mount_var}}}"')
+
+    if container.container_writable:
+        parts.append("--container-writable")
+    if container.container_remap_root:
+        parts.append("--container-remap-root")
+    if container.container_name:
+        parts.append(f"--container-name={shlex.quote(container.container_name)}")
+    if container.container_save:
+        parts.append(f"--container-save={shlex.quote(container.container_save)}")
+    if container.container_mount_home is False:
+        parts.append("--no-container-mount-home")
+
+    parts.extend(["--", "env", "-u", "LD_PRELOAD", "bash", "-lc", shlex.quote(user_command)])
+    return " ".join(parts)
+
+
+def is_staged_workdir_deferred(spec: SubmitJobSpec) -> bool:
+    """Return True when `spec.workdir` equals or resides inside a not-yet-created `stage_target_dir`."""
+    if not getattr(spec, "stage_id", None):
+        return False
+    norm_wd = _normalize_dir_for_compare(spec.workdir)
+    norm_target = _normalize_dir_for_compare(spec.stage_target_dir)
+    if not norm_wd or not norm_target:
+        return False
+    return _dir_is_same_or_inside(norm_wd, norm_target)
+
+
 def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None) -> list[str]:
     """Build a strict, injection-safe `sbatch` argv list (`shell=False`)."""
     spec.validate()
+    container_spec = extract_container_spec(spec)
+    deferred_stage_wd = is_staged_workdir_deferred(spec)
+    norm_stage_target = _normalize_dir_for_compare(spec.stage_target_dir) if deferred_stage_wd else None
+
     argv = ["sbatch", "--parsable", f"--job-name={spec.name}"]
     if spec.partition:
         argv.append(f"--partition={spec.partition}")
@@ -1547,7 +2115,10 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     argv.append(f"--mem={spec.mem_mb}M")
     if spec.time_limit:
         argv.append(f"--time={spec.time_limit}")
-    if spec.workdir:
+    if deferred_stage_wd:
+        # Stage extraction directory does not exist on compute node before prologue runs.
+        argv.append("--chdir=/tmp")
+    elif spec.workdir:
         argv.append(f"--chdir={spec.workdir}")
     elif default_log_dir:
         argv.append(f"--chdir={str(default_log_dir).rstrip('/') or '/'}")
@@ -1556,7 +2127,13 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     if spec.output_path:
         argv.append(f"--output={spec.output_path}")
     elif default_log_dir:
-        argv.append(f"--output={str(default_log_dir).rstrip('/')}/rexp-slurm-%j.out")
+        norm_log = _normalize_dir_for_compare(default_log_dir)
+        if deferred_stage_wd and norm_stage_target and norm_log and _dir_is_same_or_inside(norm_log, norm_stage_target):
+            argv.append("--output=/tmp/rexp-slurm-%j.out")
+        else:
+            argv.append(f"--output={str(default_log_dir).rstrip('/')}/rexp-slurm-%j.out")
+    elif deferred_stage_wd:
+        argv.append("--output=/tmp/rexp-slurm-%j.out")
     if spec.error_path:
         argv.append(f"--error={spec.error_path}")
     if spec.signal_before_end:
@@ -1573,6 +2150,8 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
         wrap_cmd = spec.command or f"sleep {sleep_sec}"
     else:
         wrap_cmd = spec.command
+    if container_spec is not None and not getattr(spec, "_container_wrapped", False):
+        wrap_cmd = build_pyxis_srun_command(container_spec, wrap_cmd)
     argv.append(f"--wrap={wrap_cmd}")
     return argv
 
@@ -1585,6 +2164,9 @@ def _redacted_spec_dict(spec: SubmitJobSpec) -> dict[str, Any]:
         d["extraEnvKeys"] = sorted(str(k) for k in raw_env.keys())
     else:
         d["extraEnvKeys"] = []
+    container = extract_container_spec(spec)
+    if container is not None:
+        d["container"] = container.to_dict()
     return d
 
 
@@ -2078,7 +2660,14 @@ class SlurmSchedulerPlugin:
         ):
             raise ValueError(f"error_path must be inside an allowed log root: {spec.error_path!r}")
         effective_log_dir = self.log_dir
-        if eff_sudo_user and not spec.output_path and spec.workdir:
+        deferred_stage_wd = is_staged_workdir_deferred(spec)
+        if deferred_stage_wd and not spec.output_path:
+            # Avoid placing default Slurm stdout inside a not-yet-created stageTargetDir.
+            norm_log = _normalize_dir_for_compare(effective_log_dir)
+            norm_target = _normalize_dir_for_compare(spec.stage_target_dir)
+            if eff_sudo_user or (norm_log and norm_target and _dir_is_same_or_inside(norm_log, norm_target)):
+                effective_log_dir = "/tmp"
+        elif eff_sudo_user and not spec.output_path and spec.workdir:
             # When running as a non-Hub OS user, Hub's private log_dir (e.g. 0750 owned by the Hub user)
             # is typically unwritable by the target user; write auto-generated logs inside their workdir
             # ONLY when workdir passes strict safety checks (otherwise fall back to /tmp).
@@ -2562,6 +3151,16 @@ class MockSlurmSchedulerPlugin:
                 "stdout": "/scratch/rexp-slurm-102.out",
                 "stderr": None,
                 "comment": "rexp:command",
+                "container": {
+                    "image": "nvcr.io/nvidia/pytorch:25.01-py3",
+                    "mounts": ["/mnt/zone-shared:/mnt/zone-shared:ro"],
+                    "workdir": "/workspace",
+                    "writable": True,
+                    "remapRoot": False,
+                    "name": None,
+                    "save": None,
+                    "mountHome": True,
+                },
                 "exitCode": None,
             },
             "104": {
@@ -2956,6 +3555,7 @@ class MockSlurmSchedulerPlugin:
                 "stderr": spec.error_path.replace("%j", job_id) if spec.error_path else None,
                 "comment": format_rexp_comment(spec.job_kind, spec.project),
                 "project": spec.project,
+                "container": (extract_container_spec(spec).to_dict() if extract_container_spec(spec) is not None else None),
                 "exitCode": None,
             }
             self._jobs[job_id] = record

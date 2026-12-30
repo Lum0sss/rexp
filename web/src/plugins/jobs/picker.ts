@@ -153,6 +153,8 @@ export interface Candidate {
   reasons: StashReason[];
   /** Per-project reservation of this machine (`slurm_reserve_node`); null = open to every project. */
   reservation: NodeReservationTag | null;
+  /** Enroot + Pyxis container jobs: true / false once probed, null = unknown or an older Hub. */
+  container?: boolean | null;
 }
 
 export interface NodeReservationTag {
@@ -517,6 +519,7 @@ export function evaluate(
       fits: reasons.length === 0 && available >= need,
       reasons,
       reservation: nodeReservation(cn),
+      container: typeof cn.containerSupported === "boolean" ? cn.containerSupported : null,
     };
   });
 

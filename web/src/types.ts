@@ -457,6 +457,93 @@ export interface SlurmCapNode {
   reservation?: SlurmNodeReservation | null;
   /** Python / venv / model inventory (`?includeEnv=1`); absent on older hubs or without the flag. */
   envProfile?: SlurmNodeEnvProfile | null;
+  /**
+   * Enroot + Pyxis container execution on this node: true / false once probed, null = not probed
+   * yet. Absent on hubs without container support (the launch panel then hides the section).
+   */
+  containerSupported?: boolean | null;
+  /** The probed container runtime behind `containerSupported` (null = not probed). */
+  containerRuntime?: ContainerRuntimeInfo | null;
+}
+
+/** Enroot + Pyxis runtime of one Slurm node (`containerRuntime` on `/api/plugins/jobs/capabilities`). */
+export interface ContainerRuntimeInfo {
+  supported: boolean;
+  engine: "enroot+pyxis" | (string & {}) | null;
+  pyxis: boolean;
+  enroot: boolean;
+  enrootVersion: string | null;
+  imageDirs: string[];
+  localImages: ContainerImageItem[];
+}
+
+/** One cached `.sqsh` image in a configured image directory. */
+export interface ContainerImageItem {
+  name: string;
+  /** Absolute path, usable as `containerImage`. */
+  path: string;
+  sizeBytes: number;
+  /** Unix seconds. */
+  mtime: number;
+  /** Nodes that see this file (`GET /api/plugins/jobs/containers` only). */
+  nodes?: string[];
+}
+
+/** A curated OCI image preset offered by the Hub. */
+export interface ContainerPresetItem {
+  id: string;
+  label: string;
+  image: string;
+  category: string;
+  tags: string[];
+}
+
+/** `GET /api/plugins/jobs/containers[?refresh=1]`. */
+export interface JobsContainersResponse {
+  ok: boolean;
+  /** At least one node supports Enroot + Pyxis. */
+  available: boolean;
+  engine: string;
+  supportedNodes: string[];
+  unsupportedNodes: string[];
+  unknownNodes: string[];
+  imageDirs: string[];
+  localImages: ContainerImageItem[];
+  presets: ContainerPresetItem[];
+}
+
+/** `POST /api/plugins/jobs/containers/import` (writer): a CPU Slurm job running `enroot import`. */
+export interface ImportContainerRequest {
+  image: string;
+  /** Output `.sqsh` filename (derived from the image when absent). */
+  name?: string;
+  /** Must sit inside the configured image directories (first one when absent). */
+  targetDir?: string;
+  node?: string;
+  partition?: string;
+}
+
+export interface ImportContainerResponse {
+  ok: true;
+  jobId: string;
+  node: string;
+  image: string;
+  enrootUri: string;
+  outputPath: string;
+  state: string;
+  nextAction: string;
+}
+
+/** Container options a job was submitted with (`container` on list / history; null = host job). */
+export interface JobContainerSpec {
+  image: string;
+  mounts: string[];
+  workdir: string | null;
+  writable: boolean;
+  remapRoot: boolean;
+  name: string | null;
+  save: string | null;
+  mountHome: boolean;
 }
 
 /** Per-project node reservation (`GET /api/plugins/jobs/reservations`). */
@@ -579,6 +666,8 @@ export interface SlurmJob {
   gpuMemUsedMiB?: number | null;
   /** The same live figures card by card. */
   gpuMetrics?: SlurmJobGpuMetric[];
+  /** Enroot + Pyxis container the job runs in; null / absent = runs on the host (older hubs: absent). */
+  container?: JobContainerSpec | null;
 }
 
 /** One allocated card of a running job, live (`GET /api/plugins/jobs/list`). */
@@ -634,6 +723,21 @@ export interface SubmitJobPayload {
   project?: string;
   version?: string;
   config?: string;
+  /**
+   * Enroot + Pyxis container (`srun --container-image=…`). Every other container field needs an
+   * image; only non-default values are sent (see `containerPayload` in plugins/jobs/container-model.ts).
+   */
+  containerImage?: string;
+  /** `host_src:ctr_dst` or `host_src:ctr_dst:ro|rw`, absolute paths. */
+  containerMounts?: string[];
+  containerWorkdir?: string;
+  containerWritable?: boolean;
+  containerRemapRoot?: boolean;
+  containerName?: string;
+  /** Absolute `.sqsh` path to save the container to on exit. */
+  containerSave?: string;
+  /** Default true on the Hub; only `false` is ever sent. */
+  containerMountHome?: boolean;
 }
 
 /**

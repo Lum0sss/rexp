@@ -1427,11 +1427,11 @@ class TestHubClientAndStdioMcpJobStaging(unittest.TestCase):
                 self.assertEqual(stats["last_submit"]["stageTargetDir"], "/root/autodl-tmp/work-1")
                 self.assertEqual(stats["last_submit"]["inlineFiles"], [{"path": "extra.txt", "content": "ok"}])
 
-                # 7. Stdio MCP registers 30 unified tools (including slurm_stage_files) & routes through HubClient
+                # 7. Stdio MCP registers 32 unified tools (including slurm_stage_files & container tools) & routes through HubClient
                 stdio_unified = build_hub_mcp(base_url=base_url, include_legacy=False)
                 unified_tools = asyncio.run(stdio_unified.list_tools())
                 unified_names = {t.name for t in unified_tools}
-                self.assertEqual(len(unified_names), 30)
+                self.assertEqual(len(unified_names), 32)
                 self.assertIn("slurm_stage_files", unified_names)
 
                 def _call_mcp(tool_name: str, args: dict) -> dict:

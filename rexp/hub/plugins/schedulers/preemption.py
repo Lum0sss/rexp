@@ -32,6 +32,7 @@ DEFAULT_CONTROL_SOCKET = "/run/rexp-preempt/control.sock"
 _STATUS_CACHE_TTL_S = 3.0
 _BORROWER_PID_STALE_TTL_S = 60.0
 _MAX_REMOTE_WORKERS = 8
+_MAX_BORROW_NODE_MAP = 1000
 
 
 def _now_ms() -> int:
@@ -84,6 +85,38 @@ class CudaCheckpointPreemptionPlugin:
         self._status_cache_started_at: float = 0.0
         self._status_cache_node_ids: tuple[str, ...] = ()
         self._synced_overlay_nodes: set[str] = set()
+        self._remote_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._stopped: bool = False
+
+    def _get_remote_executor(self) -> concurrent.futures.ThreadPoolExecutor | None:
+        with self._lock:
+            if self._stopped:
+                return None
+            if self._remote_executor is None:
+                self._remote_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_MAX_REMOTE_WORKERS,
+                    thread_name_prefix="rexp-preempt-rpc",
+                )
+            return self._remote_executor
+
+    def _record_borrow_node_locked(self, borrow_id: str, node_id: str) -> None:
+        if not borrow_id:
+            return
+        self._borrow_node_map.pop(borrow_id, None)
+        self._borrow_node_map[borrow_id] = node_id
+        while len(self._borrow_node_map) > _MAX_BORROW_NODE_MAP:
+            self._borrow_node_map.pop(next(iter(self._borrow_node_map)), None)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            ex = self._remote_executor
+            self._remote_executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
 
     def _resolve_node_entries(self, ctx: Any) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Return `(store_node, preempt_cfg)` pairs for all nodes configured with preemption enabled."""
@@ -454,10 +487,15 @@ class CudaCheckpointPreemptionPlugin:
 
         # Clear stale overlays for any nodes that were disabled or removed since the previous refresh
         cur_id_set = set(cur_node_ids)
+        active_pid_keys = set(cur_id_set)
+        for nd, _ in entries:
+            sname = str(nd.get("slurmNode") or nd["id"])
+            if sname:
+                active_pid_keys.add(sname)
         with self._lock:
             stale_nodes = list(self._synced_overlay_nodes - cur_id_set)
-            for old_nid in stale_nodes:
-                self._cached_pids_by_node.pop(old_nid, None)
+            for old_key in [k for k in self._cached_pids_by_node if k not in active_pid_keys]:
+                self._cached_pids_by_node.pop(old_key, None)
         for old_nid in stale_nodes:
             self._sync_node_to_store(ctx, old_nid, None)
 
@@ -469,10 +507,12 @@ class CudaCheckpointPreemptionPlugin:
         if len(entries) <= 1:
             results = [self._query_single_node_status(ctx, nd, pc) for nd, pc in entries]
         else:
-            max_workers = min(_MAX_REMOTE_WORKERS, len(entries))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            pool = self._get_remote_executor()
+            if pool is not None:
                 futs = [pool.submit(self._query_single_node_status, ctx, nd, pc) for nd, pc in entries]
                 results = [f.result() for f in futs]
+            else:
+                results = [self._query_single_node_status(ctx, nd, pc) for nd, pc in entries]
 
         refreshed_mono = time.monotonic()
         with self._lock:
@@ -497,11 +537,11 @@ class CudaCheckpointPreemptionPlugin:
                     new_borrow_map[bid] = nid
             recent_events.extend(events)
 
-        # Expire stale PID cache entries older than 60s
+        # Expire stale PID cache entries older than 60s and drop removed nodes
         cleaned_pids = {
             k: (v_pids, v_ts)
             for k, (v_pids, v_ts) in updated_pids.items()
-            if (refreshed_mono - v_ts) <= _BORROWER_PID_STALE_TTL_S
+            if k in active_pid_keys and (refreshed_mono - v_ts) <= _BORROWER_PID_STALE_TTL_S
         }
 
         recent_events.sort(key=lambda e: int(e.get("ts") or 0), reverse=True)
@@ -515,7 +555,8 @@ class CudaCheckpointPreemptionPlugin:
         }
 
         with self._lock:
-            self._borrow_node_map.update(new_borrow_map)
+            for bid, b_nid in new_borrow_map.items():
+                self._record_borrow_node_locked(bid, b_nid)
             if started_at >= self._status_cache_started_at:
                 self._cached_pids_by_node = cleaned_pids
                 self._last_pid_refresh_s = refreshed_mono
@@ -637,7 +678,7 @@ class CudaCheckpointPreemptionPlugin:
         bid = str(data.get("borrowId") or "")
         if bid:
             with self._lock:
-                self._borrow_node_map[bid] = nid
+                self._record_borrow_node_locked(bid, nid)
         data["node"] = nid
         if isinstance(data.get("job"), dict):
             data["job"]["node"] = nid

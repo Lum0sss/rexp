@@ -424,7 +424,7 @@ class CentralHubTests(unittest.TestCase):
             mcp_unified = build_hub_mcp(include_legacy=False)
             unified_names = {t.name for t in asyncio.run(mcp_unified.list_tools())}
             self.assertEqual(unified_names, {s["name"] for s in MCP_TOOL_SPECS})
-            self.assertEqual(len(unified_names), 30)
+            self.assertEqual(len(unified_names), 32)
             mcp = build_hub_mcp()
             tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
             for required in ("cluster_overview", "cluster_runs", "node_resources", "node_queue",

@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRightLeft,
   BellRing,
+  Box,
   CircleAlert,
   Code2,
   FlaskConical,
@@ -19,13 +20,25 @@ import { Button } from "../../components/ui/Button";
 import { CopyField } from "../../components/ui/CopyButton";
 import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { toast } from "../../components/ui/Toast";
-import { api, errorText } from "../../lib/api";
+import { api, ApiError, errorText } from "../../lib/api";
 import { featureLabel, gibText, gpuTypeLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { InteractiveSession, JobKind, PreemptionClusterStatus, SlurmJob, SubmitJobPayload } from "../../types";
 import type { PickResult } from "./CandidateChart";
+import {
+  containerCompat,
+  containerErrors,
+  containerPayload,
+  EMPTY_CONTAINER,
+  shortImageName,
+  type ContainerDraft,
+  type ContainerErrors,
+  type ContainerSupport,
+} from "./container-model";
+import { ContainerSection } from "./ContainerSection";
 import { resolveInteractiveSession } from "./job-lanes";
+import { CommandArea, Field, TextInput, ToggleRow } from "./launch-fields";
 import { borrowableGpuCount, borrowPlacementText, buildBorrowPayload, findPreemptNode } from "./preemption-model";
 import {
   effectiveExcludeNodes,
@@ -103,17 +116,33 @@ interface LaunchPanelProps {
   active: SlurmJob[];
   /** Event-driven GPU borrowing status; null / absent (older Hub) hides the borrow toggle. */
   preemption?: PreemptionClusterStatus | null;
+  /**
+   * Enroot + Pyxis support per Slurm node (from the capabilities). null / absent = a Hub without
+   * container execution: the 容器环境 section is hidden so a job never silently runs on the host.
+   */
+  containerSupport?: ContainerSupport | null;
   onSubmitted: () => void;
 }
 
 const BORROW_HINT =
   "单卡低优先级：利用空闲/空载 GPU 自动运行，原任务调 CUDA 或新 Slurm 任务到达时自动将显存冻结至内存并秒级归还";
 
+const EXPERIMENT_CONTAINER_NOTE = "实验命令在容器内前台执行，镜像里需装有 rexp 与项目依赖";
+
 /**
  * Launch: mode (segmented) → a few fields → one explicit submit. Resources are preset segments
  * with a custom escape hatch; the selection summary repeats exactly what the picker will request.
  */
-export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, preemption = null, onSubmitted }: LaunchPanelProps) {
+export function LaunchPanel({
+  pick,
+  result,
+  canWrite,
+  schedulerReady,
+  active,
+  preemption = null,
+  containerSupport = null,
+  onSubmitted,
+}: LaunchPanelProps) {
   const [mode, setMode] = useState<JobKind>("command");
   /** User's borrow choice; it only applies while borrowing is offered (command mode, exactly 1 GPU). */
   const [borrow, setBorrow] = useState(false);
@@ -138,6 +167,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
   const [busy, setBusy] = useState(false);
   const [session, setSession] = useState<InteractiveSession | null>(null);
   const [sessionSeen, setSessionSeen] = useState(false);
+  /** Enroot + Pyxis options; kept across modes, sent only where a container is offered. */
+  const [ct, setCt] = useState<ContainerDraft>(EMPTY_CONTAINER);
 
   const need = effectiveGpuCount(pick);
   // Slurm has no free-VRAM flag: machines the 实时显存 condition rules out become `--exclude`.
@@ -158,6 +189,18 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
   const borrowNodesOnline = Boolean(preemption?.nodes.some((n) => n.available));
   const borrowIgnores =
     Boolean(pick.gpuType) || pick.features.length > 0 || pick.excludeFeatures.length > 0 || (pick.minFreeVramGiB ?? 0) > 0;
+
+  // Enroot + Pyxis: offered for Slurm batch jobs (command / experiment), never for a borrow or a dev card.
+  const containerOffered = containerSupport !== null && ((mode === "command" && !borrowing) || mode === "experiment");
+  const ctImage = containerOffered ? ct.image.trim() : "";
+  const ctErrors = useMemo<ContainerErrors>(() => (containerOffered ? containerErrors(ct) : {}), [containerOffered, ct]);
+  const candidateNames = useMemo(() => [...result.hits, ...result.waiting].map((c) => c.name), [result.hits, result.waiting]);
+  // Where the image can run: a pinned node must support it; otherwise the Hub drops unsupported candidates.
+  const ctCompat = useMemo(
+    () => (containerSupport && ctImage ? containerCompat(containerSupport, pick.pin, candidateNames) : null),
+    [containerSupport, ctImage, pick.pin, candidateNames]
+  );
+  const containerBlocker = containerOffered ? (Object.values(ctErrors)[0] ?? ctCompat?.blocker ?? null) : null;
 
   const autoExpCommand = `rexp exec ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
   const expCommand = expCmdOverride ?? autoExpCommand;
@@ -229,7 +272,7 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         ? (borrowBlocker ?? Object.values(errors)[0] ?? null)
         : eligible === 0
           ? "没有任何机器满足选卡条件，提交后永远不会开始"
-          : (Object.values(errors)[0] ?? null);
+          : (Object.values(errors)[0] ?? containerBlocker ?? null);
 
   const submitBorrow = async () => {
     const res = await api.submitBorrowJob(
@@ -317,7 +360,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
                 timeLimit: time.trim(),
                 signalBeforeEnd: signal ? SIGNAL : null,
               };
-        const res = await api.submitJob(payload);
+        // Container fields only where offered, and only the non-default ones (none without an image).
+        const res = await api.submitJob(containerOffered ? { ...payload, ...containerPayload(ct) } : payload);
         if (res.ok === false) throw new Error(res.message || "提交失败");
         toast.push({
           tone: "ok",
@@ -327,7 +371,8 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
       }
       onSubmitted();
     } catch (err) {
-      toast.push({ tone: "crit", text: "提交失败", detail: errorText(err) });
+      const ctRefused = err instanceof ApiError && err.code === "CONTAINER_UNSUPPORTED_ON_NODE";
+      toast.push({ tone: "crit", text: ctRefused ? "提交失败：所选节点不支持容器运行" : "提交失败", detail: errorText(err) });
     } finally {
       setBusy(false);
     }
@@ -406,6 +451,14 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         {best && !borrowing && (
           <div className="mt-1 text-[11px] text-ink-3">
             空闲最多：<span className="text-ink-2">{best.displayName}</span>（{best.available} 张），最终由 Slurm 决定落点
+          </div>
+        )}
+        {ctImage && (
+          <div data-testid="launch-container-summary" className="mt-1 flex min-w-0 items-center gap-1 text-[10.5px] text-ink-3" title={ctImage}>
+            <Box className="size-3 shrink-0 text-accent" />
+            <span className="shrink-0">在容器中运行</span>
+            <span className="min-w-0 truncate font-mono text-ink-2">{shortImageName(ctImage)}</span>
+            {ct.writable && <span className="shrink-0 font-medium text-accent">RW</span>}
           </div>
         )}
       </div>
@@ -561,6 +614,20 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         </motion.div>
       </AnimatePresence>
 
+      {containerOffered && containerSupport && (
+        <ContainerSection
+          draft={ct}
+          onChange={setCt}
+          support={containerSupport}
+          compat={ctCompat}
+          errors={ctErrors}
+          canWrite={canWrite}
+          partition={pick.partition}
+          note={mode === "experiment" ? EXPERIMENT_CONTAINER_NOTE : undefined}
+          onImported={onSubmitted}
+        />
+      )}
+
       <div className="space-y-1.5 border-t border-line pt-3.5">
         <Button
           variant="primary"
@@ -647,99 +714,6 @@ export function LaunchPanel({ pick, result, canWrite, schedulerReady, active, pr
         )}
       </AnimatePresence>
     </section>
-  );
-}
-
-function Field({
-  label,
-  hint,
-  error,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  error?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <label className="block min-w-0">
-      <span className="mb-1 flex items-baseline justify-between gap-2">
-        <span className="shrink-0 text-[11.5px] font-medium text-ink-2">{label}</span>
-        {hint && <span className="min-w-0 truncate text-[10.5px] text-ink-4">{hint}</span>}
-      </span>
-      {children}
-      {error && (
-        <span className="mt-1 flex items-center gap-1 text-[11px] text-crit">
-          <CircleAlert className="size-3 shrink-0" />
-          {error}
-        </span>
-      )}
-    </label>
-  );
-}
-
-function TextInput({
-  value,
-  onChange,
-  placeholder,
-  mono,
-  invalid,
-  ariaLabel,
-  inputMode,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder?: string;
-  mono?: boolean;
-  invalid?: boolean;
-  ariaLabel?: string;
-  inputMode?: "numeric" | "decimal" | "text";
-}) {
-  return (
-    <input
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      placeholder={placeholder}
-      spellCheck={false}
-      autoComplete="off"
-      aria-label={ariaLabel}
-      aria-invalid={invalid || undefined}
-      inputMode={inputMode}
-      className={cn(
-        "h-8 w-full min-w-0 rounded-lg border bg-surface px-2.5 text-[12.5px] text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
-        mono && "font-mono text-[12px]",
-        invalid ? "border-crit/50" : "border-line-strong"
-      )}
-    />
-  );
-}
-
-function CommandArea({
-  value,
-  onChange,
-  invalid,
-  rows = 3,
-  ariaLabel,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  invalid?: boolean;
-  rows?: number;
-  ariaLabel?: string;
-}) {
-  return (
-    <textarea
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      rows={rows}
-      spellCheck={false}
-      aria-label={ariaLabel}
-      aria-invalid={invalid || undefined}
-      className={cn(
-        "w-full resize-y rounded-lg border bg-surface px-2.5 py-2 font-mono text-[12px] leading-relaxed text-ink outline-none transition-colors placeholder:text-ink-4 focus:border-accent/60",
-        invalid ? "border-crit/50" : "border-line-strong"
-      )}
-    />
   );
 }
 
@@ -891,47 +865,3 @@ function SignalToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
   );
 }
 
-/** One named on/off option of the launch form: icon, title + what it does, switch (one-shot transitions only). */
-function ToggleRow({
-  on,
-  onToggle,
-  icon: Icon,
-  title,
-  subtitle,
-  testId,
-}: {
-  on: boolean;
-  onToggle: () => void;
-  icon: React.ComponentType<{ className?: string }>;
-  title: string;
-  subtitle: React.ReactNode;
-  testId?: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={on}
-      onClick={onToggle}
-      data-testid={testId}
-      className={cn(
-        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left ring-1 ring-inset transition-colors",
-        on ? "bg-accent/[0.06] ring-accent/30" : "ring-line hover:ring-line-strong"
-      )}
-    >
-      <Icon className={cn("size-3.5 shrink-0", on ? "text-accent" : "text-ink-4")} />
-      <span className="min-w-0 flex-1">
-        <span className="block text-[12px] font-medium text-ink-2">{title}</span>
-        <span className="block text-[10.5px] text-ink-4">{subtitle}</span>
-      </span>
-      <span
-        aria-hidden="true"
-        className={cn("relative h-4 w-7 shrink-0 rounded-full transition-colors", on ? "bg-accent" : "bg-surface-4")}
-      >
-        <span
-          className={cn("absolute top-0.5 size-3 rounded-full bg-white shadow-card transition-transform duration-150", on ? "translate-x-3.5" : "translate-x-0.5")}
-        />
-      </span>
-    </button>
-  );
-}

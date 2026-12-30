@@ -994,6 +994,16 @@ class ZonesModulePlugin:
         self._config_lock = threading.Lock()
         self._cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 
+    def _prune_cache_locked(self, now_mono: float, ttl_s: float) -> None:
+        if ttl_s <= 0.0:
+            self._cache.clear()
+            return
+        expired = [k for k, (ts, _val) in self._cache.items() if (now_mono - ts) >= ttl_s]
+        for k in expired:
+            self._cache.pop(k, None)
+        while len(self._cache) > _MAX_CACHE_KEYS:
+            self._cache.pop(next(iter(self._cache)), None)
+
     def _clear_cache(self, zone_id: str | None = None) -> None:
         with self._cache_lock:
             if zone_id is None:
@@ -1255,10 +1265,14 @@ class ZonesModulePlugin:
 
         if not refresh and cache_ttl_s > 0.0:
             with self._cache_lock:
+                self._prune_cache_locked(now_mono, cache_ttl_s)
                 hit = self._cache.get(cache_key)
                 if hit is not None:
                     cached_at_mono, cached_probe = hit
                     if (now_mono - cached_at_mono) < cache_ttl_s:
+                        # Refresh LRU order on cache hit
+                        self._cache.pop(cache_key, None)
+                        self._cache[cache_key] = hit
                         probe_result = dict(cached_probe)
                         probe_result["cached"] = True
                         return self._format_zone_payload(spec, zone_nodes, probe_mode, probe_node_id, probe_result)
@@ -1310,10 +1324,13 @@ class ZonesModulePlugin:
             )
 
         if cache_ttl_s > 0.0:
+            write_mono = time.monotonic()
             with self._cache_lock:
-                if cache_key not in self._cache and len(self._cache) >= _MAX_CACHE_KEYS:
+                self._prune_cache_locked(write_mono, cache_ttl_s)
+                self._cache.pop(cache_key, None)
+                while len(self._cache) >= _MAX_CACHE_KEYS:
                     self._cache.pop(next(iter(self._cache)), None)
-                self._cache[cache_key] = (time.monotonic(), dict(probe_result))
+                self._cache[cache_key] = (write_mono, dict(probe_result))
 
         probe_result = dict(probe_result)
         probe_result["cached"] = False

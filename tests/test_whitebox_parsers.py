@@ -755,7 +755,7 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS
 
         unified_30 = {spec["name"] for spec in MCP_TOOL_SPECS}
-        self.assertEqual(len(unified_30), 30)
+        self.assertEqual(len(unified_30), 32)
         mcp_default = build_hub_mcp(base_url="http://127.0.0.1:8800")
         self.assertEqual(mcp_default.name, "rexp-lab-hub")
         default_names = {t.name for t in asyncio.run(mcp_default.list_tools())}

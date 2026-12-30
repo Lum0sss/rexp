@@ -385,8 +385,9 @@ class TestCLI(PlatformTestCase):
                     )
                     r = c.getresponse()
                     payload = json.loads(r.read().decode("utf-8"))
+                    # Verify official FastMCP Streamable HTTP /mcp serves all 32 tools
                     self.assertEqual(r.status, 200)
-                    self.assertEqual(len(payload["result"]["tools"]), 30)
+                    self.assertEqual(len(payload["result"]["tools"]), 32)
                 finally:
                     c.close()
             finally:

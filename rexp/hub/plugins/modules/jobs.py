@@ -15,8 +15,10 @@ except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 import re
 import secrets
+import shlex
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -73,19 +75,26 @@ from rexp.hub.plugins.schedulers.drain_guard import (
     SingleGpuDrainGuard,
 )
 from rexp.hub.plugins.schedulers.slurm import (
+    ContainerSpec,
     JobNotPendingError,
     _UNAVAILABLE_NODE_STATES,
     _dir_is_same_or_inside,
     _expand_slurm_path_tokens,
     _normalize_dir_for_compare,
+    attach_container_spec,
     build_interactive_session_info,
+    build_pyxis_srun_command,
     collect_hub_protected_dirs,
+    derive_sqsh_filename,
     expand_slurm_hostlist,
+    is_forbidden_container_host_path,
     is_hub_sensitive_log_path,
     is_safe_cloud_user_nvme_dir,
     is_safe_default_workdir_log_root,
+    normalize_enroot_import_uri,
     resolve_default_slurm_log_dir,
     resolve_local_os_user,
+    validate_container_image,
 )
 
 # Known architecture capabilities per normalized Slurm gpuType for accurate
@@ -464,6 +473,15 @@ def _merge_job_reports_and_meta(
                 j["batchHost"] = meta["node"]
             if not j.get("workdir") and meta.get("workdir"):
                 j["workdir"] = meta["workdir"]
+
+        meta_extra = (
+            meta.get("meta")
+            if isinstance(meta, Mapping) and isinstance(meta.get("meta"), Mapping)
+            else {}
+        )
+        if not j.get("container") and isinstance(meta_extra.get("container"), Mapping):
+            j["container"] = dict(meta_extra["container"])
+        j.setdefault("container", None)
 
         # Ensure Contract 2 canonical fields are always present
         j.setdefault("stdout", None)
@@ -2525,6 +2543,142 @@ _DEFAULT_ENV_PROBE_TTL_S = 300.0
 _MAX_ENV_PROBE_NEG_TTL_S = 30.0
 _CLOUD_PROVIDER_NAMES = frozenset({"autodl", "scnet", "mornai", "cloud-slurm"})
 
+DEFAULT_CONTAINER_IMAGE_DIRS: tuple[str, ...] = (
+    "/mnt/zone-shared/images",
+    "/var/lib/rexp/enroot/images",
+)
+
+CONTAINER_IMAGE_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "ngc-pytorch-25.01",
+        "label": "NVIDIA NGC PyTorch 25.01 (CUDA 12.8)",
+        "image": "nvcr.io/nvidia/pytorch:25.01-py3",
+        "category": "training",
+        "tags": ["pytorch", "cuda12", "ngc", "bf16", "fp8"],
+    },
+    {
+        "id": "pytorch-2.5.1-cu124",
+        "label": "PyTorch 2.5.1 CUDA 12.4 Runtime",
+        "image": "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime",
+        "category": "training",
+        "tags": ["pytorch", "cuda12.4", "cudnn9"],
+    },
+    {
+        "id": "vllm-openai-latest",
+        "label": "vLLM OpenAI Serving (latest)",
+        "image": "vllm/vllm-openai:latest",
+        "category": "serving",
+        "tags": ["vllm", "inference", "openai"],
+    },
+    {
+        "id": "nvidia-cuda-12.4-devel",
+        "label": "NVIDIA CUDA 12.4.1 Devel (Ubuntu 22.04)",
+        "image": "nvidia/cuda:12.4.1-devel-ubuntu22.04",
+        "category": "devel",
+        "tags": ["cuda12.4", "nvcc", "ubuntu22.04"],
+    },
+    {
+        "id": "python-3.12-slim",
+        "label": "Python 3.12 Slim",
+        "image": "python:3.12-slim",
+        "category": "utility",
+        "tags": ["python3.12", "cpu", "lightweight"],
+    },
+)
+
+
+def _configured_container_image_dirs(ctx: Any) -> list[str]:
+    jobs_cfg = _jobs_module_config(ctx)
+    raw = jobs_cfg.get("containerImageDirs") or jobs_cfg.get("container_image_dirs") or ()
+    out: list[str] = []
+    if isinstance(raw, str):
+        candidates: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        candidates = list(raw)
+    else:
+        candidates = []
+    for item in (*candidates, *DEFAULT_CONTAINER_IMAGE_DIRS):
+        norm = _normalize_dir_for_compare(str(item or "").strip())
+        if norm and norm.startswith("/") and norm != "/" and ".." not in str(item).split("/") and norm not in out:
+            out.append(norm)
+    return out
+
+
+def _build_env_probe_shell_cmd(image_dirs: Sequence[str] = DEFAULT_CONTAINER_IMAGE_DIRS) -> str:
+    img_parts: list[str] = []
+    for raw_d in image_dirs:
+        norm_d = _normalize_dir_for_compare(raw_d)
+        if not norm_d or norm_d == "/":
+            continue
+        qd = shlex.quote(norm_d)
+        img_parts.append(
+            f'if [ -d {qd} ]; then printf "IMGDIR:%s\\n" {qd}; '
+            f'for f in {qd}/*.sqsh; do '
+            '[ -f "$f" ] && [ ! -L "$f" ] && stat -c "SQSH:%n\t%s\t%Y" "$f" 2>/dev/null; '
+            "done | head -n 100; fi;"
+        )
+    container_probe = (
+        'enroot version 2>/dev/null | head -n 1 | while IFS= read -r v; do '
+        '[ -n "$v" ] && printf "ENROOT_VER:%s\\n" "$v"; done; '
+        "if srun --help 2>&1 | grep -q -- '--container-image' || "
+        "grep -Eqs '^[[:space:]]*(required|optional)[[:space:]]+[^#]*spank_pyxis\\.so' "
+        "/etc/slurm/plugstack.conf /etc/slurm/plugstack.conf.d/*.conf 2>/dev/null; then "
+        'printf "PYXIS:1\\n"; else printf "PYXIS:0\\n"; fi; '
+        + " ".join(img_parts)
+    )
+    return f"{_ENV_PROBE_SHELL_CMD}; {container_probe}"
+
+
+def _normalize_container_runtime(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    raw_supported = raw.get("supported")
+    pyxis = raw.get("pyxis")
+    enroot = raw.get("enroot")
+    enroot_ver = str(raw.get("enrootVersion") or raw.get("enroot_version") or "").strip() or None
+    if raw_supported is None and pyxis is None and enroot is None and not enroot_ver:
+        return None
+    pyxis_b = bool(pyxis) if pyxis is not None else bool(raw_supported)
+    enroot_b = bool(enroot) if enroot is not None else bool(raw_supported or enroot_ver)
+    supported_b = bool(raw_supported) if raw_supported is not None else bool(pyxis_b and enroot_b)
+    engine = str(raw.get("engine") or "").strip() or ("enroot+pyxis" if supported_b else None)
+    img_dirs = _dedup_str_list(raw.get("imageDirs") or raw.get("image_dirs") or ())
+    local_images: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for item in raw.get("localImages") or raw.get("local_images") or ():
+        if not isinstance(item, Mapping):
+            continue
+        p = str(item.get("path") or "").strip()
+        if not p or not p.startswith("/") or p in seen_paths:
+            continue
+        seen_paths.add(p)
+        name = str(item.get("name") or posixpath.basename(p)).strip()
+        size_b = item.get("sizeBytes") if item.get("sizeBytes") is not None else item.get("size_bytes")
+        mtime = item.get("mtime")
+        try:
+            size_i = max(0, int(size_b)) if size_b is not None else 0
+        except (TypeError, ValueError):
+            size_i = 0
+        try:
+            mtime_i = int(mtime) if mtime is not None else 0
+        except (TypeError, ValueError):
+            mtime_i = 0
+        local_images.append({
+            "name": name,
+            "path": p,
+            "sizeBytes": size_i,
+            "mtime": mtime_i,
+        })
+    return {
+        "supported": supported_b,
+        "engine": engine,
+        "pyxis": pyxis_b,
+        "enroot": enroot_b,
+        "enrootVersion": enroot_ver,
+        "imageDirs": img_dirs,
+        "localImages": local_images,
+    }
+
 _ENV_PROBE_SHELL_CMD = (
     "for p in /root/autodl-tmp/*venv*/bin/python /root/autodl-tmp/*venv*/bin/python3 "
     "/root/miniconda3/bin/python /root/miniconda3/envs/*/bin/python "
@@ -2607,7 +2761,10 @@ def _parse_env_config_entry(entry: Any) -> dict[str, Any]:
     model_dirs = _dedup_str_list(entry.get("modelDirs") or entry.get("model_dirs") or ())
     models = _dedup_str_list(entry.get("models") or ())
     notes = str(entry.get("notes") or entry.get("note") or "").strip()
-    return {
+    container_rt = _normalize_container_runtime(
+        entry.get("containerRuntime") or entry.get("container_runtime")
+    )
+    out = {
         "recommendedPython": rec_py,
         "pythonCandidates": py_cands,
         "venvs": venvs,
@@ -2615,6 +2772,9 @@ def _parse_env_config_entry(entry: Any) -> dict[str, Any]:
         "models": models,
         "notes": notes,
     }
+    if container_rt is not None:
+        out["containerRuntime"] = container_rt
+    return out
 
 
 def _env_entry_has_data(entry: Mapping[str, Any]) -> bool:
@@ -2625,6 +2785,7 @@ def _env_entry_has_data(entry: Mapping[str, Any]) -> bool:
         or entry.get("modelDirs")
         or entry.get("models")
         or entry.get("notes")
+        or entry.get("containerRuntime")
     )
 
 
@@ -2640,6 +2801,12 @@ def _parse_env_probe_output(stdout: str) -> dict[str, Any]:
     venvs: list[str] = []
     model_dirs: list[str] = []
     models: list[str] = []
+    enroot_ver: str | None = None
+    saw_enroot = False
+    pyxis_flag: bool | None = None
+    img_dirs: list[str] = []
+    local_images: list[dict[str, Any]] = []
+    seen_sqsh: set[str] = set()
     for raw_line in str(stdout or "").splitlines():
         line = raw_line.strip()
         if not line:
@@ -2661,8 +2828,40 @@ def _parse_env_probe_output(stdout: str) -> dict[str, Any]:
             m = line[6:].strip()
             if m and not m.startswith(".") and "/" not in m and m not in models and len(models) < 50:
                 models.append(m)
+        elif line.startswith("ENROOT_VER:"):
+            ver = line[len("ENROOT_VER:"):].strip()
+            if ver:
+                saw_enroot = True
+                enroot_ver = ver
+        elif line.startswith("PYXIS:"):
+            flag = line[len("PYXIS:"):].strip()
+            pyxis_flag = flag == "1"
+        elif line.startswith("IMGDIR:"):
+            d = line[len("IMGDIR:"):].strip()
+            if d.startswith("/") and d not in img_dirs:
+                img_dirs.append(d)
+        elif line.startswith("SQSH:"):
+            payload = line[len("SQSH:"):]
+            cols = payload.split("\t")
+            sq_path = cols[0].strip() if cols else ""
+            if sq_path.startswith("/") and sq_path.endswith(".sqsh") and sq_path not in seen_sqsh:
+                seen_sqsh.add(sq_path)
+                try:
+                    size_b = max(0, int(cols[1].strip())) if len(cols) > 1 and cols[1].strip() else 0
+                except ValueError:
+                    size_b = 0
+                try:
+                    mtime_i = int(float(cols[2].strip())) if len(cols) > 2 and cols[2].strip() else 0
+                except ValueError:
+                    mtime_i = 0
+                local_images.append({
+                    "name": posixpath.basename(sq_path),
+                    "path": sq_path,
+                    "sizeBytes": size_b,
+                    "mtime": mtime_i,
+                })
     rec_py = py_cands[0] if py_cands else None
-    return {
+    out: dict[str, Any] = {
         "recommendedPython": rec_py,
         "pythonCandidates": py_cands,
         "venvs": venvs,
@@ -2670,6 +2869,18 @@ def _parse_env_probe_output(stdout: str) -> dict[str, Any]:
         "models": models,
         "notes": "",
     }
+    if saw_enroot or pyxis_flag is not None or img_dirs or local_images:
+        supported = bool(saw_enroot and (pyxis_flag is True))
+        out["containerRuntime"] = {
+            "supported": supported,
+            "engine": "enroot+pyxis" if supported else None,
+            "pyxis": bool(pyxis_flag),
+            "enroot": bool(saw_enroot),
+            "enrootVersion": enroot_ver,
+            "imageDirs": img_dirs,
+            "localImages": local_images,
+        }
+    return out
 
 
 def _collect_zone_env_contribution(
@@ -2885,10 +3096,11 @@ def resolve_node_env_profile(
     model_dirs: list[str] = []
     models: list[str] = []
     notes = ""
+    container_rt: dict[str, Any] | None = None
     used_sources: set[str] = set()
 
     def _merge_layer(layer: Mapping[str, Any], source_tag: str) -> None:
-        nonlocal rec_py, notes
+        nonlocal rec_py, notes, container_rt
         if not layer or not _env_entry_has_data(layer):
             return
         used_sources.add(source_tag)
@@ -2908,6 +3120,24 @@ def resolve_node_env_profile(
                 models.append(m)
         if not notes and layer.get("notes"):
             notes = str(layer["notes"]).strip()
+        layer_ct = _normalize_container_runtime(layer.get("containerRuntime"))
+        if layer_ct is not None:
+            if container_rt is None:
+                container_rt = dict(layer_ct)
+            else:
+                # Merge discovered imageDirs & localImages without overriding higher-precedence support flag
+                merged_dirs = _dedup_str_list([*(container_rt.get("imageDirs") or ()), *(layer_ct.get("imageDirs") or ())])
+                seen_imgs = {str(img.get("path") or "") for img in (container_rt.get("localImages") or ())}
+                merged_imgs = list(container_rt.get("localImages") or ())
+                for img in layer_ct.get("localImages") or ():
+                    p = str(img.get("path") or "")
+                    if p and p not in seen_imgs:
+                        seen_imgs.add(p)
+                        merged_imgs.append(dict(img))
+                container_rt["imageDirs"] = merged_dirs
+                container_rt["localImages"] = merged_imgs
+                if not container_rt.get("enrootVersion") and layer_ct.get("enrootVersion"):
+                    container_rt["enrootVersion"] = layer_ct["enrootVersion"]
 
     # (a) Static config: plugins.modules.jobs.nodeEnvironments
     raw_node_envs = jobs_cfg.get("nodeEnvironments") or jobs_cfg.get("node_environments")
@@ -2929,13 +3159,16 @@ def resolve_node_env_profile(
             if lk in raw_node_envs:
                 _merge_layer(_parse_env_config_entry(raw_node_envs.get(lk)), "config")
 
-    # (b) store_node["meta"]["envProfile"]
+    # (b) store_node["meta"]["envProfile"] & store_node["meta"]["containerRuntime"]
     if isinstance(store_node, Mapping):
         meta = store_node.get("meta")
         if isinstance(meta, Mapping):
             meta_env = meta.get("envProfile") or meta.get("env_profile")
             if isinstance(meta_env, Mapping):
                 _merge_layer(_parse_env_config_entry(meta_env), "config")
+            meta_ct = meta.get("containerRuntime") or meta.get("container_runtime")
+            if isinstance(meta_ct, Mapping):
+                _merge_layer({"containerRuntime": _normalize_container_runtime(meta_ct)}, "config")
 
     # (c) Matching Zone's zones/storage mountPath & discovered models (non-cloud nodes)
     if not is_cloud and node_zone:
@@ -2966,7 +3199,8 @@ def resolve_node_env_profile(
                 ssh_target = {"local": True}
         if ssh_runner is not None and ssh_target is not None:
             try:
-                res = ssh_runner.exec(ssh_target, _ENV_PROBE_SHELL_CMD, timeout_s=6.0)
+                probe_cmd = _build_env_probe_shell_cmd(_configured_container_image_dirs(ctx))
+                res = ssh_runner.exec(ssh_target, probe_cmd, timeout_s=6.0)
                 if isinstance(res, Mapping) and res.get("ok"):
                     parsed = _parse_env_probe_output(str(res.get("stdout") or ""))
                     probed_layer = parsed
@@ -2980,6 +3214,17 @@ def resolve_node_env_profile(
 
     if probed_layer:
         _merge_layer(probed_layer, "probed")
+
+    if container_rt is None and (is_cloud or _is_windows_env_node(store_node)):
+        container_rt = {
+            "supported": False,
+            "engine": None,
+            "pyxis": False,
+            "enroot": False,
+            "enrootVersion": None,
+            "imageDirs": [],
+            "localImages": [],
+        }
 
     if rec_py and rec_py not in py_cands:
         py_cands.insert(0, rec_py)
@@ -3001,6 +3246,7 @@ def resolve_node_env_profile(
         "models": models,
         "notes": notes,
         "source": source,
+        "containerRuntime": container_rt,
     }
 
 
@@ -3988,6 +4234,12 @@ class JobsModulePlugin:
                         probe_live=False,
                         node_unavailable=item["node_unavailable"],
                     )
+                ct_rt = env_profile.get("containerRuntime") if isinstance(env_profile, Mapping) else None
+                ct_supported = (
+                    bool(ct_rt["supported"])
+                    if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is not None
+                    else None
+                )
                 out_nodes.append(
                     {
                         "name": n_name,
@@ -4005,6 +4257,8 @@ class JobsModulePlugin:
                         "reservedProject": res_info["project"] if res_info else None,
                         "reservation": dict(res_info) if res_info else None,
                         "envProfile": env_profile,
+                        "containerSupported": ct_supported,
+                        "containerRuntime": ct_rt,
                     }
                 )
 
@@ -4614,6 +4868,17 @@ class JobsModulePlugin:
 
                 caller_id, _, is_admin = caller_identity(caller)
                 eff_creator = caller_id or "local-admin"
+                configured_img_dirs = _configured_container_image_dirs(ctx)
+                allowed_save_dirs = [*configured_img_dirs, *([spec.workdir] if spec.workdir else [])]
+                container_spec = ContainerSpec.from_dict(
+                    body,
+                    hub_state_dirs=hub_state_dirs,
+                    protected_files=protected_files,
+                    allowed_save_dirs=allowed_save_dirs,
+                )
+                if container_spec is not None:
+                    attach_container_spec(spec, container_spec)
+
                 ignore_reservation = parse_strict_bool(
                     body.get("ignoreReservation") if "ignoreReservation" in body else body.get("ignore_reservation"),
                     "ignoreReservation",
@@ -4621,11 +4886,78 @@ class JobsModulePlugin:
                 )
                 reservations = _load_node_reservations(ctx.store)
                 slurm_nodes_for_submit: list[dict[str, Any]] | None = None
-                if spec.candidate_nodes or (reservations and not ignore_reservation):
+                if spec.candidate_nodes or (reservations and not ignore_reservation) or container_spec is not None:
                     try:
                         slurm_nodes_for_submit = list(sched.list_nodes() or [])
                     except Exception:
                         slurm_nodes_for_submit = None
+
+                if container_spec is not None:
+                    ct_supported_nodes, ct_unsupported_nodes, _ct_unknown, _ct_rt_map = _collect_container_node_support(
+                        ctx,
+                        slurm_nodes=slurm_nodes_for_submit or [],
+                        probe_live=False,
+                    )
+                    unsupported_set = set(ct_unsupported_nodes)
+                    if spec.nodelist:
+                        bad_nodes = [n for n in spec.nodelist if n in unsupported_set]
+                        if bad_nodes:
+                            raise RouteError(
+                                400,
+                                f"Enroot+Pyxis container execution is not supported on node(s): {', '.join(bad_nodes)}. "
+                                f"Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
+                                code="CONTAINER_UNSUPPORTED_ON_NODE",
+                                details={
+                                    "unsupportedNodes": bad_nodes,
+                                    "supportedNodes": ct_supported_nodes,
+                                },
+                            )
+                    elif spec.candidate_nodes:
+                        bad_cands = [n for n in spec.candidate_nodes if n in unsupported_set]
+                        good_cands = [n for n in spec.candidate_nodes if n not in unsupported_set]
+                        if not good_cands:
+                            raise RouteError(
+                                400,
+                                f"Enroot+Pyxis container execution is not supported on any candidate node "
+                                f"({', '.join(bad_cands)}). Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
+                                code="CONTAINER_UNSUPPORTED_ON_NODE",
+                                details={
+                                    "unsupportedNodes": bad_cands,
+                                    "supportedNodes": ct_supported_nodes,
+                                },
+                            )
+                        if bad_cands:
+                            spec.candidate_nodes = good_cands
+                            spec.exclude_nodes = list(dict.fromkeys([*spec.exclude_nodes, *bad_cands]))
+                    elif slurm_nodes_for_submit and unsupported_set:
+                        clean_part = str(spec.partition or "").strip().rstrip("*")
+                        pool_nodes: list[str] = []
+                        for sn in slurm_nodes_for_submit:
+                            if not isinstance(sn, Mapping):
+                                continue
+                            sn_name = str(sn.get("name") or "").strip()
+                            if not sn_name:
+                                continue
+                            if clean_part:
+                                p_list, _ = _node_partitions_normalized(sn)
+                                if clean_part not in p_list:
+                                    continue
+                            pool_nodes.append(sn_name)
+                        if pool_nodes and all(n in unsupported_set for n in pool_nodes):
+                            raise RouteError(
+                                400,
+                                f"Enroot+Pyxis container execution is not supported on any node in target partition "
+                                f"'{clean_part or 'default'}' ({', '.join(pool_nodes)}). "
+                                f"Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
+                                code="CONTAINER_UNSUPPORTED_ON_NODE",
+                                details={
+                                    "unsupportedNodes": pool_nodes,
+                                    "supportedNodes": ct_supported_nodes,
+                                },
+                            )
+                        auto_excl_ct = sorted(n for n in pool_nodes if n in unsupported_set)
+                        if auto_excl_ct:
+                            spec.exclude_nodes = list(dict.fromkeys([*spec.exclude_nodes, *auto_excl_ct]))
 
                 if spec.candidate_nodes:
                     # Validate candidate node existence & partition first before reservation filtering
@@ -4709,11 +5041,34 @@ class JobsModulePlugin:
                         nodelist=spec.nodelist or spec.candidate_nodes,
                     )
                     spec.stage_id = effective_stage_id
-                    spec.command = build_staged_job_command(
-                        user_command=spec.command,
-                        stage_id=effective_stage_id,
-                        stage_target_dir=spec.stage_target_dir,
-                    )
+                    post_extract_wd: str | None = None
+                    if spec.workdir and spec.stage_target_dir:
+                        norm_wd = _normalize_dir_for_compare(spec.workdir)
+                        norm_target = _normalize_dir_for_compare(spec.stage_target_dir)
+                        if norm_wd and norm_target and _dir_is_same_or_inside(norm_wd, norm_target) and norm_wd != norm_target:
+                            post_extract_wd = norm_wd
+                    if container_spec is not None:
+                        spec.command = build_staged_job_command(
+                            user_command=spec.command,
+                            stage_id=effective_stage_id,
+                            stage_target_dir=spec.stage_target_dir,
+                            post_extract_workdir=post_extract_wd if container_spec.container_workdir is None else None,
+                            command_wrapper=lambda cmd: build_pyxis_srun_command(
+                                container_spec,
+                                cmd,
+                                stage_mount_var="_rexp_work_dir",
+                                hub_state_dirs=hub_state_dirs,
+                                protected_files=protected_files,
+                            ),
+                        )
+                        setattr(spec, "_container_wrapped", True)
+                    else:
+                        spec.command = build_staged_job_command(
+                            user_command=spec.command,
+                            stage_id=effective_stage_id,
+                            stage_target_dir=spec.stage_target_dir,
+                            post_extract_workdir=post_extract_wd,
+                        )
                     spec.extra_env["REXP_STAGE_URLS"] = " ".join(stage_urls)
                     spec.extra_env["REXP_STAGE_TOKEN"] = stage_token
                     spec.extra_env["REXP_STAGE_SHA256"] = effective_stage_id
@@ -4764,6 +5119,10 @@ class JobsModulePlugin:
                     result["details"] = details
                 details["stageId"] = effective_stage_id
                 _opportunistic_stage_cleanup(ctx, stage_store, preserve_job_ids=(job_id,) if job_id else ())
+            if container_spec is not None:
+                if not isinstance(result.get("details"), dict):
+                    result["details"] = details
+                details["container"] = container_spec.to_dict()
             if job_id:
                 ctx.store.save_job_meta(
                     job_id,
@@ -4774,10 +5133,13 @@ class JobsModulePlugin:
                     user=result.get("user") or spec.user,
                     workdir=spec.workdir,
                     project=spec.project,
+                    meta={"container": container_spec.to_dict()} if container_spec is not None else None,
                 )
 
             # Redact extraEnv values so secrets NEVER enter SQLite `events` or SSE streams!
             safe_spec = spec.to_dict()
+            if container_spec is not None:
+                safe_spec["container"] = container_spec.to_dict()
             if safe_spec.get("extraEnv"):
                 safe_spec["extraEnvKeys"] = sorted(safe_spec["extraEnv"].keys())
             safe_spec.pop("extraEnv", None)
@@ -5674,9 +6036,471 @@ class JobsModulePlugin:
                 completed_map=completed_map,
             )
 
+        def _collect_container_node_support(
+            _ctx: Any,
+            *,
+            slurm_nodes: Sequence[Mapping[str, Any]],
+            probe_live: bool = False,
+        ) -> tuple[list[str], list[str], list[str], dict[str, dict[str, Any] | None]]:
+            store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
+            store_nodes_by_slurm: dict[str, Mapping[str, Any]] = {}
+            for sn in _ctx.store.list_nodes():
+                if not isinstance(sn, Mapping):
+                    continue
+                sid = str(sn.get("id") or "").strip()
+                ss = str(sn.get("slurmNode") or sid).strip()
+                if sid:
+                    store_nodes_by_id[sid] = sn
+                if ss:
+                    store_nodes_by_slurm[ss] = sn
+
+            prepared: list[tuple[str, dict[str, Any], bool]] = []
+            for raw_n in slurm_nodes or ():
+                if not isinstance(raw_n, Mapping):
+                    continue
+                n_name = str(raw_n.get("name") or "").strip()
+                if not n_name:
+                    continue
+                st_node = store_nodes_by_slurm.get(n_name) or store_nodes_by_id.get(n_name)
+                env_node_ctx: dict[str, Any] = dict(st_node) if isinstance(st_node, Mapping) else {}
+                env_node_ctx.setdefault("id", n_name)
+                if not env_node_ctx.get("partitions"):
+                    env_node_ctx["partitions"] = list(raw_n.get("partitions") or [])
+                if not env_node_ctx.get("features"):
+                    env_node_ctx["features"] = list(raw_n.get("features") or [])
+                raw_states = {str(s).upper() for s in (raw_n.get("state") or [])}
+                node_unavail = bool(raw_states & _UNAVAILABLE_NODE_STATES)
+                prepared.append((n_name, env_node_ctx, node_unavail))
+
+            profiles: dict[str, dict[str, Any]] = {}
+            if probe_live and len(prepared) > 1:
+                probe_targets = [p for p in prepared if not p[2] and not _is_windows_env_node(p[1])]
+                if len(probe_targets) > 1:
+                    with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as pool:
+                        futs = [
+                            (
+                                pname,
+                                pool.submit(
+                                    resolve_node_env_profile,
+                                    _ctx,
+                                    pname,
+                                    pctx,
+                                    probe_live=True,
+                                    node_unavailable=False,
+                                ),
+                            )
+                            for pname, pctx, _ in probe_targets
+                        ]
+                        for pname, fut in futs:
+                            profiles[pname] = fut.result()
+
+            supported: list[str] = []
+            unsupported: list[str] = []
+            unknown: list[str] = []
+            rt_by_node: dict[str, dict[str, Any] | None] = {}
+            for n_name, env_node_ctx, node_unavail in prepared:
+                prof = profiles.get(n_name)
+                if prof is None:
+                    prof = resolve_node_env_profile(
+                        _ctx,
+                        n_name,
+                        env_node_ctx,
+                        probe_live=probe_live and not node_unavail,
+                        node_unavailable=node_unavail,
+                    )
+                ct_rt = prof.get("containerRuntime") if isinstance(prof, Mapping) else None
+                rt_by_node[n_name] = dict(ct_rt) if isinstance(ct_rt, Mapping) else None
+                if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is True:
+                    supported.append(n_name)
+                elif isinstance(ct_rt, Mapping) and ct_rt.get("supported") is False:
+                    unsupported.append(n_name)
+                else:
+                    unknown.append(n_name)
+            return sorted(supported), sorted(unsupported), sorted(unknown), rt_by_node
+
+        def get_containers(req: dict[str, Any]) -> dict[str, Any]:
+            """GET /api/plugins/jobs/containers — Enroot+Pyxis node capabilities, local .sqsh catalog & presets."""
+            _require_authenticated(req)
+            sched = _require_scheduler(ctx)
+            configured_dirs = _configured_container_image_dirs(ctx)
+            if not sched.is_available():
+                return {
+                    "ok": True,
+                    "available": False,
+                    "engine": "enroot+pyxis",
+                    "supportedNodes": [],
+                    "unsupportedNodes": [],
+                    "unknownNodes": [],
+                    "imageDirs": configured_dirs,
+                    "localImages": [],
+                    "presets": [dict(p) for p in CONTAINER_IMAGE_PRESETS],
+                }
+            q = req.get("query") or {}
+            refresh_raw = str(q.get("refresh") or q.get("includeEnv") or "").strip().lower()
+            probe_live = refresh_raw in ("1", "true", "yes", "on")
+            try:
+                slurm_nodes = list(sched.list_nodes() or [])
+            except Exception as exc:
+                raise RouteError(503, f"Slurm list_nodes failed: {exc}", code="SCHEDULER_ERROR") from exc
+
+            supported, unsupported, unknown, rt_by_node = _collect_container_node_support(
+                ctx,
+                slurm_nodes=slurm_nodes,
+                probe_live=probe_live,
+            )
+            image_dirs = list(configured_dirs)
+            images_by_path: dict[str, dict[str, Any]] = {}
+            for n_name, rt in sorted(rt_by_node.items()):
+                if not isinstance(rt, Mapping):
+                    continue
+                for d in rt.get("imageDirs") or ():
+                    ds = str(d or "").strip()
+                    if ds and ds not in image_dirs:
+                        image_dirs.append(ds)
+                for img in rt.get("localImages") or ():
+                    if not isinstance(img, Mapping):
+                        continue
+                    p = str(img.get("path") or "").strip()
+                    if not p:
+                        continue
+                    existing = images_by_path.get(p)
+                    if existing is None:
+                        images_by_path[p] = {
+                            "name": str(img.get("name") or posixpath.basename(p)),
+                            "path": p,
+                            "sizeBytes": int(img.get("sizeBytes") or 0),
+                            "mtime": int(img.get("mtime") or 0),
+                            "nodes": [n_name],
+                        }
+                    else:
+                        if n_name not in existing["nodes"]:
+                            existing["nodes"].append(n_name)
+                        if not existing["sizeBytes"] and img.get("sizeBytes"):
+                            existing["sizeBytes"] = int(img["sizeBytes"])
+                        if int(img.get("mtime") or 0) > existing["mtime"]:
+                            existing["mtime"] = int(img["mtime"])
+
+            # Also scan local existing configured dirs if readable on this host (fast, non-blocking)
+            for d in configured_dirs:
+                dp = Path(d)
+                try:
+                    if not dp.is_dir() or dp.is_symlink():
+                        continue
+                    with os.scandir(dp) as it:
+                        for ent in it:
+                            if not ent.name.endswith(".sqsh"):
+                                continue
+                            try:
+                                st = ent.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
+                            full_p = f"{d.rstrip('/')}/{ent.name}"
+                            if full_p not in images_by_path:
+                                images_by_path[full_p] = {
+                                    "name": ent.name,
+                                    "path": full_p,
+                                    "sizeBytes": int(st.st_size),
+                                    "mtime": int(st.st_mtime),
+                                    "nodes": list(supported),
+                                }
+                except OSError:
+                    continue
+
+            local_images = sorted(images_by_path.values(), key=lambda x: (str(x["name"]).lower(), str(x["path"])))
+            return {
+                "ok": True,
+                "available": len(supported) > 0,
+                "engine": "enroot+pyxis",
+                "supportedNodes": supported,
+                "unsupportedNodes": unsupported,
+                "unknownNodes": unknown,
+                "imageDirs": image_dirs,
+                "localImages": local_images,
+                "presets": [dict(p) for p in CONTAINER_IMAGE_PRESETS],
+            }
+
+        def import_container_image(req: dict[str, Any]) -> dict[str, Any]:
+            """POST /api/plugins/jobs/containers/import — Submit lightweight CPU Slurm job running atomic enroot import."""
+            caller = _require_writer(req)
+            sched = _require_scheduler(ctx)
+            if not sched.is_available():
+                raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
+            body = dict(req.get("body") if isinstance(req.get("body"), dict) else {})
+            raw_image = body.get("image") or body.get("containerImage") or body.get("container_image")
+            if not isinstance(raw_image, str) or not raw_image.strip():
+                raise RouteError(400, "Missing required field 'image' (OCI image URI)", code="INVALID_CONTAINER_IMAGE")
+            try:
+                clean_image = validate_container_image(raw_image.strip())
+                enroot_uri = normalize_enroot_import_uri(clean_image)
+                req_name = body.get("name")
+                if req_name is not None and not isinstance(req_name, str):
+                    raise ValueError("name must be a string")
+                filename = derive_sqsh_filename(clean_image, req_name)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_CONTAINER_IMAGE") from exc
+
+            configured_dirs = _configured_container_image_dirs(ctx)
+            raw_target_dir = body.get("targetDir") if "targetDir" in body else body.get("target_dir")
+            if raw_target_dir is None or str(raw_target_dir).strip() == "":
+                target_dir = configured_dirs[0] if configured_dirs else DEFAULT_CONTAINER_IMAGE_DIRS[0]
+            else:
+                if not isinstance(raw_target_dir, str):
+                    raise RouteError(400, "targetDir must be a string", code="INVALID_TARGET_DIR")
+                norm_td = _normalize_dir_for_compare(raw_target_dir.strip())
+                if not norm_td or ".." in raw_target_dir.split("/"):
+                    raise RouteError(400, f"Invalid targetDir: {raw_target_dir!r}", code="INVALID_TARGET_DIR")
+                if not any(_dir_is_same_or_inside(norm_td, allowed) for allowed in configured_dirs):
+                    raise RouteError(
+                        400,
+                        f"targetDir ({norm_td}) must reside inside configured imageDirs ({', '.join(configured_dirs)})",
+                        code="FORBIDDEN_TARGET_DIR",
+                    )
+                target_dir = norm_td
+
+            _, hub_state_dirs, protected_files, _ = _collect_hub_log_guards(ctx, sched)
+            output_path = f"{target_dir.rstrip('/')}/{filename}"
+            if is_forbidden_container_host_path(
+                output_path,
+                hub_state_dirs=hub_state_dirs,
+                protected_files=protected_files,
+            ):
+                raise RouteError(400, f"Refused forbidden output path: {output_path}", code="FORBIDDEN_TARGET_DIR")
+
+            raw_node = body.get("node")
+            raw_partition = body.get("partition")
+            target_partition: str | None = None
+            if raw_partition is not None and str(raw_partition).strip() != "":
+                try:
+                    target_partition = validate_slurm_ident(str(raw_partition).strip(), label="partition")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_PARTITION") from exc
+
+            try:
+                slurm_nodes = list(sched.list_nodes() or [])
+            except Exception as exc:
+                raise RouteError(503, f"Slurm list_nodes failed: {exc}", code="SCHEDULER_ERROR") from exc
+            supported_nodes, unsupported_nodes, unknown_nodes, _ = _collect_container_node_support(
+                ctx,
+                slurm_nodes=slurm_nodes,
+                probe_live=False,
+            )
+            slurm_node_map = {
+                str(sn.get("name") or "").strip(): sn
+                for sn in slurm_nodes
+                if isinstance(sn, Mapping) and str(sn.get("name") or "").strip()
+            }
+            if raw_node is not None and str(raw_node).strip() != "":
+                try:
+                    target_node = validate_slurm_ident(str(raw_node).strip(), label="node")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_NODE") from exc
+                if target_node not in slurm_node_map:
+                    raise RouteError(404, f"Unknown Slurm node: {target_node}", code="NODE_NOT_FOUND")
+                if target_node in unsupported_nodes:
+                    raise RouteError(
+                        400,
+                        f"Node '{target_node}' does not support Enroot+Pyxis container import. "
+                        f"Supported nodes: {', '.join(supported_nodes) or 'none'}",
+                        code="CONTAINER_UNSUPPORTED_ON_NODE",
+                        details={"node": target_node, "supportedNodes": supported_nodes},
+                    )
+            else:
+                candidates = list(supported_nodes)
+                if not candidates:
+                    # Fall back to unknown-status bare-metal Linux nodes if not yet probed
+                    candidates = list(unknown_nodes)
+                if target_partition:
+                    filtered: list[str] = []
+                    for n_name in candidates:
+                        sn = slurm_node_map.get(n_name)
+                        if sn is None:
+                            continue
+                        p_list, _ = _node_partitions_normalized(sn)
+                        if target_partition in p_list:
+                            filtered.append(n_name)
+                    candidates = filtered
+                if not candidates:
+                    raise RouteError(
+                        400,
+                        "No Enroot+Pyxis container-capable node is available for image import",
+                        code="NO_CONTAINER_CAPABLE_NODE",
+                        details={"supportedNodes": supported_nodes, "unsupportedNodes": unsupported_nodes},
+                    )
+                target_node = candidates[0]
+
+            q_dir = shlex.quote(target_dir)
+            q_out = shlex.quote(output_path)
+            q_uri = shlex.quote(enroot_uri)
+            q_tmp_prefix = shlex.quote(f"{target_dir.rstrip('/')}/.import-{filename}")
+            import_cmd = (
+                f"set -euo pipefail; mkdir -p {q_dir}; "
+                f'_tmp={q_tmp_prefix}".$$.tmp.sqsh"; '
+                'trap \'rm -f "$_tmp"\' EXIT; '
+                f'enroot import -o "$_tmp" {q_uri}; '
+                f'mv -f "$_tmp" {q_out}; '
+                'trap - EXIT; '
+                f'echo "[rexp-container] imported {output_path}"'
+            )
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "-", filename[:-5]).strip(".-_")[:40] or "image"
+            submit_body: dict[str, Any] = {
+                "job_kind": "command",
+                "name": f"enroot-import-{stem}"[:64],
+                "command": import_cmd,
+                "nodelist": [target_node],
+                "partition": target_partition,
+                "gpu_count": 0,
+                "cpus": 4,
+                "mem_mb": 8192,
+                "time_limit": "01:00:00",
+                "workdir": "/tmp",
+            }
+            _resolve_submission_user(ctx, sched, caller, submit_body)
+            try:
+                spec = SubmitJobSpec.from_dict(submit_body)
+                result = sched.submit_job(spec)
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_JOB_SPEC") from exc
+            except Exception as exc:
+                raise RouteError(503, str(exc), code="SUBMIT_FAILED") from exc
+
+            job_id = str(result.get("jobId") or "")
+            details = result.get("details") if isinstance(result.get("details"), dict) else {}
+            if job_id:
+                ctx.store.save_job_meta(
+                    job_id,
+                    stdout=details.get("stdout"),
+                    stderr=details.get("stderr"),
+                    node=details.get("assignedNode") or target_node,
+                    job_kind="command",
+                    user=result.get("user") or spec.user,
+                    workdir="/tmp",
+                    meta={
+                        "containerImport": {
+                            "image": clean_image,
+                            "enrootUri": enroot_uri,
+                            "outputPath": output_path,
+                            "node": target_node,
+                        }
+                    },
+                )
+            ctx.store.record_event(
+                level="info",
+                source="module:jobs",
+                message=f"Submitted Enroot image import job {job_id} ({clean_image} -> {output_path})",
+                meta={"jobId": job_id, "node": target_node, "image": clean_image, "outputPath": output_path},
+            )
+            _sync_slurm_overlay(ctx)
+            return {
+                "ok": True,
+                "jobId": job_id,
+                "node": target_node,
+                "image": clean_image,
+                "enrootUri": enroot_uri,
+                "outputPath": output_path,
+                "state": result.get("state") or "queued",
+                "nextAction": f"GET /api/plugins/jobs/{job_id}/logs" if job_id else "GET /api/plugins/jobs/list",
+            }
+
+        def delete_container_image(req: dict[str, Any]) -> dict[str, Any]:
+            """DELETE /api/plugins/jobs/containers/images — Admin-only safe `.sqsh` deletion inside configured imageDirs."""
+            _require_admin(req)
+            q = req.get("query") or {}
+            body = req.get("body") if isinstance(req.get("body"), dict) else {}
+            raw_path = q.get("path") if q.get("path") is not None else body.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise RouteError(400, "Missing required parameter 'path'", code="INVALID_IMAGE_PATH")
+            raw_path_s = raw_path.strip()
+            if (
+                not raw_path_s.startswith("/")
+                or not raw_path_s.endswith(".sqsh")
+                or ".." in raw_path_s.split("/")
+                or any(ch.isspace() or ord(ch) < 32 for ch in raw_path_s)
+            ):
+                raise RouteError(
+                    400,
+                    f"Image path must be a clean absolute POSIX '.sqsh' path: {raw_path!r}",
+                    code="INVALID_IMAGE_PATH",
+                )
+            norm_path = _normalize_dir_for_compare(raw_path_s)
+            configured_dirs = _configured_container_image_dirs(ctx)
+            if not norm_path or not any(
+                _dir_is_same_or_inside(norm_path, root) and norm_path != root for root in configured_dirs
+            ):
+                raise RouteError(
+                    400,
+                    f"Refused to delete image outside configured imageDirs ({', '.join(configured_dirs)}): {raw_path_s}",
+                    code="FORBIDDEN_IMAGE_PATH",
+                )
+
+            # Enforce zero symlink escape on parent directory and target file (O_NOFOLLOW / lstat)
+            p = Path(norm_path)
+            parent = p.parent
+            try:
+                # Reject any symlink in parent or target
+                if parent.is_symlink():
+                    raise RouteError(400, f"Refused symlinked image directory: {parent}", code="SYMLINK_REFUSED")
+                resolved_parent = str(parent.resolve())
+                if os.name != "nt":
+                    if not any(
+                        _dir_is_same_or_inside(resolved_parent, str(Path(r).resolve()))
+                        for r in configured_dirs
+                        if Path(r).exists()
+                    ):
+                        raise RouteError(
+                            400,
+                            f"Resolved parent directory escapes configured imageDirs: {resolved_parent}",
+                            code="FORBIDDEN_IMAGE_PATH",
+                        )
+                st = os.lstat(p)
+            except RouteError:
+                raise
+            except FileNotFoundError as exc:
+                raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+            except OSError as exc:
+                raise RouteError(500, f"Failed to inspect image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise RouteError(400, f"Refused non-regular or symlinked image path: {norm_path}", code="SYMLINK_REFUSED")
+
+            # Use O_NOFOLLOW verification when available on POSIX before unlink
+            o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+            if o_nofollow:
+                try:
+                    fd = os.open(str(p), os.O_RDONLY | o_nofollow)
+                    try:
+                        fst = os.fstat(fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            raise RouteError(400, f"Refused non-regular image path: {norm_path}", code="SYMLINK_REFUSED")
+                    finally:
+                        os.close(fd)
+                except RouteError:
+                    raise
+                except OSError as exc:
+                    raise RouteError(400, f"Refused unsafe image path (O_NOFOLLOW): {exc}", code="SYMLINK_REFUSED") from exc
+
+            try:
+                os.unlink(p)
+            except FileNotFoundError as exc:
+                raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+            except OSError as exc:
+                raise RouteError(500, f"Failed to delete image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+
+            ctx.store.record_event(
+                level="info",
+                source="module:jobs",
+                message=f"Deleted container image {norm_path}",
+                meta={"path": norm_path},
+            )
+            return {"ok": True, "path": norm_path, "deleted": True}
+
         router.get("/api/plugins/jobs/status", get_status)
         router.get("/api/plugins/jobs/nodes", get_nodes)
         router.get("/api/plugins/jobs/capabilities", get_capabilities)
+        router.get("/api/plugins/jobs/containers", get_containers)
+        router.post("/api/plugins/jobs/containers/import", import_container_image)
+        router.delete("/api/plugins/jobs/containers/images", delete_container_image)
         router.get("/api/plugins/jobs/list", list_jobs)
         router.get("/api/plugins/jobs/history", list_history)
         router.get("/api/plugins/jobs/reservations", list_reservations)

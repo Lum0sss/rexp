@@ -1,9 +1,12 @@
 """High-level assembly of the REXP Open Micro-Kernel (`HubKernel`)."""
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import logging
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Mapping
@@ -55,6 +58,46 @@ from rexp.hub.plugins.schedulers import (
 )
 
 _LOG = logging.getLogger("rexp.hub.kernel.app")
+_DEFAULT_MEM_RECLAIM_INTERVAL_S = 300.0
+_LIBC_MALLOC_TRIM: Any = False  # False=uninitialized, None=unavailable, callable=loaded
+
+
+def _load_glibc_malloc_trim() -> Any:
+    global _LIBC_MALLOC_TRIM
+    if _LIBC_MALLOC_TRIM is not False:
+        return _LIBC_MALLOC_TRIM
+    if sys.platform != "linux":
+        _LIBC_MALLOC_TRIM = None
+        return None
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        fn = getattr(libc, "malloc_trim", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _LIBC_MALLOC_TRIM = fn
+            return fn
+    except Exception:
+        pass
+    _LIBC_MALLOC_TRIM = None
+    return None
+
+
+def reclaim_process_memory() -> dict[str, Any]:
+    """Run lightweight Python GC and best-effort Linux glibc `malloc_trim(0)` to release fragmented arenas."""
+    collected = 0
+    trimmed = False
+    try:
+        collected = int(gc.collect())
+    except Exception:
+        pass
+    try:
+        trim_fn = _load_glibc_malloc_trim()
+        if trim_fn is not None:
+            trimmed = bool(trim_fn(0))
+    except Exception:
+        pass
+    return {"collected": collected, "trimmed": trimmed}
 
 
 def load_kernel_config_file(path: str | Path | None) -> dict[str, Any]:
@@ -137,6 +180,8 @@ class HubKernel:
         self.runtime_base_url: str | None = None
         self.runtime_insecure_tls: bool = False
         self.drain_guard_interval_s = max(0.0, float(drain_guard_interval_s))
+        self._mem_reclaim_interval_s = _DEFAULT_MEM_RECLAIM_INTERVAL_S
+        self._last_mem_reclaim_mono = time.monotonic()
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
         if self.drain_guard_interval_s > 0:
@@ -195,12 +240,28 @@ class HubKernel:
                     _LOG.warning("slurm-nodes post-action refresh failed: %s", exc)
         return res
 
+    def _maybe_reclaim_memory(self, *, now_mono: float | None = None) -> dict[str, Any] | None:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if (now - self._last_mem_reclaim_mono) < self._mem_reclaim_interval_s:
+            return None
+        self._last_mem_reclaim_mono = now
+        try:
+            if hasattr(self.store, "prune_orphaned_trackers"):
+                self.store.prune_orphaned_trackers()
+        except Exception:
+            pass
+        return reclaim_process_memory()
+
     def _drain_guard_loop(self) -> None:
         while not self._bg_stop.wait(self.drain_guard_interval_s):
             try:
                 self.run_drain_guard_tick()
             except Exception as exc:
                 _LOG.warning("Periodic drain guard tick failed: %s", exc)
+            try:
+                self._maybe_reclaim_memory()
+            except Exception as exc:
+                _LOG.debug("Periodic memory reclaim failed: %s", exc)
 
     @property
     def hub_store(self) -> HubStore:

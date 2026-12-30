@@ -1548,6 +1548,16 @@ def make_hub_server(
                 self._drain_unread_body_or_close()
                 if not self._headers_sent:
                     self.respond(400, {"error": str(exc)}, close_connection=self.close_connection)
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                _LOG.debug(
+                    "Client disconnected during %s %s (%s: %s)",
+                    self.command,
+                    norm_path,
+                    type(exc).__name__,
+                    exc,
+                )
+                self.close_connection = True
+                return
             except Exception as exc:
                 safe_msg = _SECRET_TRACE_RE.sub(r"\1<REDACTED>", f"{type(exc).__name__}: {exc}")
                 _LOG.exception("Unhandled Hub HTTP error on %s %s: %s", self.command, norm_path, safe_msg)

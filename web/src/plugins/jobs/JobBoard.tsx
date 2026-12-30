@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useMemo, useState } from "react";
 import {
+  Box,
   CircleCheck,
   CircleSlash,
   CircleX,
@@ -23,6 +24,7 @@ import { useCoarseClock } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import type { NodeSnapshot, PreemptionClusterStatus, SlurmJob } from "../../types";
 import { BorrowLane } from "./BorrowLane";
+import { containerTitle, jobContainer, shortImageName } from "./container-model";
 import { shouldShowBorrowLane } from "./preemption-model";
 import {
   buildGpuMappers,
@@ -279,6 +281,7 @@ const JobCard = memo(function JobCard({
   // Resolved against the job itself: a null / pending `interactive` block still finds the placed node.
   const session = lane !== "ended" && isInteractiveJob(job) ? jobInteractiveSession(job) : null;
   const project = jobProject(job);
+  const container = jobContainer(job);
   // Plain text that changes only on the 6 s list refresh: no bar, no transition, no animation.
   const gpuLive = lane === "running" ? jobGpuLive(job) : "";
 
@@ -341,6 +344,19 @@ const JobCard = memo(function JobCard({
             className="inline-block h-4 min-w-0 max-w-[14ch] truncate rounded bg-accent/10 px-1 text-[10.5px] leading-4 text-accent ring-1 ring-inset ring-accent/25"
           >
             {project}
+          </span>
+        )}
+        {container && (
+          <span
+            data-testid="job-container"
+            data-image={container.image}
+            data-writable={container.writable ? "true" : "false"}
+            title={containerTitle(container)}
+            className="inline-flex h-4 min-w-0 max-w-full items-center gap-1 rounded bg-surface-2 px-1 font-mono text-[10.5px] leading-4 text-ink-2 ring-1 ring-inset ring-line"
+          >
+            <Box className="size-3 shrink-0 text-ink-4" aria-label="容器" />
+            <span className="min-w-0 max-w-[22ch] truncate">{shortImageName(container.image)}</span>
+            {container.writable && <span className="shrink-0 font-sans text-[9.5px] font-semibold text-accent">RW</span>}
           </span>
         )}
         {job.nodes ? (

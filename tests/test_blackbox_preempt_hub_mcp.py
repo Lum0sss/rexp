@@ -694,11 +694,17 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
             t.start()
             try:
                 expected_30 = {spec["name"] for spec in MCP_TOOL_SPECS}
-                self.assertEqual(len(expected_30), 30)
-                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 14)
-                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 10)
+                self.assertEqual(len(expected_30), 32)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "read"), 15)
+                self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "write"), 11)
                 self.assertEqual(sum(1 for s in MCP_TOOL_SPECS if s["access"] == "admin"), 6)
-                for m4_tool in ("slurm_wait_jobs", "slurm_update_job", "slurm_reserve_node"):
+                for m4_tool in (
+                    "slurm_wait_jobs",
+                    "slurm_update_job",
+                    "slurm_reserve_node",
+                    "slurm_container_images",
+                    "slurm_import_container_image",
+                ):
                     self.assertIn(m4_tool, expected_30)
 
                 # 1. Exact 30-tool parity across ai_mcp.py (MCP_TOOL_SPECS), asgi.py (FastMCP), and stdio mcp.py
@@ -838,7 +844,7 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                 self.assertEqual(st_http_inline, 200, http_inline_doc)
                 self.assertFalse(http_inline_doc["result"]["isError"], http_inline_doc)
 
-                st_http_bad_camel, _, http_bad_camel_doc = _http_json(
+                st_http_bad_unknown, _, http_bad_unknown_doc = _http_json(
                     port,
                     "POST",
                     "/mcp",
@@ -849,21 +855,21 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                         "params": {
                             "name": "slurm_submit_job",
                             "arguments": {
-                                "name": "http-bad-camel",
+                                "name": "http-bad-unknown",
                                 "command": "python run.py",
-                                "stageId": "a" * 64,
+                                "nonExistentParam": "abc",
                             },
                         },
                     },
                 )
-                self.assertEqual(st_http_bad_camel, 200, http_bad_camel_doc)
-                self.assertIn("error", http_bad_camel_doc)
-                self.assertEqual(http_bad_camel_doc["error"]["code"], -32602)
+                self.assertEqual(st_http_bad_unknown, 200, http_bad_unknown_doc)
+                self.assertIn("error", http_bad_unknown_doc)
+                self.assertEqual(http_bad_unknown_doc["error"]["code"], -32602)
 
                 stdio_all = build_hub_mcp(base_url=base_url, include_legacy=True)
                 all_names = {tool.name for tool in asyncio.run(stdio_all.list_tools())}
                 self.assertTrue(expected_30.issubset(all_names))
-                self.assertGreater(len(all_names), 30)
+                self.assertGreater(len(all_names), 32)
 
                 def _call_stdio(tool_name: str, args: dict) -> dict:
                     res = asyncio.run(stdio_unified.call_tool(tool_name, args))

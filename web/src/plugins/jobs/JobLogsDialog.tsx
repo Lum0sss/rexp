@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileText, RefreshCw, Server, SquareTerminal, TriangleAlert, X } from "lucide-react";
+import { Box, FileText, RefreshCw, Server, SquareTerminal, TriangleAlert, X } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { CopyButton, CopyField } from "../../components/ui/CopyButton";
 import { Dialog, DialogTitle } from "../../components/ui/Dialog";
@@ -8,6 +8,7 @@ import { api, errorText } from "../../lib/api";
 import { featureLabel } from "../../lib/fleet";
 import { cn } from "../../lib/utils";
 import type { JobLogResponse, SlurmJob } from "../../types";
+import { containerFlags, jobContainer } from "./container-model";
 import {
   cleanReason,
   isInteractiveJob,
@@ -153,6 +154,7 @@ function LogsBody({
   const content = log?.content ?? "";
   const path = log?.path ?? (stream === "stderr" ? job.stderr : job.stdout) ?? null;
   const logNode = log?.node ?? (nodeText || null);
+  const container = jobContainer(job);
 
   return (
     <div data-testid="job-logs-dialog" data-job-id={job.jobId} className="min-w-0">
@@ -215,6 +217,28 @@ function LogsBody({
         <Detail label="工作目录">
           <span className="block min-w-0 break-all font-mono text-[11.5px] text-ink-2">{job.workdir || "—"}</span>
         </Detail>
+        {container && (
+          <Detail label="容器">
+            <div data-testid="job-log-container" data-image={container.image} className="min-w-0 space-y-1">
+              <span className="flex min-w-0 items-start gap-1.5">
+                <Box className="mt-0.5 size-3.5 shrink-0 text-ink-4" />
+                <code className="min-w-0 break-all font-mono text-[11.5px] text-ink-2">{container.image}</code>
+              </span>
+              {containerFlags(container).length > 0 && (
+                <span className="flex min-w-0 flex-wrap gap-1">
+                  {containerFlags(container).map((f) => (
+                    <span key={f} className="max-w-full break-all rounded bg-surface-2 px-1.5 py-px text-[11px] text-ink-2 ring-1 ring-inset ring-line">
+                      {f}
+                    </span>
+                  ))}
+                </span>
+              )}
+              {container.mounts.length > 0 && (
+                <span className="block min-w-0 break-all font-mono text-[11px] text-ink-3">挂载 {container.mounts.join(", ")}</span>
+              )}
+            </div>
+          </Detail>
+        )}
         {job.command && (
           <Detail label="命令">
             <CopyField value={job.command} />

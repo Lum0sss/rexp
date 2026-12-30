@@ -95,9 +95,26 @@ class HubService:
         self._initialized_nodes: set[str] = set()
         self._notified_stalls: dict[tuple[str, str, int], float] = {}
         self._notify_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rexp-hub-notify")
+        self._node_pool_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rexp-hub-node-rpc")
         self._notify_closed = False
         self._poller_stop = threading.Event()
         self._poller_thread: threading.Thread | None = None
+
+    def _map_nodes(self, fn, nodes: list[dict]) -> list:
+        if len(nodes) <= 1:
+            return [fn(n) for n in nodes]
+        with self._cache_lock:
+            closed = self._notify_closed
+        if closed:
+            return [fn(n) for n in nodes]
+        try:
+            futs = [self._node_pool_executor.submit(fn, n) for n in nodes]
+            return [f.result() for f in futs]
+        except RuntimeError:
+            return [fn(n) for n in nodes]
+
+    def close(self) -> None:
+        self.stop_poller()
 
     def start_poller(self) -> None:
         if self._poller_thread and self._poller_thread.is_alive():
@@ -123,10 +140,11 @@ class HubService:
             closed = self._notify_closed
             self._notify_closed = True
         if not closed:
-            try:
-                self._notify_executor.shutdown(wait=False, cancel_futures=True)
-            except TypeError:
-                self._notify_executor.shutdown(wait=False)
+            for ex in (self._notify_executor, self._node_pool_executor):
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
 
     # ---------------- auth & sessions ----------------------------------
     def login(self, username: str, password: str) -> dict:
@@ -1028,8 +1046,10 @@ class HubService:
                         self._cached_overview = empty
                         self._cached_at = time.monotonic()
                 return empty
-            with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-                results = list(pool.map(lambda n: self._poll_one_node(n, actor=actor, include_resources=include_resources), nodes))
+            results = self._map_nodes(
+                lambda n: self._poll_one_node(n, actor=actor, include_resources=include_resources),
+                nodes,
+            )
 
             online_count = 0
             total_gpus = 0
@@ -1144,12 +1164,11 @@ class HubService:
 
         runs: list[dict] = []
         errors: dict[str, str] = {}
-        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-            for node_id, node_runs, err in pool.map(_fetch, nodes):
-                if err:
-                    errors[node_id] = err
-                else:
-                    runs.extend(node_runs)
+        for node_id, node_runs, err in self._map_nodes(_fetch, nodes):
+            if err:
+                errors[node_id] = err
+            else:
+                runs.extend(node_runs)
         runs.sort(key=lambda r: r.get("submitted_at") or "", reverse=True)
         return {"runs": runs, "errors": errors, "total": len(runs)}
 
@@ -1205,12 +1224,11 @@ class HubService:
 
         runs: list[dict] = []
         errors: dict[str, str] = {}
-        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-            for node_id, node_runs, err in pool.map(_fetch, nodes):
-                if err:
-                    errors[node_id] = err
-                else:
-                    runs.extend(node_runs)
+        for node_id, node_runs, err in self._map_nodes(_fetch, nodes):
+            if err:
+                errors[node_id] = err
+            else:
+                runs.extend(node_runs)
         runs.sort(key=lambda r: (int(r.get("queue_position") or 0), str(r.get("node_id") or "")))
         return {"runs": runs, "errors": errors, "total": len(runs)}
 
@@ -1257,12 +1275,11 @@ class HubService:
 
         searches: list[dict] = []
         errors: dict[str, str] = {}
-        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-            for node_id, node_rows, err in pool.map(_fetch, nodes):
-                if err:
-                    errors[node_id] = err
-                else:
-                    searches.extend(node_rows)
+        for node_id, node_rows, err in self._map_nodes(_fetch, nodes):
+            if err:
+                errors[node_id] = err
+            else:
+                searches.extend(node_rows)
         searches.sort(key=lambda r: r.get("submitted_at") or r.get("updated_at") or "", reverse=True)
         return {"searches": searches, "errors": errors, "total": len(searches)}
 

@@ -247,6 +247,37 @@ def _read_proc_slurm_cgroup_job_id(pid: int) -> str | None:
     return m.group(1).strip() or None
 
 
+def _is_slurm_job_pid(pid: int) -> bool:
+    """Return True if `pid` belongs to a Slurm step/job cgroup (`/proc/<pid>/cgroup`)."""
+    if sys.platform != "linux" or pid <= 0:
+        return False
+    try:
+        text = Path(f"/proc/{int(pid)}/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return (
+        "slurmstepd.scope" in text
+        or "/slurm/uid_" in text
+        or "/slurm/job_" in text
+        or "slurmstepd" in text
+    )
+
+
+def _parse_external_reason_pid(reason: str | None) -> int | None:
+    """Extract integer PID from `external_process:pid=<N>` disabled reasons."""
+    text = str(reason or "").strip()
+    if not text.startswith("external_process:"):
+        return None
+    m = re.search(r"pid=(\d+)", text)
+    if not m:
+        return None
+    try:
+        val = int(m.group(1))
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
 def _host_has_slurm_cgroup(job_id: str | None = None) -> bool:
     """Return True if the host has an active Slurm cgroup hierarchy (cgroup v2 or v1)."""
     if sys.platform != "linux":
@@ -1312,7 +1343,7 @@ def control_request(socket_path: str | Path, payload: Mapping[str, Any], *, time
 class PreemptDaemon:
     """Per-node event-driven GPU borrowing daemon (`rexp-preemptd`)."""
 
-    def __init__(self, config: PreemptConfig) -> None:
+    def __init__(self, config: PreemptConfig, *, external_confirm_ticks: int | None = None) -> None:
         self.config = config
         self.node_id = config.node_id or socket.gethostname().split(".", 1)[0]
         self.slurm_node = config.slurm_node or self.node_id
@@ -1334,6 +1365,13 @@ class PreemptDaemon:
         self._live_gpus: dict[int, dict[str, Any]] = {}
         self._live_procs: dict[int, list[dict[str, Any]]] = {}
         self._has_probed: bool = False
+        self._ext_proc_streak: dict[int, int] = {}
+        raw_confirm = (
+            external_confirm_ticks
+            if external_confirm_ticks is not None
+            else getattr(config, "external_confirm_ticks", 2)
+        )
+        self._external_confirm_ticks: int = max(1, int(raw_confirm))
         self._gate_sem = threading.BoundedSemaphore(_GATE_MAX_CONCURRENT)
         self._last_gate_reject_by_uid: dict[int, float] = {}
 
@@ -2431,7 +2469,28 @@ class PreemptDaemon:
             with self._lock:
                 self._owners[phys_gpu] = owner
                 self._trackers[phys_gpu].reset(owner_pid=pid)
-                if sm.state != GpuPreemptState.DISABLED:
+                self._ext_proc_streak.pop(phys_gpu, None)
+                if sm.state == GpuPreemptState.DISABLED:
+                    # Only auto-recover transient `external_process:` DISABLED on allowed GPUs once the
+                    # external PID is gone (or is a Slurm job PID). NEVER clear `excluded_by_config` or faults!
+                    if (
+                        self.config.is_gpu_allowed(phys_gpu)
+                        and (sm.disabled_reason or "").startswith("external_process:")
+                    ):
+                        ext_pid = _parse_external_reason_pid(sm.disabled_reason)
+                        ext_still_live_non_slurm = (
+                            ext_pid is not None
+                            and _pid_alive(ext_pid)
+                            and not _is_slurm_job_pid(ext_pid)
+                            and (pid is None or ext_pid != int(pid))
+                        )
+                        if not ext_still_live_non_slurm:
+                            sm.transition(
+                                GpuPreemptState.IDLE_FREE,
+                                reason="external_process_cleared_on_owner_register",
+                            )
+                            sm.transition(GpuPreemptState.OWNER_ACTIVE, reason=f"register_owner:{job_id}")
+                else:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
                         sm.transition(GpuPreemptState.OWNER_ACTIVE, reason=f"register_owner:{job_id}")
                     else:
@@ -4178,11 +4237,34 @@ class PreemptDaemon:
                             continue
                         if any(_is_pid_or_descendant(cand_pid, mp) for mp in managed_pids):
                             continue
+                        if _is_slurm_job_pid(cand_pid):
+                            continue
                         ext_pids.append(cand_pid)
 
-                    if owner is None and active_borr_now is None:
-                        if ext_pids and sm.state == GpuPreemptState.IDLE_FREE:
+                    # Decouple `external_process_exited` recovery from `owner is None` so a Slurm owner
+                    # that arrived while GPU was temporarily DISABLED never deadlocks in DISABLED!
+                    if not ext_pids:
+                        with self._lock:
+                            self._ext_proc_streak.pop(g_idx, None)
+                        if (
+                            sm.state == GpuPreemptState.DISABLED
+                            and (sm.disabled_reason or "").startswith("external_process:")
+                            and self.config.is_gpu_allowed(g_idx)
+                        ):
                             with self._lock:
+                                sm.transition(GpuPreemptState.IDLE_FREE, reason="external_process_exited")
+                                if owner is not None:
+                                    sm.transition(
+                                        GpuPreemptState.OWNER_ACTIVE,
+                                        reason="external_process_exited_owner_active",
+                                    )
+                    elif owner is None and active_borr_now is None and sm.state == GpuPreemptState.IDLE_FREE:
+                        with self._lock:
+                            streak = self._ext_proc_streak.get(g_idx, 0) + 1
+                            self._ext_proc_streak[g_idx] = streak
+                        if streak >= self._external_confirm_ticks:
+                            with self._lock:
+                                self._ext_proc_streak.pop(g_idx, None)
                                 sm.transition(
                                     GpuPreemptState.DISABLED,
                                     reason=f"external_process:pid={ext_pids[0]}",
@@ -4195,14 +4277,8 @@ class PreemptDaemon:
                                 detail=f"Detected unenrolled external PID {ext_pids[0]} on GPU {g_idx}; disabled borrowing",
                             )
                             continue
-                        if (
-                            not ext_pids
-                            and sm.state == GpuPreemptState.DISABLED
-                            and (sm.disabled_reason or "").startswith("external_process:")
-                            and self.config.is_gpu_allowed(g_idx)
-                        ):
-                            with self._lock:
-                                sm.transition(GpuPreemptState.IDLE_FREE, reason="external_process_exited")
+                        # Still within confirmation streak: never dispatch a borrower onto this GPU!
+                        continue
 
                     # 3. Check owner telemetry & State B lending
                     with self._lock:

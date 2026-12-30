@@ -9,6 +9,9 @@ from rexp.hub.kernel.host import RouteError
 from rexp.hub.plugins.collectors.health_probe import parse_gpu_health_output
 
 
+_MAX_NODE_CACHE_ENTRIES = 512
+
+
 class HealthModulePlugin:
     id = "health"
     name = "GPU Health Inspector"
@@ -21,19 +24,42 @@ class HealthModulePlugin:
         self._last_checked: dict[str, float] = {}
         self._cooldown_s = max(0.0, float(cooldown_s))
 
+    def _prune_stale_nodes_locked(self, *, keep_node_id: str, store: Any = None) -> None:
+        if store is not None and hasattr(store, "list_nodes"):
+            try:
+                active_ids = {str(n.get("id")) for n in store.list_nodes() if isinstance(n, dict) and n.get("id")}
+                for stale_id in list(self._node_locks.keys()):
+                    if stale_id != keep_node_id and stale_id not in active_ids:
+                        lk_old = self._node_locks.get(stale_id)
+                        if lk_old is not None and not lk_old.locked():
+                            self._node_locks.pop(stale_id, None)
+                            self._last_checked.pop(stale_id, None)
+                for stale_id in list(self._last_checked.keys()):
+                    if stale_id != keep_node_id and stale_id not in active_ids and stale_id not in self._node_locks:
+                        self._last_checked.pop(stale_id, None)
+            except Exception:
+                pass
+        # Hard cap to prevent unbounded memory growth even when store is unavailable
+        if len(self._node_locks) >= _MAX_NODE_CACHE_ENTRIES:
+            for cand_id in list(self._node_locks.keys()):
+                if len(self._node_locks) < _MAX_NODE_CACHE_ENTRIES:
+                    break
+                if cand_id == keep_node_id:
+                    continue
+                lk_old = self._node_locks.get(cand_id)
+                if lk_old is not None and not lk_old.locked():
+                    self._node_locks.pop(cand_id, None)
+                    self._last_checked.pop(cand_id, None)
+        while len(self._last_checked) > _MAX_NODE_CACHE_ENTRIES:
+            evict_id = next((k for k in self._last_checked if k != keep_node_id), None)
+            if evict_id is None:
+                break
+            self._last_checked.pop(evict_id, None)
+
     def _node_lock(self, node_id: str, store: Any = None) -> threading.Lock:
         with self._lock:
-            if len(self._node_locks) > 256 and store is not None and hasattr(store, "list_nodes"):
-                try:
-                    active_ids = {str(n.get("id")) for n in store.list_nodes() if isinstance(n, dict) and n.get("id")}
-                    for stale_id in list(self._node_locks.keys()):
-                        if stale_id != node_id and stale_id not in active_ids:
-                            lk_old = self._node_locks.get(stale_id)
-                            if lk_old is not None and not lk_old.locked():
-                                self._node_locks.pop(stale_id, None)
-                                self._last_checked.pop(stale_id, None)
-                except Exception:
-                    pass
+            if node_id not in self._node_locks or len(self._node_locks) >= 64:
+                self._prune_stale_nodes_locked(keep_node_id=node_id, store=store)
             lk = self._node_locks.get(node_id)
             if lk is None:
                 lk = threading.Lock()

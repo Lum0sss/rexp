@@ -506,6 +506,14 @@ class HubClient:
         inline_files: list[dict] | None = None,
         candidate_nodes: list[str] | None = None,
         project: str | None = None,
+        container_image: str | None = None,
+        container_mounts: list[str] | None = None,
+        container_workdir: str | None = None,
+        container_writable: bool | None = None,
+        container_remap_root: bool | None = None,
+        container_name: str | None = None,
+        container_save: str | None = None,
+        container_mount_home: bool | None = None,
     ) -> dict:
         body = dict(spec)
         if stage_id is not None:
@@ -518,6 +526,22 @@ class HubClient:
             body["candidateNodes"] = list(candidate_nodes)
         if project is not None:
             body["project"] = project
+        if container_image is not None:
+            body["containerImage"] = container_image
+        if container_mounts is not None:
+            body["containerMounts"] = list(container_mounts)
+        if container_workdir is not None:
+            body["containerWorkdir"] = container_workdir
+        if container_writable is not None:
+            body["containerWritable"] = bool(container_writable)
+        if container_remap_root is not None:
+            body["containerRemapRoot"] = bool(container_remap_root)
+        if container_name is not None:
+            body["containerName"] = container_name
+        if container_save is not None:
+            body["containerSave"] = container_save
+        if container_mount_home is not None:
+            body["containerMountHome"] = bool(container_mount_home)
         return self.request("POST", "/api/plugins/jobs/submit", body=body)
 
     def slurm_submit_job(
@@ -545,6 +569,14 @@ class HubClient:
         stage_target_dir: str | None = None,
         inline_files: list[dict] | None = None,
         project: str | None = None,
+        container_image: str | None = None,
+        container_mounts: list[str] | None = None,
+        container_workdir: str | None = None,
+        container_writable: bool | None = None,
+        container_remap_root: bool | None = None,
+        container_name: str | None = None,
+        container_save: str | None = None,
+        container_mount_home: bool | None = None,
     ) -> dict:
         spec: dict = {
             "job_kind": job_kind,
@@ -576,9 +608,58 @@ class HubClient:
             spec["stageTargetDir"] = stage_target_dir
         if inline_files is not None:
             spec["inlineFiles"] = list(inline_files)
+        if container_image is not None:
+            spec["containerImage"] = container_image
+        if container_mounts is not None:
+            spec["containerMounts"] = list(container_mounts)
+        if container_workdir is not None:
+            spec["containerWorkdir"] = container_workdir
+        if container_writable is not None:
+            spec["containerWritable"] = bool(container_writable)
+        if container_remap_root is not None:
+            spec["containerRemapRoot"] = bool(container_remap_root)
+        if container_name is not None:
+            spec["containerName"] = container_name
+        if container_save is not None:
+            spec["containerSave"] = container_save
+        if container_mount_home is not None:
+            spec["containerMountHome"] = bool(container_mount_home)
         if job_kind == "interactive":
             return self.slurm_interactive(spec)
         return self.slurm_submit(spec)
+
+    submit_slurm_job = slurm_submit_job
+
+    def slurm_containers(self, *, refresh: bool = False) -> dict:
+        query = {"refresh": "1"} if refresh else None
+        return self.request("GET", "/api/plugins/jobs/containers", query=query)
+
+    list_slurm_containers = slurm_containers
+
+    def slurm_import_container_image(
+        self,
+        image: str,
+        *,
+        name: str | None = None,
+        target_dir: str | None = None,
+        node: str | None = None,
+        partition: str | None = None,
+    ) -> dict:
+        body: dict[str, object] = {"image": image}
+        if name is not None:
+            body["name"] = name
+        if target_dir is not None:
+            body["targetDir"] = target_dir
+        if node is not None:
+            body["node"] = node
+        if partition is not None:
+            body["partition"] = partition
+        return self.request("POST", "/api/plugins/jobs/containers/import", body=body)
+
+    import_slurm_container_image = slurm_import_container_image
+
+    def slurm_delete_container_image(self, path: str) -> dict:
+        return self.request("DELETE", "/api/plugins/jobs/containers/images", query={"path": path})
 
     def slurm_stage_exists(self, stage_id: str) -> bool:
         """Issue `HEAD /api/plugins/jobs/stages/<stage_id>` returning True (200) or False (404)."""

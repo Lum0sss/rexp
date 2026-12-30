@@ -1,12 +1,14 @@
 """Module 5: Unified Cloud Compute API (AutoDL, SCNet + HPC/efile, MornAI, Cloud-to-Slurm + Mock fallback)."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
+import copy
 import json
 import logging
 from pathlib import Path
 import threading
-from typing import Any, Mapping
+import time
+from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
 from rexp.hub.kernel.host import RouteError
@@ -22,6 +24,11 @@ from rexp.hub.slurm_cloud import (
 _LOG = logging.getLogger("rexp.hub.modules.cloud")
 CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai")
 _DETACH_TRIGGER_POWER_ACTIONS = frozenset({"off", "non_gpu", "release"})
+_DEFAULT_PROVIDER_BUDGET_S = 8.0
+_CLOUD_FETCH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=max(6, len(CLOUD_PROVIDER_IDS) * 2),
+    thread_name_prefix="rexp-cloud",
+)
 
 
 def _slurm_cloud_config_fingerprint(sc_cfg: Mapping[str, Any], db_path: str) -> str:
@@ -131,7 +138,12 @@ class CloudModulePlugin:
     version = "0.3.0"
     description = "统一云算力插件路由（AutoDL / SCNet 实例与 HPC/Slurm/efile 调度 / MornAI 实例列表、余额账单、SSH 信息、开关机控制与一键接入 Slurm 集群）。"
 
-    def __init__(self, *, slurm_manager: CloudSlurmManager | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        slurm_manager: CloudSlurmManager | None = None,
+        provider_budget_s: float | None = None,
+    ) -> None:
         self._explicit_slurm_manager = slurm_manager
         self._slurm_manager: CloudSlurmManager | None = slurm_manager
         self._slurm_cfg_fingerprint: str | None = None
@@ -139,6 +151,10 @@ class CloudModulePlugin:
         self._reconfig_lock = threading.RLock()
         self._ctx: Any = None
         self._manifest_unsub: Any = None
+        self._default_provider_budget_s = provider_budget_s
+        self._fetch_lock = threading.RLock()
+        self._inflight_futs: dict[str, Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]]] = {}
+        self._provider_cache: dict[str, dict[str, Any]] = {}
 
     def _is_module_enabled(self, ctx: Any) -> bool:
         host = getattr(ctx, "host", None)
@@ -195,15 +211,35 @@ class CloudModulePlugin:
             except Exception:
                 pass
 
-    def _fetch_all_cloud_instances(self, ctx: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
+    def _resolve_provider_budget_s(self, ctx: Any, override: float | None = None) -> float:
+        if override is not None:
+            return max(0.05, min(30.0, float(override)))
+        if self._default_provider_budget_s is not None:
+            return max(0.05, min(30.0, float(self._default_provider_budget_s)))
+        cfg = ctx.get_plugin_config() if hasattr(ctx, "get_plugin_config") else {}
+        if isinstance(cfg, Mapping):
+            raw = cfg.get("instancesTimeoutSeconds", cfg.get("instances_timeout_seconds"))
+            if raw is not None:
+                try:
+                    return max(1.0, min(30.0, float(raw)))
+                except (TypeError, ValueError):
+                    pass
+        return _DEFAULT_PROVIDER_BUDGET_S
+
+    def _fetch_all_cloud_instances(
+        self,
+        ctx: Any,
+        *,
+        provider_ids: Sequence[str] | None = None,
+        provider_budget_s: float | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
+        target_pids = tuple(pid for pid in (provider_ids or CLOUD_PROVIDER_IDS) if pid in CLOUD_PROVIDER_IDS)
+        budget_s = self._resolve_provider_budget_s(ctx, override=provider_budget_s)
         all_instances: list[dict[str, Any]] = []
         provider_states: dict[str, dict[str, Any]] = {}
         any_configured = False
 
-        def _fetch_one(pid: str) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
-            prov = ctx.get_provider(pid)
-            if prov is None:
-                return pid, {"configured": False, "enabled": False}, [], False
+        def _fetch_one(pid: str, prov: Any) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
             was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
             try:
                 res = prov.list_instances()
@@ -221,12 +257,94 @@ class CloudModulePlugin:
             except Exception as exc:
                 return pid, {"configured": was_cfg, "enabled": True, "error": str(exc)}, [], was_cfg
 
-        with ThreadPoolExecutor(max_workers=len(CLOUD_PROVIDER_IDS), thread_name_prefix="rexp-cloud") as pool:
-            for pid, state, insts, is_cfg in pool.map(_fetch_one, CLOUD_PROVIDER_IDS):
-                provider_states[pid] = state
+        active_futs: dict[str, tuple[Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]], Any]] = {}
+        for pid in target_pids:
+            prov = ctx.get_provider(pid)
+            if prov is None:
+                provider_states[pid] = {"configured": False, "enabled": False}
+                with self._fetch_lock:
+                    self._provider_cache.pop(pid, None)
+                continue
+            created_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None = None
+            with self._fetch_lock:
+                existing = self._inflight_futs.get(pid)
+                if existing is not None and not existing.done():
+                    fut = existing
+                else:
+                    fut = _CLOUD_FETCH_EXECUTOR.submit(_fetch_one, pid, prov)
+                    self._inflight_futs[pid] = fut
+                    created_fut = fut
+            if created_fut is not None:
+                def _on_done(
+                    done_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]],
+                    *,
+                    _pid: str = pid,
+                ) -> None:
+                    try:
+                        res_pid, res_state, res_insts, res_cfg = done_fut.result()
+                        if not res_state.get("error"):
+                            with self._fetch_lock:
+                                self._provider_cache[res_pid] = {
+                                    "ts": time.monotonic(),
+                                    "instances": copy.deepcopy(res_insts),
+                                    "state": dict(res_state),
+                                    "configured": bool(res_cfg),
+                                }
+                    except Exception:
+                        pass
+                    finally:
+                        with self._fetch_lock:
+                            if self._inflight_futs.get(_pid) is done_fut:
+                                self._inflight_futs.pop(_pid, None)
+
+                created_fut.add_done_callback(_on_done)
+            active_futs[pid] = (fut, prov)
+
+        if active_futs:
+            done_set, _not_done = futures_wait([pair[0] for pair in active_futs.values()], timeout=budget_s)
+        else:
+            done_set = set()
+
+        for pid in target_pids:
+            if pid not in active_futs:
+                continue
+            fut, prov = active_futs[pid]
+            if fut in done_set:
+                _, state, insts, is_cfg = fut.result()
+                if not state.get("error"):
+                    with self._fetch_lock:
+                        self._provider_cache[pid] = {
+                            "ts": time.monotonic(),
+                            "instances": copy.deepcopy(insts),
+                            "state": dict(state),
+                            "configured": bool(is_cfg),
+                        }
+                provider_states[pid] = dict(state)
                 if is_cfg:
                     any_configured = True
                 all_instances.extend(insts)
+            else:
+                with self._fetch_lock:
+                    cached = self._provider_cache.get(pid)
+                    cached_copy = copy.deepcopy(cached) if cached is not None else None
+                if cached_copy is not None:
+                    stale_state = dict(cached_copy["state"])
+                    stale_state["stale"] = True
+                    stale_state["error"] = f"Upstream timeout after {budget_s:g}s (showing cached snapshot)"
+                    provider_states[pid] = stale_state
+                    if cached_copy.get("configured"):
+                        any_configured = True
+                    all_instances.extend(list(cached_copy.get("instances") or []))
+                else:
+                    was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
+                    provider_states[pid] = {
+                        "configured": was_cfg,
+                        "enabled": True,
+                        "stale": True,
+                        "error": f"Upstream timeout after {budget_s:g}s",
+                    }
+                    if was_cfg:
+                        any_configured = True
         return all_instances, provider_states, any_configured
 
     def sync_slurm_manager(
@@ -592,13 +710,28 @@ class CloudModulePlugin:
                     statuses.append(st)
             return {"providers": statuses}
 
-        def list_instances(_req: dict[str, Any]) -> dict[str, Any]:
-            all_instances, provider_states, any_configured = self._fetch_all_cloud_instances(ctx)
+        def list_instances(req: dict[str, Any]) -> dict[str, Any]:
+            q = (req or {}).get("query") or {}
+            raw_prov = str(q.get("provider") or "").strip().lower()
+            target_pids: Sequence[str] | None = None
+            if raw_prov:
+                if raw_prov not in CLOUD_PROVIDER_IDS:
+                    raise RouteError(404, f"Unknown cloud provider: {raw_prov}", code="NOT_FOUND")
+                target_pids = (raw_prov,)
+            all_instances, provider_states, any_configured = self._fetch_all_cloud_instances(
+                ctx,
+                provider_ids=target_pids,
+            )
 
             # In mock mode when no live cloud credentials are set, surface mock cloud instances
             mock_prov = ctx.get_provider("mock")
             if not any_configured and mock_prov is not None and hasattr(mock_prov, "get_mock_cloud_instances"):
-                all_instances.extend(mock_prov.get_mock_cloud_instances())
+                mock_insts = mock_prov.get_mock_cloud_instances()
+                if raw_prov:
+                    mock_insts = [
+                        mi for mi in mock_insts if str((mi or {}).get("provider") or "").strip().lower() == raw_prov
+                    ]
+                all_instances.extend(mock_insts)
 
             # Look up active Slurm attachments to enrich attached cloud instances with envProfile
             att_by_key: dict[tuple[str, str], dict[str, Any]] = {}

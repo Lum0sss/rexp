@@ -1391,6 +1391,8 @@ class TestPreemptDaemonNeverBorrowsLightExternalGpu(unittest.TestCase):
             daemon = PreemptDaemon(cfg)
             try:
                 daemon.gpu_probe = _LightExternalProbe()  # type: ignore[assignment]
+                # 2-tick external confirmation counter: tick 1 skips borrow without false disable; tick 2 disables
+                daemon.poll_once()
                 daemon.poll_once()
                 sm = daemon._machines[0]
                 self.assertEqual(sm.state, GpuPreemptState.DISABLED)
@@ -1691,7 +1693,7 @@ class TestHttpAndMcpFreeVramFiltering(unittest.TestCase):
         st, _, list_res = self._mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid)
         self.assertEqual(st, 200)
         tools = list_res["result"]["tools"]
-        self.assertEqual(len(tools), 30)
+        self.assertEqual(len(tools), 32)
         tools_by_name = {t["name"]: t for t in tools}
         self.assertIn("min_free_vram_gb", tools_by_name["monitor_snapshot"]["inputSchema"]["properties"])
         self.assertIn("min_free_vram_gb", tools_by_name["slurm_capabilities"]["inputSchema"]["properties"])

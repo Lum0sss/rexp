@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Ban,
+  Box,
   CircleCheck,
   Cpu,
   Hourglass,
@@ -381,6 +382,7 @@ function CandidateRow({
       data-available={c.available}
       data-rogue={rogueShort}
       data-max-free-mib={c.maxFreeMiB ?? undefined}
+      data-container={c.container === true ? "enroot" : c.container === false ? "none" : undefined}
       className={cn(
         "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 py-2 sm:grid-cols-[10.5rem_minmax(0,1fr)_4.75rem_3.75rem] lg:grid-cols-[18rem_minmax(0,1fr)_4.75rem_3.75rem]",
         !c.fits && "opacity-75"
@@ -405,10 +407,23 @@ function CandidateRow({
             </span>
           )}
         </div>
-        <div className="mt-0.5 truncate pl-5 text-[10.5px] text-ink-4" title={`${types || "无 GPU"} / 分区 ${c.partitions.join(", ")}`}>
-          {zoneLabel(c.zone, zoneLabels)} / {types || "无 GPU"}
-          {!c.telemetry && c.total > 0 && "，按 Slurm 计数"}
-          {minMiB > 0 && c.maxFreeMiB !== null && `，单卡最多剩 ${formatMiB(c.maxFreeMiB)} GiB`}
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 pl-5 text-[10.5px] text-ink-4">
+          <span className="min-w-0 truncate" title={`${types || "无 GPU"} / 分区 ${c.partitions.join(", ")}`}>
+            {zoneLabel(c.zone, zoneLabels)} / {types || "无 GPU"}
+            {!c.telemetry && c.total > 0 && "，按 Slurm 计数"}
+            {minMiB > 0 && c.maxFreeMiB !== null && `，单卡最多剩 ${formatMiB(c.maxFreeMiB)} GiB`}
+          </span>
+          {/* Capability, not state: a quiet outline tag, the zone / model text truncates first. */}
+          {c.container === true && (
+            <span
+              data-testid="candidate-enroot"
+              title="支持 Enroot + Pyxis 容器作业"
+              className="inline-flex h-3.5 shrink-0 items-center gap-0.5 rounded-[3px] px-1 text-[9.5px] font-medium leading-none text-ink-3 ring-1 ring-inset ring-line"
+            >
+              <Box className="size-2.5 shrink-0" aria-hidden="true" />
+              Enroot
+            </span>
+          )}
         </div>
         {c.typeHint && c.typeHint.length > 0 && (
           <div

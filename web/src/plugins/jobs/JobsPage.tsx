@@ -11,6 +11,7 @@ import { useZoneLabels } from "../../lib/zone-labels";
 import type { JobCapabilities, PreemptionClusterStatus, SchedulerStatus, SlurmJob } from "../../types";
 import { CandidateChart } from "./CandidateChart";
 import { ConditionPanel } from "./ConditionPanel";
+import { containerSupportFromCaps } from "./container-model";
 import { JobBoard } from "./JobBoard";
 import { queueCounts } from "./job-lanes";
 import { LaunchPanel } from "./LaunchPanel";
@@ -180,6 +181,8 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const nodes = useMemo(() => ctx.snapshot?.nodes ?? [], [ctx.snapshot]);
   const result = useMemo(() => evaluate(caps, nodes, pick), [caps, nodes, pick]);
   const featureCounts = useMemo(() => featureMachineCounts(caps), [caps]);
+  // Enroot + Pyxis per node from the same capabilities poll (null = Hub without container execution).
+  const containerSupport = useMemo(() => containerSupportFromCaps(caps), [caps]);
   // Stable across SSE frames: only changes when the Hub's configured zone names change.
   const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
   // Writes (submit / interactive / cancel) need any non-viewer role — the hub's `_require_writer`.
@@ -297,6 +300,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               schedulerReady={ready}
               active={active}
               preemption={preemption}
+              containerSupport={containerSupport}
               onSubmitted={afterChange}
             />
           </div>

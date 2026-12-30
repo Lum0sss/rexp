@@ -69,15 +69,18 @@ from rexp.hub.kernel.host import HttpResponse, PluginContext, RouteError, authen
 from rexp.hub.kernel.sse import format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.ai_mcp import (
+    JSONRPC_INVALID_PARAMS,
     JSONRPC_PARSE_ERROR,
     MCP_SERVER_NAME,
     MCP_TOOL_SPECS,
+    _TOOLS_BY_NAME,
     _reject_non_finite_float,
     _tool_result,
     execute_mcp_tool,
     get_mcp_tool_annotations_dict,
     get_mcp_tool_description,
     get_mcp_tool_input_schema,
+    normalize_mcp_tool_arguments,
     validate_mcp_tool_arguments,
 )
 from rexp.hub.plugins.modules.jobs import (
@@ -308,6 +311,14 @@ def build_kernel_fastmcp(
         return await _invoke("slurm_job_logs", {"job_id": job_id, "lines": lines, "stream": stream})
 
     @fastmcp.tool(
+        name="slurm_container_images",
+        description=_description_for("slurm_container_images"),
+        annotations=_annotations_for("slurm_container_images"),
+    )
+    async def slurm_container_images(refresh: StrictBool = False) -> CallToolResult:
+        return await _invoke("slurm_container_images", {"refresh": refresh})
+
+    @fastmcp.tool(
         name="slurm_wait_jobs",
         description=_description_for("slurm_wait_jobs"),
         annotations=_annotations_for("slurm_wait_jobs"),
@@ -473,6 +484,14 @@ def build_kernel_fastmcp(
         stage_target_dir: Optional[str] = None,
         inline_files: Optional[list[dict[str, Any]]] = None,
         project: Optional[str] = None,
+        container_image: Optional[str] = None,
+        container_mounts: Optional[list[str]] = None,
+        container_workdir: Optional[str] = None,
+        container_writable: Optional[StrictBool] = None,
+        container_remap_root: Optional[StrictBool] = None,
+        container_name: Optional[str] = None,
+        container_save: Optional[str] = None,
+        container_mount_home: Optional[StrictBool] = None,
     ) -> CallToolResult:
         return await _invoke(
             "slurm_submit_job",
@@ -499,6 +518,37 @@ def build_kernel_fastmcp(
                 "stage_target_dir": stage_target_dir,
                 "inline_files": inline_files,
                 "project": project,
+                "container_image": container_image,
+                "container_mounts": container_mounts,
+                "container_workdir": container_workdir,
+                "container_writable": container_writable,
+                "container_remap_root": container_remap_root,
+                "container_name": container_name,
+                "container_save": container_save,
+                "container_mount_home": container_mount_home,
+            },
+        )
+
+    @fastmcp.tool(
+        name="slurm_import_container_image",
+        description=_description_for("slurm_import_container_image"),
+        annotations=_annotations_for("slurm_import_container_image"),
+    )
+    async def slurm_import_container_image(
+        image: str,
+        name: Optional[str] = None,
+        target_dir: Optional[str] = None,
+        node: Optional[str] = None,
+        partition: Optional[str] = None,
+    ) -> CallToolResult:
+        return await _invoke(
+            "slurm_import_container_image",
+            {
+                "image": image,
+                "name": name,
+                "target_dir": target_dir,
+                "node": node,
+                "partition": partition,
             },
         )
 
@@ -841,6 +891,34 @@ def build_kernel_fastmcp(
         tool_obj = fastmcp._tool_manager.get_tool(t_name)
         if tool_obj is not None:
             tool_obj.parameters = get_mcp_tool_input_schema(t_name)
+
+    _orig_call_tool = fastmcp._tool_manager.call_tool
+
+    async def _normalized_call_tool(
+        name: str,
+        arguments: dict[str, Any],
+        context: Any = None,
+        convert_result: bool = False,
+    ) -> Any:
+        if name in _TOOLS_BY_NAME and isinstance(arguments, Mapping):
+            norm_args, norm_err = normalize_mcp_tool_arguments(name, arguments)
+            if norm_err is not None:
+                from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
+
+                raise _FastMcpToolError(f"INVALID_PARAMS: {norm_err}")
+            schema_props = (_TOOLS_BY_NAME[name].get("inputSchema") or {}).get("properties") or {}
+            if (_TOOLS_BY_NAME[name].get("inputSchema") or {}).get("additionalProperties") is False:
+                unknown = sorted(k for k in norm_args if k not in schema_props)
+                if unknown:
+                    from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
+
+                    raise _FastMcpToolError(
+                        f"INVALID_PARAMS: Unknown parameter(s) for {name}: {', '.join(unknown)}"
+                    )
+            arguments = norm_args
+        return await _orig_call_tool(name, arguments, context=context, convert_result=convert_result)
+
+    fastmcp._tool_manager.call_tool = _normalized_call_tool  # type: ignore[method-assign]
 
     return fastmcp
 
@@ -1266,7 +1344,7 @@ def create_hub_asgi_app(
                         await resp(scope, receive, send)
                         return
                     try:
-                        json.loads(
+                        parsed_rpc = json.loads(
                             buffered_body.decode("utf-8"),
                             parse_constant=_reject_json_constant,
                             parse_float=_reject_non_finite_float,
@@ -1285,6 +1363,44 @@ def create_hub_asgi_app(
                         )
                         await resp(scope, receive, send)
                         return
+                    # Normalize camelCase <-> snake_case tool arguments before FastMCP Pydantic validation,
+                    # returning JSON-RPC -32602 on conflicting duplicates or unknown parameters (1:1 with stdlib /mcp).
+                    rpc_items = parsed_rpc if isinstance(parsed_rpc, list) else ([parsed_rpc] if isinstance(parsed_rpc, dict) else [])
+                    mutated_rpc = False
+                    for rpc_item in rpc_items:
+                        if not isinstance(rpc_item, dict) or rpc_item.get("method") != "tools/call":
+                            continue
+                        rpc_params = rpc_item.get("params")
+                        if not isinstance(rpc_params, dict):
+                            continue
+                        rpc_tname = rpc_params.get("name")
+                        rpc_args = rpc_params.get("arguments")
+                        if not isinstance(rpc_tname, str) or rpc_tname not in _TOOLS_BY_NAME or not isinstance(rpc_args, dict):
+                            continue
+                        norm_args, norm_err = normalize_mcp_tool_arguments(rpc_tname, rpc_args)
+                        if norm_err is None:
+                            schema = _TOOLS_BY_NAME[rpc_tname].get("inputSchema") or {}
+                            if schema.get("additionalProperties") is False:
+                                unknown = sorted(k for k in norm_args if k not in (schema.get("properties") or {}))
+                                if unknown:
+                                    norm_err = f"Unknown parameter(s) for {rpc_tname}: {', '.join(unknown)}"
+                        if norm_err is not None:
+                            err_payload = {
+                                "jsonrpc": "2.0",
+                                "id": rpc_item.get("id"),
+                                "error": {
+                                    "code": JSONRPC_INVALID_PARAMS,
+                                    "message": norm_err,
+                                },
+                            }
+                            resp = _json_resp(200, err_payload)
+                            await resp(scope, receive, send)
+                            return
+                        if norm_args != rpc_args:
+                            rpc_params["arguments"] = norm_args
+                            mutated_rpc = True
+                    if mutated_rpc:
+                        buffered_body = json.dumps(parsed_rpc, ensure_ascii=False).encode("utf-8")
                 sent_body = False
 
                 async def _capped_receive() -> dict[str, Any]:

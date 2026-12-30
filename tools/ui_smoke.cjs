@@ -44,10 +44,10 @@
 // hub's mock SCNet region (`/api/plugins/cloud/scnet/*`): cluster picker, queue capacity bars,
 // jobs with a confirm-gated 取消 (dismiss sends nothing; the desktop round trip submits a job and
 // cancels it with `confirm: true`), the efile browser and the submit dialog's BW1000 ppn >= 15
-// guard, plus element review shots. The AI card asserts 30 MCP tools (14 read / 10 write / 6 admin),
-// incl. `slurm_stage_files`, read-tier `slurm_wait_jobs`, write-tier `slurm_update_job` / `slurm_reserve_node`
-// and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`, and the live SKILL.md's
-// "Available MCP Tools (30)"; a clicked tool chip shows exactly the live `GET /api/ai/config`
+// guard, plus element review shots. The AI card asserts 32 MCP tools (15 read / 11 write / 6 admin),
+// incl. `slurm_stage_files`, read-tier `slurm_wait_jobs` / `slurm_container_images`, write-tier `slurm_update_job` /
+// `slurm_reserve_node` / `slurm_import_container_image` and the admin-tier `cloud_slurm_attach` / `cloud_slurm_detach`,
+// and the live SKILL.md's "Available MCP Tools (32)"; a clicked tool chip shows exactly the live `GET /api/ai/config`
 // summary (slurm_cancel_job: PENDING + confirm=true). Provider cards keep their detail line localised
 // (no raw "disabled" / "not configured"). Job cards with a `project` tag / live `SM … W` readout and
 // candidate rows with a project reservation are checked for overflow and the middle dot whenever
@@ -60,6 +60,15 @@
 // node filed under 云端 (not Zone A) on the Monitor, 移出 Slurm behind a confirm dialog (dismiss sends
 // nothing; confirm POSTs `confirm: true`), then the strip gone, 接入 Slurm back and the node gone from
 // the snapshot — the mock state is left as found. Review shots desktop-cloud-slurm*.png / mobile-cloud-slurm-390.png.
+// Also covers Enroot + Pyxis container execution on the Jobs page at 1440 and 390 (checkContainers):
+// job 102's container badge (short image name, RW, full URI in its tooltip, inside its card), the
+// Enroot tag on exactly the container-capable candidate rows, and the launch panel's 容器环境
+// section (folded by default, hidden in borrow mode; opening it reads `GET /api/plugins/jobs/containers`
+// once without ?refresh=1; cached .sqsh chips with GiB sizes and the preset chips match the Hub; a
+// preset fills the image field; inline errors block submit; auto-excluded unsupported candidates;
+// advanced options; zero overflow / idle GPU / middle dots with every fold open). On the desktop the
+// inline 拉取镜像到共享盘 import runs once (POST …/containers/import, job id shown, 使用此路径) and
+// its job is cancelled again. Review shots desktop-launch-container.png / mobile-launch-container-390.png.
 // Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
@@ -175,13 +184,20 @@ async function checkAiCard(page, tag) {
   const cells = await page.locator('[data-testid="ai-tool-tiers"] [data-tier]').evaluateAll((els) =>
     els.reduce((acc, el) => ({ ...acc, [el.dataset.tier]: (acc[el.dataset.tier] || 0) + 1 }), {})
   );
-  check(cells.read === 14 && cells.write === 10 && cells.admin === 6, `${tag}: 30 tools as 14 read / 10 write / 6 admin cells (${JSON.stringify(cells)})`);
+  check(cells.read === 15 && cells.write === 11 && cells.admin === 6, `${tag}: 32 tools as 15 read / 11 write / 6 admin cells (${JSON.stringify(cells)})`);
   const laneTools = async (tier) => (await page.locator(`[data-testid="ai-tool-tiers"] [data-tier-lane="${tier}"] button`).allInnerTexts()).map((t) => t.trim());
   const readTools = await laneTools("read");
   const writeTools = await laneTools("write");
   check(
     readTools.includes("slurm_wait_jobs") && ["slurm_update_job", "slurm_reserve_node"].every((n) => writeTools.includes(n)),
     `${tag}: slurm_wait_jobs is read-tier, slurm_update_job / slurm_reserve_node are write-tier (read: ${readTools.filter((n) => n.startsWith("slurm_")).join(", ")}; write: ${writeTools.filter((n) => n.startsWith("slurm_")).join(", ")})`
+  );
+  check(
+    readTools.includes("slurm_container_images") &&
+      writeTools.includes("slurm_import_container_image") &&
+      !writeTools.includes("slurm_container_images") &&
+      !readTools.includes("slurm_import_container_image"),
+    `${tag}: Enroot / Pyxis tools: slurm_container_images is read-tier, slurm_import_container_image is write-tier`
   );
   check(
     ["scnet_hpc_queues", "scnet_hpc_jobs", "scnet_efile_ls"].every((n) => readTools.includes(n)) &&
@@ -280,6 +296,358 @@ async function checkJobExtras(page, tag) {
     `${tag}: live GPU readouts only on running cards`
   );
   await noMiddleDot(page, `${tag} job extras`);
+}
+
+// ── Enroot + Pyxis container execution (Jobs page) ───────────────────────────
+const CONTAINERS_API = "/api/plugins/jobs/containers";
+/** The --mock queue's containerized job: writable NGC PyTorch, workdir /workspace. */
+const MOCK_CONTAINER_JOB = { id: "102", hostJob: "101", image: "nvcr.io/nvidia/pytorch:25.01-py3", short: "pytorch:25.01-py3" };
+/** One of the two `.sqsh` images every mock Enroot node reports (6442450944 bytes). */
+const MOCK_SQSH = { path: "/mnt/zone-shared/images/pytorch-25.01-py3.sqsh", name: "pytorch-25.01-py3.sqsh", size: "6.0 GiB" };
+/** The preset the smoke clicks (one of the Hub's CONTAINER_IMAGE_PRESETS). */
+const PRESET_PICK = { image: "vllm/vllm-openai:latest", short: "vllm-openai:latest" };
+/** Throwaway `.sqsh` name of the desktop import round trip. */
+const IMPORT_PICK = { image: "python:3.12-slim", derived: "python-3.12-slim.sqsh", name: "ui-smoke-import" };
+
+/** Elements matching `selector` that stick out of their closest `boxSelector` or the viewport width. */
+async function boxEscapes(page, selector, boxSelector, viewport) {
+  return page.locator(selector).evaluateAll(
+    (els, { box, vw }) =>
+      els
+        .filter((el) => el.getClientRects().length > 0)
+        .filter((el) => {
+          const a = el.getBoundingClientRect();
+          const host = el.parentElement ? el.parentElement.closest(box) : null;
+          const b = host ? host.getBoundingClientRect() : { left: 0, right: vw };
+          return a.left < Math.max(0, b.left) - 0.5 || a.right > Math.min(vw, b.right) + 0.5;
+        })
+        .map((el) => `${el.dataset.testid || el.tagName.toLowerCase()}@${Math.round(el.getBoundingClientRect().right)}`),
+    { box: boxSelector, vw: viewport }
+  );
+}
+
+/** Text of every element matching `selector` that its own `truncate` clips. */
+async function clippedTexts(page, selector) {
+  return page.locator(selector).evaluateAll((els) =>
+    els.filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => (el.textContent || "").trim())
+  );
+}
+
+/**
+ * Enroot + Pyxis container execution on the Jobs page against the --mock Hub (3 Enroot nodes,
+ * node-win-b without, 2 cached `.sqsh`, 5 presets, job 102 in a writable NGC PyTorch container).
+ * Job 102's badge: short image name in full, RW, the full URI + options in its tooltip, inside its
+ * card and the viewport; host job 101 has none. The Enroot tag sits on exactly the container-capable
+ * candidate rows. The launch panel's 容器环境 section: folded with no image and an "N 节点可用"
+ * badge matching the live capabilities; opening it reads `GET /api/plugins/jobs/containers` once
+ * (never ?refresh=1, which would SSH-probe every node); the cached `.sqsh` chips (name + GiB) and
+ * the preset chips are exactly the Hub's; a preset click fills the image field (pressed chip,
+ * folded summary, launch summary, compat line auto-excluding the unsupported candidates, submit
+ * unchanged); an unsafe image or workdir shows its inline error and blocks submit; the cached
+ * `.sqsh` chip; the advanced fold (Hub defaults, 可写层 → RW). With `roundTrip` the inline import:
+ * the POST carries only the non-empty fields, the result names the job id, 使用此路径 fills the
+ * image field, the import job shows on the board and is then cancelled through
+ * `POST /api/plugins/jobs/:id/cancel` (the mock is left as found). With every fold open: zero
+ * horizontal overflow, every control inside the section and the viewport, chip labels untruncated,
+ * zero idle GPU + zero middle dots, an element review shot. Ends with the image cleared, the
+ * switches back to their defaults and the section folded.
+ */
+async function checkContainers(page, tag, viewport, { roundTrip = false, shotName = "" } = {}) {
+  // ── Job card badge ──
+  const badge = page.locator(`[data-testid="job-card"][data-job-id="${MOCK_CONTAINER_JOB.id}"] [data-testid="job-container"]`);
+  if (await badge.waitFor({ timeout: 15_000 }).then(() => true, () => false)) {
+    const b = await badge.evaluate((el) => {
+      const card = el.closest('[data-testid="job-card"]');
+      const label = el.querySelector(".truncate");
+      const a = el.getBoundingClientRect();
+      const c = card ? card.getBoundingClientRect() : a;
+      return {
+        image: el.dataset.image || "",
+        writable: el.dataset.writable || "",
+        text: (el.textContent || "").replace(/\s+/g, " ").trim(),
+        title: el.getAttribute("title") || "",
+        clipped: label ? label.scrollWidth > label.clientWidth + 1 : true,
+        inside: a.left >= c.left - 0.5 && a.right <= c.right + 0.5,
+        right: Math.round(a.right),
+      };
+    });
+    check(b.image === MOCK_CONTAINER_JOB.image, `${tag}: job ${MOCK_CONTAINER_JOB.id} container badge carries its image (${b.image || "none"})`);
+    check(
+      b.text.startsWith(MOCK_CONTAINER_JOB.short) && !b.text.includes("nvcr.io") && !b.clipped,
+      `${tag}: container badge shows the short image name in full (${b.text})`
+    );
+    check(b.writable === "true" && b.text.endsWith("RW"), `${tag}: writable container badge is marked RW (${b.text})`);
+    check(
+      b.title.includes(`容器镜像 ${MOCK_CONTAINER_JOB.image}`) && b.title.includes("工作目录 /workspace") && b.title.includes("可写层"),
+      `${tag}: container badge tooltip carries the full image URI and its options`
+    );
+    check(b.inside && b.right <= viewport + 0.5, `${tag}: container badge inside its card and ${viewport}px (right=${b.right})`);
+  } else {
+    check(false, `${tag}: job ${MOCK_CONTAINER_JOB.id} renders its container badge`);
+  }
+  check(
+    (await page.locator(`[data-testid="job-card"][data-job-id="${MOCK_CONTAINER_JOB.hostJob}"] [data-testid="job-container"]`).count()) === 0,
+    `${tag}: host job ${MOCK_CONTAINER_JOB.hostJob} carries no container badge`
+  );
+
+  // ── Enroot tag on the candidate rows ──
+  const capable = (await slurmCaps(page)).filter((n) => n && n.containerSupported === true).map((n) => n.name);
+  const rows = await page.locator('[data-testid="candidate-row"]').evaluateAll((els) =>
+    els.map((el) => {
+      const t = el.querySelector('[data-testid="candidate-enroot"]');
+      const a = t ? t.getBoundingClientRect() : null;
+      const r = el.getBoundingClientRect();
+      return { node: el.dataset.node || "", ct: el.dataset.container || "", tag: Boolean(t), inside: !a || (a.left >= r.left - 0.5 && a.right <= r.right + 0.5) };
+    })
+  );
+  check(
+    capable.length > 0 && rows.length > 0 && rows.every((r) => r.tag === (r.ct === "enroot") && r.tag === capable.includes(r.node)),
+    `${tag}: Enroot tag on exactly the container-capable candidate rows (${rows.filter((r) => r.tag).map((r) => r.node).join(", ") || "none"}; caps ${capable.join(", ")})`
+  );
+  check(rows.every((r) => r.inside), `${tag}: Enroot tags stay inside their candidate rows`);
+
+  // ── 容器环境 section, folded ──
+  const section = page.locator('[data-testid="container-section"]');
+  if (!(await section.waitFor({ timeout: 10_000 }).then(() => true, () => false))) {
+    check(false, `${tag}: launch panel offers the 容器环境 section`);
+    return;
+  }
+  const toggle = page.locator('[data-testid="container-toggle"]');
+  const summary = page.locator('[data-testid="container-summary"]');
+  const support = page.locator('[data-testid="container-support"]');
+  const launchLine = page.locator('[data-testid="launch-container-summary"]');
+  const input = page.locator('[data-testid="container-image-input"]');
+  const compat = page.locator('[data-testid="container-compat"]');
+  const submit = page.locator('[data-testid="launch-submit"]');
+  check(
+    (await section.getAttribute("data-open")) === "false" && (await section.getAttribute("data-image")) === null && (await toggle.getAttribute("aria-expanded")) === "false",
+    `${tag}: 容器环境 starts folded with no image`
+  );
+  check((await summary.innerText()).includes("未启用"), `${tag}: folded 容器环境 says the job runs on the host`);
+  const supportText = (await support.innerText()).trim();
+  check(
+    (await support.getAttribute("data-tone")) === "ok" && supportText === `${capable.length} 节点可用`,
+    `${tag}: support badge counts the Enroot nodes (${supportText}; caps ${capable.length})`
+  );
+  check((await launchLine.count()) === 0, `${tag}: no container line in the launch summary before an image is chosen`);
+  const submitBefore = await submit.isEnabled();
+
+  // ── Open: the catalog is read once, never with the live re-probe ──
+  const catalogGets = [];
+  const onRequest = (r) => {
+    const u = new URL(r.url());
+    if (r.method() === "GET" && u.pathname === CONTAINERS_API) catalogGets.push(u.search);
+  };
+  page.on("request", onRequest);
+  await toggle.click();
+  await page.locator('[data-testid="container-local-image"]').first().waitFor({ timeout: 15_000 }).catch(() => {});
+  await page.waitForTimeout(400);
+  page.off("request", onRequest);
+  check(
+    catalogGets.length === 1 && catalogGets[0] === "",
+    `${tag}: opening 容器环境 reads GET ${CONTAINERS_API} once, without ?refresh=1 (${catalogGets.map((s) => s || "plain").join(", ") || "none"})`
+  );
+  check(
+    (await section.getAttribute("data-open")) === "true" && (await toggle.getAttribute("aria-expanded")) === "true",
+    `${tag}: 容器环境 expands`
+  );
+  check((await page.locator('[data-testid="container-catalog-error"]').count()) === 0, `${tag}: image catalog read without error`);
+
+  const hub = (await pageJson(page, CONTAINERS_API)) || {};
+  const hubLocal = Array.isArray(hub.localImages) ? hub.localImages : [];
+  const hubPresets = Array.isArray(hub.presets) ? hub.presets : [];
+  const locals = await page.locator('[data-testid="container-local-image"]').evaluateAll((els) =>
+    els.map((el) => ({
+      path: el.dataset.path || "",
+      text: (el.textContent || "").replace(/\s+/g, " ").trim(),
+      size: ((el.querySelector('[data-testid="container-local-size"]') || {}).textContent || "").trim(),
+    }))
+  );
+  check(
+    locals.length >= 2 && locals.length === Math.min(hubLocal.length, 6) && locals.every((l) => hubLocal.some((h) => h && h.path === l.path)),
+    `${tag}: cached .sqsh chips are the Hub's (${locals.map((l) => l.path.split("/").pop()).join(", ") || "none"})`
+  );
+  const pyt = locals.find((l) => l.path === MOCK_SQSH.path);
+  check(
+    Boolean(pyt) && pyt.text.includes(MOCK_SQSH.name) && pyt.size === MOCK_SQSH.size,
+    `${tag}: cached image chip shows its name and size (${pyt ? pyt.text : "missing"})`
+  );
+  const presets = await page.locator('[data-testid="container-preset"]').evaluateAll((els) => els.map((el) => el.dataset.image || ""));
+  check(
+    presets.length >= 2 &&
+      presets.length === hubPresets.length &&
+      hubPresets.every((p) => p && presets.includes(p.image)) &&
+      [PRESET_PICK.image, MOCK_CONTAINER_JOB.image].every((i) => presets.includes(i)),
+    `${tag}: preset chips are the Hub's ${hubPresets.length} presets (${presets.join(", ")})`
+  );
+
+  // ── Preset → image field ──
+  const presetChip = page.locator(`[data-testid="container-preset"][data-image="${PRESET_PICK.image}"]`);
+  const localChip = page.locator(`[data-testid="container-local-image"][data-path="${MOCK_SQSH.path}"]`);
+  if (!(await presetChip.count()) || !(await localChip.count())) {
+    check(false, `${tag}: the ${PRESET_PICK.short} preset and the ${MOCK_SQSH.name} chip are there to click`);
+    return;
+  }
+  await presetChip.click();
+  await page.waitForTimeout(300);
+  check(
+    (await input.inputValue()) === PRESET_PICK.image && (await presetChip.getAttribute("aria-pressed")) === "true" && (await section.getAttribute("data-image")) === PRESET_PICK.image,
+    `${tag}: clicking the ${PRESET_PICK.short} preset fills the image field (${await input.inputValue()})`
+  );
+  check((await summary.innerText()).includes(PRESET_PICK.short), `${tag}: 容器环境 header names the chosen image`);
+  check(
+    (await launchLine.count()) === 1 && (await launchLine.innerText()).includes("在容器中运行") && (await launchLine.innerText()).includes(PRESET_PICK.short),
+    `${tag}: launch summary says the job runs in the container`
+  );
+  const compatText = (await compat.count()) ? (await compat.innerText()).replace(/\s+/g, " ").trim() : "";
+  const compatTone = (await compat.count()) ? await compat.getAttribute("data-tone") : null;
+  check(compatTone === "ok", `${tag}: compat line is ok for an unpinned job (${compatTone || "none"}: ${compatText})`);
+  const excluded = (((await compat.count()) && (await compat.getAttribute("data-excluded"))) || "").split(",").filter(Boolean);
+  const unsupportedRows = rows.filter((r) => r.ct === "none").map((r) => r.node);
+  check(
+    unsupportedRows.every((n) => excluded.includes(n)) && excluded.every((n) => !capable.includes(n)) && (excluded.length === 0 || compatText.includes(`提交时自动排除 ${excluded.join(", ")}`)),
+    `${tag}: unsupported candidates are auto-excluded (${excluded.join(", ") || "none"}; rows without Enroot ${unsupportedRows.join(", ") || "none"})`
+  );
+  check((await submit.isEnabled()) === submitBefore, `${tag}: a valid image adds no submit blocker`);
+
+  // ── Unsafe image → inline error, submit blocked ──
+  await input.fill("bad image");
+  await page.waitForTimeout(250);
+  check(
+    (await section.innerText()).includes("镜像地址不能含空白或 shell 特殊字符") && (await input.getAttribute("aria-invalid")) === "true" && (await submit.isDisabled()),
+    `${tag}: an unsafe image shows its inline error and blocks submit`
+  );
+
+  // ── Cached .sqsh chip ──
+  await localChip.click();
+  await page.waitForTimeout(250);
+  check(
+    (await input.inputValue()) === MOCK_SQSH.path &&
+      (await localChip.getAttribute("aria-pressed")) === "true" &&
+      (await presetChip.getAttribute("aria-pressed")) === "false" &&
+      (await input.getAttribute("aria-invalid")) === null,
+    `${tag}: clicking the cached .sqsh chip uses its path (${await input.inputValue()})`
+  );
+
+  // ── Advanced fold ──
+  await page.locator('[data-testid="container-advanced-toggle"]').click();
+  await page.locator('[data-testid="container-advanced"]').waitFor({ timeout: 5_000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  const advIds = ["container-workdir", "container-name", "container-mounts", "container-writable", "container-remap-root", "container-mount-home", "container-save"];
+  const advCounts = await Promise.all(advIds.map((id) => page.locator(`[data-testid="${id}"]`).count()));
+  check(advCounts.every((n) => n === 1), `${tag}: advanced fold offers workdir / name / mounts / writable / remap-root / mount-home / save (${advCounts.join(",")})`);
+  const sw = (id) => page.locator(`[data-testid="${id}"]`).getAttribute("aria-checked");
+  check(
+    (await sw("container-writable")) === "false" && (await sw("container-remap-root")) === "false" && (await sw("container-mount-home")) === "true",
+    `${tag}: advanced switches start at the Hub defaults (home mounted)`
+  );
+  await page.locator('[data-testid="container-writable"]').click();
+  await page.waitForTimeout(250);
+  check(
+    (await sw("container-writable")) === "true" && (await summary.innerText()).includes("RW") && (await launchLine.innerText()).includes("RW"),
+    `${tag}: 可写层 marks the image RW in both summaries`
+  );
+  const workdir = page.locator('[data-testid="container-workdir"]');
+  await workdir.fill("workspace");
+  await page.waitForTimeout(250);
+  check(
+    (await section.innerText()).includes("容器工作目录须为绝对路径") && (await submit.isDisabled()),
+    `${tag}: a relative container workdir shows its inline error and blocks submit`
+  );
+  await workdir.fill("/workspace");
+  await page.waitForTimeout(250);
+  check((await submit.isEnabled()) === submitBefore, `${tag}: an absolute workdir clears the blocker`);
+
+  // ── Import fold (desktop: the full round trip) ──
+  await page.locator('[data-testid="container-import-toggle"]').click();
+  await page.locator('[data-testid="container-import-form"]').waitFor({ timeout: 5_000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  const importImage = page.locator('[data-testid="container-import-image"]');
+  const importName = page.locator('[data-testid="container-import-name"]');
+  check((await importImage.count()) === 1 && (await importName.count()) === 1, `${tag}: 拉取镜像到共享盘 opens the import form`);
+  if (roundTrip && (await importImage.count())) {
+    await importImage.fill(IMPORT_PICK.image);
+    await page.waitForTimeout(200);
+    check((await importName.getAttribute("placeholder")) === IMPORT_PICK.derived, `${tag}: import name placeholder is the Hub-derived ${IMPORT_PICK.derived}`);
+    await importName.fill(IMPORT_PICK.name);
+    const posted = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === `${CONTAINERS_API}/import`, { timeout: 15_000 }).catch(() => null);
+    await page.locator('[data-testid="container-import-submit"]').click();
+    const res = await posted;
+    const sent = res ? res.request().postDataJSON() : null;
+    const body = res ? await res.json().catch(() => null) : null;
+    const jobId = body && body.jobId ? String(body.jobId) : "";
+    check(
+      Boolean(sent) && sent.image === IMPORT_PICK.image && sent.name === IMPORT_PICK.name && Object.values(sent).every((v) => typeof v === "string" && v !== ""),
+      `${tag}: import POST carries only the non-empty fields (${JSON.stringify(sent)})`
+    );
+    check(Boolean(res) && res.status() === 200 && Boolean(jobId), `${tag}: import job submitted (HTTP ${res ? res.status() : 0}, job ${jobId || "none"})`);
+    if (jobId) {
+      try {
+        const result = page.locator('[data-testid="container-import-result"]');
+        await result.waitFor({ timeout: 10_000 }).catch(() => {});
+        const resultText = (await result.count()) ? (await result.innerText()).replace(/\s+/g, " ") : "";
+        check(
+          (await result.getAttribute("data-job-id").catch(() => null)) === jobId && resultText.includes(`#${jobId}`) && resultText.includes(`${IMPORT_PICK.name}.sqsh`),
+          `${tag}: import result shows the job id and the .sqsh path (${resultText || "none"})`
+        );
+        check((await page.getByText(`已提交镜像导入作业 #${jobId}`).count()) >= 1, `${tag}: import toast names job #${jobId}`);
+        const useBtn = page.locator('[data-testid="container-import-use"]');
+        if (await useBtn.count()) {
+          await useBtn.click();
+          await page.waitForTimeout(250);
+        }
+        check(
+          Boolean(body.outputPath) && (await input.inputValue()) === String(body.outputPath),
+          `${tag}: 使用此路径 puts the imported .sqsh into the image field (${await input.inputValue()})`
+        );
+        const importCard = page.locator(`[data-testid="job-card"][data-job-id="${jobId}"]`);
+        check(await importCard.waitFor({ timeout: 15_000 }).then(() => true, () => false), `${tag}: import job #${jobId} shows on the job board`);
+        await closeToasts(page);
+      } finally {
+        const cancel = await page.request.post(`${BASE}/api/plugins/jobs/${encodeURIComponent(jobId)}/cancel`, { data: {} }).catch(() => null);
+        check(Boolean(cancel) && cancel.status() === 200, `${tag}: import job #${jobId} cancelled again (HTTP ${cancel ? cancel.status() : 0})`);
+      }
+    }
+  }
+
+  // ── Everything open: layout, red lines, review shot ──
+  await page.waitForTimeout(300);
+  await noHorizontalOverflow(page, `${tag} (容器环境 open)`);
+  await noInnerOverflow(
+    page,
+    '[data-testid="launch-panel"], [data-testid="container-section"], [data-testid="container-body"], [data-testid="container-catalog"], [data-testid="container-advanced"], [data-testid="container-import-form"]',
+    `${tag} 容器环境`
+  );
+  const escapes = await boxEscapes(
+    page,
+    '[data-testid="container-section"] button, [data-testid="container-section"] input, [data-testid="container-section"] textarea, [data-testid="container-compat"]',
+    '[data-testid="container-section"]',
+    viewport
+  );
+  check(escapes.length === 0, `${tag}: every 容器环境 control inside the section and ${viewport}px (${escapes.join(", ") || "all inside"})`);
+  await insideViewport(page, '[data-testid="container-section"]', viewport, `${tag} 容器环境`);
+  const clipped = await clippedTexts(page, '[data-testid="container-local-image"] .truncate, [data-testid="container-preset"] .truncate');
+  check(clipped.length === 0, `${tag}: image chip labels fit untruncated (${clipped.join(", ") || "all fit"})`);
+  await zeroIdleGpu(page, `${tag} 容器环境`);
+  if (shotName) await elementShot(page, '[data-testid="launch-panel"]', shotName);
+
+  // ── Leave the panel as found ──
+  await workdir.fill("");
+  if ((await sw("container-writable")) === "true") await page.locator('[data-testid="container-writable"]').click();
+  await page.locator('[data-testid="container-image-clear"]').click();
+  await page.waitForTimeout(300);
+  check(
+    (await input.inputValue()) === "" &&
+      (await section.getAttribute("data-image")) === null &&
+      (await launchLine.count()) === 0 &&
+      (await compat.count()) === 0 &&
+      (await summary.innerText()).includes("未启用") &&
+      (await submit.isEnabled()) === submitBefore,
+    `${tag}: clearing the image returns the job to a host run`
+  );
+  await toggle.click();
+  await page.waitForTimeout(400);
+  check((await section.getAttribute("data-open")) === "false", `${tag}: 容器环境 folds again`);
 }
 
 /**
@@ -2062,6 +2430,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
     `submit becomes 提交借卡 (${(await borrowSubmit.innerText()).trim()})`
   );
   check((await page.locator('[data-testid="borrow-target"]').innerText()).includes("借卡目标"), "summary names the borrow target");
+  check((await page.locator('[data-testid="container-section"]').count()) === 0, "borrow mode hides the 容器环境 section (borrowers run on the host)");
   for (const g of RESOURCE_GROUPS) {
     check((await page.locator(`[data-testid="launch-panel"] [role="radiogroup"][aria-label="${g}"]`).count()) === 0, `borrow mode hides the ${g} presets`);
   }
@@ -2189,6 +2558,10 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForTimeout(400);
   check((await page.locator('[data-testid="free-vram-custom"]').inputValue()) === "", "重置 clears the custom 实时显存 box");
 
+  // 容器环境 (Enroot / Pyxis): job 102's badge, the Enroot candidate tags, the launch panel section
+  // and the inline import round trip (its job is cancelled again right away).
+  await checkContainers(page, "desktop jobs", 1440, { roundTrip: true, shotName: "desktop-launch-container.png" });
+
   await page.mouse.move(5, 5);
   // Dismiss all transient toasts and wait until the exit animation fully removes them from the DOM.
   const dismissToasts = async (label) => {
@@ -2281,7 +2654,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.locator('[data-testid="ai-skill-toggle"]').click();
   await page.waitForSelector('[data-testid="ai-skill-markdown"]', { timeout: 15_000 });
   const md = await page.locator('[data-testid="ai-skill-markdown"]').innerText();
-  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (30)"), "live SKILL.md preview rendered (30 MCP tools)");
+  check(md.includes("name: rexp-cluster") && md.includes("Available MCP Tools (32)"), "live SKILL.md preview rendered (32 MCP tools)");
   check(!RFC1918.test(md), "SKILL.md preview carries no private IP");
   await noInnerOverflow(page, '[data-testid="ai-integration"] pre', "desktop AI code boxes");
   await checkApiKeys(page, "desktop", 1440);
@@ -2440,6 +2813,8 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await m.waitForTimeout(300);
   check((await mToggle.getAttribute("aria-checked")) === "false", "mobile: borrow toggle switches back off");
   await noHorizontalOverflow(m, "mobile jobs (borrow off)");
+  // 容器环境 at 390: badge, Enroot tags, section open with every fold, nothing clips or scrolls sideways.
+  await checkContainers(m, "mobile jobs", 390, { shotName: "mobile-launch-container-390.png" });
 
   await toTop(m);
   await shot(m, "mobile-jobs-390.png", true);
