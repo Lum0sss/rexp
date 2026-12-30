@@ -982,9 +982,39 @@ class TestPreemptGateAndDaemonIntegration(unittest.TestCase):
                 self.assertTrue(expected_shm.is_file())
 
                 # 3. Run non-root task_prolog.sh with ZERO control.sock access!
-                #    Verify LD_PRELOAD is APPENDED to end & both PYTORCH alloc vars append expandable_segments:False!
-                p_single = subprocess.run(
+                #    Verify:
+                #    (a) Unmodified task_prolog.sh IGNORES untrusted job env `REXP_GATE_LIB` (P0-4 security invariant)
+                p_untrusted = subprocess.run(
                     ["bash", str(hook_dir / "task_prolog.sh")],
+                    env={
+                        **base_env,
+                        "REXP_PREEMPT_CONTROL_SOCK": "/nonexistent/control.sock",
+                        "REXP_GATE_LIB": str(self.gate_so),
+                        "SLURM_JOB_ID": "8801",
+                        "SLURM_JOB_GPUS": "0",
+                        "SLURM_NNODES": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                self.assertEqual(p_untrusted.returncode, 0, p_untrusted.stderr)
+                self.assertNotIn(str(self.gate_so), p_untrusted.stdout)
+
+                #    (b) With configured default GATE_LIB path pointing at built self.gate_so (non-root CI test copy),
+                #        LD_PRELOAD is APPENDED to end & both PYTORCH alloc vars append expandable_segments:False!
+                tp_src = (hook_dir / "task_prolog.sh").read_text(encoding="utf-8")
+                tp_test = _write_exec(
+                    tmp / "task_prolog_test.sh",
+                    tp_src.replace(
+                        'GATE_LIB="/usr/local/lib/rexp/librexp_gpu_gate.so"',
+                        f'GATE_LIB={shlex.quote(str(self.gate_so))}',
+                        1,
+                    ),
+                )
+                p_single = subprocess.run(
+                    ["bash", str(tp_test)],
                     env={
                         **base_env,
                         "REXP_PREEMPT_CONTROL_SOCK": "/nonexistent/control.sock",

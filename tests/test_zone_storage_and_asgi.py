@@ -2212,11 +2212,15 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                     f"HTTP vs Stdio inputSchema properties mismatch for {tname}",
                 )
             self.assertTrue(
-                {"stage_id", "stageId", "stage_target_dir", "stageTargetDir", "inline_files", "inlineFiles"}
+                {"stage_id", "stage_target_dir", "inline_files"}
                 <= http_prop_map["slurm_submit_job"]
             )
+            self.assertFalse(
+                {"stageId", "stageTargetDir", "inlineFiles"}
+                & http_prop_map["slurm_submit_job"]
+            )
             self.assertIn("ttlSeconds", http_prop_map["slurm_stage_files"])
-            self.assertIn("ttl_seconds", http_prop_map["slurm_stage_files"])
+            self.assertNotIn("ttl_seconds", http_prop_map["slurm_stage_files"])
             self.assertIn("ttlSeconds", asgi_prop_map["slurm_stage_files"])
             self.assertIn("ttlSeconds", stdio_prop_map["slurm_stage_files"])
 

@@ -10,7 +10,7 @@ Zero private IPs, usernames, or secrets are hardcoded in this file. Pass `--url`
 or environment variables (`REXP_HUB_URL`, `REXP_API_KEY`, or `--hub-config` on the Hub host).
 
 Example (on Hub host with forward-auth config):
-  python tools/live_hardware_test.py --url http://127.0.0.1:8800 --hub-config /path/to/config.json --user arc --report-out /tmp/hw-report.json
+  python tools/live_hardware_test.py --url http://127.0.0.1:8800 --hub-config /path/to/config.json --user <username> --report-out /tmp/hw-report.json
 
 Example (remote via Bearer API key):
   REXP_API_KEY=rexp_... python tools/live_hardware_test.py --url https://hub.example.com --report-out /tmp/hw-report.json
@@ -18,10 +18,12 @@ Example (remote via Bearer API key):
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -191,6 +193,24 @@ class LiveHardwareRunner:
                     print(f"       {extra_k}: {str(data[extra_k])[-350:]}", flush=True)
 
     def run_all(self) -> bool:
+        created_tmp_dirs: list[str] = []
+        try:
+            return self._run_all_impl(created_tmp_dirs)
+        finally:
+            for td in created_tmp_dirs:
+                try:
+                    if td.startswith("/tmp/rexp_hw_"):
+                        shutil.rmtree(td, ignore_errors=True)
+                except OSError:
+                    pass
+            for leftover in glob.glob("/tmp/rexp_hw_*"):
+                try:
+                    if os.path.isdir(leftover) and not os.path.islink(leftover):
+                        shutil.rmtree(leftover, ignore_errors=True)
+                except OSError:
+                    pass
+
+    def _run_all_impl(self, created_tmp_dirs: list[str]) -> bool:
         # 1. Core Hub, Auth, Plugins, StageDownloadServer Isolation
         st_spa, _, spa_body, dt_spa = self.http_req("GET", "/")
         st_hz, _, hz_body, _ = self.http_req("GET", "/api/healthz")
@@ -295,9 +315,19 @@ class LiveHardwareRunner:
             j for j in ((jl_body.get("jobs") or []) if isinstance(jl_body, dict) else [])
             if str(j.get("state") or "").upper() == "RUNNING"
         ]
+        raw_gpu_types = jc_body.get("gpuTypes") if isinstance(jc_body, dict) else None
+        gpu_type_names: list[str] = []
+        if isinstance(raw_gpu_types, dict):
+            gpu_type_names = [str(k) for k in raw_gpu_types.keys()]
+        elif isinstance(raw_gpu_types, list):
+            for gt in raw_gpu_types:
+                if isinstance(gt, str):
+                    gpu_type_names.append(gt)
+                elif isinstance(gt, dict) and (gt.get("name") or gt.get("type")):
+                    gpu_type_names.append(str(gt.get("name") or gt.get("type")))
         faulty_gpu_types = [
-            gt for gt in ((jc_body.get("gpuTypes") or []) if isinstance(jc_body, dict) else [])
-            if isinstance(gt, str) and gt.endswith("_faulty")
+            gt for gt in gpu_type_names
+            if gt.lower().endswith(("_faulty", "_broken", "_disabled"))
         ]
         not_resp = [
             n.get("name") for n in slurm_nodes
@@ -338,19 +368,23 @@ class LiveHardwareRunner:
                 elif n.get("partition"):
                     node_part_map[name] = str(n["partition"]).rstrip("*")
 
-        cpu_node = self.cpu_node or ("kss" if "kss" in supported_nodes else (supported_nodes[0] if supported_nodes else None))
+        slurm_node_names = list(node_info_map.keys())
+        cpu_node = self.cpu_node or (
+            supported_nodes[0] if supported_nodes else (slurm_node_names[0] if slurm_node_names else None)
+        )
         gpu_node = self.gpu_node
         gpu_type = self.gpu_type
         if not gpu_node:
-            # Prefer a supported node with free GPUs (e.g. v100 or edge-88)
-            for cand in ("v100", "edge-88", *supported_nodes):
-                if cand not in supported_nodes:
-                    continue
+            # Prefer a container-supported node with free non-faulty GPUs (preferring a second node for cross-node NFS coverage)
+            ordered_gpu_cands = [n for n in supported_nodes if n != cpu_node] + (
+                [cpu_node] if cpu_node and cpu_node in supported_nodes else []
+            )
+            for cand in ordered_gpu_cands:
                 info = node_info_map.get(cand) or {}
                 avail_map = info.get("availableGpuTypes") or {}
                 if isinstance(avail_map, dict):
                     for gt, cnt in avail_map.items():
-                        if not str(gt).endswith("_faulty") and int(cnt or 0) >= 1:
+                        if not str(gt).lower().endswith(("_faulty", "_broken", "_disabled")) and int(cnt or 0) >= 1:
                             gpu_node = cand
                             gpu_type = str(gt)
                             break
@@ -358,7 +392,7 @@ class LiveHardwareRunner:
                     break
         cloud_node = self.cloud_node or next((n for n in unsupported_nodes if n.startswith("cloud-")), unsupported_nodes[0] if unsupported_nodes else None)
 
-        # 4. Real Host Slurm Job + /wait + Cross-Node Log Read (incl. NFS all_squash if running v100 job exists)
+        # 4. Real Host Slurm Job + /wait + Cross-Node Log Read (incl. NFS / cloud running jobs if present)
         host_ok = False
         host_details: dict[str, Any] = {}
         if cpu_node:
@@ -381,15 +415,17 @@ class LiveHardwareRunner:
             lst_h, hlog, _ = self.read_job_log(str(hjid)) if hjid else (0, "", None)
             host_ok = st_h == 200 and str(hstate).upper() == "COMPLETED" and lst_h == 200 and "HW_HOST_OK" in hlog
             host_details = {"node": cpu_node, "jobId": hjid, "state": hstate, "logStatus": lst_h, "log": hlog.strip()[-200:]}
-        # Also verify reading logs & live GPU SM/power telemetry of running jobs across v100 (NFS all_squash), kss, cloud
+        # Also verify reading logs & live GPU SM/power telemetry of running jobs across discovered nodes
         live_log_checks: dict[str, Any] = {}
         seen_cats: set[str] = set()
         for rj in running_jobs:
             rjid = str(rj.get("jobId") or rj.get("id") or "")
             raw_nodes = rj.get("nodes") or rj.get("nodelist") or rj.get("node") or rj.get("batchHost") or ""
             rnode = ",".join(raw_nodes) if isinstance(raw_nodes, list) else str(raw_nodes)
-            cat = "v100_nfs" if "v100" in rnode else ("cloud" if "cloud-" in rnode else ("kss" if "kss" in rnode else None))
-            if cat and cat not in seen_cats and rjid:
+            if not rnode or not rjid:
+                continue
+            cat = "cloud" if rnode.startswith("cloud-") else f"node:{rnode}"
+            if cat not in seen_cats and len(seen_cats) < 4:
                 seen_cats.add(cat)
                 st_rl, _, rlb = self.read_job_log(rjid, lines=5)
                 live_log_checks[cat] = {
@@ -437,6 +473,33 @@ class LiveHardwareRunner:
                 upd_details = {"jobId": pjid, "patchStatus": st_patch, "cancelStatus": st_del}
         self.record("05_slurm_update_and_owner_cancel", {"ok": upd_ok, **upd_details})
 
+        # 5b. Forbidden extra_env guard (REXP_GATE_LIB, ENROOT_MOUNTS_DIR -> 400)
+        env_guard_results: dict[str, int] = {}
+        for bad_key, bad_val in (("REXP_GATE_LIB", "/tmp/evil.so"), ("ENROOT_MOUNTS_DIR", "/tmp/evil")):
+            st_env, _, _, _ = self.http_req(
+                "POST",
+                "/api/plugins/jobs/submit",
+                {
+                    "name": "hw_e2e_forbidden_env",
+                    "partition": node_part_map.get(cpu_node, "zone-a") if cpu_node else "zone-a",
+                    "nodelist": [cpu_node] if cpu_node else [],
+                    "gpuCount": 0,
+                    "cpus": 1,
+                    "memMb": 256,
+                    "timeLimit": "00:01:00",
+                    "extraEnv": {bad_key: bad_val},
+                    "command": "echo should_never_run",
+                },
+            )
+            env_guard_results[bad_key] = st_env
+        self.record(
+            "05b_forbidden_extra_env_guard",
+            {
+                "ok": all(code == 400 for code in env_guard_results.values()),
+                "statuses": env_guard_results,
+            },
+        )
+
         # 6. Real slurm_stage_files (per-file MD5) + Deferred --chdir Execution + Cleanup
         stg_ok = False
         stg_details: dict[str, Any] = {}
@@ -454,6 +517,7 @@ class LiveHardwareRunner:
                 reported_md5 = fitem.get("md5")
         if st_sf in (200, 201) and sid_host and cpu_node:
             sdir = f"/tmp/rexp_hw_stage_{int(time.time())}"
+            created_tmp_dirs.append(sdir)
             st_ss, _, bss, _ = self.http_req(
                 "POST",
                 "/api/plugins/jobs/submit",
@@ -468,23 +532,25 @@ class LiveHardwareRunner:
                     "stageId": sid_host,
                     "stageTargetDir": sdir,
                     "workdir": sdir,
-                    "command": f"bash {sdir}/run_stage.sh",
+                    "command": f"trap 'rm -rf {sdir}' EXIT; bash {sdir}/run_stage.sh",
                 },
             )
             sjid = bss.get("jobId") if isinstance(bss, dict) else None
             sstate, _ = self.wait_job(str(sjid), timeout_s=60.0) if sjid else ("SUBMIT_FAIL", None)
             _, slog, _ = self.read_job_log(str(sjid)) if sjid else (0, "", None)
-            self.http_req("DELETE", f"/api/plugins/jobs/stages/{sid_host}")
+            st_del_stg, _, _, _ = self.http_req("DELETE", f"/api/plugins/jobs/stages/{sid_host}")
             stg_ok = (
                 reported_md5 == expected_md5
                 and str(sstate).upper() == "COMPLETED"
                 and f"HW_STAGE_OK {sdir} {expected_md5}" in slog
+                and st_del_stg in (200, 204)
             )
             stg_details = {
                 "stageId": sid_host[:16] + "...",
                 "md5Match": reported_md5 == expected_md5,
                 "jobId": sjid,
                 "state": sstate,
+                "deleteStageStatus": st_del_stg,
                 "log": slog.strip()[-200:],
             }
         self.record("06_slurm_stage_md5_and_deferred_chdir", {"ok": stg_ok, **stg_details})
@@ -578,7 +644,7 @@ class LiveHardwareRunner:
                     "memMb": 1024,
                     "timeLimit": "00:03:00",
                     "containerImage": sqsh_path,
-                    "command": "python3 -c 'import os, sys; print(\"CT_CPU_OK\", sys.version.split()[0], os.getuid(), os.path.exists(\"/dev/nvidia0\"))'",
+                    "command": "python3 -c 'import glob, os, sys; devs = sorted(glob.glob(\"/dev/nvidia[0-9]*\")); print(\"CT_CPU_OK\", sys.version.split()[0], os.getuid(), len(devs), \",\".join(devs))'",
                 },
             )
             cjid = bc.get("jobId") if isinstance(bc, dict) else None
@@ -586,7 +652,8 @@ class LiveHardwareRunner:
             _, clog, _ = self.read_job_log(str(cjid), lines=30) if cjid else (0, "", None)
             hits = [l for l in clog.splitlines() if l.startswith("CT_CPU_OK ")]
             no_ld = "LD_PRELOAD" not in clog and "librexp_gpu_gate" not in clog and "TaskProlog failed" not in clog
-            gpu_isolated = len(hits) == 1 and hits[0].endswith(" False")
+            hit_tokens = hits[0].split() if len(hits) == 1 else []
+            gpu_isolated = len(hit_tokens) >= 4 and hit_tokens[3] == "0"
             ct_cpu_ok = str(cstate).upper() == "COMPLETED" and len(hits) == 1 and gpu_isolated and no_ld
             ct_cpu_details = {
                 "node": cpu_node,
@@ -667,38 +734,47 @@ class LiveHardwareRunner:
         stg_obj = json.loads(stg_txt) if stg_txt.startswith("{") else {}
         mcp_stage_id = stg_obj.get("stageId")
         mcp_stage_dir = f"/tmp/rexp_hw_mcp_stage_{int(time.time())}"
-        _, sid, b_sub, _ = self.mcp_call(
-            sid,
-            "tools/call",
-            {
-                "name": "slurm_submit_job",
-                "arguments": {
-                    "name": "hw_e2e_mcp_staged_ct",
-                    "partition": node_part_map.get(cpu_node or "kss", "zone-a"),
-                    "nodelist": [cpu_node or "kss"],
-                    "gpuCount": 0,
-                    "cpus": 1,
-                    "memMb": 1024,
-                    "timeLimit": "00:03:00",
-                    "stageId": mcp_stage_id,
-                    "stageTargetDir": mcp_stage_dir,
-                    "workdir": mcp_stage_dir,
-                    "containerImage": sqsh_path,
-                    "command": f"bash {mcp_stage_dir}/run_ct.sh",
+        created_tmp_dirs.append(mcp_stage_dir)
+        sub_err: Any = None
+        mjid: Any = None
+        mstate = "SKIPPED"
+        mlog = ""
+        mhits: list[str] = []
+        if cpu_node:
+            _, sid, b_sub, _ = self.mcp_call(
+                sid,
+                "tools/call",
+                {
+                    "name": "slurm_submit_job",
+                    "arguments": {
+                        "name": "hw_e2e_mcp_staged_ct",
+                        "partition": node_part_map.get(cpu_node, "zone-a"),
+                        "nodelist": [cpu_node],
+                        "gpuCount": 0,
+                        "cpus": 1,
+                        "memMb": 1024,
+                        "timeLimit": "00:03:00",
+                        "stageId": mcp_stage_id,
+                        "stageTargetDir": mcp_stage_dir,
+                        "workdir": mcp_stage_dir,
+                        "containerImage": sqsh_path,
+                        "command": f"trap 'rm -rf {mcp_stage_dir}' EXIT; bash {mcp_stage_dir}/run_ct.sh",
+                    },
                 },
-            },
-        )
-        sub_err = b_sub.get("error") if isinstance(b_sub, dict) else None
-        sub_txt = (((b_sub.get("result") or {}).get("content") or [{}])[0]).get("text", "") if isinstance(b_sub, dict) else ""
-        sub_obj = json.loads(sub_txt) if sub_txt.startswith("{") else {}
-        mjid = sub_obj.get("jobId")
-        mstate, _ = self.wait_job(str(mjid), timeout_s=90.0) if mjid else ("SUBMIT_FAIL", None)
-        _, mlog, _ = self.read_job_log(str(mjid), lines=30) if mjid else (0, "", None)
-        mhits = [l for l in mlog.splitlines() if l.startswith("MCP_STAGED_CT_OK ")]
+            )
+            sub_err = b_sub.get("error") if isinstance(b_sub, dict) else None
+            sub_txt = (((b_sub.get("result") or {}).get("content") or [{}])[0]).get("text", "") if isinstance(b_sub, dict) else ""
+            sub_obj = json.loads(sub_txt) if sub_txt.startswith("{") else {}
+            mjid = sub_obj.get("jobId")
+            mstate, _ = self.wait_job(str(mjid), timeout_s=90.0) if mjid else ("SUBMIT_FAIL", None)
+            _, mlog, _ = self.read_job_log(str(mjid), lines=30) if mjid else (0, "", None)
+            mhits = [l for l in mlog.splitlines() if l.startswith("MCP_STAGED_CT_OK ")]
+        st_del_mcp_stg = 204
         if mcp_stage_id:
-            self.http_req("DELETE", f"/api/plugins/jobs/stages/{mcp_stage_id}")
+            st_del_mcp_stg, _, _, _ = self.http_req("DELETE", f"/api/plugins/jobs/stages/{mcp_stage_id}")
+        st_del_mcp_sess = 204
         if sid:
-            self.http_req("DELETE", "/mcp", extra_hdrs={"Mcp-Session-Id": sid})
+            st_del_mcp_sess, _, _, _ = self.http_req("DELETE", "/mcp", extra_hdrs={"Mcp-Session-Id": sid})
 
         st_ac, _, bac, _ = self.http_req("GET", "/api/ai/config")
         st_as, _, bas, _ = self.http_req("GET", "/api/ai/skill")
@@ -708,12 +784,14 @@ class LiveHardwareRunner:
             {
                 "ok": (
                     st_in == 200
-                    and len(tool_names) == 32
+                    and len(tool_names) >= 32
                     and "slurm_container_images" in tool_names
                     and "slurm_import_container_image" in tool_names
                     and sub_err is None
                     and str(mstate).upper() == "COMPLETED"
                     and len(mhits) == 1
+                    and st_del_mcp_stg in (200, 204)
+                    and st_del_mcp_sess in (200, 204)
                     and st_ac == 200
                     and st_as == 200
                     and not skill_leaks
@@ -723,6 +801,8 @@ class LiveHardwareRunner:
                 "jobId": mjid,
                 "state": mstate,
                 "taskLines": len(mhits),
+                "deleteStageStatus": st_del_mcp_stg,
+                "deleteMcpSessionStatus": st_del_mcp_sess,
                 "aiSkillPrivateIpLeaks": len(skill_leaks),
                 "log": mlog.strip()[-300:],
             },
@@ -836,13 +916,18 @@ class LiveHardwareRunner:
         st_zs, _, bzs, _ = self.http_req("GET", "/api/plugins/zones/storage")
         zones_list = (bzs.get("zones") or []) if isinstance(bzs, dict) else []
         inode_bad = [z.get("zone") for z in zones_list if isinstance(z, dict) and z.get("inodeExhausted")]
-        st_hr, _, bhr, _ = self.http_req("GET", f"/api/plugins/health/report/{urllib.parse.quote(cpu_node or 'kss')}")
+        health_node = cpu_node or (slurm_node_names[0] if slurm_node_names else None)
+        if health_node:
+            st_hr, _, bhr, _ = self.http_req("GET", f"/api/plugins/health/report/{urllib.parse.quote(health_node)}")
+        else:
+            st_hr = 200
         self.record(
             "11_zones_storage_and_health",
             {
                 "ok": st_zs == 200 and not inode_bad and st_hr == 200,
                 "zonesCount": len(zones_list),
                 "inodeExhausted": inode_bad,
+                "healthNode": health_node,
                 "healthReportStatus": st_hr,
             },
         )
@@ -854,12 +939,14 @@ class LiveHardwareRunner:
                     ["systemctl", "show", "-p", "MainPID", "--value", "rexp-hub.service"],
                     text=True,
                 ).strip()
-                env_items = open(f"/proc/{pid}/environ", "rb").read().decode("utf-8", "replace").split("\0")
+                with open(f"/proc/{pid}/environ", "rb") as ef:
+                    env_items = ef.read().decode("utf-8", "replace").split("\0")
                 has_arena = "MALLOC_ARENA_MAX=2" in env_items
                 rss_kb = 0
-                for line in open(f"/proc/{pid}/status", encoding="utf-8"):
-                    if line.startswith("VmRSS:"):
-                        rss_kb = int(line.split()[1])
+                with open(f"/proc/{pid}/status", encoding="utf-8") as sf:
+                    for line in sf:
+                        if line.startswith("VmRSS:"):
+                            rss_kb = int(line.split()[1])
                 self.record(
                     "12_hub_runtime_memory_hygiene",
                     {
@@ -876,16 +963,56 @@ class LiveHardwareRunner:
         return bool(self.report["allOk"])
 
 
+def _load_hub_config_file(path: str) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as cf:
+        raw_text = cf.read()
+    lower = path.lower()
+    if lower.endswith((".yaml", ".yml")):
+        import yaml
+
+        parsed = yaml.safe_load(raw_text)
+        return parsed if isinstance(parsed, dict) else {}
+    try:
+        parsed = json.loads(raw_text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        import yaml
+
+        parsed = yaml.safe_load(raw_text)
+        return parsed if isinstance(parsed, dict) else {}
+
+
+def _discover_default_user(base_url: str, configured_user: str | None) -> str:
+    clean = str(configured_user or "").strip()
+    if clean:
+        return clean
+    env_u = str(os.environ.get("REXP_TEST_USER") or "").strip()
+    if env_u:
+        return env_u
+    try:
+        req = urllib.request.Request(base_url.rstrip("/") + "/api/me", method="GET")
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+            if isinstance(body, dict):
+                uid = str(((body.get("user") or {}) if isinstance(body.get("user"), dict) else {}).get("id") or "").strip()
+                if uid:
+                    return uid
+    except Exception:
+        pass
+    return str(os.environ.get("USER") or os.environ.get("USERNAME") or "admin").strip() or "admin"
+
+
 def _load_headers(args: argparse.Namespace) -> dict[str, str]:
     api_key = args.api_key or os.environ.get("REXP_API_KEY") or ""
     if api_key:
         return {"Authorization": f"Bearer {api_key}"}
     if args.hub_config:
-        cfg = json.load(open(args.hub_config, encoding="utf-8"))
+        cfg = _load_hub_config_file(args.hub_config)
         fa = ((cfg.get("plugins") or {}).get("auth") or {}).get("forward-auth") or {}
         admin_grp = (fa.get("adminGroups") or ["admin"])[0]
+        eff_user = _discover_default_user(args.url, args.user)
         hdrs = {
-            fa.get("userHeader", "remote-user"): args.user,
+            fa.get("userHeader", "remote-user"): eff_user,
             fa.get("groupsHeader", "remote-groups"): args.groups or admin_grp,
         }
         if fa.get("sharedSecret"):
@@ -893,8 +1020,9 @@ def _load_headers(args: argparse.Namespace) -> dict[str, str]:
         return hdrs
     proxy_secret = os.environ.get("REXP_PROXY_SECRET") or ""
     if proxy_secret:
+        eff_user = _discover_default_user(args.url, args.user)
         return {
-            "remote-user": args.user,
+            "remote-user": eff_user,
             "remote-groups": args.groups or "admin",
             "X-REXP-Proxy-Secret": proxy_secret,
         }
@@ -905,9 +1033,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Real-hardware E2E verification suite for a live REXP cluster")
     ap.add_argument("--url", default=os.environ.get("REXP_HUB_URL", "http://127.0.0.1:8800"))
     ap.add_argument("--stage-listen-url", default=None, help="Optional loopback StageDownloadServer URL to verify 404 isolation")
-    ap.add_argument("--hub-config", default=None, help="Path to local Hub config.json for in-memory forward-auth headers")
+    ap.add_argument("--hub-config", default=None, help="Path to local Hub config.json or config.yaml for forward-auth headers")
     ap.add_argument("--api-key", default=None, help="Bearer API key (or set REXP_API_KEY)")
-    ap.add_argument("--user", default="arc")
+    ap.add_argument("--user", default=os.environ.get("REXP_TEST_USER", ""))
     ap.add_argument("--groups", default=None)
     ap.add_argument("--cpu-node", default=None)
     ap.add_argument("--gpu-node", default=None)

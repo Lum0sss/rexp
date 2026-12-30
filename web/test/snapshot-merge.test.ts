@@ -123,8 +123,10 @@ test("noGpu nodes and nodes that never had readings are left alone", () => {
   const prev = snap(T0, [node("a", [gpu(0)]), node("b", [])]);
   const next = snap(T0 + 1500, [node("a", [], { noGpu: true }), node("b", [])]);
   const out = mergeSnapshot(prev, next);
-  assert.equal(out, next);
+  assert.equal(out.nodes[0], next.nodes[0]);
   assert.deepEqual(out.nodes[0].gpus, []);
+  assert.equal(out.nodes[1], prev.nodes[1], "unchanged node b reuses its previous reference");
+  assert.deepEqual(out.nodes[1].gpus, []);
 });
 
 test("fresh non-empty readings always replace the previous ones", () => {
@@ -132,7 +134,7 @@ test("fresh non-empty readings always replace the previous ones", () => {
   const fresh = [gpu(0, { util: 80 })];
   const next = snap(T0 + 1500, [node("a", fresh)]);
   const out = mergeSnapshot(prev, next);
-  assert.equal(out, next);
+  assert.equal(out.nodes[0], next.nodes[0]);
   assert.equal(out.nodes[0].gpus, fresh);
 });
 
@@ -290,4 +292,52 @@ test("onlineNodes never exceeds totalNodes, and older summaries without it stay 
   delete base.onlineNodes;
   const older = snap(T0 + 1500, [node("a", [], reconnecting)], { summary: base });
   assert.equal("onlineNodes" in mergeSnapshot(prev, older).summary, false);
+});
+
+test("structural node reuse: unchanged nodes keep exact previous references across SSE frames", () => {
+  const nA = node("a", [gpu(0, { util: 12 })], { cpu: { cores: 16, usedCores: 2, memUsedBytes: 1000, memTotalBytes: 8000, load1: "1.0", isContainer: false } });
+  const nB = node("b", [gpu(0, { util: 80 })]);
+  const prev = snap(T0, [nA, nB]);
+  // Fresh JSON-parsed clone with only node b changed; node a is structurally identical.
+  const next = snap(T0 + 1500, [
+    JSON.parse(JSON.stringify(nA)),
+    node("b", [gpu(0, { util: 92 })], { updatedAt: T0 + 1500, gpuUpdatedAt: T0 + 1500 }),
+  ]);
+  const out = mergeSnapshot(prev, next);
+  assert.equal(out.nodes[0], prev.nodes[0], "unchanged node keeps exact prev reference for React.memo");
+  assert.notEqual(out.nodes[1], prev.nodes[1], "changed node receives the new object");
+  assert.equal(out.nodes[1].gpus[0].util, 92);
+});
+
+test("structural reuse: all-unchanged cluster reuses prev.nodes array and prev.summary", () => {
+  const prev = snap(T0, [node("a", [gpu(0)]), node("b", [gpu(0, { util: 40 })])], {
+    summary: summary({ totalNodes: 2, onlineNodes: 2, totalGpus: 2, activeGpus: 1 }),
+  });
+  const clone = JSON.parse(JSON.stringify(prev));
+  clone.ts = T0 + 1500;
+  const out = mergeSnapshot(prev, clone);
+  assert.equal(out.ts, T0 + 1500);
+  assert.equal(out.nodes, prev.nodes, "nodes array reference is reused when every node is unchanged");
+  assert.equal(out.summary, prev.summary, "summary reference is reused when structurally identical");
+});
+
+test("structural reuse: heartbeat-only timestamp advance keeps fresh stamps while reusing gpus/cpu/health subtrees", () => {
+  const cpu = { cores: 24, usedCores: 2.4, memUsedBytes: 16 * 1024 ** 3, memTotalBytes: 64 * 1024 ** 3, load1: "-", isContainer: false };
+  const health = { status: "healthy", checkedAt: T0 - 10_000, checks: [] };
+  const prev = snap(T0, [node("win", [gpu(0, { util: 1 })], { cpu, health })]);
+  const next = snap(T0 + 2000, [
+    node("win", [gpu(0, { util: 1 })], {
+      cpu: { ...cpu },
+      health: { ...health, checks: [] },
+      updatedAt: T0 + 2000,
+      gpuUpdatedAt: T0 + 2000,
+      channels: { gpu: { state: "connected", error: "", at: T0 + 2000 } },
+    }),
+  ]);
+  const out = mergeSnapshot(prev, next);
+  assert.equal(out.nodes[0].updatedAt, T0 + 2000, "fresh updatedAt is preserved so staleness never false-triggers");
+  assert.equal(out.nodes[0].gpuUpdatedAt, T0 + 2000, "fresh gpuUpdatedAt is preserved");
+  assert.equal(out.nodes[0].gpus, prev.nodes[0].gpus, "unchanged gpus array reference is reused");
+  assert.equal(out.nodes[0].cpu, prev.nodes[0].cpu, "unchanged cpu object reference is reused");
+  assert.equal(out.nodes[0].health, prev.nodes[0].health, "unchanged health object reference is reused");
 });

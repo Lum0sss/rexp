@@ -284,8 +284,19 @@ _FORBIDDEN_ENV_KEYS: frozenset[str] = frozenset({
     "SHELLOPTS",
     "BASHOPTS",
     "PS4",
+    "CUDA_VISIBLE_DEVICES",
 })
-_FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = ("SLURM_", "SBATCH_", "SRUN_")
+_FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = (
+    "SLURM_",
+    "SBATCH_",
+    "SRUN_",
+    "ENROOT_",
+    "PYXIS_",
+    "REXP_STAGE_",
+    "REXP_PREEMPT_",
+    "REXP_GATE_",
+    "NVIDIA_",
+)
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_. -]{0,63}$")
 _SECRET_KEY_TOKENS: frozenset[str] = frozenset({
     "password",
@@ -312,15 +323,27 @@ _KEY_WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+")
 VALID_JOB_KINDS = ("command", "interactive", "experiment")
 
 
-def format_rexp_comment(job_kind: str, project: str | None = None) -> str:
-    """Encode canonical Slurm `--comment` metadata (`rexp:<kind>` or `rexp:<kind>:proj=<project>`)."""
+def format_rexp_comment(job_kind: str, project: str | None = None, *, container: bool = False) -> str:
+    """Encode canonical Slurm `--comment` metadata (`rexp:<kind>[:proj=<project>][:container=1]`)."""
     clean_kind = str(job_kind or "command").strip()
     if clean_kind not in VALID_JOB_KINDS:
         raise ValueError(f"job_kind must be one of {VALID_JOB_KINDS}, got {job_kind!r}")
+    parts = [f"rexp:{clean_kind}"]
     if project is not None and str(project).strip() != "":
         clean_proj = validate_slurm_ident(project, label="project")
-        return f"rexp:{clean_kind}:proj={clean_proj}"
-    return f"rexp:{clean_kind}"
+        parts.append(f"proj={clean_proj}")
+    if container:
+        parts.append("container=1")
+    return ":".join(parts)
+
+
+def is_container_rexp_comment(comment: str | None) -> bool:
+    """Return True if a canonical REXP Slurm `--comment` carries the `:container=1` marker."""
+    text = str(comment or "").strip()
+    if not text.startswith("rexp:"):
+        return False
+    parts = text[len("rexp:"):].split(":")
+    return any(part.strip() == "container=1" for part in parts[1:])
 
 
 def parse_rexp_comment(comment: str | None) -> tuple[str | None, str | None]:
@@ -685,6 +708,65 @@ def _is_strict_uid_log_root(root_path: str) -> bool:
     return any(norm.startswith(pfx) for pfx in _STRICT_UID_LOG_ROOT_PREFIXES)
 
 
+def normalize_squashed_log_roots(raw: Any) -> list[dict[str, Any]]:
+    """Validate and normalize explicit opt-in `squashedLogRoots` (`[{"path": ..., "anonUid": ...}]`)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        raw_path = str(item.get("path") or "").strip().replace("\\", "/")
+        if not raw_path.startswith("/") or "\x00" in raw_path:
+            continue
+        raw_parts = [p for p in raw_path.split("/") if p]
+        if not raw_parts or any(p in (".", "..") for p in raw_parts):
+            continue
+        norm_path = "/" + "/".join(raw_parts)
+        if norm_path == "/" or _is_strict_uid_log_root(norm_path):
+            continue
+        raw_uid = item.get("anonUid") if "anonUid" in item else item.get("anon_uid")
+        if raw_uid is None or isinstance(raw_uid, bool):
+            continue
+        try:
+            anon_uid = int(raw_uid)
+        except (TypeError, ValueError):
+            continue
+        if anon_uid <= 0:
+            continue
+        key = (norm_path, anon_uid)
+        if key not in seen:
+            seen.add(key)
+            out.append({"path": norm_path, "anonUid": anon_uid})
+    return out
+
+
+def _matches_squashed_log_root(
+    root_norm: str,
+    real_root: str | None,
+    file_uid: int,
+    squashed_roots: Sequence[Mapping[str, Any]],
+) -> bool:
+    def _clean(rp: str) -> str:
+        parts = [p for p in str(rp or "").replace("\\", "/").split("/") if p]
+        return "/" + "/".join(parts)
+
+    def _inside(candidate: str, base: str) -> bool:
+        return candidate == base or candidate.startswith(base + "/")
+
+    rn = _clean(root_norm)
+    rr = _clean(real_root) if real_root else None
+    for entry in normalize_squashed_log_roots(squashed_roots):
+        ep = str(entry["path"])
+        euid = int(entry["anonUid"])
+        if int(file_uid) != euid:
+            continue
+        if _inside(rn, ep) and (rr is None or _inside(rr, ep)):
+            return True
+    return False
+
+
 def _is_network_fs_squashed_owner_allowed(
     *,
     file_st: os.stat_result,
@@ -696,6 +778,7 @@ def _is_network_fs_squashed_owner_allowed(
     reader_euid: int | None = None,
     expected_uid: int | None = None,
     dropped_to_expected: bool = False,
+    squashed_log_roots: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
     """Allow non-matching non-root st_uid ONLY on verified network FS (e.g. NFSv4 all_squash) in safe dirs.
 
@@ -743,6 +826,9 @@ def _is_network_fs_squashed_owner_allowed(
         return False
     if (file_st.st_mode & 0o004) == 0:
         return False
+    if squashed_log_roots is not None:
+        if not _matches_squashed_log_root(root_norm, real_root, int(file_st.st_uid), squashed_log_roots):
+            return False
 
     dirs_to_check = list(traversed_dir_stats) if traversed_dir_stats else [dir_st]
     if dir_st not in dirs_to_check:
@@ -770,7 +856,27 @@ max_bytes = max(1, int(sys.argv[3]))
 raw_uid = sys.argv[4].strip()
 raw_users = [u.strip() for u in sys.argv[5].split(",") if u.strip()]
 require_drop = sys.argv[6] == "1"
-roots = sys.argv[7:]
+squashed_entries = None
+if len(sys.argv) > 7 and sys.argv[7].startswith("--squashed="):
+    squashed_entries = []
+    raw_sq = sys.argv[7][len("--squashed="):]
+    for tok in raw_sq.split(";"):
+        tok = tok.strip()
+        if not tok or "=" not in tok:
+            continue
+        sp, su = tok.rsplit("=", 1)
+        sp_parts = [p for p in sp.replace("\\\\", "/").split("/") if p]
+        if not sp_parts or any(p in (".", "..") for p in sp_parts):
+            continue
+        try:
+            su_int = int(su)
+        except ValueError:
+            continue
+        if su_int > 0:
+            squashed_entries.append(("/" + "/".join(sp_parts), su_int))
+    roots = sys.argv[8:]
+else:
+    roots = sys.argv[7:]
 
 NETWORK_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"})
 STRICT_UID_ROOT_EXACT = ("/tmp", "/var/tmp", "/scratch", "/root/autodl-tmp/rexp-users")
@@ -864,9 +970,20 @@ t_norm = "/" + "/".join(t_parts)
 FORBIDDEN_PREFIXES = ("/etc/", "/proc/", "/sys/", "/boot/", "/dev/", "/var/lib/")
 def is_forbidden_real(rp):
     rp_s = rp.rstrip("/") + "/"
-    if any(rp_s.startswith(pfx) for pfx in FORBIDDEN_PREFIXES):
+    rp_l = rp_s.lower()
+    if any(rp_l.startswith(pfx) for pfx in FORBIDDEN_PREFIXES):
         return True
-    return "/.ssh/" in rp_s
+    return "/.ssh/" in rp_l
+
+def matches_squashed_root(rn, rr, fuid):
+    if squashed_entries is None:
+        return True
+    for sp, su in squashed_entries:
+        if int(fuid) != int(su):
+            continue
+        if (rn == sp or rn.startswith(sp + "/")) and (rr == sp or rr.startswith(sp + "/")):
+            return True
+    return False
 
 matched = None
 for r in roots:
@@ -882,7 +999,7 @@ if matched is None:
     die("REXP_LOG_OUTSIDE_ROOTS", 44)
 
 root_norm, rel_parts = matched
-if any(p == ".ssh" for p in rel_parts):
+if any(p.lower() == ".ssh" for p in rel_parts):
     die("REXP_LOG_FORBIDDEN_TARGET", 44)
 if root_norm == "/root/autodl-tmp/rexp-users" or root_norm.startswith("/root/autodl-tmp/rexp-users/"):
     try:
@@ -966,6 +1083,7 @@ try:
                 int(euid_now) != 0
                 and int(st.st_uid) != int(euid_now)
                 and (st.st_mode & 0o004) != 0
+                and matches_squashed_root(root_norm, real_root, int(st.st_uid))
                 and bool(traversed_dir_stats)
                 and all(
                     (ds.st_mode & 0o001) != 0
@@ -1013,6 +1131,7 @@ def build_safe_remote_log_tail_cmd(
     owner_users: Sequence[str] | None = None,
     owner_uid: int | None = None,
     require_owner_drop: bool = False,
+    squashed_log_roots: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """Build a zero-TOCTOU, fd-based, privilege-dropping remote POSIX command to tail a Slurm log file.
 
@@ -1069,6 +1188,8 @@ def build_safe_remote_log_tail_cmd(
 
     n = max(1, min(2000, int(lines)))
     mb = max(1, int(max_bytes))
+    norm_squashed = normalize_squashed_log_roots(squashed_log_roots or ())
+    squashed_spec = ";".join(f"{e['path']}={int(e['anonUid'])}" for e in norm_squashed)
     args = [
         shlex.quote(target_path),
         shlex.quote(str(n)),
@@ -1076,11 +1197,12 @@ def build_safe_remote_log_tail_cmd(
         shlex.quote(clean_uid_str),
         shlex.quote(",".join(clean_users)),
         shlex.quote("1" if require_owner_drop else "0"),
+        shlex.quote(f"--squashed={squashed_spec}"),
         *(shlex.quote(r) for r in posix_roots),
     ]
     q_path = shlex.quote(target_path)
     q_drop_uid = shlex.quote(clean_uid_str)
-    # Prefer system /usr/bin/python3 first and always pass -I -S (isolated, no site.py/.pth).
+    # Only use absolute system Python paths and always pass -I -S (isolated, no site.py/.pth).
     # When running as root (uid=0) with a known numeric owner_uid>=1000 and /usr/bin/setpriv,
     # drop privileges BEFORE even starting Python!
     return (
@@ -1088,15 +1210,16 @@ def build_safe_remote_log_tail_cmd(
         f"B={_SAFE_REMOTE_LOG_TAIL_PY_Z64}; "
         f"DU={q_drop_uid}; "
         'PY=; '
-        'for cand in /usr/bin/python3 python3 /usr/local/bin/python3 /root/miniconda3/bin/python3 /opt/conda/bin/python3 python; do '
-        'cpath=$(command -v $cand 2>/dev/null || true); '
-        'if [ -n "$cpath" ] && "$cpath" -I -S -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
+        'for cpath in /usr/bin/python3 /usr/local/bin/python3 /bin/python3; do '
+        'if [ -x "$cpath" ] && "$cpath" -I -S -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
         'PY=$cpath; break; fi; '
         'done; '
         'if [ -z "$PY" ]; then echo REXP_LOG_SAFE_READER_UNAVAILABLE >&2; exit 44; fi; '
         'RUN_PRE=; '
         'if [ $(id -u 2>/dev/null || echo 1) = 0 ] && [ -n "$DU" ] && [ -x /usr/bin/setpriv ]; then '
-        'DG=$(getent passwd "$DU" 2>/dev/null | cut -d: -f4); [ -n "$DG" ] || DG=$DU; '
+        'DG=$(getent passwd "$DU" 2>/dev/null | head -n1 | cut -d: -f4); '
+        'case "$DG" in "") DG=$DU ;; *[!0-9]*) echo REXP_LOG_FORBIDDEN_OWNER >&2; exit 44 ;; esac; '
+        'if [ "$DG" -eq 0 ] 2>/dev/null; then echo REXP_LOG_FORBIDDEN_OWNER >&2; exit 44; fi; '
         'RUN_PRE="/usr/bin/setpriv --reuid=$DU --regid=$DG --clear-groups --"; '
         'fi; '
         f'exec $RUN_PRE "$PY" -I -S -c \'import base64,sys,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))\' "$B" "$p" {" ".join(args[1:])}'
@@ -1111,15 +1234,18 @@ def read_local_log_tail(
     expected_uids: Sequence[int] | set[int] | frozenset[int] | None = None,
     allowed_root: str | None = None,
     mountinfo_path: str = "/proc/self/mountinfo",
+    squashed_log_roots: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[str, int, bool]:
     """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + fstat(fd) + bounded seek.
 
     When `allowed_root` is provided on POSIX, walks component-by-component from `realpath(allowed_root)`
     via `dir_fd + O_NOFOLLOW` and records every traversed directory's `os.fstat(dir_fd)` so NFS
     `all_squash` verification enforces world-traversability and non-writability along the entire path.
-    When `expected_uids` is provided on POSIX, verifies `os.fstat(fd).st_uid` belongs to `expected_uids`
-    on the exact open file descriptor (fail-closed if empty or mismatched).
+    When `expected_uids` is provided, `allowed_root` is REQUIRED (fail-closed) and on POSIX
+    verifies `os.fstat(fd).st_uid` belongs to `expected_uids` on the exact open file descriptor.
     """
+    if expected_uids is not None and (allowed_root is None or not str(allowed_root).strip()):
+        raise PermissionError("allowed_root is required when expected_uids is enforced")
     p = Path(path_str)
     if p.is_symlink():
         raise PermissionError(f"Refused to follow symlink log path: {path_str}")
@@ -1151,7 +1277,7 @@ def read_local_log_tail(
                 if not root_norm.startswith("/") or root_norm == "/" or not target_norm.startswith(root_norm + "/"):
                     raise PermissionError(f"Log path outside allowed root ({allowed_root}): {path_str}")
                 rel_parts = [c for c in target_norm[len(root_norm) :].split("/") if c]
-                if not rel_parts or any(c in (".", "..") for c in rel_parts):
+                if not rel_parts or any(c in (".", "..") or c.lower() == ".ssh" for c in rel_parts):
                     raise PermissionError(f"Log path outside allowed root ({allowed_root}): {path_str}")
                 real_root = os.path.realpath(root_norm)
                 dir_flags = os.O_RDONLY | os.O_DIRECTORY
@@ -1240,6 +1366,7 @@ def read_local_log_tail(
                         reader_euid=cur_euid,
                         expected_uid=cur_euid if dropped_match else None,
                         dropped_to_expected=dropped_match,
+                        squashed_log_roots=list(squashed_log_roots or ()),
                     )
                 if not allow_net_squash:
                     raise PermissionError(
@@ -1342,9 +1469,14 @@ class SubmitJobSpec:
     user: str | None = None
     project: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
+    _internal_env: dict[str, str] = field(default_factory=dict, repr=False)
     stage_id: str | None = None
     stage_target_dir: str | None = None
     inline_files: list[dict[str, Any]] | None = None
+
+    def effective_env(self) -> dict[str, str]:
+        """Return merged user `extra_env` and Hub-internal `_internal_env` (internal takes precedence)."""
+        return {**self.extra_env, **self._internal_env}
 
     def validate(self) -> "SubmitJobSpec":
         if self.job_kind not in VALID_JOB_KINDS:
@@ -1424,6 +1556,19 @@ class SubmitJobSpec:
                 raise ValueError(f"Invalid environment value for {key!r} (control characters are forbidden)")
             clean_env[key] = val_str
         self.extra_env = clean_env
+
+        if not isinstance(self._internal_env, Mapping):
+            raise ValueError("_internal_env must be an object mapping variable names to strings")
+        clean_internal_env: dict[str, str] = {}
+        for k, v in (self._internal_env or {}).items():
+            key = str(k).strip()
+            if not _SAFE_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid internal environment variable name: {k!r}")
+            val_str = str(v)
+            if "\x00" in val_str or "\n" in val_str or "\r" in val_str:
+                raise ValueError(f"Invalid internal environment value for {key!r}")
+            clean_internal_env[key] = val_str
+        self._internal_env = clean_internal_env
 
         from rexp.hub.job_staging import (
             JobStageError,

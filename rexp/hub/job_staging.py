@@ -49,6 +49,9 @@ _STAGE_ONLY_DOWNLOAD_PATH_RE = re.compile(r"^/api/plugins/jobs/stages/([0-9a-f]{
 
 DEFAULT_STAGE_EXCLUDES: tuple[str, ...] = (
     ".git",
+    ".ssh",
+    ".env",
+    ".env.*",
     "__pycache__",
     ".venv",
     "venv",
@@ -553,6 +556,25 @@ def _compute_stream_read_limit(max_unpacked_bytes: int, max_files: int) -> int:
     return int(max_unpacked_bytes) + int(overhead_cap)
 
 
+class _FileSliceReader:
+    """Bounded read-only view over `[offset, offset + length)` of a seekable binary file."""
+
+    def __init__(self, fh: BinaryIO, offset: int, length: int) -> None:
+        self._fh = fh
+        self._rem = int(length)
+        self._fh.seek(int(offset))
+
+    def read(self, size: int = -1) -> bytes:
+        if self._rem <= 0:
+            return b""
+        to_read = self._rem if size is None or size < 0 else min(int(size), self._rem)
+        chunk = self._fh.read(to_read)
+        if not chunk:
+            return b""
+        self._rem -= len(chunk)
+        return chunk
+
+
 def _inspect_tar_stream(
     stream: BinaryIO,
     *,
@@ -568,6 +590,8 @@ def _inspect_tar_stream(
     max_entries_total = max(max_files * 2, max_files + 1024)
     stream_limit = _compute_stream_read_limit(max_unpacked_bytes, max_files)
 
+    spool_fh: BinaryIO | None = None
+    spooled_entries: list[tuple[str, int, int, int]] = []
     out_fh: BinaryIO | None = None
     hash_writer: _HashingWriter | None = None
     out_gz: gzip.GzipFile | None = None
@@ -575,10 +599,7 @@ def _inspect_tar_stream(
 
     try:
         if repack_out_path is not None:
-            out_fh = open(repack_out_path, "wb")
-            hash_writer = _HashingWriter(out_fh)
-            out_gz = gzip.GzipFile(filename="", mode="wb", fileobj=hash_writer, compresslevel=6, mtime=0)
-            out_tf = tarfile.open(fileobj=out_gz, mode="w", format=tarfile.PAX_FORMAT)
+            spool_fh = tempfile.TemporaryFile(mode="w+b", dir=str(repack_out_path.parent))
 
         with gzip.GzipFile(fileobj=stream, mode="rb") as gz_in:
             bounded = _BoundedStreamReader(
@@ -641,19 +662,16 @@ def _inspect_tar_stream(
                         remaining_budget=max_unpacked_bytes - total_unpacked,
                         max_unpacked_bytes=max_unpacked_bytes,
                     )
-                    if out_tf is not None:
+                    if spool_fh is not None:
                         # Strip special bits (setuid/setgid/sticky) and world-writable bit; ensure owner read
                         safe_mode = (int(member.mode) & 0o775) | 0o400
-                        clean_info = tarfile.TarInfo(name=rel)
-                        clean_info.size = int(member.size)
-                        clean_info.mode = safe_mode
-                        clean_info.mtime = 0
-                        clean_info.uid = 0
-                        clean_info.gid = 0
-                        clean_info.uname = ""
-                        clean_info.gname = ""
-                        clean_info.type = tarfile.REGTYPE
-                        out_tf.addfile(clean_info, fileobj=reader)
+                        start_off = spool_fh.tell()
+                        while True:
+                            chunk = reader.read(_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            spool_fh.write(chunk)
+                        spooled_entries.append((rel, safe_mode, start_off, reader.bytes_read))
                     else:
                         while True:
                             chunk = reader.read(_CHUNK_BYTES)
@@ -690,6 +708,27 @@ def _inspect_tar_stream(
                             code="INVALID_ARCHIVE",
                         )
 
+        if file_count == 0:
+            raise JobStageError("Archive contains no regular files", code="EMPTY_STAGE")
+
+        if repack_out_path is not None and spool_fh is not None:
+            spooled_entries.sort(key=lambda item: item[0])
+            out_fh = open(repack_out_path, "wb")
+            hash_writer = _HashingWriter(out_fh)
+            out_gz = gzip.GzipFile(filename="", mode="wb", fileobj=hash_writer, compresslevel=6, mtime=0)
+            out_tf = tarfile.open(fileobj=out_gz, mode="w", format=tarfile.PAX_FORMAT)
+            for rel, safe_mode, start_off, entry_size in spooled_entries:
+                clean_info = tarfile.TarInfo(name=rel)
+                clean_info.size = int(entry_size)
+                clean_info.mode = safe_mode
+                clean_info.mtime = 0
+                clean_info.uid = 0
+                clean_info.gid = 0
+                clean_info.uname = ""
+                clean_info.gname = ""
+                clean_info.type = tarfile.REGTYPE
+                out_tf.addfile(clean_info, fileobj=_FileSliceReader(spool_fh, start_off, entry_size))
+
         if out_tf is not None:
             out_tf.close()
             out_tf = None
@@ -709,7 +748,7 @@ def _inspect_tar_stream(
     except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, OSError) as exc:
         raise JobStageError(f"Invalid or corrupt .tar.gz archive: {exc}", code="INVALID_ARCHIVE") from exc
     finally:
-        for handle in (out_tf, out_gz, out_fh):
+        for handle in (out_tf, out_gz, out_fh, spool_fh):
             if handle is not None:
                 try:
                     handle.close()
@@ -923,7 +962,8 @@ def pack_local_path_to_tar_gz(
             if gitignore_rules and _is_gitignored(rel_posix, False, gitignore_rules):
                 continue
             if os.path.islink(full_f):
-                # Skip symlinks that escape the source root, point to dirs/specials, or are broken
+                # Skip symlinks that escape the source root, point to dirs/specials, are broken,
+                # or resolve into excluded/sensitive (.git/.ssh/.env) or .gitignore-matched targets.
                 real_target = os.path.realpath(full_f)
                 try:
                     within = os.path.commonpath([root_real, real_target]) == root_real
@@ -931,6 +971,24 @@ def pack_local_path_to_tar_gz(
                     within = False
                 if not within or not os.path.isfile(real_target):
                     continue
+                target_rel_posix = os.path.relpath(real_target, root_real).replace("\\", "/")
+                target_parts = [p for p in target_rel_posix.split("/") if p]
+                if not target_parts or any(
+                    _is_excluded_name(part, excludes)
+                    or part.lower() in (".git", ".ssh", ".env")
+                    or part.lower().startswith(".env.")
+                    for part in target_parts
+                ):
+                    continue
+                if gitignore_rules:
+                    target_ignored = False
+                    for idx in range(len(target_parts) - 1):
+                        anc_posix = "/".join(target_parts[: idx + 1])
+                        if _is_gitignored(anc_posix, True, gitignore_rules):
+                            target_ignored = True
+                            break
+                    if target_ignored or _is_gitignored(target_rel_posix, False, gitignore_rules):
+                        continue
                 target_path = real_target
             else:
                 if not os.path.isfile(full_f):
@@ -1996,32 +2054,50 @@ class StageDownloadServer(ThreadingHTTPServer):
                     return
 
                 blob_path = store.get_stage_blob_path(stage_id)
-                if blob_path is None or not blob_path.is_file():
+                if blob_path is None:
                     self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
                     return
 
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                blob_fd = -1
+                headers_sent = False
                 try:
-                    blob_size = int(blob_path.stat().st_size)
-                except OSError:
-                    self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
-                    return
+                    blob_fd = os.open(str(blob_path), open_flags)
+                    blob_st = os.fstat(blob_fd)
+                    if not stat.S_ISREG(blob_st.st_mode):
+                        self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
+                        return
+                    blob_size = int(blob_st.st_size)
 
-                self.send_response(200)
-                self.send_header("Content-Type", "application/gzip")
-                self.send_header("Content-Length", str(blob_size))
-                self.send_header("X-REXP-Stage-Sha256", stage_id)
-                self.send_header("Cache-Control", "private, no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if self.command != "HEAD":
-                    with open(blob_path, "rb") as bf:
-                        while True:
-                            chunk = bf.read(_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                self.wfile.flush()
+                    headers_sent = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/gzip")
+                    self.send_header("Content-Length", str(blob_size))
+                    self.send_header("X-REXP-Stage-Sha256", stage_id)
+                    self.send_header("Cache-Control", "private, no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        with os.fdopen(blob_fd, "rb") as bf:
+                            blob_fd = -1
+                            while True:
+                                chunk = bf.read(_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    self.wfile.flush()
+                except OSError:
+                    if not headers_sent:
+                        self._send_json_err(404, "STAGE_NOT_FOUND", f"Stage not found: {stage_id}")
+                        return
+                    raise
+                finally:
+                    if blob_fd >= 0:
+                        try:
+                            os.close(blob_fd)
+                        except OSError:
+                            pass
 
             do_GET = _handle
             do_HEAD = _handle
@@ -2200,6 +2276,7 @@ def build_staged_job_command(
         )
 
     return (
+        '_rexp_orig_umask="$(umask)"\n'
         'umask 077\n'
         f"_rexp_stage_id={q_stage_id}\n"
         '_rexp_expect_sha="${REXP_STAGE_SHA256:-$_rexp_stage_id}"\n'
@@ -2212,10 +2289,19 @@ def build_staged_job_command(
         '    return 1\n'
         '  fi\n'
         '  _perm="$(stat -c \'%a\' "$_d" 2>/dev/null || stat -f \'%Lp\' "$_d" 2>/dev/null || true)"\n'
-        '  if [ "$_perm" != "700" ]; then\n'
-        '    echo "[rexp-stage] ERROR: directory ${_d} must have mode 0700 (got ${_perm:-unknown})" >&2\n'
-        '    return 1\n'
-        '  fi\n'
+        '  case "$_perm" in\n'
+        '    700|0700|2700) ;;\n'
+        '    *[!0-7]*|"")\n'
+        '      echo "[rexp-stage] ERROR: directory ${_d} must have mode 0700/2700 (got ${_perm:-unknown})" >&2\n'
+        '      return 1\n'
+        '      ;;\n'
+        '    *)\n'
+        '      if [ "$(( 0${_perm} & 077 ))" -ne 0 ] || [ "$(( 0${_perm} & 0700 ))" -ne "$(( 0700 ))" ]; then\n'
+        '        echo "[rexp-stage] ERROR: directory ${_d} must have mode 0700/2700 (got ${_perm:-unknown})" >&2\n'
+        '        return 1\n'
+        '      fi\n'
+        '      ;;\n'
+        '  esac\n'
         '  return 0\n'
         '}\n'
         'if [ -d "$_rexp_nvme_user_dir" ] && [ ! -L "$_rexp_nvme_user_dir" ] && [ -O "$_rexp_nvme_user_dir" ] && [ -w "$_rexp_nvme_user_dir" ]; then\n'
@@ -2335,7 +2421,11 @@ def build_staged_job_command(
         '  rm -f "$_rexp_private_tgz"\n'
         '  exit 1\n'
         'fi\n'
-        'tar -xzf "$_rexp_private_tgz" -C "$_rexp_work_dir" || { rm -f "$_rexp_private_tgz"; exit 1; }\n'
+        'if tar --version 2>/dev/null | grep -qi "gnu tar"; then\n'
+        '  tar --no-same-owner --unlink-first -xzf "$_rexp_private_tgz" -C "$_rexp_work_dir" || { rm -f "$_rexp_private_tgz"; exit 1; }\n'
+        'else\n'
+        '  tar -xzf "$_rexp_private_tgz" -C "$_rexp_work_dir" || { rm -f "$_rexp_private_tgz"; exit 1; }\n'
+        'fi\n'
         'rm -f "$_rexp_private_tgz"\n'
         'unset -f _rexp_verify_private_dir\n'
         'unset REXP_STAGE_TOKEN\n'
@@ -2343,5 +2433,7 @@ def build_staged_job_command(
         'export REXP_STAGE_DIR="$_rexp_work_dir"\n'
         'cd "$_rexp_work_dir" || exit 1\n'
         f"{post_cd_line}"
+        'umask "$_rexp_orig_umask" 2>/dev/null || true\n'
+        'unset _rexp_orig_umask\n'
         f"{final_exec_cmd}"
     )

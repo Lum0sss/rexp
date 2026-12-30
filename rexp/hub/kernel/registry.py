@@ -1,22 +1,29 @@
-"""Declarative YAML plugin manifest loader (`schemaVersion: 1`) + entry_points discovery.
+"""Declarative YAML/JSON plugin manifest loader (`schemaVersion: 1`) + entry_points discovery.
 
 Merge order (lowest -> highest precedence):
 1. Bundled `DEFAULT_PLUGIN_MANIFEST`
-2. Startup `inline_overrides` (`config.json` / `config_dict`)
-3. User override file (`REXP_PLUGINS_CONFIG` or `~/.config/rexp/plugins.yaml`)
-4. Runtime patches (`set_plugin_config`, cleared on successful disk `reload()`)
-5. Ephemeral CLI flags (`cli_overrides`, e.g. `--mock` — NEVER persisted by `save()`)
+2. Startup `--config` file (`base_config_path`, reloadable from disk)
+3. Programmatic `inline_overrides` (`config_dict`)
+4. Explicit user override file (`--plugins-config` / `REXP_PLUGINS_CONFIG`), OR
+   non-secret runtime overlay (`runtime_overrides_path` when `--config` is authoritative), OR
+   default `~/.config/rexp/plugins.yaml` when neither `--config` nor `--plugins-config` is given
+5. In-memory runtime patches (`set_plugin_config`, cleared on successful disk `reload()`)
+6. Ephemeral CLI flags (`cli_overrides`, e.g. `--mock` — NEVER persisted by `save()`)
 """
 from __future__ import annotations
 
 import copy
 from importlib import metadata as importlib_metadata
+import ipaddress
+import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 from typing import Any, Mapping
 import yaml
+
+from rexp.hub.kernel.contracts import _is_secret_key_name
 
 PLUGIN_CATEGORIES = ("auth", "schedulers", "providers", "collectors", "modules")
 
@@ -188,8 +195,75 @@ def _sync_jobs_threshold_aliases_dict(dst_jobs: dict[str, Any], ov_jobs: Mapping
         dst_jobs["externalMaxUtil"] = copy.deepcopy(ov_jobs[ov_sm_key])
 
 
+def resolve_secret_value(val: Any) -> Any:
+    """Resolve `env:VAR` or `file:/path` secret references without mutating source layers."""
+    if isinstance(val, str):
+        if val.startswith("env:") and len(val) > 4:
+            var_name = val[4:].strip()
+            if var_name:
+                return os.environ.get(var_name, "")
+        elif val.startswith("file:") and len(val) > 5:
+            file_path = val[5:].strip()
+            if file_path:
+                try:
+                    return Path(file_path).expanduser().read_text(encoding="utf-8").strip()
+                except OSError:
+                    return ""
+        return val
+    if isinstance(val, Mapping):
+        return {k: resolve_secret_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [resolve_secret_value(item) for item in val]
+    return val
+
+
+def _strip_secret_keys(obj: Any) -> Any:
+    """Return a deep copy with secret-shaped keys removed so secrets never leak across files."""
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if _is_secret_key_name(str(k)):
+                continue
+            out[k] = _strip_secret_keys(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_secret_keys(item) for item in obj]
+    return copy.deepcopy(obj)
+
+
+def _strip_inherited_secrets(
+    payload: Any,
+    direct_layer: Any,
+) -> Any:
+    """Strip secret keys from `payload` unless explicitly owned by `direct_layer`."""
+    if isinstance(payload, Mapping):
+        direct_map = direct_layer if isinstance(direct_layer, Mapping) else {}
+        out: dict[str, Any] = {}
+        for k, v in payload.items():
+            if _is_secret_key_name(str(k)) and k not in direct_map:
+                continue
+            out[k] = _strip_inherited_secrets(v, direct_map.get(k))
+        return out
+    if isinstance(payload, list):
+        return copy.deepcopy(payload)
+    return copy.deepcopy(payload)
+
+
+def _normalize_monitoring_aliases(manifest: dict[str, Any]) -> None:
+    """Normalize `monitoring.standbyGraceMs` -> `monitoring.standbyGraceSeconds` when seconds omitted."""
+    mon = manifest.get("monitoring")
+    if isinstance(mon, dict) and mon.get("standbyGraceMs") is not None:
+        try:
+            mon["standbyGraceSeconds"] = max(0.0, float(mon["standbyGraceMs"]) / 1000.0)
+        except (TypeError, ValueError):
+            pass
+
+
 def _merge_manifest_layer(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
     merged = _deep_merge(base, override)
+    ov_mon = override.get("monitoring")
+    if isinstance(ov_mon, Mapping) and ov_mon.get("standbyGraceMs") is not None and ov_mon.get("standbyGraceSeconds") is None:
+        _normalize_monitoring_aliases(merged)
     ov_plugins = override.get("plugins")
     if isinstance(ov_plugins, Mapping):
         ov_modules = ov_plugins.get("modules")
@@ -243,6 +317,99 @@ def _validate_plugins_mapping(plugins_sec: Any, path_str: str) -> list[dict[str,
     return errors
 
 
+def _validate_trusted_proxies_entries(raw: Any, path_str: str) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [p.strip() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = [str(p).strip() for p in raw if str(p).strip()]
+    else:
+        return [{
+            "code": "INVALID_TRUSTED_PROXIES",
+            "path": path_str,
+            "message": "`plugins.auth.forward-auth.trustedProxies` must be a list or comma-separated string",
+        }]
+    errs: list[dict[str, Any]] = []
+    for item in items:
+        if item.lower() == "testclient":
+            continue
+        try:
+            ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            errs.append({
+                "code": "INVALID_TRUSTED_PROXY_CIDR",
+                "path": path_str,
+                "message": f"Invalid trustedProxies CIDR/IP entry: {item!r}",
+            })
+    return errs
+
+
+def _validate_manifest_dict(parsed: Any, path_str: str) -> list[dict[str, Any]]:
+    errors: list[dict[str, Any]] = []
+    if not isinstance(parsed, Mapping):
+        errors.append({
+            "code": "INVALID_MANIFEST_ROOT",
+            "path": path_str,
+            "message": "Plugin manifest root must be a mapping",
+        })
+        return errors
+    schema_ver = parsed.get("schemaVersion", 1)
+    if isinstance(schema_ver, bool) or schema_ver != 1:
+        errors.append({
+            "code": "UNSUPPORTED_SCHEMA_VERSION",
+            "path": path_str,
+            "message": f"Unsupported schemaVersion={schema_ver!r}; expected 1",
+        })
+        return errors
+    plugins_sec = parsed.get("plugins")
+    auth_sec = parsed.get("auth")
+    monitoring_sec = parsed.get("monitoring")
+    plugin_errs = _validate_plugins_mapping(plugins_sec, path_str)
+    if plugin_errs:
+        errors.extend(plugin_errs)
+    if auth_sec is not None and not isinstance(auth_sec, Mapping):
+        errors.append({
+            "code": "INVALID_AUTH_SECTION",
+            "path": path_str,
+            "message": "`auth` section must be a mapping",
+        })
+    if monitoring_sec is not None and not isinstance(monitoring_sec, Mapping):
+        errors.append({
+            "code": "INVALID_MONITORING_SECTION",
+            "path": path_str,
+            "message": "`monitoring` section must be a mapping",
+        })
+    if not errors and isinstance(plugins_sec, Mapping):
+        auth_plugins = plugins_sec.get("auth")
+        if isinstance(auth_plugins, Mapping):
+            fa = auth_plugins.get("forward-auth")
+            if isinstance(fa, Mapping) and "trustedProxies" in fa:
+                errors.extend(_validate_trusted_proxies_entries(fa.get("trustedProxies"), path_str))
+    return errors
+
+
+def _read_manifest_file(path: Path) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        if path.suffix.lower() == ".json":
+            parsed = json.loads(raw_text) if raw_text.strip() else {}
+        else:
+            parsed = yaml.safe_load(raw_text)
+            if parsed is None:
+                parsed = {}
+    except Exception as exc:
+        return None, [{
+            "code": "MANIFEST_PARSE_ERROR",
+            "path": str(path),
+            "message": str(exc),
+        }]
+    errs = _validate_manifest_dict(parsed, str(path))
+    if errs:
+        return None, errs
+    return copy.deepcopy(dict(parsed)), []
+
+
 class PluginRegistry:
     """Loads, validates, merges, and hot-reloads declarative plugin manifests."""
 
@@ -250,18 +417,38 @@ class PluginRegistry:
         self,
         config_path: str | Path | None = None,
         *,
+        base_config_path: str | Path | None = None,
+        runtime_overrides_path: str | Path | None = None,
         inline_overrides: Mapping[str, Any] | None = None,
         cli_overrides: Mapping[str, Any] | None = None,
         entry_point_group: str = "rexp.plugins",
     ) -> None:
         self._lock = threading.RLock()
-        self.config_path = resolve_plugins_config_path(config_path)
-        self._explicit_path = config_path is not None or bool(os.environ.get("REXP_PLUGINS_CONFIG", "").strip())
+        self._base_config_path: Path | None = Path(base_config_path).expanduser() if base_config_path else None
+        self._explicit_plugins_path = config_path is not None or bool(os.environ.get("REXP_PLUGINS_CONFIG", "").strip())
+        if self._base_config_path is not None and not self._explicit_plugins_path:
+            # `--config` is authoritative: NEVER auto-load or shadow with `~/.config/rexp/plugins.yaml`!
+            self._plugins_config_path: Path | None = None
+            self.config_path = self._base_config_path
+            self._explicit_path = True
+            self._runtime_overlay_path: Path | None = (
+                Path(runtime_overrides_path).expanduser()
+                if runtime_overrides_path is not None
+                else (self._base_config_path.parent / f".{self._base_config_path.stem}.runtime-overrides.yaml")
+            )
+        else:
+            self._plugins_config_path = resolve_plugins_config_path(config_path)
+            self.config_path = self._plugins_config_path
+            self._explicit_path = self._explicit_plugins_path or (self._base_config_path is not None)
+            self._runtime_overlay_path = None
         self._inline_overrides = copy.deepcopy(dict(inline_overrides)) if inline_overrides else {}
         self._cli_overrides = copy.deepcopy(dict(cli_overrides)) if cli_overrides else {}
+        self._base_file_manifest: dict[str, Any] = {}
+        self._runtime_overlay_manifest: dict[str, Any] = {}
         self._runtime_patches: dict[str, Any] = {}
         self._runtime_replaced_plugins: set[tuple[str, str]] = set()
         self._file_manifest: dict[str, Any] = {}
+        self._ever_loaded_paths: set[Path] = set()
         self.entry_point_group = entry_point_group
         self._manifest: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
         self._cached_allowed_hosts: tuple[str, ...] = ()
@@ -288,11 +475,27 @@ class PluginRegistry:
                                 dst_cat[pid] = copy.deepcopy(rt_cat[pid])
         return merged
 
+    def _build_runtime_overlay_payload_locked(self) -> dict[str, Any]:
+        """Build strictly non-secret, non-auth delta overlay when running under `--config`."""
+        overlay = copy.deepcopy(self._runtime_overlay_manifest) if self._runtime_overlay_manifest else {}
+        if self._runtime_patches:
+            overlay = self._apply_runtime_patches_locked(overlay)
+        overlay.pop("auth", None)
+        if isinstance(overlay.get("plugins"), dict):
+            overlay["plugins"].pop("auth", None)
+        cleaned = _strip_secret_keys(overlay)
+        cleaned["schemaVersion"] = 1
+        return cleaned
+
     def _build_persistable_manifest_locked(self) -> dict[str, Any]:
-        """Build clean persistable manifest excluding ephemeral CLI flags and error sentinels."""
+        """Build clean persistable manifest excluding ephemeral CLI flags, error sentinels, and inherited secrets."""
         merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
+        if self._base_file_manifest:
+            merged = _merge_manifest_layer(merged, self._base_file_manifest)
         if self._inline_overrides:
             merged = _merge_manifest_layer(merged, self._inline_overrides)
+        if self._runtime_overlay_manifest:
+            merged = _merge_manifest_layer(merged, self._runtime_overlay_manifest)
         if self._file_manifest:
             merged = _merge_manifest_layer(merged, self._file_manifest)
         if self._runtime_patches:
@@ -303,92 +506,96 @@ class PluginRegistry:
         return merged
 
     def _apply_load(self, *, is_reload: bool) -> dict[str, Any]:
-        """Parse and validate manifest with fail-closed startup & non-downgrading hot-reload."""
+        """Parse and validate all configured manifest layers with fail-closed startup & non-downgrading hot-reload."""
         with self._lock:
             merged = copy.deepcopy(DEFAULT_PLUGIN_MANIFEST)
-            if self._inline_overrides:
-                merged = _merge_manifest_layer(merged, self._inline_overrides)
-
             errors: list[dict[str, Any]] = []
-            loaded_file = False
+            loaded_any_file = False
+            parsed_base: dict[str, Any] = {}
+            parsed_overlay: dict[str, Any] = {}
             parsed_file: dict[str, Any] = {}
+            newly_loaded_paths: set[Path] = set()
 
-            if self.config_path.is_file():
-                try:
-                    raw_text = self.config_path.read_text(encoding="utf-8")
-                    parsed = yaml.safe_load(raw_text)
-                    if parsed is None:
-                        parsed = {}
-                    if not isinstance(parsed, Mapping):
-                        errors.append({
-                            "code": "INVALID_MANIFEST_ROOT",
-                            "path": str(self.config_path),
-                            "message": "Plugin manifest root must be a YAML mapping",
-                        })
-                    else:
-                        schema_ver = parsed.get("schemaVersion", 1)
-                        if isinstance(schema_ver, bool) or schema_ver != 1:
-                            errors.append({
-                                "code": "UNSUPPORTED_SCHEMA_VERSION",
-                                "path": str(self.config_path),
-                                "message": f"Unsupported schemaVersion={schema_ver!r}; expected 1",
-                            })
-                        else:
-                            plugins_sec = parsed.get("plugins")
-                            auth_sec = parsed.get("auth")
-                            monitoring_sec = parsed.get("monitoring")
-                            plugin_errs = _validate_plugins_mapping(plugins_sec, str(self.config_path))
-                            if plugin_errs:
-                                errors.extend(plugin_errs)
-                            elif auth_sec is not None and not isinstance(auth_sec, Mapping):
-                                errors.append({
-                                    "code": "INVALID_AUTH_SECTION",
-                                    "path": str(self.config_path),
-                                    "message": "`auth` section must be a mapping",
-                                })
-                            elif monitoring_sec is not None and not isinstance(monitoring_sec, Mapping):
-                                errors.append({
-                                    "code": "INVALID_MONITORING_SECTION",
-                                    "path": str(self.config_path),
-                                    "message": "`monitoring` section must be a mapping",
-                                })
-                            else:
-                                parsed_file = copy.deepcopy(dict(parsed))
-                                merged = _merge_manifest_layer(merged, parsed_file)
-                                loaded_file = True
-                except Exception as exc:
+            # 1. Reloadable `--config` base file
+            if self._base_config_path is not None:
+                if self._base_config_path.is_file():
+                    data, errs = _read_manifest_file(self._base_config_path)
+                    if errs:
+                        errors.extend(errs)
+                    elif data is not None:
+                        parsed_base = data
+                        merged = _merge_manifest_layer(merged, parsed_base)
+                        loaded_any_file = True
+                        newly_loaded_paths.add(self._base_config_path)
+                else:
                     errors.append({
-                        "code": "MANIFEST_PARSE_ERROR",
-                        "path": str(self.config_path),
-                        "message": str(exc),
+                        "code": "MANIFEST_NOT_FOUND",
+                        "path": str(self._base_config_path),
+                        "message": f"Hub config file not found: {self._base_config_path}",
                     })
-            elif self._explicit_path:
-                errors.append({
-                    "code": "MANIFEST_NOT_FOUND",
-                    "path": str(self.config_path),
-                    "message": f"Explicit plugin manifest file not found: {self.config_path}",
-                })
+
+            # 2. Programmatic inline overrides (validate schema too!)
+            if self._inline_overrides:
+                inline_errs = _validate_manifest_dict(self._inline_overrides, "<inline_overrides>")
+                if inline_errs:
+                    errors.extend(inline_errs)
+                else:
+                    merged = _merge_manifest_layer(merged, self._inline_overrides)
+
+            # 3a. Non-secret runtime overlay (when `--config` is authoritative without `--plugins-config`)
+            if self._runtime_overlay_path is not None and self._runtime_overlay_path.is_file():
+                ov_data, ov_errs = _read_manifest_file(self._runtime_overlay_path)
+                if ov_errs:
+                    errors.extend(ov_errs)
+                elif ov_data is not None:
+                    ov_clean = _strip_secret_keys(ov_data)
+                    ov_clean.pop("auth", None)
+                    if isinstance(ov_clean.get("plugins"), dict):
+                        ov_clean["plugins"].pop("auth", None)
+                    parsed_overlay = ov_clean
+                    merged = _merge_manifest_layer(merged, parsed_overlay)
+
+            # 3b. Explicit `--plugins-config` or default `~/.config/rexp/plugins.yaml` (when no `--config`)
+            if self._plugins_config_path is not None:
+                if self._plugins_config_path.is_file():
+                    f_data, f_errs = _read_manifest_file(self._plugins_config_path)
+                    if f_errs:
+                        errors.extend(f_errs)
+                    elif f_data is not None:
+                        parsed_file = f_data
+                        merged = _merge_manifest_layer(merged, parsed_file)
+                        loaded_any_file = True
+                        newly_loaded_paths.add(self._plugins_config_path)
+                elif self._explicit_plugins_path or (self._plugins_config_path in self._ever_loaded_paths):
+                    # Strict non-downgrading invariant: once a manifest file loaded (even default path),
+                    # its disappearance on reload MUST fail cleanly instead of downgrading auth to `none`.
+                    errors.append({
+                        "code": "MANIFEST_NOT_FOUND",
+                        "path": str(self._plugins_config_path),
+                        "message": f"Plugin manifest file not found: {self._plugins_config_path}",
+                    })
 
             if errors:
-                # Hot-reload failure preserves last known valid manifest (never downgrades auth to `none`)
                 if is_reload and self._has_valid_manifest:
                     self._errors = errors
                     return self.status()
-                # Startup failure or missing explicit manifest enters strict fail-closed auth strategy
                 if self._cli_overrides:
-                    merged = _deep_merge(merged, self._cli_overrides)
+                    merged = _merge_manifest_layer(merged, self._cli_overrides)
                 auth_map = dict(merged.get("auth")) if isinstance(merged.get("auth"), Mapping) else {}
                 auth_map["strategy"] = "__invalid_manifest__"
                 merged["auth"] = auth_map
-                self._manifest = merged
+                self._manifest = resolve_secret_value(merged)
                 self._refresh_cached_fields_locked()
                 self._errors = errors
                 self._loaded_from_file = False
                 self._has_valid_manifest = False
                 return self.status()
 
+            self._base_file_manifest = parsed_base
+            self._runtime_overlay_manifest = parsed_overlay
             self._file_manifest = parsed_file
-            if loaded_file:
+            self._ever_loaded_paths.update(newly_loaded_paths)
+            if loaded_any_file:
                 self._runtime_patches.clear()
                 self._runtime_replaced_plugins.clear()
             elif self._runtime_patches:
@@ -396,10 +603,10 @@ class PluginRegistry:
             if self._cli_overrides:
                 merged = _merge_manifest_layer(merged, self._cli_overrides)
 
-            self._manifest = merged
+            self._manifest = resolve_secret_value(merged)
             self._refresh_cached_fields_locked()
             self._errors = []
-            self._loaded_from_file = loaded_file
+            self._loaded_from_file = loaded_any_file
             self._has_valid_manifest = True
             return self.status()
 
@@ -432,7 +639,13 @@ class PluginRegistry:
     def has_explicit_plugin_config(self, category: str, plugin_id: str, key: str) -> bool:
         """Return True if `plugins.<category>.<plugin_id>.<key>` was explicitly configured outside defaults."""
         with self._lock:
-            for layer in (self._runtime_patches, self._file_manifest, self._inline_overrides):
+            for layer in (
+                self._runtime_patches,
+                self._file_manifest,
+                self._runtime_overlay_manifest,
+                self._inline_overrides,
+                self._base_file_manifest,
+            ):
                 if not isinstance(layer, Mapping):
                     continue
                 plugins_sec = layer.get("plugins")
@@ -483,56 +696,83 @@ class PluginRegistry:
             # Recompute active manifest with cli_overrides re-layered strictly on top
             active_manifest = self._apply_runtime_patches_locked(persistable_base)
             if self._cli_overrides:
-                active_manifest = _deep_merge(active_manifest, self._cli_overrides)
-            self._manifest = active_manifest
+                active_manifest = _merge_manifest_layer(active_manifest, self._cli_overrides)
+            self._manifest = resolve_secret_value(active_manifest)
             self._refresh_cached_fields_locked()
             if persist:
                 self.save()
             return copy.deepcopy(self.get_plugin_config(category, plugin_id))
 
+    def _atomic_write_yaml_locked(self, target_path: Path, payload: Mapping[str, Any]) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = yaml.safe_dump(dict(payload), sort_keys=False, allow_unicode=True)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target_path.parent),
+                prefix=f".{target_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                tf.write(serialized)
+                tf.flush()
+                try:
+                    os.fsync(tf.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+            try:
+                os.chmod(target_path, 0o600)
+            except OSError:
+                pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     def save(self) -> Path:
         with self._lock:
             if self._errors:
                 raise RuntimeError("Refusing to save plugin manifest while validation errors exist")
-            payload = self._build_persistable_manifest_locked()
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            serialized = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
-            tmp_path: str | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=str(self.config_path.parent),
-                    prefix=f".{self.config_path.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as tf:
-                    tmp_path = tf.name
-                    try:
-                        os.chmod(tmp_path, 0o600)
-                    except OSError:
-                        pass
-                    tf.write(serialized)
-                    tf.flush()
-                    try:
-                        os.fsync(tf.fileno())
-                    except OSError:
-                        pass
-                os.replace(tmp_path, self.config_path)
-                tmp_path = None
-                try:
-                    os.chmod(self.config_path, 0o600)
-                except OSError:
-                    pass
-            finally:
-                if tmp_path is not None:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+            if self._runtime_overlay_path is not None:
+                # `--config` is authoritative: persist ONLY non-secret, non-auth delta overlay to runtime overlay path.
+                overlay_payload = self._build_runtime_overlay_payload_locked()
+                self._atomic_write_yaml_locked(self._runtime_overlay_path, overlay_payload)
+                self._runtime_overlay_manifest = copy.deepcopy(overlay_payload)
+                self._runtime_patches.clear()
+                self._runtime_replaced_plugins.clear()
+                return self._runtime_overlay_path
+
+            target_path = self._plugins_config_path or self.config_path
+            if self._base_file_manifest:
+                # Both `--config` and explicit `--plugins-config` are active:
+                # persist ONLY the explicit plugins overlay + runtime patches, never flattening/cloning `--config` secrets!
+                direct_layer = _merge_manifest_layer(self._file_manifest, self._runtime_patches) if self._runtime_patches else copy.deepcopy(self._file_manifest)
+                if self._runtime_replaced_plugins:
+                    direct_layer = self._apply_runtime_patches_locked(self._file_manifest)
+                payload = _strip_inherited_secrets(direct_layer, direct_layer)
+                payload.setdefault("schemaVersion", 1)
+            else:
+                full_payload = self._build_persistable_manifest_locked()
+                direct_owned = _merge_manifest_layer(self._file_manifest, self._runtime_patches) if self._runtime_patches else copy.deepcopy(self._file_manifest)
+                payload = _strip_inherited_secrets(full_payload, direct_owned)
+            self._atomic_write_yaml_locked(target_path, payload)
             self._file_manifest = copy.deepcopy(payload)
             self._loaded_from_file = True
-            return self.config_path
+            self._ever_loaded_paths.add(target_path)
+            self._runtime_patches.clear()
+            self._runtime_replaced_plugins.clear()
+            return target_path
 
     def status(self) -> dict[str, Any]:
         with self._lock:

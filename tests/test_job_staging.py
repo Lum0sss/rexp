@@ -942,8 +942,9 @@ class TestStagedJobBootstrapCommand(unittest.TestCase):
             stage_target_dir="/root/autodl-tmp/custom-work",
         )
 
-        # Must use umask 077, private 0700 dir verification, mktemp -d workdir, private copy re-verify, curl -K -
-        self.assertTrue(script_auto.startswith("umask 077\n"))
+        # Must save/restore original umask around umask 077, private dir verification, mktemp -d workdir, private copy re-verify, curl -K -
+        self.assertTrue(script_auto.startswith('_rexp_orig_umask="$(umask)"\numask 077\n'))
+        self.assertIn('umask "$_rexp_orig_umask"', script_auto)
         self.assertIn("_rexp_verify_private_dir()", script_auto)
         self.assertIn('mkdir -m 0700 -p "$_rexp_cache_dir"', script_auto)
         self.assertIn('mktemp -d "${_rexp_work_base}/rexp-job-', script_auto)

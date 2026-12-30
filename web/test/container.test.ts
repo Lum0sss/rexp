@@ -1,6 +1,6 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { api, ApiError, fetchJobsContainers, importContainerImage } from "../src/lib/api.ts";
+import { api, ApiError, deleteContainerImage, fetchJobsContainers, importContainerImage } from "../src/lib/api.ts";
 import {
   advancedSummary,
   containerCompat,
@@ -465,4 +465,37 @@ test("importContainerImage: POSTs only the non-empty fields and keeps the Hub's 
   );
   mockFetch(200, { ok: false, message: "refused" });
   await assert.rejects(importContainerImage({ image: "ubuntu:22.04" }), /refused/);
+});
+
+test("deleteContainerImage: DELETEs ?path= and preserves Hub error codes", async () => {
+  assert.equal(api.deleteContainerImage, deleteContainerImage);
+  mockFetch(200, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+  const res = await deleteContainerImage(" /mnt/zone-shared/images/demo.sqsh ");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.method, "DELETE");
+  assert.ok(
+    calls[0].url.endsWith("/api/plugins/jobs/containers/images?path=%2Fmnt%2Fzone-shared%2Fimages%2Fdemo.sqsh"),
+    calls[0].url
+  );
+  assert.deepEqual(res, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+
+  await assert.rejects(
+    deleteContainerImage("   "),
+    (e) => e instanceof ApiError && e.status === 400 && e.code === "INVALID_IMAGE_PATH"
+  );
+
+  mockFetch(403, { error: "Admin required", errorDetail: { code: "FORBIDDEN", message: "Admin required" } });
+  await assert.rejects(
+    deleteContainerImage("/mnt/zone-shared/images/demo.sqsh"),
+    (e) => e instanceof ApiError && e.status === 403 && e.code === "FORBIDDEN"
+  );
+
+  mockFetch(400, {
+    error: "Refused outside imageDirs",
+    errorDetail: { code: "FORBIDDEN_IMAGE_PATH", message: "Refused outside imageDirs" },
+  });
+  await assert.rejects(
+    deleteContainerImage("/tmp/demo.sqsh"),
+    (e) => e instanceof ApiError && e.status === 400 && e.code === "FORBIDDEN_IMAGE_PATH"
+  );
 });

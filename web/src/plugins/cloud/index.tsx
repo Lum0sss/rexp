@@ -16,6 +16,7 @@ export const cloudUiPlugin: UiPlugin = {
       shortLabel: "云端",
       icon: Cloud,
       order: 30,
+      readsSnapshot: false,
       renderPage: (ctx) => <CloudPage ctx={ctx} />,
     },
   ],

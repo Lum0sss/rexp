@@ -579,19 +579,26 @@ class CudaCheckpointPreemptionPlugin:
 
         return result_payload
 
-    def get_active_borrower_pids_by_node(self, ctx: Any, *, max_age_s: float = 10.0) -> dict[str, set[int]]:
+    def get_active_borrower_pids_by_node(
+        self,
+        ctx: Any,
+        *,
+        max_age_s: float = 10.0,
+        force: bool = False,
+    ) -> dict[str, set[int]]:
         entries = self._resolve_node_entries(ctx)
         if not entries:
             return {}
-        now_mono = time.monotonic()
-        with self._lock:
-            age = now_mono - self._last_pid_refresh_s
-            if age <= max_age_s and self._cached_pids_by_node:
-                return {
-                    k: set(pids)
-                    for k, (pids, ts) in self._cached_pids_by_node.items()
-                    if pids and (now_mono - ts) <= _BORROWER_PID_STALE_TTL_S
-                }
+        if not force:
+            now_mono = time.monotonic()
+            with self._lock:
+                age = now_mono - self._last_pid_refresh_s
+                if age <= max_age_s and self._cached_pids_by_node:
+                    return {
+                        k: set(pids)
+                        for k, (pids, ts) in self._cached_pids_by_node.items()
+                        if pids and (now_mono - ts) <= _BORROWER_PID_STALE_TTL_S
+                    }
         try:
             self.get_cluster_status(ctx, force_refresh=True)
         except Exception:
@@ -1114,7 +1121,14 @@ class MockPreemptionPlugin:
         """Release simulated owner reservation on `node`/`gpu_index` so any frozen borrower can resume."""
         return {"node": node, "gpuIndex": gpu_index, "jobId": job_id, "restored": True}
 
-    def get_active_borrower_pids_by_node(self, _ctx: Any) -> dict[str, set[int]]:
+    def get_active_borrower_pids_by_node(
+        self,
+        _ctx: Any,
+        *,
+        max_age_s: float = 10.0,
+        force: bool = False,
+    ) -> dict[str, set[int]]:
+        _ = (max_age_s, force)
         out: dict[str, set[int]] = {}
         with self._lock:
             for job in self._jobs.values():

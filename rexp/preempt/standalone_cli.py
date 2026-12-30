@@ -373,6 +373,94 @@ def _cmd_release(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_prolog_claim(args: argparse.Namespace) -> int:
+    valid_timeout = _validate_timeout(args.timeout, json_output=args.json_output)
+    gpu_indices: list[int] = []
+    if args.gpu:
+        gpu_indices.extend(int(g) for g in args.gpu)
+    if args.gpus:
+        for tok in str(args.gpus).split(","):
+            tok_clean = tok.strip()
+            if not tok_clean:
+                continue
+            if not tok_clean.isdigit():
+                msg = f"Invalid GPU index in --gpus: {tok_clean!r}"
+                if args.json_output:
+                    _emit_json_error("INVALID_ARGS", msg)
+                else:
+                    print(msg, file=sys.stderr)
+                return EXIT_INVALID_ARGS
+            gpu_indices.append(int(tok_clean))
+    if not gpu_indices:
+        msg = "At least one --gpu or --gpus value is required"
+        if args.json_output:
+            _emit_json_error("INVALID_ARGS", msg)
+        else:
+            print(msg, file=sys.stderr)
+        return EXIT_INVALID_ARGS
+    eff_uid = args.uid if args.uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
+    eff_gpu_count = args.gpu_count if args.gpu_count is not None else len(gpu_indices)
+    payload: dict[str, Any] = {
+        "action": "PROLOG_CLAIM",
+        "job_id": args.job_id,
+        "gpu_indices": gpu_indices,
+        "uid": eff_uid,
+        "gpu_count": eff_gpu_count,
+        "nnodes": args.nnodes,
+        "reserved_only": args.reserved_only,
+        "reason": args.reason or f"slurm_prolog:job_{args.job_id}",
+        "trigger": args.trigger,
+    }
+    resp = _call_daemon(
+        args.socket,
+        payload,
+        timeout_s=valid_timeout,
+        json_output=args.json_output,
+    )
+    data = resp.get("data") or {}
+    err_val = data.get("error")
+    if not data.get("claimed") or err_val:
+        code = "OWNER_RESTORE_FAILED" if err_val == "owner_restore_failed" else "PROLOG_CLAIM_FAILED"
+        if args.json_output:
+            _emit_json_error(code, str(err_val or "prolog_claim_failed"), data=data)
+        else:
+            print(f"Prolog claim failed for job {args.job_id} ({code}): {err_val}", file=sys.stderr)
+        return EXIT_FAILURE
+    if args.json_output:
+        _emit_json(data)
+    else:
+        print(f"Claimed {len(data.get('gpus') or [])} GPU(s) for job={args.job_id}")
+    return EXIT_OK
+
+
+def _cmd_release_by_job_id(args: argparse.Namespace) -> int:
+    valid_timeout = _validate_timeout(args.timeout, json_output=args.json_output)
+    resp = _call_daemon(
+        args.socket,
+        {
+            "action": "RELEASE_BY_JOB_ID",
+            "job_id": args.job_id,
+            "trigger": args.trigger,
+        },
+        timeout_s=valid_timeout,
+        json_output=args.json_output,
+    )
+    data = resp.get("data") or {}
+    err_val = data.get("error")
+    if err_val == "owner_restore_failed" or (not data.get("released") and err_val):
+        code = "OWNER_RESTORE_FAILED" if err_val == "owner_restore_failed" else "RELEASE_FAILED"
+        if args.json_output:
+            _emit_json_error(code, str(err_val), data=data)
+        else:
+            print(f"Job {args.job_id} release failed ({code}): {err_val}", file=sys.stderr)
+        return EXIT_FAILURE
+    if args.json_output:
+        _emit_json(data)
+    else:
+        print(f"Job {args.job_id}: releasedGpus={data.get('releasedGpus')}")
+    return EXIT_OK
+
+
 def _cmd_submit_borrow(args: argparse.Namespace) -> int:
     valid_timeout = _validate_timeout(args.timeout, json_output=args.json_output)
     if args.json_stdin:
@@ -610,6 +698,31 @@ def _build_parser(*, json_hint: bool = False) -> _StandaloneArgumentParser:
     p_build.add_argument("--compiler", type=str, default="gcc", help="C compiler binary.")
     p_build.add_argument("--json", action="store_true", dest="json_output", default=False, help="Print JSON output.")
     p_build.set_defaults(_handler=_cmd_build_gate)
+
+    # 10. prolog-claim (atomic reclaim + register-owner)
+    p_claim = _add_sub("prolog-claim", "Atomically reclaim and register all Slurm Prolog GPUs for a job.")
+    p_claim.add_argument("--job-id", type=str, required=True, help="Slurm job ID.")
+    p_claim.add_argument("--gpu", type=int, action="append", default=None, help="GPU index (repeatable).")
+    p_claim.add_argument("--gpus", type=str, default=None, help="Comma-separated GPU indices.")
+    p_claim.add_argument("--uid", type=int, default=None, help="Numeric OS UID of job owner.")
+    p_claim.add_argument("--gpu-count", type=int, default=None, help="Total GPUs allocated on this node.")
+    p_claim.add_argument("--nnodes", type=int, default=1, help="Number of Slurm nodes allocated to job.")
+    p_claim.add_argument("--reserved-only", action="store_true", default=False, help="Reserve GPUs without enabling lending.")
+    p_claim.add_argument("--reason", type=str, default=None, help="Reclaim reason.")
+    p_claim.add_argument("--trigger", type=str, default="slurm_prolog", help="Trigger label.")
+    p_claim.add_argument("--timeout", type=float, default=65.0, help="Socket timeout in seconds.")
+    p_claim.add_argument("--socket", type=str, default=None, help="Path to control.sock.")
+    p_claim.add_argument("--json", action="store_true", dest="json_output", default=False, help="Print JSON output.")
+    p_claim.set_defaults(_handler=_cmd_prolog_claim)
+
+    # 11. release-by-job-id (epilog fallback when SLURM_JOB_GPUS is missing or UUID-formatted)
+    p_rel_job = _add_sub("release-by-job-id", "Release all GPU owner registrations belonging to a Slurm job ID.")
+    p_rel_job.add_argument("--job-id", type=str, required=True, help="Slurm owner job ID.")
+    p_rel_job.add_argument("--trigger", type=str, default="slurm_epilog", help="Release trigger label.")
+    p_rel_job.add_argument("--timeout", type=float, default=30.0, help="Socket timeout in seconds.")
+    p_rel_job.add_argument("--socket", type=str, default=None, help="Path to control.sock.")
+    p_rel_job.add_argument("--json", action="store_true", dest="json_output", default=False, help="Print JSON output.")
+    p_rel_job.set_defaults(_handler=_cmd_release_by_job_id)
 
     return parser
 

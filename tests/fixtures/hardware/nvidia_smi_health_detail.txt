@@ -1,0 +1,52 @@
+GPU 00000000:86:00.0
+    ECC Mode
+        Current                           : Enabled
+        Pending                           : Yes
+    Other Subsystem
+        Current                           : Disabled
+        Pending                           : Yes
+    ECC Errors
+        Volatile
+            SRAM Correctable              : 0
+            SRAM Uncorrectable            : 0
+            DRAM Correctable              : 0
+            DRAM Uncorrectable            : 0
+        Aggregate
+            SRAM Correctable              : 1
+            SRAM Uncorrectable            : 0
+            DRAM Correctable              : 3
+            DRAM Uncorrectable            : 0
+    Retired Pages
+        Single Bit ECC                    : 0
+        Double Bit ECC                    : 0
+        Pending Page Blacklist            : No
+    Remapped Rows
+        Correctable Error                 : 0
+        Uncorrectable Error               : 0
+        Pending                           : No
+        Remapping Failure Occurred        : No
+
+GPU 00000000:87:00.0
+    ECC Mode
+        Current                           : Enabled
+        Pending                           : Enabled
+    ECC Errors
+        Volatile
+            SRAM Correctable              : 0
+            SRAM Uncorrectable            : 2
+            DRAM Correctable              : 0
+            DRAM Uncorrectable            : 0
+        Aggregate
+            SRAM Correctable              : 0
+            SRAM Uncorrectable            : 2
+            DRAM Correctable              : 5
+            DRAM Uncorrectable            : 4
+    Retired Pages
+        Single Bit ECC                    : 0
+        Double Bit ECC                    : 1
+        Pending Page Blacklist            : Yes
+    Remapped Rows
+        Correctable Error                 : 3
+        Uncorrectable Error               : 1
+        Pending                           : Yes
+        Remapping Failure Occurred        : No

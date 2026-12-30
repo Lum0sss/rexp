@@ -1104,9 +1104,9 @@ class TestHygonDcuCollectorBW1000(unittest.TestCase):
         self.assertEqual(fgpus[0]["excludedReason"], "ecc_dead")
         self.assertEqual(fgpus[1]["name"], "BW1000")
 
-        # 3. build_hygon_smi_command emits `-d <healthy_idxs>` and poll_once passes it on excluded DCU nodes
+        # 3. build_hygon_smi_command emits space-separated `-d <healthy_idxs>` and poll_once passes it on excluded DCU nodes
         cmd_d = build_hygon_smi_command(device_indices=[1, 2])
-        self.assertIn("-d 1,2", cmd_d)
+        self.assertIn("-d 1 2", cmd_d)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1169,13 +1169,13 @@ class TestHygonDcuCollectorBW1000(unittest.TestCase):
                 polled_gpus, _ = coll.poll_once(node, ctx)
                 self.assertTrue(argv_log.is_file())
                 invoked_cmd = argv_log.read_text(encoding="utf-8")
-                self.assertIn("-d 1,2", invoked_cmd)
+                self.assertIn("-d 1 2", invoked_cmd)
                 self.assertEqual([g["index"] for g in polled_gpus], [0, 1, 2])
                 self.assertTrue(polled_gpus[0]["excluded"])
                 self.assertEqual(polled_gpus[0]["excludedReason"], "hardware_fault")
                 self.assertEqual(polled_gpus[1]["memUsedMiB"], 4096)
 
-                # All-excluded DCU node skips SSH invocation completely and emits shielded card 0
+                # All-excluded DCU node runs only SSH liveness (`true`), NEVER hy-smi, and emits shielded card 0
                 argv_log.unlink()
                 all_excl_node = store.upsert_node(
                     {
@@ -1190,7 +1190,8 @@ class TestHygonDcuCollectorBW1000(unittest.TestCase):
                     }
                 )
                 all_gpus, _ = coll.poll_once(all_excl_node, ctx)
-                self.assertFalse(argv_log.exists(), "All-excluded DCU node must NOT run hy-smi")
+                if argv_log.exists():
+                    self.assertNotIn("hy-smi", argv_log.read_text(encoding="utf-8"))
                 self.assertEqual(len(all_gpus), 1)
                 self.assertTrue(all_gpus[0]["excluded"])
                 self.assertEqual(all_gpus[0]["excludedReason"], "dead_dcu")
@@ -3300,7 +3301,7 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 "cmdline = ' '.join(sys.argv[1:])\n"
                 f"with pathlib.Path({str(argv_log2)!r}).open('a', encoding='utf-8') as f:\n"
                 "    f.write(cmdline + '\\n')\n"
-                "if '-d 0,2' in cmdline:\n"
+                "if '-d 0 2' in cmdline:\n"
                 f"    print(json.dumps({healthy_only_payload!r}))\n"
                 "else:\n"
                 f"    print(json.dumps({all_cards_payload!r}))\n"
@@ -3352,14 +3353,14 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 # After Poll 1, TelemetryStore.get_known_real_gpu_indices reports live-discovered GPUs!
                 self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 1, 2])
 
-                # Poll 2: dynamic `-d 0,2` shielding activates automatically!
+                # Poll 2: dynamic `-d 0 2` shielding activates automatically!
                 g2, _ = coll2.poll_once(node2, ctx2)
                 self.assertEqual([g["index"] for g in g2], [0, 1, 2])
                 self.assertTrue(g2[1]["excluded"])
                 self.assertEqual(g2[1]["excludedReason"], "bad_hbm")
                 lines2 = argv_log2.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(lines2), 2)
-                self.assertIn("-d 0,2", lines2[1])
+                self.assertIn("-d 0 2", lines2[1])
 
                 # Synthetic placeholder for card 1 from Poll 2 must NOT shrink monotonic known_real_gpu_indices (P1-22)
                 self.assertEqual(store2.get_known_real_gpu_indices("node-bw-dynamic"), [0, 1, 2])
@@ -3385,7 +3386,7 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 f"all_cards = {all_cards_payload!r}\n"
                 "if mode == 'omit_card2':\n"
                 "    print(json.dumps({'card0': all_cards['card0']}))\n"
-                "elif '-d 0,2' in cmdline:\n"
+                "elif '-d 0 2' in cmdline:\n"
                 "    print(json.dumps({'card0': all_cards['card0'], 'card2': all_cards['card2']}))\n"
                 "else:\n"
                 "    print(json.dumps(all_cards))\n"
@@ -3425,19 +3426,19 @@ class TestSCNetHttpApiMcpAndColabTimeout(unittest.TestCase):
                 coll3.poll_once(node3, ctx3)
                 self.assertEqual(store3.get_known_real_gpu_indices("node-bw-mono"), [0, 1, 2])
 
-                # Poll 2: card 2 transiently drops from `-d 0,2` output -> only card 0 returned
+                # Poll 2: card 2 transiently drops from `-d 0 2` output -> only card 0 returned
                 mode_file3.write_text("omit_card2", encoding="utf-8")
                 g_drop, _ = coll3.poll_once(node3, ctx3)
                 self.assertEqual([g["index"] for g in g_drop], [0, 1])
                 # Monotonic set STILL retains [0, 1, 2]!
                 self.assertEqual(store3.get_known_real_gpu_indices("node-bw-mono"), [0, 1, 2])
 
-                # Poll 3: next command MUST STILL include `-d 0,2` so card 2 recovers immediately!
+                # Poll 3: next command MUST STILL include `-d 0 2` so card 2 recovers immediately!
                 mode_file3.write_text("normal", encoding="utf-8")
                 g_rec, _ = coll3.poll_once(node3, ctx3)
                 self.assertEqual([g["index"] for g in g_rec], [0, 1, 2])
                 argv_lines3 = argv_log3.read_text(encoding="utf-8").splitlines()
-                self.assertIn("-d 0,2", argv_lines3[-1])
+                self.assertIn("-d 0 2", argv_lines3[-1])
             finally:
                 ssh_runner3.stop_all()
                 store3.close()

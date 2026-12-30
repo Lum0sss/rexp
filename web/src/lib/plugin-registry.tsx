@@ -1,7 +1,8 @@
 // Frontend Plugin & UI Slot Engine.
 // Feature modules register navigation pages AND slot renderers (topbar-widgets, node-card-badges,
 // node-card-actions, node-detail-tabs) without modifying the core shell or monitor components.
-import React from "react";
+import React, { createContext, useContext } from "react";
+import { SlotErrorBoundary } from "../components/ErrorBoundary";
 import type { AuthUser, MonitorSnapshot, NodeSnapshot, PluginStatuses } from "../types";
 
 export type SlotName =
@@ -27,8 +28,11 @@ export interface StreamControl {
   resume: () => void;
 }
 
-export interface AppRuntimeContext {
-  snapshot: MonitorSnapshot | null;
+/**
+ * Stable shell runtime context: never changes on 1.5s SSE telemetry ticks so memoised node cards,
+ * plugin slots, and non-telemetry pages do not re-render when only snapshot telemetry updates.
+ */
+export interface ShellRuntimeContext {
   plugins: PluginStatuses | null;
   user: AuthUser | null;
   /** Transport state. While paused / in standby it reports "reconnecting"; see `stream` for why. */
@@ -38,12 +42,40 @@ export interface AppRuntimeContext {
   refreshSnapshot: () => Promise<void>;
   /** On-demand monitoring control (optional for backwards compatibility with older hosts). */
   stream?: StreamControl;
+}
+
+export interface AppRuntimeContext extends ShellRuntimeContext {
+  snapshot: MonitorSnapshot | null;
   /**
    * Hub clock minus browser clock (`snapshot.ts − Date.now()` when the newest snapshot arrived).
    * Compare hub timestamps (`updatedAt`, `idleSince`, job times) with `serverNow(serverOffsetMs)`,
    * never with a raw `Date.now()` — a skewed laptop clock would flag every node stale.
    */
   serverOffsetMs?: number;
+}
+
+export const ShellRuntimeReactContext = createContext<ShellRuntimeContext | null>(null);
+
+export function useShellRuntime(): ShellRuntimeContext | null {
+  return useContext(ShellRuntimeReactContext);
+}
+
+/**
+ * Build a stable `AppRuntimeContext` backed by shell callbacks/auth only (without reactive
+ * `snapshot` churn) for memoised card/topbar plugin slots.
+ */
+export function toSlotContext(shell: ShellRuntimeContext): AppRuntimeContext {
+  return {
+    plugins: shell.plugins,
+    user: shell.user,
+    sseState: shell.sseState,
+    activeRoute: shell.activeRoute,
+    setActiveRoute: shell.setActiveRoute,
+    refreshSnapshot: shell.refreshSnapshot,
+    stream: shell.stream,
+    snapshot: null,
+    serverOffsetMs: 0,
+  };
 }
 
 export interface NavItemDef {
@@ -53,6 +85,8 @@ export interface NavItemDef {
   shortLabel?: string;
   icon: React.ComponentType<{ className?: string }>;
   order: number;
+  /** Set false when the page does not consume `ctx.snapshot`, skipping SSE re-renders on that route. */
+  readsSnapshot?: boolean;
   badge?: (ctx: AppRuntimeContext) => string | number | null;
   renderPage: (ctx: AppRuntimeContext) => React.ReactNode;
 }
@@ -112,7 +146,9 @@ export function PluginSlot<P extends object>({
   return (
     <>
       {items.map((item) => (
-        <React.Fragment key={item.id}>{item.render({ ...props, ctx })}</React.Fragment>
+        <SlotErrorBoundary key={item.id} scopeLabel={`${name}:${item.id}`}>
+          {item.render({ ...props, ctx })}
+        </SlotErrorBoundary>
       ))}
     </>
   );

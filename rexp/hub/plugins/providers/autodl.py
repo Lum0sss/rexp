@@ -7,13 +7,16 @@ normalizes bill currencies, and enforces strict `http(s)://` URL validation.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 import os
 from pathlib import Path
 import shlex
 import threading
+import time
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
+from rexp.hub.kernel.contracts import num_or_null
 from rexp.hub.plugins.providers._http import (
     DEFAULT_IDEMPOTENT_RETRIES,
     DEFAULT_RETRY_BACKOFF_S,
@@ -26,6 +29,34 @@ AUTODL_DEV = "https://api.autodl.com"
 _MAX_PAGES = 10
 _MAX_TIER_CACHE = 4096
 _SSH_FLAGS_WITH_ARG = frozenset({"-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-m", "-O", "-o", "-Q", "-R", "-S", "-W", "-w"})
+_STATUS_ALIASES = {
+    "init": "initializing",
+    "initializing": "initializing",
+    "image_pulling": "pulling",
+    "imagepulling": "pulling",
+    "pulling_image": "pulling",
+    "pulling": "pulling",
+    "wait": "waiting",
+    "waiting": "waiting",
+    "queued": "waiting",
+}
+
+
+def _int_or_default(value: Any, default: int = 0) -> int:
+    num = num_or_null(value)
+    return int(num) if num is not None else default
+
+
+def _float_or_default(value: Any, default: float = 0.0) -> float:
+    num = num_or_null(value)
+    return float(num) if num is not None else default
+
+
+def _normalize_status(raw: Any) -> str:
+    low = str(raw or "").strip().lower()
+    if not low:
+        return "unknown"
+    return _STATUS_ALIASES.get(low, low)
 
 
 def _validate_http_url(url: str) -> str:
@@ -191,6 +222,7 @@ class AutoDLProvider:
         "power": True,
         "release": True,
         "nonGpu": True,
+        "slurmAttachable": True,
     }
 
     def __init__(
@@ -221,6 +253,16 @@ class AutoDLProvider:
         self._cfg: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._tier_by_id: dict[str, str] = {}
+        self._tier_pool: ThreadPoolExecutor | None = None
+
+    def _get_tier_pool(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._tier_pool is None:
+                self._tier_pool = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="rexp-autodl-tier",
+                )
+            return self._tier_pool
 
     def _set_tier(self, inst_id: str, tier: str) -> None:
         with self._lock:
@@ -301,23 +343,31 @@ class AutoDLProvider:
         token: str = "",
         extra_headers: Mapping[str, str] | None = None,
         idempotent: bool = False,
+        timeout_s: float | None = None,
+        retries: int | None = None,
     ) -> Any:
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = token
         if extra_headers:
             headers.update(extra_headers)
+        eff_timeout = (
+            float(self.timeout_s)
+            if timeout_s is None
+            else min(float(self.timeout_s), max(0.05, float(timeout_s)))
+        )
+        eff_retries = self.retries if retries is None else max(0, int(retries))
         if self._custom_http:
-            res = self._http(f"{base}{path}", method=method, headers=headers, body=body, timeout_s=self.timeout_s)
+            res = self._http(f"{base}{path}", method=method, headers=headers, body=body, timeout_s=eff_timeout)
         else:
             res = _default_http_json(
                 f"{base}{path}",
                 method=method,
                 headers=headers,
                 body=body,
-                timeout_s=self.timeout_s,
+                timeout_s=eff_timeout,
                 idempotent=idempotent,
-                retries=self.retries,
+                retries=eff_retries,
                 retry_backoff_s=self.retry_backoff_s,
             )
         code = res.get("code")
@@ -325,21 +375,41 @@ class AutoDLProvider:
             raise RuntimeError(f"AutoDL {path}: {res.get('msg') or code}")
         return res.get("data")
 
-    def list_instances(self, *, page_index: int = 1, page_size: int = 50) -> dict[str, Any]:
+    def list_instances(
+        self,
+        *,
+        page_index: int = 1,
+        page_size: int = 50,
+        total_budget_s: float | None = None,
+    ) -> dict[str, Any]:
         web_tok = self._web_token()
         dev_tok = self._dev_token()
         if not web_tok and not dev_tok:
             return {"configured": False, "provider": self.id, "instances": [], "message": "AutoDL credentials not configured"}
 
-        instances: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        tier_errors: dict[str, str] = {}
-        eff_page_size = max(1, min(100, int(page_size)))
+        eff_budget_s = (
+            max(0.1, float(total_budget_s))
+            if total_budget_s is not None
+            else min(25.0, max(5.0, float(self.timeout_s) * 2.0))
+        )
+        deadline = time.monotonic() + eff_budget_s
+        eff_page_size = max(1, min(100, _int_or_default(page_size, 50)))
+        start_page = max(1, _int_or_default(page_index, 1))
 
-        if web_tok:
+        def _budget_retries(rem_s: float) -> int:
+            if total_budget_s is not None and rem_s < (float(self.timeout_s) + float(self.retry_backoff_s) + 1.0):
+                return 0
+            return self.retries
+
+        def _fetch_standard() -> tuple[list[dict[str, Any]], str | None]:
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
             try:
-                cur_page = max(1, int(page_index))
+                cur_page = start_page
                 for _ in range(_MAX_PAGES):
+                    rem_s = deadline - time.monotonic()
+                    if rem_s <= 0.0:
+                        return out, f"AutoDL list_instances budget exceeded ({eff_budget_s:g}s)"
                     data = self._call(
                         self._www_base,
                         "/api/v1/instance",
@@ -348,6 +418,8 @@ class AutoDLProvider:
                         token=web_tok,
                         extra_headers={"AppVersion": self._app_version()},
                         idempotent=True,
+                        timeout_s=min(float(self.timeout_s), max(0.05, rem_s)),
+                        retries=_budget_retries(rem_s),
                     )
                     rows = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
                     added = 0
@@ -355,17 +427,16 @@ class AutoDLProvider:
                         if not isinstance(r, Mapping):
                             continue
                         inst_id = str(r.get("uuid") or r.get("instance_uuid") or "").strip()
-                        if not inst_id or inst_id in seen_ids:
+                        if not inst_id or inst_id in seen:
                             continue
-                        seen_ids.add(inst_id)
+                        seen.add(inst_id)
                         self._set_tier(inst_id, "standard")
                         added += 1
                         host, port = _split_host_port(
                             str(r.get("proxy_host") or r.get("ssh_host") or ""),
                             r.get("ssh_port") or 22,
                         )
-                        raw_price = r.get("payg_price")
-                        price_milli = float(raw_price) if (isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool)) else 0.0
+                        price_milli = _float_or_default(r.get("payg_price"), 0.0)
                         start_mode = str(r.get("start_mode") or "").strip()
                         is_non_gpu = start_mode.lower() == "non_gpu"
                         gpu_hourly = round(price_milli / 1000.0, 3)
@@ -376,16 +447,19 @@ class AutoDLProvider:
                             or r.get("user_define_gpu_name")
                             or ""
                         ).strip()
-                        instances.append(
+                        raw_gpu_cnt = r.get("req_gpu_amount")
+                        if num_or_null(raw_gpu_cnt) is None:
+                            raw_gpu_cnt = r.get("gpu_count")
+                        out.append(
                             {
                                 "id": inst_id,
                                 "provider": self.id,
                                 "tier": "standard",
                                 "name": str(r.get("machine_alias") or inst_id),
                                 "region": str(r.get("region_name") or r.get("region_sign") or ""),
-                                "status": str(r.get("status") or "unknown"),
+                                "status": _normalize_status(r.get("status")),
                                 "gpuName": gpu_name,
-                                "gpuCount": int(r.get("req_gpu_amount") or r.get("gpu_count") or 0),
+                                "gpuCount": max(0, _int_or_default(raw_gpu_cnt, 0)),
                                 "hourlyPrice": eff_hourly,
                                 "gpuHourlyPrice": gpu_hourly,
                                 "nonGpuMode": is_non_gpu,
@@ -401,17 +475,23 @@ class AutoDLProvider:
                                 },
                             }
                         )
-                    max_page = int(data.get("max_page") or 1) if isinstance(data, Mapping) else 1
+                    max_page = max(1, _int_or_default(data.get("max_page"), 1)) if isinstance(data, Mapping) else 1
                     if added == 0 or cur_page >= max_page or len(rows or []) < eff_page_size:
                         break
                     cur_page += 1
             except Exception as exc:
-                tier_errors["standard"] = str(exc)
+                return out, str(exc)
+            return out, None
 
-        if dev_tok:
+        def _fetch_pro() -> tuple[list[dict[str, Any]], str | None]:
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
             try:
-                cur_page = max(1, int(page_index))
+                cur_page = start_page
                 for _ in range(_MAX_PAGES):
+                    rem_s = deadline - time.monotonic()
+                    if rem_s <= 0.0:
+                        return out, f"AutoDL list_instances budget exceeded ({eff_budget_s:g}s)"
                     data = self._call(
                         self._dev_base,
                         "/api/v1/dev/instance/pro/list",
@@ -419,6 +499,8 @@ class AutoDLProvider:
                         body={"page_index": cur_page, "page_size": eff_page_size},
                         token=dev_tok,
                         idempotent=True,
+                        timeout_s=min(float(self.timeout_s), max(0.05, rem_s)),
+                        retries=_budget_retries(rem_s),
                     )
                     rows = data.get("list") if isinstance(data, Mapping) else (data if isinstance(data, list) else [])
                     added = 0
@@ -426,9 +508,9 @@ class AutoDLProvider:
                         if not isinstance(r, Mapping):
                             continue
                         inst_id = str(r.get("instance_uuid") or r.get("uuid") or "").strip()
-                        if not inst_id or inst_id in seen_ids:
+                        if not inst_id or inst_id in seen:
                             continue
-                        seen_ids.add(inst_id)
+                        seen.add(inst_id)
                         self._set_tier(inst_id, "pro")
                         added += 1
                         pro_start_mode = str(r.get("start_mode") or "").strip()
@@ -445,28 +527,72 @@ class AutoDLProvider:
                             fallback_user=str(r.get("ssh_user") or "root"),
                             has_password=bool(r.get("root_password") or r.get("ssh_password")),
                         )
-                        instances.append(
+                        out.append(
                             {
                                 "id": inst_id,
                                 "provider": self.id,
                                 "tier": "pro",
                                 "name": str(r.get("name") or inst_id),
                                 "region": str(r.get("data_center") or ""),
-                                "status": str(r.get("status") or "unknown"),
+                                "status": _normalize_status(r.get("status")),
                                 "gpuName": pro_gpu_name,
-                                "gpuCount": int(r.get("gpu_count") or 0),
+                                "gpuCount": max(0, _int_or_default(r.get("gpu_count"), 0)),
                                 "startMode": pro_start_mode,
                                 "nonGpuMode": pro_start_mode.lower() == "non_gpu",
                                 "currency": "CNY",
                                 "ssh": pro_ssh,
                             }
                         )
-                    max_page = int(data.get("max_page") or 1) if isinstance(data, Mapping) else 1
+                    max_page = max(1, _int_or_default(data.get("max_page"), 1)) if isinstance(data, Mapping) else 1
                     if added == 0 or cur_page >= max_page or len(rows or []) < eff_page_size:
                         break
                     cur_page += 1
             except Exception as exc:
-                tier_errors["pro"] = str(exc)
+                return out, str(exc)
+            return out, None
+
+        std_insts: list[dict[str, Any]] = []
+        pro_insts: list[dict[str, Any]] = []
+        tier_errors: dict[str, str] = {}
+
+        if web_tok and dev_tok:
+            pool = self._get_tier_pool()
+            fut_std = pool.submit(_fetch_standard)
+            fut_pro = pool.submit(_fetch_pro)
+            rem_wait = max(0.0, deadline - time.monotonic())
+            done_set, _not_done = futures_wait([fut_std, fut_pro], timeout=rem_wait)
+            for tier_name, fut in (("standard", fut_std), ("pro", fut_pro)):
+                if fut in done_set:
+                    try:
+                        rows_t, err_t = fut.result()
+                        if tier_name == "standard":
+                            std_insts = rows_t
+                        else:
+                            pro_insts = rows_t
+                        if err_t:
+                            tier_errors[tier_name] = err_t
+                    except Exception as exc:
+                        tier_errors[tier_name] = str(exc)
+                else:
+                    fut.cancel()
+                    tier_errors[tier_name] = f"AutoDL list_instances budget exceeded ({eff_budget_s:g}s)"
+        elif web_tok:
+            std_insts, std_err = _fetch_standard()
+            if std_err:
+                tier_errors["standard"] = std_err
+        elif dev_tok:
+            pro_insts, pro_err = _fetch_pro()
+            if pro_err:
+                tier_errors["pro"] = pro_err
+
+        instances: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for inst in (*std_insts, *pro_insts):
+            iid = str(inst.get("id") or "")
+            if not iid or iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            instances.append(inst)
 
         result: dict[str, Any] = {"configured": True, "provider": self.id, "instances": instances}
         if tier_errors:
@@ -502,7 +628,7 @@ class AutoDLProvider:
             idempotent=True,
         )
         raw_assets = (data or {}).get("assets") if isinstance(data, Mapping) else 0
-        assets_milli = float(raw_assets) if (isinstance(raw_assets, (int, float)) and not isinstance(raw_assets, bool)) else 0.0
+        assets_milli = _float_or_default(raw_assets, 0.0)
         return {
             "configured": True,
             "provider": self.id,
@@ -534,8 +660,9 @@ class AutoDLProvider:
             if not isinstance(row, Mapping):
                 continue
             item = dict(row)
-            if "amount" in item and not isinstance(item["amount"], bool) and isinstance(item["amount"], (int, float)):
-                item["amountCny"] = round(float(item["amount"]) / 1000.0, 3)
+            amt_val = num_or_null(item.get("amount"))
+            if amt_val is not None:
+                item["amountCny"] = round(amt_val / 1000.0, 3)
             item.setdefault("currency", "CNY")
             normalized.append(item)
         return {"configured": True, "provider": self.id, "bills": normalized, "currency": "CNY"}
@@ -604,4 +731,11 @@ class AutoDLProvider:
         self._cfg = ctx.get_plugin_config() or {}
 
     def stop(self) -> None:
-        pass
+        with self._lock:
+            pool = self._tier_pool
+            self._tier_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)

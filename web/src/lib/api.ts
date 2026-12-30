@@ -22,6 +22,7 @@ import type {
   ColabStatus,
   ColabSubmitPayload,
   CreatedApiKey,
+  DeleteContainerImageResponse,
   FutureProviderBlueprint,
   GpuActionDetails,
   HealthReport,
@@ -226,6 +227,8 @@ export const api = {
   fetchJobsContainers,
   /** Writer: pull an OCI image into a shared `.sqsh` through a CPU Slurm job (`enroot import`). */
   importContainerImage,
+  /** Admin: safely delete a cached `.sqsh` image inside the Hub's configured imageDirs. */
+  deleteContainerImage,
 
   // ── Event-driven GPU borrowing (`/api/preemption/*`, see the named exports below) ──
   fetchPreemptionStatus,
@@ -396,6 +399,27 @@ export async function importContainerImage(payload: ImportContainerRequest): Pro
   const raw = await apiJson<unknown>("/api/plugins/jobs/containers/import", post(importBody(payload)));
   assertOk(raw, "镜像导入提交失败");
   return normalizeImportResult(raw, payload.image);
+}
+
+/**
+ * `DELETE /api/plugins/jobs/containers/images?path=<sqsh>` (admin): deletes a cached `.sqsh`
+ * image inside the Hub's configured `imageDirs`. Failures preserve the Hub code
+ * (`INVALID_IMAGE_PATH`, `FORBIDDEN_IMAGE_PATH`, `SYMLINK_REFUSED`, `IMAGE_NOT_FOUND`, `FORBIDDEN`).
+ */
+export async function deleteContainerImage(path: string): Promise<DeleteContainerImageResponse> {
+  const trimmed = String(path ?? "").trim();
+  if (!trimmed) throw new ApiError("缺少要删除的镜像路径", 400, "INVALID_IMAGE_PATH");
+  const qs = new URLSearchParams({ path: trimmed }).toString();
+  const raw = await apiJson<{ ok?: unknown; path?: unknown; deleted?: unknown }>(
+    `/api/plugins/jobs/containers/images?${qs}`,
+    { method: "DELETE" }
+  );
+  assertOk(raw, "删除容器镜像失败");
+  return {
+    ok: true,
+    path: typeof raw.path === "string" && raw.path ? raw.path : trimmed,
+    deleted: raw.deleted !== false,
+  };
 }
 
 /**

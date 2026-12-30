@@ -62,7 +62,9 @@ class TestMcpParameterNormalization(unittest.TestCase):
         self.assertEqual(norm["container_name"], "dev-ct")
         self.assertEqual(norm["container_save"], "/mnt/zone-shared/images/out.sqsh")
         self.assertIs(norm["container_mount_home"], False)
-        self.assertIsNone(validate_mcp_tool_arguments("slurm_submit_job", norm))
+        norm_checked, val_ok_err = validate_mcp_tool_arguments("slurm_submit_job", norm)
+        self.assertIsNone(val_ok_err)
+        self.assertEqual(norm_checked, norm)
 
         # snake_case -> camelCase for tools with camelCase canonical keys
         b64 = base64.b64encode(b"print('ok')\n").decode("ascii")
@@ -175,10 +177,11 @@ class TestMcpParameterNormalization(unittest.TestCase):
         self.assertIn("Conflicting duplicate parameters", err_files_diff or "")
 
         # Genuinely unknown parameter still fails validation
-        val_err = validate_mcp_tool_arguments(
+        norm_bad, val_err = validate_mcp_tool_arguments(
             "slurm_submit_job",
             {"name": "bad", "command": "echo hi", "totallyUnknownField": 123},
         )
+        self.assertIsNone(norm_bad)
         self.assertIsNotNone(val_err)
         self.assertIn("Unknown parameter(s)", val_err or "")
         self.assertIn("totallyUnknownField", val_err or "")

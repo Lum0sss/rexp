@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { memo, useMemo } from "react";
 import { Activity, Flame, HardDrive, Server, Thermometer, Zap } from "lucide-react";
 import { formatMiB, percentOf, TEMP_HOT_C, TEMP_WARM_C, tempLevel } from "../../lib/format";
 import { cn } from "../../lib/utils";
@@ -41,11 +41,29 @@ function splitWatts(w: number): { value: string; unit: string } {
   return { value: String(Math.round(w)), unit: "W" };
 }
 
+interface FleetSummaryProps {
+  nodes: NodeSnapshot[];
+  summary: ClusterSummary | undefined;
+}
+
+function sameFleetSummaryProps(a: FleetSummaryProps, b: FleetSummaryProps): boolean {
+  if (a.summary !== b.summary) return false;
+  if (a.nodes === b.nodes) return true;
+  if (a.nodes.length !== b.nodes.length) return false;
+  for (let i = 0; i < a.nodes.length; i += 1) {
+    const na = a.nodes[i];
+    const nb = b.nodes[i];
+    if (na === nb) continue;
+    if (na.id !== nb.id || na.name !== nb.name || na.gpus !== nb.gpus) return false;
+  }
+  return true;
+}
+
 /**
  * Fleet summary — one slim band of six readouts. Each answers a question in plain words
  * ("可立即分配", "全部低于 70°C") rather than showing a bare number on its own card.
  */
-export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summary: ClusterSummary | undefined }) {
+export const FleetSummary = memo(function FleetSummary({ nodes, summary }: FleetSummaryProps) {
   // One aggregation for the whole fleet — the exact `nodeAgg` the cards, rows and drawer use, so
   // "空闲 / 总数 / 故障屏蔽" can never disagree between the band and the cards below it. Busy and
   // average compute use the Hub's pmon-aware rule (lib/fleet `isGpuBusy` / `effectiveGpuUtil`),
@@ -171,4 +189,4 @@ export function FleetSummary({ nodes, summary }: { nodes: NodeSnapshot[]; summar
       />
     </section>
   );
-}
+}, sameFleetSummaryProps);

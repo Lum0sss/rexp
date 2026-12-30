@@ -23,7 +23,8 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
+from urllib.parse import unquote as _url_unquote
 import weakref
 
 from rexp.hub.job_staging import (
@@ -43,6 +44,7 @@ from rexp.hub.kernel.contracts import (
     build_safe_remote_log_tail_cmd,
     evaluate_node_free_vram,
     extract_external_threshold_overrides,
+    is_container_rexp_comment,
     is_safe_local_log_path,
     is_safe_remote_log_path,
     is_strictly_pending_slurm_job,
@@ -1126,6 +1128,28 @@ def _is_cloud_stage_target(
             _is_local_node_name(n, _find_store_node_for_slurm(store, n) if store is not None else None)
             for n in req_nodes
         )
+    elif store is not None and hasattr(store, "list_nodes"):
+        try:
+            stored_nodes = list(store.list_nodes() or [])
+        except Exception:
+            stored_nodes = []
+        has_remote_node = False
+        for sn in stored_nodes:
+            if not isinstance(sn, Mapping):
+                continue
+            ssh_cfg = sn.get("ssh")
+            has_ssh = isinstance(ssh_cfg, Mapping) and bool(
+                str(ssh_cfg.get("host") or ssh_cfg.get("alias") or "").strip()
+            )
+            if not has_ssh:
+                continue
+            n_id = str(sn.get("slurmNode") or sn.get("id") or "").strip()
+            if n_id and not _is_local_node_name(n_id, sn):
+                has_remote_node = True
+                break
+        is_local_only = not has_remote_node
+    else:
+        is_local_only = True
     return False, is_local_only
 
 
@@ -1244,12 +1268,12 @@ def _resolve_stage_candidate_urls(
             _add(f"{rt_scheme}://{rt_bind}:{rt_port}")
 
     # Only fall back to bound loopback when targeting the Hub host itself or in single-node local Hub mode
-    # (NEVER emit an unconfigured hardcoded `http://127.0.0.1:8765`!)
+    # (NEVER emit loopback 127.0.0.1 to remote bare-metal nodes or an arbitrary hardcoded port!)
     if not urls:
         stage_srv = get_stage_download_server(ctx)
         if stage_srv is not None and is_local_hub_only:
             _add(stage_srv.base_url)
-        elif rt_port is not None and (is_local_hub_only or rt_host in ("", "127.0.0.1", "localhost", "::1")):
+        elif rt_port is not None and is_local_hub_only:
             _add(f"{rt_scheme}://127.0.0.1:{rt_port}")
     return urls
 
@@ -3107,6 +3131,24 @@ def _set_env_probe_cache_entry(
         bucket[clean_name] = (time.monotonic(), float(ttl_s), dict(payload) if payload is not None else None)
 
 
+def invalidate_env_probe_cache(ctx: Any, node_name: str | None = None) -> None:
+    """Evict one node or all nodes from the per-host `_ENV_PROBE_CACHE`."""
+    host_obj, _ = _extract_host_and_registry(ctx)
+    scope_owner = getattr(ctx, "store", None) or host_obj or ctx
+    clean_name = str(node_name or "").strip() if node_name is not None else ""
+    with _ENV_PROBE_CACHE_LOCK:
+        try:
+            bucket = _ENV_PROBE_CACHE.get(scope_owner)
+        except TypeError:
+            bucket = None
+        if not bucket:
+            return
+        if clean_name:
+            bucket.pop(clean_name, None)
+        else:
+            bucket.clear()
+
+
 def resolve_node_env_profile(
     ctx: Any,
     node_name: str,
@@ -3114,6 +3156,7 @@ def resolve_node_env_profile(
     *,
     probe_live: bool = False,
     node_unavailable: bool = False,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Resolve merged environment / model dir / recommended Python inventory for a node.
 
@@ -3223,7 +3266,10 @@ def resolve_node_env_profile(
 
     # (d) Cached live probe via SshRunner (or local), skipping unavailable & Windows nodes
     now_mono = time.monotonic()
-    cache_hit, probed_layer = _get_env_probe_cache_entry(ctx, clean_name, now_mono)
+    if force_refresh and probe_live:
+        cache_hit, probed_layer = False, None
+    else:
+        cache_hit, probed_layer = _get_env_probe_cache_entry(ctx, clean_name, now_mono)
 
     if (
         not cache_hit
@@ -3458,17 +3504,278 @@ class _SingleFlightRetry(Exception):
     """Internal signal telling single-flight followers to re-elect a leader when an async leader is cancelled."""
 
 
-class _InFlightWaitPoll:
-    __slots__ = ("event", "sched_id", "result", "error", "_waiter_lock", "_async_waiters", "_done")
+def _collect_container_node_support(
+    _ctx: Any,
+    *,
+    slurm_nodes: Sequence[Mapping[str, Any]],
+    probe_live: bool = False,
+    force_refresh: bool = False,
+) -> tuple[list[str], list[str], list[str], dict[str, dict[str, Any] | None]]:
+    """Collect Enroot+Pyxis container support status across Slurm nodes."""
+    store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
+    store_nodes_by_slurm: dict[str, Mapping[str, Any]] = {}
+    for sn in _ctx.store.list_nodes():
+        if not isinstance(sn, Mapping):
+            continue
+        sid = str(sn.get("id") or "").strip()
+        ss = str(sn.get("slurmNode") or sid).strip()
+        if sid:
+            store_nodes_by_id[sid] = sn
+        if ss:
+            store_nodes_by_slurm[ss] = sn
 
-    def __init__(self, sched_id: int) -> None:
+    prepared: list[tuple[str, dict[str, Any], bool]] = []
+    for raw_n in slurm_nodes or ():
+        if not isinstance(raw_n, Mapping):
+            continue
+        n_name = str(raw_n.get("name") or "").strip()
+        if not n_name:
+            continue
+        st_node = store_nodes_by_slurm.get(n_name) or store_nodes_by_id.get(n_name)
+        env_node_ctx: dict[str, Any] = dict(st_node) if isinstance(st_node, Mapping) else {}
+        env_node_ctx.setdefault("id", n_name)
+        if not env_node_ctx.get("partitions"):
+            env_node_ctx["partitions"] = list(raw_n.get("partitions") or [])
+        if not env_node_ctx.get("features"):
+            env_node_ctx["features"] = list(raw_n.get("features") or [])
+        raw_states = {str(s).upper() for s in (raw_n.get("state") or [])}
+        node_unavail = bool(raw_states & _UNAVAILABLE_NODE_STATES)
+        prepared.append((n_name, env_node_ctx, node_unavail))
+
+    profiles: dict[str, dict[str, Any]] = {}
+    if probe_live and len(prepared) > 1:
+        probe_targets = [p for p in prepared if not p[2] and not _is_windows_env_node(p[1])]
+        if len(probe_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as pool:
+                futs = [
+                    (
+                        pname,
+                        pool.submit(
+                            resolve_node_env_profile,
+                            _ctx,
+                            pname,
+                            pctx,
+                            probe_live=True,
+                            node_unavailable=False,
+                            force_refresh=force_refresh,
+                        ),
+                    )
+                    for pname, pctx, _ in probe_targets
+                ]
+                for pname, fut in futs:
+                    profiles[pname] = fut.result()
+
+    supported: list[str] = []
+    unsupported: list[str] = []
+    unknown: list[str] = []
+    rt_by_node: dict[str, dict[str, Any] | None] = {}
+    for n_name, env_node_ctx, node_unavail in prepared:
+        prof = profiles.get(n_name)
+        if prof is None:
+            prof = resolve_node_env_profile(
+                _ctx,
+                n_name,
+                env_node_ctx,
+                probe_live=probe_live and not node_unavail,
+                node_unavailable=node_unavail,
+                force_refresh=force_refresh,
+            )
+        ct_rt = prof.get("containerRuntime") if isinstance(prof, Mapping) else None
+        rt_by_node[n_name] = dict(ct_rt) if isinstance(ct_rt, Mapping) else None
+        if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is True:
+            supported.append(n_name)
+        elif isinstance(ct_rt, Mapping) and ct_rt.get("supported") is False:
+            unsupported.append(n_name)
+        else:
+            unknown.append(n_name)
+    return sorted(supported), sorted(unsupported), sorted(unknown), rt_by_node
+
+
+def _validate_job_placement(
+    ctx: Any,
+    sched: Any,
+    *,
+    partition: str | None = None,
+    nodelist: Sequence[str] = (),
+    candidate_nodes: Sequence[str] = (),
+    exclude_nodes: Sequence[str] = (),
+    project: str | None = None,
+    requires_container: bool = False,
+    ignore_reservation: bool = False,
+    is_admin: bool = False,
+    slurm_nodes: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Unified placement validator shared by `submit_job`, `update_job`, and `import_container_image`.
+
+    Enforces Enroot+Pyxis container support on target nodes/candidates/partitions,
+    expands `candidate_nodes` into `(partition, exclude_nodes)`, and enforces project node reservations.
+    """
+    eff_part = partition
+    eff_nl = list(nodelist)
+    eff_cands = list(candidate_nodes)
+    eff_ex = list(exclude_nodes)
+
+    reservations = _load_node_reservations(ctx.store)
+    nodes_list: list[Mapping[str, Any]] | None = list(slurm_nodes) if slurm_nodes is not None else None
+    if nodes_list is None and (eff_cands or (reservations and not ignore_reservation) or requires_container):
+        try:
+            nodes_list = list(sched.list_nodes() or [])
+        except Exception:
+            nodes_list = None
+
+    if requires_container:
+        ct_supported, ct_unsupported, _ct_unknown, _ct_rt_map = _collect_container_node_support(
+            ctx,
+            slurm_nodes=nodes_list or [],
+            probe_live=False,
+        )
+        unsupported_set = set(ct_unsupported)
+        if eff_nl:
+            bad_nodes = [n for n in eff_nl if n in unsupported_set]
+            if bad_nodes:
+                raise RouteError(
+                    400,
+                    f"Enroot+Pyxis container execution is not supported on node(s): {', '.join(bad_nodes)}. "
+                    f"Supported nodes: {', '.join(ct_supported) or 'none'}",
+                    code="CONTAINER_UNSUPPORTED_ON_NODE",
+                    details={
+                        "unsupportedNodes": bad_nodes,
+                        "supportedNodes": ct_supported,
+                    },
+                )
+        elif eff_cands:
+            bad_cands = [n for n in eff_cands if n in unsupported_set]
+            good_cands = [n for n in eff_cands if n not in unsupported_set]
+            if not good_cands:
+                raise RouteError(
+                    400,
+                    f"Enroot+Pyxis container execution is not supported on any candidate node "
+                    f"({', '.join(bad_cands)}). Supported nodes: {', '.join(ct_supported) or 'none'}",
+                    code="CONTAINER_UNSUPPORTED_ON_NODE",
+                    details={
+                        "unsupportedNodes": bad_cands,
+                        "supportedNodes": ct_supported,
+                    },
+                )
+            if bad_cands:
+                eff_cands = good_cands
+                eff_ex = list(dict.fromkeys([*eff_ex, *bad_cands]))
+        elif nodes_list and unsupported_set:
+            clean_part = str(eff_part or "").strip().rstrip("*")
+            pool_nodes: list[str] = []
+            for sn in nodes_list:
+                if not isinstance(sn, Mapping):
+                    continue
+                sn_name = str(sn.get("name") or "").strip()
+                if not sn_name:
+                    continue
+                if clean_part:
+                    p_list, _ = _node_partitions_normalized(sn)
+                    if clean_part not in p_list:
+                        continue
+                pool_nodes.append(sn_name)
+            if pool_nodes and all(n in unsupported_set for n in pool_nodes):
+                raise RouteError(
+                    400,
+                    f"Enroot+Pyxis container execution is not supported on any node in target partition "
+                    f"'{clean_part or 'default'}' ({', '.join(pool_nodes)}). "
+                    f"Supported nodes: {', '.join(ct_supported) or 'none'}",
+                    code="CONTAINER_UNSUPPORTED_ON_NODE",
+                    details={
+                        "unsupportedNodes": pool_nodes,
+                        "supportedNodes": ct_supported,
+                    },
+                )
+            auto_excl_ct = sorted(n for n in pool_nodes if n in unsupported_set)
+            if auto_excl_ct:
+                eff_ex = list(dict.fromkeys([*eff_ex, *auto_excl_ct]))
+
+    if eff_cands:
+        cand_part, _ = _expand_candidate_nodes(
+            sched,
+            eff_cands,
+            partition=eff_part,
+            exclude_nodes=eff_ex,
+            slurm_nodes=nodes_list,
+        )
+        allowed_cands, res_excluded = _enforce_node_reservations(
+            ctx,
+            project=project,
+            nodelist=[],
+            candidate_nodes=eff_cands,
+            exclude_nodes=eff_ex,
+            ignore_reservation=ignore_reservation,
+            is_admin=is_admin,
+            slurm_nodes=nodes_list,
+            partition=cand_part,
+        )
+        cand_part, merged_excl = _expand_candidate_nodes(
+            sched,
+            allowed_cands,
+            partition=cand_part,
+            exclude_nodes=res_excluded,
+            slurm_nodes=nodes_list,
+        )
+        eff_part = cand_part
+        eff_nl = []
+        eff_cands = allowed_cands
+        eff_ex = merged_excl
+    else:
+        _, merged_excl = _enforce_node_reservations(
+            ctx,
+            project=project,
+            nodelist=eff_nl,
+            candidate_nodes=[],
+            exclude_nodes=eff_ex,
+            ignore_reservation=ignore_reservation,
+            is_admin=is_admin,
+            slurm_nodes=nodes_list,
+            partition=eff_part,
+        )
+        eff_ex = merged_excl
+
+    return {
+        "partition": eff_part,
+        "nodelist": eff_nl,
+        "candidate_nodes": eff_cands,
+        "exclude_nodes": eff_ex,
+        "slurm_nodes": nodes_list,
+    }
+
+
+class _InFlightWaitPoll:
+    __slots__ = (
+        "event",
+        "sched_id",
+        "sched_ref",
+        "started_at",
+        "cache_gen",
+        "result",
+        "error",
+        "_waiter_lock",
+        "_async_waiters",
+        "_done",
+    )
+
+    def __init__(self, sched: Any, *, started_at: float, cache_gen: int) -> None:
         self.event = threading.Event()
-        self.sched_id = sched_id
+        self.sched_id = id(sched)
+        try:
+            self.sched_ref: Any = weakref.ref(sched)
+        except TypeError:
+            self.sched_ref = None
+        self.started_at = float(started_at)
+        self.cache_gen = int(cache_gen)
         self.result: dict[str, dict[str, Any]] = {}
         self.error: Exception | None = None
         self._waiter_lock = threading.Lock()
         self._async_waiters: list[tuple[Any, Any]] = []
         self._done = False
+
+    def matches_sched(self, sched: Any) -> bool:
+        if self.sched_ref is not None:
+            return self.sched_ref() is sched
+        return self.sched_id == id(sched)
 
     def _resolve_future(self, loop: Any, fut: Any) -> None:
         def _set() -> None:
@@ -3529,9 +3836,22 @@ class JobWaitBroker:
         self._poll_lock = threading.Lock()
         self._cached_at = 0.0
         self._cached_sched_id = 0
+        self._cached_sched_ref: Any = None
         self._cached_map: dict[str, dict[str, Any]] = {}
         self._cache_gen = 0
         self._inflight: _InFlightWaitPoll | None = None
+
+    def _cache_matches_sched(self, sched: Any) -> bool:
+        if self._cached_sched_ref is not None:
+            return self._cached_sched_ref() is sched
+        return self._cached_sched_id == id(sched)
+
+    def _remember_cached_sched(self, sched: Any) -> None:
+        self._cached_sched_id = id(sched)
+        try:
+            self._cached_sched_ref = weakref.ref(sched)
+        except TypeError:
+            self._cached_sched_ref = None
 
     def signal_stop(self) -> None:
         self.stop_event.set()
@@ -3543,8 +3863,10 @@ class JobWaitBroker:
         with self._poll_lock:
             self._cached_at = 0.0
             self._cached_sched_id = 0
+            self._cached_sched_ref = None
             self._cached_map = {}
             self._cache_gen += 1
+            self._inflight = None
 
     def acquire_slot(self, caller_id: str) -> None:
         user_key = str(caller_id or "").strip() or "local-admin"
@@ -3580,14 +3902,15 @@ class JobWaitBroker:
         """Single-flight cached `sched.list_jobs()` returning `{jobId: job_dict}`.
 
         When `force_refresh=True`, bypasses any warm cache entry and ensures the returned
-        snapshot comes from a poll that started after this call (preventing stale pre-submit
-        cache entries from falsely declaring a freshly submitted job completed).
+        snapshot comes from a poll that started at or after this call on the current cache generation
+        (allowing concurrent `force_refresh` callers to coalesce onto a fresh in-flight poll).
         """
-        sched_id = id(sched)
         need_fresh = bool(force_refresh)
+        caller_started_at = time.monotonic()
         while True:
             now = time.monotonic()
             flight_to_wait: _InFlightWaitPoll | None = None
+            can_use_flight = False
             own_flight: _InFlightWaitPoll | None = None
             start_gen = 0
 
@@ -3595,22 +3918,26 @@ class JobWaitBroker:
                 if (
                     not need_fresh
                     and self.cache_ttl_s > 0.0
-                    and self._cached_sched_id == sched_id
+                    and self._cache_matches_sched(sched)
                     and self._cached_at > 0.0
                     and (now - self._cached_at) < self.cache_ttl_s
                 ):
                     return dict(self._cached_map)
-                if self._inflight is not None and self._inflight.sched_id == sched_id:
+                if self._inflight is not None and self._inflight.matches_sched(sched):
                     flight_to_wait = self._inflight
+                    can_use_flight = (not need_fresh) or (
+                        flight_to_wait.started_at >= caller_started_at
+                        and flight_to_wait.cache_gen == self._cache_gen
+                    )
                 else:
-                    own_flight = _InFlightWaitPoll(sched_id)
+                    own_flight = _InFlightWaitPoll(sched, started_at=now, cache_gen=self._cache_gen)
                     self._inflight = own_flight
                     start_gen = self._cache_gen
 
             if flight_to_wait is not None:
                 flight_to_wait.event.wait()
-                if need_fresh:
-                    # Pre-existing flight may have started before our job was submitted; loop to start a fresh poll.
+                if not can_use_flight:
+                    # Pre-existing flight started before our call or before an invalidation; loop for a fresh poll.
                     continue
                 if flight_to_wait.error is not None:
                     if isinstance(flight_to_wait.error, _SingleFlightRetry):
@@ -3630,7 +3957,7 @@ class JobWaitBroker:
                 with self._poll_lock:
                     if self._cache_gen == start_gen:
                         self._cached_at = time.monotonic()
-                        self._cached_sched_id = sched_id
+                        self._remember_cached_sched(sched)
                         self._cached_map = dict(active_map)
                     if self._inflight is own_flight:
                         self._inflight = None
@@ -3654,11 +3981,12 @@ class JobWaitBroker:
         import asyncio
         import anyio
 
-        sched_id = id(sched)
         need_fresh = bool(force_refresh)
+        caller_started_at = time.monotonic()
         while True:
             now = time.monotonic()
             flight_to_wait: _InFlightWaitPoll | None = None
+            can_use_flight = False
             own_flight: _InFlightWaitPoll | None = None
             start_gen = 0
 
@@ -3666,15 +3994,19 @@ class JobWaitBroker:
                 if (
                     not need_fresh
                     and self.cache_ttl_s > 0.0
-                    and self._cached_sched_id == sched_id
+                    and self._cache_matches_sched(sched)
                     and self._cached_at > 0.0
                     and (now - self._cached_at) < self.cache_ttl_s
                 ):
                     return dict(self._cached_map)
-                if self._inflight is not None and self._inflight.sched_id == sched_id:
+                if self._inflight is not None and self._inflight.matches_sched(sched):
                     flight_to_wait = self._inflight
+                    can_use_flight = (not need_fresh) or (
+                        flight_to_wait.started_at >= caller_started_at
+                        and flight_to_wait.cache_gen == self._cache_gen
+                    )
                 else:
-                    own_flight = _InFlightWaitPoll(sched_id)
+                    own_flight = _InFlightWaitPoll(sched, started_at=now, cache_gen=self._cache_gen)
                     self._inflight = own_flight
                     start_gen = self._cache_gen
 
@@ -3687,7 +4019,7 @@ class JobWaitBroker:
                 except _SingleFlightRetry:
                     # Leader was cancelled; loop back to re-elect a fresh leader without failing followers.
                     continue
-                if need_fresh:
+                if not can_use_flight:
                     continue
                 return res
 
@@ -3702,7 +4034,7 @@ class JobWaitBroker:
                 with self._poll_lock:
                     if self._cache_gen == start_gen:
                         self._cached_at = time.monotonic()
-                        self._cached_sched_id = sched_id
+                        self._remember_cached_sched(sched)
                         self._cached_map = dict(active_map)
                     if self._inflight is own_flight:
                         self._inflight = None
@@ -3785,8 +4117,18 @@ def release_waiter_slot(ctx: Any, caller_id: str) -> None:
     get_job_wait_broker(ctx).release_slot(caller_id)
 
 
-def validate_wait_request(ctx: Any, sched: Any, req: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate `/api/plugins/jobs/wait` parameters & verify caller ownership with batch `squeue`+`sacct`."""
+def validate_wait_request(
+    ctx: Any,
+    sched: Any,
+    req: Mapping[str, Any],
+    *,
+    acquire_slot: bool = False,
+) -> dict[str, Any]:
+    """Validate `/api/plugins/jobs/wait` parameters & verify caller ownership with batch `squeue`+`sacct`.
+
+    When `acquire_slot=True`, acquires the waiter concurrency slot immediately after lexical validation
+    and BEFORE any `squeue`/`sacct` I/O (automatically releasing on any subsequent error).
+    """
     req_dict = dict(req) if isinstance(req, Mapping) else {}
     caller = _require_authenticated(req_dict)
     eff_sched = sched if sched is not None else _require_scheduler(ctx)
@@ -3846,37 +4188,46 @@ def validate_wait_request(ctx: Any, sched: Any, req: Mapping[str, Any]) -> dict[
     if mode not in ("any", "all"):
         raise RouteError(400, "mode must be 'any' or 'all'", code="INVALID_WAIT_REQUEST")
 
-    broker = get_job_wait_broker(ctx)
-    try:
-        active_map = broker.list_active_jobs(eff_sched)
-        # If any requested job is missing from a warm cache snapshot (e.g. submitted milliseconds ago
-        # via another endpoint or out-of-band CLI sbatch), force one fresh squeue poll before concluding
-        # it has already left the queue.
-        if any(jid not in active_map for jid in job_ids):
-            active_map = broker.list_active_jobs(eff_sched, force_refresh=True)
-    except Exception as exc:
-        raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
-
-    sacct_map: dict[str, dict[str, Any]] = {}
-    if is_auth_enforced_non_admin(caller):
-        missing_ids = [jid for jid in job_ids if jid not in active_map]
-        if missing_ids:
-            sacct_map = _batch_get_sacct_jobs(eff_sched, missing_ids)
-        for jid in job_ids:
-            detail_for_check = active_map.get(jid) or sacct_map.get(jid)
-            _verify_slurm_job_ownership(
-                ctx,
-                eff_sched,
-                caller,
-                jid,
-                detail=detail_for_check,
-                require_cancel_user=False,
-                allow_detail_lookup=False,
-            )
-
     caller_id, _, _ = caller_identity(caller)
+    eff_caller_id = caller_id or "local-admin"
+    broker = get_job_wait_broker(ctx)
+    if acquire_slot:
+        broker.acquire_slot(eff_caller_id)
+
+    try:
+        try:
+            active_map = broker.list_active_jobs(eff_sched)
+            # If any requested job is missing from a warm cache snapshot (e.g. submitted milliseconds ago
+            # via another endpoint or out-of-band CLI sbatch), force one fresh squeue poll before concluding
+            # it has already left the queue.
+            if any(jid not in active_map for jid in job_ids):
+                active_map = broker.list_active_jobs(eff_sched, force_refresh=True)
+        except Exception as exc:
+            raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
+
+        sacct_map: dict[str, dict[str, Any]] = {}
+        if is_auth_enforced_non_admin(caller):
+            missing_ids = [jid for jid in job_ids if jid not in active_map]
+            if missing_ids:
+                sacct_map = _batch_get_sacct_jobs(eff_sched, missing_ids)
+            for jid in job_ids:
+                detail_for_check = active_map.get(jid) or sacct_map.get(jid)
+                _verify_slurm_job_ownership(
+                    ctx,
+                    eff_sched,
+                    caller,
+                    jid,
+                    detail=detail_for_check,
+                    require_cancel_user=False,
+                    allow_detail_lookup=False,
+                )
+    except BaseException:
+        if acquire_slot:
+            broker.release_slot(eff_caller_id)
+        raise
+
     return {
-        "caller_id": caller_id or "local-admin",
+        "caller_id": eff_caller_id,
         "job_ids": job_ids,
         "timeout_s": timeout_s,
         "poll_s": poll_s,
@@ -3884,6 +4235,7 @@ def validate_wait_request(ctx: Any, sched: Any, req: Mapping[str, Any]) -> dict[
         "active_map": active_map,
         "completed_map": dict(sacct_map),
         "stop_event": broker.stop_event,
+        "slot_acquired": bool(acquire_slot),
     }
 
 
@@ -3956,8 +4308,9 @@ def finalize_wait_result(
     timed_out: bool,
     active_map: Mapping[str, Mapping[str, Any]],
     completed_map: Mapping[str, Mapping[str, Any]] | None = None,
+    sacct_retry_delays: Sequence[float] = (0.5, 1.0),
 ) -> dict[str, Any]:
-    """Assemble final `/api/plugins/jobs/wait` payload using batch `get_sacct_jobs(done_ids)`."""
+    """Assemble final `/api/plugins/jobs/wait` payload using batch `get_sacct_jobs(done_ids)` with flush retry."""
     done_ids: list[str] = []
     remaining_ids: list[str] = []
     for jid in job_ids:
@@ -3973,7 +4326,21 @@ def finalize_wait_result(
         for jid in done_ids
         if jid not in active_map and not (completed_map is not None and jid in completed_map)
     ]
-    sacct_by_id = _batch_get_sacct_jobs(sched, need_sacct) if need_sacct else {}
+    sacct_by_id: dict[str, dict[str, Any]] = {}
+    if need_sacct:
+        sacct_by_id = _batch_get_sacct_jobs(sched, need_sacct)
+        missing_sacct = [jid for jid in need_sacct if jid not in sacct_by_id]
+        if missing_sacct and (hasattr(sched, "get_sacct_jobs") or hasattr(sched, "get_sacct_job")):
+            stop_ev = get_job_wait_broker(ctx).stop_event
+            for delay_s in sacct_retry_delays:
+                if not missing_sacct or stop_ev.is_set():
+                    break
+                if delay_s > 0 and stop_ev.wait(float(delay_s)):
+                    break
+                retry_res = _batch_get_sacct_jobs(sched, missing_sacct)
+                if retry_res:
+                    sacct_by_id.update(retry_res)
+                missing_sacct = [jid for jid in need_sacct if jid not in sacct_by_id]
 
     completed_out: list[dict[str, Any]] = []
     for jid in done_ids:
@@ -4634,6 +5001,7 @@ class JobsModulePlugin:
                     owner_users=None if is_explicit_root_job else remote_owner_users,
                     owner_uid=None if is_explicit_root_job else job_uid_for_log,
                     require_owner_drop=require_drop,
+                    squashed_log_roots=getattr(sched, "squashed_log_roots", None) or [],
                 )
                 res = ctx.ssh_runner.exec(store_node["ssh"], cmd, timeout_s=10.0)
                 if res.get("ok"):
@@ -4774,6 +5142,7 @@ class JobsModulePlugin:
                         lines,
                         expected_uids=local_expected_uids,
                         allowed_root=matched_local_root,
+                        squashed_log_roots=getattr(sched, "squashed_log_roots", None) or [],
                     )
                     return {
                         "ok": True,
@@ -4837,7 +5206,8 @@ class JobsModulePlugin:
 
             try:
                 if raw_archive_path:
-                    label = str(headers.get("x-rexp-stage-label") or "").strip()
+                    raw_hdr_label = str(headers.get("x-rexp-stage-label") or "").strip()
+                    label = _url_unquote(raw_hdr_label) if raw_hdr_label else ""
                     expected_sha = str(headers.get("x-rexp-stage-sha256") or "").strip()
                     raw_ttl = headers.get("x-rexp-stage-ttl")
                     ttl_s = parse_strict_int(raw_ttl, "X-REXP-Stage-TTL") if raw_ttl not in (None, "") else None
@@ -5011,125 +5381,22 @@ class JobsModulePlugin:
                     "ignoreReservation",
                     default=False,
                 )
-                reservations = _load_node_reservations(ctx.store)
-                slurm_nodes_for_submit: list[dict[str, Any]] | None = None
-                if spec.candidate_nodes or (reservations and not ignore_reservation) or container_spec is not None:
-                    try:
-                        slurm_nodes_for_submit = list(sched.list_nodes() or [])
-                    except Exception:
-                        slurm_nodes_for_submit = None
-
-                if container_spec is not None:
-                    ct_supported_nodes, ct_unsupported_nodes, _ct_unknown, _ct_rt_map = _collect_container_node_support(
-                        ctx,
-                        slurm_nodes=slurm_nodes_for_submit or [],
-                        probe_live=False,
-                    )
-                    unsupported_set = set(ct_unsupported_nodes)
-                    if spec.nodelist:
-                        bad_nodes = [n for n in spec.nodelist if n in unsupported_set]
-                        if bad_nodes:
-                            raise RouteError(
-                                400,
-                                f"Enroot+Pyxis container execution is not supported on node(s): {', '.join(bad_nodes)}. "
-                                f"Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
-                                code="CONTAINER_UNSUPPORTED_ON_NODE",
-                                details={
-                                    "unsupportedNodes": bad_nodes,
-                                    "supportedNodes": ct_supported_nodes,
-                                },
-                            )
-                    elif spec.candidate_nodes:
-                        bad_cands = [n for n in spec.candidate_nodes if n in unsupported_set]
-                        good_cands = [n for n in spec.candidate_nodes if n not in unsupported_set]
-                        if not good_cands:
-                            raise RouteError(
-                                400,
-                                f"Enroot+Pyxis container execution is not supported on any candidate node "
-                                f"({', '.join(bad_cands)}). Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
-                                code="CONTAINER_UNSUPPORTED_ON_NODE",
-                                details={
-                                    "unsupportedNodes": bad_cands,
-                                    "supportedNodes": ct_supported_nodes,
-                                },
-                            )
-                        if bad_cands:
-                            spec.candidate_nodes = good_cands
-                            spec.exclude_nodes = list(dict.fromkeys([*spec.exclude_nodes, *bad_cands]))
-                    elif slurm_nodes_for_submit and unsupported_set:
-                        clean_part = str(spec.partition or "").strip().rstrip("*")
-                        pool_nodes: list[str] = []
-                        for sn in slurm_nodes_for_submit:
-                            if not isinstance(sn, Mapping):
-                                continue
-                            sn_name = str(sn.get("name") or "").strip()
-                            if not sn_name:
-                                continue
-                            if clean_part:
-                                p_list, _ = _node_partitions_normalized(sn)
-                                if clean_part not in p_list:
-                                    continue
-                            pool_nodes.append(sn_name)
-                        if pool_nodes and all(n in unsupported_set for n in pool_nodes):
-                            raise RouteError(
-                                400,
-                                f"Enroot+Pyxis container execution is not supported on any node in target partition "
-                                f"'{clean_part or 'default'}' ({', '.join(pool_nodes)}). "
-                                f"Supported nodes: {', '.join(ct_supported_nodes) or 'none'}",
-                                code="CONTAINER_UNSUPPORTED_ON_NODE",
-                                details={
-                                    "unsupportedNodes": pool_nodes,
-                                    "supportedNodes": ct_supported_nodes,
-                                },
-                            )
-                        auto_excl_ct = sorted(n for n in pool_nodes if n in unsupported_set)
-                        if auto_excl_ct:
-                            spec.exclude_nodes = list(dict.fromkeys([*spec.exclude_nodes, *auto_excl_ct]))
-
-                if spec.candidate_nodes:
-                    # Validate candidate node existence & partition first before reservation filtering
-                    eff_part, _ = _expand_candidate_nodes(
-                        sched,
-                        spec.candidate_nodes,
-                        partition=spec.partition,
-                        exclude_nodes=spec.exclude_nodes,
-                        slurm_nodes=slurm_nodes_for_submit,
-                    )
-                    allowed_cands, res_excluded = _enforce_node_reservations(
-                        ctx,
-                        project=spec.project,
-                        nodelist=[],
-                        candidate_nodes=spec.candidate_nodes,
-                        exclude_nodes=spec.exclude_nodes,
-                        ignore_reservation=ignore_reservation,
-                        is_admin=is_admin,
-                        slurm_nodes=slurm_nodes_for_submit,
-                        partition=eff_part,
-                    )
-                    eff_part, merged_excl = _expand_candidate_nodes(
-                        sched,
-                        allowed_cands,
-                        partition=eff_part,
-                        exclude_nodes=res_excluded,
-                        slurm_nodes=slurm_nodes_for_submit,
-                    )
-                    spec.partition = eff_part
-                    spec.nodelist = []
-                    spec.candidate_nodes = allowed_cands
-                    spec.exclude_nodes = merged_excl
-                else:
-                    _, merged_excl = _enforce_node_reservations(
-                        ctx,
-                        project=spec.project,
-                        nodelist=spec.nodelist,
-                        candidate_nodes=[],
-                        exclude_nodes=spec.exclude_nodes,
-                        ignore_reservation=ignore_reservation,
-                        is_admin=is_admin,
-                        slurm_nodes=slurm_nodes_for_submit,
-                        partition=spec.partition,
-                    )
-                    spec.exclude_nodes = merged_excl
+                placed = _validate_job_placement(
+                    ctx,
+                    sched,
+                    partition=spec.partition,
+                    nodelist=spec.nodelist,
+                    candidate_nodes=spec.candidate_nodes,
+                    exclude_nodes=spec.exclude_nodes,
+                    project=spec.project,
+                    requires_container=(container_spec is not None),
+                    ignore_reservation=ignore_reservation,
+                    is_admin=is_admin,
+                )
+                spec.partition = placed["partition"]
+                spec.nodelist = placed["nodelist"]
+                spec.candidate_nodes = placed["candidate_nodes"]
+                spec.exclude_nodes = placed["exclude_nodes"]
 
                 pending_pin_id: str | None = None
                 if spec.inline_files is not None:
@@ -5167,6 +5434,19 @@ class JobsModulePlugin:
                         partition=spec.partition,
                         nodelist=spec.nodelist or spec.candidate_nodes,
                     )
+                    if not stage_urls and not bool(getattr(sched, "supports_in_memory_logs", False)):
+                        if pending_pin_id is not None:
+                            try:
+                                stage_store.unpin_job(pending_pin_id)
+                            except Exception:
+                                pass
+                            pending_pin_id = None
+                        raise RouteError(
+                            400,
+                            "No reachable Hub stage download URL is configured for the target node(s); "
+                            "configure plugins.modules.jobs.stageBaseUrl",
+                            code="STAGE_URL_UNAVAILABLE",
+                        )
                     spec.stage_id = effective_stage_id
                     post_extract_wd: str | None = None
                     if spec.workdir and spec.stage_target_dir:
@@ -5213,9 +5493,9 @@ class JobsModulePlugin:
                             stage_target_dir=spec.stage_target_dir,
                             post_extract_workdir=post_extract_wd,
                         )
-                    spec.extra_env["REXP_STAGE_URLS"] = " ".join(stage_urls)
-                    spec.extra_env["REXP_STAGE_TOKEN"] = stage_token
-                    spec.extra_env["REXP_STAGE_SHA256"] = effective_stage_id
+                    spec._internal_env["REXP_STAGE_URLS"] = " ".join(stage_urls)
+                    spec._internal_env["REXP_STAGE_TOKEN"] = stage_token
+                    spec._internal_env["REXP_STAGE_SHA256"] = effective_stage_id
                     jobs_cfg = _jobs_module_config(ctx)
                     host_obj, _ = _extract_host_and_registry(ctx)
                     insecure_tls = parse_strict_bool(
@@ -5224,7 +5504,7 @@ class JobsModulePlugin:
                         default=False,
                     ) or bool(getattr(host_obj, "runtime_insecure_tls", False))
                     if insecure_tls:
-                        spec.extra_env["REXP_STAGE_INSECURE_TLS"] = "1"
+                        spec._internal_env["REXP_STAGE_INSECURE_TLS"] = "1"
 
                 workdir_log_users: list[str] = []
                 if caller_id:
@@ -5391,11 +5671,7 @@ class JobsModulePlugin:
             except Exception as exc:
                 raise RouteError(503, str(exc), code="CANCEL_FAILED") from exc
             try:
-                host_obj, _ = _extract_host_and_registry(ctx)
-                with _STAGE_STORES_LOCK:
-                    cached_st = _STAGE_STORES_BY_HOST.get(host_obj) if host_obj is not None else None
-                if cached_st is not None:
-                    cached_st[1].unpin_job(job_id)
+                get_stage_store(ctx).unpin_job(job_id)
             except Exception:
                 pass
             ctx.store.record_event(level="info", source="module:jobs", message=f"Cancelled Slurm job {job_id}")
@@ -5976,9 +6252,21 @@ class JobsModulePlugin:
             eff_part = req_part
             eff_cands: list[str] | None = None
 
+            is_container_job = bool(
+                stored_meta.get("container")
+                or (isinstance(stored_meta.get("meta"), Mapping) and stored_meta["meta"].get("container"))
+                or job_info.get("container")
+                or is_container_rexp_comment(job_info.get("comment"))
+                or "--container-image=" in str(job_info.get("command") or "")
+                or "--container-image=" in str(job_info.get("submitLine") or "")
+            )
+
             reservations = _load_node_reservations(ctx.store)
             slurm_nodes_cache: list[dict[str, Any]] | None = None
-            if (req_cand is not None and len(req_cand) > 0) or (reservations and modifies_placement and not ignore_reservation):
+            if (
+                (req_cand is not None and len(req_cand) > 0)
+                or (modifies_placement and (is_container_job or (reservations and not ignore_reservation)))
+            ):
                 try:
                     slurm_nodes_cache = list(sched.list_nodes() or [])
                 except Exception:
@@ -5999,35 +6287,23 @@ class JobsModulePlugin:
                         }
                         if all(cur_part in parts_map.get(cn, set()) for cn in req_cand):
                             preferred_part = cur_part
-                cand_part, _ = _expand_candidate_nodes(
-                    sched,
-                    req_cand,
-                    partition=preferred_part,
-                    exclude_nodes=cand_base_ex,
-                    slurm_nodes=slurm_nodes_cache,
-                )
-                allowed_cands, res_ex = _enforce_node_reservations(
+                placed = _validate_job_placement(
                     ctx,
-                    project=job_project,
+                    sched,
+                    partition=preferred_part,
                     nodelist=[],
                     candidate_nodes=req_cand,
                     exclude_nodes=cand_base_ex,
+                    project=job_project,
+                    requires_container=is_container_job,
                     ignore_reservation=ignore_reservation,
                     is_admin=is_admin,
                     slurm_nodes=slurm_nodes_cache,
-                    partition=cand_part,
-                )
-                cand_part, merged_ex = _expand_candidate_nodes(
-                    sched,
-                    allowed_cands,
-                    partition=cand_part,
-                    exclude_nodes=res_ex,
-                    slurm_nodes=slurm_nodes_cache,
                 )
                 eff_nl = []
-                eff_part = cand_part
-                eff_ex = merged_ex
-                eff_cands = allowed_cands
+                eff_part = placed["partition"]
+                eff_ex = placed["exclude_nodes"]
+                eff_cands = placed["candidate_nodes"]
             elif modifies_placement:
                 base_part = req_part or (str(job_info.get("partition") or "").strip() or None)
                 effective_nl = list(req_nl) if has_nl else list(cur_nl)
@@ -6052,32 +6328,22 @@ class JobsModulePlugin:
                             code="INVALID_UPDATE_SPEC",
                         )
 
-                if effective_nl:
-                    _enforce_node_reservations(
-                        ctx,
-                        project=job_project,
-                        nodelist=effective_nl,
-                        candidate_nodes=[],
-                        exclude_nodes=effective_base_ex,
-                        ignore_reservation=ignore_reservation,
-                        is_admin=is_admin,
-                        slurm_nodes=slurm_nodes_cache,
-                        partition=base_part,
-                    )
-                else:
-                    _, merged_ex = _enforce_node_reservations(
-                        ctx,
-                        project=job_project,
-                        nodelist=[],
-                        candidate_nodes=[],
-                        exclude_nodes=effective_base_ex,
-                        ignore_reservation=ignore_reservation,
-                        is_admin=is_admin,
-                        slurm_nodes=slurm_nodes_cache,
-                        partition=base_part,
-                    )
-                    if has_ex or merged_ex != cur_ex:
-                        eff_ex = merged_ex
+                placed = _validate_job_placement(
+                    ctx,
+                    sched,
+                    partition=base_part,
+                    nodelist=effective_nl,
+                    candidate_nodes=[],
+                    exclude_nodes=effective_base_ex,
+                    project=job_project,
+                    requires_container=is_container_job,
+                    ignore_reservation=ignore_reservation,
+                    is_admin=is_admin,
+                    slurm_nodes=slurm_nodes_cache,
+                )
+                merged_ex = placed["exclude_nodes"]
+                if not effective_nl and (has_ex or merged_ex != cur_ex):
+                    eff_ex = merged_ex
 
             # Admin executes scontrol update directly as Hub Slurm operator (user=None);
             # non-admin executes as verified target_user with detail for rexp_u<uid> resolution.
@@ -6144,7 +6410,7 @@ class JobsModulePlugin:
         def wait_jobs(req: dict[str, Any]) -> dict[str, Any]:
             """Wait for one (`any`) or all (`all`) Slurm jobs to finish (`POST /api/plugins/jobs/wait`)."""
             sched = _require_scheduler(ctx)
-            validated = validate_wait_request(ctx, sched, req)
+            validated = validate_wait_request(ctx, sched, req, acquire_slot=True)
             caller_id = validated["caller_id"]
             job_ids = validated["job_ids"]
             timeout_s = validated["timeout_s"]
@@ -6153,23 +6419,19 @@ class JobsModulePlugin:
             completed_map: dict[str, dict[str, Any]] = dict(validated.get("completed_map") or {})
             stop_event = validated["stop_event"]
 
-            acquire_waiter_slot(ctx, caller_id)
             start_mono = time.monotonic()
             deadline = start_mono + timeout_s
             timed_out = False
             active_map: dict[str, dict[str, Any]] = dict(validated.get("active_map") or {})
             try:
-                while True:
-                    done, active_map = poll_jobs_wait_once(
-                        ctx,
-                        sched,
-                        job_ids=job_ids,
-                        mode=mode,
-                        completed_map=completed_map,
-                    )
-                    if done:
-                        timed_out = False
-                        break
+                # Iter 0: evaluate the already-fetched validation snapshot before polling again.
+                done, active_map = _evaluate_wait_poll(
+                    active_map,
+                    job_ids=job_ids,
+                    mode=mode,
+                    completed_map=completed_map,
+                )
+                while not done:
                     if stop_event.is_set():
                         timed_out = True
                         break
@@ -6180,6 +6442,13 @@ class JobsModulePlugin:
                     if stop_event.wait(min(poll_s, rem_s)):
                         timed_out = True
                         break
+                    done, active_map = poll_jobs_wait_once(
+                        ctx,
+                        sched,
+                        job_ids=job_ids,
+                        mode=mode,
+                        completed_map=completed_map,
+                    )
             finally:
                 release_waiter_slot(ctx, caller_id)
 
@@ -6193,88 +6462,6 @@ class JobsModulePlugin:
                 active_map=active_map,
                 completed_map=completed_map,
             )
-
-        def _collect_container_node_support(
-            _ctx: Any,
-            *,
-            slurm_nodes: Sequence[Mapping[str, Any]],
-            probe_live: bool = False,
-        ) -> tuple[list[str], list[str], list[str], dict[str, dict[str, Any] | None]]:
-            store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
-            store_nodes_by_slurm: dict[str, Mapping[str, Any]] = {}
-            for sn in _ctx.store.list_nodes():
-                if not isinstance(sn, Mapping):
-                    continue
-                sid = str(sn.get("id") or "").strip()
-                ss = str(sn.get("slurmNode") or sid).strip()
-                if sid:
-                    store_nodes_by_id[sid] = sn
-                if ss:
-                    store_nodes_by_slurm[ss] = sn
-
-            prepared: list[tuple[str, dict[str, Any], bool]] = []
-            for raw_n in slurm_nodes or ():
-                if not isinstance(raw_n, Mapping):
-                    continue
-                n_name = str(raw_n.get("name") or "").strip()
-                if not n_name:
-                    continue
-                st_node = store_nodes_by_slurm.get(n_name) or store_nodes_by_id.get(n_name)
-                env_node_ctx: dict[str, Any] = dict(st_node) if isinstance(st_node, Mapping) else {}
-                env_node_ctx.setdefault("id", n_name)
-                if not env_node_ctx.get("partitions"):
-                    env_node_ctx["partitions"] = list(raw_n.get("partitions") or [])
-                if not env_node_ctx.get("features"):
-                    env_node_ctx["features"] = list(raw_n.get("features") or [])
-                raw_states = {str(s).upper() for s in (raw_n.get("state") or [])}
-                node_unavail = bool(raw_states & _UNAVAILABLE_NODE_STATES)
-                prepared.append((n_name, env_node_ctx, node_unavail))
-
-            profiles: dict[str, dict[str, Any]] = {}
-            if probe_live and len(prepared) > 1:
-                probe_targets = [p for p in prepared if not p[2] and not _is_windows_env_node(p[1])]
-                if len(probe_targets) > 1:
-                    with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as pool:
-                        futs = [
-                            (
-                                pname,
-                                pool.submit(
-                                    resolve_node_env_profile,
-                                    _ctx,
-                                    pname,
-                                    pctx,
-                                    probe_live=True,
-                                    node_unavailable=False,
-                                ),
-                            )
-                            for pname, pctx, _ in probe_targets
-                        ]
-                        for pname, fut in futs:
-                            profiles[pname] = fut.result()
-
-            supported: list[str] = []
-            unsupported: list[str] = []
-            unknown: list[str] = []
-            rt_by_node: dict[str, dict[str, Any] | None] = {}
-            for n_name, env_node_ctx, node_unavail in prepared:
-                prof = profiles.get(n_name)
-                if prof is None:
-                    prof = resolve_node_env_profile(
-                        _ctx,
-                        n_name,
-                        env_node_ctx,
-                        probe_live=probe_live and not node_unavail,
-                        node_unavailable=node_unavail,
-                    )
-                ct_rt = prof.get("containerRuntime") if isinstance(prof, Mapping) else None
-                rt_by_node[n_name] = dict(ct_rt) if isinstance(ct_rt, Mapping) else None
-                if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is True:
-                    supported.append(n_name)
-                elif isinstance(ct_rt, Mapping) and ct_rt.get("supported") is False:
-                    unsupported.append(n_name)
-                else:
-                    unknown.append(n_name)
-            return sorted(supported), sorted(unsupported), sorted(unknown), rt_by_node
 
         def get_containers(req: dict[str, Any]) -> dict[str, Any]:
             """GET /api/plugins/jobs/containers — Enroot+Pyxis node capabilities, local .sqsh catalog & presets."""
@@ -6305,6 +6492,7 @@ class JobsModulePlugin:
                 ctx,
                 slurm_nodes=slurm_nodes,
                 probe_live=probe_live,
+                force_refresh=probe_live,
             )
             image_dirs = list(configured_dirs)
             images_by_path: dict[str, dict[str, Any]] = {}
@@ -6454,6 +6642,23 @@ class JobsModulePlugin:
             ):
                 raise RouteError(400, f"Refused forbidden output path: {output_path}", code="FORBIDDEN_TARGET_DIR")
 
+            _, _, is_admin = caller_identity(caller)
+            try:
+                ignore_reservation = parse_strict_bool(
+                    body.get("ignoreReservation") if "ignoreReservation" in body else body.get("ignore_reservation"),
+                    "ignoreReservation",
+                    default=False,
+                )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_IMPORT_SPEC") from exc
+            raw_project = body.get("project")
+            import_project: str | None = None
+            if raw_project is not None and str(raw_project).strip() != "":
+                try:
+                    import_project = validate_slurm_ident(str(raw_project).strip(), label="project")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_PROJECT") from exc
+
             raw_node = body.get("node")
             raw_partition = body.get("partition")
             target_partition: str | None = None
@@ -6484,14 +6689,17 @@ class JobsModulePlugin:
                     raise RouteError(400, str(exc), code="INVALID_NODE") from exc
                 if target_node not in slurm_node_map:
                     raise RouteError(404, f"Unknown Slurm node: {target_node}", code="NODE_NOT_FOUND")
-                if target_node in unsupported_nodes:
-                    raise RouteError(
-                        400,
-                        f"Node '{target_node}' does not support Enroot+Pyxis container import. "
-                        f"Supported nodes: {', '.join(supported_nodes) or 'none'}",
-                        code="CONTAINER_UNSUPPORTED_ON_NODE",
-                        details={"node": target_node, "supportedNodes": supported_nodes},
-                    )
+                _validate_job_placement(
+                    ctx,
+                    sched,
+                    partition=target_partition,
+                    nodelist=[target_node],
+                    project=import_project,
+                    requires_container=True,
+                    ignore_reservation=ignore_reservation,
+                    is_admin=is_admin,
+                    slurm_nodes=slurm_nodes,
+                )
             else:
                 candidates = [
                     n_name for n_name in supported_nodes
@@ -6522,7 +6730,18 @@ class JobsModulePlugin:
                         code="NO_CONTAINER_CAPABLE_NODE",
                         details={"supportedNodes": supported_nodes, "unsupportedNodes": unsupported_nodes},
                     )
-                target_node = candidates[0]
+                allowed_candidates, _ = _enforce_node_reservations(
+                    ctx,
+                    project=import_project,
+                    nodelist=[],
+                    candidate_nodes=candidates,
+                    exclude_nodes=[],
+                    ignore_reservation=ignore_reservation,
+                    is_admin=is_admin,
+                    slurm_nodes=slurm_nodes,
+                    partition=target_partition,
+                )
+                target_node = allowed_candidates[0]
 
             if target_partition is None:
                 sn_target = slurm_node_map.get(target_node)
@@ -6536,13 +6755,20 @@ class JobsModulePlugin:
             q_dir = shlex.quote(target_dir)
             q_out = shlex.quote(output_path)
             q_uri = shlex.quote(enroot_uri)
-            q_tmp_prefix = shlex.quote(f"{target_dir.rstrip('/')}/.import-{filename}")
+            q_tmpdir_tpl = shlex.quote(f"{target_dir.rstrip('/')}/.import-XXXXXX")
+            q_fname = shlex.quote(filename)
             import_cmd = (
                 f"set -eu; unset LD_PRELOAD; mkdir -p {q_dir}; "
-                f'_tmp={q_tmp_prefix}".$$.tmp.sqsh"; '
-                'trap \'rm -f "$_tmp"\' EXIT; '
+                f'_tmpdir="$(mktemp -d {q_tmpdir_tpl})"; '
+                'if [ -z "$_tmpdir" ] || [ -L "$_tmpdir" ]; then printf \'[rexp-container] ERROR: unsafe temp dir\\n\' >&2; exit 1; fi; '
+                'chmod 0700 "$_tmpdir"; '
+                'trap \'rm -rf "$_tmpdir"\' EXIT; '
+                f'_tmp="${{_tmpdir}}/"{q_fname}; '
+                'if [ -L "$_tmp" ]; then printf \'[rexp-container] ERROR: unsafe temp file\\n\' >&2; exit 1; fi; '
                 f'enroot import -o "$_tmp" {q_uri}; '
+                'if [ ! -f "$_tmp" ] || [ -L "$_tmp" ]; then printf \'[rexp-container] ERROR: imported artifact is not a regular file\\n\' >&2; exit 1; fi; '
                 f'mv -f "$_tmp" {q_out}; '
+                'rm -rf "$_tmpdir"; '
                 'trap - EXIT; '
                 f"printf '[rexp-container] imported %s\\n' {q_out}"
             )
@@ -6596,6 +6822,7 @@ class JobsModulePlugin:
             )
             _sync_slurm_overlay(ctx)
             get_job_wait_broker(ctx).invalidate_cache()
+            invalidate_env_probe_cache(ctx)
             return {
                 "ok": True,
                 "jobId": job_id,
@@ -6615,6 +6842,13 @@ class JobsModulePlugin:
             raw_path = q.get("path") if q.get("path") is not None else body.get("path")
             if not isinstance(raw_path, str) or not raw_path.strip():
                 raise RouteError(400, "Missing required parameter 'path'", code="INVALID_IMAGE_PATH")
+            raw_node = q.get("node") if q.get("node") is not None else body.get("node")
+            target_node: str | None = None
+            if raw_node is not None and str(raw_node).strip() != "":
+                try:
+                    target_node = validate_slurm_ident(str(raw_node).strip(), label="node")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_NODE") from exc
             raw_path_s = raw_path.strip()
             if raw_path_s.endswith("/"):
                 raise RouteError(
@@ -6652,6 +6886,84 @@ class JobsModulePlugin:
                     f"Invalid relative container image path under {matched_root}: {raw_path!r}",
                     code="INVALID_IMAGE_PATH",
                 )
+
+            if target_node is not None:
+                store_node = _find_store_node_for_slurm(ctx.store, target_node)
+                if not _is_local_node_name(target_node, store_node):
+                    if not (isinstance(store_node, Mapping) and store_node.get("ssh")):
+                        raise RouteError(
+                            400,
+                            f"Remote node '{target_node}' has no SSH access configured for container image deletion",
+                            code="REMOTE_SSH_UNAVAILABLE",
+                        )
+                    py_rm = (
+                        "import errno, os, stat, sys; "
+                        "root, rel = sys.argv[1], [s for s in sys.argv[2].split('/') if s]; "
+                        "df = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW; "
+                        "fd = -1\n"
+                        "try:\n"
+                        "    try:\n"
+                        "        fd = os.open(root, df)\n"
+                        "    except FileNotFoundError:\n"
+                        "        sys.exit(42)\n"
+                        "    except PermissionError:\n"
+                        "        sys.exit(43)\n"
+                        "    except OSError as e:\n"
+                        "        sys.exit(44 if e.errno in (errno.ELOOP, errno.ENOTDIR) else 45)\n"
+                        "    for seg in rel[:-1]:\n"
+                        "        try:\n"
+                        "            nfd = os.open(seg, df, dir_fd=fd)\n"
+                        "        except FileNotFoundError:\n"
+                        "            sys.exit(42)\n"
+                        "        except PermissionError:\n"
+                        "            sys.exit(43)\n"
+                        "        except OSError as e:\n"
+                        "            sys.exit(44 if e.errno in (errno.ELOOP, errno.ENOTDIR) else 45)\n"
+                        "        os.close(fd); fd = nfd\n"
+                        "    leaf = rel[-1]\n"
+                        "    try:\n"
+                        "        st = os.lstat(leaf, dir_fd=fd)\n"
+                        "    except FileNotFoundError:\n"
+                        "        sys.exit(42)\n"
+                        "    except PermissionError:\n"
+                        "        sys.exit(43)\n"
+                        "    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):\n"
+                        "        sys.exit(44)\n"
+                        "    try:\n"
+                        "        os.unlink(leaf, dir_fd=fd)\n"
+                        "    except FileNotFoundError:\n"
+                        "        sys.exit(42)\n"
+                        "    except PermissionError:\n"
+                        "        sys.exit(43)\n"
+                        "finally:\n"
+                        "    if fd >= 0:\n"
+                        "        os.close(fd)\n"
+                    )
+                    rm_cmd = (
+                        'PY=; for c in /usr/bin/python3 /usr/local/bin/python3 /bin/python3; do '
+                        'if [ -x "$c" ]; then PY=$c; break; fi; done; '
+                        '[ -n "$PY" ] || exit 45; '
+                        f'exec "$PY" -I -S -c {shlex.quote(py_rm)} {shlex.quote(matched_root)} {shlex.quote("/".join(rel_parts))}'
+                    )
+                    ssh_res = ctx.ssh_runner.exec(store_node["ssh"], rm_cmd, timeout_s=15.0)
+                    if not ssh_res.get("ok"):
+                        rc = int(ssh_res.get("returncode") or -1)
+                        if rc == 42:
+                            raise RouteError(404, f"Container image not found on {target_node}: {norm_path}", code="IMAGE_NOT_FOUND")
+                        if rc == 43:
+                            raise RouteError(403, f"Permission denied deleting image on {target_node}: {norm_path}", code="FORBIDDEN")
+                        if rc == 44:
+                            raise RouteError(400, f"Refused non-regular or symlinked image path on {target_node}: {norm_path}", code="SYMLINK_REFUSED")
+                        err_txt = (ssh_res.get("stderr") or ssh_res.get("stdout") or f"rc={rc}").strip()
+                        raise RouteError(500, f"Failed to delete image on {target_node}: {err_txt}", code="DELETE_FAILED")
+                    invalidate_env_probe_cache(ctx, node_name=None if _is_shared_container_image_dir(ctx, matched_root) else target_node)
+                    ctx.store.record_event(
+                        level="info",
+                        source="module:jobs",
+                        message=f"Deleted container image {norm_path} on {target_node}",
+                        meta={"path": norm_path, "node": target_node},
+                    )
+                    return {"ok": True, "path": norm_path, "node": target_node, "deleted": True}
 
             supports_dir_fd = getattr(os, "supports_dir_fd", set())
             o_directory = getattr(os, "O_DIRECTORY", 0)
@@ -6753,13 +7065,17 @@ class JobsModulePlugin:
                 except OSError as exc:
                     raise RouteError(500, f"Failed to delete image {norm_path}: {exc}", code="DELETE_FAILED") from exc
 
+            invalidate_env_probe_cache(ctx)
             ctx.store.record_event(
                 level="info",
                 source="module:jobs",
                 message=f"Deleted container image {norm_path}",
-                meta={"path": norm_path},
+                meta={"path": norm_path, **({"node": target_node} if target_node else {})},
             )
-            return {"ok": True, "path": norm_path, "deleted": True}
+            out_del: dict[str, Any] = {"ok": True, "path": norm_path, "deleted": True}
+            if target_node:
+                out_del["node"] = target_node
+            return out_del
 
         router.get("/api/plugins/jobs/status", get_status)
         router.get("/api/plugins/jobs/nodes", get_nodes)

@@ -918,9 +918,15 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
                     return _FakeMockProv()
                 return None
 
+        from rexp.hub.kernel.contracts import AuthContext as _AuthContext
+
         cloud_router = Router()
         CloudModulePlugin().register_routes(cloud_router, _FakeCloudCtx())
-        matched, cloud_res = cloud_router.dispatch("GET", "/api/plugins/cloud/instances")
+        matched, cloud_res = cloud_router.dispatch(
+            "GET",
+            "/api/plugins/cloud/instances",
+            user=_AuthContext(user_id="tester", name="Tester", role="viewer", strategy="none"),
+        )
         self.assertTrue(matched)
         self.assertFalse(cloud_res["providers"]["autodl"]["configured"])
         self.assertEqual([i["id"] for i in cloud_res["instances"]], ["mock-cloud-1"])
@@ -1161,10 +1167,11 @@ class TestWhiteboxCollectorsAndContracts(unittest.TestCase):
         win_snode = [{"name": "win-ws", "gpusTotal": 1, "drainedGpus": [], "allocatedGpuIndices": []}]
         win_idle_gpu = [{
             "index": 0, "uuid": "GPU-WIN-0", "util": 0, "memUsedMiB": 2166, "memTotalMiB": 24576,
+            "pmonAvailable": True,
             "processes": [
                 {"pid": 2080, "name": r"C:\Windows\System32\dwm.exe", "memMiB": None},
                 {"pid": 8836, "name": r"C:\Program Files\Google\Chrome\Application\chrome.exe", "memMiB": None},
-                {"pid": 4, "name": "[Insufficient Permissions]", "memMiB": None},
+                {"pid": 4, "name": "[Insufficient Permissions]", "usedMiB": 0, "smPct": 0.0, "memPct": 0.0},
             ],
         }]
         res_idle = w_guard.reconcile_node("win-ws", gpus=win_idle_gpu, slurm_nodes=win_snode, slurm_jobs=[], node_os="windows")

@@ -94,6 +94,17 @@ class PreemptConfig:
             return False
         return True
 
+    def resolve_borrow_gpu(self, gpu_index: int) -> int | None:
+        """Resolve a physical or Slurm-mapped GPU index to an allowed physical GPU index."""
+        raw = int(gpu_index)
+        if self.is_gpu_allowed(raw):
+            return raw
+        if raw in self.slurm_to_physical_gpu:
+            phys = int(self.slurm_to_physical_gpu[raw])
+            if self.is_gpu_allowed(phys):
+                return phys
+        return None
+
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "PreemptConfig":
         enabled_raw = raw.get("enabled_gpus", raw.get("enabledGpus"))

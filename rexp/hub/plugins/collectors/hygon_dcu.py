@@ -21,7 +21,7 @@ from rexp.hub.kernel.contracts import num_or_null
 
 SUPPORTED_ACCELERATORS = frozenset({"dcu", "amd", "rocm"})
 _PS_MARKER = "---REXP-PS---"
-_CARD_KEY_RE = re.compile(r"^(?:card|dcu|gpu|device)(\d+)$", re.IGNORECASE)
+_CARD_KEY_RE = re.compile(r"^(?:card|dcu|hcu|gpu|device|dev)[_\-\s]*(\d+)$", re.IGNORECASE)
 _PID_KEY_RE = re.compile(r"^PID\s*(\d+)$", re.IGNORECASE)
 _SAFE_BIN_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,256}$")
 _MEM_WITH_UNIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)?\s*$", re.IGNORECASE)
@@ -58,7 +58,7 @@ def build_hygon_smi_command(
     if device_indices is not None:
         clean_idxs = sorted({int(i) for i in device_indices if not isinstance(i, bool) and int(i) >= 0})
         if clean_idxs:
-            dev_flag = f" -d {','.join(str(i) for i in clean_idxs)}"
+            dev_flag = f" -d {' '.join(str(i) for i in clean_idxs)}"
 
     ps_part = (
         f"; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64= 2>/dev/null || true"
@@ -85,6 +85,131 @@ def _is_sentinel(val: Any) -> bool:
     return s.lower() in _SENTINEL_STRS
 
 
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_JSON_LITERAL_RE = re.compile(r"(?:true|false|null)(?![A-Za-z0-9_])")
+_VALUE_END_KINDS = frozenset({"STRING", "NUMBER", "LITERAL", "}", "]"})
+_VALUE_START_KINDS = frozenset({"STRING", "NUMBER", "LITERAL", "{", "["})
+
+
+def _repair_smi_json(text: str) -> str:
+    """Escape-aware lexer repair for broken `hy-smi --showpower --json` output.
+
+    Inserts missing commas at structural boundaries (`"val""Key"`, `}"Key"`, `]"Key"`,
+    `number"Key"`, `}{`, etc.) without touching string interiors, and strips trailing commas
+    before `}` or `]`.
+    """
+    n = len(text)
+    i = 0
+    tokens: list[tuple[str, str]] = []  # (kind, raw_text)
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            tokens.append(("WS", text[i:j]))
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            escaped = False
+            while j < n:
+                c = text[j]
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("STRING", text[i:j]))
+            i = j
+            continue
+        if ch in "{}[]:,":
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            m = _JSON_NUMBER_RE.match(text, i)
+            if m:
+                tokens.append(("NUMBER", m.group(0)))
+                i = m.end()
+                continue
+        if ch in "tfn":
+            m = _JSON_LITERAL_RE.match(text, i)
+            if m:
+                tokens.append(("LITERAL", m.group(0)))
+                i = m.end()
+                continue
+        tokens.append(("OTHER", ch))
+        i += 1
+
+    # Pass 1: strip trailing commas before `}` or `]` (preserving whitespace)
+    non_ws_indices = [idx for idx, (k, _) in enumerate(tokens) if k != "WS"]
+    drop_indices: set[int] = set()
+    for pos, tok_idx in enumerate(non_ws_indices):
+        if tokens[tok_idx][0] == ",":
+            if pos + 1 < len(non_ws_indices) and tokens[non_ws_indices[pos + 1]][0] in ("}", "]", ","):
+                drop_indices.add(tok_idx)
+
+    # Pass 2: emit tokens, inserting missing commas at structural value->value/key boundaries
+    out: list[str] = []
+    prev_sig_kind: str | None = None
+    for idx, (kind, raw_tok) in enumerate(tokens):
+        if idx in drop_indices:
+            continue
+        if kind == "WS":
+            out.append(raw_tok)
+            continue
+        if prev_sig_kind in _VALUE_END_KINDS and kind in _VALUE_START_KINDS:
+            out.append(",")
+        out.append(raw_tok)
+        prev_sig_kind = kind
+    return "".join(out)
+
+
+def _iter_outermost_object_spans(text: str) -> list[tuple[int, int]]:
+    """Return `(start, end_exclusive)` spans of top-level (depth 0->1->0) `{...}` objects only.
+
+    Never yields nested sub-objects such as `"system": {}` inside an enclosing root object.
+    """
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    start_idx = -1
+    in_string = False
+    escaped = False
+
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                if depth > 0:
+                    in_string = True
+            elif ch == "{":
+                if depth == 0:
+                    start_idx = i
+                depth += 1
+            elif ch == "}":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and start_idx >= 0:
+                        spans.append((start_idx, i + 1))
+                        start_idx = -1
+        i += 1
+    return spans
+
+
 def _extract_json_object(raw: str) -> dict[str, Any]:
     text = str(raw or "").strip()
     if not text:
@@ -95,15 +220,25 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
             return obj
     except ValueError:
         pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch == "{":
-            try:
-                obj, _ = decoder.raw_decode(text, idx)
-                if isinstance(obj, dict):
-                    return obj
-            except ValueError:
-                continue
+
+    # Extract ONLY outermost top-level `{...}` object(s); NEVER fall back to nested `{}` sub-objects.
+    spans = _iter_outermost_object_spans(text)
+    for start, end in spans:
+        candidate = text[start:end]
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        repaired = _repair_smi_json(candidate)
+        try:
+            obj = json.loads(repaired)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+
     raise ValueError("No valid JSON object found in hy-smi/rocm-smi output")
 
 
@@ -188,10 +323,12 @@ def _lookup_first(card: Mapping[str, Any], keys: Sequence[str]) -> tuple[str, An
     return None
 
 
-def _extract_util(card: Mapping[str, Any]) -> int:
+def _extract_util(card: Mapping[str, Any]) -> int | None:
     hit = _lookup_first(
         card,
         (
+            "HCU use (%)",
+            "HCU Utilization (%)",
             "DCU use (%)",
             "GPU use (%)",
             "DCU Utilization (%)",
@@ -202,20 +339,23 @@ def _extract_util(card: Mapping[str, Any]) -> int:
             "util",
         ),
     )
-    if hit is None:
-        for k, v in card.items():
-            kl = str(k).lower()
-            if ("use (%)" in kl or "utilization" in kl) and "mem" not in kl and "vram" not in kl:
-                if not _is_sentinel(v):
-                    hit = (str(k), v)
-                    break
-    if hit is None:
-        return 0
-    val = num_or_null(str(hit[1]).rstrip("%").strip())
-    return max(0, min(100, int(round(val)))) if val is not None else 0
+    if hit is not None:
+        val = num_or_null(str(hit[1]).rstrip("%").strip())
+        if val is not None:
+            return max(0, min(100, int(round(val))))
+    for k, v in card.items():
+        kl = str(k).lower()
+        if ("use (%)" in kl or "utilization" in kl) and not any(
+            bad in kl for bad in ("mem", "vram", "hbm", "vcn", "dma", "pcie")
+        ):
+            if not _is_sentinel(v):
+                val = num_or_null(str(v).rstrip("%").strip())
+                if val is not None:
+                    return max(0, min(100, int(round(val))))
+    return None
 
 
-def _extract_vram(card: Mapping[str, Any]) -> tuple[int, int]:
+def _extract_vram(card: Mapping[str, Any]) -> tuple[int | None, int | None]:
     total_hit = _lookup_first(
         card,
         (
@@ -252,9 +392,9 @@ def _extract_vram(card: Mapping[str, Any]) -> tuple[int, int]:
             "vram_used",
         ),
     )
-    total_mib = _bytes_or_mem_to_mib(total_hit[1], key_hint=total_hit[0]) if total_hit else 0
-    used_mib = _bytes_or_mem_to_mib(used_hit[1], key_hint=used_hit[0]) if used_hit else 0
-    return int(used_mib or 0), int(total_mib or 0)
+    total_mib = _bytes_or_mem_to_mib(total_hit[1], key_hint=total_hit[0]) if total_hit else None
+    used_mib = _bytes_or_mem_to_mib(used_hit[1], key_hint=used_hit[0]) if used_hit else None
+    return used_mib, total_mib
 
 
 def _extract_temp(card: Mapping[str, Any]) -> float | None:
@@ -272,21 +412,24 @@ def _extract_temp(card: Mapping[str, Any]) -> float | None:
             "tempC",
         ),
     )
-    if hit is None:
-        for k, v in card.items():
-            kl = str(k).lower()
-            if "temp" in kl and not _is_sentinel(v):
-                hit = (str(k), v)
-                break
-    if hit is None:
-        return None
-    return num_or_null(str(hit[1]).replace("C", "").replace("c", "").strip())
+    if hit is not None:
+        val = num_or_null(str(hit[1]).replace("C", "").replace("c", "").strip())
+        if val is not None:
+            return val
+    for k, v in card.items():
+        kl = str(k).lower()
+        if "temp" in kl and not _is_sentinel(v):
+            val = num_or_null(str(v).replace("C", "").replace("c", "").strip())
+            if val is not None:
+                return val
+    return None
 
 
 def _extract_power(card: Mapping[str, Any]) -> tuple[float | None, float | None]:
     pwr_hit = _lookup_first(
         card,
         (
+            "Average GFX Core Power (W)",
             "Average Graphics Package Power (W)",
             "Current Socket Graphics Package Power (W)",
             "Socket Graphics Package Power (W)",
@@ -296,12 +439,15 @@ def _extract_power(card: Mapping[str, Any]) -> tuple[float | None, float | None]
             "power",
         ),
     )
-    if pwr_hit is None:
+    pwr = num_or_null(str(pwr_hit[1]).rstrip("Ww ").strip()) if pwr_hit else None
+    if pwr is None:
         for k, v in card.items():
             kl = str(k).lower()
             if "power" in kl and "max" not in kl and "cap" not in kl and "limit" not in kl and not _is_sentinel(v):
-                pwr_hit = (str(k), v)
-                break
+                cand = num_or_null(str(v).rstrip("Ww ").strip())
+                if cand is not None:
+                    pwr = cand
+                    break
     lim_hit = _lookup_first(
         card,
         (
@@ -311,7 +457,6 @@ def _extract_power(card: Mapping[str, Any]) -> tuple[float | None, float | None]
             "powerLimitW",
         ),
     )
-    pwr = num_or_null(str(pwr_hit[1]).rstrip("Ww ").strip()) if pwr_hit else None
     lim = num_or_null(str(lim_hit[1]).rstrip("Ww ").strip()) if lim_hit else None
     return pwr, lim
 
@@ -666,7 +811,7 @@ def parse_hygon_smi_json(
         name = _extract_name(card, default_name=default_name)
         uuid = _extract_uuid(card, index=idx)
         mem_used, mem_total = _extract_vram(card)
-        raw_mem_by_idx[idx] = mem_used
+        raw_mem_by_idx[idx] = int(mem_used or 0)
         # Check excluded indices BEFORE gpuFilter (matching nvidia_smi.py so faulty DCUs stay shielded!)
         if idx in excluded_set:
             gpu_metric: dict[str, Any] = {
@@ -675,7 +820,7 @@ def parse_hygon_smi_json(
                 "name": name or "Excluded DCU",
                 "util": 0,
                 "memUsedMiB": 0,
-                "memTotalMiB": mem_total,
+                "memTotalMiB": int(mem_total) if mem_total is not None else 0,
                 "tempC": None,
                 "powerW": None,
                 "powerLimitW": None,
@@ -898,6 +1043,7 @@ class HygonDcuCollector:
         gpu_filter = str(node["gpuFilter"]) if node.get("gpuFilter") else None
 
         healthy_idxs: list[int] | None = None
+        all_excluded = False
         if command is None and excluded_set:
             known_real_indices = (
                 ctx.store.get_known_real_gpu_indices(node_id)
@@ -911,6 +1057,18 @@ class HygonDcuCollector:
                 known_real_indices=known_real_indices,
             )
             if all_excluded:
+                live_res = ctx.ssh_runner.exec(ssh_target, "true", timeout_s=min(timeout_s, 10.0))
+                if not live_res.get("ok") or live_res.get("returncode") != 0:
+                    err_live = (
+                        str(live_res.get("stderr") or "").strip()
+                        or f"SSH liveness check failed (rc={live_res.get('returncode')})"
+                    )
+                    ctx.store.set_channel_status(
+                        node_id,
+                        "gpu",
+                        {"state": "error", "error": err_live[:300], "at": now_ms},
+                    )
+                    return [], []
                 shielded = [_synthesize_shielded_dcu(i, excl_reason_map, default_name) for i in sorted(excluded_set)]
                 ctx.store.set_channel_status(
                     node_id,
@@ -970,6 +1128,15 @@ class HygonDcuCollector:
                 if ex_idx not in present:
                     gpus.append(_synthesize_shielded_dcu(ex_idx, excl_reason_map, default_name))
             gpus.sort(key=lambda g: int(g["index"]))
+
+        if not gpus and not node.get("noGpu") and not all_excluded:
+            err_empty = stderr or "No DCU/GPU devices parsed from hy-smi/rocm-smi output"
+            ctx.store.set_channel_status(
+                node_id,
+                "gpu",
+                {"state": "error", "error": err_empty[:300], "at": now_ms},
+            )
+            return [], []
 
         ctx.store.set_channel_status(
             node_id,

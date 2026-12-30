@@ -26,6 +26,7 @@ import { Pill } from "../../components/ui/Pill";
 import { StatusDot, type DotTone } from "../../components/ui/StatusDot";
 import { toast } from "../../components/ui/Toast";
 import { api } from "../../lib/api";
+import { usePolling } from "../../lib/use-polling";
 import { cn } from "../../lib/utils";
 import type { AuthUser } from "../../types";
 import {
@@ -87,7 +88,15 @@ type PanelState = "loading" | "ready" | "unconfigured" | "error";
  * submit dialog that shows the BW1000 `ppn >= 15` guard where it applies, and a collapsible efile
  * browser. A Hub without these routes renders nothing; unconfigured SCNet is a calm standby card.
  */
-export function ScnetHpcPanel({ user, visible }: { user: AuthUser | null; visible: boolean }) {
+export function ScnetHpcPanel({
+  user,
+  visible,
+  manualPaused = false,
+}: {
+  user: AuthUser | null;
+  visible: boolean;
+  manualPaused?: boolean;
+}) {
   // undefined = first read pending; null = Hub without the SCNet HPC routes.
   const [clusters, setClusters] = useState<HpcClustersResponse | null | undefined>(undefined);
   const [selKey, setSelKey] = useState("");
@@ -166,17 +175,19 @@ export function ScnetHpcPanel({ user, visible }: { user: AuthUser | null; visibl
     }
   }, []);
 
-  // Poll only while the tab is visible; returning refreshes at once. Absent / unconfigured: no poll.
-  useEffect(() => {
-    if (!visible) return;
-    void load(true);
-    const t = window.setInterval(() => {
-      const cl = clustersRef.current;
-      if (cl === null || (cl && !cl.configured)) return;
-      void load(false);
-    }, POLL_MS);
-    return () => window.clearInterval(t);
-  }, [load, visible]);
+  const pollHpc = useCallback(async () => {
+    const cl = clustersRef.current;
+    if (cl === null || (cl && !cl.configured)) return;
+    await load(cl === undefined);
+  }, [load]);
+
+  // Shared polling honoring page visibility and manualPaused; stops when absent or unconfigured.
+  usePolling(pollHpc, POLL_MS, {
+    active: clusters === undefined || Boolean(clusters?.configured),
+    visible,
+    manualPaused,
+    immediate: true,
+  });
 
   const options = useMemo(() => hpcClusterOptions(clusters), [clusters]);
   const selected: HpcClusterOption | undefined = options.find((o) => o.key === selKey) ?? options[0];

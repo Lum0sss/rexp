@@ -134,6 +134,10 @@ class SseClient:
             self._hub.unsubscribe(self)
 
 
+class SseCapacityError(RuntimeError):
+    """Raised when `SseHub` reaches its configured concurrent subscriber limit."""
+
+
 class SseHub:
     """Coalesced real-time SSE broadcaster coupled with OnDemandController."""
 
@@ -145,12 +149,14 @@ class SseHub:
         plugin_host: Any,
         coalesce_ms: int = 1500,
         heartbeat_ms: int = 20000,
+        max_clients: int = 128,
     ) -> None:
         self.event_bus = event_bus
         self.store = store
         self.plugin_host = plugin_host
         self.coalesce_s = max(0.05, coalesce_ms / 1000.0)
         self.heartbeat_s = max(0.2, heartbeat_ms / 1000.0)
+        self.max_clients = max(1, int(max_clients))
 
         self._lock = threading.RLock()
         self._clients: set[SseClient] = set()
@@ -210,6 +216,9 @@ class SseHub:
             if self._closed:
                 client.close()
                 return client
+            if len(self._clients) >= self.max_clients:
+                client.close()
+                raise SseCapacityError(f"SSE subscriber limit reached ({self.max_clients})")
         # Push initial snapshot + plugins BEFORE adding to `_clients` so they are
         # guaranteed to be delivered first and never interleaved with broadcasts.
         try:
@@ -220,6 +229,9 @@ class SseHub:
                 if self._closed:
                     client.close()
                     return client
+                if len(self._clients) >= self.max_clients:
+                    client.close()
+                    raise SseCapacityError(f"SSE subscriber limit reached ({self.max_clients})")
                 self._clients.add(client)
             self._sync_viewer_count()
         except Exception:

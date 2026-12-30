@@ -35,6 +35,7 @@ from rexp.hub.kernel.contracts import (
     is_safe_local_log_path,
     is_strictly_pending_slurm_job,
     map_slurm_state,
+    normalize_squashed_log_roots,
     ok_envelope,
     parse_rexp_comment,
     parse_strict_bool,
@@ -2061,7 +2062,7 @@ def build_pyxis_srun_command(
         "LD_PRELOAD",
     ]
     if int(gpu_count or 0) > 0:
-        parts.append('NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-void}}"')
+        parts.append('NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}"')
         parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
     else:
         parts.append("NVIDIA_VISIBLE_DEVICES=void")
@@ -2103,7 +2104,24 @@ def build_pyxis_srun_command(
     if container.container_mount_home is False:
         parts.append("--no-container-mount-home")
 
-    parts.extend(["--", "env", "-u", "LD_PRELOAD", "bash", "-lc", shlex.quote(user_command)])
+    shell_dispatch = (
+        'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi'
+    )
+    parts.extend(
+        [
+            "--",
+            "env",
+            "-u",
+            "LD_PRELOAD",
+            "-u",
+            "CUDA_VISIBLE_DEVICES",
+            "sh",
+            "-c",
+            shlex.quote(shell_dispatch),
+            "_",
+            shlex.quote(user_command),
+        ]
+    )
     return " ".join(parts)
 
 
@@ -2123,12 +2141,29 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     spec.validate()
     container_spec = extract_container_spec(spec)
     deferred_stage_wd = is_staged_workdir_deferred(spec)
-    norm_stage_target = _normalize_dir_for_compare(spec.stage_target_dir) if deferred_stage_wd else None
+    norm_stage_target = _normalize_dir_for_compare(spec.stage_target_dir) if (spec.stage_id and spec.stage_target_dir) else None
+    if norm_stage_target:
+        if spec.output_path:
+            norm_out = _normalize_dir_for_compare(spec.output_path)
+            if norm_out and _dir_is_same_or_inside(norm_out, norm_stage_target):
+                raise ValueError(
+                    f"output_path ({spec.output_path!r}) cannot reside inside deferred stage_target_dir "
+                    f"({spec.stage_target_dir!r}) because the directory does not exist before job start"
+                )
+        if spec.error_path:
+            norm_err = _normalize_dir_for_compare(spec.error_path)
+            if norm_err and _dir_is_same_or_inside(norm_err, norm_stage_target):
+                raise ValueError(
+                    f"error_path ({spec.error_path!r}) cannot reside inside deferred stage_target_dir "
+                    f"({spec.stage_target_dir!r}) because the directory does not exist before job start"
+                )
 
     argv = ["sbatch", "--parsable", f"--job-name={spec.name}"]
     if spec.partition:
         argv.append(f"--partition={spec.partition}")
     if spec.nodelist:
+        if len(spec.nodelist) > 1:
+            argv.append(f"--nodes={len(spec.nodelist)}")
         argv.append(f"--nodelist={','.join(spec.nodelist)}")
     if spec.exclude_nodes:
         argv.append(f"--exclude={','.join(spec.exclude_nodes)}")
@@ -2144,7 +2179,10 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     )
     if constraint:
         argv.append(f"--constraint={constraint}")
-    argv.append("--ntasks=1")
+    if len(spec.nodelist) > 1:
+        argv.append(f"--ntasks={len(spec.nodelist)}")
+    else:
+        argv.append("--ntasks=1")
     argv.append(f"--cpus-per-task={spec.cpus}")
     argv.append(f"--mem={spec.mem_mb}M")
     if spec.time_limit:
@@ -2172,12 +2210,15 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
         argv.append(f"--error={spec.error_path}")
     if spec.signal_before_end:
         argv.append(f"--signal={spec.signal_before_end}")
-    if spec.extra_env:
+    eff_env = spec.effective_env()
+    if eff_env:
         # Pass ONLY variable names on CLI argv; values are injected via subprocess env
         # so secrets never appear in process args, submit_line, or Slurm command logs.
-        export_keys = ",".join(sorted(spec.extra_env.keys()))
+        export_keys = ",".join(sorted(eff_env.keys()))
         argv.append(f"--export=ALL,{export_keys}")
-    argv.append(f"--comment={format_rexp_comment(spec.job_kind, spec.project)}")
+    argv.append(
+        f"--comment={format_rexp_comment(spec.job_kind, spec.project, container=(container_spec is not None))}"
+    )
 
     if spec.job_kind == "interactive":
         sleep_sec = _time_limit_to_sleep_seconds(spec.time_limit)
@@ -2372,6 +2413,7 @@ class SlurmSchedulerPlugin:
         runner: Any = None,
         log_dir: str | None = None,
         extra_log_roots: Sequence[str] | None = None,
+        squashed_log_roots: Sequence[Mapping[str, Any]] | None = None,
         history_days: int = 7,
         interactive_poll_timeout_s: float = 2.5,
         interactive_poll_interval_s: float = 0.5,
@@ -2382,12 +2424,52 @@ class SlurmSchedulerPlugin:
         self._runner = runner
         self.log_dir = resolve_default_slurm_log_dir(log_dir)
         self.extra_log_roots: list[str] = [str(r).strip() for r in (extra_log_roots or []) if str(r or "").strip()]
+        self.squashed_log_roots: list[dict[str, Any]] = normalize_squashed_log_roots(squashed_log_roots)
         self.history_days = max(1, int(history_days))
         self.interactive_poll_timeout_s = max(0.0, float(interactive_poll_timeout_s))
         self.interactive_poll_interval_s = max(0.05, float(interactive_poll_interval_s))
         self.submit_as_user = bool(submit_as_user)
         self.sudo_bin = str(sudo_bin or "sudo").strip() or "sudo"
         self.last_history_warning: str | None = None
+
+    def reconfigure(self, cfg: Mapping[str, Any], *, auth_strategy: str | None = None) -> None:
+        """Hot-reload scheduler settings from plugin configuration."""
+        if not isinstance(cfg, Mapping):
+            cfg = {}
+        raw_log_dir = cfg.get("logDir") if "logDir" in cfg else cfg.get("log_dir")
+        if raw_log_dir is not None:
+            self.log_dir = resolve_default_slurm_log_dir(str(raw_log_dir) if str(raw_log_dir).strip() else None)
+        elif "logDir" in cfg or "log_dir" in cfg:
+            self.log_dir = resolve_default_slurm_log_dir(None)
+
+        if "extraLogRoots" in cfg or "extra_log_roots" in cfg:
+            raw_roots = cfg.get("extraLogRoots") if "extraLogRoots" in cfg else cfg.get("extra_log_roots")
+            if isinstance(raw_roots, (list, tuple, set)):
+                self.extra_log_roots = [str(r).strip() for r in raw_roots if str(r or "").strip()]
+            elif raw_roots is None:
+                self.extra_log_roots = []
+
+        if "squashedLogRoots" in cfg or "squashed_log_roots" in cfg:
+            raw_sq = cfg.get("squashedLogRoots") if "squashedLogRoots" in cfg else cfg.get("squashed_log_roots")
+            self.squashed_log_roots = normalize_squashed_log_roots(raw_sq)
+
+        if "historyDays" in cfg or "history_days" in cfg:
+            raw_hd = cfg.get("historyDays") if "historyDays" in cfg else cfg.get("history_days")
+            if raw_hd is not None and not isinstance(raw_hd, bool):
+                try:
+                    self.history_days = max(1, int(raw_hd))
+                except (TypeError, ValueError):
+                    pass
+
+        raw_sau = cfg.get("submitAsUser") if "submitAsUser" in cfg else cfg.get("submit_as_user")
+        if raw_sau is not None:
+            self.submit_as_user = bool(raw_sau)
+        elif auth_strategy is not None:
+            self.submit_as_user = str(auth_strategy).strip().lower() != "none"
+
+        if "sudoBin" in cfg or "sudo_bin" in cfg:
+            raw_sudo = cfg.get("sudoBin") if "sudoBin" in cfg else cfg.get("sudo_bin")
+            self.sudo_bin = str(raw_sudo or "sudo").strip() or "sudo"
 
     def _sudo_prefix(
         self,
@@ -2668,7 +2750,8 @@ class SlurmSchedulerPlugin:
         *,
         workdir_log_users: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        env_keys = sorted(spec.extra_env.keys()) if spec.extra_env else []
+        eff_env = spec.effective_env()
+        env_keys = sorted(eff_env.keys()) if eff_env else []
         sudo_prefix, eff_sudo_user = self._sudo_prefix(spec.user, preserve_env_keys=env_keys)
         allowed_roots = self.allowed_log_roots()
         def_state_dirs, def_prot_files = _default_hub_sensitive_guards()
@@ -2725,7 +2808,7 @@ class SlurmSchedulerPlugin:
         if not self.is_available():
             raise RuntimeError("Slurm CLI (sbatch) is not available on this host")
         exec_argv = [*sudo_prefix, *argv] if sudo_prefix else argv
-        res = self._run(exec_argv, extra_env=spec.extra_env)
+        res = self._run(exec_argv, extra_env=eff_env)
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or f"sbatch exited {res.returncode}").strip())
         job_id = _extract_sbatch_job_id(res.stdout or "")
@@ -2957,10 +3040,72 @@ class SlurmSchedulerPlugin:
             details={"node": node, "gpuIndex": gpu_index, "reason": reason, "argv": argv},
         )
 
-    def resume_gpu(self, node: str, gpu_index: int) -> dict[str, Any]:
+    def resume_gpu(
+        self,
+        node: str,
+        gpu_index: int,
+        *,
+        expected_reason_prefix: str | None = None,
+    ) -> dict[str, Any]:
         argv = build_resume_gpu_argv(node, gpu_index)
         if not self.is_available():
             raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
+        if expected_reason_prefix is not None and str(expected_reason_prefix).strip() != "":
+            exp_prefix = str(expected_reason_prefix).strip()
+            try:
+                live_nodes = list(self.list_nodes() or [])
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "node": node,
+                    "gpuIndex": gpu_index,
+                    "expectedReasonPrefix": exp_prefix,
+                    "message": f"Refused to resume GPU {gpu_index} on {node}: failed to verify live drain reason ({exc})",
+                }
+            live_node = next(
+                (n for n in live_nodes if isinstance(n, Mapping) and str(n.get("name") or "") == node),
+                None,
+            )
+            drained_entry = None
+            if live_node is not None:
+                for dg in live_node.get("drainedGpus") or ():
+                    if isinstance(dg, Mapping):
+                        try:
+                            if int(dg.get("index")) == int(gpu_index):
+                                drained_entry = dg
+                                break
+                        except (TypeError, ValueError):
+                            continue
+            if drained_entry is None:
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "node": node,
+                    "gpuIndex": gpu_index,
+                    "reason": "",
+                    "expectedReasonPrefix": exp_prefix,
+                    "message": f"Skipped resuming GPU {gpu_index} on {node}: GPU is not currently drained",
+                }
+            live_reason = str(drained_entry.get("reason") or "").strip()
+            lower_reason = live_reason.lower()
+            if (
+                lower_reason.startswith("hardware_fault:")
+                or lower_reason.startswith("manual_exclude:")
+                or not live_reason.startswith(exp_prefix)
+            ):
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "node": node,
+                    "gpuIndex": gpu_index,
+                    "reason": live_reason,
+                    "expectedReasonPrefix": exp_prefix,
+                    "message": (
+                        f"Refused to resume GPU {gpu_index} on {node}: live drain reason "
+                        f"{live_reason!r} does not safely match expected prefix {exp_prefix!r}"
+                    ),
+                }
         res = self._run(argv)
         if res.returncode != 0:
             raise RuntimeError((res.stderr or res.stdout or f"scontrol resume exited {res.returncode}").strip())
@@ -2984,6 +3129,7 @@ class MockSlurmSchedulerPlugin:
         self._next_job_id = 105
         self.log_dir = "/scratch"
         self.extra_log_roots: list[str] = []
+        self.squashed_log_roots: list[dict[str, Any]] = []
         self.last_history_warning: str | None = None
         now = int(time.time())
         self._nodes: dict[str, dict[str, Any]] = {
@@ -3587,7 +3733,11 @@ class MockSlurmSchedulerPlugin:
                 "workdir": spec.workdir or "/scratch",
                 "stdout": stdout_path,
                 "stderr": spec.error_path.replace("%j", job_id) if spec.error_path else None,
-                "comment": format_rexp_comment(spec.job_kind, spec.project),
+                "comment": format_rexp_comment(
+                    spec.job_kind,
+                    spec.project,
+                    container=(extract_container_spec(spec) is not None),
+                ),
                 "project": spec.project,
                 "container": (extract_container_spec(spec).to_dict() if extract_container_spec(spec) is not None else None),
                 "exitCode": None,
@@ -3742,7 +3892,13 @@ class MockSlurmSchedulerPlugin:
                 details={"node": node, "gpuIndex": gpu_index, "reason": reason, "argv": argv},
             )
 
-    def resume_gpu(self, node: str, gpu_index: int) -> dict[str, Any]:
+    def resume_gpu(
+        self,
+        node: str,
+        gpu_index: int,
+        *,
+        expected_reason_prefix: str | None = None,
+    ) -> dict[str, Any]:
         argv = build_resume_gpu_argv(node, gpu_index)
         with self._lock:
             n = self._nodes.get(node)
@@ -3751,6 +3907,41 @@ class MockSlurmSchedulerPlugin:
             gpus_total = int(n.get("gpusTotal") or 0)
             if not (0 <= gpu_index < gpus_total):
                 raise ValueError(f"GPU index {gpu_index} out of range for {node} (gpusTotal={gpus_total})")
+            if expected_reason_prefix is not None and str(expected_reason_prefix).strip() != "":
+                exp_prefix = str(expected_reason_prefix).strip()
+                drained_entry = next(
+                    (d for d in n["drainedGpus"] if int(d["index"]) == gpu_index),
+                    None,
+                )
+                if drained_entry is None:
+                    return {
+                        "ok": False,
+                        "skipped": True,
+                        "node": node,
+                        "gpuIndex": gpu_index,
+                        "reason": "",
+                        "expectedReasonPrefix": exp_prefix,
+                        "message": f"Skipped resuming GPU {gpu_index} on {node}: GPU is not currently drained",
+                    }
+                live_reason = str(drained_entry.get("reason") or "").strip()
+                lower_reason = live_reason.lower()
+                if (
+                    lower_reason.startswith("hardware_fault:")
+                    or lower_reason.startswith("manual_exclude:")
+                    or not live_reason.startswith(exp_prefix)
+                ):
+                    return {
+                        "ok": False,
+                        "skipped": True,
+                        "node": node,
+                        "gpuIndex": gpu_index,
+                        "reason": live_reason,
+                        "expectedReasonPrefix": exp_prefix,
+                        "message": (
+                            f"Refused to resume GPU {gpu_index} on {node}: live drain reason "
+                            f"{live_reason!r} does not safely match expected prefix {exp_prefix!r}"
+                        ),
+                    }
             n["drainedGpus"] = [d for d in n["drainedGpus"] if int(d["index"]) != gpu_index]
             if not n["drainedGpus"] and "DEGRADED" in n["state"]:
                 n["state"].remove("DEGRADED")

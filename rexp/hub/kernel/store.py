@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -220,6 +221,11 @@ class TelemetryStore:
             Path(path_str).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(path_str, timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        if path_str != ":memory:":
+            try:
+                os.chmod(path_str, 0o600)
+            except OSError:
+                pass
         self._init_schema()
         self._load_seen_real_gpu_indices()
 
@@ -1544,15 +1550,45 @@ class TelemetryStore:
                 self._conn.execute("DELETE FROM rollup_1m WHERE ts < ?", (cutoff_ts,))
                 self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff_ts,))
                 self._conn.execute(
-                    "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT ?)",
-                    (_MAX_EVENTS_ROWS,),
+                    "DELETE FROM events WHERE id < COALESCE((SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?), 0)",
+                    (_MAX_EVENTS_ROWS - 1,),
                 )
                 self._conn.execute("DELETE FROM job_meta WHERE submitted_at < ?", (cutoff_ts,))
                 self._conn.execute(
-                    "DELETE FROM job_meta WHERE job_id NOT IN (SELECT job_id FROM job_meta ORDER BY submitted_at DESC LIMIT ?)",
-                    (_MAX_JOB_META_ROWS,),
+                    """
+                    DELETE FROM job_meta
+                    WHERE submitted_at < COALESCE(
+                        (SELECT submitted_at FROM job_meta ORDER BY submitted_at DESC LIMIT 1 OFFSET ?),
+                        0
+                    )
+                    """,
+                    (_MAX_JOB_META_ROWS - 1,),
                 )
         return len(rows_to_write)
+
+    def checkpoint_wal(self) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
+
+    def set_monitor_thresholds(
+        self,
+        *,
+        stall_threshold_ms: int | None = None,
+        idle_util_threshold: float | None = None,
+        idle_mem_mib_threshold: float | None = None,
+    ) -> None:
+        with self._lock:
+            if stall_threshold_ms is not None:
+                self.stall_threshold_ms = max(60_000, int(stall_threshold_ms))
+            if idle_util_threshold is not None and hasattr(self, "idle_util_threshold"):
+                self.idle_util_threshold = max(0.0, float(idle_util_threshold))
+            if idle_mem_mib_threshold is not None and hasattr(self, "idle_mem_mib_threshold"):
+                self.idle_mem_mib_threshold = max(0.0, float(idle_mem_mib_threshold))
 
     def get_rolled_up_history(self, node_id: str, hours: float = 24.0) -> list[dict[str, Any]]:
         since = _now_ms() - int(hours * 3600 * 1000)

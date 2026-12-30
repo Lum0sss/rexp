@@ -17,6 +17,10 @@ import time
 from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import num_or_null
+from rexp.hub.plugins.collectors._nvidia_cmd import (
+    build_nvidia_smi_cmd,
+    resolve_healthy_gpu_indices,
+)
 
 HEALTH_CSV_FIELDS = ",".join(
     [
@@ -233,43 +237,74 @@ def parse_gpu_health_output(
                 }
             )
 
-    # Parse `nvidia-smi -q -d ROW_REMAPPER,PAGE_RETIREMENT,ECC`
+    # Parse `nvidia-smi -q -d ROW_REMAPPER,PAGE_RETIREMENT,ECC` with indentation-aware section tracking
     cur_gpu = "GPU?"
     ecc_by_bus: dict[str, str] = {}
+    section_stack: list[tuple[int, str]] = []
     for raw in str(detail_out or "").splitlines():
-        line = raw.strip()
+        expanded = raw.expandtabs(4)
+        line = expanded.strip()
+        if not line:
+            continue
+        indent = len(expanded) - len(expanded.lstrip(" "))
+
         hdr = _DETAIL_GPU_HDR_RE.match(line)
         if hdr:
             cur_gpu = normalize_pcie_bus_id(hdr.group(1)) or hdr.group(1).upper()
+            section_stack.clear()
+            continue
+
+        while section_stack and section_stack[-1][0] >= indent:
+            section_stack.pop()
+
+        if ":" not in line:
+            section_stack.append((indent, line.lower()))
             continue
 
         if cur_gpu in excluded_buses:
             continue
 
+        sec_names = [name for _, name in section_stack]
+        has_sections = bool(sec_names)
+        in_ecc_mode = any("ecc mode" in s for s in sec_names)
+        in_remapped_rows = any("remapped rows" in s for s in sec_names)
+        in_retired_pages = any("retired pages" in s for s in sec_names)
+        in_volatile = any("volatile" in s for s in sec_names)
+        in_aggregate = any("aggregate" in s for s in sec_names)
+        in_ecc_errors = any("ecc errors" in s for s in sec_names) or in_volatile or in_aggregate
+
         ecc_cur = re.match(r"^Current\s*:\s*(Enabled|Disabled)", line, re.IGNORECASE)
-        if ecc_cur:
+        if ecc_cur and (in_ecc_mode or not has_sections):
             ecc_by_bus[cur_gpu] = ecc_cur.group(1)
             continue
 
-        if re.search(r"Remapping Failure Occurred\s*:\s*Yes", line, re.IGNORECASE):
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": "行重映射失败 (Remapping Failure)"})
-        if re.search(r"Pending(?:\s+Page\s+Blacklist)?\s*:\s*Yes", line, re.IGNORECASE):
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": "存在待处理的显存行重映射/退役页"})
-        uncorr_remap = re.match(r"^Uncorrectable Error\s*:\s*(\d+)", line, re.IGNORECASE)
-        if uncorr_remap and int(uncorr_remap.group(1)) > 0:
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"不可纠正重映射 {uncorr_remap.group(1)} 次"})
-        corr_remap = re.match(r"^Correctable Error\s*:\s*(\d+)", line, re.IGNORECASE)
-        if corr_remap and int(corr_remap.group(1)) > 0:
-            findings.append({"severity": "warn", "gpu": cur_gpu, "message": f"可纠正重映射 {corr_remap.group(1)} 次"})
-        db_ecc = re.search(r"Double Bit ECC\s*:\s*(\d+)", line, re.IGNORECASE)
-        if db_ecc and int(db_ecc.group(1)) > 0:
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"双比特退役页 {db_ecc.group(1)}"})
-        dram_uncorr = re.search(r"DRAM Uncorrectable\s*:\s*(\d+)", line, re.IGNORECASE)
-        if dram_uncorr and int(dram_uncorr.group(1)) > 0:
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"显存不可纠正 ECC {dram_uncorr.group(1)}"})
-        sram_uncorr = re.search(r"SRAM Uncorrectable\s*:\s*(\d+)", line, re.IGNORECASE)
-        if sram_uncorr and int(sram_uncorr.group(1)) > 0:
-            findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"SRAM 不可纠正 ECC {sram_uncorr.group(1)}"})
+        if in_remapped_rows or not has_sections:
+            if re.search(r"Remapping Failure Occurred\s*:\s*Yes", line, re.IGNORECASE):
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": "行重映射失败 (Remapping Failure)"})
+            if re.match(r"^Pending\s*:\s*Yes\b", line, re.IGNORECASE):
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": "存在待处理的显存行重映射/退役页"})
+            uncorr_remap = re.match(r"^Uncorrectable Error\s*:\s*(\d+)", line, re.IGNORECASE)
+            if uncorr_remap and int(uncorr_remap.group(1)) > 0:
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"不可纠正重映射 {uncorr_remap.group(1)} 次"})
+            corr_remap = re.match(r"^Correctable Error\s*:\s*(\d+)", line, re.IGNORECASE)
+            if corr_remap and int(corr_remap.group(1)) > 0:
+                findings.append({"severity": "warn", "gpu": cur_gpu, "message": f"可纠正重映射 {corr_remap.group(1)} 次"})
+
+        if in_retired_pages or not has_sections:
+            if re.search(r"Pending\s+Page\s+Blacklist\s*:\s*Yes", line, re.IGNORECASE):
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": "存在待处理的显存行重映射/退役页"})
+            db_ecc = re.search(r"Double Bit ECC\s*:\s*(\d+)", line, re.IGNORECASE)
+            if db_ecc and int(db_ecc.group(1)) > 0:
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"双比特退役页 {db_ecc.group(1)}"})
+
+        if in_ecc_errors or not has_sections:
+            scope_tag = " (Volatile)" if in_volatile else (" (Aggregate)" if in_aggregate else "")
+            dram_uncorr = re.search(r"DRAM Uncorrectable\s*:\s*(\d+)", line, re.IGNORECASE)
+            if dram_uncorr and int(dram_uncorr.group(1)) > 0:
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"显存不可纠正 ECC{scope_tag} {dram_uncorr.group(1)}"})
+            sram_uncorr = re.search(r"SRAM Uncorrectable\s*:\s*(\d+)", line, re.IGNORECASE)
+            if sram_uncorr and int(sram_uncorr.group(1)) > 0:
+                findings.append({"severity": "critical", "gpu": cur_gpu, "message": f"SRAM 不可纠正 ECC{scope_tag} {sram_uncorr.group(1)}"})
 
     for g in gpus:
         bus = normalize_pcie_bus_id(g.get("pciBusId"))
@@ -309,9 +344,72 @@ class HealthProbeCollector:
         ssh = node.get("ssh")
         if not ssh:
             raise ValueError("Node does not expose SSH/local access for health probe")
+        is_windows = str(node.get("os") or "linux").lower() == "windows"
         excluded_gpus = list(node.get("excludedGpus") or [])
         excluded_reasons = dict(node.get("excludedGpuReasons") or {})
-        csv_cmd = f"nvidia-smi --query-gpu={HEALTH_CSV_FIELDS} --format=csv,noheader,nounits"
+        excluded_set = {int(i) for i in excluded_gpus if not isinstance(i, bool) and int(i) >= 0}
+        known_healthy, all_known_excluded = resolve_healthy_gpu_indices(node, excluded_gpus=excluded_gpus)
+
+        if all_known_excluded:
+            live_cmd = 'cmd.exe /d /c "echo ok"' if is_windows else "true"
+            live_res = ssh_runner.exec(ssh, live_cmd, timeout_s=10.0)
+            if not live_res.get("ok") or live_res.get("returncode") != 0:
+                err_msg = (live_res.get("stderr") or f"exit code {live_res.get('returncode')}").strip()
+                return {
+                    "checkedAt": int(time.time() * 1000),
+                    "status": "critical",
+                    "gpus": [],
+                    "findings": [
+                        {
+                            "severity": "critical",
+                            "gpu": "ALL",
+                            "message": f"GPU 健康采集失败 (rc={live_res.get('returncode')}): {err_msg}",
+                        }
+                    ],
+                }
+            shielded_gpus = [
+                {
+                    "index": idx,
+                    "uuid": f"excluded-gpu-{idx}",
+                    "name": "Excluded GPU",
+                    "pciBusId": "",
+                    "pcieGenCur": None,
+                    "pcieGenMax": None,
+                    "pcieWidthCur": None,
+                    "pcieWidthMax": None,
+                    "pciePowerSaving": False,
+                    "pcieStatus": "excluded",
+                    "pstate": None,
+                    "tempC": None,
+                    "powerW": None,
+                    "util": 0,
+                    "throttleHex": "",
+                    "eccMode": "Excluded",
+                    "excluded": True,
+                    "excludedReason": excluded_reasons.get(str(idx), "hardware_fault"),
+                }
+                for idx in sorted(excluded_set)
+            ]
+            shielded_findings = [
+                {
+                    "severity": "info",
+                    "gpu": f"GPU{idx}",
+                    "message": f"已按节点配置屏蔽（{excluded_reasons.get(str(idx), 'hardware_fault')}），不参与调度与告警",
+                }
+                for idx in sorted(excluded_set)
+            ]
+            return {
+                "checkedAt": int(time.time() * 1000),
+                "status": "healthy",
+                "gpus": shielded_gpus,
+                "findings": shielded_findings,
+            }
+
+        csv_cmd = build_nvidia_smi_cmd(
+            f"--query-gpu={HEALTH_CSV_FIELDS} --format=csv,noheader,nounits",
+            gpu_indices=known_healthy if known_healthy else None,
+            is_windows=is_windows,
+        )
         csv_res = ssh_runner.exec(ssh, csv_cmd, timeout_s=20.0)
         csv_text = str(csv_res.get("stdout") or "")
 
@@ -322,23 +420,9 @@ class HealthProbeCollector:
             excluded_gpus=excluded_gpus,
             excluded_gpu_reasons=excluded_reasons,
         )
-        healthy_idxs = sorted(int(g["index"]) for g in pre_report["gpus"] if not g.get("excluded"))
-        if excluded_gpus and not healthy_idxs:
-            detail_res: dict[str, Any] = {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
-            detail_text = ""
-        else:
-            idx_flag = f" -i {','.join(str(i) for i in healthy_idxs)}" if (excluded_gpus and healthy_idxs) else ""
-            detail_cmd = f"nvidia-smi{idx_flag} -q -d ROW_REMAPPER,PAGE_RETIREMENT,ECC"
-            detail_res = ssh_runner.exec(ssh, detail_cmd, timeout_s=20.0)
-            detail_text = str(detail_res.get("stdout") or "")
-        report = parse_gpu_health_output(
-            csv_text,
-            detail_text,
-            excluded_gpus=excluded_gpus,
-            excluded_gpu_reasons=excluded_reasons,
-        )
 
-        if not csv_res.get("ok") and not report["gpus"]:
+        # Fail fast when CSV query failed/timed out and yielded no GPUs (avoid wasting another 20s on detail_cmd)
+        if (not csv_res.get("ok") or csv_res.get("returncode") == -1) and not pre_report["gpus"]:
             err_msg = (csv_res.get("stderr") or csv_text or f"exit code {csv_res.get('returncode')}").strip()
             return {
                 "checkedAt": int(time.time() * 1000),
@@ -352,6 +436,61 @@ class HealthProbeCollector:
                     }
                 ],
             }
+
+        healthy_idxs = sorted(int(g["index"]) for g in pre_report["gpus"] if not g.get("excluded"))
+        if excluded_gpus and not healthy_idxs:
+            detail_res: dict[str, Any] = {"ok": True, "returncode": 0, "stdout": "", "stderr": ""}
+            detail_text = ""
+        else:
+            detail_cmd = build_nvidia_smi_cmd(
+                "-q -d ROW_REMAPPER,PAGE_RETIREMENT,ECC",
+                gpu_indices=healthy_idxs if (excluded_gpus and healthy_idxs) else None,
+                is_windows=is_windows,
+            )
+            detail_res = ssh_runner.exec(ssh, detail_cmd, timeout_s=20.0)
+            detail_text = str(detail_res.get("stdout") or "")
+        report = parse_gpu_health_output(
+            csv_text,
+            detail_text,
+            excluded_gpus=excluded_gpus,
+            excluded_gpu_reasons=excluded_reasons,
+        )
+
+        if excluded_set and known_healthy:
+            present = {int(g["index"]) for g in report["gpus"]}
+            for idx in sorted(excluded_set):
+                if idx not in present:
+                    excl_reason = excluded_reasons.get(str(idx), "hardware_fault")
+                    report["gpus"].append(
+                        {
+                            "index": idx,
+                            "uuid": f"excluded-gpu-{idx}",
+                            "name": "Excluded GPU",
+                            "pciBusId": "",
+                            "pcieGenCur": None,
+                            "pcieGenMax": None,
+                            "pcieWidthCur": None,
+                            "pcieWidthMax": None,
+                            "pciePowerSaving": False,
+                            "pcieStatus": "excluded",
+                            "pstate": None,
+                            "tempC": None,
+                            "powerW": None,
+                            "util": 0,
+                            "throttleHex": "",
+                            "eccMode": "Excluded",
+                            "excluded": True,
+                            "excludedReason": excl_reason,
+                        }
+                    )
+                    report["findings"].append(
+                        {
+                            "severity": "info",
+                            "gpu": f"GPU{idx}",
+                            "message": f"已按节点配置屏蔽（{excl_reason}），不参与调度与告警",
+                        }
+                    )
+            report["gpus"].sort(key=lambda g: int(g["index"]))
 
         if not detail_res.get("ok"):
             err_detail = (detail_res.get("stderr") or f"exit code {detail_res.get('returncode')}").strip()

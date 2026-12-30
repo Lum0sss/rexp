@@ -8,6 +8,24 @@ from typing import Any, Mapping, Sequence
 from rexp.hub.kernel.contracts import AuthContext, parse_strict_bool
 
 
+_BIDI_CHARS = frozenset({
+    "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+    "\u2066", "\u2067", "\u2068", "\u2069",
+})
+
+
+def _is_valid_forward_auth_user(user_val: str) -> bool:
+    if not user_val or len(user_val) > 64:
+        return False
+    if user_val.startswith("-") or "/" in user_val or "\\" in user_val or ".." in user_val:
+        return False
+    for ch in user_val:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch in _BIDI_CHARS:
+            return False
+    return True
+
+
 def _parse_group_list(raw: Any, *, default: Sequence[str] = ()) -> set[str]:
     if raw is None:
         return {str(g).strip().lower() for g in default if str(g).strip()}
@@ -156,9 +174,13 @@ class ForwardAuthPlugin:
         if not _is_peer_trusted(remote_addr, trusted_nets):
             return None
 
+        secret_hdr_cfg = str(cfg.get("sharedSecretHeader") or "").strip().lower()
         expected_secret = str(cfg.get("sharedSecret") or "")
+        if secret_hdr_cfg and not expected_secret.strip():
+            # Fail closed: sharedSecretHeader configured but sharedSecret is empty/missing.
+            return None
         if expected_secret:
-            secret_hdr = str(cfg.get("sharedSecretHeader") or "x-rexp-proxy-secret").strip().lower()
+            secret_hdr = secret_hdr_cfg or "x-rexp-proxy-secret"
             ok_sec, got_secret = _extract_single_header(headers, secret_hdr)
             if (
                 not ok_sec
@@ -184,7 +206,7 @@ class ForwardAuthPlugin:
             return None
 
         user_val = (user_primary or user_fallback).strip()
-        if not user_val:
+        if not _is_valid_forward_auth_user(user_val):
             return None
 
         admin_groups = _parse_group_list(cfg.get("adminGroups"), default=("admin",))

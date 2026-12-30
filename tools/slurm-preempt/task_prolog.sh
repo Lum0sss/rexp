@@ -9,7 +9,40 @@ set -u
 RUNTIME_DIR="${REXP_PREEMPT_RUNTIME_DIR:-/run/rexp-preempt}"
 SHM_DIR="${REXP_PREEMPT_SHM_DIR:-${RUNTIME_DIR}/shm}"
 GATE_SOCK="${REXP_PREEMPT_GATE_SOCK:-${RUNTIME_DIR}/gate.sock}"
-GATE_LIB="${REXP_GATE_LIB:-/usr/local/lib/rexp/librexp_gpu_gate.so}"
+
+# Security invariant: NEVER trust unprivileged job environment `REXP_GATE_LIB`.
+# Read optional override strictly from root-owned, non-group/world-writable `/etc/rexp/preempt.env`.
+GATE_LIB="/usr/local/lib/rexp/librexp_gpu_gate.so"
+PREEMPT_ENV_FILE="/etc/rexp/preempt.env"
+if [ -f "$PREEMPT_ENV_FILE" ] && [ ! -L "$PREEMPT_ENV_FILE" ]; then
+    ENV_META="$(stat -Lc '%u %a' "$PREEMPT_ENV_FILE" 2>/dev/null || true)"
+    ENV_UID="${ENV_META%% *}"
+    ENV_MODE="${ENV_META#* }"
+    if [ "$ENV_UID" = "0" ] && [ -n "$ENV_MODE" ]; then
+        case "$ENV_MODE" in
+            ''|*[!0-7]*) ;;
+            *)
+                if [ "$(( 8#${ENV_MODE} & 022 ))" -eq 0 ]; then
+                    while IFS='=' read -r raw_k raw_v || [ -n "$raw_k" ]; do
+                        raw_k="${raw_k#"${raw_k%%[![:space:]]*}"}"
+                        raw_k="${raw_k%"${raw_k##*[![:space:]]}"}"
+                        if [ "$raw_k" = "REXP_GATE_LIB" ]; then
+                            raw_v="${raw_v#"${raw_v%%[![:space:]]*}"}"
+                            raw_v="${raw_v%"${raw_v##*[![:space:]]}"}"
+                            raw_v="${raw_v#\"}"
+                            raw_v="${raw_v%\"}"
+                            raw_v="${raw_v#\'}"
+                            raw_v="${raw_v%\'}"
+                            if [ -n "$raw_v" ]; then
+                                GATE_LIB="$raw_v"
+                            fi
+                        fi
+                    done < "$PREEMPT_ENV_FILE"
+                fi
+                ;;
+        esac
+    fi
+fi
 
 NNODES="${SLURM_NNODES:-1}"
 if [ "$NNODES" != "1" ]; then

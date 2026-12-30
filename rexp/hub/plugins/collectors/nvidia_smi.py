@@ -2,12 +2,21 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import re
 import threading
 import time
 from typing import Any, Mapping, Sequence
 
 from rexp.hub.kernel.contracts import num_or_null
+from rexp.hub.plugins.collectors._nvidia_cmd import (
+    build_nvidia_smi_cmd,
+    linux_nvidia_path_preamble,
+    normalize_gpu_indices_csv,
+    resolve_healthy_gpu_indices,
+    validate_nvidia_binary,
+    windows_nvidia_cmd_wrap,
+)
 
 GPU_FIELDS = ",".join(
     [
@@ -138,7 +147,22 @@ def parse_nvidia_smi_line(
     }
 
 
-def parse_compute_apps_output(stdout: str, *, pid_users: Mapping[int, str] | None = None) -> list[dict[str, Any]]:
+def _is_slurm_cgroup_text(cgroup: str) -> bool:
+    text = str(cgroup or "")
+    return (
+        "slurmstepd.scope" in text
+        or "/slurm/uid_" in text
+        or "/slurm/job_" in text
+        or "slurmstepd" in text
+    )
+
+
+def parse_compute_apps_output(
+    stdout: str,
+    *,
+    pid_users: Mapping[int, str] | None = None,
+    pid_in_slurm_cgroup: Mapping[int, bool] | None = None,
+) -> list[dict[str, Any]]:
     """Parse `nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits`."""
     procs: list[dict[str, Any]] = []
     for raw_line in str(stdout or "").splitlines():
@@ -154,25 +178,32 @@ def parse_compute_apps_output(stdout: str, *, pid_users: Mapping[int, str] | Non
         pid = int(pid_val)
         full_path = cols[2]
         short_name = re.split(r"[/\\]", full_path)[-1] or full_path
+        used_num = num_or_null(cols[3])
         entry: dict[str, Any] = {
             "gpuUuid": cols[0],
             "pid": pid,
             "name": short_name,
             "fullName": full_path,
-            "usedMiB": int(round(num_or_null(cols[3]) or 0)),
+            "usedMiB": int(round(used_num)) if used_num is not None else None,
         }
         if pid_users and pid in pid_users:
             entry["user"] = pid_users[pid]
+        if pid_in_slurm_cgroup and pid_in_slurm_cgroup.get(pid):
+            entry["inSlurmCgroup"] = True
         procs.append(entry)
     return procs
 
 
-def parse_ps_users_output(stdout: str) -> dict[int, str]:
-    """Parse `ps -eo pid=,user:64=` output into `{pid: username}` (supporting usernames >8 chars)."""
-    mapping: dict[int, str] = {}
+def parse_ps_output(stdout: str) -> tuple[dict[int, str], dict[int, bool]]:
+    """Parse `ps -eo pid=,user:64=,cgroup:128=` (or `ps -eo pid=,user:64=`) output.
+
+    Returns `(pid_to_user, pid_to_in_slurm_cgroup)`.
+    """
+    users: dict[int, str] = {}
+    in_slurm_cg: dict[int, bool] = {}
     for raw in str(stdout or "").splitlines():
-        parts = raw.strip().split(None, 1)
-        if len(parts) != 2:
+        parts = raw.strip().split(None, 2)
+        if len(parts) < 2:
             continue
         try:
             pid = int(parts[0])
@@ -180,8 +211,16 @@ def parse_ps_users_output(stdout: str) -> dict[int, str]:
             continue
         user = parts[1].strip()
         if user:
-            mapping[pid] = user
-    return mapping
+            users[pid] = user
+        if len(parts) >= 3 and _is_slurm_cgroup_text(parts[2]):
+            in_slurm_cg[pid] = True
+    return users, in_slurm_cg
+
+
+def parse_ps_users_output(stdout: str) -> dict[int, str]:
+    """Parse `ps -eo pid=,user:64=` (or 3-column cgroup variant) into `{pid: username}`."""
+    users, _ = parse_ps_output(stdout)
+    return users
 
 
 def _merge_pmon_type(prev: str, curr: str) -> str:
@@ -308,28 +347,14 @@ def parse_pmon_output(text: str) -> tuple[dict[tuple[int, int], dict[str, Any]],
 
 
 def _normalize_gpu_indices_csv(gpu_indices: Sequence[int] | set[int] | str | None) -> str:
-    if gpu_indices is None:
-        return ""
-    if isinstance(gpu_indices, str):
-        raw = gpu_indices.strip()
-        if not raw:
-            return ""
-        if raw.startswith("-i"):
-            raw = raw[2:].strip()
-        tokens = [t.strip() for t in raw.split(",") if t.strip()]
-        vals: list[int] = []
-        for tok in tokens:
-            if tok.isdigit():
-                vals.append(int(tok))
-        return ",".join(str(i) for i in sorted(set(vals)))
-    cleaned = sorted({int(i) for i in gpu_indices if not isinstance(i, bool) and int(i) >= 0})
-    return ",".join(str(i) for i in cleaned)
+    return normalize_gpu_indices_csv(gpu_indices)
 
 
 def build_compute_apps_probe_cmd(
     gpu_indices: Sequence[int] | set[int] | str | None = None,
     *,
     is_windows: bool = False,
+    binary: str | None = None,
 ) -> str:
     """Build combined `nvidia-smi --query-compute-apps` (+ `ps` on Linux) + `nvidia-smi pmon -c 1 -s u` command.
 
@@ -341,18 +366,29 @@ def build_compute_apps_probe_cmd(
     idx_csv = _normalize_gpu_indices_csv(gpu_indices)
     top_idx_flag = f" -i {idx_csv}" if idx_csv else ""
     pmon_idx_flag = f" -i {idx_csv}" if idx_csv else ""
-    base_proc_cmd = (
-        f"nvidia-smi{top_idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
-        "--format=csv,noheader,nounits"
-    )
-    pmon_cmd = f"nvidia-smi pmon{pmon_idx_flag} -c 1 -s u"
     if is_windows:
+        clean_bin = validate_nvidia_binary(binary, is_windows=True)
+        smi_tok = clean_bin if clean_bin else "nvidia-smi"
+        base_proc_cmd = (
+            f"{smi_tok}{top_idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
+            "--format=csv,noheader,nounits"
+        )
+        pmon_cmd = f"{smi_tok} pmon{pmon_idx_flag} -c 1 -s u"
         # Run pmon only when compute-apps exits 0 so compute-apps failures stay fail-closed;
         # emit REXP_PMON_FAILED if pmon itself exits non-zero so pmon failures are never masked.
-        return f"{base_proc_cmd} && (echo {_PMON_MARKER} & ({pmon_cmd} 2>nul || echo {_PMON_FAILED_SENTINEL}))"
-    # Capture both compute-apps exit code and pmon exit code so neither failure is ever swallowed!
+        inner = f"{base_proc_cmd} && (echo {_PMON_MARKER} & ({pmon_cmd} 2>nul || echo {_PMON_FAILED_SENTINEL}))"
+        return windows_nvidia_cmd_wrap(inner, binary=clean_bin)
+
+    preamble, smi_tok = linux_nvidia_path_preamble(binary=binary)
+    base_proc_cmd = (
+        f"{smi_tok}{top_idx_flag} --query-compute-apps=gpu_uuid,pid,process_name,used_memory "
+        "--format=csv,noheader,nounits"
+    )
+    pmon_cmd = f"{smi_tok} pmon{pmon_idx_flag} -c 1 -s u"
+    # Capture compute-apps exit code, remote Linux process user + cgroup, and pmon exit code.
     return (
-        f"{base_proc_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; ps -eo pid=,user:64=; "
+        f"{preamble}{base_proc_cmd}; rc=$?; echo '{_PS_MARKER}':$rc; "
+        f"ps -eo pid=,user:64=,cgroup:128= 2>/dev/null || ps -eo pid=,user:64=; "
         f"pmon_out=$({pmon_cmd} 2>/dev/null); pmon_rc=$?; echo '{_PMON_MARKER}':$pmon_rc; "
         'printf \'%s\\n\' "$pmon_out"'
     )
@@ -389,6 +425,7 @@ def parse_combined_compute_apps_and_pmon(
 
     apps_rc: int | None = None
     pid_users: dict[int, str] = {}
+    pid_in_slurm_cg: dict[int, bool] = {}
     if _PS_MARKER in head:
         apps_part, rest = head.split(_PS_MARKER, 1)
         first_nl = rest.find("\n")
@@ -400,11 +437,15 @@ def parse_combined_compute_apps_and_pmon(
             rc_str = rc_token[1:].strip()
             if rc_str.lstrip("-").isdigit():
                 apps_rc = int(rc_str)
-        pid_users = parse_ps_users_output(ps_part)
+        pid_users, pid_in_slurm_cg = parse_ps_output(ps_part)
     else:
         apps_part = head
 
-    procs = parse_compute_apps_output(apps_part, pid_users=pid_users or None)
+    procs = parse_compute_apps_output(
+        apps_part,
+        pid_users=pid_users or None,
+        pid_in_slurm_cgroup=pid_in_slurm_cg or None,
+    )
     if pmon_rc is not None and pmon_rc != 0:
         pmon_map, pmon_available = {}, False
     else:
@@ -473,6 +514,8 @@ def parse_combined_compute_apps_and_pmon(
         }
         if pid in pid_users:
             entry["user"] = pid_users[pid]
+        if pid_in_slurm_cg.get(pid):
+            entry["inSlurmCgroup"] = True
         procs.append(entry)
 
     return procs, apps_rc, apps_part, pmon_map, pmon_available
@@ -517,7 +560,9 @@ class NvidiaSmiCollector:
     def attach(self, node: Mapping[str, Any], ctx: Any) -> _CollectorHandle:
         cfg = ctx.get_plugin_config() or {}
         interval_ms = max(500, int(cfg.get("intervalMs", 2000)))
+        interval_s = interval_ms / 1000.0
         process_poll_s = max(2.0, float(cfg.get("processPollMs", 10000)) / 1000.0)
+        binary = cfg.get("binary")
         mon_cfg = ctx.registry.get_plugin_config("modules", "monitor") or {}
         idle_util = float(mon_cfg.get("idleUtilThreshold", 5))
         idle_mem = float(mon_cfg.get("idleMemMiBThreshold", 500))
@@ -525,6 +570,7 @@ class NvidiaSmiCollector:
 
         node_id = str(node["id"])
         ssh_target = node["ssh"]
+        is_windows = str(node.get("os") or "linux").lower() == "windows"
         by_idx: dict[int, dict[str, Any]] = {}
         seen_in_cycle: set[int] = set()
         cycle_dirty_box: list[bool] = [False]
@@ -537,7 +583,24 @@ class NvidiaSmiCollector:
         stop_event = threading.Event()
         poll_now_event = threading.Event()
 
-        cmd = f"nvidia-smi --query-gpu={GPU_FIELDS} --format=csv,noheader,nounits -lms {interval_ms}"
+        init_live_node = ctx.store.get_node(node_id) if hasattr(ctx.store, "get_node") else None
+        known_real_indices = (
+            ctx.store.get_known_real_gpu_indices(node_id)
+            if hasattr(ctx.store, "get_known_real_gpu_indices")
+            else None
+        )
+        stream_healthy_idxs, _all_excluded_init = resolve_healthy_gpu_indices(
+            node,
+            init_live_node if isinstance(init_live_node, Mapping) else None,
+            known_real_indices=known_real_indices,
+        )
+        cmd = build_nvidia_smi_cmd(
+            f"--query-gpu={GPU_FIELDS} --format=csv,noheader,nounits -lms {interval_ms}",
+            gpu_indices=stream_healthy_idxs if stream_healthy_idxs else None,
+            is_windows=is_windows,
+            binary=binary,
+            exec_replace=not is_windows,
+        )
 
         def _flush_snapshot(ordered: list[dict[str, Any]]) -> None:
             if not ordered:
@@ -587,6 +650,7 @@ class NvidiaSmiCollector:
                         t.cancel()
                         flush_timer_box[0] = None
                     timer_gen_box[0] += 1
+                    by_idx.clear()
                     seen_in_cycle.clear()
                     cycle_dirty_box[0] = False
                     last_idx_box[0] = -1
@@ -657,15 +721,26 @@ class NvidiaSmiCollector:
                 {"state": "error", "error": msg, "at": int(time.time() * 1000)},
             )
 
+        inactivity_timeout_s = max(30.0, 5.0 * interval_s)
+        stream_kwargs: dict[str, Any] = {
+            "on_line": _on_line,
+            "on_state": _on_state,
+            "on_error": _on_error,
+        }
+        try:
+            sig = inspect.signature(ctx.ssh_runner.stream)
+            if "inactivity_timeout_s" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                stream_kwargs["inactivity_timeout_s"] = inactivity_timeout_s
+        except (TypeError, ValueError):
+            pass
+
         stream = ctx.ssh_runner.stream(
             ssh_target,
             cmd,
-            on_line=_on_line,
-            on_state=_on_state,
-            on_error=_on_error,
+            **stream_kwargs,
         )
-
-        is_windows = str(node.get("os") or "linux").lower() == "windows"
 
         def _build_proc_cmd() -> tuple[str | None, bool]:
             with state_lock:
@@ -681,7 +756,7 @@ class NvidiaSmiCollector:
             if (has_excluded or cfg_excluded) and not healthy_idxs:
                 return None, has_any_gpu
             target_indices = healthy_idxs if ((has_excluded or cfg_excluded) and healthy_idxs) else None
-            return build_compute_apps_probe_cmd(target_indices, is_windows=is_windows), False
+            return build_compute_apps_probe_cmd(target_indices, is_windows=is_windows, binary=binary), False
 
         def _poll_processes() -> None:
             while not stop_event.is_set():
@@ -720,16 +795,16 @@ class NvidiaSmiCollector:
                     uuid_to_index=uuid_to_index,
                     index_to_uuid=index_to_uuid,
                 )
-                if not procs:
-                    if is_windows:
-                        # When _PMON_MARKER is present, compute-apps exited 0 (via `&&`) even if pmon returned non-zero.
-                        if _NVML_ERROR_RE.search(apps_part):
-                            continue
-                        if _PMON_MARKER not in stdout and not res.get("ok"):
-                            continue
-                    else:
-                        if (apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part):
-                            continue
+                # Fail-closed error checks MUST run unconditionally (even when partial procs were parsed).
+                if is_windows:
+                    # When _PMON_MARKER is present, compute-apps exited 0 (via `&&`) even if pmon returned non-zero.
+                    if _NVML_ERROR_RE.search(apps_part):
+                        continue
+                    if _PMON_MARKER not in stdout and not res.get("ok"):
+                        continue
+                else:
+                    if (apps_rc is not None and apps_rc != 0) or _NVML_ERROR_RE.search(apps_part):
+                        continue
                 ctx.store.update_processes(
                     node_id,
                     procs,

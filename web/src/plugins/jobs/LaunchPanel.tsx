@@ -112,9 +112,13 @@ interface LaunchPanelProps {
   result: PickResult;
   /** Any non-viewer may submit (the hub's `_require_writer`). */
   canWrite: boolean;
+  /** Admin-only destructive actions such as deleting cached `.sqsh` images. */
+  isAdmin?: boolean;
   schedulerReady: boolean;
   /** Live squeue jobs — an interactive session's node is resolved from here once Slurm places it. */
   active: SlurmJob[];
+  /** Recent sacct history — lets inline container import jobs report terminal states (completed / failed). */
+  history?: SlurmJob[];
   /** Event-driven GPU borrowing status; null / absent (older Hub) hides the borrow toggle. */
   preemption?: PreemptionClusterStatus | null;
   /**
@@ -140,8 +144,10 @@ export function LaunchPanel({
   pick,
   result,
   canWrite,
+  isAdmin = false,
   schedulerReady,
   active,
+  history = [],
   preemption = null,
   containerSupport = null,
   onSubmitted,
@@ -635,6 +641,9 @@ export function LaunchPanel({
           compat={ctCompat}
           errors={ctErrors}
           canWrite={canWrite}
+          isAdmin={isAdmin}
+          activeJobs={active}
+          historyJobs={history}
           partition={pick.partition}
           note={mode === "experiment" ? EXPERIMENT_CONTAINER_NOTE : undefined}
           onImported={onSubmitted}

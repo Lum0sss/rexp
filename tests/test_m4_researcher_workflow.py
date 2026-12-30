@@ -2186,7 +2186,7 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
             )
             self.assertTrue(ok_st)
             self.assertEqual(len(captured_spec), 1)
-            urls = captured_spec[0].extra_env.get("REXP_STAGE_URLS", "")
+            urls = captured_spec[0].effective_env().get("REXP_STAGE_URLS", "")
             self.assertTrue(urls.startswith("http://127.0.0.1:19765"), msg=f"Unexpected stage URLs: {urls!r}")
         finally:
             store_ref = hub.store

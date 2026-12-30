@@ -1,0 +1,38 @@
+DTK warning: minor sysfs notice
+{
+  "card0": {
+    "Card series": "BW1000",
+    "Card model": "Hygon DCU \"BW1000\" PCIe",
+    "Unique ID": "0x000000000000a001",
+    "Average GFX Core Power (W)": "182.5""HCU use (%)": "74",
+    "HBM use (%)": "99",
+    "VCN use (%)": "50",
+    "VRAM Total Memory (B)": "68719476736"
+    "VRAM Total Used Memory (B)": "21474836480",
+    "Temperature (Sensor edge) (C)": "62.0",
+  }"card 1": {
+    "GFX Version": "gfx936",
+    "Unique ID": "0x000000000000a002",
+    "HCU Utilization (%)": "18",
+    "Average GFX Core Power (W)": 64.25"Max Graphics Package Power (W)": "350.0",
+    "VRAM Total Memory (B)": "68719476736",
+    "VRAM Total Used Memory (B)": "0",
+    "Temperature (Sensor junction) (C)": "41.5",
+  },
+  "hcu_2": {
+    "Card model": "BW1000",
+    "Unique ID": "0x000000000000a003",
+    "HBM use (%)": "88",
+    "DMA Utilization (%)": "45",
+    "PCIe use (%)": "30",
+    "Custom Engine use (%)": "not-a-number",
+    "VRAM Total Memory (B)": "N/A",
+    "VRAM Total Used Memory (B)": "N/A",
+    "Average GFX Core Power (W)": "N/A",
+  },
+  "system": {
+    "PID42420": "/opt/conda/bin/python3, card0, 21474836480, 0, unknown",
+  },
+}
+---REXP-PS---:0
+42420 researcher_a

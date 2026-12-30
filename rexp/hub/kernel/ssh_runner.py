@@ -389,11 +389,17 @@ class SshRunner:
         on_line: Callable[[str], None] | None = None,
         on_state: Callable[[str, dict[str, Any]], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        inactivity_timeout_s: float | None = None,
     ) -> StreamHandle:
         """Open a persistent line-oriented command stream with exponential backoff reconnect."""
         stop_event = threading.Event()
         proc_lock = threading.Lock()
         current_managed: list[_ManagedProc | None] = [None]
+        watchdog_timeout_s = (
+            float(inactivity_timeout_s)
+            if (inactivity_timeout_s is not None and float(inactivity_timeout_s) > 0.0)
+            else None
+        )
 
         def _terminate_current() -> None:
             with proc_lock:
@@ -431,6 +437,9 @@ class SshRunner:
                     self._active_procs.add(managed)
 
                 opened_at = time.monotonic()
+                last_activity = [opened_at]
+                stream_done = threading.Event()
+                inactivity_tripped = [False]
                 got_line = False
                 stderr_buf: deque[str] = deque(maxlen=64)
 
@@ -459,12 +468,32 @@ class SshRunner:
                     )
                     stderr_thread.start()
 
+                watchdog_thread: threading.Thread | None = None
+                if watchdog_timeout_s is not None:
+                    def _watch_inactivity(limit_s: float = watchdog_timeout_s) -> None:
+                        poll_step = min(1.0, max(0.05, limit_s / 4.0))
+                        while not stream_done.wait(timeout=poll_step):
+                            if stop_event.is_set():
+                                return
+                            if (time.monotonic() - last_activity[0]) >= limit_s:
+                                inactivity_tripped[0] = True
+                                self._terminate_managed(managed, close_pipes=False)
+                                return
+
+                    watchdog_thread = threading.Thread(
+                        target=_watch_inactivity,
+                        name="rexp-ssh-watchdog",
+                        daemon=True,
+                    )
+                    watchdog_thread.start()
+
                 try:
                     if proc.stdout is not None:
                         while not stop_event.is_set():
                             raw_line = proc.stdout.readline(_MAX_STREAM_LINE_BYTES)
                             if not raw_line:
                                 break
+                            last_activity[0] = time.monotonic()
                             line = raw_line.rstrip("\r\n")
                             if not got_line:
                                 got_line = True
@@ -476,6 +505,7 @@ class SshRunner:
                                 except Exception:
                                     pass
                 finally:
+                    stream_done.set()
                     # Terminate process group FIRST so pipes hit EOF cleanly without deadlock
                     self._terminate_managed(managed, close_pipes=False)
                     if proc.stdout is not None:
@@ -483,6 +513,8 @@ class SshRunner:
                             proc.stdout.close()
                         except Exception:
                             pass
+                    if watchdog_thread is not None:
+                        watchdog_thread.join(timeout=1.5)
                     if stderr_thread is not None:
                         stderr_thread.join(timeout=2.0)
                     stderr_tail = "\n".join(stderr_buf).strip()[-300:]
@@ -494,7 +526,10 @@ class SshRunner:
 
                 if stop_event.is_set():
                     break
-                if stderr_tail and on_error:
+                if inactivity_tripped[0] and on_error:
+                    timeout_msg = f"Stream inactive for {watchdog_timeout_s:.1f}s; reconnecting"
+                    on_error(f"{stderr_tail} ({timeout_msg})" if stderr_tail else timeout_msg)
+                elif stderr_tail and on_error:
                     on_error(stderr_tail)
                 if (time.monotonic() - opened_at) > 30.0:
                     attempt = 0

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
@@ -27,6 +27,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { SlotErrorBoundary } from "../../components/ErrorBoundary";
 import { HistoryChart, type ChartSeries } from "../../components/HistoryChart";
 import { MetricBar } from "../../components/MetricBar";
 import { NodeZoneStorage } from "../../components/ZoneStorage";
@@ -76,7 +77,8 @@ import {
 import { press, spring } from "../../lib/motion";
 import { gpuColor, MEASURE } from "../../lib/palette";
 import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
-import { useCoarseClock, usePageVisible } from "../../lib/use-clock";
+import { useCoarseClock } from "../../lib/use-clock";
+import { usePolling } from "../../lib/use-polling";
 import { useZoneLabels } from "../../lib/zone-labels";
 import { cn } from "../../lib/utils";
 import type { GpuMetric, HistoryPoint, NodeSnapshot, PluginStatuses, SlurmJob } from "../../types";
@@ -238,7 +240,9 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
               ) : activeTab === "overview" || !activeExtra ? (
                 <OverviewPanel node={node} ctx={ctx} status={status} frozen={frozen} now={now} zoneLabels={zoneLabels} />
               ) : (
-                activeExtra.render({ node, ctx })
+                <SlotErrorBoundary resetKey={`${node.id}:${activeExtra.id}`} scopeLabel={`node-detail-tabs:${activeExtra.id}`}>
+                  {activeExtra.render({ node, ctx })}
+                </SlotErrorBoundary>
               )}
             </motion.div>
           </AnimatePresence>
@@ -400,37 +404,35 @@ function schedulerRunning(plugins: PluginStatuses | null): boolean {
  * Live Slurm queue, fetched while the drawer is open (job report progress for the owner line).
  * `enabled` is false while collection is paused or the tab is hidden — no polling behind a frozen view.
  */
-function useJobIndex(enabled: boolean): Map<string, SlurmJob> {
+function useJobIndex(enabled: boolean, manualPaused: boolean): Map<string, SlurmJob> {
   const [jobs, setJobs] = useState<Map<string, SlurmJob>>(() => new Map());
+  const [stopped, setStopped] = useState(false);
+  const mountedRef = useRef(true);
+
   useEffect(() => {
-    if (!enabled) return; // keep the last index on screen; resume polling when enabled again
-    let alive = true;
-    let timer: number | undefined;
-    const stop = () => {
-      if (timer !== undefined) window.clearInterval(timer);
-      timer = undefined;
-    };
-    const load = () => {
-      if (document.visibilityState === "hidden") return;
-      api
-        .listJobs()
-        .then((res) => {
-          if (!alive) return;
-          setJobs(new Map((res.jobs ?? []).map((j) => [String(j.jobId), j])));
-          if (res.available === false) stop(); // scheduler registered but down — nothing to poll
-        })
-        .catch((err: unknown) => {
-          // No scheduler plugin (404) or unavailable (503): stop instead of logging every 10 s.
-          if (err instanceof ApiError && (err.status === 404 || err.status === 503)) stop();
-        });
-    };
-    load();
-    timer = window.setInterval(load, 10_000);
+    mountedRef.current = true;
     return () => {
-      alive = false;
-      stop();
+      mountedRef.current = false;
     };
-  }, [enabled]);
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.listJobs();
+      if (!mountedRef.current) return;
+      setJobs(new Map((res.jobs ?? []).map((j) => [String(j.jobId), j])));
+      if (res.available === false) setStopped(true); // scheduler registered but down — nothing to poll
+    } catch (err: unknown) {
+      // No scheduler plugin (404) or unavailable (503): stop instead of retrying.
+      if (mountedRef.current && err instanceof ApiError && (err.status === 404 || err.status === 503)) {
+        setStopped(true);
+        return;
+      }
+      throw err;
+    }
+  }, []);
+
+  usePolling(load, 10_000, { active: enabled && !stopped, manualPaused, immediate: true });
   return jobs;
 }
 
@@ -467,8 +469,7 @@ function OverviewPanel({
 }) {
   const gpus = sortedGpus(node);
   const agg = nodeAgg(gpus);
-  const visible = usePageVisible();
-  const jobs = useJobIndex(schedulerRunning(ctx.plugins) && !frozen && visible);
+  const jobs = useJobIndex(schedulerRunning(ctx.plugins) && !frozen, Boolean(ctx.stream?.manualPaused));
   const isAdmin = ctx.user?.role === "admin";
   const StatusIcon = status.state === "live" && status.alert ? TriangleAlert : NODE_STATE_ICON[status.state];
   const allProcesses = gpus.flatMap((g, pos) =>

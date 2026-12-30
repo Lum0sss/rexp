@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
+from rexp.hub.kernel.contracts import num_or_null
 from rexp.hub.plugins.providers._http import (
     DEFAULT_IDEMPOTENT_RETRIES,
     DEFAULT_RETRY_BACKOFF_S,
@@ -15,6 +16,34 @@ from rexp.hub.plugins.providers._http import (
 
 DEFAULT_MORNAI_BASE = "https://api.mornai.cn"
 _MORNAI_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_STATUS_ALIASES = {
+    "init": "initializing",
+    "initializing": "initializing",
+    "image_pulling": "pulling",
+    "imagepulling": "pulling",
+    "pulling_image": "pulling",
+    "pulling": "pulling",
+    "wait": "waiting",
+    "waiting": "waiting",
+    "queued": "waiting",
+}
+
+
+def _int_or_default(value: Any, default: int = 0) -> int:
+    num = num_or_null(value)
+    return int(num) if num is not None else default
+
+
+def _float_or_default(value: Any, default: float = 0.0) -> float:
+    num = num_or_null(value)
+    return float(num) if num is not None else default
+
+
+def _normalize_status(raw: Any) -> str:
+    low = str(raw or "").strip().lower()
+    if not low:
+        return "unknown"
+    return _STATUS_ALIASES.get(low, low)
 
 
 def _validate_http_url(url: str) -> str:
@@ -73,6 +102,7 @@ class MornAIProvider:
         "power": True,
         "release": True,
         "nonGpu": False,
+        "slurmAttachable": True,
     }
 
     def __init__(
@@ -165,7 +195,10 @@ class MornAIProvider:
             if not inst_id:
                 continue
             price_unit = str(r.get("priceUnit") or r.get("billing_unit") or "hour").lower()
-            raw_price = float(r.get("price") or r.get("hourlyPrice") or 0)
+            raw_price_val = num_or_null(r.get("price"))
+            if raw_price_val is None:
+                raw_price_val = num_or_null(r.get("hourlyPrice"))
+            raw_price = raw_price_val if raw_price_val is not None else 0.0
             hourly = round(raw_price / 24.0, 3) if price_unit == "day" else round(raw_price, 3)
             host = str(r.get("sshHost") or r.get("host") or "").strip()
             port = _safe_port(r.get("sshPort") if r.get("sshPort") is not None else r.get("port"))
@@ -176,9 +209,9 @@ class MornAIProvider:
                     "provider": self.id,
                     "name": str(r.get("name") or inst_id),
                     "region": str(r.get("region") or ""),
-                    "status": str(r.get("status") or "unknown"),
+                    "status": _normalize_status(r.get("status")),
                     "gpuName": str(r.get("gpuName") or ""),
-                    "gpuCount": int(r.get("gpuCount") or 0),
+                    "gpuCount": max(0, _int_or_default(r.get("gpuCount"), 0)),
                     "hourlyPrice": hourly,
                     "priceUnit": price_unit,
                     "currency": "CNY",
@@ -196,7 +229,7 @@ class MornAIProvider:
         if not self.is_configured():
             return {"configured": False, "provider": self.id, "balance": None, "currency": "CNY"}
         data = self._call("/api/v1/wallet", method="GET") or {}
-        bal = float(data.get("balance") or 0) if isinstance(data, Mapping) else 0.0
+        bal = _float_or_default(data.get("balance"), 0.0) if isinstance(data, Mapping) else 0.0
         return {"configured": True, "provider": self.id, "balance": round(bal, 2), "currency": "CNY"}
 
     def get_ssh_info(self, instance_id: str) -> dict[str, Any]:

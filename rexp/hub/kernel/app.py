@@ -14,7 +14,7 @@ import yaml
 
 from rexp.hub.kernel.contracts import extract_external_threshold_overrides, parse_external_threshold_policy
 from rexp.hub.kernel.event_bus import EventBus
-from rexp.hub.kernel.host import PluginContext, PluginHost, RouteError, Router
+from rexp.hub.kernel.host import HttpResponse, PluginContext, PluginHost, RouteError, Router
 from rexp.hub.kernel.registry import PluginRegistry, _deep_merge
 from rexp.hub.kernel.sse import SseHub
 from rexp.hub.kernel.ssh_runner import SshRunner
@@ -175,11 +175,14 @@ class HubKernel:
         self.sse_hub = sse_hub
         self.router = router
         self.started_at = time.monotonic()
+        self._bind_lock = threading.Lock()
         self.runtime_scheme: str | None = None
         self.runtime_host: str | None = None
         self.runtime_port: int | None = None
         self.runtime_base_url: str | None = None
         self.runtime_insecure_tls: bool = False
+        self._explicit_drain_guard_interval_s: float | None = None
+        self._mock_mode: bool = False
         self.drain_guard_interval_s = max(0.0, float(drain_guard_interval_s))
         self._mem_reclaim_interval_s = max(0.05, float(mem_reclaim_interval_s))
         self._last_mem_reclaim_mono = time.monotonic()
@@ -256,6 +259,17 @@ class HubKernel:
         try:
             if hasattr(self.store, "prune_orphaned_trackers"):
                 self.store.prune_orphaned_trackers()
+            if hasattr(self.store, "checkpoint_wal"):
+                self.store.checkpoint_wal()
+        except Exception:
+            pass
+        try:
+            hs = self.plugin_host._hub_store
+            if hs is not None:
+                if hasattr(hs, "prune_retention"):
+                    hs.prune_retention()
+                if hasattr(hs, "checkpoint_wal"):
+                    hs.checkpoint_wal()
         except Exception:
             pass
         return reclaim_process_memory()
@@ -294,16 +308,18 @@ class HubKernel:
         clean_scheme = "https" if str(scheme or "").strip().lower() == "https" else "http"
         clean_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
         clean_port = int(port) if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 else None
-        self.runtime_scheme = clean_scheme
-        self.runtime_host = clean_host
-        self.runtime_port = clean_port
-        self.runtime_insecure_tls = bool(insecure_tls)
-        self.runtime_base_url = f"{clean_scheme}://127.0.0.1:{clean_port}" if clean_port else None
-        self.plugin_host.runtime_scheme = clean_scheme  # type: ignore[attr-defined]
-        self.plugin_host.runtime_host = clean_host  # type: ignore[attr-defined]
-        self.plugin_host.runtime_port = clean_port  # type: ignore[attr-defined]
-        self.plugin_host.runtime_base_url = self.runtime_base_url  # type: ignore[attr-defined]
-        self.plugin_host.runtime_insecure_tls = bool(insecure_tls)  # type: ignore[attr-defined]
+        base_url = f"{clean_scheme}://127.0.0.1:{clean_port}" if clean_port else None
+        with self._bind_lock:
+            self.runtime_scheme = clean_scheme
+            self.runtime_host = clean_host
+            self.runtime_port = clean_port
+            self.runtime_insecure_tls = bool(insecure_tls)
+            self.runtime_base_url = base_url
+            self.plugin_host.runtime_scheme = clean_scheme  # type: ignore[attr-defined]
+            self.plugin_host.runtime_host = clean_host  # type: ignore[attr-defined]
+            self.plugin_host.runtime_port = clean_port  # type: ignore[attr-defined]
+            self.plugin_host.runtime_base_url = base_url  # type: ignore[attr-defined]
+            self.plugin_host.runtime_insecure_tls = bool(insecure_tls)  # type: ignore[attr-defined]
 
     def healthz(self) -> dict[str, Any]:
         return {
@@ -350,11 +366,6 @@ def create_hub_kernel(
     if config_dict:
         merged_inline = _deep_merge(merged_inline, config_dict)
 
-    # Map monitor/config.json `standbyGraceMs` -> `standbyGraceSeconds` if provided
-    mon_sec = merged_inline.get("monitoring") if isinstance(merged_inline.get("monitoring"), Mapping) else {}
-    if standby_grace_s is None and mon_sec.get("standbyGraceMs") is not None:
-        standby_grace_s = float(mon_sec["standbyGraceMs"]) / 1000.0
-
     # Keep `--mock` strictly ephemeral in cli_overrides so `registry.save()` NEVER persists mock mode!
     cli_overrides: dict[str, Any] = {}
     if mock_mode:
@@ -370,9 +381,15 @@ def create_hub_kernel(
             }
         }
 
+    runtime_overlay_path: Path | None = None
+    if config_path and not plugins_config_path and hub_dir is not None:
+        runtime_overlay_path = Path(hub_dir).expanduser() / "runtime-overrides.yaml"
+
     registry = PluginRegistry(
         config_path=plugins_config_path,
-        inline_overrides=merged_inline,
+        base_config_path=config_path,
+        runtime_overrides_path=runtime_overlay_path,
+        inline_overrides=config_dict,
         cli_overrides=cli_overrides,
     )
     event_bus = EventBus()
@@ -528,17 +545,36 @@ def create_hub_kernel(
             "/api/me",
             lambda req: {
                 "user": req["user"].to_client_dict() if req.get("user") else None,
-                "authStrategy": plugin_host.active_auth_id,
+                "authStrategy": plugin_host.get_auth_snapshot()[0],
             },
         )
-        router.get("/api/plugins", lambda _req: plugin_host.get_plugin_statuses())
 
-        def _reload_manifest(req: dict[str, Any]) -> dict[str, Any]:
+        def _get_plugins(req: dict[str, Any]) -> dict[str, Any]:
+            statuses = plugin_host.get_plugin_statuses()
+            user = req.get("user")
+            if user is not None and getattr(user, "role", None) != "admin":
+                manifest_info = statuses.get("manifest")
+                if isinstance(manifest_info, dict):
+                    manifest_info = dict(manifest_info)
+                    manifest_info.pop("configPath", None)
+                    if manifest_info.get("errors"):
+                        manifest_info["errors"] = [{"code": e.get("code", "MANIFEST_ERROR")} for e in manifest_info["errors"] if isinstance(e, Mapping)]
+                    statuses["manifest"] = manifest_info
+                statuses["entryPointErrors"] = []
+            return statuses
+
+        router.get("/api/plugins", _get_plugins)
+
+        def _reload_manifest(req: dict[str, Any]) -> Any:
             user = req.get("user")
             if user is None or getattr(user, "role", None) != "admin":
                 raise RouteError(403, "Admin role required")
             status = plugin_host.reload_manifest()
-            return {"ok": True, "manifest": status, "plugins": plugin_host.get_plugin_statuses()}
+            is_valid = bool(status.get("valid", True))
+            payload = {"ok": is_valid, "manifest": status, "plugins": plugin_host.get_plugin_statuses()}
+            if not is_valid:
+                return HttpResponse(status=422, body=payload)
+            return payload
 
         router.post("/api/plugins/reload", _reload_manifest)
 
@@ -554,7 +590,7 @@ def create_hub_kernel(
             mock_mode=mock_mode,
         )
 
-        return HubKernel(
+        kernel = HubKernel(
             registry=registry,
             event_bus=event_bus,
             ssh_runner=ssh_runner,
@@ -564,6 +600,20 @@ def create_hub_kernel(
             router=router,
             drain_guard_interval_s=eff_drain_guard_s,
         )
+        kernel._explicit_drain_guard_interval_s = drain_guard_interval_s
+        kernel._mock_mode = bool(mock_mode)
+
+        def _sync_kernel_on_reload(new_manifest: Mapping[str, Any]) -> None:
+            if kernel._explicit_drain_guard_interval_s is None and not kernel._mock_mode:
+                kernel.drain_guard_interval_s = _resolve_drain_guard_interval_s(
+                    None,
+                    new_manifest,
+                    registry,
+                    mock_mode=False,
+                )
+
+        plugin_host._on_manifest_reloaded_hook = _sync_kernel_on_reload
+        return kernel
     except Exception:
         if sse_hub is not None:
             try:

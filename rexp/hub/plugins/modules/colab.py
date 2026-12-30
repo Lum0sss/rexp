@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 from rexp.hub.kernel.contracts import parse_strict_bool, parse_strict_int
@@ -153,9 +153,13 @@ class ColabScheduler:
         reap_interval_s: float = 5.0,
         max_log_chars: int = 200_000,
         auto_start: bool = True,
+        slurm_lease_checker: Callable[[str, str], bool] | None = None,
+        slurm_manager_getter: Callable[[], Any] | None = None,
     ) -> None:
         self.provider = provider
         self.db_path = str(db_path)
+        self._slurm_lease_checker = slurm_lease_checker
+        self._slurm_manager_getter = slurm_manager_getter
         self.min_ccu_balance = validate_non_negative_finite(min_ccu_balance, "minCcuBalance")
         self.max_burn_rate = validate_optional_positive_rate(max_burn_rate, "maxBurnRate")
         self.max_concurrency_per_account = (
@@ -427,7 +431,7 @@ class ColabScheduler:
                 running_rows: list[sqlite3.Row] = []
             else:
                 pool_rows = self._conn.execute(
-                    "SELECT session_name FROM colab_pooled_sessions WHERE account = ? AND status IN ('ready', 'busy', 'stopping')",
+                    "SELECT session_name FROM colab_pooled_sessions WHERE account = ? AND status IN ('ready', 'busy', 'stopping', 'slurm_attached')",
                     (acct_name,),
                 ).fetchall()
                 tracked_names = {str(r["session_name"]) for r in pool_rows}
@@ -575,6 +579,175 @@ class ColabScheduler:
         )
         return owner, status, acct
 
+    def _has_active_slurm_lease_or_jobs(self, account: str, session_name: str) -> bool:
+        """Fail-closed check whether `(account, session_name)` is leased to Slurm or has active Slurm jobs."""
+        clean_acct = str(account or "").strip()
+        clean_sess = str(session_name or "").strip()
+        if not clean_sess:
+            return False
+        with self._db_lock:
+            if not self._closed:
+                row = self._conn.execute(
+                    "SELECT status FROM colab_pooled_sessions WHERE account = ? AND session_name = ?",
+                    (clean_acct, clean_sess),
+                ).fetchone()
+                if row is not None and str(row["status"]) == "slurm_attached":
+                    return True
+        if self._slurm_lease_checker is not None:
+            try:
+                if bool(self._slurm_lease_checker(clean_acct, clean_sess)):
+                    return True
+            except Exception:
+                return True
+        if self._slurm_manager_getter is not None:
+            try:
+                mgr = self._slurm_manager_getter()
+            except Exception:
+                return True
+            if mgr is not None and hasattr(mgr, "get_attachment"):
+                candidate_ids = [f"{clean_acct}:{clean_sess}"]
+                try:
+                    if clean_acct == self.provider.resolve_account(None)["name"]:
+                        candidate_ids.append(clean_sess)
+                except Exception:
+                    pass
+                for cid in candidate_ids:
+                    try:
+                        att = mgr.get_attachment("colab", cid)
+                    except Exception:
+                        return True
+                    if isinstance(att, Mapping) and str(att.get("status") or "").strip().lower() in (
+                        "attached",
+                        "attaching",
+                    ):
+                        node_name = str(att.get("nodeName") or "").strip()
+                        if node_name and hasattr(mgr, "find_active_jobs_on_node"):
+                            try:
+                                active_jobs = mgr.find_active_jobs_on_node(node_name)
+                                if active_jobs:
+                                    return True
+                            except Exception:
+                                return True
+                        # An active Slurm attachment itself holds a lease on this runtime
+                        return True
+        return False
+
+    def mark_session_slurm_attached(
+        self,
+        session_name: str,
+        *,
+        account: str | None = None,
+        gpu: str | None = None,
+        tpu: str | None = None,
+        high_mem: bool = False,
+        idle_timeout_s: float | None = None,
+        created_by: str | None = None,
+    ) -> dict[str, Any]:
+        """Acquire a `slurm_attached` lease on a Colab session so idle reaping cannot stop it."""
+        clean_sess = validate_colab_ident(session_name, "session")
+        acct_name = self.provider.resolve_account(account)["name"]
+        eff_idle = (
+            max(0.0, float(idle_timeout_s))
+            if idle_timeout_s is not None
+            else self.default_idle_timeout_s
+        )
+        now = _now_ms()
+        with self._account_lock(acct_name):
+            with self._state_lock:
+                with self._db_lock:
+                    if self._closed:
+                        raise RuntimeError("ColabScheduler is closed")
+                    existing = self._conn.execute(
+                        "SELECT status FROM colab_pooled_sessions WHERE account = ? AND session_name = ?",
+                        (acct_name, clean_sess),
+                    ).fetchone()
+                    if existing is not None and str(existing["status"]) in ("busy", "stopping"):
+                        raise RuntimeError(
+                            f"Colab session '{acct_name}:{clean_sess}' is currently {existing['status']!r} "
+                            "and cannot acquire a slurm_attached lease"
+                        )
+                    self._conn.execute(
+                        """
+                        INSERT INTO colab_pooled_sessions (
+                            account, session_name, gpu, tpu, high_mem, status,
+                            active_job_id, idle_timeout_s, created_at_ms, last_used_at_ms, stopped_at_ms, created_by
+                        ) VALUES (?, ?, ?, ?, ?, 'slurm_attached', NULL, ?, ?, ?, NULL, ?)
+                        ON CONFLICT(account, session_name) DO UPDATE SET
+                            status = 'slurm_attached',
+                            active_job_id = NULL,
+                            last_used_at_ms = excluded.last_used_at_ms,
+                            stopped_at_ms = NULL,
+                            created_by = COALESCE(excluded.created_by, colab_pooled_sessions.created_by)
+                        """,
+                        (
+                            acct_name,
+                            clean_sess,
+                            gpu,
+                            tpu,
+                            1 if high_mem else 0,
+                            eff_idle,
+                            now,
+                            now,
+                            str(created_by).strip() or None if created_by else None,
+                        ),
+                    )
+                    self._conn.commit()
+                    row = self._conn.execute(
+                        "SELECT * FROM colab_pooled_sessions WHERE account = ? AND session_name = ?",
+                        (acct_name, clean_sess),
+                    ).fetchone()
+                    assert row is not None
+                    return self._row_to_pooled_session(row)
+
+    def release_session_slurm_attached(
+        self,
+        session_name: str,
+        *,
+        account: str | None = None,
+        mark_stopped: bool = False,
+    ) -> dict[str, Any] | None:
+        """Release a `slurm_attached` lease back to `ready` (or `stopped`), resetting idle timer cleanly."""
+        clean_sess = validate_colab_ident(session_name, "session")
+        acct_name = self.provider.resolve_account(account)["name"]
+        now = _now_ms()
+        with self._account_lock(acct_name):
+            with self._state_lock:
+                with self._db_lock:
+                    if self._closed:
+                        return None
+                    if mark_stopped:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE colab_pooled_sessions
+                               SET status = 'stopped',
+                                   active_job_id = NULL,
+                                   stopped_at_ms = ?
+                             WHERE account = ? AND session_name = ? AND status = 'slurm_attached'
+                            """,
+                            (now, acct_name, clean_sess),
+                        )
+                    else:
+                        cur = self._conn.execute(
+                            """
+                            UPDATE colab_pooled_sessions
+                               SET status = 'ready',
+                                   active_job_id = NULL,
+                                   last_used_at_ms = ?
+                             WHERE account = ? AND session_name = ? AND status = 'slurm_attached'
+                            """,
+                            (now, acct_name, clean_sess),
+                        )
+                    self._conn.commit()
+                    if cur.rowcount != 1:
+                        return None
+                    row = self._conn.execute(
+                        "SELECT * FROM colab_pooled_sessions WHERE account = ? AND session_name = ?",
+                        (acct_name, clean_sess),
+                    ).fetchone()
+                self._dispatch_account_locked(acct_name)
+                self._cond.notify_all()
+                return self._row_to_pooled_session(row) if row is not None else None
+
     def _drain_idle_pooled_sessions_for_account(
         self,
         account: str,
@@ -597,15 +770,22 @@ class ColabScheduler:
                         "SELECT session_name FROM colab_pooled_sessions WHERE account = ? AND status = 'ready'",
                         (account,),
                     ).fetchall()
-                for row in rows:
-                    sess_name = str(row["session_name"])
-                    self._conn.execute(
+                raw_names = [str(r["session_name"]) for r in rows]
+
+        for sess_name in raw_names:
+            if self._has_active_slurm_lease_or_jobs(account, sess_name):
+                continue
+            with self._state_lock:
+                with self._db_lock:
+                    if self._closed:
+                        break
+                    cur = self._conn.execute(
                         "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE account = ? AND session_name = ? AND status = 'ready'",
                         (account, sess_name),
                     )
-                    candidates.append(sess_name)
-                if candidates:
-                    self._conn.commit()
+                    if cur.rowcount == 1:
+                        self._conn.commit()
+                        candidates.append(sess_name)
 
         stopped: list[str] = []
         failed: list[tuple[str, str]] = []
@@ -1628,38 +1808,49 @@ class ColabScheduler:
 
         session_stopped: bool | None = None
         session_stop_error: str | None = None
+        session_stop_reason: str | None = None
         if sess_to_stop is not None:
             s_name, s_acct = sess_to_stop
-            with self._state_lock:
-                with self._db_lock:
-                    if not self._closed:
-                        self._conn.execute(
-                            "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE account = ? AND session_name = ? AND status = 'ready'",
-                            (s_acct, s_name),
-                        )
-                        self._conn.commit()
-            try:
-                self.provider.stop_session(s_name, account=s_acct)
-            except Exception as exc:
-                self.restore_session_ready(s_name, account=s_acct)
-                session_stopped = False
-                session_stop_error = str(exc)
-            else:
-                self.mark_session_stopped(s_name, account=s_acct)
-                session_stopped = True
+            with self._account_lock(s_acct):
+                claimed = False
+                if not self._has_active_slurm_lease_or_jobs(s_acct, s_name):
+                    with self._state_lock:
+                        with self._db_lock:
+                            if not self._closed:
+                                cur = self._conn.execute(
+                                    "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE account = ? AND session_name = ? AND status = 'ready'",
+                                    (s_acct, s_name),
+                                )
+                                self._conn.commit()
+                                claimed = cur.rowcount == 1
+                if not claimed:
+                    session_stopped = False
+                    session_stop_reason = "session_reassigned"
+                else:
+                    try:
+                        self.provider.stop_session(s_name, account=s_acct)
+                    except Exception as exc:
+                        self.restore_session_ready(s_name, account=s_acct)
+                        session_stopped = False
+                        session_stop_error = str(exc)
+                    else:
+                        self.mark_session_stopped(s_name, account=s_acct)
+                        session_stopped = True
 
         final_job = self.get_job(job_id)
         assert final_job is not None
         out: dict[str, Any] = {"ok": True, "alreadyTerminal": False, "job": final_job}
         if session_stopped is not None:
             out["sessionStopped"] = session_stopped
+        if session_stop_reason is not None:
+            out["reason"] = session_stop_reason
         if session_stop_error is not None:
             out["sessionStopError"] = session_stop_error
         return out
 
     def reap_idle_sessions(self, *, now_ms: int | None = None) -> list[str]:
         now = now_ms if now_ms is not None else _now_ms()
-        candidates: list[tuple[str, str]] = []
+        snapshot: list[tuple[str, str]] = []
         with self._state_lock:
             with self._db_lock:
                 if self._closed:
@@ -1670,25 +1861,42 @@ class ColabScheduler:
                 for row in rows:
                     idle_ms = int(round(float(row["idle_timeout_s"]) * 1000.0))
                     if now - int(row["last_used_at_ms"]) >= idle_ms:
-                        sess_name = str(row["session_name"])
-                        acct = str(row["account"])
-                        self._conn.execute(
-                            "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE account = ? AND session_name = ? AND status = 'ready'",
-                            (acct, sess_name),
-                        )
-                        candidates.append((sess_name, acct))
-                if candidates:
-                    self._conn.commit()
+                        snapshot.append((str(row["session_name"]), str(row["account"])))
 
         stopped: list[str] = []
-        for sess_name, acct in candidates:
-            try:
-                self.provider.stop_session(sess_name, account=acct)
-            except Exception:
-                self.restore_session_ready(sess_name, account=acct)
+        for sess_name, acct in snapshot:
+            if self._has_active_slurm_lease_or_jobs(acct, sess_name):
                 continue
-            self.mark_session_stopped(sess_name, account=acct)
-            stopped.append(sess_name)
+            with self._account_lock(acct):
+                if self._has_active_slurm_lease_or_jobs(acct, sess_name):
+                    continue
+                claimed = False
+                with self._state_lock:
+                    with self._db_lock:
+                        if self._closed:
+                            break
+                        cur_row = self._conn.execute(
+                            "SELECT status, idle_timeout_s, last_used_at_ms FROM colab_pooled_sessions WHERE account = ? AND session_name = ?",
+                            (acct, sess_name),
+                        ).fetchone()
+                        if cur_row is not None and str(cur_row["status"]) == "ready":
+                            idle_ms = int(round(float(cur_row["idle_timeout_s"]) * 1000.0))
+                            if now - int(cur_row["last_used_at_ms"]) >= idle_ms:
+                                cur = self._conn.execute(
+                                    "UPDATE colab_pooled_sessions SET status = 'stopping' WHERE account = ? AND session_name = ? AND status = 'ready'",
+                                    (acct, sess_name),
+                                )
+                                self._conn.commit()
+                                claimed = cur.rowcount == 1
+                if not claimed:
+                    continue
+                try:
+                    self.provider.stop_session(sess_name, account=acct)
+                except Exception:
+                    self.restore_session_ready(sess_name, account=acct)
+                    continue
+                self.mark_session_stopped(sess_name, account=acct)
+                stopped.append(sess_name)
         return stopped
 
     def wait_for_job(self, job_id: str, timeout_s: float = 30.0) -> dict[str, Any]:
@@ -1771,6 +1979,13 @@ class ColabModulePlugin:
             return ctx.get_provider("colab")
         return None
 
+    def get_active_scheduler(self) -> ColabScheduler | None:
+        with self._lock:
+            sched = self._explicit_scheduler or self._scheduler
+            if sched is not None and not sched._closed:
+                return sched
+            return None
+
     def _get_scheduler(self, ctx: Any) -> ColabScheduler:
         with self._lock:
             if self._explicit_scheduler is not None:
@@ -1797,6 +2012,17 @@ class ColabModulePlugin:
                 roots_list: Sequence[str | Path] = (roots_src,)
             else:
                 roots_list = tuple(roots_src)
+
+            def _resolve_slurm_manager() -> Any:
+                host = getattr(ctx, "host", None) if ctx is not None else None
+                modules = getattr(host, "modules", None) if host is not None else None
+                if isinstance(modules, Mapping):
+                    entry = modules.get("cloud")
+                    plugin = entry.get("plugin") if isinstance(entry, Mapping) else entry
+                    if plugin is not None:
+                        return getattr(plugin, "_slurm_manager", None)
+                return None
+
             self._scheduler = ColabScheduler(
                 prov,
                 db_path=db_path,
@@ -1807,6 +2033,7 @@ class ColabModulePlugin:
                 max_concurrency_per_account=max_conc,
                 default_idle_timeout_s=idle_s,
                 reap_interval_s=reap_s,
+                slurm_manager_getter=_resolve_slurm_manager,
             )
             return self._scheduler
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 import base64
 import codecs
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import fnmatch
 import gzip
 import hashlib
@@ -42,7 +42,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence, Union
 import yaml
 
 from rexp.hub.kernel.contracts import (
@@ -81,8 +81,23 @@ _PREEMPT_MIN_IDLE_FLOOR_S = 5.0
 REAL_MEMORY_SCALE = 0.92
 REAL_MEMORY_FLOOR_MIB = 1024
 
-ALLOWED_CLOUD_PROVIDERS = frozenset({"autodl", "scnet", "mornai"})
-_ACTIVE_CLOUD_STATUSES = frozenset({"running", "starting", "booting", "creating", "pending", "restarting"})
+DEFAULT_SLURM_ATTACHABLE_PROVIDERS = frozenset({"autodl", "scnet", "mornai", "colab"})
+ALLOWED_CLOUD_PROVIDERS = DEFAULT_SLURM_ATTACHABLE_PROVIDERS
+_ACTIVE_CLOUD_STATUSES = frozenset(
+    {"running", "starting", "booting", "creating", "pending", "restarting", "initializing", "pulling", "waiting"}
+)
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_CONTAINER_TASK_PROLOG_FALLBACK = (
+    "#!/bin/sh\n"
+    "# REXP-PREEMPT-HOOK\n"
+    "# Minimal POSIX no-op TaskProlog bind-mounted into Enroot/Pyxis containers\n"
+    "# at /usr/local/lib/rexp/task_prolog.sh via /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.\n"
+    "exit 0\n"
+)
+_ENROOT_TASK_PROLOG_FSTAB = (
+    "/usr/local/lib/rexp/task_prolog_container.sh /usr/local/lib/rexp/task_prolog.sh "
+    "none x-create=file,bind,ro,nosuid,nodev,private 0 -1\n"
+)
 _ACTIVE_ATTACHMENT_STATUSES = ("attached", "attaching")
 _ACTIVE_SLURM_JOB_STATES = frozenset(
     {"running", "preparing", "completing", "verifying", "configuring", "stage_out", "suspended"}
@@ -302,9 +317,131 @@ def default_port_is_free(bind_ip: str, port: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def validate_cloud_provider(provider: Any) -> str:
+@dataclass(frozen=True)
+class DirectTcpTransport:
+    """Direct TCP SSH transport to a cloud instance (`HostName <host>`, `Port <port>`)."""
+
+    host: str
+    port: int = 22
+    user: str = "root"
+    ssh_key: str = ""
+    kind: str = "direct"
+
+
+@dataclass(frozen=True)
+class JumpHostTransport:
+    """SSH transport via OpenSSH `ProxyJump` bastion/relay host."""
+
+    host: str
+    port: int = 22
+    user: str = "root"
+    jump_host: str = ""
+    ssh_key: str = ""
+    kind: str = "jump"
+
+
+@dataclass(frozen=True)
+class ProxyCommandTransport:
+    """SSH transport via an owner-only executable `ProxyCommand` wrapper script (e.g. Google Colab)."""
+
+    proxy_argv: tuple[str, ...]
+    env: Mapping[str, str] = field(default_factory=dict)
+    hostname: str = "colab-session"
+    port: int = 22
+    user: str = "root"
+    ssh_key: str = ""
+    wrapper_dir: str | Path | None = None
+    kind: str = "proxy_command"
+
+
+SshTransportSpec = Union[DirectTcpTransport, JumpHostTransport, ProxyCommandTransport]
+
+
+def render_proxy_wrapper_script(transport: ProxyCommandTransport) -> str:
+    """Render POSIX `#!/bin/sh` wrapper exporting env vars internally and `exec`ing `proxy_argv`.
+
+    Keeps proxy credentials and `XDG_CONFIG_HOME` off `ps` command-line argv and out of `ssh_config`.
+    """
+    if not transport.proxy_argv:
+        raise ValueError("ProxyCommandTransport.proxy_argv must be non-empty")
+    clean_bin = validate_executable_bin(transport.proxy_argv[0], "proxyArgv[0]")
+    clean_argv: list[str] = [clean_bin]
+    for idx, raw_tok in enumerate(transport.proxy_argv[1:], start=1):
+        tok = str(raw_tok)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in tok):
+            raise ValueError(f"ProxyCommandTransport.proxy_argv[{idx}] contains control characters")
+        clean_argv.append(tok)
+
+    lines = [
+        "#!/bin/sh",
+        "# Managed by REXP CloudSlurmManager (proxy wrapper)",
+        "set -eu",
+    ]
+    for key in sorted(transport.env or {}):
+        k_str = str(key)
+        if not _ENV_VAR_NAME_RE.fullmatch(k_str):
+            raise ValueError(f"Invalid ProxyCommandTransport environment variable name: {key!r}")
+        v_str = str(transport.env[key])
+        if "\x00" in v_str:
+            raise ValueError(f"Invalid NUL byte in ProxyCommandTransport env value for {k_str!r}")
+        lines.append(f"export {k_str}={shlex.quote(v_str)}")
+    lines.append("exec " + " ".join(shlex.quote(tok) for tok in clean_argv))
+    return "\n".join(lines) + "\n"
+
+
+def write_proxy_wrapper_script(
+    node_name: str,
+    transport: ProxyCommandTransport,
+    *,
+    wrapper_dir: str | Path | None = None,
+) -> Path:
+    """Atomically write an owner-only executable wrapper script at `<wrapper_dir>/<node>.sh`."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    base_dir = (
+        Path(str(wrapper_dir)).expanduser()
+        if wrapper_dir is not None
+        else (
+            Path(str(transport.wrapper_dir)).expanduser()
+            if transport.wrapper_dir is not None
+            else (Path.home() / ".ssh" / "rexp-proxy")
+        )
+    )
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(base_dir, 0o700)
+        except OSError:
+            pass
+
+    target = base_dir / f"{clean_node}.sh"
+    payload = _normalize_lf(render_proxy_wrapper_script(transport)).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(base_dir))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_name, 0o700)
+        os.replace(tmp_name, str(target))
+        tmp_name = ""
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return target
+
+
+def validate_cloud_provider(
+    provider: Any,
+    *,
+    allowed_providers: Collection[str] | None = None,
+) -> str:
     clean = str(provider or "").strip().lower()
-    if clean not in ALLOWED_CLOUD_PROVIDERS or not _PROVIDER_RE.fullmatch(clean):
+    allowed = allowed_providers if allowed_providers is not None else ALLOWED_CLOUD_PROVIDERS
+    if clean not in allowed or not _PROVIDER_RE.fullmatch(clean):
         raise ValueError(f"Unsupported cloud provider: {provider!r}")
     return clean
 
@@ -516,7 +653,21 @@ def parse_slurmd_c_topology(output: str) -> dict[str, int]:
 
 
 _GPU_DEV_MARKER = "---REXP-GPU-DEVS---"
+_GPU_SMI_MARKER = "---REXP-GPU-SMI---"
+_GPU_PROC_MARKER = "---REXP-GPU-PROC---"
 _NVIDIA_DEV_RE = re.compile(r"^/dev/nvidia(\d+)$")
+_PROC_HEADER_BUS_RE = re.compile(r"^===/proc/driver/nvidia/gpus/([^/]+)/information===$")
+
+
+def _normalize_pci_bus_id(raw: str) -> str:
+    clean = str(raw or "").strip().lower()
+    if not clean:
+        return ""
+    parts = clean.split(":")
+    if len(parts) == 3 and len(parts[0]) == 8 and parts[0].startswith("0000"):
+        parts[0] = parts[0][4:]
+        return ":".join(parts)
+    return clean
 
 
 def parse_remote_gpu_devices(output: str) -> list[str]:
@@ -528,11 +679,109 @@ def parse_remote_gpu_devices(output: str) -> list[str]:
     found: dict[int, str] = {}
     for line in tail.splitlines():
         clean = line.strip()
+        if clean.startswith("---REXP-GPU-"):
+            break
         m = _NVIDIA_DEV_RE.fullmatch(clean)
         if m:
             idx = int(m.group(1))
             found[idx] = f"/dev/nvidia{idx}"
     return [found[k] for k in sorted(found)]
+
+
+def parse_remote_gpu_uuid_map(output: str) -> dict[int, int]:
+    """Resolve authoritative `{nvidia_device_minor: container_nvidia_smi_index}` via GPU UUID / PCI Bus ID.
+
+    Correlates `nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits`
+    against `/proc/driver/nvidia/gpus/*/information` (`GPU UUID`, `Bus Location`, `Device Minor`).
+    Returns `{}` when either section is absent or incomplete so callers fall back safely.
+    """
+    text = str(output or "")
+    if _GPU_SMI_MARKER not in text or _GPU_PROC_MARKER not in text:
+        return {}
+
+    _, after_smi = text.split(_GPU_SMI_MARKER, 1)
+    smi_section, _, after_proc = after_smi.partition(_GPU_PROC_MARKER)
+    proc_section = after_proc
+
+    smi_rows: list[tuple[int, str, str]] = []
+    for raw_line in smi_section.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("---REXP-GPU-"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            local_idx = int(parts[0])
+        except ValueError:
+            continue
+        if local_idx < 0:
+            continue
+        uuid_val = parts[1].strip()
+        pci_val = _normalize_pci_bus_id(parts[2]) if len(parts) >= 3 else ""
+        smi_rows.append((local_idx, uuid_val, pci_val))
+
+    if not smi_rows:
+        return {}
+
+    proc_by_uuid: dict[str, int] = {}
+    proc_by_pci: dict[str, int] = {}
+    cur_bus = ""
+    cur_uuid = ""
+    cur_minor: int | None = None
+
+    def _flush_proc_record() -> None:
+        nonlocal cur_bus, cur_uuid, cur_minor
+        if cur_minor is not None and cur_minor >= 0:
+            if cur_uuid and cur_uuid.lower() not in ("n/a", "[n/a]", "unknown"):
+                proc_by_uuid[cur_uuid.lower()] = cur_minor
+            if cur_bus:
+                proc_by_pci[_normalize_pci_bus_id(cur_bus)] = cur_minor
+        cur_bus = ""
+        cur_uuid = ""
+        cur_minor = None
+
+    for raw_line in proc_section.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("---REXP-GPU-"):
+            break
+        m_hdr = _PROC_HEADER_BUS_RE.fullmatch(line)
+        if m_hdr:
+            _flush_proc_record()
+            cur_bus = _normalize_pci_bus_id(m_hdr.group(1))
+            continue
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k_low = k.strip().lower()
+        v_clean = v.strip()
+        if k_low == "gpu uuid":
+            cur_uuid = v_clean
+        elif k_low == "bus location":
+            if v_clean:
+                cur_bus = _normalize_pci_bus_id(v_clean)
+        elif k_low == "device minor":
+            try:
+                cur_minor = int(v_clean)
+            except ValueError:
+                cur_minor = None
+    _flush_proc_record()
+
+    minor_to_local: dict[int, int] = {}
+    used_locals: set[int] = set()
+    for local_idx, uuid_val, pci_val in smi_rows:
+        minor: int | None = None
+        if uuid_val and uuid_val.lower() in proc_by_uuid:
+            minor = proc_by_uuid[uuid_val.lower()]
+        elif pci_val and pci_val in proc_by_pci:
+            minor = proc_by_pci[pci_val]
+        if minor is None or minor in minor_to_local or local_idx in used_locals:
+            continue
+        minor_to_local[minor] = local_idx
+        used_locals.add(local_idx)
+    return minor_to_local
 
 
 def render_container_cgroup_conf() -> str:
@@ -707,15 +956,61 @@ def render_container_slurm_conf(
 def render_ssh_config_block(
     *,
     node_name: str,
-    ssh_host: str,
-    ssh_port: int,
+    ssh_host: str = "",
+    ssh_port: int = 22,
     ssh_user: str = "root",
     ssh_key: str = "",
     jump_host: str = "",
     include_user_ssh_config: bool = True,
+    transport: SshTransportSpec | None = None,
+    proxy_wrapper_path: str | Path | None = None,
 ) -> str:
     """Render an OpenSSH config `Host` stanza with strict input validation."""
     clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+
+    if isinstance(transport, ProxyCommandTransport):
+        if proxy_wrapper_path is None or not str(proxy_wrapper_path).strip():
+            raise ValueError("proxy_wrapper_path is required when rendering ProxyCommandTransport")
+        clean_wrapper = validate_ssh_path(str(proxy_wrapper_path).strip(), "proxyWrapperPath")
+        clean_host = validate_ssh_host(transport.hostname or "colab-session", "sshHost")
+        port_int = parse_strict_int(transport.port, "sshPort", default=22)
+        if not (1 <= port_int <= 65535):
+            raise ValueError(f"SSH port out of range: {port_int}")
+        clean_user = validate_ssh_user(transport.user or "root", "sshUser")
+        eff_key = str(transport.ssh_key or ssh_key or "").strip()
+        lines = [
+            f"Host {clean_node}",
+            f"    HostName {clean_host}",
+            f"    Port {port_int}",
+            f"    User {clean_user}",
+        ]
+        if eff_key:
+            clean_key = validate_ssh_identity_path(eff_key, "sshKey")
+            lines.append(f'    IdentityFile "{clean_key}"')
+            lines.append("    IdentitiesOnly yes")
+        lines.extend(
+            [
+                f"    ProxyCommand {shlex.quote(clean_wrapper)}",
+                "    StrictHostKeyChecking accept-new",
+                "    ServerAliveInterval 15",
+                "    ServerAliveCountMax 3",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    if isinstance(transport, DirectTcpTransport):
+        ssh_host = transport.host
+        ssh_port = transport.port
+        ssh_user = transport.user
+        ssh_key = transport.ssh_key or ssh_key
+        jump_host = ""
+    elif isinstance(transport, JumpHostTransport):
+        ssh_host = transport.host
+        ssh_port = transport.port
+        ssh_user = transport.user
+        ssh_key = transport.ssh_key or ssh_key
+        jump_host = transport.jump_host
+
     clean_host = validate_ssh_host(ssh_host, "sshHost")
     port_int = parse_strict_int(ssh_port, "sshPort")
     if not (1 <= port_int <= 65535):
@@ -723,7 +1018,7 @@ def render_ssh_config_block(
     clean_user = validate_ssh_user(ssh_user or "root", "sshUser")
 
     clean_jump = validate_ssh_jump_host(str(jump_host).strip(), "jumpHost") if (jump_host and str(jump_host).strip()) else ""
-    lines: list[str] = []
+    lines = []
     if clean_jump and include_user_ssh_config:
         short_aliases = _jump_host_short_aliases(clean_jump)
         if short_aliases:
@@ -1317,13 +1612,35 @@ build_container_bootstrap_script = render_remote_bootstrap_script
 def build_slurm_to_local_gpu_map(
     device_files: Sequence[str] | None,
     gpu_count: int,
+    *,
+    uuid_minor_to_local: Mapping[int, int] | None = None,
 ) -> dict[int, int]:
-    """Map sorted `/dev/nvidia<N>` minors to 0-based container `nvidia-smi` indices."""
+    """Map `/dev/nvidia<N>` minors to 0-based container `nvidia-smi` indices.
+
+    Prefers authoritative `uuid_minor_to_local` (resolved by GPU UUID / PCI Bus ID)
+    when complete, falling back safely to sorted minor-to-ordinal order.
+    """
     count = parse_strict_int(gpu_count, "gpu_count", default=0)
     if count < 0 or count > 64:
         raise ValueError(f"gpu_count must be between 0 and 64, got {count}")
     if count == 0:
         return {}
+
+    clean_uuid_map: dict[int, int] = {}
+    if isinstance(uuid_minor_to_local, Mapping):
+        used_locals: set[int] = set()
+        for raw_m, raw_l in uuid_minor_to_local.items():
+            if isinstance(raw_m, bool) or isinstance(raw_l, bool):
+                continue
+            try:
+                m_int = int(raw_m)
+                l_int = int(raw_l)
+            except (TypeError, ValueError):
+                continue
+            if m_int >= 0 and l_int >= 0 and l_int not in used_locals:
+                clean_uuid_map[m_int] = l_int
+                used_locals.add(l_int)
+
     if device_files:
         minors: set[int] = set()
         for raw in device_files:
@@ -1338,7 +1655,13 @@ def build_slurm_to_local_gpu_map(
                 f"Container exposed {len(ordered)} NVIDIA device(s) ({ordered}) but gpu_count={count}"
             )
         selected = ordered[:count]
+        if clean_uuid_map and all(minor in clean_uuid_map for minor in selected):
+            return {minor: clean_uuid_map[minor] for minor in selected}
         return {minor: local_idx for local_idx, minor in enumerate(selected)}
+
+    if len(clean_uuid_map) >= count:
+        by_local = sorted(clean_uuid_map.items(), key=lambda kv: (kv[1], kv[0]))[:count]
+        return {minor: local_idx for minor, local_idx in sorted(by_local, key=lambda kv: kv[0])}
     return {idx: idx for idx in range(count)}
 
 
@@ -1347,6 +1670,7 @@ def render_container_preempt_yaml(
     node_name: str,
     gpu_count: int,
     device_files: Sequence[str] | None = None,
+    uuid_minor_to_local: Mapping[int, int] | None = None,
     default_borrow_user: str = "",
     min_idle_s: float = DEFAULT_PREEMPT_MIN_IDLE_S,
     mem_reserve_mib: int = DEFAULT_PREEMPT_MEM_RESERVE_MIB,
@@ -1373,11 +1697,14 @@ def render_container_preempt_yaml(
         clean_borrow_user = validate_posix_username(
             clean_borrow_user, label="default_borrow_user", forbid_system=True
         )
-    slurm_to_phys = build_slurm_to_local_gpu_map(device_files, count)
+    slurm_to_phys = build_slurm_to_local_gpu_map(
+        device_files, count, uuid_minor_to_local=uuid_minor_to_local
+    )
+    enabled_gpus = sorted(set(slurm_to_phys.values())) if slurm_to_phys else list(range(count))
     payload: dict[str, Any] = {
         "node_id": clean_node,
         "slurm_node": clean_node,
-        "enabled_gpus": list(range(count)),
+        "enabled_gpus": enabled_gpus,
         "slurm_to_physical_gpu": slurm_to_phys,
         "use_systemd_scope": False,
         "allow_root_borrow": False,
@@ -1504,13 +1831,24 @@ def build_preempt_container_bundle(
     if not preempt_dir.is_dir():
         raise RuntimeError(f"Preemption package directory missing in local installation: {preempt_dir}")
 
+    container_hook_path = Path(str(hooks_dir or "")).expanduser() / "task_prolog_container.sh"
+    if container_hook_path.is_file():
+        ch_norm = _normalize_lf(container_hook_path.read_text(encoding="utf-8"))
+        if ch_norm and not ch_norm.endswith("\n"):
+            ch_norm += "\n"
+        container_hook_bytes = ch_norm.encode("utf-8")
+    else:
+        container_hook_bytes = _CONTAINER_TASK_PROLOG_FALLBACK.encode("utf-8")
+
     entries: list[tuple[str, int, bytes]] = [
         ("bin/cuda-checkpoint", 0o755, cc_bytes),
+        ("etc/50-rexp-task-prolog.fstab", 0o644, _ENROOT_TASK_PROLOG_FSTAB.encode("utf-8")),
         ("etc/preempt.yaml", 0o644, yaml_norm.encode("utf-8")),
         ("lib/epilog.sh", 0o755, hook_payloads["epilog.sh"]),
         ("lib/librexp_gpu_gate.so", 0o755, gl_bytes),
         ("lib/prolog.sh", 0o755, hook_payloads["prolog.sh"]),
         ("lib/task_prolog.sh", 0o755, hook_payloads["task_prolog.sh"]),
+        ("lib/task_prolog_container.sh", 0o755, container_hook_bytes),
         ("py/rexp/__init__.py", 0o644, b'"""Minimal standalone REXP preemption container package."""\n'),
         ("py/rexp/core/__init__.py", 0o644, b'"""Minimal standalone REXP core namespace."""\n'),
         ("py/rexp/core/state_store.py", 0o644, _MINIMAL_STATE_STORE_STUB.encode("utf-8")),
@@ -1589,11 +1927,17 @@ def render_remote_preempt_bootstrap_script(*, bundle_b64: str) -> str:
         'cp -f "$_REXP_STAGE/lib/librexp_gpu_gate.so" /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp',
         "chmod 0755 /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp",
         "mv -f /usr/local/lib/rexp/.librexp_gpu_gate.so.tmp /usr/local/lib/rexp/librexp_gpu_gate.so",
-        "for hook in prolog epilog task_prolog; do",
+        "for hook in prolog epilog task_prolog task_prolog_container; do",
         '    cp -f "$_REXP_STAGE/lib/${hook}.sh" "/usr/local/lib/rexp/.${hook}.sh.tmp"',
         '    chmod 0755 "/usr/local/lib/rexp/.${hook}.sh.tmp"',
         '    mv -f "/usr/local/lib/rexp/.${hook}.sh.tmp" "/usr/local/lib/rexp/${hook}.sh"',
         "done",
+        "if [ -d /etc/enroot/mounts.d ] || command -v enroot >/dev/null 2>&1; then",
+        "    mkdir -p /etc/enroot/mounts.d",
+        '    cp -f "$_REXP_STAGE/etc/50-rexp-task-prolog.fstab" /etc/enroot/mounts.d/.50-rexp-task-prolog.fstab.tmp',
+        "    chmod 0644 /etc/enroot/mounts.d/.50-rexp-task-prolog.fstab.tmp",
+        "    mv -f /etc/enroot/mounts.d/.50-rexp-task-prolog.fstab.tmp /etc/enroot/mounts.d/50-rexp-task-prolog.fstab",
+        "fi",
         'cp -f "$_REXP_STAGE/etc/preempt.yaml" /etc/rexp/.preempt.yaml.tmp',
         "chmod 0644 /etc/rexp/.preempt.yaml.tmp",
         "mv -f /etc/rexp/.preempt.yaml.tmp /etc/rexp/preempt.yaml",
@@ -1987,7 +2331,7 @@ class SshTunnelHandle:
             return f"{base_msg}: {tail}" if tail else base_msg
 
         # No readiness port configured: brief settle check to catch immediate ssh startup failure
-        settle_deadline = time.monotonic() + min(0.15, self._ready_timeout_s)
+        settle_deadline = time.monotonic() + min(0.35, self._ready_timeout_s)
         while time.monotonic() < settle_deadline and not self._stop_event.is_set():
             rc = proc.poll()
             if rc is not None:
@@ -2001,6 +2345,15 @@ class SshTunnelHandle:
             self._stop_event.wait(timeout=0.02)
         if self._stop_event.is_set():
             return "SSH tunnel stopped during startup"
+        rc = proc.poll()
+        if rc is not None:
+            drainer.join(timeout=0.5)
+            tail = self.stderr_tail.strip()
+            return (
+                f"SSH tunnel exited prematurely with code {rc}: {tail}"
+                if tail
+                else f"SSH tunnel exited prematurely with code {rc}"
+            )
         return None
 
     def _run_loop(self) -> None:
@@ -2307,12 +2660,20 @@ class CloudSlurmManager:
             raise ValueError(f"preemptMemReserveMiB must be >= 0, got {preempt_mem_reserve_mib!r}")
         self.preempt_mem_reserve_mib = parsed_mem_reserve
         self.sync_users = validate_sync_users(sync_users)
+        self._ctx = hub_ctx
+        self._explicit_hub_store = hub_store
+        self._explicit_registry = registry
+        self._explicit_telemetry_store = telemetry_store
+        self._explicit_plugin_host = plugin_host
+        self._explicit_scheduler = scheduler
+
+        allowed_attachable = self._discover_attachable_providers()
         self.auto_attach_providers: tuple[str, ...] = tuple(
             sorted(
                 {
                     str(p).strip().lower()
                     for p in (auto_attach_providers or ())
-                    if str(p).strip().lower() in ALLOWED_CLOUD_PROVIDERS
+                    if str(p).strip().lower() in allowed_attachable
                 }
             )
         )
@@ -2350,13 +2711,6 @@ class CloudSlurmManager:
         self._user_ssh_config_path = (
             Path(str(user_ssh_config_path)).expanduser() if user_ssh_config_path is not None else None
         )
-
-        self._ctx = hub_ctx
-        self._explicit_hub_store = hub_store
-        self._explicit_registry = registry
-        self._explicit_telemetry_store = telemetry_store
-        self._explicit_plugin_host = plugin_host
-        self._explicit_scheduler = scheduler
 
         self._cmd_runner: CmdRunner = cmd_runner or default_cmd_runner
         self._tcp_prober: TcpProber = tcp_prober or default_tcp_prober
@@ -2718,6 +3072,134 @@ class CloudSlurmManager:
             return getattr(self._ctx, "host", None)
         return None
 
+    def _discover_attachable_providers(self) -> frozenset[str]:
+        discovered = set(DEFAULT_SLURM_ATTACHABLE_PROVIDERS)
+        host = self._get_plugin_host()
+        providers_map = getattr(host, "providers", None) if host is not None else None
+        if isinstance(providers_map, Mapping):
+            for raw_pid, entry in providers_map.items():
+                pid = str(raw_pid or "").strip().lower()
+                if not pid or not _PROVIDER_RE.fullmatch(pid):
+                    continue
+                plugin = entry.get("plugin") if isinstance(entry, Mapping) else entry
+                caps = getattr(plugin, "capabilities", None)
+                if isinstance(caps, Mapping) and caps.get("slurmAttachable"):
+                    discovered.add(pid)
+        return frozenset(discovered)
+
+    def _validate_provider(self, provider: Any) -> str:
+        return validate_cloud_provider(provider, allowed_providers=self._discover_attachable_providers())
+
+    def _get_cloud_provider_plugin(self, provider_id: str) -> Any:
+        if self._ctx is not None and hasattr(self._ctx, "get_provider"):
+            try:
+                prov = self._ctx.get_provider(provider_id)
+                if prov is not None:
+                    return prov
+            except Exception:
+                pass
+        host = self._get_plugin_host()
+        providers_map = getattr(host, "providers", None) if host is not None else None
+        if isinstance(providers_map, Mapping):
+            entry = providers_map.get(provider_id)
+            if isinstance(entry, Mapping):
+                return entry.get("plugin")
+            return entry
+        return None
+
+    def _get_colab_scheduler(self) -> Any:
+        host = self._get_plugin_host()
+        modules_map = getattr(host, "modules", None) if host is not None else None
+        if isinstance(modules_map, Mapping):
+            entry = modules_map.get("colab")
+            plugin = entry.get("plugin") if isinstance(entry, Mapping) else entry
+            if plugin is not None:
+                if hasattr(plugin, "get_active_scheduler"):
+                    try:
+                        return plugin.get_active_scheduler()
+                    except Exception:
+                        return None
+                return getattr(plugin, "_scheduler", None)
+        return None
+
+    def _parse_colab_instance_key(self, instance_id: str) -> tuple[str | None, str]:
+        raw = str(instance_id or "").strip()
+        if ":" in raw:
+            acct, sess = raw.split(":", 1)
+            return acct.strip() or None, sess.strip()
+        return None, raw
+
+    def _acquire_colab_slurm_lease(
+        self,
+        instance_id: str,
+        *,
+        created_by: str | None = None,
+    ) -> tuple[Any, str | None, str] | None:
+        sched = self._get_colab_scheduler()
+        if sched is None or not hasattr(sched, "mark_session_slurm_attached"):
+            return None
+        acct, sess = self._parse_colab_instance_key(instance_id)
+        if not sess:
+            return None
+        try:
+            sched.mark_session_slurm_attached(sess, account=acct, created_by=created_by)
+            return sched, acct, sess
+        except Exception as exc:
+            _LOG.warning("Failed to mark Colab session %s as slurm_attached: %s", instance_id, exc)
+            return None
+
+    def _release_colab_slurm_lease(self, instance_id: str) -> None:
+        sched = self._get_colab_scheduler()
+        if sched is None or not hasattr(sched, "release_session_slurm_attached"):
+            return
+        acct, sess = self._parse_colab_instance_key(instance_id)
+        if not sess:
+            return
+        try:
+            sched.release_session_slurm_attached(sess, account=acct)
+        except Exception as exc:
+            _LOG.warning("Failed to release Colab slurm_attached lease for %s: %s", instance_id, exc)
+
+    def _proxy_wrapper_dir(self) -> Path:
+        return self.ssh_config_path.parent / "rexp-proxy"
+
+    def _proxy_wrapper_path(self, node_name: str) -> Path:
+        clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+        return self._proxy_wrapper_dir() / f"{clean_node}.sh"
+
+    def _remove_proxy_wrapper(self, node_name: str) -> None:
+        try:
+            path = self._proxy_wrapper_path(node_name)
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _restore_proxy_wrapper_snapshot(self, node_name: str, existed: bool, original_bytes: bytes) -> None:
+        try:
+            path = self._proxy_wrapper_path(node_name)
+            if existed:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(original_bytes)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    if os.name != "nt":
+                        os.chmod(tmp_name, 0o700)
+                    os.replace(tmp_name, str(path))
+                    tmp_name = ""
+                finally:
+                    if tmp_name:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+            else:
+                path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def _get_scheduler(self) -> Any:
         if self._explicit_scheduler is not None:
             return self._explicit_scheduler
@@ -2902,7 +3384,7 @@ class CloudSlurmManager:
         return [self._serialize_row(r) for r in rows]
 
     def get_attachment(self, provider: str, instance_id: str) -> dict[str, Any] | None:
-        clean_prov = validate_cloud_provider(provider)
+        clean_prov = self._validate_provider(provider)
         clean_id = validate_cloud_instance_id(instance_id)
         with self._db_lock:
             if self._closed:
@@ -3383,6 +3865,7 @@ class CloudSlurmManager:
                 pass
 
     def _remove_ssh_config_entry(self, node_name: str) -> None:
+        self._remove_proxy_wrapper(node_name)
         exists, ssh_text = self._read_text_file_if_exists(self.ssh_config_path)
         if not exists:
             return
@@ -3449,7 +3932,8 @@ class CloudSlurmManager:
             "_w=0; while [ \"$_w\" -lt 100 ]; do kill -0 \"$PID\" 2>/dev/null || break; sleep 0.1; _w=$((_w + 1)); done; "
             "if kill -0 \"$PID\" 2>/dev/null; then kill -KILL \"$PID\" >/dev/null 2>&1 || true; fi; "
             "fi; fi; "
-            "rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock /run/rexp-preempt/rexp-preemptd.pid; "
+            "rm -f /run/rexp-preempt/control.sock /run/rexp-preempt/gate.sock /run/rexp-preempt/rexp-preemptd.pid "
+            "/etc/enroot/mounts.d/50-rexp-task-prolog.fstab; "
             "mkdir -p /usr/local/lib/rexp; "
             "for hook in prolog epilog task_prolog; do "
             "printf '#!/bin/sh\\nexit 0\\n' > \"/usr/local/lib/rexp/${hook}.sh\" && "
@@ -3950,7 +4434,7 @@ class CloudSlurmManager:
         created_by: str = "admin",
     ) -> dict[str, Any]:
         """Zero-disruption adoption of an already-running cloud Slurm node (never kills slurmd or tunnels)."""
-        clean_provider = validate_cloud_provider(provider)
+        clean_provider = self._validate_provider(provider)
         clean_inst_id = validate_cloud_instance_id(instance_id)
         clean_node = sanitize_cloud_node_name(clean_provider, clean_inst_id, custom_name=node_name)
         clean_part = validate_slurm_ident(partition or self.partition, label="partition")
@@ -4045,6 +4529,8 @@ class CloudSlurmManager:
                 store = self._get_telemetry_store()
                 if store is None or not hasattr(store, "get_node") or store.get_node(clean_node) is None:
                     self._register_cloud_node_telemetry(node_desc, host_entry, update_hub_config=False)
+                if clean_provider == "colab":
+                    self._acquire_colab_slurm_lease(clean_inst_id, created_by=str(created_by or "admin"))
                 with self._auto_attach_lock:
                     self._auto_attach_failures.pop((clean_provider, clean_inst_id), None)
                 return {
@@ -4060,7 +4546,7 @@ class CloudSlurmManager:
         *,
         provider: str,
         instance_id: str,
-        ssh_host: str,
+        ssh_host: str = "",
         ssh_port: int = 22,
         ssh_user: str = "root",
         node_name: str | None = None,
@@ -4076,17 +4562,31 @@ class CloudSlurmManager:
         force: bool = False,
         skip_if_active: bool = False,
         enable_preemption: bool | None = None,
+        transport: SshTransportSpec | None = None,
     ) -> dict[str, Any]:
         """Provision container Slurm 26.11 with verify-before-cutover & declarative rollback."""
-        clean_provider = validate_cloud_provider(provider)
+        clean_provider = self._validate_provider(provider)
         clean_inst_id = validate_cloud_instance_id(instance_id)
         clean_node = sanitize_cloud_node_name(clean_provider, clean_inst_id, custom_name=node_name)
         clean_part = validate_slurm_ident(partition or self.partition, label="partition")
-        clean_ssh_host = validate_ssh_host(ssh_host, "sshHost")
-        clean_ssh_port = parse_strict_int(ssh_port, "sshPort", default=22)
-        if not (1 <= clean_ssh_port <= 65535):
-            raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
-        clean_ssh_user = validate_ssh_user(ssh_user or "root", "sshUser")
+
+        eff_transport: SshTransportSpec | None = transport
+        if eff_transport is None and (
+            clean_provider == "colab" or not str(ssh_host or "").strip()
+        ):
+            prov_plugin = self._get_cloud_provider_plugin(clean_provider)
+            if prov_plugin is not None and hasattr(prov_plugin, "build_ssh_proxy_spec"):
+                if not str(ssh_host or "").strip() or str(ssh_host).strip() == "colab-session":
+                    pspec = prov_plugin.build_ssh_proxy_spec(clean_inst_id)
+                    eff_transport = ProxyCommandTransport(
+                        proxy_argv=tuple(pspec["proxyArgv"]),
+                        env=dict(pspec.get("env") or {}),
+                        hostname=str(pspec.get("hostname") or "colab-session"),
+                        port=parse_strict_int(pspec.get("port"), "sshPort", default=22),
+                        user=str(ssh_user or pspec.get("user") or "root"),
+                        ssh_key=str(ssh_key if ssh_key is not None else self.ssh_key or "").strip(),
+                    )
+
         clean_gpu_count = parse_strict_int(gpu_count, "gpuCount", default=0)
         if clean_gpu_count < 0 or clean_gpu_count > 64:
             raise ValueError(f"gpuCount must be between 0 and 64, got {clean_gpu_count}")
@@ -4108,20 +4608,55 @@ class CloudSlurmManager:
         raw_key = str(ssh_key if ssh_key is not None else self.ssh_key or "").strip()
         clean_ssh_key = validate_ssh_identity_path(raw_key, "sshKey") if raw_key else ""
 
-        raw_jump = str(jump_host if jump_host is not None else self.jump_host or "").strip()
-        if not raw_jump and self.force_jump_host:
-            raw_jump = self.jump_host
-        candidate_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
-        eff_force_jump = bool(self.force_jump_host) if force_jump_host is None else bool(self.force_jump_host or force_jump_host)
-        if eff_force_jump and not candidate_jump:
-            raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
-        if candidate_jump:
-            if eff_force_jump:
-                effective_jump = candidate_jump
-            else:
-                effective_jump = "" if self._tcp_prober(clean_ssh_host, clean_ssh_port, 3.0) else candidate_jump
-        else:
+        if isinstance(eff_transport, ProxyCommandTransport):
+            clean_ssh_host = validate_ssh_host(eff_transport.hostname or "colab-session", "sshHost")
+            clean_ssh_port = parse_strict_int(eff_transport.port, "sshPort", default=22)
+            if not (1 <= clean_ssh_port <= 65535):
+                raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
+            clean_ssh_user = validate_ssh_user(eff_transport.user or ssh_user or "root", "sshUser")
+            if eff_transport.ssh_key and not clean_ssh_key:
+                clean_ssh_key = validate_ssh_identity_path(str(eff_transport.ssh_key).strip(), "sshKey")
+            # ProxyCommandTransport connects through its own proxy binary (e.g. colab-cli), NEVER TCP probe!
             effective_jump = ""
+        elif isinstance(eff_transport, DirectTcpTransport):
+            clean_ssh_host = validate_ssh_host(eff_transport.host, "sshHost")
+            clean_ssh_port = parse_strict_int(eff_transport.port, "sshPort", default=22)
+            if not (1 <= clean_ssh_port <= 65535):
+                raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
+            clean_ssh_user = validate_ssh_user(eff_transport.user or "root", "sshUser")
+            if eff_transport.ssh_key and not clean_ssh_key:
+                clean_ssh_key = validate_ssh_identity_path(str(eff_transport.ssh_key).strip(), "sshKey")
+            effective_jump = ""
+        elif isinstance(eff_transport, JumpHostTransport):
+            clean_ssh_host = validate_ssh_host(eff_transport.host, "sshHost")
+            clean_ssh_port = parse_strict_int(eff_transport.port, "sshPort", default=22)
+            if not (1 <= clean_ssh_port <= 65535):
+                raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
+            clean_ssh_user = validate_ssh_user(eff_transport.user or "root", "sshUser")
+            if eff_transport.ssh_key and not clean_ssh_key:
+                clean_ssh_key = validate_ssh_identity_path(str(eff_transport.ssh_key).strip(), "sshKey")
+            effective_jump = validate_ssh_jump_host(str(eff_transport.jump_host or "").strip(), "jumpHost")
+        else:
+            clean_ssh_host = validate_ssh_host(ssh_host, "sshHost")
+            clean_ssh_port = parse_strict_int(ssh_port, "sshPort", default=22)
+            if not (1 <= clean_ssh_port <= 65535):
+                raise ValueError(f"SSH port out of range (1..65535): {clean_ssh_port}")
+            clean_ssh_user = validate_ssh_user(ssh_user or "root", "sshUser")
+
+            raw_jump = str(jump_host if jump_host is not None else self.jump_host or "").strip()
+            if not raw_jump and self.force_jump_host:
+                raw_jump = self.jump_host
+            candidate_jump = validate_ssh_jump_host(raw_jump, "jumpHost") if raw_jump else ""
+            eff_force_jump = bool(self.force_jump_host) if force_jump_host is None else bool(self.force_jump_host or force_jump_host)
+            if eff_force_jump and not candidate_jump:
+                raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
+            if candidate_jump:
+                if eff_force_jump:
+                    effective_jump = candidate_jump
+                else:
+                    effective_jump = "" if self._tcp_prober(clean_ssh_host, clean_ssh_port, 3.0) else candidate_jump
+            else:
+                effective_jump = ""
 
         with self._op_lock:
             self._enter_op_depth()
@@ -4176,6 +4711,9 @@ class CloudSlurmManager:
                 # ----------------------------------------------------------
                 preflight_tx = _AttachTransaction(f"preflight:{clean_provider}/{clean_inst_id}:{clean_node}")
                 orig_ssh_exists, orig_ssh_text = self._read_text_file_if_exists(self.ssh_config_path)
+                orig_wrapper_path = self._proxy_wrapper_path(clean_node)
+                orig_wrapper_exists = orig_wrapper_path.is_file()
+                orig_wrapper_bytes = orig_wrapper_path.read_bytes() if orig_wrapper_exists else b""
                 drained_nodes: list[str] = []
                 try:
                     # A1. Read Hub slurm.key & slurm.conf/gres.conf fail-closed + align ClusterName
@@ -4216,7 +4754,21 @@ class CloudSlurmManager:
                             lambda target_n=dn: self._resume_slurm_node(target_n),
                         )
 
-                    # A2. Write SSH Host stanza (with exact snapshot restore on preflight failure)
+                    # A2. Write optional ProxyCommand wrapper + SSH Host stanza (with exact snapshot restore on preflight failure)
+                    proxy_wrapper_path: Path | None = None
+                    if isinstance(eff_transport, ProxyCommandTransport):
+                        wrapper_dir_override = eff_transport.wrapper_dir or self._proxy_wrapper_dir()
+                        proxy_wrapper_path = write_proxy_wrapper_script(
+                            clean_node,
+                            eff_transport,
+                            wrapper_dir=wrapper_dir_override,
+                        )
+                        preflight_tx.register_undo(
+                            "restore_proxy_wrapper",
+                            lambda: self._restore_proxy_wrapper_snapshot(
+                                clean_node, orig_wrapper_exists, orig_wrapper_bytes
+                            ),
+                        )
                     ssh_block = render_ssh_config_block(
                         node_name=clean_node,
                         ssh_host=clean_ssh_host,
@@ -4225,6 +4777,8 @@ class CloudSlurmManager:
                         ssh_key=clean_ssh_key,
                         jump_host=effective_jump,
                         include_user_ssh_config=self._should_include_user_ssh_config(),
+                        transport=eff_transport,
+                        proxy_wrapper_path=proxy_wrapper_path,
                     )
                     updated_ssh_cfg = upsert_managed_block(orig_ssh_text, clean_node, ssh_block, prefix="REXP_CLOUD")
                     self._write_text_file(self.ssh_config_path, updated_ssh_cfg, mode=0o600)
@@ -4239,7 +4793,14 @@ class CloudSlurmManager:
                     if clean_gpu_count > 0 and clean_gpu_type != "bw1000":
                         topo_cmd = (
                             f"/usr/sbin/slurmd -C && printf '\\n{_GPU_DEV_MARKER}\\n' "
-                            "&& (ls -1 /dev/nvidia[0-9]* 2>/dev/null || true)"
+                            "&& (ls -1 /dev/nvidia[0-9]* 2>/dev/null || true) "
+                            f"&& printf '\\n{_GPU_SMI_MARKER}\\n' "
+                            "&& (nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits 2>/dev/null || true) "
+                            f"&& printf '\\n{_GPU_PROC_MARKER}\\n' "
+                            "&& (for f in /proc/driver/nvidia/gpus/*/information; do "
+                            "[ -r \"$f\" ] || continue; "
+                            "printf '===%s===\\n' \"$f\"; cat \"$f\" 2>/dev/null || true; "
+                            "done)"
                         )
                     topo_res = self._cmd_runner(
                         [*self._ssh_base_argv(clean_node), topo_cmd],
@@ -4252,6 +4813,7 @@ class CloudSlurmManager:
                         )
                     topology = parse_slurmd_c_topology(topo_res.stdout)
                     discovered_gpu_devices = parse_remote_gpu_devices(topo_res.stdout)
+                    discovered_gpu_uuid_map = parse_remote_gpu_uuid_map(topo_res.stdout)
                     if (
                         clean_gpu_count > 0
                         and clean_gpu_type != "bw1000"
@@ -4272,6 +4834,7 @@ class CloudSlurmManager:
                             node_name=clean_node,
                             gpu_count=clean_gpu_count,
                             device_files=discovered_gpu_devices or None,
+                            uuid_minor_to_local=discovered_gpu_uuid_map or None,
                             default_borrow_user=borrow_user,
                             min_idle_s=self.preempt_min_idle_s,
                             mem_reserve_mib=self.preempt_mem_reserve_mib,
@@ -4332,72 +4895,86 @@ class CloudSlurmManager:
                 # Phase B: Cutover with declarative LIFO rollback (zero ghost guarantee)
                 # ----------------------------------------------------------
                 tx = _AttachTransaction(f"{clean_provider}/{clean_inst_id}:{clean_node}")
-                # Register base SSH cleanup first (runs LAST in LIFO order, AFTER remote_slurmd teardown!)
-                tx.register_undo("ssh_config", lambda: self._remove_ssh_config_entry(clean_node))
-
-                preferred_port: int | None = None
-                if had_active_existing:
-                    old_preempt_enabled = (
-                        bool(existing_row["preemption_enabled"])
-                        if "preemption_enabled" in existing_row.keys()
-                        else False
-                    )
-                    if old_preempt_enabled and not eff_preemption_active:
-                        self._teardown_remote_preemptd(old_node)
-                    self._stop_tunnel_for(key, existing_row["tunnel_pid"], expected_node_name=old_node)
-                    preferred_port = int(existing_row["local_port"])
-                    self._wait_port_free(clean_ctrl_ip, preferred_port, timeout_s=2.0)
-                    if old_node != clean_node:
-                        _removed, slurm_touched = self._teardown_hub_node_artifacts(old_node, old_part)
-                        if slurm_touched:
-                            tx.slurm_reconfigure_needed = True
-                    else:
-                        # Re-attaching same node_name: guarantee zero ghost node remains in slurm.conf/gres.conf/Hub
-                        # even if Phase B fails BEFORE Steps 5-8 execute!
-                        if old_part != clean_part:
-                            if self._remove_slurm_conf_entry(old_node, old_part):
-                                tx.slurm_reconfigure_needed = True
-                        tx.register_undo(
-                            "cutover_slurm_conf",
-                            lambda: self._remove_slurm_conf_entry(clean_node, None),
-                            touches_slurm=True,
-                        )
-                        tx.register_undo(
-                            "cutover_gres_conf",
-                            lambda: self._remove_gres_conf_entry(clean_node),
-                            touches_slurm=True,
-                        )
-                        tx.register_undo(
-                            "cutover_telemetry",
-                            lambda: self._unregister_cloud_node_telemetry(clean_node),
-                        )
-                        tx.register_undo(
-                            "cutover_bindings",
-                            lambda: self._cleanup_bindings_for_node(clean_node),
-                        )
-
-                local_port = self._allocate_free_port(preferred_port=preferred_port, exclude_key=key)
-                self._save_attachment_row(
-                    provider=clean_provider,
-                    instance_id=clean_inst_id,
-                    node_name=clean_node,
-                    partition=clean_part,
-                    local_port=local_port,
-                    ssh_host=clean_ssh_host,
-                    ssh_port=clean_ssh_port,
-                    ssh_user=clean_ssh_user,
-                    jump_host=effective_jump,
-                    gpu_type=clean_gpu_type,
-                    gpu_count=clean_gpu_count,
-                    status="attaching",
-                    tunnel_pid=None,
-                    attached_at_ms=None,
-                    last_error="",
-                    created_by=str(created_by or "admin"),
-                    external_tunnel=False,
-                )
-
+                local_port: int | None = None
+                torn_down_existing = False
                 try:
+                    # Register base SSH + wrapper cleanup first (runs LAST in LIFO order, AFTER remote_slurmd teardown!)
+                    tx.register_undo("ssh_config", lambda: self._remove_ssh_config_entry(clean_node))
+
+                    # Allocate local_port BEFORE tearing down any existing live tunnel or Hub node artifacts!
+                    preferred_port: int | None = int(existing_row["local_port"]) if had_active_existing else None
+                    local_port = self._allocate_free_port(preferred_port=preferred_port, exclude_key=key)
+
+                    if had_active_existing:
+                        torn_down_existing = True
+                        old_preempt_enabled = (
+                            bool(existing_row["preemption_enabled"])
+                            if "preemption_enabled" in existing_row.keys()
+                            else False
+                        )
+                        if old_preempt_enabled and not eff_preemption_active:
+                            self._teardown_remote_preemptd(old_node)
+                        self._stop_tunnel_for(key, existing_row["tunnel_pid"], expected_node_name=old_node)
+                        if preferred_port is not None and local_port == preferred_port:
+                            self._wait_port_free(clean_ctrl_ip, preferred_port, timeout_s=2.0)
+                        if old_node != clean_node:
+                            _removed, slurm_touched = self._teardown_hub_node_artifacts(old_node, old_part)
+                            if slurm_touched:
+                                tx.slurm_reconfigure_needed = True
+                        else:
+                            # Re-attaching same node_name: guarantee zero ghost node remains in slurm.conf/gres.conf/Hub
+                            # even if Phase B fails BEFORE Steps 5-8 execute!
+                            if old_part != clean_part:
+                                if self._remove_slurm_conf_entry(old_node, old_part):
+                                    tx.slurm_reconfigure_needed = True
+                            tx.register_undo(
+                                "cutover_slurm_conf",
+                                lambda: self._remove_slurm_conf_entry(clean_node, None),
+                                touches_slurm=True,
+                            )
+                            tx.register_undo(
+                                "cutover_gres_conf",
+                                lambda: self._remove_gres_conf_entry(clean_node),
+                                touches_slurm=True,
+                            )
+                            tx.register_undo(
+                                "cutover_telemetry",
+                                lambda: self._unregister_cloud_node_telemetry(clean_node),
+                            )
+                            tx.register_undo(
+                                "cutover_bindings",
+                                lambda: self._cleanup_bindings_for_node(clean_node),
+                            )
+
+                    if clean_provider == "colab":
+                        lease_info = self._acquire_colab_slurm_lease(
+                            clean_inst_id, created_by=str(created_by or "admin")
+                        )
+                        if lease_info is not None:
+                            tx.register_undo(
+                                "colab_slurm_lease",
+                                lambda: self._release_colab_slurm_lease(clean_inst_id),
+                            )
+
+                    self._save_attachment_row(
+                        provider=clean_provider,
+                        instance_id=clean_inst_id,
+                        node_name=clean_node,
+                        partition=clean_part,
+                        local_port=local_port,
+                        ssh_host=clean_ssh_host,
+                        ssh_port=clean_ssh_port,
+                        ssh_user=clean_ssh_user,
+                        jump_host=effective_jump,
+                        gpu_type=clean_gpu_type,
+                        gpu_count=clean_gpu_count,
+                        status="attaching",
+                        tunnel_pid=None,
+                        attached_at_ms=None,
+                        last_error="",
+                        created_by=str(created_by or "admin"),
+                        external_tunnel=False,
+                    )
                     # 3. Render container Slurm 26.11 configs & bootstrap remote slurmd -N <clean_node>
                     features = [clean_part, "cloud", clean_provider]
                     if clean_gpu_type:
@@ -4598,14 +5175,31 @@ class CloudSlurmManager:
                         "containerRootStatus": container_root_status,
                     }
                 except Exception as exc:
+                    if had_active_existing and not torn_down_existing:
+                        # Existing live attachment was NOT torn down (e.g. port allocation failed first):
+                        # restore SSH config/wrapper snapshots and resume drained nodes with zero disruption!
+                        self._restore_ssh_config_snapshot(orig_ssh_exists, orig_ssh_text, clean_node)
+                        self._restore_proxy_wrapper_snapshot(clean_node, orig_wrapper_exists, orig_wrapper_bytes)
+                        for dn in drained_nodes:
+                            self._resume_slurm_node(dn)
+                        raise
                     tx.rollback(on_slurm_reload=self._reload_slurmctld)
                     try:
+                        err_port = (
+                            local_port
+                            if local_port is not None
+                            else (
+                                int(existing_row["local_port"])
+                                if existing_row is not None
+                                else self.port_range[0]
+                            )
+                        )
                         self._save_attachment_row(
                             provider=clean_provider,
                             instance_id=clean_inst_id,
                             node_name=clean_node,
                             partition=clean_part,
-                            local_port=local_port,
+                            local_port=err_port,
                             ssh_host=clean_ssh_host,
                             ssh_port=clean_ssh_port,
                             ssh_user=clean_ssh_user,
@@ -4636,7 +5230,7 @@ class CloudSlurmManager:
         expected_max_attached_at_ms: int | None = None,
     ) -> dict[str, Any]:
         """Stop tunnel, best-effort purge remote container slurmd/key, remove Hub artifacts, and reload slurmctld."""
-        clean_provider = validate_cloud_provider(provider)
+        clean_provider = self._validate_provider(provider)
         clean_inst_id = validate_cloud_instance_id(instance_id)
         key = (clean_provider, clean_inst_id)
 
@@ -4730,6 +5324,8 @@ class CloudSlurmManager:
                     created_by=str(row["created_by"] or ""),
                     external_tunnel=False,
                 )
+                if clean_provider == "colab":
+                    self._release_colab_slurm_lease(clean_inst_id)
                 with self._auto_attach_lock:
                     self._auto_attach_failures.pop(key, None)
                 return {
@@ -4970,9 +5566,24 @@ class CloudSlurmManager:
                 if rec["status"] != "attached":
                     continue
 
-                # Pre-check TOCTOU guard (re-verified atomically inside detach() under _op_lock!)
+                # Pre-check TOCTOU guard using the REAL upstream snapshot start time when available
+                # (re-verified atomically inside detach() under _op_lock!)
+                pstate = provider_states.get(pid) if isinstance(provider_states, Mapping) else None
+                snap_started_ms: int | None = None
+                if isinstance(pstate, Mapping) and pstate.get("snapshotStartedAtMs") is not None:
+                    try:
+                        snap_started_ms = int(pstate["snapshotStartedAtMs"])
+                    except (TypeError, ValueError):
+                        snap_started_ms = None
+                if snap_started_ms is not None and fetch_started_ms is not None:
+                    eff_fetch_started_ms: int | None = min(snap_started_ms, int(fetch_started_ms))
+                elif snap_started_ms is not None:
+                    eff_fetch_started_ms = snap_started_ms
+                else:
+                    eff_fetch_started_ms = int(fetch_started_ms) if fetch_started_ms is not None else None
+
                 att_ms = rec.get("attachedAtMs")
-                if fetch_started_ms is not None and att_ms is not None and int(att_ms) >= int(fetch_started_ms):
+                if eff_fetch_started_ms is not None and att_ms is not None and int(att_ms) >= eff_fetch_started_ms:
                     continue
 
                 # Never act on stale, errored, or partial-region-errored provider snapshots
@@ -4990,7 +5601,7 @@ class CloudSlurmManager:
                                 iid,
                                 reason=f"reconcile_status:{live_status or 'unknown'}",
                                 force=True,
-                                expected_max_attached_at_ms=fetch_started_ms,
+                                expected_max_attached_at_ms=eff_fetch_started_ms,
                             )
                             if not res.get("skipped"):
                                 detached.append(res)
@@ -5004,7 +5615,7 @@ class CloudSlurmManager:
                                 iid,
                                 reason="reconcile_non_gpu",
                                 force=True,
-                                expected_max_attached_at_ms=fetch_started_ms,
+                                expected_max_attached_at_ms=eff_fetch_started_ms,
                             )
                             if not res.get("skipped"):
                                 detached.append(res)
@@ -5014,7 +5625,6 @@ class CloudSlurmManager:
                     continue
 
                 # Missing from cloud_instances: detach ONLY when pstate is explicitly present, configured=True, and healthy
-                pstate = provider_states.get(pid) if isinstance(provider_states, Mapping) else None
                 if not isinstance(pstate, Mapping):
                     continue
                 if pstate.get("configured") is not True or pstate.get("stale") or pstate.get("error") or pstate.get("regionErrors"):
@@ -5025,7 +5635,7 @@ class CloudSlurmManager:
                         iid,
                         reason="reconcile_missing",
                         force=True,
-                        expected_max_attached_at_ms=fetch_started_ms,
+                        expected_max_attached_at_ms=eff_fetch_started_ms,
                     )
                     if not res.get("skipped"):
                         detached.append(res)

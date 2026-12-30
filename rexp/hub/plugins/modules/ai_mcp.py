@@ -1323,49 +1323,16 @@ def get_mcp_tool_description(tool_name: str) -> str:
 
 
 def get_mcp_tool_input_schema(tool_name: str) -> dict[str, Any]:
-    """Return a deep copy of canonical MCP tool `inputSchema` from `MCP_TOOL_SPECS`.
+    """Return a deep copy of canonical single-casing MCP tool `inputSchema` from `MCP_TOOL_SPECS`.
 
-    Declares every unambiguous `camelCase <-> snake_case` alias supported by
-    `normalize_tool_arguments` directly in `properties` (while preserving
-    `additionalProperties: false`) so strict client-side JSON-Schema validators
-    accept both casings while still rejecting unknown parameter typos.
+    Advertises ONLY canonical properties matching `required` 1:1 (valid under strict Draft 2020-12 /
+    Ajv / Claude Desktop / Codex CLI validators) while `normalize_mcp_tool_arguments()` provides
+    transparent server-side wire compatibility for both camelCase and snake_case inputs.
     """
     spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
     if not isinstance(spec, Mapping):
         return {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
-    schema = copy.deepcopy(spec["inputSchema"])
-    props = schema.get("properties")
-    if isinstance(props, dict):
-        alias_map = _build_property_alias_map(props)
-        for alt_key, canonical_key in alias_map.items():
-            if alt_key == canonical_key or alt_key in props:
-                continue
-            orig_prop = props.get(canonical_key)
-            if not isinstance(orig_prop, Mapping):
-                continue
-            alias_prop = copy.deepcopy(dict(orig_prop))
-            alias_prop.pop("default", None)
-            orig_desc = str(alias_prop.get("description") or "").strip()
-            alias_prop["description"] = (
-                f"Alias of '{canonical_key}'. {orig_desc}" if orig_desc else f"Alias of '{canonical_key}'."
-            )
-            props[alt_key] = alias_prop
-        # Mirror nested inline file `contentBase64` <-> `content_base64` alias in schema
-        for fkey in ("files", "inline_files", "inlineFiles"):
-            fprop = props.get(fkey)
-            if isinstance(fprop, dict):
-                items = fprop.get("items")
-                if isinstance(items, dict) and isinstance(items.get("properties"), dict):
-                    item_props = items["properties"]
-                    if "contentBase64" in item_props and "content_base64" not in item_props:
-                        b64_alias = copy.deepcopy(dict(item_props["contentBase64"]))
-                        b64_alias.pop("default", None)
-                        orig_d = str(b64_alias.get("description") or "").strip()
-                        b64_alias["description"] = (
-                            f"Alias of 'contentBase64'. {orig_d}" if orig_d else "Alias of 'contentBase64'."
-                        )
-                        item_props["content_base64"] = b64_alias
-    return schema
+    return copy.deepcopy(spec["inputSchema"])
 
 
 def _to_snake_case(name: str) -> str:
@@ -1472,15 +1439,37 @@ def normalize_mcp_tool_arguments(
     return normalize_tool_arguments(spec, arguments)
 
 
-def validate_mcp_tool_arguments(tool_name: str, arguments: Mapping[str, Any]) -> str | None:
-    """Validate `arguments` against `MCP_TOOL_SPECS[tool_name]['inputSchema']` (returns error text or None)."""
+def validate_mcp_tool_arguments(
+    tool_name: str,
+    raw_arguments: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Canonical strict MCP argument normalizer + JSON-Schema validator shared by all 3 transports.
+
+    Runs in order:
+    (a) `normalize_mcp_tool_arguments` (bidirectional camelCase <-> snake_case + conflict detection)
+    (b) unknown key check (`additionalProperties: False`)
+    (c) `required` property check
+    (d) strict JSON-Schema type/bounds/enum/length/items check (bool NEVER accepted for int/number;
+        str NEVER coerced to int/number/bool).
+
+    Returns `(normalized_args, None)` on success or `(None, error_message)` on failure.
+    """
     spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
     if not isinstance(spec, dict):
-        return f"Unknown tool: {tool_name}"
-    normalized, norm_err = normalize_tool_arguments(spec, arguments)
+        return None, f"Unknown tool: {tool_name}"
+    if raw_arguments is None:
+        raw_map: Mapping[str, Any] = {}
+    elif isinstance(raw_arguments, Mapping):
+        raw_map = raw_arguments
+    else:
+        return None, "'arguments' must be an object"
+    normalized, norm_err = normalize_tool_arguments(spec, raw_map)
     if norm_err is not None:
-        return norm_err
-    return _validate_tool_arguments(spec, normalized)
+        return None, norm_err
+    val_err = _validate_tool_arguments(spec, normalized)
+    if val_err is not None:
+        return None, val_err
+    return normalized, None
 
 
 def validate_slurm_reserve_args(project: Any, note: Any, release: Any) -> str | None:
@@ -1653,6 +1642,32 @@ def _validate_tool_arguments(spec: dict[str, Any], arguments: dict[str, Any]) ->
             elif item_type == "string":
                 if not all(isinstance(item, str) for item in val):
                     return f"Parameter '{key}' must be an array of strings"
+                if "minLength" in item_schema:
+                    min_item_len = int(item_schema["minLength"])
+                    if any(len(item.strip()) < min_item_len for item in val):
+                        return f"Each item in '{key}' must have length >= {min_item_len}"
+                if "maxLength" in item_schema:
+                    max_item_len = int(item_schema["maxLength"])
+                    if any(len(item) > max_item_len for item in val):
+                        return f"Each item in '{key}' must have length <= {max_item_len}"
+                if "enum" in item_schema:
+                    allowed_items = item_schema["enum"]
+                    if any(item not in allowed_items for item in val):
+                        return f"Each item in '{key}' must be one of {allowed_items}"
+            elif item_type == "integer":
+                if not all(not isinstance(item, bool) and isinstance(item, int) for item in val):
+                    return f"Parameter '{key}' must be an array of integers"
+            elif item_type == "number":
+                if not all(
+                    not isinstance(item, bool)
+                    and isinstance(item, (int, float))
+                    and math.isfinite(float(item))
+                    for item in val
+                ):
+                    return f"Parameter '{key}' must be an array of finite numbers"
+            elif item_type == "boolean":
+                if not all(isinstance(item, bool) for item in val):
+                    return f"Parameter '{key}' must be an array of booleans"
         elif expected == "object":
             if not isinstance(val, dict):
                 return f"Parameter '{key}' must be a JSON object"
@@ -1820,12 +1835,31 @@ def _render_dynamic_skill_markdown(
             "",
         ])
 
+    _tool_skill_notes: dict[str, str] = {
+        "slurm_cancel_job": "own `PENDING` direct; `confirm: true` required for `RUNNING` or others' jobs",
+        "preemption_cancel_borrow": "`confirm: true` required",
+        "scnet_hpc_submit": "BW1000 `ppn >= 15` OOM guard",
+        "scnet_hpc_cancel": "`confirm: true` required",
+        "zone_storage_reset": "`confirm: true` required",
+        "cloud_slurm_detach": "`confirm: true` required",
+    }
+
+    def _format_tool_group(access_level: str) -> str:
+        items: list[str] = []
+        for spec in MCP_TOOL_SPECS:
+            if spec.get("access") != access_level:
+                continue
+            tname = str(spec["name"])
+            note = _tool_skill_notes.get(tname)
+            items.append(f"`{tname}` ({note})" if note else f"`{tname}`")
+        return ", ".join(items) if items else "_none_"
+
     lines.extend([
         f"## Available MCP Tools ({len(MCP_TOOL_SPECS)})",
         "",
-        "- **Read-Only (`viewer`+)**: `monitor_snapshot`, `node_health_check`, `slurm_capabilities`, `slurm_jobs`, `slurm_history`, `slurm_job_logs`, `slurm_wait_jobs`, `cloud_instances`, `cloud_wallet`, `preemption_status`, `zone_storage_info`, `scnet_hpc_queues`, `scnet_hpc_jobs`, `scnet_efile_ls`",
-        "- **Write (non-`viewer`)**: `slurm_submit_job`, `slurm_stage_files`, `slurm_cancel_job` (own `PENDING` direct; `confirm: true` required for `RUNNING` or others' jobs), `slurm_update_job`, `slurm_reserve_node`, `slurm_report_job`, `preemption_submit_borrow`, `preemption_cancel_borrow` (`confirm: true` required), `scnet_hpc_submit` (BW1000 `ppn >= 15` OOM guard), `scnet_hpc_cancel` (`confirm: true` required)",
-        "- **Admin (`admin` only)**: `slurm_drain_gpu`, `slurm_resume_gpu`, `zone_storage_update`, `zone_storage_reset` (`confirm: true` required), `cloud_slurm_attach`, `cloud_slurm_detach` (`confirm: true` required)",
+        f"- **Read-Only (`viewer`+)**: {_format_tool_group('read')}",
+        f"- **Write (non-`viewer`)**: {_format_tool_group('write')}",
+        f"- **Admin (`admin` only)**: {_format_tool_group('admin')}",
         "",
     ])
 
@@ -1869,6 +1903,8 @@ def execute_mcp_tool(
     *,
     validate_args: bool = False,
     ctx: Any = None,
+    meta: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute one unified Open Micro-Kernel MCP tool against `router` with strict RBAC & guardrails."""
     spec = _TOOLS_BY_NAME.get(tool_name)
@@ -1876,13 +1912,15 @@ def execute_mcp_tool(
         return _tool_result({"ok": False, "code": "UNKNOWN_TOOL", "error": f"Unknown tool: {tool_name}"}, is_error=True)
 
     raw_args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
-    args_dict, norm_err = normalize_tool_arguments(spec, raw_args_dict)
-    if norm_err is not None:
-        return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": norm_err}, is_error=True)
     if validate_args:
-        validation_err = _validate_tool_arguments(spec, args_dict)
-        if validation_err is not None:
-            return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": validation_err}, is_error=True)
+        validated_args, validation_err = validate_mcp_tool_arguments(tool_name, raw_args_dict)
+        if validation_err is not None or validated_args is None:
+            return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": validation_err or "Invalid arguments"}, is_error=True)
+        args_dict = validated_args
+    else:
+        args_dict, norm_err = normalize_tool_arguments(spec, raw_args_dict)
+        if norm_err is not None:
+            return _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": norm_err}, is_error=True)
 
     if user is None:
         return _tool_result({"ok": False, "code": "UNAUTHORIZED", "error": "Unauthorized"}, is_error=True)
@@ -1900,6 +1938,9 @@ def execute_mcp_tool(
             is_error=True,
         )
 
+    fwd_meta = dict(meta) if isinstance(meta, Mapping) else None
+    fwd_headers = dict(headers) if isinstance(headers, Mapping) else {}
+
     def _dispatch_internal(
         method: str,
         path: str,
@@ -1912,8 +1953,9 @@ def execute_mcp_tool(
             path,
             query=query,
             body=dict(body) if body is not None else {},
-            headers={},
+            headers=fwd_headers,
             user=user,
+            meta=fwd_meta,
         )
         if not handled:
             raise RouteError(503, f"Internal module route unavailable: {method} {path}", code="MODULE_UNAVAILABLE")
@@ -2460,14 +2502,32 @@ class AiMcpModulePlugin:
                 raise RouteError(503, f"Internal module route unavailable: {method} {path}", code="MODULE_UNAVAILABLE")
             return payload
 
-        def _execute_tool(tool_name: str, arguments: dict[str, Any], user: Any) -> dict[str, Any]:
-            return execute_mcp_tool(router, tool_name, arguments, user, validate_args=False, ctx=ctx)
+        def _execute_tool(
+            tool_name: str,
+            arguments: dict[str, Any],
+            user: Any,
+            *,
+            meta: Mapping[str, Any] | None = None,
+            headers: Mapping[str, str] | None = None,
+        ) -> dict[str, Any]:
+            return execute_mcp_tool(
+                router,
+                tool_name,
+                arguments,
+                user,
+                validate_args=False,
+                ctx=ctx,
+                meta=meta,
+                headers=headers,
+            )
 
         def _handle_single_rpc(
             msg: Any,
             *,
             user: Any,
             incoming_sid: str | None,
+            meta: Mapping[str, Any] | None = None,
+            headers: Mapping[str, str] | None = None,
         ) -> tuple[dict[str, Any] | None, str | None, bool]:
             """Process one JSON-RPC 2.0 object.
 
@@ -2543,26 +2603,15 @@ class AiMcpModulePlugin:
                 tool_name = params_dict.get("name")
                 if not isinstance(tool_name, str) or not tool_name.strip():
                     return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "Missing required param 'name'"), None, False
-                spec = _TOOLS_BY_NAME.get(tool_name)
-                if spec is None:
-                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, f"Unknown tool: {tool_name}"), None, False
                 raw_args = params_dict.get("arguments")
-                if raw_args is None:
-                    arguments: dict[str, Any] = {}
-                elif isinstance(raw_args, dict):
-                    arguments = raw_args
-                else:
+                if raw_args is not None and not isinstance(raw_args, dict):
                     return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"), None, False
 
-                normalized_args, norm_err = normalize_tool_arguments(spec, arguments)
-                if norm_err is not None:
-                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, norm_err), None, False
+                normalized_args, validation_err = validate_mcp_tool_arguments(tool_name, raw_args or {})
+                if validation_err is not None or normalized_args is None:
+                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, validation_err or "Invalid arguments"), None, False
 
-                validation_err = _validate_tool_arguments(spec, normalized_args)
-                if validation_err is not None:
-                    return _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, validation_err), None, False
-
-                call_result = _execute_tool(tool_name, normalized_args, user)
+                call_result = _execute_tool(tool_name, normalized_args, user, meta=meta, headers=headers)
                 return _jsonrpc_ok(req_id, call_result), None, False
 
             return _jsonrpc_err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}"), None, False
@@ -2629,12 +2678,20 @@ class AiMcpModulePlugin:
                     ),
                 )
             user = req.get("user")
+            req_meta = req.get("meta") if isinstance(req.get("meta"), Mapping) else None
+            req_headers = req.get("headers") if isinstance(req.get("headers"), Mapping) else None
 
             if isinstance(parsed, list):
                 responses: list[dict[str, Any]] = []
                 issued_sid: str | None = None
                 for item in parsed:
-                    resp_obj, new_sid, _ = _handle_single_rpc(item, user=user, incoming_sid=active_sid)
+                    resp_obj, new_sid, _ = _handle_single_rpc(
+                        item,
+                        user=user,
+                        incoming_sid=active_sid,
+                        meta=req_meta,
+                        headers=req_headers,
+                    )
                     if new_sid:
                         issued_sid = new_sid
                     if resp_obj is not None:
@@ -2647,7 +2704,13 @@ class AiMcpModulePlugin:
                     return HttpResponse(status=202, body=b"", content_type="", headers=hdrs)
                 return HttpResponse(status=200, body=responses, headers=hdrs)
 
-            resp_obj, new_sid, is_bad_req = _handle_single_rpc(parsed, user=user, incoming_sid=active_sid)
+            resp_obj, new_sid, is_bad_req = _handle_single_rpc(
+                parsed,
+                user=user,
+                incoming_sid=active_sid,
+                meta=req_meta,
+                headers=req_headers,
+            )
             hdrs = {}
             eff_sid = new_sid or active_sid
             if eff_sid:

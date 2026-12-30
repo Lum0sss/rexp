@@ -6,7 +6,7 @@ import { Segmented, type SegmentedOption } from "../../components/ui/Segmented";
 import { gibText, nodeZone, parseFreeVramGiB, zoneDisplayTier, ZONES } from "../../lib/fleet";
 import { serverNow } from "../../lib/format";
 import { spring } from "../../lib/motion";
-import type { AppRuntimeContext } from "../../lib/plugin-registry";
+import { toSlotContext, useShellRuntime, type AppRuntimeContext } from "../../lib/plugin-registry";
 import { useCoarseClock } from "../../lib/use-clock";
 import { cn } from "../../lib/utils";
 import { useZoneLabels } from "../../lib/zone-labels";
@@ -302,10 +302,33 @@ export const MonitorPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const lightLegend = useMemo(() => [...facts.values()].some((f) => f.light > 0), [facts]);
   const thresholdText = externalThresholdText(ctx.snapshot?.externalThreshold);
 
-  // Slot renderers (health badge, card actions) read user / plugins / stream / routing, never the
-  // snapshot — a context that only changes with those lets the memoised cards skip clock ticks.
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by the fields slots actually read
-  const slotCtx = useMemo(() => ctx, [ctx.user, ctx.plugins, ctx.stream, ctx.sseState, ctx.activeRoute, ctx.setActiveRoute, ctx.refreshSnapshot]);
+  // Slot renderers (health badge, card actions) read stable shell callbacks/auth, never the
+  // reactive snapshot — deriving from ShellRuntimeContext guarantees zero snapshot churn on cards.
+  const shellRuntime = useShellRuntime();
+  const slotCtx = useMemo<AppRuntimeContext>(
+    () =>
+      shellRuntime
+        ? toSlotContext(shellRuntime)
+        : toSlotContext({
+            plugins: ctx.plugins,
+            user: ctx.user,
+            sseState: ctx.sseState,
+            activeRoute: ctx.activeRoute,
+            setActiveRoute: ctx.setActiveRoute,
+            refreshSnapshot: ctx.refreshSnapshot,
+            stream: ctx.stream,
+          }),
+    [
+      shellRuntime,
+      ctx.user,
+      ctx.plugins,
+      ctx.stream,
+      ctx.sseState,
+      ctx.activeRoute,
+      ctx.setActiveRoute,
+      ctx.refreshSnapshot,
+    ]
+  );
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? (nodes.find((n) => n.id === selectedNodeId) ?? null) : null),

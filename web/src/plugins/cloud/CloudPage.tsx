@@ -25,6 +25,7 @@ import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { usePageVisible } from "../../lib/use-clock";
+import { usePolling } from "../../lib/use-polling";
 import { cn } from "../../lib/utils";
 import type {
   Capabilities,
@@ -127,6 +128,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const isAdmin = ctx.user?.role === "admin";
   const refreshSnapshot = ctx.refreshSnapshot;
   const visible = usePageVisible();
+  const manualPaused = Boolean(ctx.stream?.manualPaused);
   // Race guards: the 20 s poll, manual refresh and post-action refreshes overlap; only the newest
   // request may write state, and nothing (including a toast's 撤销) writes after unmount.
   const mountedRef = useRef(true);
@@ -220,13 +222,8 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   }, []);
 
-  // Poll only while the tab is visible; coming back refreshes at once instead of waiting a full period.
-  useEffect(() => {
-    if (!visible) return;
-    void load();
-    const t = window.setInterval(() => void load(), POLL_MS);
-    return () => window.clearInterval(t);
-  }, [load, visible]);
+  // Shared polling honoring page visibility and manualPaused (no overlapping requests).
+  usePolling(load, POLL_MS, { visible, manualPaused, immediate: true });
 
   const capsById = useMemo<CapsById>(
     () => Object.fromEntries(providers.map((p) => [String(p.id), p.capabilities])),
@@ -520,10 +517,10 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
       />
 
       {/* ── SCNet BW1000 HPC / Slurm + efile: own poll; nothing at all on a Hub without the routes ── */}
-      <ScnetHpcPanel user={ctx.user} visible={visible} />
+      <ScnetHpcPanel user={ctx.user} visible={visible} manualPaused={manualPaused} />
 
       {/* ── Google Colab: own poll, own sessions / jobs; nothing at all on a Hub without the module ── */}
-      <ColabPanel user={ctx.user} serverOffsetMs={ctx.serverOffsetMs} visible={visible} />
+      <ColabPanel user={ctx.user} serverOffsetMs={ctx.serverOffsetMs} visible={visible} manualPaused={manualPaused} />
 
       <ConfirmDialog
         open={releaseTarget !== null}

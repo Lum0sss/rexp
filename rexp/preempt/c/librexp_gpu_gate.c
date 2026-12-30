@@ -53,7 +53,7 @@
 #define REXP_STATE_FROZEN_BORROWER 2u
 
 #define REXP_MAX_SLOTS             2048
-#define REXP_UNSUP_SLOTS           16
+#define REXP_UNSUP_SLOTS           64
 #define REXP_TOTAL_SLOTS           (REXP_MAX_SLOTS + REXP_UNSUP_SLOTS)
 
 #define REXP_DEFAULT_TIMEOUT_MS    60000L
@@ -115,6 +115,9 @@ static atomic_int g_sticky_failopen = 0;
 static atomic_uint_fast32_t g_sticky_failopen_gen = 0;
 #if defined(__x86_64__)
 static atomic_int g_slots_exhausted_logged = 0;
+static atomic_int g_unsup_slots_exhausted_logged = 0;
+#else
+static atomic_int g_non_x86_warned = 0;
 #endif
 
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -302,6 +305,12 @@ static void rexp_gate_init_impl(void) {
 
     g_rexp_shm = shm;
     __atomic_store_n(&g_rexp_state, (const volatile uint8_t *)&shm->state, __ATOMIC_RELEASE);
+#if !defined(__x86_64__)
+    if (!atomic_exchange(&g_non_x86_warned, 1)) {
+        fprintf(stderr,
+                "[librexp_gpu_gate] WARNING: non-x86_64 architecture; dynamic trampoline interception disabled; only direct PLT hooks are active\n");
+    }
+#endif
 }
 
 static void rexp_gate_init_once(void) {
@@ -801,7 +810,12 @@ static void *rexp_wrap_unsup_ptr(const char *sym, void *real_ptr) {
     }
     if (g_rexp_unsup_count >= REXP_UNSUP_SLOTS) {
         pthread_mutex_unlock(&g_slot_mu);
-        return real_ptr;
+        if (!atomic_exchange(&g_unsup_slots_exhausted_logged, 1)) {
+            fprintf(stderr,
+                    "[librexp_gpu_gate] WARNING: unsupported-API trampoline table full (%d slots); falling back to standard gate trampoline for %s\n",
+                    REXP_UNSUP_SLOTS, sym ? sym : "?");
+        }
+        return rexp_wrap_ptr(sym, real_ptr);
     }
     int u = g_rexp_unsup_count;
     int slot = REXP_MAX_SLOTS + u;
@@ -1297,7 +1311,10 @@ __asm__(
     REXP_FOR_256(REXP_EMIT_STUB, 0x5)
     REXP_FOR_256(REXP_EMIT_STUB, 0x6)
     REXP_FOR_256(REXP_EMIT_STUB, 0x7)
-    REXP_FOR_16(REXP_EMIT_UNSUP_STUB, 0x)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB, 0x0)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB, 0x1)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB, 0x2)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB, 0x3)
     ".globl g_rexp_stubs_end\n"
     ".hidden g_rexp_stubs_end\n"
     "g_rexp_stubs_end:\n"
@@ -1320,7 +1337,10 @@ __asm__(
     ".globl g_rexp_unsup_stub_table\n"
     ".hidden g_rexp_unsup_stub_table\n"
     "g_rexp_unsup_stub_table:\n"
-    REXP_FOR_16(REXP_EMIT_UNSUP_STUB_PTR, 0x)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB_PTR, 0x0)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB_PTR, 0x1)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB_PTR, 0x2)
+    REXP_FOR_16(REXP_EMIT_UNSUP_STUB_PTR, 0x3)
     ".section .text\n"
 );
 

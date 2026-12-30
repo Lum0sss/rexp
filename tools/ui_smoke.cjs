@@ -1450,8 +1450,10 @@ async function brandHeader(page, tag) {
 /**
  * ui-design zero-idle-GPU red lines on the live DOM: no backdrop-filter, no fixed background
  * attachment, no infinite animation (CSS or WAAPI) — elements and their ::before / ::after.
+ * When `opts.idleDomBudgetMs` is set, also observes `[data-testid="node-card"]` across an idle
+ * SSE window with a MutationObserver to verify unchanged cards do not mutate the DOM on ticks.
  */
-async function zeroIdleGpu(page, tag) {
+async function zeroIdleGpu(page, tag, opts = {}) {
   const r = await page.evaluate(() => {
     const blur = [];
     const fixed = [];
@@ -1481,7 +1483,107 @@ async function zeroIdleGpu(page, tag) {
   check(r.blur.length === 0, `${tag}: no backdrop-filter (${list(r.blur)})`);
   check(r.fixed.length === 0, `${tag}: no background-attachment: fixed (${list(r.fixed)})`);
   check(r.loops.length === 0, `${tag}: no infinite animation (${list(r.loops)})`);
+  if (opts && typeof opts.idleDomBudgetMs === "number" && opts.idleDomBudgetMs > 0) {
+    const budget = await page.evaluate(
+      (ms) =>
+        new Promise((resolve) => {
+          const cards = [...document.querySelectorAll('[data-testid="node-card"]')];
+          const byNode = Object.fromEntries(cards.map((el) => [el.dataset.nodeId || "?", 0]));
+          let total = 0;
+          const observers = cards.map((el) => {
+            const id = el.dataset.nodeId || "?";
+            const obs = new MutationObserver((records) => {
+              const count = records.length;
+              byNode[id] = (byNode[id] || 0) + count;
+              total += count;
+            });
+            obs.observe(el, { childList: true, subtree: true, attributes: true, characterData: true });
+            return obs;
+          });
+          window.setTimeout(() => {
+            for (const obs of observers) obs.disconnect();
+            resolve({ cardCount: cards.length, total, byNode });
+          }, ms);
+        }),
+      opts.idleDomBudgetMs
+    );
+    const unchangedCount = Object.prototype.hasOwnProperty.call(budget.byNode, "node-win-b")
+      ? budget.byNode["node-win-b"]
+      : budget.total;
+    check(
+      budget.cardCount >= 1 && unchangedCount === 0 && budget.total === 0,
+      `${tag}: idle SSE DOM mutation budget (${budget.cardCount} cards, total=${budget.total}, byNode=${JSON.stringify(budget.byNode)})`
+    );
+  }
   await noMiddleDot(page, tag);
+}
+
+/**
+ * Fault-injection smoke: verify 401 Unauthorized and 503 Service Unavailable API responses render
+ * the shell error banner gracefully with zero uncaught pageerror and no blank screen.
+ */
+async function checkFaultInjection(browser) {
+  const scenarios = [
+    {
+      name: "fault-401",
+      status: 401,
+      body: { error: "Authentication required", code: "UNAUTHORIZED" },
+      interceptMe: true,
+      needle: "Authentication required",
+    },
+    {
+      name: "fault-503",
+      status: 503,
+      body: { error: "Hub telemetry temporarily unavailable", code: "SERVICE_UNAVAILABLE" },
+      interceptMe: false,
+      needle: "Hub telemetry temporarily unavailable",
+    },
+  ];
+  for (const sc of scenarios) {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark", locale: "zh-CN" });
+    const p = await ctx.newPage();
+    const pageErrors = [];
+    p.on("pageerror", (e) => pageErrors.push(e.message));
+    try {
+      await p.route(`${BASE}/api/**`, async (route) => {
+        const pathname = new URL(route.request().url()).pathname;
+        if (pathname === "/api/me") {
+          if (sc.interceptMe) {
+            await route.fulfill({ status: sc.status, contentType: "application/json", body: JSON.stringify(sc.body) });
+          } else {
+            await route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify({ user: { id: "smoke", name: "Smoke", role: "viewer" }, authStrategy: "none" }),
+            });
+          }
+          return;
+        }
+        if (
+          pathname === "/api/plugins/monitor/snapshot" ||
+          pathname === "/api/plugins" ||
+          pathname === "/api/plugins/monitor/stream"
+        ) {
+          await route.fulfill({ status: sc.status, contentType: "application/json", body: JSON.stringify(sc.body) });
+          return;
+        }
+        await route.continue();
+      });
+      await p.goto(BASE, { waitUntil: "load" });
+      const banner = p.locator('[data-testid="shell-error-banner"]');
+      const bannerSeen = await banner.waitFor({ timeout: 10_000 }).then(() => true, () => false);
+      const bannerText = bannerSeen ? (await banner.innerText()).replace(/\s+/g, " ").trim() : "";
+      check(pageErrors.length === 0, `${sc.name}: zero uncaught pageerror (${pageErrors.join(" | ") || "none"})`);
+      await brandHeader(p, sc.name);
+      check(
+        bannerSeen && bannerText.includes("接口访问受限或服务不可达") && bannerText.includes(sc.needle),
+        `${sc.name}: graceful error banner rendered without blank screen (${bannerText || "missing"})`
+      );
+      await zeroIdleGpu(p, sc.name);
+    } finally {
+      await ctx.close();
+    }
+  }
 }
 
 /** ui-design absolute rule: the U+00B7 middle dot never appears in UI copy (built here, never typed). */
@@ -2211,6 +2313,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await page.waitForTimeout(3_500);
   const syncB = (await syncLabel.count()) ? await syncLabel.innerText() : "";
   check(Boolean(syncA) && syncA !== syncB, `SSE snapshots keep arriving (sync ${syncA || "?"} → ${syncB || "?"})`);
+  await zeroIdleGpu(page, "desktop monitor idle SSE", { idleDomBudgetMs: 2600 });
 
   // Fix #1: the power readout never wraps; no footer overflows its card.
   const power = await page.locator('[data-testid="card-power"]').evaluateAll((els) =>
@@ -3099,6 +3202,9 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await toTop(m);
   await shot(m, "mobile-system-390.png", true);
   await mob.close();
+
+  // Fault-injection smoke (401 / 503 API error banner graceful handling without blank screen).
+  await checkFaultInjection(browser);
 
   await browser.close();
 

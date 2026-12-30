@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlencode, urlsplit
 
+from rexp.hub.kernel.contracts import num_or_null
 from rexp.hub.plugins.providers._http import (
     DEFAULT_IDEMPOTENT_RETRIES,
     DEFAULT_RETRY_BACKOFF_S,
@@ -28,6 +29,29 @@ from rexp.hub.plugins.providers._http import (
 SCNET_API = "https://api.scnet.cn"
 SCNET_WWW = "https://www.scnet.cn"
 _MAX_PAGES = 50
+_STATUS_ALIASES = {
+    "init": "initializing",
+    "initializing": "initializing",
+    "image_pulling": "pulling",
+    "imagepulling": "pulling",
+    "pulling_image": "pulling",
+    "pulling": "pulling",
+    "wait": "waiting",
+    "waiting": "waiting",
+    "queued": "waiting",
+}
+
+
+def _int_or_default(value: Any, default: int = 0) -> int:
+    num = num_or_null(value)
+    return int(num) if num is not None else default
+
+
+def _normalize_status(raw: Any) -> str:
+    low = str(raw or "").strip().lower()
+    if not low:
+        return "unknown"
+    return _STATUS_ALIASES.get(low, low)
 BW1000_MIN_PPN = 15
 _BW1000_TOKENS = ("bw1000", "bw-1", "bw1", "kshd", "dcu", "gfx936")
 _PROTECTED_GAP_KEYS = frozenset(
@@ -241,6 +265,7 @@ class SCNetProvider:
         "nonGpu": False,
         "hpc": True,
         "efile": True,
+        "slurmAttachable": True,
     }
 
     def __init__(
@@ -271,6 +296,16 @@ class SCNetProvider:
         self._cfg: dict[str, Any] = {}
         self._tokens_cache: list[dict[str, Any]] = []
         self._centers_cache: dict[str, dict[str, Any]] = {}
+        self._region_pool: ThreadPoolExecutor | None = None
+
+    def _get_region_pool(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._region_pool is None:
+                self._region_pool = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="rexp-scnet-region",
+                )
+            return self._region_pool
 
     def _creds(self) -> tuple[str, str, str]:
         with self._lock:
@@ -561,9 +596,11 @@ class SCNetProvider:
                         or {}
                     )
                     records = data.get("records") or []
-                    total = int(data.get("total") or len(records))
+                    total = max(0, _int_or_default(data.get("total"), len(records)))
                     before = len(seen)
                     for row in records:
+                        if not isinstance(row, Mapping):
+                            continue
                         nid = str(row.get("id") or "").strip()
                         if not nid or nid in seen:
                             continue
@@ -575,9 +612,9 @@ class SCNetProvider:
                                 "clusterId": cid,
                                 "name": str(row.get("notebookName") or nid),
                                 "region": str(r.get("clusterName") or cid),
-                                "status": str(row.get("notebookStatus") or "unknown"),
+                                "status": _normalize_status(row.get("notebookStatus")),
                                 "gpuName": str(row.get("acceleratorMode") or row.get("acceleratorType") or "DCU"),
-                                "gpuCount": int(row.get("acceleratorNumber") or 0),
+                                "gpuCount": max(0, _int_or_default(row.get("acceleratorNumber"), 0)),
                                 "resourceGroupCode": str(row.get("resourceGroupCode") or ""),
                                 "currency": "CNY",
                             }
@@ -597,32 +634,23 @@ class SCNetProvider:
                 if r_err:
                     region_errors[cid] = r_err
         else:
-            pool = ThreadPoolExecutor(
-                max_workers=min(4, len(regions)),
-                thread_name_prefix="rexp-scnet-region",
-            )
-            try:
-                fut_to_cid = {pool.submit(_probe_region, r): str(r["clusterId"]) for r in regions}
-                rem_wait = max(0.0, deadline - time.monotonic())
-                done_set, not_done = futures_wait(list(fut_to_cid.keys()), timeout=rem_wait)
-                for fut in done_set:
-                    cid = fut_to_cid[fut]
-                    try:
-                        r_insts, r_err = fut.result()
-                        instances.extend(r_insts)
-                        if r_err:
-                            region_errors[cid] = r_err
-                    except Exception as exc:
-                        region_errors[cid] = str(exc)
-                for fut in not_done:
-                    cid = fut_to_cid[fut]
-                    fut.cancel()
-                    region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
-            finally:
+            pool = self._get_region_pool()
+            fut_to_cid = {pool.submit(_probe_region, r): str(r["clusterId"]) for r in regions}
+            rem_wait = max(0.0, deadline - time.monotonic())
+            done_set, not_done = futures_wait(list(fut_to_cid.keys()), timeout=rem_wait)
+            for fut in done_set:
+                cid = fut_to_cid[fut]
                 try:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                except TypeError:
-                    pool.shutdown(wait=False)
+                    r_insts, r_err = fut.result()
+                    instances.extend(r_insts)
+                    if r_err:
+                        region_errors[cid] = r_err
+                except Exception as exc:
+                    region_errors[cid] = str(exc)
+            for fut in not_done:
+                cid = fut_to_cid[fut]
+                fut.cancel()
+                region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
 
         result: dict[str, Any] = {"configured": True, "provider": self.id, "instances": instances}
         if region_errors:
@@ -635,6 +663,7 @@ class SCNetProvider:
         targets = [str(cluster_id)] if cluster_id else [
             str(t["clusterId"]) for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")
         ]
+        region_errors: dict[str, str] = {}
         for cid in targets:
             try:
                 base = self._ai_base(cid)
@@ -648,8 +677,12 @@ class SCNetProvider:
                         "clusterId": cid,
                         "ssh": _normalize_scnet_ssh(detail),
                     }
-            except Exception:
+            except Exception as exc:
+                region_errors[cid] = str(exc)
                 continue
+        if targets and len(region_errors) == len(targets):
+            summary = "; ".join(f"{cid}: {msg}" for cid, msg in region_errors.items())
+            raise RuntimeError(f"SCNet get_ssh_info failed across all regions for {notebook_id}: {summary}")
         raise KeyError(f"SCNet notebook not found: {notebook_id}")
 
     def power_action(
@@ -869,7 +902,7 @@ class SCNetProvider:
                 if isinstance(val, list):
                     raw_jobs = [x for x in val if isinstance(x, Mapping)]
                     break
-            total = int(data.get("total") or len(raw_jobs))
+            total = max(0, _int_or_default(data.get("total"), len(raw_jobs)))
 
         jobs = [
             {
@@ -1223,4 +1256,11 @@ class SCNetProvider:
             self._centers_cache = {}
 
     def stop(self) -> None:
-        pass
+        with self._lock:
+            pool = self._region_pool
+            self._region_pool = None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)

@@ -213,8 +213,13 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         self.assertIn("--container-name=train-env", cmd)
         self.assertIn("--container-save=/mnt/zone-shared/images/snap.sqsh", cmd)
         self.assertIn("--no-container-mount-home", cmd)
-        # Must isolate host LD_PRELOAD and NEVER re-specify --gres on srun
-        self.assertIn("-- env -u LD_PRELOAD bash -lc 'python train.py --lr 1e-4'", cmd)
+        # Must isolate host LD_PRELOAD + CUDA_VISIBLE_DEVICES and support non-bash images; NEVER re-specify --gres on srun
+        self.assertIn(
+            "-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c "
+            '\'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi\' '
+            "_ 'python train.py --lr 1e-4'",
+            cmd,
+        )
         self.assertNotIn("--gres", cmd)
 
         spec = SubmitJobSpec(
@@ -230,12 +235,12 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         self.assertIn("--gres=gpu:rtx4090:2", argv)
         wrap_arg = next(a for a in argv if a.startswith("--wrap="))
         self.assertIn(
-            'env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-void}}" '
+            'env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}" '
             'NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}" '
             "srun --ntasks=1 --container-image=nvcr.io/nvidia/pytorch:25.01-py3",
             wrap_arg,
         )
-        self.assertIn("env -u LD_PRELOAD bash -lc", wrap_arg)
+        self.assertIn("env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c", wrap_arg)
         # Ensure srun wrap does not contain --gres
         self.assertNotIn("--gres", wrap_arg)
 
@@ -454,7 +459,7 @@ class TestContainerHubApiAndCli(unittest.TestCase):
             self.assertIn("--container-writable", wrap_arg)
             self.assertIn("--container-remap-root", wrap_arg)
             self.assertIn("--no-container-mount-home", wrap_arg)
-            self.assertIn("env -u LD_PRELOAD bash -lc", wrap_arg)
+            self.assertIn("env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c", wrap_arg)
 
             # Verify persisted container metadata appears on GET /api/plugins/jobs/list
             _, jobs_after = router.dispatch("GET", "/api/plugins/jobs/list", user=viewer)

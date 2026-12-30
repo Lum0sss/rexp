@@ -534,6 +534,13 @@ export interface ImportContainerResponse {
   nextAction: string;
 }
 
+/** `DELETE /api/plugins/jobs/containers/images` (admin): delete a cached `.sqsh` inside configured imageDirs. */
+export interface DeleteContainerImageResponse {
+  ok: true;
+  path: string;
+  deleted: boolean;
+}
+
 /** Container options a job was submitted with (`container` on list / history; null = host job). */
 export interface JobContainerSpec {
   image: string;

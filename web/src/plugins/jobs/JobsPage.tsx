@@ -5,7 +5,7 @@ import { StatusDot } from "../../components/ui/StatusDot";
 import { ZoneStoragePanel } from "../../components/ZoneStorage";
 import { api, errorText } from "../../lib/api";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
-import { usePageVisible } from "../../lib/use-clock";
+import { usePolling } from "../../lib/use-polling";
 import { cn } from "../../lib/utils";
 import { useZoneLabels } from "../../lib/zone-labels";
 import type { JobCapabilities, PreemptionClusterStatus, SchedulerStatus, SlurmJob } from "../../types";
@@ -45,8 +45,9 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const [pick, setPick] = useState<PickerState>(EMPTY_PICK);
   /** Event-driven GPU borrowing; null = unknown or not offered by this Hub (feature hidden). */
   const [preemption, setPreemption] = useState<PreemptionClusterStatus | null>(null);
-  const visible = usePageVisible();
+  const manualPaused = Boolean(ctx.stream?.manualPaused);
   const availableRef = useRef(false);
+  const queueTickRef = useRef(0);
   /** Hub-independent client clock: earliest time the preemption status may be requested again. */
   const preemptRetryAtRef = useRef(0);
   // Race guards: polling, manual refresh and post-write refreshes overlap. Every request takes a
@@ -157,26 +158,22 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
 
   const ready = Boolean(status?.available);
 
-  // Poll only while the tab is visible; coming back refreshes at once.
   useEffect(() => {
-    if (!visible) return;
-    void reload();
-    let tick = 0;
-    const t = window.setInterval(() => {
-      tick += 1;
-      if (tick % CAPS_EVERY === 0) void reload();
-      else void loadJobs();
-    }, POLL_MS);
-    return () => window.clearInterval(t);
-  }, [reload, loadJobs, visible]);
+    if (!manualPaused) queueTickRef.current = 0;
+  }, [manualPaused]);
 
-  // Borrow status: its own interval, only while the scheduler is up and the tab is visible.
-  useEffect(() => {
-    if (!visible || !ready) return;
-    void loadPreemption();
-    const t = window.setInterval(() => void loadPreemption(), PREEMPT_POLL_MS);
-    return () => window.clearInterval(t);
-  }, [loadPreemption, visible, ready]);
+  const pollQueue = useCallback(async () => {
+    const tick = queueTickRef.current;
+    queueTickRef.current = tick + 1;
+    if (tick % CAPS_EVERY === 0) await reload();
+    else await loadJobs();
+  }, [reload, loadJobs]);
+
+  // Shared polling honoring page visibility and manualPaused (no overlapping requests).
+  usePolling(pollQueue, POLL_MS, { manualPaused, immediate: true });
+
+  // Borrow status: its own interval, only while the scheduler is up and not manually paused.
+  usePolling(() => loadPreemption(), PREEMPT_POLL_MS, { active: ready, manualPaused, immediate: true });
 
   const nodes = useMemo(() => ctx.snapshot?.nodes ?? [], [ctx.snapshot]);
   const result = useMemo(() => evaluate(caps, nodes, pick), [caps, nodes, pick]);
@@ -187,6 +184,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
   const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
   // Writes (submit / interactive / cancel) need any non-viewer role — the hub's `_require_writer`.
   const canWrite = Boolean(ctx.user && ctx.user.role !== "viewer");
+  const isAdmin = ctx.user?.role === "admin";
   const refreshSnapshot = ctx.refreshSnapshot;
 
   const refreshNow = useCallback(() => {
@@ -304,8 +302,10 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               pick={pick}
               result={result}
               canWrite={canWrite}
+              isAdmin={isAdmin}
               schedulerReady={ready}
               active={active}
+              history={history}
               preemption={preemption}
               containerSupport={containerSupport}
               onSubmitted={afterChange}

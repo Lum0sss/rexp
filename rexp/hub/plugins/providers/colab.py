@@ -18,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -477,6 +478,7 @@ class ColabProvider:
         "power": True,
         "release": True,
         "nonGpu": True,
+        "slurmAttachable": True,
     }
 
     def __init__(
@@ -590,9 +592,27 @@ class ColabProvider:
     def is_cli_available(self) -> bool:
         return self.resolve_binary() is not None
 
-    def _account_has_token(self, acct_info: Mapping[str, Any]) -> bool:
-        if os.environ.get("COLAB_OAUTH_TOKEN", "").strip() or os.environ.get("GOOGLE_COLAB_TOKEN", "").strip():
-            return True
+    def _account_allows_env_token_fallback(
+        self,
+        acct_info: Mapping[str, Any],
+        *,
+        default_account: str | None = None,
+    ) -> bool:
+        """Allow global `COLAB_OAUTH_TOKEN`/`GOOGLE_COLAB_TOKEN` ONLY for the default account without per-account config."""
+        if acct_info.get("configDir") or acct_info.get("oauthConfig"):
+            return False
+        eff_default = default_account if default_account is not None else self._effective_settings()["defaultAccount"]
+        return str(acct_info.get("name") or "") == str(eff_default)
+
+    def _account_has_token(
+        self,
+        acct_info: Mapping[str, Any],
+        *,
+        default_account: str | None = None,
+    ) -> bool:
+        if self._account_allows_env_token_fallback(acct_info, default_account=default_account):
+            if os.environ.get("COLAB_OAUTH_TOKEN", "").strip() or os.environ.get("GOOGLE_COLAB_TOKEN", "").strip():
+                return True
         oauth_cfg = acct_info.get("oauthConfig")
         if oauth_cfg:
             p = Path(str(oauth_cfg))
@@ -700,13 +720,20 @@ class ColabProvider:
         }
 
     def build_env(self, *, account: str | None = None, ensure_config_dir: bool = True) -> dict[str, str]:
+        settings = self._effective_settings()
         acct = self.resolve_account(account)
+        allow_env_tok = self._account_allows_env_token_fallback(
+            acct, default_account=settings["defaultAccount"]
+        )
         env = {
             k: v
             for k, v in os.environ.items()
             if k.upper() not in _SECRET_ENV_EXACT
             and not k.upper().startswith(_SECRET_ENV_PREFIXES)
-            and (not _is_secret_key_name(k) or k.upper() in ("COLAB_OAUTH_TOKEN", "GOOGLE_COLAB_TOKEN"))
+            and (
+                not _is_secret_key_name(k)
+                or (allow_env_tok and k.upper() in ("COLAB_OAUTH_TOKEN", "GOOGLE_COLAB_TOKEN"))
+            )
         }
         env["COLAB_ACCOUNT"] = acct["name"]
         cfg_dir = acct.get("configDir")
@@ -798,17 +825,129 @@ class ColabProvider:
             "account": acct["name"],
         }
 
-    def ssh_proxy_command(self, session_name: str, *, account: str | None = None) -> str:
-        clean_session = validate_colab_ident(session_name, "session")
-        acct = self.resolve_account(account)
+    def parse_instance_id(self, instance_id: str, *, account: str | None = None) -> tuple[str, str]:
+        """Parse `<account>:<session>` or `<session>` into validated `(account_name, session_name)`."""
+        raw = str(instance_id or "").strip()
+        if not raw:
+            raise ValueError("Colab instance/session identifier is required")
+        if ":" in raw and account is None:
+            raw_acct, raw_sess = raw.split(":", 1)
+            acct_info = self.resolve_account(raw_acct)
+            return acct_info["name"], validate_colab_ident(raw_sess, "session")
+        if ":" in raw and account is not None:
+            raw_acct, raw_sess = raw.split(":", 1)
+            acct_info = self.resolve_account(account)
+            if raw_acct and raw_acct != acct_info["name"]:
+                raise ValueError(
+                    f"Colab instance ID account {raw_acct!r} conflicts with explicit account {acct_info['name']!r}"
+                )
+            return acct_info["name"], validate_colab_ident(raw_sess, "session")
+        acct_info = self.resolve_account(account)
+        return acct_info["name"], validate_colab_ident(raw, "session")
+
+    def build_ssh_proxy_spec(
+        self,
+        session_name: str,
+        *,
+        account: str | None = None,
+    ) -> dict[str, Any]:
+        """Return structured ProxyCommand transport spec (real env for 0600/0700 wrapper, never CLI argv)."""
+        acct_name, clean_session = self.parse_instance_id(session_name, account=account)
+        settings = self._effective_settings()
+        acct = self.resolve_account(acct_name)
+        binary = self.resolve_binary() or "colab"
+
+        wrapper_env: dict[str, str] = {"COLAB_ACCOUNT": acct["name"]}
+        if acct.get("proxyUrl"):
+            safe_proxy = validate_proxy_url(str(acct["proxyUrl"]))
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                wrapper_env[key] = safe_proxy
+        if acct.get("configDir"):
+            cfg_str = str(acct["configDir"])
+            wrapper_env["XDG_CONFIG_HOME"] = cfg_str
+            wrapper_env["COLAB_CONFIG_DIR"] = cfg_str
+        if acct.get("oauthConfig"):
+            wrapper_env["COLAB_OAUTH_CONFIG"] = str(acct["oauthConfig"])
+        if self._account_allows_env_token_fallback(acct, default_account=settings["defaultAccount"]):
+            for env_key in ("COLAB_OAUTH_TOKEN", "GOOGLE_COLAB_TOKEN"):
+                val = os.environ.get(env_key, "").strip()
+                if val:
+                    wrapper_env[env_key] = val
+
+        proxy_argv = tuple(self._cli_argv(binary, ["ssh", "--proxy-mode", "-s", clean_session]))
+        return {
+            "hostname": "colab-session",
+            "port": 22,
+            "user": "root",
+            "account": acct["name"],
+            "sessionName": clean_session,
+            "proxyArgv": proxy_argv,
+            "env": wrapper_env,
+        }
+
+    def write_ssh_proxy_wrapper(
+        self,
+        session_name: str,
+        dest_path: str | Path,
+        *,
+        account: str | None = None,
+    ) -> Path:
+        """Atomically write an owner-only executable wrapper script keeping proxy creds & XDG_CONFIG_HOME off `ps` argv."""
+        spec = self.build_ssh_proxy_spec(session_name, account=account)
+        target = Path(dest_path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
+        lines = ["#!/bin/sh", "# Managed by REXP ColabProvider (proxy wrapper)", "set -eu"]
+        for k in sorted(spec["env"]):
+            v = str(spec["env"][k])
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                raise ValueError(f"Invalid wrapper environment variable name: {k!r}")
+            lines.append(f"export {k}={shlex.quote(v)}")
+        exec_cmd = " ".join(shlex.quote(str(tok)) for tok in spec["proxyArgv"])
+        lines.append(f"exec {exec_cmd}")
+        payload = ("\n".join(lines) + "\n").encode("utf-8")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if os.name != "nt":
+                os.chmod(tmp_name, 0o700)
+            os.replace(tmp_name, str(target))
+            tmp_name = ""
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return target
+
+    def ssh_proxy_command(
+        self,
+        session_name: str,
+        *,
+        account: str | None = None,
+        for_display: bool = True,
+    ) -> str:
+        """Return OpenSSH `ProxyCommand` string. Always redacts proxy credentials when `for_display=True` (default)."""
+        acct_name, clean_session = self.parse_instance_id(session_name, account=account)
+        acct = self.resolve_account(acct_name)
         binary = self.resolve_binary() or "colab"
 
         env_assignments: list[str] = []
         if acct.get("proxyUrl"):
-            safe_proxy = redact_proxy_url(validate_proxy_url(str(acct["proxyUrl"]))) or ""
-            if safe_proxy:
+            validated_proxy = validate_proxy_url(str(acct["proxyUrl"]))
+            eff_proxy = (redact_proxy_url(validated_proxy) or "") if for_display else validated_proxy
+            if eff_proxy:
                 for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-                    env_assignments.append(f"{key}={shlex.quote(safe_proxy)}")
+                    env_assignments.append(f"{key}={shlex.quote(eff_proxy)}")
         if acct.get("configDir"):
             cfg_q = shlex.quote(str(acct["configDir"]))
             env_assignments.append(f"XDG_CONFIG_HOME={cfg_q}")
@@ -819,6 +958,33 @@ class ColabProvider:
         if env_assignments:
             return f"env {' '.join(env_assignments)} {cmd_str}"
         return cmd_str
+
+    def get_ssh_info(self, instance_id: str) -> dict[str, Any]:
+        """Return cloud-compatible SSH info (redacted ProxyCommand hint) for a Colab session."""
+        if not self.is_configured():
+            return {
+                "configured": False,
+                "cliAvailable": self.is_cli_available(),
+                "provider": self.id,
+                "message": "Colab CLI or OAuth token not configured",
+            }
+        acct_name, clean_session = self.parse_instance_id(instance_id)
+        display_proxy = self.ssh_proxy_command(clean_session, account=acct_name, for_display=True)
+        return {
+            "configured": True,
+            "provider": self.id,
+            "instanceId": f"{acct_name}:{clean_session}",
+            "account": acct_name,
+            "sessionName": clean_session,
+            "ssh": {
+                "host": "colab-session",
+                "port": 22,
+                "user": "root",
+                "transport": "proxy_command",
+                "proxyCommand": display_proxy,
+                "commandHint": f"ssh -o ProxyCommand={shlex.quote(display_proxy)} root@colab-session",
+            },
+        }
 
     def list_sessions(self, *, account: str | None = None) -> dict[str, Any]:
         cli_ok = self.is_cli_available()
@@ -874,8 +1040,9 @@ class ColabProvider:
             out["accountErrors"] = account_errors
         return out
 
-    def list_instances(self) -> dict[str, Any]:
+    def list_instances(self, *, total_budget_s: float | None = None) -> dict[str, Any]:
         """ProviderPlugin cloud-compatible alias returning normalized sessions as instances."""
+        _ = total_budget_s
         res = self.list_sessions()
         instances = [
             {
@@ -884,11 +1051,18 @@ class ColabProvider:
                 "name": s["name"],
                 "account": s["account"],
                 "region": "google-colab",
-                "status": s.get("status") or "running",
+                "status": str(s.get("status") or "running").strip().lower() or "running",
                 "gpuName": s.get("gpu") or s.get("tpu") or "CPU",
                 "gpuCount": 1 if (s.get("gpu") or s.get("tpu")) else 0,
                 "highMem": bool(s.get("highMem")),
                 "sshProxyCommand": s.get("sshProxyCommand"),
+                "ssh": {
+                    "host": "colab-session",
+                    "port": 22,
+                    "user": "root",
+                    "transport": "proxy_command",
+                    "proxyCommand": s.get("sshProxyCommand"),
+                },
             }
             for s in (res.get("sessions") or [])
         ]

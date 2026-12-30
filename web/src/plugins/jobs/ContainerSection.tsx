@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Box,
@@ -10,25 +10,29 @@ import {
   CircleDashed,
   CircleSlash,
   Download,
+  FileText,
   HardDrive,
+  Hourglass,
   Info,
   Layers,
   PenLine,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   TriangleAlert,
   UserRound,
   Wrench,
   X,
 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
+import { ConfirmDialog } from "../../components/ui/Dialog";
 import { Pill, type PillTone } from "../../components/ui/Pill";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
 import { formatBytesGiB } from "../../lib/format";
 import { collapse } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { ImportContainerResponse, JobsContainersResponse } from "../../types";
+import type { ContainerImageItem, ImportContainerResponse, JobsContainersResponse, SlurmJob } from "../../types";
 import {
   advancedSummary,
   deriveSqshFilename,
@@ -43,6 +47,7 @@ import {
   type ContainerSupport,
   type SupportTone,
 } from "./container-model";
+import { JobLogsDialog } from "./JobLogsDialog";
 import { CommandArea, Field, TextInput, ToggleRow } from "./launch-fields";
 
 /** Cached images shown before 显示全部 (a big image directory must not push 提交 off the panel). */
@@ -69,6 +74,12 @@ interface ContainerSectionProps {
   compat: ContainerCompat | null;
   errors: ContainerErrors;
   canWrite: boolean;
+  /** Admin-only destructive actions such as deleting cached `.sqsh` files. */
+  isAdmin?: boolean;
+  /** Live active queue jobs for tracking submitted import job state. */
+  activeJobs?: SlurmJob[];
+  /** Recent history jobs for detecting completed / failed import jobs. */
+  historyJobs?: SlurmJob[];
   /** Picker partition: an import job lands on that partition's nodes (and their shared disk). */
   partition: string | null;
   /** Mode-specific line, e.g. an experiment needs rexp inside the image. */
@@ -94,6 +105,9 @@ export function ContainerSection({
   compat,
   errors,
   canWrite,
+  isAdmin = false,
+  activeJobs = [],
+  historyJobs = [],
   partition,
   note,
   onImported,
@@ -106,6 +120,8 @@ export function ContainerSection({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showAllLocal, setShowAllLocal] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ContainerImageItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
   /** A catalog answer arrived (a failed read leaves it false, so the next open reads again). */
@@ -147,6 +163,33 @@ export function ContainerSection({
 
   const reprobe = async () => {
     if (await load(true)) onRefreshed?.();
+  };
+
+  const handleImportCompleted = useCallback(() => {
+    void load(true);
+  }, [load]);
+
+  const confirmDeleteImage = async () => {
+    const target = deleteTarget;
+    if (!target || deleting) return;
+    setDeleting(true);
+    try {
+      await api.deleteContainerImage(target.path);
+      if (!mountedRef.current) return;
+      setCatalog((prev) =>
+        prev ? { ...prev, localImages: prev.localImages.filter((item) => item.path !== target.path) } : prev
+      );
+      if (draft.image.trim() === target.path) {
+        onChange({ ...draft, image: "" });
+      }
+      setDeleteTarget(null);
+      toast.push({ tone: "ok", text: `已删除镜像 ${target.name}`, detail: target.path });
+      void load(true);
+    } catch (err) {
+      toast.push({ tone: "crit", text: `删除镜像 ${target.name} 失败`, detail: errorText(err) });
+    } finally {
+      if (mountedRef.current) setDeleting(false);
+    }
   };
 
   const set = (patch: Partial<ContainerDraft>) => onChange({ ...draft, ...patch });
@@ -321,24 +364,38 @@ export function ContainerSection({
                 ) : (
                   <div className="flex min-w-0 flex-wrap gap-1.5">
                     {shownLocals.map((img) => (
-                      <PickChip
-                        key={img.path}
-                        active={image === img.path}
-                        onClick={() => set({ image: img.path })}
-                        icon={HardDrive}
-                        testId="container-local-image"
-                        dataPath={img.path}
-                        title={[img.path, img.sizeBytes > 0 ? `${formatBytesGiB(img.sizeBytes)} GiB` : "", img.nodes?.length ? `节点 ${img.nodes.join(", ")}` : ""]
-                          .filter(Boolean)
-                          .join("\n")}
-                      >
-                        <span className="min-w-0 truncate font-mono">{img.name}</span>
-                        {img.sizeBytes > 0 && (
-                          <span data-testid="container-local-size" className={cn("shrink-0 tabular-nums", image === img.path ? "text-accent/75" : "text-ink-4")}>
-                            {formatBytesGiB(img.sizeBytes)} GiB
-                          </span>
+                      <span key={img.path} className="inline-flex max-w-full items-center gap-0.5">
+                        <PickChip
+                          active={image === img.path}
+                          onClick={() => set({ image: img.path })}
+                          icon={HardDrive}
+                          testId="container-local-image"
+                          dataPath={img.path}
+                          title={[img.path, img.sizeBytes > 0 ? `${formatBytesGiB(img.sizeBytes)} GiB` : "", img.nodes?.length ? `节点 ${img.nodes.join(", ")}` : ""]
+                            .filter(Boolean)
+                            .join("\n")}
+                        >
+                          <span className="min-w-0 truncate font-mono">{img.name}</span>
+                          {img.sizeBytes > 0 && (
+                            <span data-testid="container-local-size" className={cn("shrink-0 tabular-nums", image === img.path ? "text-accent/75" : "text-ink-4")}>
+                              {formatBytesGiB(img.sizeBytes)} GiB
+                            </span>
+                          )}
+                        </PickChip>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(img)}
+                            aria-label={`删除镜像 ${img.name}`}
+                            title={`删除缓存镜像 ${img.path}（仅管理员）`}
+                            data-testid="container-local-delete"
+                            data-path={img.path}
+                            className="grid size-7 shrink-0 place-items-center rounded-md text-ink-4 transition-colors hover:bg-crit/10 hover:text-crit"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </button>
                         )}
-                      </PickChip>
+                      </span>
                     ))}
                     {locals.length > LOCAL_PREVIEW && (
                       <button
@@ -379,8 +436,11 @@ export function ContainerSection({
                 targetDir={catalog?.imageDirs[0] ?? null}
                 partition={partition}
                 canWrite={canWrite}
+                activeJobs={activeJobs}
+                historyJobs={historyJobs}
                 onUse={(path) => set({ image: path })}
                 onImported={onImported}
+                onImportCompleted={handleImportCompleted}
               />
 
               <Fold
@@ -469,8 +529,50 @@ export function ContainerSection({
           </motion.div>
         )}
       </AnimatePresence>
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={deleteTarget ? `删除缓存镜像 ${deleteTarget.name}？` : ""}
+        consequence={
+          deleteTarget ? (
+            <>
+              将永久删除共享盘上的 <code className="break-all font-mono text-[11.5px] text-ink">{deleteTarget.path}</code>
+              ，后续引用该路径的作业将无法启动。
+            </>
+          ) : null
+        }
+        confirmLabel="删除镜像"
+        busy={deleting}
+        onConfirm={() => void confirmDeleteImage()}
+        onClose={() => setDeleteTarget(null)}
+      />
     </section>
   );
+}
+
+function importStateMeta(state: string): {
+  label: string;
+  tone: PillTone;
+  icon: React.ComponentType<{ className?: string }>;
+  boxClass: string;
+} {
+  const s = String(state || "").toLowerCase();
+  if (s === "completed") {
+    return { label: "已完成", tone: "ok", icon: CircleCheck, boxClass: "bg-ok/[0.05] ring-ok/25" };
+  }
+  if (s === "running" || s === "preparing" || s === "verifying") {
+    return { label: "导入中", tone: "accent", icon: Download, boxClass: "bg-accent/[0.05] ring-accent/25" };
+  }
+  if (s === "failed") {
+    return { label: "导入失败", tone: "crit", icon: CircleAlert, boxClass: "bg-crit/[0.05] ring-crit/25" };
+  }
+  if (s === "cancelled" || s === "cancelling") {
+    return { label: "已取消", tone: "standby", icon: CircleSlash, boxClass: "bg-surface-2 ring-line-strong" };
+  }
+  if (s === "orphaned") {
+    return { label: "已失联", tone: "warn", icon: TriangleAlert, boxClass: "bg-warn/[0.05] ring-warn/25" };
+  }
+  return { label: "排队中", tone: "ok", icon: Hourglass, boxClass: "bg-ok/[0.05] ring-ok/25" };
 }
 
 /** Inline import: OCI image (+ optional `.sqsh` name) → a CPU Slurm job running `enroot import`. */
@@ -479,26 +581,67 @@ function ImportImage({
   targetDir,
   partition,
   canWrite,
+  activeJobs,
+  historyJobs,
   onUse,
   onImported,
+  onImportCompleted,
 }: {
   /** The section's current image: prefilled when it is an OCI URI. */
   seed: string;
   targetDir: string | null;
   partition: string | null;
   canWrite: boolean;
+  activeJobs: SlurmJob[];
+  historyJobs: SlurmJob[];
   onUse: (path: string) => void;
   onImported: () => void;
+  onImportCompleted: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [image, setImage] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ImportContainerResponse | null>(null);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const completedRefreshedRef = useRef<string | null>(null);
   const errs = importErrors(image, name);
   const typed = image.trim() !== "";
   const derived = typed && !errs.image ? deriveSqshFilename(image) : "";
   const blocked = canWrite ? null : "当前账号为只读（viewer），不能导入镜像";
+
+  const liveJob = useMemo(() => {
+    if (!result?.jobId) return null;
+    return (
+      activeJobs.find((j) => j.jobId === result.jobId) ??
+      historyJobs.find((j) => j.jobId === result.jobId) ??
+      null
+    );
+  }, [result?.jobId, activeJobs, historyJobs]);
+
+  const liveState = String(liveJob?.state ?? result?.state ?? "queued").toLowerCase();
+  const stateInfo = importStateMeta(liveState);
+
+  const logsJob = useMemo<SlurmJob | null>(() => {
+    if (liveJob) return liveJob;
+    if (!result?.jobId) return null;
+    return {
+      jobId: result.jobId,
+      name: `enroot-import-${shortImageName(result.image)}`,
+      user: "",
+      partition: partition ?? undefined,
+      state: liveState,
+      nodes: result.node || undefined,
+      batchHost: result.node || undefined,
+    };
+  }, [liveJob, result, partition, liveState]);
+
+  useEffect(() => {
+    if (!result?.jobId || liveState !== "completed") return;
+    if (completedRefreshedRef.current === result.jobId) return;
+    completedRefreshedRef.current = result.jobId;
+    onImportCompleted();
+  }, [result?.jobId, liveState, onImportCompleted]);
 
   const toggle = () => {
     if (!open && !typed && seed.trim() && !isLocalImage(seed)) setImage(seed.trim());
@@ -510,6 +653,7 @@ function ImportImage({
     setBusy(true);
     // A new attempt drops the previous answer: a failed retry must never leave an old success up.
     setResult(null);
+    completedRefreshedRef.current = null;
     try {
       const res = await api.importContainerImage({ image, name, partition: partition ?? undefined });
       setResult(res);
@@ -572,17 +716,37 @@ function ImportImage({
           <div
             data-testid="container-import-result"
             data-job-id={result.jobId}
-            className="space-y-1 rounded-md bg-ok/[0.05] px-2.5 py-2 text-[11px] text-ink-2 ring-1 ring-inset ring-ok/25"
+            data-state={liveState}
+            className={cn("space-y-1.5 rounded-md px-2.5 py-2 text-[11px] text-ink-2 ring-1 ring-inset", stateInfo.boxClass)}
           >
-            <span className="flex min-w-0 items-start gap-1.5">
-              <CircleCheck className="mt-px size-3.5 shrink-0 text-ok" />
-              <span className="min-w-0 break-words">
-                导入作业 <b className="font-mono font-medium">#{result.jobId || "?"}</b> 已提交{result.node ? `到 ${result.node}` : ""}，进度见作业队列
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <CircleCheck className="size-3.5 shrink-0 text-ok" />
+              <span className="min-w-0 flex-1 break-words">
+                导入作业 <b className="font-mono font-medium">#{result.jobId || "?"}</b>
+                {result.node ? `（${result.node}）` : ""}
               </span>
-            </span>
+              <Pill tone={stateInfo.tone} icon={stateInfo.icon}>
+                {stateInfo.label}
+              </Pill>
+            </div>
             {result.outputPath && (
-              <span className="flex min-w-0 items-center justify-between gap-2 pl-5">
-                <code className="min-w-0 break-all font-mono text-[10.5px] text-ink-3">{result.outputPath}</code>
+              <code className="block min-w-0 break-all pl-5 font-mono text-[10.5px] text-ink-3">{result.outputPath}</code>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-1.5 pl-5">
+              {result.jobId && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  icon={FileText}
+                  onClick={() => setLogsOpen(true)}
+                  data-testid="container-import-logs"
+                  title="查看该导入作业的实时输出日志"
+                  className="-my-1 px-1.5"
+                >
+                  查看日志
+                </Button>
+              )}
+              {result.outputPath && (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -593,11 +757,19 @@ function ImportImage({
                 >
                   使用此路径
                 </Button>
-              </span>
-            )}
+              )}
+            </div>
           </div>
         )}
       </div>
+
+      <JobLogsDialog
+        job={logsJob}
+        open={logsOpen}
+        placement={[]}
+        stateLabel={stateInfo.label}
+        onClose={() => setLogsOpen(false)}
+      />
     </Fold>
   );
 }

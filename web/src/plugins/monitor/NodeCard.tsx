@@ -50,12 +50,38 @@ export interface NodeItemProps {
 }
 
 /**
+ * True when two `NodeSnapshot` objects render identically on a `NodeCard` / `NodeRow`.
+ * `snapshot-merge` reuses the whole `NodeSnapshot` when identical, and reuses `gpus` / `cpu` /
+ * `health` subtrees when only heartbeat timestamps advanced (staleness is already reflected in
+ * `status`), so unchanged cards skip re-rendering across 1.5s SSE ticks.
+ */
+export function sameNodeCardPayload(a: NodeSnapshot, b: NodeSnapshot): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.status === b.status &&
+    a.os === b.os &&
+    a.noGpu === b.noGpu &&
+    a.provider === b.provider &&
+    a.zone === b.zone &&
+    a.gpus === b.gpus &&
+    a.cpu === b.cpu &&
+    a.health === b.health &&
+    a.ssh?.local === b.ssh?.local &&
+    a.channels?.gpu?.error === b.channels?.gpu?.error &&
+    a.channels?.cpu?.error === b.channels?.cpu?.error
+  );
+}
+
+/**
  * Memo equality for node cards / rows: a clock tick that recomputes an identical status, a fresh
- * stagger style object or a filter change elsewhere must not re-render (and re-layout) a card.
+ * stagger style object, a heartbeat-only SSE frame, or a filter change elsewhere must not
+ * re-render (and re-layout) an unchanged card.
  */
 export function sameNodeItemProps(a: NodeItemProps, b: NodeItemProps): boolean {
   return (
-    a.node === b.node &&
+    sameNodeCardPayload(a.node, b.node) &&
     sameStatus(a.status, b.status) &&
     a.ctx === b.ctx &&
     a.onSelect === b.onSelect &&

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as futures_wait
 import copy
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -17,15 +18,34 @@ from rexp.hub.slurm_cloud import (
     CloudSlurmConflictError,
     CloudSlurmManager,
     DEFAULT_CLOUD_PARTITION,
+    ProxyCommandTransport,
     validate_cloud_instance_id,
     validate_ssh_identity_path,
 )
 
 _LOG = logging.getLogger("rexp.hub.modules.cloud")
-CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai")
+_BUILTIN_CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai", "colab")
+CLOUD_PROVIDER_IDS = _BUILTIN_CLOUD_PROVIDER_IDS
 _DETACH_TRIGGER_POWER_ACTIONS = frozenset({"off", "non_gpu", "release"})
 _DEFAULT_PROVIDER_BUDGET_S = 8.0
+_DEFAULT_CACHE_FRESH_TTL_S = 5.0
 _DEFAULT_CACHE_MAX_STALE_S = 300.0
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _slurm_cloud_config_fingerprint(sc_cfg: Mapping[str, Any], db_path: str) -> str:
@@ -140,6 +160,7 @@ class CloudModulePlugin:
         *,
         slurm_manager: CloudSlurmManager | None = None,
         provider_budget_s: float | None = None,
+        fresh_ttl_s: float = _DEFAULT_CACHE_FRESH_TTL_S,
         max_stale_s: float = _DEFAULT_CACHE_MAX_STALE_S,
     ) -> None:
         self._explicit_slurm_manager = slurm_manager
@@ -150,12 +171,66 @@ class CloudModulePlugin:
         self._ctx: Any = None
         self._manifest_unsub: Any = None
         self._default_provider_budget_s = provider_budget_s
+        self._fresh_ttl_s = max(0.0, float(fresh_ttl_s))
         self._max_stale_s = max(0.0, float(max_stale_s))
         self._fetch_lock = threading.RLock()
         self._fetch_executor: ThreadPoolExecutor | None = None
         self._stopped = False
-        self._inflight_futs: dict[str, Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]]] = {}
+        self._cache_generation: int = 0
+        self._inflight_futs: dict[
+            str,
+            tuple[Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]], int, int],
+        ] = {}
         self._provider_cache: dict[str, dict[str, Any]] = {}
+
+    def _discover_cloud_provider_ids(self, ctx: Any) -> tuple[str, ...]:
+        """Capability-driven cloud provider discovery (`capabilities.slurmAttachable` + built-in cloud providers)."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        host = getattr(ctx, "host", None) if ctx is not None else None
+        providers_map = getattr(host, "providers", None) if host is not None else None
+
+        if isinstance(providers_map, Mapping):
+            for pid in _BUILTIN_CLOUD_PROVIDER_IDS:
+                if pid not in seen:
+                    seen.add(pid)
+                    ordered.append(pid)
+            for raw_pid, entry in providers_map.items():
+                pid = str(raw_pid or "").strip().lower()
+                if not pid or pid in seen or pid in ("mock", "static-ssh", "slurm-nodes"):
+                    continue
+                plugin = entry.get("plugin") if isinstance(entry, Mapping) else entry
+                caps = getattr(plugin, "capabilities", None)
+                if isinstance(caps, Mapping) and caps.get("slurmAttachable"):
+                    seen.add(pid)
+                    ordered.append(pid)
+            return tuple(ordered)
+
+        return _BUILTIN_CLOUD_PROVIDER_IDS
+
+    def _is_known_cloud_provider(self, ctx: Any, provider_id: str) -> bool:
+        pid = str(provider_id or "").strip().lower()
+        if not pid or pid in ("mock", "static-ssh", "slurm-nodes"):
+            return False
+        if pid in self._discover_cloud_provider_ids(ctx):
+            return True
+        if ctx is not None and hasattr(ctx, "get_provider"):
+            prov = ctx.get_provider(pid)
+            caps = getattr(prov, "capabilities", None) if prov is not None else None
+            if isinstance(caps, Mapping) and caps.get("slurmAttachable"):
+                return True
+        return False
+
+    def _resolve_fresh_ttl_s(self, ctx: Any) -> float:
+        cfg = ctx.get_plugin_config() if (ctx is not None and hasattr(ctx, "get_plugin_config")) else {}
+        if isinstance(cfg, Mapping):
+            raw = cfg.get("freshCacheTtlSeconds", cfg.get("fresh_cache_ttl_seconds"))
+            if raw is not None:
+                try:
+                    return max(0.0, min(60.0, float(raw)))
+                except (TypeError, ValueError):
+                    pass
+        return self._fresh_ttl_s
 
     def _get_fetch_executor(self) -> ThreadPoolExecutor | None:
         with self._fetch_lock:
@@ -163,7 +238,7 @@ class CloudModulePlugin:
                 return None
             if self._fetch_executor is None:
                 self._fetch_executor = ThreadPoolExecutor(
-                    max_workers=max(6, len(CLOUD_PROVIDER_IDS) * 2),
+                    max_workers=max(8, len(_BUILTIN_CLOUD_PROVIDER_IDS) * 2),
                     thread_name_prefix="rexp-cloud",
                 )
             return self._fetch_executor
@@ -216,6 +291,7 @@ class CloudModulePlugin:
         self._unsubscribe_manifest_reload()
         with self._fetch_lock:
             self._stopped = True
+            self._cache_generation += 1
             ex = self._fetch_executor
             self._fetch_executor = None
             self._inflight_futs.clear()
@@ -251,26 +327,31 @@ class CloudModulePlugin:
                     pass
         return _DEFAULT_PROVIDER_BUDGET_S
 
-    def _fetch_all_cloud_instances(
+    def _submit_or_join_inflight(
         self,
-        ctx: Any,
-        *,
-        provider_ids: Sequence[str] | None = None,
-        provider_budget_s: float | None = None,
-        allow_stale: bool = True,
-    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
-        target_pids = tuple(pid for pid in (provider_ids or CLOUD_PROVIDER_IDS) if pid in CLOUD_PROVIDER_IDS)
-        budget_s = self._resolve_provider_budget_s(ctx, override=provider_budget_s)
-        max_stale_s = self._max_stale_s
-        all_instances: list[dict[str, Any]] = []
-        provider_states: dict[str, dict[str, Any]] = {}
-        any_configured = False
+        pid: str,
+        prov: Any,
+        budget_s: float,
+    ) -> tuple[
+        Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None,
+        int,
+        int,
+    ]:
+        """Return `(future, started_at_ms, generation)` joining an in-flight call or starting one."""
 
-        def _fetch_one(pid: str, prov: Any) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
+        def _fetch_one(
+            _pid: str,
+            _prov: Any,
+            _budget_s: float,
+        ) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
             was_cfg = False
             try:
-                was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
-                res = prov.list_instances()
+                was_cfg = bool(_prov.is_configured()) if hasattr(_prov, "is_configured") else False
+                list_fn = _prov.list_instances
+                if _supports_kwarg(list_fn, "total_budget_s"):
+                    res = list_fn(total_budget_s=_budget_s)
+                else:
+                    res = list_fn()
                 is_cfg = bool(res.get("configured"))
                 state: dict[str, Any] = {
                     "configured": is_cfg,
@@ -281,11 +362,93 @@ class CloudModulePlugin:
                     state["error"] = str(res["error"])
                 if res.get("regionErrors"):
                     state["regionErrors"] = dict(res["regionErrors"])
-                return pid, state, list(res.get("instances") or []), is_cfg
+                if res.get("accountErrors"):
+                    state["accountErrors"] = dict(res["accountErrors"])
+                return _pid, state, list(res.get("instances") or []), is_cfg
             except Exception as exc:
-                return pid, {"configured": was_cfg, "enabled": True, "error": str(exc)}, [], was_cfg
+                return _pid, {"configured": was_cfg, "enabled": True, "error": str(exc)}, [], was_cfg
 
-        active_futs: dict[str, tuple[Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]], Any]] = {}
+        created_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None = None
+        with self._fetch_lock:
+            existing = self._inflight_futs.get(pid)
+            if existing is not None and not existing[0].done() and existing[2] == self._cache_generation:
+                return existing
+            executor = self._get_fetch_executor()
+            if executor is None:
+                return None, int(time.time() * 1000), self._cache_generation
+            started_at_ms = int(time.time() * 1000)
+            gen = self._cache_generation
+            try:
+                fut = executor.submit(_fetch_one, pid, prov, budget_s)
+            except RuntimeError:
+                return None, started_at_ms, gen
+            self._inflight_futs[pid] = (fut, started_at_ms, gen)
+            created_fut = fut
+
+        if created_fut is not None:
+            def _on_done(
+                done_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]],
+                *,
+                _pid: str = pid,
+                _started_ms: int = started_at_ms,
+                _gen: int = gen,
+            ) -> None:
+                try:
+                    res_pid, res_state, res_insts, res_cfg = done_fut.result()
+                    if (
+                        not res_state.get("error")
+                        and not res_state.get("regionErrors")
+                        and not res_state.get("accountErrors")
+                    ):
+                        with self._fetch_lock:
+                            if not self._stopped and self._cache_generation == _gen:
+                                self._provider_cache[res_pid] = {
+                                    "ts": time.monotonic(),
+                                    "snapshotStartedAtMs": _started_ms,
+                                    "instances": copy.deepcopy(res_insts),
+                                    "state": dict(res_state),
+                                    "configured": bool(res_cfg),
+                                }
+                except Exception:
+                    pass
+                finally:
+                    with self._fetch_lock:
+                        cur_entry = self._inflight_futs.get(_pid)
+                        if cur_entry is not None and cur_entry[0] is done_fut:
+                            self._inflight_futs.pop(_pid, None)
+
+            created_fut.add_done_callback(_on_done)
+        return created_fut, started_at_ms, gen
+
+    def _fetch_all_cloud_instances(
+        self,
+        ctx: Any,
+        *,
+        provider_ids: Sequence[str] | None = None,
+        provider_budget_s: float | None = None,
+        allow_stale: bool = True,
+        allow_fresh: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
+        discovered = self._discover_cloud_provider_ids(ctx)
+        if provider_ids is None:
+            target_pids = discovered
+        else:
+            target_pids = tuple(
+                str(pid).strip().lower()
+                for pid in provider_ids
+                if self._is_known_cloud_provider(ctx, str(pid))
+            )
+        budget_s = self._resolve_provider_budget_s(ctx, override=provider_budget_s)
+        fresh_ttl_s = self._resolve_fresh_ttl_s(ctx)
+        max_stale_s = self._max_stale_s
+        all_instances: list[dict[str, Any]] = []
+        provider_states: dict[str, dict[str, Any]] = {}
+        any_configured = False
+
+        active_futs: dict[
+            str,
+            tuple[Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]], Any, int, int],
+        ] = {}
         for pid in target_pids:
             prov = ctx.get_provider(pid)
             if prov is None:
@@ -293,69 +456,72 @@ class CloudModulePlugin:
                 with self._fetch_lock:
                     self._provider_cache.pop(pid, None)
                 continue
-            created_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None = None
-            with self._fetch_lock:
-                existing = self._inflight_futs.get(pid)
-                if existing is not None and not existing.done():
-                    fut = existing
-                else:
-                    executor = self._get_fetch_executor()
-                    if executor is None:
-                        provider_states[pid] = {
-                            "configured": False,
-                            "enabled": True,
-                            "stale": True,
-                            "error": "Cloud fetch executor stopped",
-                        }
-                        continue
-                    try:
-                        fut = executor.submit(_fetch_one, pid, prov)
-                    except RuntimeError:
-                        provider_states[pid] = {
-                            "configured": False,
-                            "enabled": True,
-                            "stale": True,
-                            "error": "Cloud fetch executor stopped",
-                        }
-                        continue
-                    self._inflight_futs[pid] = fut
-                    created_fut = fut
-            if created_fut is not None:
-                def _on_done(
-                    done_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]],
-                    *,
-                    _pid: str = pid,
-                ) -> None:
-                    try:
-                        res_pid, res_state, res_insts, res_cfg = done_fut.result()
-                        if not res_state.get("error") and not res_state.get("regionErrors"):
-                            with self._fetch_lock:
-                                if not self._stopped:
-                                    self._provider_cache[res_pid] = {
-                                        "ts": time.monotonic(),
-                                        "instances": copy.deepcopy(res_insts),
-                                        "state": dict(res_state),
-                                        "configured": bool(res_cfg),
-                                    }
-                    except Exception:
-                        pass
-                    finally:
-                        with self._fetch_lock:
-                            if self._inflight_futs.get(_pid) is done_fut:
-                                self._inflight_futs.pop(_pid, None)
 
-                created_fut.add_done_callback(_on_done)
-            active_futs[pid] = (fut, prov)
+            # True SWR fast-path for UI polling: serve fresh (< fresh_ttl_s) sub-millisecond with 0 upstream calls,
+            # or serve stale (fresh_ttl_s < age <= max_stale_s) sub-millisecond while triggering <= 1 background refresh.
+            if allow_fresh:
+                now_m = time.monotonic()
+                cached_copy: dict[str, Any] | None = None
+                cached_age_s: float | None = None
+                with self._fetch_lock:
+                    cached = self._provider_cache.get(pid)
+                    if cached is not None:
+                        age_s = max(0.0, now_m - float(cached.get("ts") or 0.0))
+                        if age_s <= max_stale_s:
+                            cached_copy = copy.deepcopy(cached)
+                            cached_age_s = age_s
+                        else:
+                            self._provider_cache.pop(pid, None)
+                if cached_copy is not None and cached_age_s is not None:
+                    snap_ms = cached_copy.get("snapshotStartedAtMs")
+                    if cached_age_s <= fresh_ttl_s:
+                        fresh_state = dict(cached_copy["state"])
+                        fresh_state["cached"] = True
+                        fresh_state["stale"] = False
+                        fresh_state["cachedAgeSeconds"] = round(cached_age_s, 1)
+                        if snap_ms is not None:
+                            fresh_state["snapshotStartedAtMs"] = int(snap_ms)
+                        provider_states[pid] = fresh_state
+                        if cached_copy.get("configured"):
+                            any_configured = True
+                        all_instances.extend(list(cached_copy.get("instances") or []))
+                        continue
+                    if allow_stale:
+                        # Trigger at most one single-flight background refresh without blocking the UI poll!
+                        self._submit_or_join_inflight(pid, prov, budget_s)
+                        stale_state = dict(cached_copy["state"])
+                        stale_state["cached"] = True
+                        stale_state["stale"] = True
+                        stale_state["revalidating"] = True
+                        stale_state["cachedAgeSeconds"] = round(cached_age_s, 1)
+                        if snap_ms is not None:
+                            stale_state["snapshotStartedAtMs"] = int(snap_ms)
+                        provider_states[pid] = stale_state
+                        if cached_copy.get("configured"):
+                            any_configured = True
+                        all_instances.extend(list(cached_copy.get("instances") or []))
+                        continue
+
+            fut, started_at_ms, gen = self._submit_or_join_inflight(pid, prov, budget_s)
+            if fut is None:
+                provider_states[pid] = {
+                    "configured": False,
+                    "enabled": True,
+                    "stale": True,
+                    "error": "Cloud fetch executor stopped",
+                }
+                continue
+            active_futs[pid] = (fut, prov, started_at_ms, gen)
 
         if active_futs:
-            done_set, _not_done = futures_wait([pair[0] for pair in active_futs.values()], timeout=budget_s)
+            done_set, _not_done = futures_wait([quad[0] for quad in active_futs.values()], timeout=budget_s)
         else:
             done_set = set()
 
         for pid in target_pids:
             if pid not in active_futs:
                 continue
-            fut, prov = active_futs[pid]
+            fut, prov, started_at_ms, gen = active_futs[pid]
             if fut in done_set:
                 try:
                     _, state, insts, is_cfg = fut.result()
@@ -364,25 +530,33 @@ class CloudModulePlugin:
                         "configured": False,
                         "enabled": True,
                         "stale": True,
+                        "snapshotStartedAtMs": started_at_ms,
                         "error": "Cloud fetch cancelled during shutdown",
                     }
                     continue
-                if not state.get("error") and not state.get("regionErrors"):
+                if (
+                    not state.get("error")
+                    and not state.get("regionErrors")
+                    and not state.get("accountErrors")
+                ):
                     with self._fetch_lock:
-                        if not self._stopped:
+                        if not self._stopped and self._cache_generation == gen:
                             self._provider_cache[pid] = {
                                 "ts": time.monotonic(),
+                                "snapshotStartedAtMs": started_at_ms,
                                 "instances": copy.deepcopy(insts),
                                 "state": dict(state),
                                 "configured": bool(is_cfg),
                             }
-                provider_states[pid] = dict(state)
+                out_state = dict(state)
+                out_state["snapshotStartedAtMs"] = started_at_ms
+                provider_states[pid] = out_state
                 if is_cfg:
                     any_configured = True
                 all_instances.extend(insts)
             else:
                 cached_copy = None
-                cached_age_s: float | None = None
+                cached_age_s_r: float | None = None
                 if allow_stale:
                     now_m = time.monotonic()
                     with self._fetch_lock:
@@ -391,13 +565,15 @@ class CloudModulePlugin:
                             age_s = max(0.0, now_m - float(cached.get("ts") or 0.0))
                             if age_s <= max_stale_s:
                                 cached_copy = copy.deepcopy(cached)
-                                cached_age_s = round(age_s, 1)
+                                cached_age_s_r = round(age_s, 1)
                             else:
                                 self._provider_cache.pop(pid, None)
                 if cached_copy is not None:
                     stale_state = dict(cached_copy["state"])
                     stale_state["stale"] = True
-                    stale_state["cachedAgeSeconds"] = cached_age_s
+                    stale_state["cachedAgeSeconds"] = cached_age_s_r
+                    if cached_copy.get("snapshotStartedAtMs") is not None:
+                        stale_state["snapshotStartedAtMs"] = int(cached_copy["snapshotStartedAtMs"])
                     stale_state["error"] = f"Upstream timeout after {budget_s:g}s (showing cached snapshot)"
                     provider_states[pid] = stale_state
                     if cached_copy.get("configured"):
@@ -412,6 +588,7 @@ class CloudModulePlugin:
                         "configured": was_cfg,
                         "enabled": True,
                         "stale": True,
+                        "snapshotStartedAtMs": started_at_ms,
                         "error": f"Upstream timeout after {budget_s:g}s",
                     }
                     if was_cfg:
@@ -484,7 +661,9 @@ class CloudModulePlugin:
                 return None
 
             def _fetcher() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-                insts, states, _any_cfg = self._fetch_all_cloud_instances(ctx, allow_stale=False)
+                insts, states, _any_cfg = self._fetch_all_cloud_instances(
+                    ctx, allow_stale=False, allow_fresh=False
+                )
                 return insts, states
 
             mgr = CloudSlurmManager.from_config(
@@ -503,7 +682,9 @@ class CloudModulePlugin:
     def reload_manifest(self, ctx: Any = None) -> None:
         """Hot-reload `slurmCloud` manager config after `PluginHost.reload_manifest()`."""
         with self._fetch_lock:
+            self._cache_generation += 1
             self._provider_cache.clear()
+            self._inflight_futs.clear()
         eff_ctx = ctx if ctx is not None else self._ctx
         if eff_ctx is None:
             return
@@ -674,9 +855,10 @@ class CloudModulePlugin:
                 pass
 
     def _get_cloud_provider(self, ctx: Any, provider_id: str) -> Any:
-        if provider_id not in CLOUD_PROVIDER_IDS:
+        pid = str(provider_id or "").strip().lower()
+        if not self._is_known_cloud_provider(ctx, pid):
             raise RouteError(404, f"Unknown cloud provider: {provider_id}")
-        prov = ctx.get_provider(provider_id)
+        prov = ctx.get_provider(pid)
         if prov is None:
             raise RouteError(404, f"Cloud provider disabled or not registered: {provider_id}")
         return prov
@@ -771,9 +953,10 @@ class CloudModulePlugin:
                 pass
 
     def register_routes(self, router: Any, ctx: Any) -> None:
-        def list_providers(_req: dict[str, Any]) -> dict[str, Any]:
+        def list_providers(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
             statuses: list[dict[str, Any]] = []
-            for pid in CLOUD_PROVIDER_IDS:
+            for pid in self._discover_cloud_provider_ids(ctx):
                 prov = ctx.get_provider(pid)
                 if prov is None:
                     statuses.append({"id": pid, "configured": False, "enabled": False, "message": "disabled"})
@@ -784,16 +967,27 @@ class CloudModulePlugin:
             return {"providers": statuses}
 
         def list_instances(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
             q = (req or {}).get("query") or {}
             raw_prov = str(q.get("provider") or "").strip().lower()
             target_pids: Sequence[str] | None = None
             if raw_prov:
-                if raw_prov not in CLOUD_PROVIDER_IDS:
+                if not self._is_known_cloud_provider(ctx, raw_prov):
                     raise RouteError(404, f"Unknown cloud provider: {raw_prov}", code="NOT_FOUND")
                 target_pids = (raw_prov,)
+            raw_refresh = q.get("refresh") if "refresh" in q else q.get("force")
+            try:
+                force_refresh = (
+                    parse_strict_bool(raw_refresh, "refresh", default=False)
+                    if raw_refresh is not None
+                    else False
+                )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PARAMETER") from exc
             all_instances, provider_states, any_configured = self._fetch_all_cloud_instances(
                 ctx,
                 provider_ids=target_pids,
+                allow_fresh=not force_refresh,
             )
 
             # In mock mode when no live cloud credentials are set, surface mock cloud instances
@@ -912,7 +1106,7 @@ class CloudModulePlugin:
         def slurm_attach_instance(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_admin(req)
             pid = str(req["params"]["provider"] or "").strip().lower()
-            if pid not in CLOUD_PROVIDER_IDS:
+            if not self._is_known_cloud_provider(ctx, pid):
                 raise RouteError(404, f"Unknown cloud provider: {pid}", code="NOT_FOUND")
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             try:
@@ -1051,12 +1245,32 @@ class CloudModulePlugin:
                                     ssh_user = str(g_ssh["user"]).strip() or None
                             except Exception:
                                 pass
-                    if not ssh_host:
+                    proxy_transport: ProxyCommandTransport | None = None
+                    if prov is not None and hasattr(prov, "build_ssh_proxy_spec") and (
+                        not ssh_host or ssh_host == "colab-session"
+                    ):
+                        pspec = prov.build_ssh_proxy_spec(inst_id)
+                        proxy_transport = ProxyCommandTransport(
+                            proxy_argv=tuple(pspec["proxyArgv"]),
+                            env=dict(pspec.get("env") or {}),
+                            hostname=str(pspec.get("hostname") or "colab-session"),
+                            port=parse_strict_int(pspec.get("port"), "port", default=22),
+                            user=str(ssh_user or pspec.get("user") or "root"),
+                            ssh_key=str(ssh_key or ""),
+                        )
+                        if not ssh_host:
+                            ssh_host = proxy_transport.hostname
+                        if ssh_port is None:
+                            ssh_port = proxy_transport.port
+                        if not ssh_user:
+                            ssh_user = proxy_transport.user
+
+                    if not ssh_host and proxy_transport is None:
                         raise ValueError("host is required (not provided in body and unavailable from cloud provider)")
                     result = backend.attach(
                         provider=pid,
                         instance_id=inst_id,
-                        ssh_host=ssh_host,
+                        ssh_host=ssh_host or "",
                         ssh_port=ssh_port if ssh_port is not None else 22,
                         ssh_user=ssh_user or "root",
                         node_name=node_name,
@@ -1070,6 +1284,7 @@ class CloudModulePlugin:
                         created_by=actor,
                         force=force_attach,
                         enable_preemption=enable_preemption,
+                        transport=proxy_transport,
                     )
             except Exception as exc:
                 raise _translate_cloud_slurm_error(exc) from exc
@@ -1100,7 +1315,7 @@ class CloudModulePlugin:
         def slurm_adopt_instance(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_admin(req)
             pid = str(req["params"]["provider"] or "").strip().lower()
-            if pid not in CLOUD_PROVIDER_IDS:
+            if not self._is_known_cloud_provider(ctx, pid):
                 raise RouteError(404, f"Unknown cloud provider: {pid}", code="NOT_FOUND")
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             try:
@@ -1128,6 +1343,17 @@ class CloudModulePlugin:
                     _extract_opt(body, "externalTunnel", "external_tunnel"),
                     "externalTunnel",
                     default=True,
+                )
+                preemption_enabled = _parse_strict_json_bool(
+                    _extract_opt(
+                        body,
+                        "enablePreemption",
+                        "enable_preemption",
+                        "preemptionEnabled",
+                        "preemption_enabled",
+                    ),
+                    "enablePreemption",
+                    default=False,
                 )
                 region = _opt_str(body, "region") or ""
             except Exception as exc:
@@ -1176,6 +1402,7 @@ class CloudModulePlugin:
                         gpu_count=gpu_count,
                         tunnel_pid=tunnel_pid,
                         external_tunnel=external_tunnel,
+                        preemption_enabled=preemption_enabled,
                         region=region,
                         created_by=actor,
                     )
@@ -1198,6 +1425,7 @@ class CloudModulePlugin:
                     "partition": att_part,
                     "localPort": att.get("localPort"),
                     "externalTunnel": bool(att.get("externalTunnel")),
+                    "preemptionEnabled": bool(att.get("preemptionEnabled", preemption_enabled)),
                     "mock": mode == "mock",
                 },
             )
@@ -1206,7 +1434,7 @@ class CloudModulePlugin:
         def slurm_detach_instance(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_admin(req)
             pid = str(req["params"]["provider"] or "").strip().lower()
-            if pid not in CLOUD_PROVIDER_IDS:
+            if not self._is_known_cloud_provider(ctx, pid):
                 raise RouteError(404, f"Unknown cloud provider: {pid}", code="NOT_FOUND")
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             if body.get("confirm") is not True:
@@ -1253,6 +1481,7 @@ class CloudModulePlugin:
             return result
 
         def get_wallet(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
             pid = req["params"]["provider"]
             prov = self._get_cloud_provider(ctx, pid)
             if not hasattr(prov, "get_wallet"):
@@ -1263,6 +1492,7 @@ class CloudModulePlugin:
                 raise RouteError(502, str(exc)) from exc
 
         def get_bills(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
             pid = req["params"]["provider"]
             prov = self._get_cloud_provider(ctx, pid)
             if not hasattr(prov, "list_bills"):
@@ -1287,6 +1517,7 @@ class CloudModulePlugin:
                 raise RouteError(502, str(exc)) from exc
 
         def get_ssh(req: dict[str, Any]) -> dict[str, Any]:
+            _require_authenticated(req)
             pid = req["params"]["provider"]
             inst_id = req["params"]["instanceId"]
             prov = self._get_cloud_provider(ctx, pid)
@@ -1344,6 +1575,9 @@ class CloudModulePlugin:
                 raise RouteError(400, str(exc)) from exc
             except Exception as exc:
                 raise RouteError(502, str(exc)) from exc
+
+            with self._fetch_lock:
+                self._provider_cache.pop(str(pid).strip().lower(), None)
 
             actor = getattr(user, "user_id", "admin")
             ctx.store.record_event(

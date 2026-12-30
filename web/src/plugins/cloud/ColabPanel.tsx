@@ -35,6 +35,7 @@ import { toast } from "../../components/ui/Toast";
 import { api } from "../../lib/api";
 import { serverNow } from "../../lib/format";
 import { useCoarseClock } from "../../lib/use-clock";
+import { usePolling } from "../../lib/use-polling";
 import { cn } from "../../lib/utils";
 import type { AuthUser, ColabJob, ColabJobMode, ColabSessionsResponse, ColabStatus } from "../../types";
 import {
@@ -115,7 +116,17 @@ const MODE_OPTIONS: SegmentedOption<ColabJobMode>[] = [
  * nothing; a disabled / unconfigured provider gets a calm standby card that says what to do;
  * a ready one shows CLI / proxy / CCU, the single-active-runtime pool, sessions and jobs.
  */
-export function ColabPanel({ user, serverOffsetMs, visible }: { user: AuthUser | null; serverOffsetMs?: number; visible: boolean }) {
+export function ColabPanel({
+  user,
+  serverOffsetMs,
+  visible,
+  manualPaused = false,
+}: {
+  user: AuthUser | null;
+  serverOffsetMs?: number;
+  visible: boolean;
+  manualPaused?: boolean;
+}) {
   // undefined = first read pending; null = Hub without the colab module.
   const [status, setStatus] = useState<ColabStatus | null | undefined>(undefined);
   const [sessions, setSessions] = useState<ColabSessionsResponse | null>(null);
@@ -192,17 +203,15 @@ export function ColabPanel({ user, serverOffsetMs, visible }: { user: AuthUser |
     }
   }, []);
 
-  // Poll only while the tab is visible; returning refreshes at once.
-  useEffect(() => {
-    if (!visible) return;
-    void load(true);
-    const t = window.setInterval(() => {
-      if (absentRef.current) return;
-      pollRef.current += 1;
-      void load(pollRef.current % USAGE_EVERY === 0);
-    }, POLL_MS);
-    return () => window.clearInterval(t);
-  }, [load, visible]);
+  const pollColab = useCallback(async () => {
+    if (absentRef.current) return;
+    const n = pollRef.current;
+    pollRef.current = n + 1;
+    await load(n % USAGE_EVERY === 0);
+  }, [load]);
+
+  // Shared polling honoring page visibility and manualPaused; stops when the colab module is absent.
+  usePolling(pollColab, POLL_MS, { active: status !== null, visible, manualPaused, immediate: true });
 
   const canWrite = colabCanWrite(user);
   const merged = useMemo(

@@ -22,6 +22,8 @@ except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 import shlex
 import subprocess
+import threading
+import time
 from typing import Any, Mapping
 
 from rexp.hub.kernel.host import RouteError
@@ -288,6 +290,47 @@ class AccountBindingsModulePlugin:
     version = "0.1.0"
     description = "Authelia / Forward-Auth 统一身份与多节点 Linux 账号映射及旧本地账号安全绑定。"
 
+    def __init__(self) -> None:
+        self._link_rate_lock = threading.Lock()
+        self._link_failures: dict[tuple[str, str], list[float]] = {}
+        self._link_sem = threading.Semaphore(4)
+
+    def _check_link_rate_limit(self, caller: str, legacy_user: str) -> None:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        key = (caller.lower(), legacy_user.lower())
+        with self._link_rate_lock:
+            hits = [ts for ts in self._link_failures.get(key, ()) if ts >= cutoff]
+            if hits:
+                self._link_failures[key] = hits
+            else:
+                self._link_failures.pop(key, None)
+            if len(hits) >= 5:
+                raise RouteError(
+                    429,
+                    "Too many failed legacy account link attempts; try again in 60 seconds",
+                    code="TOO_MANY_REQUESTS",
+                )
+
+    def _record_link_failure(self, caller: str, legacy_user: str) -> None:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        key = (caller.lower(), legacy_user.lower())
+        with self._link_rate_lock:
+            hits = [ts for ts in self._link_failures.get(key, ()) if ts >= cutoff]
+            hits.append(now)
+            self._link_failures[key] = hits
+            if len(self._link_failures) > 2048:
+                self._link_failures = {
+                    k: [t for t in v if t >= cutoff]
+                    for k, v in self._link_failures.items()
+                    if any(t >= cutoff for t in v)
+                }
+
+    def _clear_link_failures(self, caller: str, legacy_user: str) -> None:
+        with self._link_rate_lock:
+            self._link_failures.pop((caller.lower(), legacy_user.lower()), None)
+
     def register_routes(self, router: Any, ctx: Any) -> None:
         def get_my_bindings(req: dict[str, Any]) -> dict[str, Any]:
             user = _require_authenticated(req)
@@ -443,6 +486,25 @@ class AccountBindingsModulePlugin:
                     label="serverUsername",
                     forbid_system=True,
                 )
+                actor_user = str(getattr(actor, "user_id", "") or "").strip()
+                current_os_user = resolve_local_os_user()
+                if current_os_user and clean_server == current_os_user and clean_user != actor_user:
+                    raise RouteError(
+                        403,
+                        f"Refusing to bind non-self user '{clean_user}' to Hub service OS user '{current_os_user}'",
+                        code="PRIVILEGED_ACCOUNT_FORBIDDEN",
+                    )
+                if uid_val is not None and pwd is not None and current_os_user and clean_user != actor_user:
+                    try:
+                        hub_pw = pwd.getpwnam(current_os_user)
+                        if int(hub_pw.pw_uid) == int(uid_val):
+                            raise RouteError(
+                                403,
+                                f"Refusing to bind non-self user '{clean_user}' to Hub service UID {uid_val}",
+                                code="PRIVILEGED_ACCOUNT_FORBIDDEN",
+                            )
+                    except KeyError:
+                        pass
                 saved = hub_store.upsert_user_node_binding(
                     clean_user,
                     clean_node,
@@ -581,6 +643,9 @@ class AccountBindingsModulePlugin:
 
             hub_store = _require_hub_store(ctx)
             is_admin = getattr(user, "role", None) == "admin"
+            self._check_link_rate_limit(auth_username, str(raw_legacy))
+            if not self._link_sem.acquire(timeout=2.0):
+                raise RouteError(503, "Too many concurrent legacy link verifications; retry shortly", code="SERVICE_UNAVAILABLE")
             try:
                 result = hub_store.link_legacy_account(
                     auth_username,
@@ -591,7 +656,12 @@ class AccountBindingsModulePlugin:
                     extra_privileged_usernames=_extra_privileged_usernames(ctx),
                 )
             except AccountBindingError as exc:
+                if exc.status in (401, 403):
+                    self._record_link_failure(auth_username, str(raw_legacy))
                 raise RouteError(exc.status, str(exc), code=exc.code) from exc
+            finally:
+                self._link_sem.release()
+            self._clear_link_failures(auth_username, str(raw_legacy))
 
             hub_store.record_audit(
                 actor=auth_username,
@@ -626,7 +696,11 @@ class AccountBindingsModulePlugin:
             query = req.get("query") or {}
             raw_all = str(query.get("all") or "").strip().lower()
             want_all = raw_all in ("1", "true", "yes", "on")
-            active_provider = str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower() or None
+            active_provider = (
+                ctx.host.get_auth_snapshot()[0]
+                if hasattr(ctx.host, "get_auth_snapshot")
+                else str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower()
+            ) or None
             if want_all:
                 if getattr(user, "role", None) != "admin":
                     raise RouteError(403, "Admin role required", code="FORBIDDEN")
@@ -695,7 +769,11 @@ class AccountBindingsModulePlugin:
             if not key_id:
                 raise RouteError(400, "key_id is required", code="INVALID_KEY_ID")
             is_admin = getattr(user, "role", None) == "admin"
-            active_provider = str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower() or None
+            active_provider = (
+                ctx.host.get_auth_snapshot()[0]
+                if hasattr(ctx.host, "get_auth_snapshot")
+                else str(getattr(ctx.host, "active_auth_id", "") or "").strip().lower()
+            ) or None
             hub_store = _require_hub_store(ctx)
             revoked = hub_store.revoke_api_key(
                 key_id,
@@ -756,9 +834,7 @@ class AccountBindingsModulePlugin:
             provider = str(node_rec.get("provider") or "").strip().lower()
             ssh_cfg = node_rec.get("ssh") if isinstance(node_rec.get("ssh"), Mapping) else None
             is_local = bool(node_rec.get("local")) or (ssh_cfg and bool(ssh_cfg.get("local")))
-            is_mock = provider == "mock" or (
-                not is_local and not ssh_cfg and bool(getattr(ctx.host, "mock_mode", False))
-            )
+            is_mock = provider == "mock"
 
             uid_val: int | None = None
             source = "ssh"

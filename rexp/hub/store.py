@@ -227,6 +227,7 @@ def _token_digest(token: str) -> str:
 class HubStore:
     def __init__(self, hub_dir: str | Path):
         self._lock = threading.RLock()
+        self._closed = False
         self._last_used_lock = threading.Lock()
         self._last_used_mono: dict[str, float] = {}
         if str(hub_dir) == ":memory:":
@@ -249,7 +250,38 @@ class HubStore:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
+
+    def checkpoint_wal(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            except sqlite3.Error:
+                pass
+
+    def prune_retention(self, *, audit_days: int = 90) -> None:
+        """Prune expired sessions, join tokens, long-revoked keys, and aged audit log rows."""
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds")
+        audit_cutoff = (now_dt - timedelta(days=max(1, int(audit_days)))).isoformat(timespec="seconds")
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_str,))
+                self._conn.execute("DELETE FROM join_tokens WHERE expires_at < ?", (now_str,))
+                self._conn.execute("DELETE FROM audit_log WHERE at < ?", (audit_cutoff,))
+                self._conn.commit()
+            except sqlite3.Error:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -257,6 +289,7 @@ class HubStore:
                 """
                 PRAGMA busy_timeout = 15000;
                 PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
                 CREATE TABLE IF NOT EXISTS nodes (
                     node_id TEXT PRIMARY KEY,
                     api_url TEXT NOT NULL,
@@ -1202,7 +1235,12 @@ class HubStore:
                             clean_auth,
                             nid,
                             lrow["node_instance_id"] or "",
-                            lrow["uid"] if type(lrow["uid"]) is int else -1,
+                            lrow["uid"]
+                            if (
+                                type(lrow["uid"]) is int
+                                and MIN_NON_SYSTEM_UID <= lrow["uid"] <= MAX_NON_SYSTEM_UID
+                            )
+                            else -1,
                             lrow["verified_at"] or now,
                             bound_srv,
                             clean_provider,
@@ -1470,6 +1508,7 @@ class HubStore:
         role: str = "viewer",
         expires_in_days: int | None = None,
         audit_actor: str | None = None,
+        max_active_keys_per_user: int = 20,
     ) -> dict[str, Any]:
         subject = str(auth_subject or "").strip()
         if not subject:
@@ -1511,6 +1550,21 @@ class HubStore:
         )
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError("HubStore is closed")
+            if max_active_keys_per_user > 0:
+                cnt_row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM user_api_keys
+                    WHERE auth_subject = ? AND auth_provider = ? AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (subject, provider, created_at),
+                ).fetchone()
+                if cnt_row is not None and int(cnt_row["c"]) >= int(max_active_keys_per_user):
+                    raise ValueError(
+                        f"Active API key limit reached ({max_active_keys_per_user}); revoke unused keys first"
+                    )
             try:
                 self._conn.execute(
                     """
@@ -1644,6 +1698,40 @@ class HubStore:
                     self._last_used_mono.pop(str(row["id"]), None)
             return True
 
+    def revoke_user_api_keys(
+        self,
+        auth_subject: str,
+        *,
+        audit_actor: str | None = None,
+    ) -> int:
+        """Bulk-revoke all active personal API keys belonging to `auth_subject`."""
+        subject = str(auth_subject or "").strip()
+        if not subject:
+            return 0
+        ts_iso = now_iso()
+        actor = str(audit_actor or subject).strip() or subject
+        with self._lock:
+            if self._closed:
+                return 0
+            cur = self._conn.execute(
+                "UPDATE user_api_keys SET revoked_at = ? WHERE auth_subject = ? AND revoked_at IS NULL",
+                (ts_iso, subject),
+            )
+            count = int(cur.rowcount or 0)
+            if count > 0:
+                self._conn.execute(
+                    "INSERT INTO audit_log(at, actor, role, action, target_node, target_run, detail) VALUES(?, ?, ?, ?, NULL, NULL, ?)",
+                    (
+                        ts_iso,
+                        actor,
+                        "admin",
+                        "auth.api_key.revoke_user",
+                        json.dumps({"authSubject": subject, "revokedCount": count}, ensure_ascii=False),
+                    ),
+                )
+            self._conn.commit()
+            return count
+
     def verify_api_key(
         self,
         raw_key: str,
@@ -1654,6 +1742,8 @@ class HubStore:
             return None
         key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT id, auth_subject, auth_provider, name, role, expires_at, last_used_at, revoked_at
@@ -1718,13 +1808,14 @@ class HubStore:
             if len(self._last_used_mono) > 4096:
                 self._last_used_mono = {k: v for k, v in self._last_used_mono.items() if v > now_mono}
 
-        if should_touch:
+        if should_touch and not self._closed:
             ts_iso = now_iso()
             if str(self.db_path) != ":memory:":
                 touch_conn: sqlite3.Connection | None = None
                 try:
                     touch_conn = sqlite3.connect(str(self.db_path), timeout=1.0)
                     touch_conn.execute("PRAGMA busy_timeout = 1000;")
+                    touch_conn.execute("PRAGMA synchronous = NORMAL;")
                     touch_conn.execute(
                         "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
                         (ts_iso, row_id),
@@ -1742,11 +1833,12 @@ class HubStore:
             else:
                 try:
                     with self._lock:
-                        self._conn.execute(
-                            "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
-                            (ts_iso, row_id),
-                        )
-                        self._conn.commit()
+                        if not self._closed:
+                            self._conn.execute(
+                                "UPDATE user_api_keys SET last_used_at = ? WHERE id = ?",
+                                (ts_iso, row_id),
+                            )
+                            self._conn.commit()
                 except sqlite3.OperationalError:
                     with self._last_used_lock:
                         self._last_used_mono[row_id] = time.monotonic() + 30.0

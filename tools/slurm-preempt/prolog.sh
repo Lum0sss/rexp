@@ -3,9 +3,10 @@
 # 1. Authoritatively parses SLURM_JOB_GPUS (never prefers SLURM_STEP_GPUS).
 # 2. Synchronously reclaims every allocated GPU (FAIL-CLOSED exit 1 if daemon is running and reclaim fails).
 # 3. Registers owner with rexp-preemptd for every allocated GPU:
-#    - Single-GPU single-node (N == 1 && NNODES == 1): creates 0644 gate shm file.
-#    - Multi-GPU or multi-node (N > 1 || NNODES > 1): reserves GPUs with lending_eligible=False
-#      so no borrower can start or resume on those GPUs until Epilog releases them.
+#    - Single-GPU single-node non-container (N == 1 && NNODES == 1): creates 0644 gate shm file.
+#    - Multi-GPU, multi-node, or Pyxis/Enroot container (`container=1` in Slurm job comment):
+#      reserves GPUs with --reserved-only (lending_eligible=False) so no borrower can start
+#      or resume on those GPUs until Epilog releases them.
 
 set -u
 
@@ -66,6 +67,19 @@ case "$RECLAIM_TIMEOUT" in
     ''|*[!0-9.]*) RECLAIM_TIMEOUT=65 ;;
 esac
 
+# Detect Pyxis/Enroot container jobs tagged with `:container=1` in Slurm `--comment`
+# and force `--reserved-only` so host-side CUDA gate lending never collides with containers.
+RESERVED_ONLY_ARGS=()
+if [ -n "${SLURM_JOB_ID:-}" ] && command -v scontrol >/dev/null 2>&1; then
+    JOB_DESC="$(scontrol show job "$SLURM_JOB_ID" 2>/dev/null || true)"
+    JOB_COMMENT="$(printf '%s\n' "$JOB_DESC" | sed -n 's/.*Comment=\([^[:space:]]*\).*/\1/p' | head -n 1)"
+    case ":${JOB_COMMENT}:" in
+        *":container=1:"*|*";container=1:"*|*",container=1:"*|*":container=1;"*|*":container=1,"*)
+            RESERVED_ONLY_ARGS+=(--reserved-only)
+            ;;
+    esac
+fi
+
 _rollback_registered_gpus() {
     if [ "${#REGISTERED_GPUS[@]}" -gt 0 ]; then
         for REG_GPU in "${REGISTERED_GPUS[@]}"; do
@@ -79,6 +93,42 @@ _rollback_registered_gpus() {
         done
     fi
 }
+
+# Prefer atomic `prolog-claim` when supported by `$REXP_BIN` (eliminates reclaim->register race window)
+if [ -n "${SLURM_JOB_ID:-}" ] && NO_COLOR=1 CLICOLOR=0 TERM=dumb "$REXP_BIN" preempt prolog-claim --help >/dev/null 2>&1; then
+    GPU_CSV="$(IFS=,; printf '%s' "${GPU_LIST[*]}")"
+    CLAIM_OUT="$("$REXP_BIN" preempt prolog-claim \
+        --job-id "$SLURM_JOB_ID" \
+        --gpus "$GPU_CSV" \
+        --uid "$JOB_UID" \
+        --gpu-count "$GPU_COUNT" \
+        --nnodes "$NNODES" \
+        --reason "$REASON" \
+        --trigger slurm_prolog \
+        --timeout "$RECLAIM_TIMEOUT" \
+        --socket "$SOCK" \
+        --json \
+        "${RESERVED_ONLY_ARGS[@]}" 2>&1)"
+    CLAIM_RC=$?
+    if [ "$CLAIM_RC" -ne 0 ]; then
+        case "$CLAIM_OUT" in
+            *'"TIMEOUT_ERROR"'*)
+                echo "[rexp-preempt prolog] ERROR: prolog-claim timed out for GPUs ${GPU_CSV} (job ${SLURM_JOB_ID}); failing closed: ${CLAIM_OUT}" >&2
+                exit 1
+                ;;
+            *'"TRANSPORT_ERROR"'*)
+                echo "[rexp-preempt prolog] WARNING: stale socket (${SOCK}); cleaning orphan scopes and failing open" >&2
+                _cleanup_orphan_borrow_scopes
+                exit 0
+                ;;
+            *)
+                echo "[rexp-preempt prolog] ERROR: prolog-claim failed for GPUs ${GPU_CSV} (job ${SLURM_JOB_ID}): ${CLAIM_OUT}" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    exit 0
+fi
 
 for GPU_IDX in "${GPU_LIST[@]}"; do
     RECLAIM_OUT="$("$REXP_BIN" preempt reclaim \
@@ -119,7 +169,8 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
             --nnodes "$NNODES" \
             --timeout "$RECLAIM_TIMEOUT" \
             --socket "$SOCK" \
-            --json 2>&1)"
+            --json \
+            "${RESERVED_ONLY_ARGS[@]}" 2>&1)"
         REG_RC=$?
         if [ "$REG_RC" -ne 0 ]; then
             case "$REG_OUT" in

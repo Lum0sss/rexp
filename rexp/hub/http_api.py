@@ -22,8 +22,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import err_envelope, parse_strict_bool, parse_strict_int
+from rexp.hub.kernel.contracts import parse_strict_bool
 from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
-from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, format_sse_ping
+from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, SseCapacityError, format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.jobs import (
     STAGE_DOWNLOAD_TOKEN_RE,
@@ -159,23 +160,40 @@ def _collect_allowed_hosts(
     return allowed
 
 
+def _extract_bearer_token(raw_header: str | None) -> str:
+    """Parse RFC 9110 case-insensitive `Bearer <token>` header value."""
+    text = str(raw_header or "").strip()
+    if not text:
+        return ""
+    parts = text.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
 def _is_host_allowed(
     parsed_host: tuple[str, int | None],
     allowed_entries: set[tuple[str, int | None]],
+    *,
+    allow_private_ip_literals: bool = False,
 ) -> bool:
-    """Return True if Host is loopback, IPv4/IPv6 literal, bind host, or explicitly allowlisted."""
+    """Return True if Host is loopback, explicitly allowlisted, or (when wildcard-bound) a private/link-local IP."""
     hostname, port = parsed_host
     if hostname in _LOOPBACK_HOSTS:
         return True
-    try:
-        ipaddress.ip_address(hostname)
-        return True
-    except ValueError:
-        pass
     if (hostname, None) in allowed_entries:
         return True
     if port is not None and (hostname, port) in allowed_entries:
         return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if ip.is_loopback:
+            return True
+        if allow_private_ip_literals and (ip.is_private or ip.is_link_local):
+            return True
+        return False
+    except ValueError:
+        pass
     return False
 
 
@@ -861,12 +879,21 @@ def make_hub_server(
 
         def _is_trusted_proxy_peer(self) -> bool:
             fa_cfg = hub_kernel.registry.get_plugin_config("auth", "forward-auth") or {}
+            try:
+                trust_headers = parse_strict_bool(fa_cfg.get("trustProxyHeaders"), "trustProxyHeaders", default=False)
+            except ValueError:
+                return False
+            if not trust_headers:
+                return False
             trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
             return _is_peer_trusted(self._remote_addr(), trusted_nets)
 
         def _effective_scheme(self) -> str:
             if self._is_trusted_proxy_peer():
-                raw_proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",", 1)[0].strip().lower()
+                raw_hdr = str(self.headers.get("X-Forwarded-Proto") or "")
+                if any(ch in raw_hdr for ch in ("\r", "\n", "\x00")):
+                    raise RouteError(400, "Invalid x-forwarded-proto header", code="BAD_REQUEST")
+                raw_proto = raw_hdr.split(",", 1)[0].strip().lower()
                 if raw_proto in ("http", "https"):
                     return raw_proto
             return "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
@@ -880,7 +907,11 @@ def make_hub_server(
                 hub_kernel.registry.get_allowed_hosts_raw(),
                 allowed_hosts,
             )
-            if not _is_host_allowed(parsed_host, allowed):
+            if not _is_host_allowed(
+                parsed_host,
+                allowed,
+                allow_private_ip_literals=(bind_host in ("0.0.0.0", "::", "[::]")),
+            ):
                 raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
             return parsed_host
 
@@ -1117,7 +1148,11 @@ def make_hub_server(
                 self.connection.settimeout(15.0)
             except OSError:
                 pass
-            client = hub_kernel.sse_hub.subscribe()
+            try:
+                client = hub_kernel.sse_hub.subscribe()
+            except SseCapacityError as exc:
+                self.respond(503, err_envelope("SSE_CAPACITY_EXCEEDED", str(exc), status=503), close_connection=True)
+                return
             heartbeat_s = hub_kernel.sse_hub.heartbeat_s
             poll_s = min(0.2, heartbeat_s)
             last_sent = time.monotonic()
@@ -1220,7 +1255,8 @@ def make_hub_server(
             except OSError as exc:
                 raise RouteError(400, "Invalid static asset path", code="INVALID_PATH") from exc
             if candidate.is_relative_to(web_root) and candidate.is_file():
-                is_hashed_asset = clean_path.startswith("/assets/")
+                assets_dir = (web_root / "assets").resolve()
+                is_hashed_asset = candidate.is_relative_to(assets_dir)
                 cache = "public, max-age=31536000, immutable" if is_hashed_asset else "no-store"
                 self.respond_bytes(200, candidate.read_bytes(), _content_type_for(candidate), cache)
                 return True
@@ -1300,23 +1336,22 @@ def make_hub_server(
                     )
                     if m_stage_dl is not None:
                         self._drain_unread_body_or_close()
+                        if hub_kernel.plugin_host.is_auth_fail_closed:
+                            self.respond(
+                                401,
+                                err_envelope("UNAUTHORIZED", "Unauthorized", status=401),
+                                close_connection=self.close_connection,
+                            )
+                            return
                         dl_stage_id = m_stage_dl.group(1)
                         raw_stage_tok: str | None = None
-                        auth_hdr_raw = str(self.headers.get("Authorization") or "").strip()
-                        if auth_hdr_raw.startswith("Bearer "):
-                            cand_tok = auth_hdr_raw[7:].strip()
-                            if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
-                                raw_stage_tok = cand_tok
+                        cand_tok = _extract_bearer_token(self.headers.get("Authorization"))
+                        if cand_tok and STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
+                            raw_stage_tok = cand_tok
 
                         dl_auth_ctx = None
                         token_valid = False
                         if raw_stage_tok:
-                            if not hub_kernel.plugin_host.is_module_enabled("jobs"):
-                                self.respond(
-                                    404,
-                                    err_envelope("NOT_FOUND", f"Not found: {self.command} {norm_path}", status=404),
-                                )
-                                return
                             try:
                                 token_valid = get_stage_store(hub_kernel).verify_download_token(
                                     raw_stage_tok, dl_stage_id
@@ -1356,25 +1391,31 @@ def make_hub_server(
                             auth_user=dl_auth_ctx,
                             raw_token=raw_stage_tok if token_valid else None,
                         )
-                        blob_size = int(blob_path.stat().st_size)
-                        self._headers_sent = True
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/gzip")
-                        self.send_header("Content-Length", str(blob_size))
-                        self.send_header("X-REXP-Stage-Sha256", str(stage_meta["stageId"]))
-                        self.send_header("Cache-Control", "private, no-store")
-                        self.send_header("X-Content-Type-Options", "nosniff")
-                        if self.close_connection:
-                            self.send_header("Connection", "close")
-                        self.end_headers()
-                        if self.command != "HEAD":
-                            with open(blob_path, "rb") as bf:
+                        try:
+                            bf = open(blob_path, "rb")
+                        except OSError as exc:
+                            raise RouteError(404, f"Stage archive not found: {dl_stage_id}", code="STAGE_NOT_FOUND") from exc
+                        try:
+                            blob_size = int(os.fstat(bf.fileno()).st_size)
+                            self._headers_sent = True
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/gzip")
+                            self.send_header("Content-Length", str(blob_size))
+                            self.send_header("X-REXP-Stage-Sha256", str(stage_meta["stageId"]))
+                            self.send_header("Cache-Control", "private, no-store")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            if self.close_connection:
+                                self.send_header("Connection", "close")
+                            self.end_headers()
+                            if self.command != "HEAD":
                                 while True:
                                     chunk = bf.read(_STAGE_STREAM_CHUNK_BYTES)
                                     if not chunk:
                                         break
                                     self.wfile.write(chunk)
-                        self.wfile.flush()
+                            self.wfile.flush()
+                        finally:
+                            bf.close()
                         return
 
                     # Zero-upload pre-check: `HEAD /api/plugins/jobs/stages/:stageId`
@@ -1539,8 +1580,7 @@ def make_hub_server(
 
                 self._check_kernel_security()
                 body = self._read_json_body(norm_path)
-                auth = self.headers.get("Authorization", "")
-                token = auth[7:] if auth.startswith("Bearer ") else ""
+                token = _extract_bearer_token(self.headers.get("Authorization"))
                 dispatch_method = "GET" if self.command == "HEAD" else self.command
                 result = app.dispatch(
                     dispatch_method,

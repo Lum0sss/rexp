@@ -19,7 +19,106 @@ import { isGpuBusy } from "./fleet";
 export function mergeSnapshot(prev: MonitorSnapshot | null, next: MonitorSnapshot): MonitorSnapshot {
   if (!prev) return next;
   if (Number.isFinite(prev.ts) && (!Number.isFinite(next.ts) || next.ts < prev.ts)) return prev;
-  return carryGpuReadings(prev, next);
+  const carried = carryGpuReadings(prev, next);
+  return reuseSnapshotStructure(prev, carried);
+}
+
+/** Structural equality for JSON-compatible telemetry objects (primitives, arrays, plain objects). */
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(recB, k)) return false;
+    if (!deepEqual(recA[k], recB[k])) return false;
+  }
+  return true;
+}
+
+/**
+ * Reuse unchanged node references (and unchanged GPU / CPU / health subtrees when only heartbeat
+ * timestamps advanced) so `React.memo` on `NodeCard`, `NodeRow`, and `FleetSummary` skips
+ * re-rendering unchanged cards across 1.5s SSE frames without losing fresh staleness timestamps.
+ */
+function reuseNodeStructure(prev: NodeSnapshot, next: NodeSnapshot): NodeSnapshot {
+  if (prev === next || deepEqual(prev, next)) return prev;
+  let reused = false;
+  let gpus = next.gpus;
+  if (Array.isArray(prev.gpus) && Array.isArray(next.gpus) && prev.gpus.length > 0 && deepEqual(prev.gpus, next.gpus)) {
+    gpus = prev.gpus;
+    reused = true;
+  }
+  let cpu = next.cpu;
+  if (prev.cpu !== null && prev.cpu !== undefined && deepEqual(prev.cpu, next.cpu)) {
+    cpu = prev.cpu;
+    reused = true;
+  }
+  let health = next.health;
+  if (prev.health !== null && prev.health !== undefined && deepEqual(prev.health, next.health)) {
+    health = prev.health;
+    reused = true;
+  }
+  if (!reused) return next;
+  return { ...next, gpus, cpu, health };
+}
+
+export function reuseSnapshotStructure(prev: MonitorSnapshot, next: MonitorSnapshot): MonitorSnapshot {
+  if (prev === next) return prev;
+  const prevNodes = Array.isArray(prev.nodes) ? prev.nodes : [];
+  const nextNodes = Array.isArray(next.nodes) ? next.nodes : [];
+  const prevById = new Map<string, NodeSnapshot>();
+  for (const n of prevNodes) prevById.set(n.id, n);
+
+  let nodesChangedRef = false;
+  let allSameAsPrev = nextNodes.length === prevNodes.length;
+  const mergedNodes = nextNodes.map((n, idx) => {
+    const old = prevById.get(n.id);
+    const out = old ? reuseNodeStructure(old, n) : n;
+    if (out !== n) nodesChangedRef = true;
+    if (allSameAsPrev && out !== prevNodes[idx]) allSameAsPrev = false;
+    return out;
+  });
+
+  const nodes = allSameAsPrev ? prevNodes : nodesChangedRef ? mergedNodes : next.nodes;
+  const summary =
+    prev.summary && next.summary && deepEqual(prev.summary, next.summary) ? prev.summary : next.summary;
+  const monitoring =
+    prev.monitoring && next.monitoring && deepEqual(prev.monitoring, next.monitoring) ? prev.monitoring : next.monitoring;
+  const zoneLabels =
+    prev.zoneLabels && next.zoneLabels && deepEqual(prev.zoneLabels, next.zoneLabels) ? prev.zoneLabels : next.zoneLabels;
+  const externalThreshold =
+    prev.externalThreshold && next.externalThreshold && deepEqual(prev.externalThreshold, next.externalThreshold)
+      ? prev.externalThreshold
+      : next.externalThreshold;
+
+  if (
+    nodes === next.nodes &&
+    summary === next.summary &&
+    monitoring === next.monitoring &&
+    zoneLabels === next.zoneLabels &&
+    externalThreshold === next.externalThreshold
+  ) {
+    return next;
+  }
+
+  const out: MonitorSnapshot = { ...next, nodes, summary };
+  if (monitoring !== undefined) out.monitoring = monitoring;
+  if (zoneLabels !== undefined) out.zoneLabels = zoneLabels;
+  if (externalThreshold !== undefined) out.externalThreshold = externalThreshold;
+  return out;
 }
 
 /** The GPU channel says why there are no readings: show that instead of old numbers. */

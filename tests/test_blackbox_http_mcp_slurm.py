@@ -1242,9 +1242,13 @@ class TestBlackBoxHttpMcpSlurm(unittest.TestCase):
             self.assertEqual(sub_doc["details"]["stageId"], bin_sha)
             sub_jid = sub_doc["jobId"]
             self.assertIn(sub_jid, stage_store.list_pinned_jobs(bin_sha))
-            # Verify REXP_STAGE_TOKEN value NEVER leaks into details/argv/events
+            # Verify REXP_STAGE_TOKEN value NEVER leaks into details/argv/events (and stays out of user extraEnvKeys)
             self.assertNotIn("extraEnv", sub_doc["details"]["spec"])
-            self.assertIn("REXP_STAGE_TOKEN", sub_doc["details"]["spec"]["extraEnvKeys"])
+            self.assertNotIn("REXP_STAGE_TOKEN", sub_doc["details"]["spec"]["extraEnvKeys"])
+            self.assertTrue(
+                any("REXP_STAGE_TOKEN" in str(a) for a in (sub_doc["details"].get("argv") or [])),
+                sub_doc["details"].get("argv"),
+            )
             self.assertNotIn(f"{bin_sha}.", json.dumps(sub_doc))
             self.assertNotIn(valid_tok.rsplit(".", 1)[1], json.dumps(sub_doc))
             for ev in self.server._hub_kernel.store.recent_events(limit=20):

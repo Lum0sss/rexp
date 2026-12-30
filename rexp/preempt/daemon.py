@@ -830,104 +830,211 @@ class CheckpointExecutor:
         self.unlock(pid)
 
 
+_NVIDIA_SMI_LINUX_FALLBACK_PATHS: tuple[str, ...] = (
+    "/usr/bin/nvidia-smi",
+    "/opt/bin/nvidia-smi",
+    "/usr/local/nvidia/bin/nvidia-smi",
+    "/usr/local/bin/nvidia-smi",
+)
+_NVIDIA_SMI_WIN_FALLBACK_PATHS: tuple[str, ...] = (
+    r"C:\Windows\System32\nvidia-smi.exe",
+    r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+)
+
+
 class GpuProbeBackend:
     """Queries live GPU utilization, VRAM, and compute processes via `nvidia-smi` (or custom probe)."""
 
-    def __init__(self, probe_bin: str = "nvidia-smi") -> None:
+    def __init__(
+        self,
+        probe_bin: str = "nvidia-smi",
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         self.probe_bin = str(probe_bin or "nvidia-smi")
+        self._stop_event = stop_event
+        self._proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen[str] | None = None
+
+    def _resolve_probe_binary(self) -> str | None:
+        exe = self.probe_bin
+        if Path(exe).is_file():
+            return exe
+        found = shutil.which(exe)
+        if found:
+            return found
+        base = Path(exe).name.lower()
+        if base in ("nvidia-smi", "nvidia-smi.exe"):
+            fallbacks = (
+                _NVIDIA_SMI_WIN_FALLBACK_PATHS if sys.platform == "win32" else _NVIDIA_SMI_LINUX_FALLBACK_PATHS
+            )
+            for cand in fallbacks:
+                if Path(cand).is_file():
+                    return cand
+            if sys.platform == "win32":
+                found_exe = shutil.which("nvidia-smi.exe")
+                if found_exe:
+                    return found_exe
+        return None
+
+    def _terminate_probe_proc(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    shell=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    def cancel(self) -> None:
+        """Immediately terminate any in-flight probe subprocess tree (called by `PreemptDaemon.stop()`)."""
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            self._terminate_probe_proc(proc)
+
+    def _run_probe_cmd(self, argv: list[str], *, timeout_s: float = 5.0) -> tuple[int, str]:
+        if self._stop_event is not None and self._stop_event.is_set():
+            return -1, ""
+        proc: subprocess.Popen[str] | None = None
+        try:
+            popen_kw: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "shell": False,
+            }
+            if sys.platform == "win32":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            proc = subprocess.Popen(argv, **popen_kw)
+            with self._proc_lock:
+                if self._stop_event is not None and self._stop_event.is_set():
+                    self._terminate_probe_proc(proc)
+                    return -1, ""
+                self._active_proc = proc
+            stdout, _stderr = proc.communicate(timeout=timeout_s)
+            return int(proc.returncode if proc.returncode is not None else -1), stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            if proc is not None and proc.poll() is None:
+                self._terminate_probe_proc(proc)
+                try:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return -1, ""
+        finally:
+            with self._proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
 
     def probe(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         """Return `(gpus, compute_procs, probe_ok)` using standard nvidia-smi CSV queries."""
-        exe = self.probe_bin
-        if not Path(exe).is_file():
-            found = shutil.which(exe)
-            if not found:
-                return [], [], False
-            exe = found
+        if self._stop_event is not None and self._stop_event.is_set():
+            return [], [], False
+        exe = self._resolve_probe_binary()
+        if not exe:
+            return [], [], False
 
         gpus: list[dict[str, Any]] = []
         uuid_to_idx: dict[str, int] = {}
-        try:
-            p_gpu = subprocess.run(
-                [
-                    exe,
-                    "--query-gpu=index,utilization.gpu,memory.used,memory.total,uuid",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
+        rc_gpu, out_gpu = self._run_probe_cmd(
+            [
+                exe,
+                "--query-gpu=index,utilization.gpu,memory.used,memory.total,uuid",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout_s=5.0,
+        )
+        if rc_gpu != 0:
+            return [], [], False
+        for line in out_gpu.splitlines():
+            parts = [c.strip() for c in line.split(",")]
+            if len(parts) < 4:
+                continue
+            try:
+                idx = int(parts[0])
+                util = float(parts[1]) if parts[1] not in ("", "N/A", "[N/A]") else 0.0
+                mem_used = int(float(parts[2])) if parts[2] not in ("", "N/A", "[N/A]") else 0
+                mem_total = int(float(parts[3])) if parts[3] not in ("", "N/A", "[N/A]") else 0
+                gpu_uuid = parts[4] if len(parts) >= 5 else f"gpu-{idx}"
+            except ValueError:
+                continue
+            uuid_to_idx[gpu_uuid] = idx
+            gpus.append(
+                {
+                    "index": idx,
+                    "util": util,
+                    "memUsedMiB": mem_used,
+                    "memTotalMiB": mem_total,
+                    "uuid": gpu_uuid,
+                }
             )
-            if p_gpu.returncode != 0:
-                return [], [], False
-            for line in (p_gpu.stdout or "").splitlines():
-                parts = [c.strip() for c in line.split(",")]
-                if len(parts) < 4:
-                    continue
-                try:
-                    idx = int(parts[0])
-                    util = float(parts[1]) if parts[1] not in ("", "N/A", "[N/A]") else 0.0
-                    mem_used = int(float(parts[2])) if parts[2] not in ("", "N/A", "[N/A]") else 0
-                    mem_total = int(float(parts[3])) if parts[3] not in ("", "N/A", "[N/A]") else 0
-                    gpu_uuid = parts[4] if len(parts) >= 5 else f"gpu-{idx}"
-                except ValueError:
-                    continue
-                uuid_to_idx[gpu_uuid] = idx
-                gpus.append(
-                    {
-                        "index": idx,
-                        "util": util,
-                        "memUsedMiB": mem_used,
-                        "memTotalMiB": mem_total,
-                        "uuid": gpu_uuid,
-                    }
-                )
-        except (OSError, subprocess.SubprocessError):
+
+        if self._stop_event is not None and self._stop_event.is_set():
             return [], [], False
 
         procs: list[dict[str, Any]] = []
-        try:
-            p_apps = subprocess.run(
-                [
-                    exe,
-                    "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            if p_apps.returncode != 0:
-                return [], [], False
-            for line in (p_apps.stdout or "").splitlines():
-                parts = [c.strip() for c in line.split(",")]
-                if len(parts) < 3:
-                    continue
-                gpu_uuid = parts[0]
-                gpu_idx = uuid_to_idx.get(gpu_uuid)
-                if gpu_idx is None:
-                    try:
-                        gpu_idx = int(gpu_uuid)
-                    except ValueError:
-                        continue
+        rc_apps, out_apps = self._run_probe_cmd(
+            [
+                exe,
+                "--query-compute-apps=gpu_uuid,pid,used_memory,process_name",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout_s=5.0,
+        )
+        if rc_apps != 0:
+            return [], [], False
+        for line in out_apps.splitlines():
+            parts = [c.strip() for c in line.split(",")]
+            if len(parts) < 3:
+                continue
+            gpu_uuid = parts[0]
+            gpu_idx = uuid_to_idx.get(gpu_uuid)
+            if gpu_idx is None:
                 try:
-                    pid = int(parts[1])
-                    used_mem = int(float(parts[2])) if parts[2] not in ("", "N/A", "[N/A]") else 0
+                    gpu_idx = int(gpu_uuid)
                 except ValueError:
                     continue
-                proc_name = parts[3] if len(parts) >= 4 else ""
-                procs.append(
-                    {
-                        "gpuIndex": gpu_idx,
-                        "pid": pid,
-                        "usedMemoryMiB": used_mem,
-                        "name": proc_name,
-                    }
-                )
-        except (OSError, subprocess.SubprocessError):
-            return [], [], False
+            try:
+                pid = int(parts[1])
+                used_mem = int(float(parts[2])) if parts[2] not in ("", "N/A", "[N/A]") else 0
+            except ValueError:
+                continue
+            proc_name = parts[3] if len(parts) >= 4 else ""
+            procs.append(
+                {
+                    "gpuIndex": gpu_idx,
+                    "pid": pid,
+                    "usedMemoryMiB": used_mem,
+                    "name": proc_name,
+                }
+            )
 
         return gpus, procs, True
 
@@ -1347,8 +1454,9 @@ class PreemptDaemon:
         self.config = config
         self.node_id = config.node_id or socket.gethostname().split(".", 1)[0]
         self.slurm_node = config.slurm_node or self.node_id
+        self._stop_event = threading.Event()
         self.checkpoint = CheckpointExecutor(config.cuda_checkpoint_bin, lock_timeout_ms=config.lock_timeout_ms)
-        self.gpu_probe = GpuProbeBackend(config.gpu_probe_bin)
+        self.gpu_probe = GpuProbeBackend(config.gpu_probe_bin, stop_event=self._stop_event)
         self.db = PreemptStateDB(config.state_db_path)
 
         self._lock = threading.RLock()
@@ -1375,7 +1483,6 @@ class PreemptDaemon:
         self._gate_sem = threading.BoundedSemaphore(_GATE_MAX_CONCURRENT)
         self._last_gate_reject_by_uid: dict[int, float] = {}
 
-        self._stop_event = threading.Event()
         self._gate_sock: socket.socket | None = None
         self._ctrl_sock: socket.socket | None = None
         self._threads: list[threading.Thread] = []
@@ -1670,6 +1777,11 @@ class PreemptDaemon:
     def stop(self) -> None:
         self._stop_event.set()
         self._running = False
+        if hasattr(self.gpu_probe, "cancel"):
+            try:
+                self.gpu_probe.cancel()
+            except Exception:
+                pass
         # Unlink control.sock immediately at the start of stop() so new clients never hit a
         # stale ECONNREFUSED window while shutdown reclaim is running.
         try:
@@ -1684,8 +1796,8 @@ class PreemptDaemon:
                     pass
         self._gate_sock = None
         self._ctrl_sock = None
-        # Join poll thread cleanly (no premature truncation!) BEFORE taking the shutdown reclaim
-        # snapshot so an in-flight lend/checkpoint finishes before stop() reclaims GPUs and closes DB.
+        # Join poll thread cleanly with bounded timeout (15s) BEFORE taking the shutdown reclaim
+        # snapshot so shutdown never hangs indefinitely on a stalled poll tick.
         poll_threads: list[threading.Thread] = []
         other_threads: list[threading.Thread] = []
         for t in self._threads:
@@ -1698,7 +1810,9 @@ class PreemptDaemon:
                 t.join(timeout=5.0)
         for t in poll_threads:
             if t.is_alive() and t is not threading.current_thread():
-                t.join()
+                t.join(timeout=15.0)
+                if t.is_alive():
+                    _LOG.warning("Poll thread %s did not exit within 15.0s during stop(); proceeding with shutdown reclaim", t.name)
         self._threads = []
         # Symmetrically reclaim all BORROWED_FROM_OWNER / checkpointed owner GPUs in parallel
         # so borrowers are terminated (respecting #53 suspend-before-kill) and live Slurm owners
@@ -2130,6 +2244,48 @@ class PreemptDaemon:
                     trigger=trigger_val,
                 )
                 return {"ok": True, "data": res}
+            if action == "PROLOG_CLAIM":
+                job_id = str(req.get("job_id") or req.get("jobId") or "").strip()
+                raw_gpus = req.get("gpu_indices", req.get("gpuIndices"))
+                if raw_gpus is None:
+                    single_gpu = req.get("gpu_index", req.get("gpuIndex"))
+                    if single_gpu is None:
+                        raise ValueError("gpu_indices or gpu_index is required")
+                    raw_gpus = [single_gpu]
+                if not isinstance(raw_gpus, (list, tuple)) or not raw_gpus:
+                    raise ValueError("gpu_indices must be a non-empty list")
+                gpu_indices = [parse_strict_int(g, "gpu_indices") for g in raw_gpus]
+                raw_uid = req.get("uid")
+                uid_val = (
+                    parse_strict_int(raw_uid, "uid")
+                    if raw_uid is not None
+                    else (os.getuid() if hasattr(os, "getuid") else 0)
+                )
+                raw_gpu_cnt = req.get("gpu_count", req.get("gpuCount"))
+                gpu_cnt = (
+                    parse_strict_int(raw_gpu_cnt, "gpu_count")
+                    if raw_gpu_cnt is not None
+                    else len(gpu_indices)
+                )
+                nnodes_val = parse_strict_int(req.get("nnodes", 1), "nnodes", default=1)
+                res = self.prolog_claim(
+                    job_id=job_id,
+                    gpu_indices=gpu_indices,
+                    uid=uid_val,
+                    gpu_count=gpu_cnt,
+                    nnodes=nnodes_val,
+                    reserved_only=bool(req.get("reserved_only", req.get("reservedOnly", False))),
+                    reason=str(req.get("reason") or f"slurm_prolog:job_{job_id}"),
+                    trigger=str(req.get("trigger") or "slurm_prolog"),
+                )
+                return {"ok": True, "data": res}
+            if action == "RELEASE_BY_JOB_ID":
+                job_id = str(req.get("job_id") or req.get("jobId") or "").strip()
+                if not job_id:
+                    raise ValueError("job_id is required")
+                trigger_val = str(req.get("trigger") or "slurm_epilog")
+                res = self.release_owner_by_job_id(job_id, trigger=trigger_val)
+                return {"ok": True, "data": res}
             if action == "RELEASE":
                 raw_gpu = req.get("gpu_index", req.get("gpuIndex"))
                 if raw_gpu is None:
@@ -2461,7 +2617,12 @@ class PreemptDaemon:
         phys_gpu = self.config.resolve_physical_gpu(raw_gpu_index)
         eff_gpu_count = max(1, int(gpu_count))
         eff_nnodes = max(1, int(nnodes))
-        is_lending_eligible = (eff_gpu_count == 1) and (eff_nnodes == 1) and (not bool(reserved_only))
+        is_lending_eligible = (
+            (eff_gpu_count == 1)
+            and (eff_nnodes == 1)
+            and (not bool(reserved_only))
+            and self.config.is_gpu_allowed(phys_gpu)
+        )
 
         glock = self._get_gpu_lock(phys_gpu)
         with glock:
@@ -2603,6 +2764,125 @@ class PreemptDaemon:
                 "lendingEligible": is_lending_eligible,
             }
 
+    def prolog_claim(
+        self,
+        *,
+        job_id: str,
+        gpu_indices: Sequence[int],
+        uid: int,
+        gpu_count: int | None = None,
+        nnodes: int = 1,
+        reserved_only: bool = False,
+        reason: str = "",
+        trigger: str = "slurm_prolog",
+    ) -> dict[str, Any]:
+        """Atomically reclaim + register every allocated GPU for a Slurm Prolog without an IDLE_FREE race window."""
+        if not job_id:
+            raise ValueError("job_id is required")
+        raw_list: list[int] = []
+        seen_raw: set[int] = set()
+        for raw_g in gpu_indices:
+            g = int(raw_g)
+            if g < 0 or g > 128:
+                raise ValueError(f"Invalid gpu_index: {g}")
+            if g not in seen_raw:
+                seen_raw.add(g)
+                raw_list.append(g)
+        if not raw_list:
+            raise ValueError("gpu_indices must not be empty")
+
+        eff_gpu_count = max(len(raw_list), int(gpu_count) if gpu_count is not None else len(raw_list))
+        eff_nnodes = max(1, int(nnodes))
+        eff_reason = reason or f"slurm_prolog:job_{job_id}"
+
+        # Lock physical GPUs in sorted order to avoid any AB-BA deadlock across concurrent claims
+        pairs = sorted(
+            ((self.config.resolve_physical_gpu(raw_g), raw_g) for raw_g in raw_list),
+            key=lambda p: p[0],
+        )
+        claimed_phys: list[int] = []
+        results: list[dict[str, Any]] = []
+        try:
+            for phys_gpu, raw_g in pairs:
+                with self._get_gpu_lock(phys_gpu):
+                    reclaim_res = self.reclaim_gpu(
+                        phys_gpu,
+                        reason=eff_reason,
+                        trigger=trigger,
+                        _gpu_resolved=True,
+                    )
+                    if reclaim_res.get("error"):
+                        raise RuntimeError(str(reclaim_res["error"]))
+                    reg_res = self.register_owner(
+                        job_id=job_id,
+                        gpu_index=raw_g,
+                        uid=uid,
+                        gpu_count=eff_gpu_count,
+                        nnodes=eff_nnodes,
+                        reserved_only=reserved_only,
+                    )
+                    claimed_phys.append(phys_gpu)
+                    results.append(reg_res)
+        except Exception as exc:
+            for rb_phys in reversed(claimed_phys):
+                try:
+                    self.release_owner(rb_phys, job_id=job_id, trigger=trigger, _gpu_resolved=True)
+                except Exception:
+                    _LOG.exception("Rollback release failed for GPU %d during prolog_claim(%s)", rb_phys, job_id)
+            err_str = str(exc)
+            return {
+                "jobId": job_id,
+                "claimed": False,
+                "gpus": [],
+                "error": "owner_restore_failed" if "owner_restore_failed" in err_str else err_str,
+            }
+
+        return {
+            "jobId": job_id,
+            "claimed": True,
+            "gpus": results,
+        }
+
+    def release_owner_by_job_id(
+        self,
+        job_id: str,
+        *,
+        trigger: str = "slurm_epilog",
+    ) -> dict[str, Any]:
+        """Release every GPU currently owned by `job_id` (fallback when SLURM_JOB_GPUS is missing/UUID)."""
+        clean_jid = str(job_id or "").strip()
+        if not clean_jid:
+            raise ValueError("job_id is required")
+        with self._lock:
+            owned_phys = sorted(
+                g_idx for g_idx, owner in self._owners.items() if owner.job_id == clean_jid
+            )
+        released_gpus: list[int] = []
+        results: list[dict[str, Any]] = []
+        first_error: str | None = None
+        for phys_gpu in owned_phys:
+            res = self.release_owner(
+                phys_gpu,
+                job_id=clean_jid,
+                trigger=trigger,
+                _gpu_resolved=True,
+            )
+            results.append(res)
+            if res.get("released"):
+                released_gpus.append(phys_gpu)
+            elif res.get("error") and first_error is None:
+                first_error = str(res["error"])
+
+        out: dict[str, Any] = {
+            "jobId": clean_jid,
+            "releasedGpus": released_gpus,
+            "released": first_error is None,
+            "results": results,
+        }
+        if first_error is not None:
+            out["error"] = first_error
+        return out
+
     def release_owner(
         self,
         gpu_index: int,
@@ -2642,14 +2922,20 @@ class PreemptDaemon:
                     with self._lock:
                         sm = self._ensure_gpu_slot_locked(gpu_index)
                         owner = self._owners.get(gpu_index)
-                        still_ckpt = bool(
+                        owner_still_alive = bool(
                             owner is not None
-                            and owner.checkpointed
                             and owner.pid
                             and _pid_matches_starttime(owner.pid, owner.pid_starttime_ticks)
                         )
+                        still_ckpt = bool(
+                            owner_still_alive
+                            and owner is not None
+                            and owner.checkpointed
+                        )
                         cur_state_val = sm.state.value
-                    if reclaim_res.get("error") == "owner_restore_failed" or still_ckpt:
+                    # Only fail closed when the checkpointed owner is STILL ALIVE; if a cancelled
+                    # owner died mid-reclaim, allow Epilog release to clean up instead of wedging!
+                    if owner_still_alive and (reclaim_res.get("error") == "owner_restore_failed" or still_ckpt):
                         return {
                             "gpuIndex": gpu_index,
                             "released": False,
@@ -2983,11 +3269,13 @@ class PreemptDaemon:
         raw_gpu = raw.get("gpu_index", raw.get("gpuIndex"))
         gpu_index: int | None = None
         if raw_gpu is not None and raw_gpu != "":
-            gpu_index = parse_strict_int(raw_gpu, "gpuIndex")
-            if gpu_index < 0 or gpu_index > 128:
-                raise ValueError(f"Invalid gpuIndex: {gpu_index}")
-            if not self.config.is_gpu_allowed(gpu_index):
-                raise ValueError(f"GPU {gpu_index} is disabled/excluded from borrowing on {self.node_id}")
+            req_gpu_idx = parse_strict_int(raw_gpu, "gpuIndex")
+            if req_gpu_idx < 0 or req_gpu_idx > 128:
+                raise ValueError(f"Invalid gpuIndex: {req_gpu_idx}")
+            resolved_gpu = self.config.resolve_borrow_gpu(req_gpu_idx)
+            if resolved_gpu is None:
+                raise ValueError(f"GPU {req_gpu_idx} is disabled/excluded from borrowing on {self.node_id}")
+            gpu_index = resolved_gpu
 
         workdir = validate_workdir(raw.get("workdir")) or str(Path(self.config.borrow_log_dir))
         borrow_id = str(raw.get("borrow_id") or raw.get("borrowId") or f"brw-{uuid.uuid4().hex[:10]}")
@@ -4235,6 +4523,8 @@ class PreemptDaemon:
 
         # Reap dead FROZEN borrowers (even if probe failed)
         for fjob in frozen_snapshot:
+            if self._stop_event.is_set():
+                return
             try:
                 if not _pid_matches_starttime(fjob.pid, fjob.pid_starttime_ticks):
                     target_g = fjob.gpu_index
@@ -4292,6 +4582,73 @@ class PreemptDaemon:
                                     trigger="reaper",
                                     _gpu_resolved=True,
                                 )
+
+                    # 1b. Reconcile dead owner.pid across ALL owner states (OWNER_ACTIVE,
+                    #     BORROWED_FROM_OWNER, RECLAIMING) even when nvidia-smi probe fails!
+                    with self._lock:
+                        owner_reap = self._owners.get(g_idx)
+                        sm_state_reap = sm.state
+                        has_active_borr_reap = g_idx in self._active_borrow_by_gpu
+                    if (
+                        owner_reap is not None
+                        and sm_state_reap
+                        in (
+                            GpuPreemptState.OWNER_ACTIVE,
+                            GpuPreemptState.BORROWED_FROM_OWNER,
+                            GpuPreemptState.RECLAIMING,
+                        )
+                        and owner_reap.pid is not None
+                        and not _pid_matches_starttime(owner_reap.pid, owner_reap.pid_starttime_ticks)
+                    ):
+                        # Multi-step Slurm job safety: clear exited owner PID & checkpointed bit
+                        # so neither BORROWED_FROM_OWNER nor RECLAIMING can ever wedge on a dead PID.
+                        if sm_state_reap == GpuPreemptState.BORROWED_FROM_OWNER and has_active_borr_reap:
+                            if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
+                                try:
+                                    write_shm_state(
+                                        owner_reap.shm_path,
+                                        REXP_STATE_LENT_OWNER,
+                                        checkpointed=False,
+                                        owner_pid=0,
+                                    )
+                                except OSError:
+                                    pass
+                            with self._lock:
+                                owner_reap.pid = None
+                                owner_reap.pgid = None
+                                owner_reap.pid_starttime_ticks = None
+                                owner_reap.checkpointed = False
+                                owner_reap.vram_mib = 0
+                                self._trackers[g_idx].reset(owner_pid=None)
+                                self.db.upsert_owner(owner_reap)
+                        else:
+                            if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
+                                try:
+                                    write_shm_state(
+                                        owner_reap.shm_path,
+                                        REXP_STATE_ACTIVE,
+                                        checkpointed=False,
+                                        owner_pid=0,
+                                    )
+                                except OSError:
+                                    pass
+                            with self._lock:
+                                owner_reap.pid = None
+                                owner_reap.pgid = None
+                                owner_reap.pid_starttime_ticks = None
+                                owner_reap.lent = False
+                                owner_reap.checkpointed = False
+                                owner_reap.vram_mib = 0
+                                self._trackers[g_idx].reset(owner_pid=None)
+                                if sm.state in (GpuPreemptState.BORROWED_FROM_OWNER, GpuPreemptState.RECLAIMING):
+                                    if has_active_borr_reap:
+                                        sm.state = GpuPreemptState.BORROWED_FROM_OWNER
+                                        owner_reap.lent = True
+                                    elif sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
+                                        sm.transition(GpuPreemptState.OWNER_ACTIVE, reason="owner_pid_exited")
+                                    else:
+                                        sm.state = GpuPreemptState.OWNER_ACTIVE
+                                self.db.upsert_owner(owner_reap)
 
                     # If probe failed, NEVER overwrite live_procs, NEVER un-disable external_process GPUs,
                     # and NEVER initiate new lending or dispatch!
@@ -4355,28 +4712,41 @@ class PreemptDaemon:
                         with self._lock:
                             should_confirm_ext = (
                                 owner is None
-                                and active_borr_now is None
-                                and sm.state == GpuPreemptState.IDLE_FREE
+                                and sm.state in (GpuPreemptState.IDLE_FREE, GpuPreemptState.BORROWED_FROM_FREE)
                             )
+                            was_borrowed_from_free = sm.state == GpuPreemptState.BORROWED_FROM_FREE
                             reached_confirm = False
                             if should_confirm_ext:
                                 streak = self._ext_proc_streak.get(g_idx, 0) + 1
                                 self._ext_proc_streak[g_idx] = streak
                                 if streak >= self._external_confirm_ticks:
                                     self._ext_proc_streak.pop(g_idx, None)
-                                    sm.transition(
-                                        GpuPreemptState.DISABLED,
-                                        reason=f"external_process:pid={ext_pids[0]}",
-                                        disabled_reason=f"external_process:pid={ext_pids[0]}",
-                                    )
                                     reached_confirm = True
                         if should_confirm_ext:
                             if reached_confirm:
+                                if was_borrowed_from_free and active_borr_now is not None:
+                                    self.reclaim_gpu(
+                                        g_idx,
+                                        reason=f"external_process:pid={ext_pids[0]}",
+                                        trigger="external_process",
+                                        terminate_borrower=True,
+                                        _gpu_resolved=True,
+                                    )
+                                with self._lock:
+                                    if sm.can_transition(GpuPreemptState.DISABLED):
+                                        sm.transition(
+                                            GpuPreemptState.DISABLED,
+                                            reason=f"external_process:pid={ext_pids[0]}",
+                                            disabled_reason=f"external_process:pid={ext_pids[0]}",
+                                        )
+                                    else:
+                                        sm.state = GpuPreemptState.DISABLED
+                                        sm.disabled_reason = f"external_process:pid={ext_pids[0]}"
                                 self._record_event(
                                     gpu_index=g_idx,
                                     event="EXTERNAL_PROCESS_PROTECTED",
                                     trigger="gpu_probe",
-                                    detail=f"Detected unenrolled external PID {ext_pids[0]} on GPU {g_idx}; disabled borrowing",
+                                    detail=f"Detected unenrolled external PID {ext_pids[0]} on GPU {g_idx}; evicted borrower and disabled borrowing",
                                 )
                             # Either disabled now or still within confirmation streak: never dispatch a borrower!
                             continue
@@ -4386,24 +4756,6 @@ class PreemptDaemon:
                         live_g = dict(self._live_gpus.get(g_idx) or {})
                         sm_state_now = sm.state
                     if owner is not None and sm_state_now == GpuPreemptState.OWNER_ACTIVE:
-                        if owner.pid is not None and not _pid_matches_starttime(owner.pid, owner.pid_starttime_ticks):
-                            # Multi-step Slurm job safety (`python prep.py; python train.py`):
-                            # clear exited step PID binding and keep GPU reserved in OWNER_ACTIVE until epilog RELEASE!
-                            if owner.shm_path and os.path.isfile(owner.shm_path):
-                                try:
-                                    write_shm_state(owner.shm_path, REXP_STATE_ACTIVE, checkpointed=False, owner_pid=0)
-                                except OSError:
-                                    pass
-                            with self._lock:
-                                owner.pid = None
-                                owner.pgid = None
-                                owner.pid_starttime_ticks = None
-                                owner.lent = False
-                                owner.checkpointed = False
-                                owner.vram_mib = 0
-                                self._trackers[g_idx].reset(owner_pid=None)
-                                self.db.upsert_owner(owner)
-                            continue
                         # Bind owner.pid from live compute procs verifying UID + Slurm cgroup/job_id!
                         if owner.pid is None:
                             for p in procs_by_gpu.get(g_idx, []):
@@ -4431,7 +4783,7 @@ class PreemptDaemon:
                             owner.vram_mib = vram
                             decision = self._trackers[g_idx].update(now_mono, util, vram, owner_pid=owner.pid)
                             self._last_decisions[g_idx] = decision
-                        if decision.should_lend and not ext_pids:
+                        if not self._stop_event.is_set() and decision.should_lend and not ext_pids:
                             self._try_lend_owner_gpu_locked(g_idx, owner)
 
                     # 4. Dispatch waiting borrowers on IDLE_FREE GPUs (State A)

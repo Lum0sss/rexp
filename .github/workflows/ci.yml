@@ -67,7 +67,7 @@ jobs:
         run: .venv/bin/python tools/run_test_shard.py --shard ${{ matrix.shard }} --total 8
 
   python-310-check:
-    name: Python 3.10 Compatibility & Real Suite
+    name: Python 3.10 Compatibility & Real Suite (Shard ${{ matrix.shard }}/2)
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.jobs == '' ||
@@ -75,6 +75,10 @@ jobs:
       contains(inputs.jobs, 'python') ||
       contains(inputs.jobs, 'package')
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -103,32 +107,8 @@ jobs:
             .venv-310/bin/pip install --no-deps --no-build-isolation -e .
           fi
 
-      - name: Run core real test suite on Python 3.10
-        run: |
-          .venv-310/bin/python -m unittest \
-            tests/test_whitebox_parsers.py \
-            tests/test_whitebox_preempt.py \
-            tests/test_integration_kernel_io.py \
-            tests/test_integration_cloud_http.py \
-            tests/test_integration_preempt_gate_and_daemon.py \
-            tests/test_graybox_state_and_os.py \
-            tests/test_blackbox_http_mcp_slurm.py \
-            tests/test_blackbox_preempt_hub_mcp.py \
-            tests/test_preempt_complex_scenarios.py \
-            tests/test_preempt_container_compat.py \
-            tests/test_account_bindings.py \
-            tests/test_api_keys.py \
-            tests/test_free_vram_threshold.py \
-            tests/test_zone_storage_and_asgi.py \
-            tests/test_colab_and_scnet_bw1000.py \
-            tests/test_cloud_slurm_attach.py \
-            tests/test_slurm_submit_as_user.py \
-            tests/test_job_staging.py \
-            tests/test_zone_inodes.py \
-            tests/test_m4_researcher_workflow.py \
-            tests/test_cli.py \
-            tests/test_hub.py \
-            tests/test_bundled_resources.py -v
+      - name: Run Python 3.10 unittest shard ${{ matrix.shard }}/2
+        run: .venv-310/bin/python tools/run_test_shard.py --shard ${{ matrix.shard }} --total 2
 
   frontend-build:
     name: Frontend Unit Tests, Typecheck & Vite Build (Multi-Layer Cached)

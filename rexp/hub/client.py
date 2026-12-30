@@ -126,6 +126,8 @@ class HubClient:
             self.token = token
         elif os.environ.get("REXP_HUB_TOKEN"):
             self.token = os.environ.get("REXP_HUB_TOKEN", "")
+        elif os.environ.get("REXP_API_KEY"):
+            self.token = os.environ.get("REXP_API_KEY", "")
         elif same_as_saved:
             self.token = str(cfg.get("token") or "")
         else:

@@ -17,13 +17,14 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+import inspect
 import json
 import logging
 import os
 from pathlib import Path, PureWindowsPath
 import tempfile
 import time
-from typing import Any, AsyncIterator, Mapping, Optional
+from typing import Any, AsyncIterator, Mapping, Optional, Union
 from urllib.parse import parse_qs, quote, unquote
 
 import anyio
@@ -31,7 +32,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
@@ -42,6 +43,7 @@ except ImportError:  # pragma: no cover - defensive fallback for older mcp build
     TransportSecuritySettings = None  # type: ignore[assignment]
 
 from rexp.hub.http_api import (
+    _CONTENT_LENGTH_RE,
     _FALLBACK_HTML,
     _MAX_SUBMIT_BODY_BYTES,
     _SAFE_HTTP_METHODS,
@@ -55,6 +57,7 @@ from rexp.hub.http_api import (
     HubApi,
     _collect_allowed_hosts,
     _content_type_for,
+    _extract_bearer_token,
     _is_host_allowed,
     _normalize_bind_host,
     _origin_matches_host,
@@ -64,16 +67,20 @@ from rexp.hub.http_api import (
     resolve_web_root,
 )
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
-from rexp.hub.kernel.contracts import AuthContext, err_envelope
+from rexp.hub.kernel.contracts import AuthContext, err_envelope, parse_strict_bool
 from rexp.hub.kernel.host import HttpResponse, PluginContext, RouteError, authenticate_hub_request
-from rexp.hub.kernel.sse import format_sse_ping
+from rexp.hub.kernel.sse import SseCapacityError, format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies
 from rexp.hub.plugins.modules.ai_mcp import (
+    JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST,
     JSONRPC_PARSE_ERROR,
     MCP_SERVER_NAME,
     MCP_TOOL_SPECS,
+    _MAX_BATCH_SIZE,
     _TOOLS_BY_NAME,
+    _jsonrpc_err,
     _reject_non_finite_float,
     _tool_result,
     execute_mcp_tool,
@@ -156,7 +163,8 @@ async def _async_wait_jobs(
         return sched, validated
 
     try:
-        sched, validated = await anyio.to_thread.run_sync(_validate_and_acquire)
+        with anyio.CancelScope(shield=True):
+            sched, validated = await anyio.to_thread.run_sync(_validate_and_acquire)
         job_ids = validated["job_ids"]
         timeout_s = float(validated["timeout_s"])
         poll_s = float(validated["poll_s"])
@@ -222,12 +230,89 @@ async def _async_wait_jobs(
     )
 
 
+_StrictNumber = Union[StrictInt, StrictFloat]
+
+
+def _schema_prop_to_strict_type(prop_schema: Mapping[str, Any]) -> Any:
+    """Map a JSON-Schema property definition to a strict Pydantic type (never coercing bool->int or str->int)."""
+    expected = prop_schema.get("type")
+    if expected == "string":
+        return StrictStr
+    if expected == "integer":
+        return StrictInt
+    if expected == "number":
+        return _StrictNumber
+    if expected == "boolean":
+        return StrictBool
+    if expected == "array":
+        item_schema = prop_schema.get("items") if isinstance(prop_schema.get("items"), Mapping) else {}
+        item_type = item_schema.get("type")
+        if item_type == "string":
+            return list[StrictStr]
+        if item_type == "integer":
+            return list[StrictInt]
+        if item_type == "number":
+            return list[_StrictNumber]
+        if item_type == "boolean":
+            return list[StrictBool]
+        if item_type == "object":
+            return list[dict[str, Any]]
+        return list[Any]
+    if expected == "object":
+        ap = prop_schema.get("additionalProperties")
+        if isinstance(ap, Mapping) and ap.get("type") == "string":
+            return dict[str, StrictStr]
+        return dict[str, Any]
+    return Any
+
+
+def _build_strict_signature_for_tool(
+    spec: Mapping[str, Any],
+    return_annotation: Any,
+) -> tuple[inspect.Signature, dict[str, Any]]:
+    """Build a strict Python signature & annotations directly from `MCP_TOOL_SPECS`."""
+    schema = spec.get("inputSchema") if isinstance(spec.get("inputSchema"), Mapping) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
+    required_set = set(schema.get("required") or ())
+
+    params: list[inspect.Parameter] = []
+    annotations: dict[str, Any] = {"return": return_annotation}
+    ordered_keys = [k for k in props if k in required_set] + [k for k in props if k not in required_set]
+    for key in ordered_keys:
+        prop_schema = props[key] if isinstance(props[key], Mapping) else {}
+        py_type = _schema_prop_to_strict_type(prop_schema)
+        if key in required_set:
+            annotations[key] = py_type
+            params.append(
+                inspect.Parameter(
+                    key,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    annotation=py_type,
+                )
+            )
+        else:
+            default_val = prop_schema.get("default", None)
+            opt_type = Optional[py_type]
+            annotations[key] = opt_type
+            params.append(
+                inspect.Parameter(
+                    key,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=default_val,
+                    annotation=opt_type,
+                )
+            )
+    return inspect.Signature(params, return_annotation=return_annotation), annotations
+
+
 def build_kernel_fastmcp(
     hub_kernel: HubKernel,
     *,
     auth_context_var: ContextVar[AuthContext | None],
+    request_meta_var: ContextVar[dict[str, Any] | None] | None = None,
+    disconnect_checker_var: ContextVar[Any] | None = None,
 ) -> FastMCP:
-    """Create an official `FastMCP` instance wired directly to `hub_kernel` (stateless Streamable HTTP)."""
+    """Create an official `FastMCP` instance dynamically driven by `MCP_TOOL_SPECS` (stateless Streamable HTTP)."""
     fastmcp_kwargs: dict[str, Any] = {
         "stateless_http": True,
         "json_response": True,
@@ -241,6 +326,7 @@ def build_kernel_fastmcp(
 
     async def _invoke(tool_name: str, args: Mapping[str, Any]) -> CallToolResult:
         user = auth_context_var.get()
+        req_meta = request_meta_var.get() if request_meta_var is not None else None
         clean_args = {k: v for k, v in args.items() if v is not None}
         raw = await anyio.to_thread.run_sync(
             lambda: execute_mcp_tool(
@@ -250,84 +336,17 @@ def build_kernel_fastmcp(
                 user,
                 validate_args=True,
                 ctx=mcp_ctx,
+                meta=req_meta,
             )
         )
         return _to_call_tool_result(raw)
 
-    # ---------------- Read-only tools (viewer+) ----------------
-
-    @fastmcp.tool(
-        name="monitor_snapshot",
-        description=_description_for("monitor_snapshot"),
-        annotations=_annotations_for("monitor_snapshot"),
-    )
-    async def monitor_snapshot(min_free_vram_gb: Optional[float] = None) -> CallToolResult:
-        return await _invoke("monitor_snapshot", {"min_free_vram_gb": min_free_vram_gb})
-
-    @fastmcp.tool(
-        name="node_health_check",
-        description=_description_for("node_health_check"),
-        annotations=_annotations_for("node_health_check"),
-    )
-    async def node_health_check(node_id: str) -> CallToolResult:
-        return await _invoke("node_health_check", {"node_id": node_id})
-
-    @fastmcp.tool(
-        name="slurm_capabilities",
-        description=_description_for("slurm_capabilities"),
-        annotations=_annotations_for("slurm_capabilities"),
-    )
-    async def slurm_capabilities(
-        min_free_vram_gb: Optional[float] = None,
-        include_env: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_capabilities",
-            {"min_free_vram_gb": min_free_vram_gb, "include_env": include_env},
-        )
-
-    @fastmcp.tool(
-        name="slurm_jobs",
-        description=_description_for("slurm_jobs"),
-        annotations=_annotations_for("slurm_jobs"),
-    )
-    async def slurm_jobs() -> CallToolResult:
-        return await _invoke("slurm_jobs", {})
-
-    @fastmcp.tool(
-        name="slurm_history",
-        description=_description_for("slurm_history"),
-        annotations=_annotations_for("slurm_history"),
-    )
-    async def slurm_history(limit: Optional[int] = 50) -> CallToolResult:
-        return await _invoke("slurm_history", {"limit": limit})
-
-    @fastmcp.tool(
-        name="slurm_job_logs",
-        description=_description_for("slurm_job_logs"),
-        annotations=_annotations_for("slurm_job_logs"),
-    )
-    async def slurm_job_logs(job_id: str, lines: int = 200, stream: str = "stdout") -> CallToolResult:
-        return await _invoke("slurm_job_logs", {"job_id": job_id, "lines": lines, "stream": stream})
-
-    @fastmcp.tool(
-        name="slurm_container_images",
-        description=_description_for("slurm_container_images"),
-        annotations=_annotations_for("slurm_container_images"),
-    )
-    async def slurm_container_images(refresh: StrictBool = False) -> CallToolResult:
-        return await _invoke("slurm_container_images", {"refresh": refresh})
-
-    @fastmcp.tool(
-        name="slurm_wait_jobs",
-        description=_description_for("slurm_wait_jobs"),
-        annotations=_annotations_for("slurm_wait_jobs"),
-    )
-    async def slurm_wait_jobs(
-        job_ids: list[str],
-        timeout_seconds: Optional[float] = 60.0,
-        poll_interval_seconds: Optional[float] = 2.0,
-        mode: str = "any",
+    async def _handle_slurm_wait_jobs(
+        *,
+        job_ids: list[StrictStr],
+        timeout_seconds: Optional[_StrictNumber] = 60.0,
+        poll_interval_seconds: Optional[_StrictNumber] = 2.0,
+        mode: Optional[StrictStr] = "any",
     ) -> CallToolResult:
         user = auth_context_var.get()
         raw_args: dict[str, Any] = {
@@ -337,7 +356,7 @@ def build_kernel_fastmcp(
             "mode": mode,
         }
         clean_args = {k: v for k, v in raw_args.items() if v is not None}
-        validation_err = validate_mcp_tool_arguments("slurm_wait_jobs", clean_args)
+        _, validation_err = validate_mcp_tool_arguments("slurm_wait_jobs", clean_args)
         if validation_err is not None:
             return _to_call_tool_result(
                 _tool_result({"ok": False, "code": "INVALID_PARAMS", "error": validation_err}, is_error=True)
@@ -353,8 +372,9 @@ def build_kernel_fastmcp(
             wait_body["pollIntervalSeconds"] = float(poll_interval_seconds)
         if mode is not None:
             wait_body["mode"] = str(mode).strip().lower()
+        is_disc = disconnect_checker_var.get() if disconnect_checker_var is not None else None
         try:
-            data = await _async_wait_jobs(hub_kernel, user, wait_body)
+            data = await _async_wait_jobs(hub_kernel, user, wait_body, is_disconnected=is_disc)
             return _to_call_tool_result(_tool_result(data, is_error=False))
         except RouteError as exc:
             if exc.status == 404 and exc.code == "NOT_FOUND":
@@ -384,510 +404,35 @@ def build_kernel_fastmcp(
                 _tool_result({"ok": False, "code": "TOOL_ERROR", "error": str(exc)}, is_error=True)
             )
 
-    @fastmcp.tool(
-        name="cloud_instances",
-        description=_description_for("cloud_instances"),
-        annotations=_annotations_for("cloud_instances"),
-    )
-    async def cloud_instances() -> CallToolResult:
-        return await _invoke("cloud_instances", {})
+    def _make_dynamic_tool_handler(
+        t_name: str,
+        sig: inspect.Signature,
+        anns: dict[str, Any],
+    ) -> Any:
+        async def _handler(**kwargs: Any) -> CallToolResult:
+            return await _invoke(t_name, kwargs)
 
-    @fastmcp.tool(
-        name="cloud_wallet",
-        description=_description_for("cloud_wallet"),
-        annotations=_annotations_for("cloud_wallet"),
-    )
-    async def cloud_wallet(provider: str) -> CallToolResult:
-        return await _invoke("cloud_wallet", {"provider": provider})
-
-    @fastmcp.tool(
-        name="preemption_status",
-        description=_description_for("preemption_status"),
-        annotations=_annotations_for("preemption_status"),
-    )
-    async def preemption_status() -> CallToolResult:
-        return await _invoke("preemption_status", {})
-
-    @fastmcp.tool(
-        name="zone_storage_info",
-        description=_description_for("zone_storage_info"),
-        annotations=_annotations_for("zone_storage_info"),
-    )
-    async def zone_storage_info(
-        zone: Optional[str] = None,
-        refresh: StrictBool = False,
-        subpath: Optional[str] = "",
-    ) -> CallToolResult:
-        return await _invoke("zone_storage_info", {"zone": zone, "refresh": refresh, "subpath": subpath})
-
-    @fastmcp.tool(
-        name="scnet_hpc_queues",
-        description=_description_for("scnet_hpc_queues"),
-        annotations=_annotations_for("scnet_hpc_queues"),
-    )
-    async def scnet_hpc_queues(
-        clusterId: Optional[str] = None,
-        jobManagerId: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke("scnet_hpc_queues", {"clusterId": clusterId, "jobManagerId": jobManagerId})
-
-    @fastmcp.tool(
-        name="scnet_hpc_jobs",
-        description=_description_for("scnet_hpc_jobs"),
-        annotations=_annotations_for("scnet_hpc_jobs"),
-    )
-    async def scnet_hpc_jobs(
-        clusterId: Optional[str] = None,
-        jobManagerId: Optional[str] = None,
-        limit: Optional[int] = 50,
-    ) -> CallToolResult:
-        return await _invoke("scnet_hpc_jobs", {"clusterId": clusterId, "jobManagerId": jobManagerId, "limit": limit})
-
-    @fastmcp.tool(
-        name="scnet_efile_ls",
-        description=_description_for("scnet_efile_ls"),
-        annotations=_annotations_for("scnet_efile_ls"),
-    )
-    async def scnet_efile_ls(
-        clusterId: str,
-        path: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke("scnet_efile_ls", {"clusterId": clusterId, "path": path})
-
-    # ---------------- Write tools (non-viewer) ----------------
-
-    @fastmcp.tool(
-        name="slurm_submit_job",
-        description=_description_for("slurm_submit_job"),
-        annotations=_annotations_for("slurm_submit_job"),
-    )
-    async def slurm_submit_job(
-        name: str,
-        command: Optional[str] = None,
-        job_kind: str = "command",
-        partition: Optional[str] = None,
-        nodelist: Optional[list[str]] = None,
-        candidate_nodes: Optional[list[str]] = None,
-        exclude_nodes: Optional[list[str]] = None,
-        gpu_type: Optional[str] = None,
-        gpu_count: int = 0,
-        features: Optional[list[str]] = None,
-        exclude_features: Optional[list[str]] = None,
-        cpus: int = 2,
-        mem_mb: int = 4096,
-        time_limit: Optional[str] = None,
-        enforce_nvlink: StrictBool = False,
-        workdir: Optional[str] = None,
-        signal_before_end: Optional[str] = None,
-        extra_env: Optional[dict[str, str]] = None,
-        stage_id: Optional[str] = None,
-        stage_target_dir: Optional[str] = None,
-        inline_files: Optional[list[dict[str, Any]]] = None,
-        project: Optional[str] = None,
-        container_image: Optional[str] = None,
-        container_mounts: Optional[list[str]] = None,
-        container_workdir: Optional[str] = None,
-        container_writable: Optional[StrictBool] = None,
-        container_remap_root: Optional[StrictBool] = None,
-        container_name: Optional[str] = None,
-        container_save: Optional[str] = None,
-        container_mount_home: Optional[StrictBool] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_submit_job",
-            {
-                "name": name,
-                "command": command,
-                "job_kind": job_kind,
-                "partition": partition,
-                "nodelist": nodelist,
-                "candidate_nodes": candidate_nodes,
-                "exclude_nodes": exclude_nodes,
-                "gpu_type": gpu_type,
-                "gpu_count": gpu_count,
-                "features": features,
-                "exclude_features": exclude_features,
-                "cpus": cpus,
-                "mem_mb": mem_mb,
-                "time_limit": time_limit,
-                "enforce_nvlink": enforce_nvlink,
-                "workdir": workdir,
-                "signal_before_end": signal_before_end,
-                "extra_env": extra_env,
-                "stage_id": stage_id,
-                "stage_target_dir": stage_target_dir,
-                "inline_files": inline_files,
-                "project": project,
-                "container_image": container_image,
-                "container_mounts": container_mounts,
-                "container_workdir": container_workdir,
-                "container_writable": container_writable,
-                "container_remap_root": container_remap_root,
-                "container_name": container_name,
-                "container_save": container_save,
-                "container_mount_home": container_mount_home,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_import_container_image",
-        description=_description_for("slurm_import_container_image"),
-        annotations=_annotations_for("slurm_import_container_image"),
-    )
-    async def slurm_import_container_image(
-        image: str,
-        name: Optional[str] = None,
-        target_dir: Optional[str] = None,
-        node: Optional[str] = None,
-        partition: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_import_container_image",
-            {
-                "image": image,
-                "name": name,
-                "target_dir": target_dir,
-                "node": node,
-                "partition": partition,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_stage_files",
-        description=_description_for("slurm_stage_files"),
-        annotations=_annotations_for("slurm_stage_files"),
-    )
-    async def slurm_stage_files(
-        files: list[dict[str, Any]],
-        label: Optional[str] = None,
-        ttlSeconds: Optional[int] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_stage_files",
-            {
-                "files": files,
-                "label": label,
-                "ttlSeconds": ttlSeconds,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_cancel_job",
-        description=_description_for("slurm_cancel_job"),
-        annotations=_annotations_for("slurm_cancel_job"),
-    )
-    async def slurm_cancel_job(job_id: str, confirm: StrictBool = False) -> CallToolResult:
-        return await _invoke("slurm_cancel_job", {"job_id": job_id, "confirm": confirm})
-
-    @fastmcp.tool(
-        name="slurm_update_job",
-        description=_description_for("slurm_update_job"),
-        annotations=_annotations_for("slurm_update_job"),
-    )
-    async def slurm_update_job(
-        job_id: str,
-        nodelist: Optional[list[str]] = None,
-        candidate_nodes: Optional[list[str]] = None,
-        exclude_nodes: Optional[list[str]] = None,
-        partition: Optional[str] = None,
-        time_limit: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_update_job",
-            {
-                "job_id": job_id,
-                "nodelist": nodelist,
-                "candidate_nodes": candidate_nodes,
-                "exclude_nodes": exclude_nodes,
-                "partition": partition,
-                "time_limit": time_limit,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_reserve_node",
-        description=_description_for("slurm_reserve_node"),
-        annotations=_annotations_for("slurm_reserve_node"),
-    )
-    async def slurm_reserve_node(
-        node: str,
-        project: Optional[str] = None,
-        note: Optional[str] = None,
-        release: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_reserve_node",
-            {
-                "node": node,
-                "project": project,
-                "note": note,
-                "release": release,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_report_job",
-        description=_description_for("slurm_report_job"),
-        annotations=_annotations_for("slurm_report_job"),
-    )
-    async def slurm_report_job(
-        job_id: str,
-        progress: Optional[float] = None,
-        stage: Optional[str] = None,
-        message: Optional[str] = None,
-        metrics: Optional[dict[str, Any]] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_report_job",
-            {
-                "job_id": job_id,
-                "progress": progress,
-                "stage": stage,
-                "message": message,
-                "metrics": metrics,
-            },
-        )
-
-    @fastmcp.tool(
-        name="preemption_submit_borrow",
-        description=_description_for("preemption_submit_borrow"),
-        annotations=_annotations_for("preemption_submit_borrow"),
-    )
-    async def preemption_submit_borrow(
-        name: str,
-        command: str,
-        node: Optional[str] = None,
-        gpu_index: Optional[int] = None,
-        workdir: Optional[str] = None,
-        auto_requeue: StrictBool = True,
-        env: Optional[dict[str, str]] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "preemption_submit_borrow",
-            {
-                "name": name,
-                "command": command,
-                "node": node,
-                "gpu_index": gpu_index,
-                "workdir": workdir,
-                "auto_requeue": auto_requeue,
-                "env": env,
-            },
-        )
-
-    @fastmcp.tool(
-        name="preemption_cancel_borrow",
-        description=_description_for("preemption_cancel_borrow"),
-        annotations=_annotations_for("preemption_cancel_borrow"),
-    )
-    async def preemption_cancel_borrow(
-        borrow_id: str,
-        node: Optional[str] = None,
-        confirm: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "preemption_cancel_borrow",
-            {"borrow_id": borrow_id, "node": node, "confirm": confirm},
-        )
-
-    @fastmcp.tool(
-        name="scnet_hpc_submit",
-        description=_description_for("scnet_hpc_submit"),
-        annotations=_annotations_for("scnet_hpc_submit"),
-    )
-    async def scnet_hpc_submit(
-        clusterId: str,
-        queue: str,
-        cmd: str,
-        workDir: str,
-        jobName: Optional[str] = "rexp-hpc-job",
-        jobManagerId: Optional[str] = None,
-        nnodes: int = 1,
-        ppn: Optional[int] = None,
-        dcu: int = 1,
-        wallTime: Optional[str] = "02:00:00",
-        acceleratorType: Optional[str] = None,
-        allowLowPpn: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "scnet_hpc_submit",
-            {
-                "clusterId": clusterId,
-                "queue": queue,
-                "cmd": cmd,
-                "workDir": workDir,
-                "jobName": jobName,
-                "jobManagerId": jobManagerId,
-                "nnodes": nnodes,
-                "ppn": ppn,
-                "dcu": dcu,
-                "wallTime": wallTime,
-                "acceleratorType": acceleratorType,
-                "allowLowPpn": allowLowPpn,
-            },
-        )
-
-    @fastmcp.tool(
-        name="scnet_hpc_cancel",
-        description=_description_for("scnet_hpc_cancel"),
-        annotations=_annotations_for("scnet_hpc_cancel"),
-    )
-    async def scnet_hpc_cancel(
-        clusterId: str,
-        jobId: str,
-        confirm: StrictBool = False,
-        jobManagerId: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "scnet_hpc_cancel",
-            {
-                "clusterId": clusterId,
-                "jobId": jobId,
-                "confirm": confirm,
-                "jobManagerId": jobManagerId,
-            },
-        )
-
-    # ---------------- Admin tools (admin only) ----------------
-
-    @fastmcp.tool(
-        name="slurm_drain_gpu",
-        description=_description_for("slurm_drain_gpu"),
-        annotations=_annotations_for("slurm_drain_gpu"),
-    )
-    async def slurm_drain_gpu(
-        node: str,
-        gpu_index: int,
-        reason: str = "operator_excluded",
-        kind: str = "manual",
-        index_space: str = "physical",
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_drain_gpu",
-            {
-                "node": node,
-                "gpu_index": gpu_index,
-                "reason": reason,
-                "kind": kind,
-                "index_space": index_space,
-            },
-        )
-
-    @fastmcp.tool(
-        name="slurm_resume_gpu",
-        description=_description_for("slurm_resume_gpu"),
-        annotations=_annotations_for("slurm_resume_gpu"),
-    )
-    async def slurm_resume_gpu(
-        node: str,
-        gpu_index: int,
-        force: StrictBool = False,
-        index_space: str = "physical",
-    ) -> CallToolResult:
-        return await _invoke(
-            "slurm_resume_gpu",
-            {
-                "node": node,
-                "gpu_index": gpu_index,
-                "force": force,
-                "index_space": index_space,
-            },
-        )
-
-    @fastmcp.tool(
-        name="zone_storage_update",
-        description=_description_for("zone_storage_update"),
-        annotations=_annotations_for("zone_storage_update"),
-    )
-    async def zone_storage_update(
-        zone: str,
-        mount_path: str,
-        probe_node: Optional[str] = None,
-        note: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "zone_storage_update",
-            {
-                "zone": zone,
-                "mount_path": mount_path,
-                "probe_node": probe_node,
-                "note": note,
-            },
-        )
-
-    @fastmcp.tool(
-        name="zone_storage_reset",
-        description=_description_for("zone_storage_reset"),
-        annotations=_annotations_for("zone_storage_reset"),
-    )
-    async def zone_storage_reset(
-        zone: str,
-        confirm: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "zone_storage_reset",
-            {
-                "zone": zone,
-                "confirm": confirm,
-            },
-        )
-
-    @fastmcp.tool(
-        name="cloud_slurm_attach",
-        description=_description_for("cloud_slurm_attach"),
-        annotations=_annotations_for("cloud_slurm_attach"),
-    )
-    async def cloud_slurm_attach(
-        provider: str,
-        instance_id: str,
-        node_name: Optional[str] = None,
-        partition: Optional[str] = None,
-        gpu_type: Optional[str] = None,
-        gpu_count: Optional[int] = None,
-        jump_host: Optional[str] = None,
-        ssh_key: Optional[str] = None,
-        host: Optional[str] = None,
-        port: Optional[int] = None,
-        user: Optional[str] = None,
-    ) -> CallToolResult:
-        return await _invoke(
-            "cloud_slurm_attach",
-            {
-                "provider": provider,
-                "instance_id": instance_id,
-                "node_name": node_name,
-                "partition": partition,
-                "gpu_type": gpu_type,
-                "gpu_count": gpu_count,
-                "jump_host": jump_host,
-                "ssh_key": ssh_key,
-                "host": host,
-                "port": port,
-                "user": user,
-            },
-        )
-
-    @fastmcp.tool(
-        name="cloud_slurm_detach",
-        description=_description_for("cloud_slurm_detach"),
-        annotations=_annotations_for("cloud_slurm_detach"),
-    )
-    async def cloud_slurm_detach(
-        provider: str,
-        instance_id: str,
-        confirm: StrictBool = False,
-    ) -> CallToolResult:
-        return await _invoke(
-            "cloud_slurm_detach",
-            {
-                "provider": provider,
-                "instance_id": instance_id,
-                "confirm": confirm,
-            },
-        )
+        _handler.__name__ = t_name
+        _handler.__qualname__ = t_name
+        _handler.__signature__ = sig  # type: ignore[attr-defined]
+        _handler.__annotations__ = anns
+        return _handler
 
     for spec in MCP_TOOL_SPECS:
-        t_name = spec["name"]
+        t_name = str(spec["name"])
+        sig, anns = _build_strict_signature_for_tool(spec, CallToolResult)
+        if t_name == "slurm_wait_jobs":
+            handler: Any = _handle_slurm_wait_jobs
+            handler.__signature__ = sig  # type: ignore[attr-defined]
+            handler.__annotations__ = anns
+        else:
+            handler = _make_dynamic_tool_handler(t_name, sig, anns)
+        fastmcp.add_tool(
+            handler,
+            name=t_name,
+            description=_description_for(t_name),
+            annotations=_annotations_for(t_name),
+        )
         tool_obj = fastmcp._tool_manager.get_tool(t_name)
         if tool_obj is not None:
             tool_obj.parameters = get_mcp_tool_input_schema(t_name)
@@ -900,22 +445,21 @@ def build_kernel_fastmcp(
         context: Any = None,
         convert_result: bool = False,
     ) -> Any:
-        if name in _TOOLS_BY_NAME and isinstance(arguments, Mapping):
-            norm_args, norm_err = normalize_mcp_tool_arguments(name, arguments)
-            if norm_err is not None:
+        if name in _TOOLS_BY_NAME:
+            if arguments is None:
+                raw_args: Mapping[str, Any] = {}
+            elif isinstance(arguments, Mapping):
+                raw_args = arguments
+            else:
                 from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
 
-                raise _FastMcpToolError(f"INVALID_PARAMS: {norm_err}")
-            schema_props = (_TOOLS_BY_NAME[name].get("inputSchema") or {}).get("properties") or {}
-            if (_TOOLS_BY_NAME[name].get("inputSchema") or {}).get("additionalProperties") is False:
-                unknown = sorted(k for k in norm_args if k not in schema_props)
-                if unknown:
-                    from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
+                raise _FastMcpToolError("INVALID_PARAMS: 'arguments' must be an object")
+            norm_args, val_err = validate_mcp_tool_arguments(name, raw_args)
+            if val_err is not None or norm_args is None:
+                from mcp.server.fastmcp.exceptions import ToolError as _FastMcpToolError
 
-                    raise _FastMcpToolError(
-                        f"INVALID_PARAMS: Unknown parameter(s) for {name}: {', '.join(unknown)}"
-                    )
-            arguments = norm_args
+                raise _FastMcpToolError(f"INVALID_PARAMS: {val_err or 'Invalid arguments'}")
+            arguments = {k: v for k, v in norm_args.items() if v is not None}
         return await _orig_call_tool(name, arguments, context=context, convert_result=convert_result)
 
     fastmcp._tool_manager.call_tool = _normalized_call_tool  # type: ignore[method-assign]
@@ -1129,29 +673,48 @@ def create_hub_asgi_app(
         hub_kernel.set_runtime_bind(scheme="http", host=bind_host, port=port)
 
     auth_context_var: ContextVar[AuthContext | None] = ContextVar("rexp_asgi_auth_ctx", default=None)
-    fastmcp = build_kernel_fastmcp(hub_kernel, auth_context_var=auth_context_var)
+    request_meta_var: ContextVar[dict[str, Any] | None] = ContextVar("rexp_asgi_request_meta", default=None)
+    disconnect_checker_var: ContextVar[Any] = ContextVar("rexp_asgi_disconnect_checker", default=None)
+    fastmcp = build_kernel_fastmcp(
+        hub_kernel,
+        auth_context_var=auth_context_var,
+        request_meta_var=request_meta_var,
+        disconnect_checker_var=disconnect_checker_var,
+    )
     mcp_starlette_app = fastmcp.streamable_http_app()
 
     explicit_web_root = Path(web_root).resolve() if web_root is not None else None
 
+    def _parse_content_length(raw_cl: str) -> int | None:
+        if not raw_cl:
+            return None
+        if not _CONTENT_LENGTH_RE.fullmatch(raw_cl):
+            raise RouteError(400, "Invalid Content-Length header", code="BAD_REQUEST")
+        return int(raw_cl)
+
     def _effective_scheme(scope: Scope, headers: Mapping[str, str], remote_addr: str | None) -> str:
         fa_cfg = hub_kernel.registry.get_plugin_config("auth", "forward-auth") or {}
-        trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
-        if _is_peer_trusted(remote_addr, trusted_nets):
-            proto_vals = (
-                headers.get_all("x-forwarded-proto")  # type: ignore[attr-defined]
-                if hasattr(headers, "get_all")
-                else [str(v) for k, v in headers.items() if str(k).lower() == "x-forwarded-proto"]
-            )
-            if proto_vals:
-                if len(proto_vals) > 1:
-                    raise RouteError(400, "Duplicate x-forwarded-proto header is forbidden", code="BAD_REQUEST")
-                raw_hdr = str(proto_vals[0])
-                if any(ch in raw_hdr for ch in ("\r", "\n", "\x00")):
-                    raise RouteError(400, "Invalid x-forwarded-proto header", code="BAD_REQUEST")
-                raw_proto = raw_hdr.split(",", 1)[0].strip().lower()
-                if raw_proto in ("http", "https"):
-                    return raw_proto
+        try:
+            trust_headers = parse_strict_bool(fa_cfg.get("trustProxyHeaders"), "trustProxyHeaders", default=False)
+        except ValueError:
+            trust_headers = False
+        if trust_headers:
+            trusted_nets = _parse_trusted_proxies(fa_cfg.get("trustedProxies"))
+            if _is_peer_trusted(remote_addr, trusted_nets):
+                proto_vals = (
+                    headers.get_all("x-forwarded-proto")  # type: ignore[attr-defined]
+                    if hasattr(headers, "get_all")
+                    else [str(v) for k, v in headers.items() if str(k).lower() == "x-forwarded-proto"]
+                )
+                if proto_vals:
+                    if len(proto_vals) > 1:
+                        raise RouteError(400, "Duplicate x-forwarded-proto header is forbidden", code="BAD_REQUEST")
+                    raw_hdr = str(proto_vals[0])
+                    if any(ch in raw_hdr for ch in ("\r", "\n", "\x00")):
+                        raise RouteError(400, "Invalid x-forwarded-proto header", code="BAD_REQUEST")
+                    raw_proto = raw_hdr.split(",", 1)[0].strip().lower()
+                    if raw_proto in ("http", "https"):
+                        return raw_proto
         raw_scheme = str(scope.get("scheme") or "http").lower()
         return "https" if raw_scheme == "https" else "http"
 
@@ -1184,7 +747,11 @@ def create_hub_asgi_app(
             hub_kernel.registry.get_allowed_hosts_raw(),
             extra_hosts,
         )
-        if not _is_host_allowed(parsed_host, allowed):
+        if not _is_host_allowed(
+            parsed_host,
+            allowed,
+            allow_private_ip_literals=(bind_host in ("0.0.0.0", "::", "[::]")),
+        ):
             raise RouteError(403, "Host header is not allowed", code="FORBIDDEN")
 
         method = str(scope.get("method") or "GET").upper()
@@ -1208,7 +775,8 @@ def create_hub_asgi_app(
         if require_json_if_body:
             has_te = bool(headers.get("transfer-encoding"))
             raw_cl = (headers.get("content-length") or "").strip()
-            has_body = has_te or (raw_cl.isdigit() and int(raw_cl) > 0)
+            cl_val = _parse_content_length(raw_cl)
+            has_body = has_te or (cl_val is not None and cl_val > 0)
             if has_body:
                 ct_raw = (headers.get("content-type") or "").strip()
                 media_type = ct_raw.split(";", 1)[0].strip().lower()
@@ -1305,12 +873,164 @@ def create_hub_asgi_app(
                 await resp(scope, receive, send)
                 return
 
+            try:
+                eff_scheme = _effective_scheme(scope, headers, remote_addr)
+            except RouteError as exc:
+                resp = _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status, details=exc.details))
+                await resp(scope, receive, send)
+                return
+
+            server_info = scope.get("server")
+            server_port = (
+                server_info[1]
+                if isinstance(server_info, (tuple, list)) and len(server_info) >= 2
+                else port
+            )
+            listener_scheme = "https" if str(scope.get("scheme") or "http").lower() == "https" else "http"
+            if (
+                isinstance(server_port, int)
+                and not isinstance(server_port, bool)
+                and 1 <= server_port <= 65535
+                and hub_kernel.runtime_port != server_port
+            ):
+                hub_kernel.set_runtime_bind(
+                    scheme=listener_scheme,
+                    host=bind_host,
+                    port=server_port,
+                    insecure_tls=bool(hub_kernel.runtime_insecure_tls),
+                )
+            req_meta: dict[str, Any] = {
+                "scheme": eff_scheme,
+                "port": server_port,
+                "remoteAddr": remote_addr,
+            }
+
+            def _make_forward_scope(body_len: int | None) -> dict[str, Any]:
+                fwd = dict(scope)
+                fwd["path"] = "/mcp"
+                fwd["raw_path"] = b"/mcp"
+                if body_len is not None:
+                    rewritten_headers = [
+                        (hk, hv)
+                        for (hk, hv) in (scope.get("headers") or [])
+                        if hk.lower() not in (b"content-length", b"transfer-encoding")
+                    ]
+                    rewritten_headers.append((b"content-length", str(body_len).encode("ascii")))
+                    fwd["headers"] = rewritten_headers
+                return fwd
+
+            def _validate_rpc_item(
+                rpc_item: Any,
+            ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, bool]:
+                """Validate and normalize one JSON-RPC 2.0 object before FastMCP dispatch.
+
+                Returns `(forward_item_or_None, immediate_error_or_None, is_bad_request, is_notification)`.
+                """
+                if not isinstance(rpc_item, dict):
+                    return (
+                        None,
+                        _jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "JSON-RPC message must be an object"),
+                        True,
+                        False,
+                    )
+                has_id = "id" in rpc_item
+                req_id = rpc_item.get("id")
+                if rpc_item.get("jsonrpc") != "2.0":
+                    return (
+                        None,
+                        _jsonrpc_err(
+                            req_id if has_id else None,
+                            JSONRPC_INVALID_REQUEST,
+                            "Invalid jsonrpc version; expected '2.0'",
+                        ),
+                        True,
+                        False,
+                    )
+                if "method" not in rpc_item and ("result" in rpc_item or "error" in rpc_item):
+                    return None, None, False, True
+                if has_id and (req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+                    return (
+                        None,
+                        _jsonrpc_err(
+                            None,
+                            JSONRPC_INVALID_REQUEST,
+                            "JSON-RPC 'id' must be a non-null string or integer",
+                        ),
+                        True,
+                        False,
+                    )
+                rpc_method = rpc_item.get("method")
+                if not isinstance(rpc_method, str) or not rpc_method.strip():
+                    return (
+                        None,
+                        _jsonrpc_err(
+                            req_id if has_id else None,
+                            JSONRPC_INVALID_REQUEST,
+                            "Missing or invalid 'method'",
+                        ),
+                        True,
+                        False,
+                    )
+                rpc_params = rpc_item.get("params")
+                if rpc_params is not None and not isinstance(rpc_params, dict):
+                    if not has_id:
+                        return None, None, False, True
+                    return (
+                        None,
+                        _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'params' must be an object"),
+                        False,
+                        False,
+                    )
+                if not has_id:
+                    return None, None, False, True
+                if rpc_method == "tools/call":
+                    params_dict = rpc_params or {}
+                    rpc_tname = params_dict.get("name")
+                    if not isinstance(rpc_tname, str) or not rpc_tname.strip():
+                        return (
+                            None,
+                            _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "Missing required param 'name'"),
+                            False,
+                            False,
+                        )
+                    raw_args = params_dict.get("arguments")
+                    if raw_args is not None and not isinstance(raw_args, dict):
+                        return (
+                            None,
+                            _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, "'arguments' must be an object"),
+                            False,
+                            False,
+                        )
+                    norm_args, val_err = validate_mcp_tool_arguments(rpc_tname, raw_args or {})
+                    if val_err is not None or norm_args is None:
+                        return (
+                            None,
+                            _jsonrpc_err(req_id, JSONRPC_INVALID_PARAMS, val_err or "Invalid arguments"),
+                            False,
+                            False,
+                        )
+                    clean_norm = {k: v for k, v in norm_args.items() if v is not None}
+                    if clean_norm != (raw_args or {}):
+                        updated_item = dict(rpc_item)
+                        updated_params = dict(params_dict)
+                        updated_params["arguments"] = clean_norm
+                        updated_item["params"] = updated_params
+                        return updated_item, None, False, False
+                return rpc_item, None, False, False
+
             eff_receive: Receive = receive
             updated_content_length: int | None = None
-            batch_errors: list[dict[str, Any]] = []
+            batch_payload: list[Any] | None = None
+            body_consumed = False
             if method == "POST":
                 raw_cl = (headers.get("content-length") or "").strip()
-                if raw_cl.isdigit() and int(raw_cl) > _MAX_JSON_BODY_BYTES:
+                try:
+                    cl_val = _parse_content_length(raw_cl)
+                except RouteError as exc:
+                    resp = _json_resp(exc.status, err_envelope(exc.code, exc.message, status=exc.status))
+                    await resp(scope, receive, send)
+                    return
+                if cl_val is not None and cl_val > _MAX_JSON_BODY_BYTES:
                     resp = _json_resp(413, err_envelope("PAYLOAD_TOO_LARGE", "Payload Too Large", status=413))
                     await resp(scope, receive, send)
                     return
@@ -1330,6 +1050,7 @@ def create_hub_asgi_app(
                         chunks.append(chunk)
                     if not msg.get("more_body", False):
                         break
+                body_consumed = True
                 buffered_body = b"".join(chunks)
                 if buffered_body:
                     ct_raw = (headers.get("content-type") or "").strip()
@@ -1354,77 +1075,41 @@ def create_hub_asgi_app(
                     except (UnicodeDecodeError, ValueError) as exc:
                         resp = _json_resp(
                             400,
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {
-                                    "code": JSONRPC_PARSE_ERROR,
-                                    "message": f"Parse error: {exc}",
-                                },
-                            },
+                            _jsonrpc_err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}"),
                         )
                         await resp(scope, receive, send)
                         return
-                    # Normalize camelCase <-> snake_case tool arguments before FastMCP Pydantic validation,
-                    # returning JSON-RPC -32602 on conflicting duplicates or unknown parameters (1:1 with stdlib /mcp).
-                    is_batch_rpc = isinstance(parsed_rpc, list)
-                    rpc_items = parsed_rpc if is_batch_rpc else ([parsed_rpc] if isinstance(parsed_rpc, dict) else [])
-                    mutated_rpc = False
-                    batch_errors: list[dict[str, Any]] = []
-                    remaining_batch_items: list[Any] = []
-                    for rpc_item in rpc_items:
-                        if not isinstance(rpc_item, dict) or rpc_item.get("method") != "tools/call":
-                            if is_batch_rpc:
-                                remaining_batch_items.append(rpc_item)
-                            continue
-                        rpc_params = rpc_item.get("params")
-                        if not isinstance(rpc_params, dict):
-                            if is_batch_rpc:
-                                remaining_batch_items.append(rpc_item)
-                            continue
-                        rpc_tname = rpc_params.get("name")
-                        rpc_args = rpc_params.get("arguments")
-                        if not isinstance(rpc_tname, str) or rpc_tname not in _TOOLS_BY_NAME or not isinstance(rpc_args, dict):
-                            if is_batch_rpc:
-                                remaining_batch_items.append(rpc_item)
-                            continue
-                        norm_args, norm_err = normalize_mcp_tool_arguments(rpc_tname, rpc_args)
-                        if norm_err is None:
-                            schema = _TOOLS_BY_NAME[rpc_tname].get("inputSchema") or {}
-                            if schema.get("additionalProperties") is False:
-                                unknown = sorted(k for k in norm_args if k not in (schema.get("properties") or {}))
-                                if unknown:
-                                    norm_err = f"Unknown parameter(s) for {rpc_tname}: {', '.join(unknown)}"
-                        if norm_err is not None:
-                            err_payload = {
-                                "jsonrpc": "2.0",
-                                "id": rpc_item.get("id"),
-                                "error": {
-                                    "code": JSONRPC_INVALID_PARAMS,
-                                    "message": norm_err,
-                                },
-                            }
-                            if not is_batch_rpc:
-                                resp = _json_resp(200, err_payload)
-                                await resp(scope, receive, send)
-                                return
-                            if "id" in rpc_item:
-                                batch_errors.append(err_payload)
-                            mutated_rpc = True
-                            continue
-                        if norm_args != rpc_args:
-                            rpc_params["arguments"] = norm_args
-                            mutated_rpc = True
-                        if is_batch_rpc:
-                            remaining_batch_items.append(rpc_item)
-                    if is_batch_rpc and batch_errors and not remaining_batch_items:
-                        resp = _json_resp(200, batch_errors)
-                        await resp(scope, receive, send)
-                        return
-                    if mutated_rpc:
-                        outbound_rpc = remaining_batch_items if is_batch_rpc else parsed_rpc
-                        buffered_body = json.dumps(outbound_rpc, ensure_ascii=False).encode("utf-8")
-                        updated_content_length = len(buffered_body)
+
+                    if isinstance(parsed_rpc, list):
+                        if not parsed_rpc:
+                            resp = _json_resp(
+                                400,
+                                _jsonrpc_err(None, JSONRPC_INVALID_REQUEST, "Empty JSON-RPC batch"),
+                            )
+                            await resp(scope, receive, send)
+                            return
+                        if len(parsed_rpc) > _MAX_BATCH_SIZE:
+                            resp = _json_resp(
+                                400,
+                                _jsonrpc_err(
+                                    None,
+                                    JSONRPC_INVALID_REQUEST,
+                                    f"JSON-RPC batch size exceeds maximum ({_MAX_BATCH_SIZE})",
+                                ),
+                            )
+                            await resp(scope, receive, send)
+                            return
+                        batch_payload = parsed_rpc
+                    else:
+                        fwd_item, imm_err, is_bad_req, is_notif = _validate_rpc_item(parsed_rpc)
+                        if imm_err is not None:
+                            resp = _json_resp(400 if is_bad_req else 200, imm_err)
+                            await resp(scope, receive, send)
+                            return
+                        if not is_notif and fwd_item is not None and fwd_item != parsed_rpc:
+                            buffered_body = json.dumps(fwd_item, ensure_ascii=False).encode("utf-8")
+                            updated_content_length = len(buffered_body)
+
                 sent_body = False
 
                 async def _capped_receive() -> dict[str, Any]:
@@ -1436,51 +1121,95 @@ def create_hub_asgi_app(
 
                 eff_receive = _capped_receive
 
+            disconnected_flag = False
+
+            async def _mcp_is_disconnected() -> bool:
+                nonlocal disconnected_flag
+                if not body_consumed:
+                    return False
+                if not disconnected_flag:
+                    message: dict[str, Any] = {}
+                    with anyio.CancelScope() as cs:
+                        cs.cancel()
+                        message = await receive()
+                    if message.get("type") == "http.disconnect":
+                        disconnected_flag = True
+                return disconnected_flag
+
             token = auth_context_var.set(auth_ctx)
+            meta_token = request_meta_var.set(req_meta)
+            disc_token = disconnect_checker_var.set(_mcp_is_disconnected if body_consumed else None)
             try:
-                forward_scope = dict(scope)
-                forward_scope["path"] = "/mcp"
-                forward_scope["raw_path"] = b"/mcp"
-                if updated_content_length is not None:
-                    rewritten_headers = [
-                        (hk, hv)
-                        for (hk, hv) in (scope.get("headers") or [])
-                        if hk.lower() != b"content-length"
-                    ]
-                    rewritten_headers.append((b"content-length", str(updated_content_length).encode("ascii")))
-                    forward_scope["headers"] = rewritten_headers
-                if batch_errors:
-                    captured_status = 200
-                    captured_chunks: list[bytes] = []
+                if batch_payload is not None:
+                    async def _forward_one_to_fastmcp(payload_bytes: bytes) -> tuple[int, bytes]:
+                        fwd_scope = _make_forward_scope(len(payload_bytes))
+                        item_sent = False
 
-                    async def _capture_send(message: dict[str, Any]) -> None:
-                        nonlocal captured_status
-                        mtype = message.get("type")
-                        if mtype == "http.response.start":
-                            captured_status = int(message.get("status", 200))
-                        elif mtype == "http.response.body":
-                            chunk = message.get("body") or b""
-                            if chunk:
-                                captured_chunks.append(chunk)
+                        async def _one_receive() -> dict[str, Any]:
+                            nonlocal item_sent
+                            if not item_sent:
+                                item_sent = True
+                                return {"type": "http.request", "body": payload_bytes, "more_body": False}
+                            return {"type": "http.request", "body": b"", "more_body": False}
 
-                    await mcp_starlette_app(forward_scope, eff_receive, _capture_send)
-                    merged_batch: list[Any] = []
-                    raw_downstream = b"".join(captured_chunks)
-                    if captured_status == 200 and raw_downstream:
-                        try:
-                            ds_parsed = json.loads(raw_downstream.decode("utf-8"))
-                            if isinstance(ds_parsed, list):
-                                merged_batch.extend(ds_parsed)
-                            elif isinstance(ds_parsed, dict):
-                                merged_batch.append(ds_parsed)
-                        except (UnicodeDecodeError, ValueError):
-                            pass
-                    merged_batch.extend(batch_errors)
-                    resp = _json_resp(200, merged_batch)
+                        cap_status = 200
+                        cap_chunks: list[bytes] = []
+
+                        async def _cap_send(message: dict[str, Any]) -> None:
+                            nonlocal cap_status
+                            mtype = message.get("type")
+                            if mtype == "http.response.start":
+                                cap_status = int(message.get("status", 200))
+                            elif mtype == "http.response.body":
+                                chunk = message.get("body") or b""
+                                if chunk:
+                                    cap_chunks.append(chunk)
+
+                        await mcp_starlette_app(fwd_scope, _one_receive, _cap_send)
+                        return cap_status, b"".join(cap_chunks)
+
+                    batch_responses: list[dict[str, Any]] = []
+                    for rpc_item in batch_payload:
+                        fwd_item, imm_err, _, is_notif = _validate_rpc_item(rpc_item)
+                        if imm_err is not None:
+                            batch_responses.append(imm_err)
+                            continue
+                        if is_notif or fwd_item is None:
+                            continue
+                        item_bytes = json.dumps(fwd_item, ensure_ascii=False).encode("utf-8")
+                        cap_status, cap_raw = await _forward_one_to_fastmcp(item_bytes)
+                        parsed_item_resp: Any = None
+                        if cap_raw:
+                            try:
+                                parsed_item_resp = json.loads(cap_raw.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError):
+                                parsed_item_resp = None
+                        if isinstance(parsed_item_resp, dict):
+                            batch_responses.append(parsed_item_resp)
+                        else:
+                            batch_responses.append(
+                                _jsonrpc_err(
+                                    fwd_item.get("id"),
+                                    JSONRPC_INTERNAL_ERROR,
+                                    f"Upstream MCP error (HTTP {cap_status})",
+                                )
+                            )
+                    if not batch_responses:
+                        resp = Response(
+                            content=b"",
+                            status_code=202,
+                            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                        )
+                    else:
+                        resp = _json_resp(200, batch_responses)
                     await resp(scope, receive, send)
                     return
+
+                forward_scope = _make_forward_scope(updated_content_length)
                 await mcp_starlette_app(forward_scope, eff_receive, send)
             finally:
+                disconnect_checker_var.reset(disc_token)
+                request_meta_var.reset(meta_token)
                 auth_context_var.reset(token)
 
     @asynccontextmanager
@@ -1621,23 +1350,26 @@ def create_hub_asgi_app(
             return Response(content=b"", status_code=200, media_type="text/event-stream; charset=utf-8", headers=sse_headers)
 
         heartbeat_s = hub_kernel.sse_hub.heartbeat_s
+        loop = asyncio.get_running_loop()
+        wakeup = asyncio.Event()
+
+        def _on_notify() -> None:
+            try:
+                loop.call_soon_threadsafe(wakeup.set)
+            except RuntimeError:
+                pass
+
+        try:
+            with anyio.CancelScope(shield=True):
+                pre_client = await anyio.to_thread.run_sync(
+                    lambda: hub_kernel.sse_hub.subscribe(on_notify=_on_notify)
+                )
+        except SseCapacityError as exc:
+            return _json_resp(503, err_envelope("SSE_CAPACITY_EXCEEDED", str(exc), status=503))
 
         async def _stream_frames() -> AsyncIterator[bytes]:
-            loop = asyncio.get_running_loop()
-            wakeup = asyncio.Event()
-
-            def _on_notify() -> None:
-                try:
-                    loop.call_soon_threadsafe(wakeup.set)
-                except RuntimeError:
-                    pass
-
-            client = None
+            client = pre_client
             try:
-                with anyio.CancelScope(shield=True):
-                    client = await anyio.to_thread.run_sync(
-                        lambda: hub_kernel.sse_hub.subscribe(on_notify=_on_notify)
-                    )
                 await asyncio.sleep(0)
                 last_sent = time.monotonic()
                 while True:
@@ -1709,7 +1441,8 @@ def create_hub_asgi_app(
                     else _MAX_JSON_BODY_BYTES
                 )
                 raw_cl = (headers.get("content-length") or "").strip()
-                if raw_cl.isdigit() and int(raw_cl) > max_size:
+                cl_val = _parse_content_length(raw_cl)
+                if cl_val is not None and cl_val > max_size:
                     raise RouteError(413, "Payload Too Large", code="PAYLOAD_TOO_LARGE")
                 chunks: list[bytes] = []
                 total = 0
@@ -1754,22 +1487,17 @@ def create_hub_asgi_app(
                     else None
                 )
                 if m_stage_dl is not None:
+                    if hub_kernel.plugin_host.is_auth_fail_closed:
+                        return _json_resp(401, err_envelope("UNAUTHORIZED", "Unauthorized", status=401))
                     dl_stage_id = m_stage_dl.group(1)
                     raw_stage_tok: str | None = None
-                    auth_hdr_raw = str(headers.get("authorization") or "").strip()
-                    if auth_hdr_raw.startswith("Bearer "):
-                        cand_tok = auth_hdr_raw[7:].strip()
-                        if STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
-                            raw_stage_tok = cand_tok
+                    cand_tok = _extract_bearer_token(headers.get("authorization"))
+                    if cand_tok and STAGE_DOWNLOAD_TOKEN_RE.fullmatch(cand_tok):
+                        raw_stage_tok = cand_tok
 
                     dl_auth_ctx: AuthContext | None = None
                     token_valid = False
                     if raw_stage_tok:
-                        if not hub_kernel.plugin_host.is_module_enabled("jobs"):
-                            return _json_resp(
-                                404,
-                                err_envelope("NOT_FOUND", f"Not found: {method} {norm_path}", status=404),
-                            )
                         try:
                             token_valid = await anyio.to_thread.run_sync(
                                 lambda: get_stage_store(hub_kernel).verify_download_token(
@@ -1800,7 +1528,20 @@ def create_hub_asgi_app(
                             raw_token=raw_stage_tok if token_valid else None,
                         )
                     )
-                    blob_size = int(blob_path.stat().st_size)
+
+                    def _open_blob_and_size() -> tuple[Any, int]:
+                        try:
+                            fh_obj = open(blob_path, "rb")
+                        except OSError as exc:
+                            raise RouteError(404, f"Stage archive not found: {dl_stage_id}", code="STAGE_NOT_FOUND") from exc
+                        try:
+                            return fh_obj, int(os.fstat(fh_obj.fileno()).st_size)
+                        except Exception:
+                            fh_obj.close()
+                            raise
+
+                    with anyio.CancelScope(shield=True):
+                        opened_fh, blob_size = await anyio.to_thread.run_sync(_open_blob_and_size)
                     dl_headers = {
                         "Content-Length": str(blob_size),
                         "X-REXP-Stage-Sha256": str(stage_meta["stageId"]),
@@ -1808,6 +1549,11 @@ def create_hub_asgi_app(
                         "X-Content-Type-Options": "nosniff",
                     }
                     if method == "HEAD":
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await anyio.to_thread.run_sync(opened_fh.close)
+                        except BaseException:
+                            opened_fh.close()
                         return Response(
                             content=b"",
                             status_code=200,
@@ -1816,15 +1562,21 @@ def create_hub_asgi_app(
                         )
 
                     async def _stream_stage_blob() -> AsyncIterator[bytes]:
-                        fh = await anyio.to_thread.run_sync(lambda: open(blob_path, "rb"))
                         try:
                             while True:
-                                chunk = await anyio.to_thread.run_sync(fh.read, _STAGE_STREAM_CHUNK_BYTES)
+                                chunk = await anyio.to_thread.run_sync(opened_fh.read, _STAGE_STREAM_CHUNK_BYTES)
                                 if not chunk:
                                     break
                                 yield chunk
                         finally:
-                            await anyio.to_thread.run_sync(fh.close)
+                            try:
+                                with anyio.CancelScope(shield=True):
+                                    await anyio.to_thread.run_sync(opened_fh.close)
+                            except BaseException:
+                                try:
+                                    opened_fh.close()
+                                except Exception:
+                                    pass
 
                     return StreamingResponse(
                         _stream_stage_blob(),
@@ -1873,6 +1625,7 @@ def create_hub_asgi_app(
                     else port
                 )
                 eff_scheme = _effective_scheme(request.scope, headers, remote_addr)
+                listener_scheme = "https" if str(request.scope.get("scheme") or "http").lower() == "https" else "http"
                 if (
                     isinstance(server_port, int)
                     and not isinstance(server_port, bool)
@@ -1880,7 +1633,7 @@ def create_hub_asgi_app(
                     and hub_kernel.runtime_port != server_port
                 ):
                     hub_kernel.set_runtime_bind(
-                        scheme=eff_scheme,
+                        scheme=listener_scheme,
                         host=bind_host,
                         port=server_port,
                         insecure_tls=bool(hub_kernel.runtime_insecure_tls),
@@ -1903,7 +1656,8 @@ def create_hub_asgi_app(
                     stage_store = await anyio.to_thread.run_sync(get_stage_store, hub_kernel)
                     max_stage = int(stage_store.max_stage_bytes)
                     raw_cl = (headers.get("content-length") or "").strip()
-                    if raw_cl.isdigit() and int(raw_cl) > max_stage:
+                    cl_val = _parse_content_length(raw_cl)
+                    if cl_val is not None and cl_val > max_stage:
                         raise RouteError(
                             413,
                             f"Stage archive exceeds maximum size ({max_stage} bytes)",
@@ -1922,7 +1676,8 @@ def create_hub_asgi_app(
 
                     tmp_path = await anyio.to_thread.run_sync(_alloc_tmp)
                     try:
-                        fh = await anyio.to_thread.run_sync(lambda: open(tmp_path, "wb"))
+                        with anyio.CancelScope(shield=True):
+                            fh = await anyio.to_thread.run_sync(lambda: open(tmp_path, "wb"))
                         total = 0
                         try:
                             async for chunk in request.stream():
@@ -1937,7 +1692,14 @@ def create_hub_asgi_app(
                                     )
                                 await anyio.to_thread.run_sync(fh.write, chunk)
                         finally:
-                            await anyio.to_thread.run_sync(fh.close)
+                            try:
+                                with anyio.CancelScope(shield=True):
+                                    await anyio.to_thread.run_sync(fh.close)
+                            except BaseException:
+                                try:
+                                    fh.close()
+                                except Exception:
+                                    pass
                         req_meta["_raw_archive_path"] = str(tmp_path)
                         handled, payload = await anyio.to_thread.run_sync(
                             lambda: hub_kernel.router.dispatch(
@@ -2001,8 +1763,7 @@ def create_hub_asgi_app(
 
             if norm_path.startswith("/api/v1/hub/") and hub_api is not None:
                 body = await _read_json_obj()
-                auth_hdr = headers.get("authorization", "")
-                token = auth_hdr[7:] if auth_hdr.startswith("Bearer ") else ""
+                token = _extract_bearer_token(headers.get("authorization"))
                 dispatch_method = "GET" if method == "HEAD" else method
                 result = await anyio.to_thread.run_sync(
                     lambda: hub_api.dispatch(dispatch_method, norm_path, query, body, token=token)
@@ -2094,21 +1855,26 @@ def create_hub_asgi_app(
                 return _bytes_resp(_FALLBACK_HTML, "text/html; charset=utf-8", "no-store")
             return _json_resp(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
 
-        try:
-            candidate = (root_dir / rel).resolve()
-        except OSError:
+        def _load_spa_asset() -> tuple[str, bytes, str, str]:
+            try:
+                candidate = (root_dir / rel).resolve()
+            except OSError:
+                return ("invalid", b"", "", "")
+            if candidate.is_relative_to(root_dir) and candidate.is_file():
+                assets_dir = (root_dir / "assets").resolve()
+                is_hashed = candidate.is_relative_to(assets_dir)
+                cache = "public, max-age=31536000, immutable" if is_hashed else "no-store"
+                return ("ok", candidate.read_bytes(), _content_type_for(candidate), cache)
+            if not has_ext or clean_path in ("/", "/index.html"):
+                index_file = root_dir / "index.html"
+                return ("ok", index_file.read_bytes(), "text/html; charset=utf-8", "no-store")
+            return ("not_found", b"", "", "")
+
+        kind, payload_bytes, ctype, cache_ctrl = await anyio.to_thread.run_sync(_load_spa_asset)
+        if kind == "invalid":
             return _json_resp(400, err_envelope("INVALID_PATH", "Invalid static asset path", status=400))
-
-        if candidate.is_relative_to(root_dir) and candidate.is_file():
-            assets_dir = (root_dir / "assets").resolve()
-            is_hashed = candidate.is_relative_to(assets_dir)
-            cache = "public, max-age=31536000, immutable" if is_hashed else "no-store"
-            return _bytes_resp(candidate.read_bytes(), _content_type_for(candidate), cache)
-
-        if not has_ext or clean_path in ("/", "/index.html"):
-            index_file = root_dir / "index.html"
-            return _bytes_resp(index_file.read_bytes(), "text/html; charset=utf-8", "no-store")
-
+        if kind == "ok":
+            return _bytes_resp(payload_bytes, ctype, cache_ctrl)
         return _json_resp(404, err_envelope("NOT_FOUND", f"Asset not found: {clean_path}", status=404))
 
     return app
@@ -2168,4 +1934,5 @@ def serve_hub_asgi(
         log_level=log_level,
         access_log=False,
         proxy_headers=False,
+        limit_concurrency=256,
     )

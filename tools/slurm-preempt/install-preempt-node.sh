@@ -26,6 +26,7 @@ UNIT_DST="${UNIT_DST:-/etc/systemd/system/rexp-preemptd.service}"
 RUNTIME_DIR="${RUNTIME_DIR:-/run/rexp-preempt}"
 STATE_DIR="${STATE_DIR:-/var/lib/rexp-preempt}"
 LOG_DIR="${LOG_DIR:-/var/log/rexp-preempt}"
+ENROOT_MOUNTS_DIR="${ENROOT_MOUNTS_DIR:-/etc/enroot/mounts.d}"
 
 UNINSTALL=0
 GATE_SRC=""
@@ -53,6 +54,12 @@ if [ -z "$HOOK_DIR" ] || [ "$HOOK_DIR" = "/" ] || [ "$HOOK_DIR" = "." ]; then
     echo "ERROR: invalid --hook-dir: '${HOOK_DIR}'" >&2
     exit 2
 fi
+case "$HOOK_DIR" in
+    *[[:space:]]*)
+        echo "ERROR: --hook-dir must not contain whitespace: '${HOOK_DIR}'" >&2
+        exit 2
+        ;;
+esac
 HOOK_DIR="${HOOK_DIR%/}"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -102,7 +109,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
             fi
         fi
     done
-    rm -f /etc/enroot/mounts.d/50-rexp-task-prolog.fstab 2>/dev/null || true
+    rm -f "${ENROOT_MOUNTS_DIR}/50-rexp-task-prolog.fstab" 2>/dev/null || true
     rmdir "$HOOK_DIR" 2>/dev/null || true
     systemctl daemon-reload
     echo "Uninstalled rexp-preemptd service and REXP Slurm hooks from ${HOOK_DIR}."
@@ -183,12 +190,25 @@ _install_hook_atomic "$SCRIPT_DIR/task_prolog_container.sh" "$HOOK_DIR/task_prol
 _install_hook_atomic "$SCRIPT_DIR/prolog.sh" "$HOOK_DIR/prolog.sh"
 _install_hook_atomic "$SCRIPT_DIR/epilog.sh" "$HOOK_DIR/epilog.sh"
 
-# 2b. If Enroot is installed, bind-mount POSIX no-op task_prolog_container.sh into containers
-if [ -d /etc/enroot/mounts.d ]; then
+# 2b. If Enroot is installed, bind-mount POSIX no-op task_prolog_container.sh into containers using HOOK_DIR
+if [ -d "$ENROOT_MOUNTS_DIR" ]; then
+    FSTAB_DST="${ENROOT_MOUNTS_DIR}/50-rexp-task-prolog.fstab"
+    FSTAB_TMP="$(mktemp "${FSTAB_DST}.tmp.XXXXXX")"
     printf '%s/task_prolog_container.sh %s/task_prolog.sh none x-create=file,bind,ro,nosuid,nodev,private 0 -1\n' \
-        "$HOOK_DIR" "$HOOK_DIR" > /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp
-    chmod 0644 /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp
-    mv -f /etc/enroot/mounts.d/50-rexp-task-prolog.fstab.tmp /etc/enroot/mounts.d/50-rexp-task-prolog.fstab
+        "$HOOK_DIR" "$HOOK_DIR" > "$FSTAB_TMP"
+    chmod 0644 "$FSTAB_TMP"
+    mv -f "$FSTAB_TMP" "$FSTAB_DST"
+fi
+
+# 2c. Write root-owned 0644 /etc/rexp/preempt.env when GATE_DST overrides the default path
+mkdir -p "$CONF_DIR"
+if [ "$GATE_DST" != "/usr/local/lib/rexp/librexp_gpu_gate.so" ]; then
+    ENV_DST="${CONF_DIR}/preempt.env"
+    ENV_TMP="$(mktemp "${ENV_DST}.tmp.XXXXXX")"
+    printf 'REXP_GATE_LIB=%s\n' "$GATE_DST" > "$ENV_TMP"
+    chown root:root "$ENV_TMP" 2>/dev/null || true
+    chmod 0644 "$ENV_TMP"
+    mv -f "$ENV_TMP" "$ENV_DST"
 fi
 
 # 3. Generate /etc/rexp/preempt.yaml if absent

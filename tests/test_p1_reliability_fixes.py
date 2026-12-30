@@ -1069,12 +1069,19 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
             self.assertNotIn("scnet", plugin._provider_cache)
 
             # 5. Query filter (?provider=autodl) fetches only autodl
+            from rexp.hub.kernel.contracts import AuthContext as _AuthContext
+
             router = Router()
             plugin.register_routes(router, ctx)
             matched = router.match("GET", "/api/plugins/cloud/instances")
             self.assertIsNotNone(matched)
             handler, _params = matched
-            filtered = handler({"query": {"provider": "autodl"}})
+            filtered = handler(
+                {
+                    "query": {"provider": "autodl"},
+                    "user": _AuthContext(user_id="tester", name="Tester", role="viewer", strategy="none"),
+                }
+            )
             self.assertEqual(list(filtered["providers"].keys()), ["autodl"])
             self.assertEqual([i["id"] for i in filtered["instances"]], ["ad-1"])
 
