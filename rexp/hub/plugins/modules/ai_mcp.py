@@ -1323,11 +1323,49 @@ def get_mcp_tool_description(tool_name: str) -> str:
 
 
 def get_mcp_tool_input_schema(tool_name: str) -> dict[str, Any]:
-    """Return a deep copy of canonical MCP tool `inputSchema` from `MCP_TOOL_SPECS`."""
+    """Return a deep copy of canonical MCP tool `inputSchema` from `MCP_TOOL_SPECS`.
+
+    Declares every unambiguous `camelCase <-> snake_case` alias supported by
+    `normalize_tool_arguments` directly in `properties` (while preserving
+    `additionalProperties: false`) so strict client-side JSON-Schema validators
+    accept both casings while still rejecting unknown parameter typos.
+    """
     spec = _TOOLS_BY_NAME.get(str(tool_name or ""))
     if not isinstance(spec, Mapping):
         return {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
-    return copy.deepcopy(spec["inputSchema"])
+    schema = copy.deepcopy(spec["inputSchema"])
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        alias_map = _build_property_alias_map(props)
+        for alt_key, canonical_key in alias_map.items():
+            if alt_key == canonical_key or alt_key in props:
+                continue
+            orig_prop = props.get(canonical_key)
+            if not isinstance(orig_prop, Mapping):
+                continue
+            alias_prop = copy.deepcopy(dict(orig_prop))
+            alias_prop.pop("default", None)
+            orig_desc = str(alias_prop.get("description") or "").strip()
+            alias_prop["description"] = (
+                f"Alias of '{canonical_key}'. {orig_desc}" if orig_desc else f"Alias of '{canonical_key}'."
+            )
+            props[alt_key] = alias_prop
+        # Mirror nested inline file `contentBase64` <-> `content_base64` alias in schema
+        for fkey in ("files", "inline_files", "inlineFiles"):
+            fprop = props.get(fkey)
+            if isinstance(fprop, dict):
+                items = fprop.get("items")
+                if isinstance(items, dict) and isinstance(items.get("properties"), dict):
+                    item_props = items["properties"]
+                    if "contentBase64" in item_props and "content_base64" not in item_props:
+                        b64_alias = copy.deepcopy(dict(item_props["contentBase64"]))
+                        b64_alias.pop("default", None)
+                        orig_d = str(b64_alias.get("description") or "").strip()
+                        b64_alias["description"] = (
+                            f"Alias of 'contentBase64'. {orig_d}" if orig_d else "Alias of 'contentBase64'."
+                        )
+                        item_props["content_base64"] = b64_alias
+    return schema
 
 
 def _to_snake_case(name: str) -> str:
@@ -2494,7 +2532,7 @@ class AiMcpModulePlugin:
                     {
                         "name": spec["name"],
                         "description": spec["description"],
-                        "inputSchema": spec["inputSchema"],
+                        "inputSchema": get_mcp_tool_input_schema(spec["name"]),
                         "annotations": dict(spec.get("annotations") or {}),
                     }
                     for spec in MCP_TOOL_SPECS

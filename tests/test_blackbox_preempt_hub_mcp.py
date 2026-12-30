@@ -807,20 +807,35 @@ class TestBlackboxPreemptionHubAndMcp(unittest.TestCase):
                     with self.assertRaises(ToolError, msg=f"Stdio {bad_tool}({bad_args}) should fail validation"):
                         asyncio.run(stdio_unified.call_tool(bad_tool, bad_args))
 
-                # Verify Milestone 4 parameter extensions across all 3 transports
+                # Verify Milestone 4 + camelCase alias properties across all 3 transports
                 for props_src in (
                     set((http_by_name["slurm_submit_job"]["inputSchema"].get("properties") or {}).keys()),
                     set((asgi_by_name["slurm_submit_job"].inputSchema.get("properties") or {}).keys()),
                     set((stdio_by_name["slurm_submit_job"].inputSchema.get("properties") or {}).keys()),
                 ):
-                    self.assertIn("candidate_nodes", props_src)
-                    self.assertIn("project", props_src)
+                    for expected_key in (
+                        "candidate_nodes",
+                        "candidateNodes",
+                        "project",
+                        "stage_id",
+                        "stageId",
+                        "stage_target_dir",
+                        "stageTargetDir",
+                        "gpu_count",
+                        "gpuCount",
+                        "gpu_type",
+                        "gpuType",
+                        "container_image",
+                        "containerImage",
+                    ):
+                        self.assertIn(expected_key, props_src)
                 for props_src in (
                     set((http_by_name["slurm_capabilities"]["inputSchema"].get("properties") or {}).keys()),
                     set((asgi_by_name["slurm_capabilities"].inputSchema.get("properties") or {}).keys()),
                     set((stdio_by_name["slurm_capabilities"].inputSchema.get("properties") or {}).keys()),
                 ):
                     self.assertIn("include_env", props_src)
+                    self.assertIn("includeEnv", props_src)
 
                 # Verify HTTP /mcp slurm_submit_job accepts snake_case inline_files/stage_id and rejects legacy camelCase stageId!
                 st_http_inline, _, http_inline_doc = _http_json(
