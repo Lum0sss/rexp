@@ -2183,10 +2183,11 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
 
             #    (b2) Exact 30-tool inputSchema property-key equality across HTTP /mcp, ASGI FastMCP, and Stdio MCP (P1-14)
             from rexp.hub.mcp import build_hub_mcp
+            from rexp.hub.plugins.modules.ai_mcp import get_mcp_tool_input_schema
 
             stdio_30 = build_hub_mcp(base_url=f"http://127.0.0.1:{srv.port}", include_legacy=False)
             http_prop_map = {
-                spec["name"]: set((spec["inputSchema"].get("properties") or {}).keys())
+                spec["name"]: set((get_mcp_tool_input_schema(spec["name"]).get("properties") or {}).keys())
                 for spec in MCP_TOOL_SPECS
             }
             asgi_prop_map = {
@@ -2210,11 +2211,12 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
                     stdio_prop_map[tname],
                     f"HTTP vs Stdio inputSchema properties mismatch for {tname}",
                 )
-            self.assertTrue({"stage_id", "stage_target_dir", "inline_files"} <= http_prop_map["slurm_submit_job"])
-            self.assertNotIn("stageId", http_prop_map["slurm_submit_job"])
-            self.assertNotIn("stageTargetDir", http_prop_map["slurm_submit_job"])
-            self.assertNotIn("inlineFiles", http_prop_map["slurm_submit_job"])
+            self.assertTrue(
+                {"stage_id", "stageId", "stage_target_dir", "stageTargetDir", "inline_files", "inlineFiles"}
+                <= http_prop_map["slurm_submit_job"]
+            )
             self.assertIn("ttlSeconds", http_prop_map["slurm_stage_files"])
+            self.assertIn("ttl_seconds", http_prop_map["slurm_stage_files"])
             self.assertIn("ttlSeconds", asgi_prop_map["slurm_stage_files"])
             self.assertIn("ttlSeconds", stdio_prop_map["slurm_stage_files"])
 
