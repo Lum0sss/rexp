@@ -835,6 +835,44 @@ class TestP1WaitBrokerAndEnvCache(unittest.TestCase):
         finally:
             kernel.stop()
 
+    def test_p1_10d_plugin_host_start_all_invokes_enabled_module_start_hooks(self) -> None:
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
+        try:
+            started_enabled: list[str] = []
+            started_disabled: list[str] = []
+
+            class _EnabledMod:
+                id = "test-enabled-mod"
+                name = "Enabled Mod"
+                version = "0.1.0"
+                description = "test"
+
+                def start(self, ctx: Any) -> None:
+                    started_enabled.append(getattr(ctx, "plugin_id", ""))
+
+                def register_routes(self, router: Any, ctx: Any) -> None:
+                    return None
+
+            class _DisabledMod:
+                id = "test-disabled-mod"
+                name = "Disabled Mod"
+                version = "0.1.0"
+                description = "test"
+
+                def start(self, ctx: Any) -> None:
+                    started_disabled.append(getattr(ctx, "plugin_id", ""))
+
+                def register_routes(self, router: Any, ctx: Any) -> None:
+                    return None
+
+            kernel.plugin_host.register_module(_EnabledMod(), enabled=True)
+            kernel.plugin_host.register_module(_DisabledMod(), enabled=False)
+            kernel.plugin_host.start_all()
+            self.assertEqual(started_enabled, ["test-enabled-mod"])
+            self.assertEqual(started_disabled, [])
+        finally:
+            kernel.stop()
+
 
 class TestP1ContainerPlacementStagingAndClient(unittest.TestCase):
     def test_p1_11_pyxis_non_bash_multinode_and_deferred_log_rejection(self) -> None:

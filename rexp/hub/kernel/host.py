@@ -857,6 +857,22 @@ class PluginHost:
                     )
 
         with self._lock:
+            mod_snapshot = [(mid, entry["plugin"], entry["enabled"]) for mid, entry in self.modules.items()]
+
+        for mid, plugin, enabled in mod_snapshot:
+            if not enabled or not hasattr(plugin, "start"):
+                continue
+            try:
+                plugin.start(PluginContext(self, "modules", mid))
+            except Exception as exc:
+                _LOG.warning("Module '%s' start hook failed on start_all: %s", mid, exc)
+                self.store.record_event(
+                    level="error",
+                    source=f"module:{mid}",
+                    message=f"Module start failed: {exc}",
+                )
+
+        with self._lock:
             self._started = True
             self._snapshot_plugin_config_digests_locked()
         if self.on_demand.monitoring_active:
