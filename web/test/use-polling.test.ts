@@ -124,3 +124,39 @@ test("polling controller applies bounded exponential backoff on failures and res
 
   ctrl.stop();
 });
+
+test("polling controller treats explicit false return as handled failure and resets on true", async () => {
+  const timers = fakeTimers();
+  let outcome = false;
+  const ctrl = createPollingController(
+    async () => outcome,
+    {
+      intervalMs: 1000,
+      maxBackoffMs: 6000,
+      immediate: true,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+    }
+  );
+
+  ctrl.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ctrl.consecutiveFailures, 1);
+  assert.deepEqual(timers.delays, [2000]);
+
+  await timers.fireNext();
+  assert.equal(ctrl.consecutiveFailures, 2);
+  assert.deepEqual(timers.delays, [2000, 4000]);
+
+  await timers.fireNext();
+  assert.equal(ctrl.consecutiveFailures, 3);
+  assert.deepEqual(timers.delays, [2000, 4000, 6000], "handled failure backoff capped at maxBackoffMs");
+
+  outcome = true;
+  await timers.fireNext();
+  assert.equal(ctrl.consecutiveFailures, 0);
+  assert.deepEqual(timers.delays, [2000, 4000, 6000, 1000], "returning true resets delay to base interval");
+
+  ctrl.stop();
+});

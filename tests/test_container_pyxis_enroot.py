@@ -241,9 +241,27 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             wrap_arg,
         )
         self.assertIn("--query-gpu=uuid --format=csv,noheader", wrap_arg)
+        self.assertIn("/usr/bin/nvidia-smi /opt/bin/nvidia-smi /usr/local/nvidia/bin/nvidia-smi /usr/local/bin/nvidia-smi", wrap_arg)
+        self.assertIn("grep -E '^(GPU|MIG)-'", wrap_arg)
         self.assertIn("env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c", wrap_arg)
         # Ensure srun wrap does not contain --gres
         self.assertNotIn("--gres", wrap_arg)
+
+        # P1-3: Multi-node container job MUST NOT resolve head-node GPU UUIDs in batch preamble
+        mn_spec = SubmitJobSpec(
+            name="pyxis-multinode",
+            command="python train.py",
+            gpu_count=2,
+            nodelist=["node-a", "node-b"],
+            workdir="/tmp",
+        )
+        attach_container_spec(mn_spec, c)
+        mn_argv = build_sbatch_argv(mn_spec, default_log_dir="/tmp")
+        mn_wrap = next(a for a in mn_argv if a.startswith("--wrap="))
+        self.assertNotIn("--query-gpu=uuid", mn_wrap)
+        self.assertNotIn('NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs"', mn_wrap)
+        self.assertIn('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"', mn_wrap)
+        self.assertIn("srun --ntasks=1 --container-image=nvcr.io/nvidia/pytorch:25.01-py3", mn_wrap)
 
     def test_security_hardening_munge_boot_trailing_slash_and_default_workdir(self) -> None:
         # P1-3: MUNGE / Slurm / Boot mounts must be rejected while /var/lib/rexp/enroot/images stays allowed
@@ -962,6 +980,16 @@ class TestContainerHubApiAndCli(unittest.TestCase):
             {"user": {"id": "arc", "role": "admin", "authenticated": True}, "body": {"jobIds": ["1001"], "mode": "all"}},
         )
         self.assertIn("1001", val["active_map"])
+
+    def test_p2_7_remote_image_delete_uses_root_owned_conda_python3_paths(self) -> None:
+        jobs_src = (Path(__file__).resolve().parents[1] / "rexp" / "hub" / "plugins" / "modules" / "jobs.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "/opt/conda/bin/python3 /usr/local/conda/bin/python3 /root/miniconda3/bin/python3 /opt/miniconda3/bin/python3",
+            jobs_src,
+        )
+        self.assertIn('PO=$(stat -Lc %u "$c" 2>/dev/null)', jobs_src)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,10 @@ jobs:
           cache: "pip"
           cache-dependency-path: pyproject.toml
 
+      - name: Verify synced skills & docs are up to date
+        if: matrix.shard == 1
+        run: python tools/sync_skills.py --check
+
       - name: Restore Python virtualenv cache
         id: venv-cache
         uses: actions/cache@v4

@@ -50,6 +50,9 @@ from rexp.hub.kernel.contracts import (
 )
 
 
+from rexp.hub.plugins.collectors._nvidia_cmd import LINUX_NVIDIA_SMI_PATHS
+
+
 class JobNotPendingError(RuntimeError):
     """Raised when an atomic pending-only cancel cannot proceed because the job is not strictly PENDING."""
 
@@ -2020,6 +2023,7 @@ def build_pyxis_srun_command(
     user_command: str,
     *,
     gpu_count: int = 0,
+    multi_node: bool = False,
     extra_mounts: Sequence[str] = (),
     stage_mount_var: str | None = None,
     default_workdir: str | None = None,
@@ -2069,18 +2073,32 @@ def build_pyxis_srun_command(
         "LD_PRELOAD",
     ]
     if int(gpu_count or 0) > 0:
-        # Resolve authoritative GPU UUID(s) inside the Slurm allocation (works identically on
-        # ConstrainDevices=yes remapped cgroups, faulty-GPU-excluded hosts, and multi-GPU allocations)
-        # so nvidia-container-cli never fails with `device error: N: unknown device`.
-        preamble.append(
-            '_rexp_nv_devs="$(nvidia-smi -i "${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}}" '
-            '--query-gpu=uuid --format=csv,noheader 2>/dev/null | paste -sd, -)"'
-        )
-        preamble.append(
-            '_rexp_nv_devs="${_rexp_nv_devs:-${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}}}"'
-        )
-        parts.append('NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs"')
-        parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
+        if multi_node:
+            # Multi-node container job: NEVER resolve head-node GPU UUIDs once in the batch preamble
+            # and export them across peer nodes (UUIDs are node-local). Let Slurm/Pyxis propagate
+            # each node's own allocated GPU devices per rank.
+            parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
+        else:
+            # Single-node container job: resolve authoritative GPU UUID(s) inside the Slurm allocation
+            # using standard Linux nvidia-smi paths + strict exit-code & UUID-line filtering so driver
+            # error text written to stdout can NEVER poison NVIDIA_VISIBLE_DEVICES.
+            nv_paths = " ".join(shlex.quote(p) for p in LINUX_NVIDIA_SMI_PATHS)
+            preamble.append(
+                f'_rexp_nv_smi=""; for _c in {nv_paths}; do '
+                'if [ -x "$_c" ]; then _rexp_nv_smi="$_c"; break; fi; done; '
+                'if [ -z "$_rexp_nv_smi" ]; then _rexp_nv_smi="$(command -v nvidia-smi 2>/dev/null || true)"; fi; '
+                '_rexp_nv_devs=""; '
+                'if [ -n "$_rexp_nv_smi" ] && _rexp_nv_raw="$("$_rexp_nv_smi" '
+                '-i "${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}}" '
+                '--query-gpu=uuid --format=csv,noheader 2>/dev/null)"; then '
+                '_rexp_nv_devs="$(printf \'%s\\n\' "$_rexp_nv_raw" | grep -E \'^(GPU|MIG)-\' | paste -sd, - || true)"; '
+                "fi"
+            )
+            preamble.append(
+                '_rexp_nv_devs="${_rexp_nv_devs:-${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}}}"'
+            )
+            parts.append('NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs"')
+            parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
     else:
         parts.append("NVIDIA_VISIBLE_DEVICES=void")
     parts.extend(
@@ -2246,7 +2264,12 @@ def build_sbatch_argv(spec: SubmitJobSpec, *, default_log_dir: str | None = None
     else:
         wrap_cmd = spec.command
     if container_spec is not None and not getattr(spec, "_container_wrapped", False):
-        wrap_cmd = build_pyxis_srun_command(container_spec, wrap_cmd, gpu_count=spec.gpu_count)
+        wrap_cmd = build_pyxis_srun_command(
+            container_spec,
+            wrap_cmd,
+            gpu_count=spec.gpu_count,
+            multi_node=(len(spec.nodelist) > 1),
+        )
     argv.append(f"--wrap={wrap_cmd}")
     return argv
 

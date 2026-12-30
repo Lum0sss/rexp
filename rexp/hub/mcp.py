@@ -8,88 +8,15 @@ from __future__ import annotations
 
 import functools
 import inspect
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Mapping, Optional
 
 try:
-    from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
+    from pydantic import StrictBool
 except ImportError:  # pragma: no cover - defensive fallback
     StrictBool = bool  # type: ignore[misc, assignment]
-    StrictInt = int  # type: ignore[misc, assignment]
-    StrictFloat = float  # type: ignore[misc, assignment]
-    StrictStr = str  # type: ignore[misc, assignment]
 
 from rexp.hub.client import HubClient, HubClientError
 from rexp.hub.plugins.modules import ai_mcp as _ai_mcp
-
-_StrictNumber = Union[StrictInt, StrictFloat]
-
-
-def _schema_prop_to_strict_type(prop_schema: Mapping[str, Any]) -> Any:
-    expected = prop_schema.get("type")
-    if expected == "string":
-        return StrictStr
-    if expected == "integer":
-        return StrictInt
-    if expected == "number":
-        return _StrictNumber
-    if expected == "boolean":
-        return StrictBool
-    if expected == "array":
-        item_schema = prop_schema.get("items") if isinstance(prop_schema.get("items"), Mapping) else {}
-        item_type = item_schema.get("type")
-        if item_type == "string":
-            return list[StrictStr]
-        if item_type == "integer":
-            return list[StrictInt]
-        if item_type == "number":
-            return list[_StrictNumber]
-        if item_type == "boolean":
-            return list[StrictBool]
-        if item_type == "object":
-            return list[dict[str, Any]]
-        return list[Any]
-    if expected == "object":
-        ap = prop_schema.get("additionalProperties")
-        if isinstance(ap, Mapping) and ap.get("type") == "string":
-            return dict[str, StrictStr]
-        return dict[str, Any]
-    return Any
-
-
-def _build_strict_signature_for_tool(tool_name: str, return_annotation: Any) -> tuple[inspect.Signature, dict[str, Any]]:
-    spec = _ai_mcp._TOOLS_BY_NAME.get(tool_name) or {}
-    schema = spec.get("inputSchema") if isinstance(spec.get("inputSchema"), Mapping) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
-    required_set = set(schema.get("required") or ())
-
-    params: list[inspect.Parameter] = []
-    annotations: dict[str, Any] = {"return": return_annotation}
-    ordered_keys = [k for k in props if k in required_set] + [k for k in props if k not in required_set]
-    for key in ordered_keys:
-        prop_schema = props[key] if isinstance(props[key], Mapping) else {}
-        py_type = _schema_prop_to_strict_type(prop_schema)
-        if key in required_set:
-            annotations[key] = py_type
-            params.append(
-                inspect.Parameter(
-                    key,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    annotation=py_type,
-                )
-            )
-        else:
-            default_val = prop_schema.get("default", None)
-            opt_type = Optional[py_type]
-            annotations[key] = opt_type
-            params.append(
-                inspect.Parameter(
-                    key,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    default=default_val,
-                    annotation=opt_type,
-                )
-            )
-    return inspect.Signature(params, return_annotation=return_annotation), annotations
 
 
 def _tool_annotations_dict(tool_name: str) -> dict:
@@ -142,7 +69,11 @@ def build_hub_mcp(
 
         def _register(fn):
             sig = inspect.signature(fn)
-            strict_sig, strict_anns = _build_strict_signature_for_tool(tool_name, dict)
+            strict_sig, strict_anns = _ai_mcp.build_strict_signature_for_mcp_tool(
+                tool_name,
+                dict,
+                keyword_only=False,
+            )
 
             @functools.wraps(fn)
             def _validated(*args, **kwargs):

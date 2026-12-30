@@ -22,7 +22,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel
 from rexp.hub.kernel.contracts import err_envelope, parse_strict_bool, parse_strict_int
-from rexp.hub.kernel.contracts import parse_strict_bool
 from rexp.hub.kernel.host import HttpResponse, RouteError, authenticate_hub_request
 from rexp.hub.kernel.sse import SSE_RESPONSE_HEADERS, SseCapacityError, format_sse_ping
 from rexp.hub.plugins.auth.forward_auth import _is_peer_trusted, _parse_trusted_proxies

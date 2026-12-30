@@ -22,6 +22,7 @@ REXP_BIN="${REXP_BIN:-$(command -v rexp 2>/dev/null || echo /usr/local/bin/rexp)
 GATE_DST="${GATE_DST:-/usr/local/lib/rexp/librexp_gpu_gate.so}"
 CONF_DIR="${CONF_DIR:-/etc/rexp}"
 CONF_FILE="${CONF_DIR}/preempt.yaml"
+PREEMPT_ENV_FILE="${PREEMPT_ENV_FILE:-/etc/rexp/preempt.env}"
 UNIT_DST="${UNIT_DST:-/etc/systemd/system/rexp-preemptd.service}"
 RUNTIME_DIR="${RUNTIME_DIR:-/run/rexp-preempt}"
 STATE_DIR="${STATE_DIR:-/var/lib/rexp-preempt}"
@@ -110,6 +111,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
         fi
     done
     rm -f "${ENROOT_MOUNTS_DIR}/50-rexp-task-prolog.fstab" 2>/dev/null || true
+    rm -f "$PREEMPT_ENV_FILE" 2>/dev/null || true
+    if [ "$CONF_DIR" != "/etc/rexp" ]; then
+        rm -f "${CONF_DIR}/preempt.env" 2>/dev/null || true
+    fi
     rmdir "$HOOK_DIR" 2>/dev/null || true
     systemctl daemon-reload
     echo "Uninstalled rexp-preemptd service and REXP Slurm hooks from ${HOOK_DIR}."
@@ -200,15 +205,33 @@ if [ -d "$ENROOT_MOUNTS_DIR" ]; then
     mv -f "$FSTAB_TMP" "$FSTAB_DST"
 fi
 
-# 2c. Write root-owned 0644 /etc/rexp/preempt.env when GATE_DST overrides the default path
+# 2c. Write root-owned 0644 /etc/rexp/preempt.env (matching task_prolog.sh) when GATE_DST
+# overrides the default path, and remove any stale preempt.env when installing default GATE_DST.
 mkdir -p "$CONF_DIR"
+ENV_DST="$PREEMPT_ENV_FILE"
+ENV_DIR="$(dirname "$ENV_DST")"
 if [ "$GATE_DST" != "/usr/local/lib/rexp/librexp_gpu_gate.so" ]; then
-    ENV_DST="${CONF_DIR}/preempt.env"
-    ENV_TMP="$(mktemp "${ENV_DST}.tmp.XXXXXX")"
-    printf 'REXP_GATE_LIB=%s\n' "$GATE_DST" > "$ENV_TMP"
-    chown root:root "$ENV_TMP" 2>/dev/null || true
-    chmod 0644 "$ENV_TMP"
-    mv -f "$ENV_TMP" "$ENV_DST"
+    if mkdir -p "$ENV_DIR" 2>/dev/null && ENV_TMP="$(mktemp "${ENV_DST}.tmp.XXXXXX" 2>/dev/null)"; then
+        printf 'REXP_GATE_LIB=%s\n' "$GATE_DST" > "$ENV_TMP"
+        chown root:root "$ENV_TMP" 2>/dev/null || true
+        chmod 0644 "$ENV_TMP"
+        mv -f "$ENV_TMP" "$ENV_DST"
+    elif [ "$CONF_DIR" != "/etc/rexp" ]; then
+        ENV_FALLBACK="${CONF_DIR}/preempt.env"
+        ENV_TMP="$(mktemp "${ENV_FALLBACK}.tmp.XXXXXX")"
+        printf 'REXP_GATE_LIB=%s\n' "$GATE_DST" > "$ENV_TMP"
+        chown root:root "$ENV_TMP" 2>/dev/null || true
+        chmod 0644 "$ENV_TMP"
+        mv -f "$ENV_TMP" "$ENV_FALLBACK"
+    else
+        echo "ERROR: failed to write ${ENV_DST}" >&2
+        exit 1
+    fi
+else
+    rm -f "$ENV_DST" 2>/dev/null || true
+    if [ "$CONF_DIR" != "/etc/rexp" ]; then
+        rm -f "${CONF_DIR}/preempt.env" 2>/dev/null || true
+    fi
 fi
 
 # 3. Generate /etc/rexp/preempt.yaml if absent

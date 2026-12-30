@@ -18,14 +18,17 @@ export interface PollingController {
   readonly consecutiveFailures: number;
 }
 
+export type PollResult = void | boolean;
+
 /**
  * Pure timeout-chained polling controller (no raw `setInterval`, no React dependency):
  * - deduplicates overlapping in-flight async calls;
- * - applies bounded exponential backoff on consecutive rejected promises and resets on success;
+ * - applies bounded exponential backoff on consecutive failures (rejected promises or explicit
+ *   `false` return values for handled errors) and resets on success (`true` / `undefined`);
  * - cancels pending timers cleanly on `stop()`.
  */
 export function createPollingController(
-  fn: () => void | Promise<unknown>,
+  fn: () => PollResult | Promise<PollResult>,
   options: PollingControllerOptions
 ): PollingController {
   const baseMs = Math.max(100, Math.round(options.intervalMs));
@@ -67,8 +70,11 @@ export function createPollingController(
     inFlight = true;
     const epoch = runEpoch;
     try {
-      await fn();
-      if (epoch === runEpoch) consecutiveFailures = 0;
+      const outcome = await fn();
+      if (epoch === runEpoch) {
+        if (outcome === false) consecutiveFailures += 1;
+        else consecutiveFailures = 0;
+      }
     } catch {
       if (epoch === runEpoch) consecutiveFailures += 1;
     } finally {

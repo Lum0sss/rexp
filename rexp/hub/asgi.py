@@ -24,7 +24,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import tempfile
 import time
-from typing import Any, AsyncIterator, Mapping, Optional, Union
+from typing import Any, AsyncIterator, Mapping, Optional
 from urllib.parse import parse_qs, quote, unquote
 
 import anyio
@@ -32,7 +32,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import StrictStr
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
@@ -79,10 +79,12 @@ from rexp.hub.plugins.modules.ai_mcp import (
     MCP_SERVER_NAME,
     MCP_TOOL_SPECS,
     _MAX_BATCH_SIZE,
+    _StrictNumber,
     _TOOLS_BY_NAME,
     _jsonrpc_err,
     _reject_non_finite_float,
     _tool_result,
+    build_strict_signature_for_mcp_tool,
     execute_mcp_tool,
     get_mcp_tool_annotations_dict,
     get_mcp_tool_description,
@@ -230,79 +232,31 @@ async def _async_wait_jobs(
     )
 
 
-_StrictNumber = Union[StrictInt, StrictFloat]
+class _GuardedStreamingResponse(StreamingResponse):
+    """StreamingResponse subclass that guarantees an idempotent shielded cleanup callback even on pre-iteration cancel."""
 
+    def __init__(self, content: Any, *, on_cleanup: Any, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._on_cleanup = on_cleanup
+        self._cleaned_up = False
 
-def _schema_prop_to_strict_type(prop_schema: Mapping[str, Any]) -> Any:
-    """Map a JSON-Schema property definition to a strict Pydantic type (never coercing bool->int or str->int)."""
-    expected = prop_schema.get("type")
-    if expected == "string":
-        return StrictStr
-    if expected == "integer":
-        return StrictInt
-    if expected == "number":
-        return _StrictNumber
-    if expected == "boolean":
-        return StrictBool
-    if expected == "array":
-        item_schema = prop_schema.get("items") if isinstance(prop_schema.get("items"), Mapping) else {}
-        item_type = item_schema.get("type")
-        if item_type == "string":
-            return list[StrictStr]
-        if item_type == "integer":
-            return list[StrictInt]
-        if item_type == "number":
-            return list[_StrictNumber]
-        if item_type == "boolean":
-            return list[StrictBool]
-        if item_type == "object":
-            return list[dict[str, Any]]
-        return list[Any]
-    if expected == "object":
-        ap = prop_schema.get("additionalProperties")
-        if isinstance(ap, Mapping) and ap.get("type") == "string":
-            return dict[str, StrictStr]
-        return dict[str, Any]
-    return Any
+    async def _run_cleanup(self) -> None:
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        cb = self._on_cleanup
+        if cb is None:
+            return
+        with anyio.CancelScope(shield=True):
+            result = cb()
+            if inspect.isawaitable(result):
+                await result
 
-
-def _build_strict_signature_for_tool(
-    spec: Mapping[str, Any],
-    return_annotation: Any,
-) -> tuple[inspect.Signature, dict[str, Any]]:
-    """Build a strict Python signature & annotations directly from `MCP_TOOL_SPECS`."""
-    schema = spec.get("inputSchema") if isinstance(spec.get("inputSchema"), Mapping) else {}
-    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
-    required_set = set(schema.get("required") or ())
-
-    params: list[inspect.Parameter] = []
-    annotations: dict[str, Any] = {"return": return_annotation}
-    ordered_keys = [k for k in props if k in required_set] + [k for k in props if k not in required_set]
-    for key in ordered_keys:
-        prop_schema = props[key] if isinstance(props[key], Mapping) else {}
-        py_type = _schema_prop_to_strict_type(prop_schema)
-        if key in required_set:
-            annotations[key] = py_type
-            params.append(
-                inspect.Parameter(
-                    key,
-                    inspect.Parameter.KEYWORD_ONLY,
-                    annotation=py_type,
-                )
-            )
-        else:
-            default_val = prop_schema.get("default", None)
-            opt_type = Optional[py_type]
-            annotations[key] = opt_type
-            params.append(
-                inspect.Parameter(
-                    key,
-                    inspect.Parameter.KEYWORD_ONLY,
-                    default=default_val,
-                    annotation=opt_type,
-                )
-            )
-    return inspect.Signature(params, return_annotation=return_annotation), annotations
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._run_cleanup()
 
 
 def build_kernel_fastmcp(
@@ -420,7 +374,7 @@ def build_kernel_fastmcp(
 
     for spec in MCP_TOOL_SPECS:
         t_name = str(spec["name"])
-        sig, anns = _build_strict_signature_for_tool(spec, CallToolResult)
+        sig, anns = build_strict_signature_for_mcp_tool(t_name, CallToolResult, keyword_only=True)
         if t_name == "slurm_wait_jobs":
             handler: Any = _handle_slurm_wait_jobs
             handler.__signature__ = sig  # type: ignore[attr-defined]
@@ -1121,20 +1075,12 @@ def create_hub_asgi_app(
 
                 eff_receive = _capped_receive
 
-            disconnected_flag = False
+            mcp_request = Request(scope, receive)
 
             async def _mcp_is_disconnected() -> bool:
-                nonlocal disconnected_flag
                 if not body_consumed:
                     return False
-                if not disconnected_flag:
-                    message: dict[str, Any] = {}
-                    with anyio.CancelScope() as cs:
-                        cs.cancel()
-                        message = await receive()
-                    if message.get("type") == "http.disconnect":
-                        disconnected_flag = True
-                return disconnected_flag
+                return await mcp_request.is_disconnected()
 
             token = auth_context_var.set(auth_ctx)
             meta_token = request_meta_var.set(req_meta)
@@ -1367,6 +1313,19 @@ def create_hub_asgi_app(
         except SseCapacityError as exc:
             return _json_resp(503, err_envelope("SSE_CAPACITY_EXCEEDED", str(exc), status=503))
 
+        sse_cleaned = False
+
+        async def _cleanup_sse_client() -> None:
+            nonlocal sse_cleaned
+            if sse_cleaned:
+                return
+            sse_cleaned = True
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(hub_kernel.sse_hub.unsubscribe, pre_client)
+            except BaseException:
+                hub_kernel.sse_hub.unsubscribe(pre_client)
+
         async def _stream_frames() -> AsyncIterator[bytes]:
             client = pre_client
             try:
@@ -1388,15 +1347,11 @@ def create_hub_asgi_app(
                         yield format_sse_ping()
                         last_sent = time.monotonic()
             finally:
-                if client is not None:
-                    try:
-                        with anyio.CancelScope(shield=True):
-                            await anyio.to_thread.run_sync(hub_kernel.sse_hub.unsubscribe, client)
-                    except BaseException:
-                        hub_kernel.sse_hub.unsubscribe(client)
+                await _cleanup_sse_client()
 
-        return StreamingResponse(
+        return _GuardedStreamingResponse(
             _stream_frames(),
+            on_cleanup=_cleanup_sse_client,
             media_type="text/event-stream; charset=utf-8",
             headers=sse_headers,
         )
@@ -1561,6 +1516,22 @@ def create_hub_asgi_app(
                             headers=dl_headers,
                         )
 
+                    stage_fh_closed = False
+
+                    async def _cleanup_stage_fh() -> None:
+                        nonlocal stage_fh_closed
+                        if stage_fh_closed:
+                            return
+                        stage_fh_closed = True
+                        try:
+                            with anyio.CancelScope(shield=True):
+                                await anyio.to_thread.run_sync(opened_fh.close)
+                        except BaseException:
+                            try:
+                                opened_fh.close()
+                            except Exception:
+                                pass
+
                     async def _stream_stage_blob() -> AsyncIterator[bytes]:
                         try:
                             while True:
@@ -1569,17 +1540,11 @@ def create_hub_asgi_app(
                                     break
                                 yield chunk
                         finally:
-                            try:
-                                with anyio.CancelScope(shield=True):
-                                    await anyio.to_thread.run_sync(opened_fh.close)
-                            except BaseException:
-                                try:
-                                    opened_fh.close()
-                                except Exception:
-                                    pass
+                            await _cleanup_stage_fh()
 
-                    return StreamingResponse(
+                    return _GuardedStreamingResponse(
                         _stream_stage_blob(),
+                        on_cleanup=_cleanup_stage_fh,
                         status_code=200,
                         media_type="application/gzip",
                         headers=dl_headers,

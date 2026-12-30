@@ -932,6 +932,8 @@ class TestP2LiveHardwareScriptHygiene(unittest.TestCase):
         self.assertIn("REXP_GATE_LIB", text)
         self.assertIn("ENROOT_MOUNTS_DIR", text)
         self.assertIn("/dev/nvidia[0-9]*", text)
+        self.assertIn("rm -rf {mcp_stage_dir}/* 2>/dev/null || true", text)
+        self.assertNotIn("trap 'rm -rf {mcp_stage_dir}' EXIT", text)
 
         import importlib.util
 
@@ -948,6 +950,92 @@ class TestP2LiveHardwareScriptHygiene(unittest.TestCase):
             yaml_cfg = Path(tmp) / "hub.yaml"
             yaml_cfg.write_text("plugins:\n  auth:\n    forward-auth:\n      sharedSecret: s2\n", encoding="utf-8")
             self.assertEqual(mod._load_hub_config_file(str(yaml_cfg))["plugins"]["auth"]["forward-auth"]["sharedSecret"], "s2")
+
+    def test_p2_5_delete_stage_lazily_reconciles_stale_finished_pins_only(self) -> None:
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
+        try:
+            ctx = PluginContext(kernel.plugin_host, "modules", "jobs")
+            from rexp.hub.plugins.modules.jobs import get_stage_store
+
+            stage_store = get_stage_store(ctx)
+            admin = AuthContext(user_id="admin", name="admin", role="admin")
+            raw_arc = _make_tar_gz_ordered([("run.py", b"print('hi')\n")])
+            staged = stage_store.stage_archive_bytes(raw_arc, created_by="admin", label="lazy-reconcile")
+            sid = staged["stageId"]
+
+            class _FakeSched:
+                def __init__(self) -> None:
+                    self.active: list[dict[str, Any]] = []
+                    self.sacct: dict[str, dict[str, Any]] = {}
+
+                def is_available(self) -> bool:
+                    return True
+
+                def list_jobs(self) -> list[dict[str, Any]]:
+                    return list(self.active)
+
+                def get_sacct_jobs(self, job_ids):
+                    return {str(j): self.sacct[str(j)] for j in job_ids if str(j) in self.sacct}
+
+            sched = _FakeSched()
+
+            # 1. Pending placeholder pin MUST stay protected (409 STAGE_IN_USE)
+            stage_store.pin_stage_for_job(sid, "pending:abc123")
+            with mock.patch.object(kernel.plugin_host, "get_active_scheduler", return_value=sched):
+                with self.assertRaises(RouteError) as cm_pend:
+                    kernel.router.dispatch("DELETE", f"/api/plugins/jobs/stages/{sid}", user=admin)
+                self.assertEqual(cm_pend.exception.status, 409)
+                self.assertEqual(cm_pend.exception.code, "STAGE_IN_USE")
+            stage_store.unpin_job("pending:abc123")
+
+            # 2. Active squeue job MUST stay protected (409)
+            stage_store.pin_stage_for_job(sid, "5001")
+            sched.active = [{"jobId": "5001", "state": "running"}]
+            with mock.patch.object(kernel.plugin_host, "get_active_scheduler", return_value=sched):
+                with self.assertRaises(RouteError) as cm_act:
+                    kernel.router.dispatch("DELETE", f"/api/plugins/jobs/stages/{sid}", user=admin)
+                self.assertEqual(cm_act.exception.status, 409)
+
+            # 3. Freshly completed job within grace window MUST still return 409 (preserving immediate-delete guard)
+            now_s = time.time()
+            sched.active = []
+            sched.sacct = {"5001": {"jobId": "5001", "state": "completed", "endTime": int(now_s) + 1}}
+            with mock.patch.object(kernel.plugin_host, "get_active_scheduler", return_value=sched):
+                with self.assertRaises(RouteError) as cm_grace:
+                    kernel.router.dispatch("DELETE", f"/api/plugins/jobs/stages/{sid}", user=admin)
+                self.assertEqual(cm_grace.exception.status, 409)
+
+            # 4. Finished job confirmed completed in sacct past grace window -> lazily unpinned and DELETE succeeds!
+            sched.sacct = {"5001": {"jobId": "5001", "state": "completed", "endTime": int(now_s) - 45}}
+            with mock.patch.object(kernel.plugin_host, "get_active_scheduler", return_value=sched):
+                ok, doc = kernel.router.dispatch("DELETE", f"/api/plugins/jobs/stages/{sid}", user=admin)
+                self.assertTrue(ok)
+                self.assertTrue(doc["deleted"])
+            self.assertEqual(stage_store.list_pinned_jobs(sid), [])
+
+            # 5. Older pin (>30s) absent from squeue even when sacct is empty -> lazily unpinned and DELETE succeeds!
+            staged2 = stage_store.stage_archive_bytes(
+                _make_tar_gz_ordered([("run2.py", b"print('hi2')\n")]),
+                created_by="admin",
+                label="lazy-reconcile-no-sacct",
+            )
+            sid2 = staged2["stageId"]
+            stage_store.pin_stage_for_job(sid2, "5002")
+            with stage_store._lock:
+                stage_store._conn.execute(
+                    "UPDATE stage_job_refs SET created_at = ? WHERE stage_id = ? AND job_id = ?",
+                    (now_s - 45.0, sid2, "5002"),
+                )
+                stage_store._conn.commit()
+            sched.active = []
+            sched.sacct = {}
+            with mock.patch.object(kernel.plugin_host, "get_active_scheduler", return_value=sched):
+                ok2, doc2 = kernel.router.dispatch("DELETE", f"/api/plugins/jobs/stages/{sid2}", user=admin)
+                self.assertTrue(ok2)
+                self.assertTrue(doc2["deleted"])
+            self.assertEqual(stage_store.list_pinned_jobs(sid2), [])
+        finally:
+            kernel.stop()
 
 
 if __name__ == "__main__":

@@ -341,3 +341,19 @@ test("structural reuse: heartbeat-only timestamp advance keeps fresh stamps whil
   assert.equal(out.nodes[0].cpu, prev.nodes[0].cpu, "unchanged cpu object reference is reused");
   assert.equal(out.nodes[0].health, prev.nodes[0].health, "unchanged health object reference is reused");
 });
+
+test("structural reuse: heartbeat-only update on noGpu node preserves empty gpus array reference", () => {
+  const cpu = { cores: 32, usedCores: 4, memUsedBytes: 8 * 1024 ** 3, memTotalBytes: 64 * 1024 ** 3, load1: "0.5", isContainer: false };
+  const prev = snap(T0, [node("login", [], { noGpu: true, cpu })]);
+  const next = snap(T0 + 1500, [
+    node("login", [], {
+      noGpu: true,
+      cpu: { ...cpu },
+      updatedAt: T0 + 1500,
+    }),
+  ]);
+  const out = mergeSnapshot(prev, next);
+  assert.equal(out.nodes[0].updatedAt, T0 + 1500, "fresh updatedAt is preserved");
+  assert.equal(out.nodes[0].gpus, prev.nodes[0].gpus, "empty gpus array reference is reused on noGpu nodes");
+  assert.equal(out.nodes[0].cpu, prev.nodes[0].cpu, "unchanged cpu object reference is reused");
+});

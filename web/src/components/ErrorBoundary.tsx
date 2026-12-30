@@ -77,10 +77,15 @@ async function copyText(text: string): Promise<boolean> {
  */
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   private copyTimer: number | null = null;
+  private mounted = true;
 
   constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = { error: null, componentStack: "", copied: false };
+  }
+
+  componentDidMount(): void {
+    this.mounted = true;
   }
 
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
@@ -102,6 +107,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentWillUnmount(): void {
+    this.mounted = false;
     this.clearCopyTimer();
   }
 
@@ -124,12 +130,13 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     const tier = this.props.tier ?? "route";
     const payload = formatDiagnostics(tier, this.props.scopeLabel, error, componentStack);
     void copyText(payload).then((ok) => {
-      if (!ok) return;
+      if (!ok || !this.mounted) return;
       this.clearCopyTimer();
       this.setState({ copied: true });
       if (typeof window !== "undefined") {
         this.copyTimer = window.setTimeout(() => {
           this.copyTimer = null;
+          if (!this.mounted) return;
           this.setState({ copied: false });
         }, 1600);
       }

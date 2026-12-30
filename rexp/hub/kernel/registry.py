@@ -195,9 +195,11 @@ def _sync_jobs_threshold_aliases_dict(dst_jobs: dict[str, Any], ov_jobs: Mapping
         dst_jobs["externalMaxUtil"] = copy.deepcopy(ov_jobs[ov_sm_key])
 
 
-def resolve_secret_value(val: Any) -> Any:
-    """Resolve `env:VAR` or `file:/path` secret references without mutating source layers."""
+def resolve_secret_value(val: Any, *, key_name: str | None = None) -> Any:
+    """Resolve `env:VAR` or `file:/path` secret references strictly for secret-shaped keys without mutating source layers."""
     if isinstance(val, str):
+        if key_name is None or not _is_secret_key_name(key_name):
+            return val
         if val.startswith("env:") and len(val) > 4:
             var_name = val[4:].strip()
             if var_name:
@@ -211,9 +213,9 @@ def resolve_secret_value(val: Any) -> Any:
                     return ""
         return val
     if isinstance(val, Mapping):
-        return {k: resolve_secret_value(v) for k, v in val.items()}
+        return {k: resolve_secret_value(v, key_name=str(k)) for k, v in val.items()}
     if isinstance(val, list):
-        return [resolve_secret_value(item) for item in val]
+        return [resolve_secret_value(item, key_name=key_name) for item in val]
     return val
 
 
@@ -233,19 +235,22 @@ def _strip_secret_keys(obj: Any) -> Any:
 
 def _strip_inherited_secrets(
     payload: Any,
-    direct_layer: Any,
+    *owned_layers: Any,
 ) -> Any:
-    """Strip secret keys from `payload` unless explicitly owned by `direct_layer`."""
+    """Strip secret keys from `payload` unless explicitly owned by at least one layer in `owned_layers`."""
     if isinstance(payload, Mapping):
-        direct_map = direct_layer if isinstance(direct_layer, Mapping) else {}
+        owned_maps = [layer for layer in owned_layers if isinstance(layer, Mapping)]
         out: dict[str, Any] = {}
         for k, v in payload.items():
-            if _is_secret_key_name(str(k)) and k not in direct_map:
+            if _is_secret_key_name(str(k)) and not any(k in layer for layer in owned_maps):
                 continue
-            out[k] = _strip_inherited_secrets(v, direct_map.get(k))
+            next_owned = [layer[k] for layer in owned_maps if k in layer]
+            out[k] = _strip_inherited_secrets(v, *next_owned)
         return out
     if isinstance(payload, list):
-        return copy.deepcopy(payload)
+        if any(isinstance(layer, list) for layer in owned_layers):
+            return copy.deepcopy(payload)
+        return [_strip_secret_keys(item) for item in payload]
     return copy.deepcopy(payload)
 
 
@@ -677,24 +682,29 @@ class PluginRegistry:
         with self._lock:
             if persist and self._errors:
                 raise RuntimeError("Refusing to save plugin manifest while validation errors exist")
-            # Build updated persistable plugin config WITHOUT copying ephemeral cli_overrides (like --mock)!
-            persistable_base = self._build_persistable_manifest_locked()
-            base_cat = persistable_base.get("plugins", {}).get(category, {})
-            existing_persist = dict(base_cat.get(plugin_id, {})) if isinstance(base_cat, Mapping) and isinstance(base_cat.get(plugin_id), Mapping) else {}
-            if replace:
-                updated_persist = copy.deepcopy(dict(patch))
-                self._runtime_replaced_plugins.add((category, plugin_id))
-            else:
-                updated_persist = _deep_merge(existing_persist, patch)
-                if category == "modules" and plugin_id == "jobs":
-                    _sync_jobs_threshold_aliases_dict(updated_persist, patch)
+            base_auth = self._manifest.get("auth")
+            if isinstance(base_auth, Mapping) and base_auth.get("strategy") == "__invalid_manifest__":
+                raise RuntimeError("Refusing to persist fail-closed invalid manifest state")
 
+            # Keep `_runtime_patches` strictly as a pure sparse delta layer so unchanged
+            # `--config` / default keys and inherited secrets are NEVER copied into it.
             rt_plugins = self._runtime_patches.setdefault("plugins", {})
             rt_cat = rt_plugins.setdefault(category, {})
-            rt_cat[plugin_id] = copy.deepcopy(updated_persist)
+            if replace:
+                rt_cat[plugin_id] = copy.deepcopy(dict(patch))
+                self._runtime_replaced_plugins.add((category, plugin_id))
+            else:
+                existing_delta = rt_cat.get(plugin_id)
+                if isinstance(existing_delta, Mapping):
+                    updated_delta = _deep_merge(dict(existing_delta), patch)
+                else:
+                    updated_delta = copy.deepcopy(dict(patch))
+                if category == "modules" and plugin_id == "jobs":
+                    _sync_jobs_threshold_aliases_dict(updated_delta, patch)
+                rt_cat[plugin_id] = updated_delta
 
             # Recompute active manifest with cli_overrides re-layered strictly on top
-            active_manifest = self._apply_runtime_patches_locked(persistable_base)
+            active_manifest = self._build_persistable_manifest_locked()
             if self._cli_overrides:
                 active_manifest = _merge_manifest_layer(active_manifest, self._cli_overrides)
             self._manifest = resolve_secret_value(active_manifest)
@@ -756,16 +766,19 @@ class PluginRegistry:
             target_path = self._plugins_config_path or self.config_path
             if self._base_file_manifest:
                 # Both `--config` and explicit `--plugins-config` are active:
-                # persist ONLY the explicit plugins overlay + runtime patches, never flattening/cloning `--config` secrets!
-                direct_layer = _merge_manifest_layer(self._file_manifest, self._runtime_patches) if self._runtime_patches else copy.deepcopy(self._file_manifest)
-                if self._runtime_replaced_plugins:
-                    direct_layer = self._apply_runtime_patches_locked(self._file_manifest)
-                payload = _strip_inherited_secrets(direct_layer, direct_layer)
+                # compute owned_layer strictly from (`_file_manifest` + `_runtime_patches`)
+                # WITHOUT flattening `_base_file_manifest` or `_inline_overrides`, and strip any
+                # secret key not explicitly provided in `_file_manifest` or `_runtime_patches`.
+                owned_layer = (
+                    self._apply_runtime_patches_locked(self._file_manifest)
+                    if self._runtime_patches
+                    else copy.deepcopy(self._file_manifest)
+                )
+                payload = _strip_inherited_secrets(owned_layer, self._file_manifest, self._runtime_patches)
                 payload.setdefault("schemaVersion", 1)
             else:
                 full_payload = self._build_persistable_manifest_locked()
-                direct_owned = _merge_manifest_layer(self._file_manifest, self._runtime_patches) if self._runtime_patches else copy.deepcopy(self._file_manifest)
-                payload = _strip_inherited_secrets(full_payload, direct_owned)
+                payload = _strip_inherited_secrets(full_payload, self._file_manifest, self._runtime_patches)
             self._atomic_write_yaml_locked(target_path, payload)
             self._file_manifest = copy.deepcopy(payload)
             self._loaded_from_file = True

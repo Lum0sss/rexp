@@ -1585,10 +1585,11 @@ class TelemetryStore:
         with self._lock:
             if stall_threshold_ms is not None:
                 self.stall_threshold_ms = max(60_000, int(stall_threshold_ms))
-            if idle_util_threshold is not None and hasattr(self, "idle_util_threshold"):
-                self.idle_util_threshold = max(0.0, float(idle_util_threshold))
-            if idle_mem_mib_threshold is not None and hasattr(self, "idle_mem_mib_threshold"):
-                self.idle_mem_mib_threshold = max(0.0, float(idle_mem_mib_threshold))
+            if idle_util_threshold is not None or idle_mem_mib_threshold is not None:
+                self.set_idle_thresholds(
+                    idle_util_threshold=idle_util_threshold,
+                    idle_mem_mib_threshold=idle_mem_mib_threshold,
+                )
 
     def get_rolled_up_history(self, node_id: str, hours: float = 24.0) -> list[dict[str, Any]]:
         since = _now_ms() - int(hours * 3600 * 1000)

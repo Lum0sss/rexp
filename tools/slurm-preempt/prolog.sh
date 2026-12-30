@@ -94,8 +94,9 @@ _rollback_registered_gpus() {
     fi
 }
 
-# Prefer atomic `prolog-claim` when supported by `$REXP_BIN` (eliminates reclaim->register race window)
-if [ -n "${SLURM_JOB_ID:-}" ] && NO_COLOR=1 CLICOLOR=0 TERM=dumb "$REXP_BIN" preempt prolog-claim --help >/dev/null 2>&1; then
+# Prefer atomic `prolog-claim` directly (eliminates extra Python startup from `--help`);
+# fall back to legacy reclaim + register-owner ONLY when CLI exits 2 (unknown subcommand/option).
+if [ -n "${SLURM_JOB_ID:-}" ]; then
     GPU_CSV="$(IFS=,; printf '%s' "${GPU_LIST[*]}")"
     CLAIM_OUT="$("$REXP_BIN" preempt prolog-claim \
         --job-id "$SLURM_JOB_ID" \
@@ -110,7 +111,9 @@ if [ -n "${SLURM_JOB_ID:-}" ] && NO_COLOR=1 CLICOLOR=0 TERM=dumb "$REXP_BIN" pre
         --json \
         "${RESERVED_ONLY_ARGS[@]}" 2>&1)"
     CLAIM_RC=$?
-    if [ "$CLAIM_RC" -ne 0 ]; then
+    if [ "$CLAIM_RC" -eq 0 ]; then
+        exit 0
+    elif [ "$CLAIM_RC" -ne 2 ]; then
         case "$CLAIM_OUT" in
             *'"TIMEOUT_ERROR"'*)
                 echo "[rexp-preempt prolog] ERROR: prolog-claim timed out for GPUs ${GPU_CSV} (job ${SLURM_JOB_ID}); failing closed: ${CLAIM_OUT}" >&2
@@ -127,7 +130,6 @@ if [ -n "${SLURM_JOB_ID:-}" ] && NO_COLOR=1 CLICOLOR=0 TERM=dumb "$REXP_BIN" pre
                 ;;
         esac
     fi
-    exit 0
 fi
 
 for GPU_IDX in "${GPU_LIST[@]}"; do

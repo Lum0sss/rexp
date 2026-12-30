@@ -265,16 +265,20 @@ class HubStore:
                 pass
 
     def prune_retention(self, *, audit_days: int = 90) -> None:
-        """Prune expired sessions, join tokens, long-revoked keys, and aged audit log rows."""
+        """Prune expired sessions, join tokens, long-revoked API keys, and aged audit log rows."""
+        now_epoch = time.time()
         now_dt = datetime.now(timezone.utc)
-        now_str = now_dt.isoformat(timespec="seconds")
         audit_cutoff = (now_dt - timedelta(days=max(1, int(audit_days)))).isoformat(timespec="seconds")
         with self._lock:
             if self._closed:
                 return
             try:
-                self._conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_str,))
-                self._conn.execute("DELETE FROM join_tokens WHERE expires_at < ?", (now_str,))
+                self._conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now_epoch,))
+                self._conn.execute("DELETE FROM join_tokens WHERE expires_at < ?", (now_epoch,))
+                self._conn.execute(
+                    "DELETE FROM user_api_keys WHERE revoked_at IS NOT NULL AND revoked_at < ?",
+                    (audit_cutoff,),
+                )
                 self._conn.execute("DELETE FROM audit_log WHERE at < ?", (audit_cutoff,))
                 self._conn.commit()
             except sqlite3.Error:
@@ -376,6 +380,9 @@ class HubStore:
                     revoked_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_user_api_keys_subject ON user_api_keys(auth_subject);
+                CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_join_tokens_expires_at ON join_tokens(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_audit_log_at ON audit_log(at);
                 """
             )
             self._conn.commit()
@@ -1713,6 +1720,15 @@ class HubStore:
         with self._lock:
             if self._closed:
                 return 0
+            revoked_ids = [
+                str(r["id"])
+                for r in self._conn.execute(
+                    "SELECT id FROM user_api_keys WHERE auth_subject = ? AND revoked_at IS NULL",
+                    (subject,),
+                ).fetchall()
+            ]
+            if not revoked_ids:
+                return 0
             cur = self._conn.execute(
                 "UPDATE user_api_keys SET revoked_at = ? WHERE auth_subject = ? AND revoked_at IS NULL",
                 (ts_iso, subject),
@@ -1730,6 +1746,9 @@ class HubStore:
                     ),
                 )
             self._conn.commit()
+            with self._last_used_lock:
+                for key_id in revoked_ids:
+                    self._last_used_mono.pop(key_id, None)
             return count
 
     def verify_api_key(

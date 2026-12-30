@@ -402,16 +402,18 @@ export async function importContainerImage(payload: ImportContainerRequest): Pro
 }
 
 /**
- * `DELETE /api/plugins/jobs/containers/images?path=<sqsh>` (admin): deletes a cached `.sqsh`
+ * `DELETE /api/plugins/jobs/containers/images?path=<sqsh>[&node=<node>]` (admin): deletes a cached `.sqsh`
  * image inside the Hub's configured `imageDirs`. Failures preserve the Hub code
- * (`INVALID_IMAGE_PATH`, `FORBIDDEN_IMAGE_PATH`, `SYMLINK_REFUSED`, `IMAGE_NOT_FOUND`, `FORBIDDEN`).
+ * (`INVALID_IMAGE_PATH`, `FORBIDDEN_IMAGE_PATH`, `SYMLINK_REFUSED`, `IMAGE_NOT_FOUND`, `INVALID_NODE`, `FORBIDDEN`).
  */
-export async function deleteContainerImage(path: string): Promise<DeleteContainerImageResponse> {
+export async function deleteContainerImage(path: string, node?: string): Promise<DeleteContainerImageResponse> {
   const trimmed = String(path ?? "").trim();
   if (!trimmed) throw new ApiError("缺少要删除的镜像路径", 400, "INVALID_IMAGE_PATH");
-  const qs = new URLSearchParams({ path: trimmed }).toString();
+  const params = new URLSearchParams({ path: trimmed });
+  const trimmedNode = String(node ?? "").trim();
+  if (trimmedNode) params.set("node", trimmedNode);
   const raw = await apiJson<{ ok?: unknown; path?: unknown; deleted?: unknown }>(
-    `/api/plugins/jobs/containers/images?${qs}`,
+    `/api/plugins/jobs/containers/images?${params.toString()}`,
     { method: "DELETE" }
   );
   assertOk(raw, "删除容器镜像失败");

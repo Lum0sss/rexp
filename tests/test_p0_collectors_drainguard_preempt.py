@@ -53,7 +53,8 @@ from rexp.hub.plugins.schedulers.drain_guard import (
 )
 from rexp.hub.plugins.schedulers.preemption import CudaCheckpointPreemptionPlugin
 from rexp.preempt.daemon import GpuProbeBackend, PreemptDaemon
-from rexp.preempt.models import BorrowJobState, GpuPreemptState, OwnerRecord, PreemptConfig
+from rexp.preempt.models import BorrowJobRecord, BorrowJobState, GpuPreemptState, OwnerRecord, PreemptConfig
+from rexp.preempt.shm import REXP_STATE_LENT_OWNER, create_shm_file, read_shm
 from rexp.preempt.standalone_cli import _build_parser
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -319,9 +320,14 @@ class TestNvidiaCmdStreamWatchdogAndHealthProbe(unittest.TestCase):
                 on_state("reconnecting", {"retryInMs": 5000})
                 on_state("connected", {})
                 on_line("2, GPU-2, NVIDIA RTX 4090, 5, 500, 24576, 40, 450, 40, 30, 1200, P8")
-                time.sleep(0.25)
-                snap2 = next(n for n in store.build_snapshot()["nodes"] if n["id"] == "n-excl")
-                non_excl = [g["index"] for g in snap2["gpus"] if not g.get("excluded")]
+                deadline = time.monotonic() + 2.0
+                non_excl: list[int] = []
+                while time.monotonic() < deadline:
+                    snap2 = next(n for n in store.build_snapshot()["nodes"] if n["id"] == "n-excl")
+                    non_excl = [g["index"] for g in snap2["gpus"] if not g.get("excluded")]
+                    if non_excl == [2]:
+                        break
+                    time.sleep(0.02)
                 self.assertEqual(non_excl, [2])
             finally:
                 handle.stop()
@@ -575,10 +581,12 @@ class TestDrainGuardCasWddmStandbyAndPreemptRefresh(unittest.TestCase):
             )
             res = guard.reconcile_all(store, require_fresh=True, now_ms=10_000)
             self.assertTrue(res["ok"])
-            # Standby probes MUST run concurrently AND finish BEFORE slurm:list_nodes!
+            # Standby probes MUST run concurrently AND a fresh slurm:list_nodes + list_jobs MUST follow!
             self.assertGreaterEqual(max_concurrent[0], 2, f"Expected concurrent standby probes: {event_order}")
-            slurm_idx = event_order.index("slurm:list_nodes")
-            self.assertTrue(all(ev.startswith("probe:") for ev in event_order[:slurm_idx]), event_order)
+            last_probe_idx = max(i for i, ev in enumerate(event_order) if ev.startswith("probe:"))
+            last_slurm_nodes_idx = len(event_order) - 1 - event_order[::-1].index("slurm:list_nodes")
+            self.assertGreater(last_slurm_nodes_idx, last_probe_idx, event_order)
+            self.assertGreater(event_order.index("slurm:list_jobs"), last_probe_idx, event_order)
             # Constructor _init_faults (9) UNIONED with node excludedGpus (0), NOT overwritten!
             self.assertEqual(guard.hardware_fault_gpus["n-nv"], {0, 9})
             # gpuFilter ("RTX 4090") filtered out Quadro P400 on n-nv while keeping excluded GPU 0 + RTX 4090 GPU 1
@@ -588,6 +596,89 @@ class TestDrainGuardCasWddmStandbyAndPreemptRefresh(unittest.TestCase):
             # Hygon DCU standby probe populated all 3 DCUs in store
             dcu_gpus = next(n for n in snap_after["nodes"] if n["id"] == "n-dcu")["gpus"]
             self.assertEqual(len(dcu_gpus), 3)
+        finally:
+            store.close()
+
+    def test_p1_4_standby_probes_skip_non_slurm_nodes_while_preserving_fresh_slurm_fetch(self) -> None:
+        probed_hosts: list[str] = []
+        call_order: list[str] = []
+
+        class _TrackingSsh:
+            def exec(self, target, cmd, timeout_s=15.0):
+                _ = timeout_s
+                host = str(target.get("host") or "")
+                probed_hosts.append(host)
+                call_order.append(f"probe:{host}")
+                if "--query-gpu=" in cmd:
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": "0, GPU-0, NVIDIA RTX 4090, 0, 100, 24576, 30, 450, 35, 20, 1000, P8\n",
+                        "stderr": "",
+                    }
+                return {"ok": True, "returncode": 0, "stdout": f"{_PS_MARKER}:0\n{_PMON_MARKER}\n", "stderr": ""}
+
+        class _SlurmOnlySched:
+            def is_available(self):
+                return True
+
+            def list_nodes(self):
+                call_order.append("slurm:list_nodes")
+                return [
+                    {"name": "n-slurm-stby", "gpusTotal": 1, "allocatedGpuIndices": [], "drainedGpus": [], "state": ["IDLE"]},
+                ]
+
+            def list_jobs(self):
+                call_order.append("slurm:list_jobs")
+                return []
+
+            def drain_gpu(self, *a, **kw):
+                return {"ok": True}
+
+            def resume_gpu(self, *a, **kw):
+                return {"ok": True}
+
+        store = TelemetryStore(sqlite_path=":memory:", event_bus=EventBus())
+        try:
+            # 1 Slurm standby node + 2 non-Slurm on-demand standby nodes (with and without slurmNode field)
+            store.upsert_node(
+                {
+                    "id": "n-slurm-stby",
+                    "slurmNode": "n-slurm-stby",
+                    "provider": "static-ssh",
+                    "accelerator": "nvidia",
+                    "ssh": {"host": "198.51.100.51", "user": "tester"},
+                }
+            )
+            store.upsert_node(
+                {
+                    "id": "n-nonslurm-unattached",
+                    "provider": "static-ssh",
+                    "accelerator": "nvidia",
+                    "ssh": {"host": "198.51.100.52", "user": "tester"},
+                }
+            )
+            store.upsert_node(
+                {
+                    "id": "n-nonslurm-static-alias",
+                    "slurmNode": "n-nonslurm-static-alias",
+                    "provider": "static-ssh",
+                    "accelerator": "nvidia",
+                    "ssh": {"host": "198.51.100.53", "user": "tester"},
+                }
+            )
+            guard = SingleGpuDrainGuard(_SlurmOnlySched(), ssh_runner=_TrackingSsh())
+            res = guard.reconcile_all(store, require_fresh=True, now_ms=20_000)
+            self.assertTrue(res["ok"])
+            # ONLY the Slurm node should ever be SSH-probed!
+            self.assertTrue(all(h == "198.51.100.51" for h in probed_hosts), probed_hosts)
+            self.assertNotIn("198.51.100.52", probed_hosts)
+            self.assertNotIn("198.51.100.53", probed_hosts)
+            # Fresh slurm:list_nodes and slurm:list_jobs MUST run after standby probes complete
+            last_probe = max(i for i, ev in enumerate(call_order) if ev.startswith("probe:"))
+            last_nodes = len(call_order) - 1 - call_order[::-1].index("slurm:list_nodes")
+            self.assertGreater(last_nodes, last_probe, call_order)
+            self.assertGreater(call_order.index("slurm:list_jobs"), last_probe, call_order)
         finally:
             store.close()
 
@@ -860,6 +951,79 @@ class TestPreemptDaemonHooksAndGateFixes(unittest.TestCase):
             finally:
                 daemon.db.close()
 
+    def test_p1_2_dead_owner_during_reclaiming_with_active_borrower_keeps_shm_lent_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s)
+            cfg = PreemptConfig(
+                enabled_gpus=[0],
+                runtime_dir=str(tmp / "run"),
+                state_db_path=str(tmp / "state.db"),
+                borrow_log_dir=str(tmp / "logs"),
+            )
+            daemon = PreemptDaemon(cfg)
+            try:
+                shm_dir = tmp / "run" / "shm"
+                shm_dir.mkdir(parents=True, exist_ok=True)
+                shm_path = str(shm_dir / "owner_job701_gpu0.shm")
+                create_shm_file(
+                    shm_path,
+                    state=REXP_STATE_LENT_OWNER,
+                    checkpointed=True,
+                    owner_pid=999991,
+                    generation=3,
+                )
+                owner = OwnerRecord(
+                    gpu_index=0,
+                    job_id="701",
+                    uid=1000,
+                    pid=999991,
+                    pid_starttime_ticks=123456,
+                    shm_path=shm_path,
+                    lending_eligible=True,
+                    lent=True,
+                    checkpointed=True,
+                )
+                borr = BorrowJobRecord(
+                    borrow_id="b-live-reclaim",
+                    name="live-borrower",
+                    node="local",
+                    gpu_index=0,
+                    state=BorrowJobState.RUNNING,
+                    command="python train.py",
+                    pid=888881,
+                )
+                with daemon._lock:
+                    sm0 = daemon._ensure_gpu_slot_locked(0)
+                    daemon._owners[0] = owner
+                    daemon.db.upsert_owner(owner)
+                    daemon._borrow_jobs[borr.borrow_id] = borr
+                    daemon.db.upsert_borrow_job(borr)
+                    daemon._active_borrow_by_gpu[0] = borr.borrow_id
+                    sm0.state = GpuPreemptState.RECLAIMING
+
+                probe_ret = (
+                    [{"index": 0, "util": 50.0, "memUsedMiB": 2048, "memTotalMiB": 24576, "uuid": "GPU-0"}],
+                    [{"gpuIndex": 0, "pid": 888881, "usedMemoryMiB": 2048, "name": "python"}],
+                    True,
+                )
+                with (
+                    mock.patch.object(daemon.gpu_probe, "probe", return_value=probe_ret),
+                    mock.patch.object(daemon, "_reap_single_borrower_locked", return_value=False),
+                    mock.patch.object(daemon, "_borrower_tree_pids", return_value=[888881]),
+                    mock.patch("rexp.preempt.daemon._pid_matches_starttime", return_value=False),
+                ):
+                    daemon.poll_once()
+
+                shm_after = read_shm(shm_path)
+                self.assertEqual(shm_after["state"], REXP_STATE_LENT_OWNER)
+                self.assertEqual(shm_after["owner_pid"], 0)
+                self.assertFalse(bool(shm_after["checkpointed"]))
+                self.assertEqual(daemon._machines[0].state, GpuPreemptState.BORROWED_FROM_OWNER)
+                self.assertTrue(daemon._owners[0].lent)
+                self.assertIsNone(daemon._owners[0].pid)
+            finally:
+                daemon.db.close()
+
     def test_gpu_probe_cancel_and_standalone_cli_new_subcommands(self) -> None:
         stop_ev = threading.Event()
         # Spawn a slow python script as probe_bin and verify cancel() unblocks probe() immediately!
@@ -925,6 +1089,8 @@ class TestPreemptDaemonHooksAndGateFixes(unittest.TestCase):
         self.assertIn("container=1", prolog)
         self.assertIn("--reserved-only", prolog)
         self.assertIn("prolog-claim", prolog)
+        self.assertNotIn("prolog-claim --help", prolog)
+        self.assertIn('CLAIM_RC" -ne 2', prolog)
 
         epilog = (REPO_ROOT / "tools" / "slurm-preempt" / "epilog.sh").read_text(encoding="utf-8")
         self.assertIn("release-by-job-id", epilog)
@@ -936,7 +1102,9 @@ class TestPreemptDaemonHooksAndGateFixes(unittest.TestCase):
         installer = (REPO_ROOT / "tools" / "slurm-preempt" / "install-preempt-node.sh").read_text(encoding="utf-8")
         self.assertIn("ENROOT_MOUNTS_DIR", installer)
         self.assertIn('"$HOOK_DIR" "$HOOK_DIR"', installer)
-        self.assertIn("preempt.env", installer)
+        self.assertIn("/etc/rexp/preempt.env", installer)
+        self.assertIn('rm -f "$PREEMPT_ENV_FILE"', installer)
+        self.assertIn('rm -f "$ENV_DST"', installer)
 
 
 if __name__ == "__main__":

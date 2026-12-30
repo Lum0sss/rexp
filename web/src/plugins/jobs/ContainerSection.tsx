@@ -174,7 +174,7 @@ export function ContainerSection({
     if (!target || deleting) return;
     setDeleting(true);
     try {
-      await api.deleteContainerImage(target.path);
+      await api.deleteContainerImage(target.path, target.nodes?.[0]);
       if (!mountedRef.current) return;
       setCatalog((prev) =>
         prev ? { ...prev, localImages: prev.localImages.filter((item) => item.path !== target.path) } : prev
@@ -536,7 +536,7 @@ export function ContainerSection({
         consequence={
           deleteTarget ? (
             <>
-              将永久删除共享盘上的 <code className="break-all font-mono text-[11.5px] text-ink">{deleteTarget.path}</code>
+              将永久删除共享盘上的 <code className="break-words font-mono text-[11.5px] text-ink">{deleteTarget.path}</code>
               ，后续引用该路径的作业将无法启动。
             </>
           ) : null
@@ -554,25 +554,26 @@ function importStateMeta(state: string): {
   label: string;
   tone: PillTone;
   icon: React.ComponentType<{ className?: string }>;
+  iconClass: string;
   boxClass: string;
 } {
   const s = String(state || "").toLowerCase();
   if (s === "completed") {
-    return { label: "已完成", tone: "ok", icon: CircleCheck, boxClass: "bg-ok/[0.05] ring-ok/25" };
+    return { label: "已完成", tone: "ok", icon: CircleCheck, iconClass: "text-ok", boxClass: "bg-ok/[0.05] ring-ok/25" };
   }
   if (s === "running" || s === "preparing" || s === "verifying") {
-    return { label: "导入中", tone: "accent", icon: Download, boxClass: "bg-accent/[0.05] ring-accent/25" };
+    return { label: "导入中", tone: "accent", icon: Download, iconClass: "text-accent", boxClass: "bg-accent/[0.05] ring-accent/25" };
   }
   if (s === "failed") {
-    return { label: "导入失败", tone: "crit", icon: CircleAlert, boxClass: "bg-crit/[0.05] ring-crit/25" };
+    return { label: "导入失败", tone: "crit", icon: CircleAlert, iconClass: "text-crit", boxClass: "bg-crit/[0.05] ring-crit/25" };
   }
   if (s === "cancelled" || s === "cancelling") {
-    return { label: "已取消", tone: "standby", icon: CircleSlash, boxClass: "bg-surface-2 ring-line-strong" };
+    return { label: "已取消", tone: "standby", icon: CircleSlash, iconClass: "text-ink-3", boxClass: "bg-surface-2 ring-line-strong" };
   }
   if (s === "orphaned") {
-    return { label: "已失联", tone: "warn", icon: TriangleAlert, boxClass: "bg-warn/[0.05] ring-warn/25" };
+    return { label: "已失联", tone: "warn", icon: TriangleAlert, iconClass: "text-warn", boxClass: "bg-warn/[0.05] ring-warn/25" };
   }
-  return { label: "排队中", tone: "ok", icon: Hourglass, boxClass: "bg-ok/[0.05] ring-ok/25" };
+  return { label: "排队中", tone: "standby", icon: Hourglass, iconClass: "text-ink-3", boxClass: "bg-surface-2 ring-line-strong" };
 }
 
 /** Inline import: OCI image (+ optional `.sqsh` name) → a CPU Slurm job running `enroot import`. */
@@ -621,6 +622,7 @@ function ImportImage({
 
   const liveState = String(liveJob?.state ?? result?.state ?? "queued").toLowerCase();
   const stateInfo = importStateMeta(liveState);
+  const StateIcon = stateInfo.icon;
 
   const logsJob = useMemo<SlurmJob | null>(() => {
     if (liveJob) return liveJob;
@@ -720,17 +722,15 @@ function ImportImage({
             className={cn("space-y-1.5 rounded-md px-2.5 py-2 text-[11px] text-ink-2 ring-1 ring-inset", stateInfo.boxClass)}
           >
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <CircleCheck className="size-3.5 shrink-0 text-ok" />
+              <StateIcon className={cn("size-3.5 shrink-0", stateInfo.iconClass)} />
               <span className="min-w-0 flex-1 break-words">
                 导入作业 <b className="font-mono font-medium">#{result.jobId || "?"}</b>
                 {result.node ? `（${result.node}）` : ""}
               </span>
-              <Pill tone={stateInfo.tone} icon={stateInfo.icon}>
-                {stateInfo.label}
-              </Pill>
+              <Pill tone={stateInfo.tone}>{stateInfo.label}</Pill>
             </div>
             {result.outputPath && (
-              <code className="block min-w-0 break-all pl-5 font-mono text-[10.5px] text-ink-3">{result.outputPath}</code>
+              <code className="block min-w-0 break-words pl-5 font-mono text-[10.5px] text-ink-3">{result.outputPath}</code>
             )}
             <div className="flex flex-wrap items-center justify-end gap-1.5 pl-5">
               {result.jobId && (

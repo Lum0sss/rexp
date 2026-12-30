@@ -57,7 +57,7 @@ function reuseNodeStructure(prev: NodeSnapshot, next: NodeSnapshot): NodeSnapsho
   if (prev === next || deepEqual(prev, next)) return prev;
   let reused = false;
   let gpus = next.gpus;
-  if (Array.isArray(prev.gpus) && Array.isArray(next.gpus) && prev.gpus.length > 0 && deepEqual(prev.gpus, next.gpus)) {
+  if (Array.isArray(prev.gpus) && Array.isArray(next.gpus) && deepEqual(prev.gpus, next.gpus)) {
     gpus = prev.gpus;
     reused = true;
   }

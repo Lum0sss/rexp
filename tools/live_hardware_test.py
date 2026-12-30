@@ -781,7 +781,7 @@ class LiveHardwareRunner:
                         "stageTargetDir": mcp_stage_dir,
                         "workdir": mcp_stage_dir,
                         "containerImage": sqsh_path,
-                        "command": f"trap 'rm -rf {mcp_stage_dir}' EXIT; bash {mcp_stage_dir}/run_ct.sh",
+                        "command": f"trap 'rm -rf {mcp_stage_dir}/* 2>/dev/null || true' EXIT; bash {mcp_stage_dir}/run_ct.sh",
                     },
                 },
             )

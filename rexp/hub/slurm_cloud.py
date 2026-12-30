@@ -68,6 +68,18 @@ DEFAULT_HUB_STAGE_FORWARD_PORT = 16800
 DEFAULT_RECONCILE_INTERVAL_S = 60.0
 DEFAULT_TUNNEL_READY_TIMEOUT_S = 8.0
 DEFAULT_AUTO_ATTACH_MAX_RETRIES = 5
+
+
+def is_provider_snapshot_unhealthy(pstate: Mapping[str, Any] | None) -> bool:
+    """Return True when a cloud provider snapshot is stale, errored, or partially failed."""
+    if not isinstance(pstate, Mapping):
+        return False
+    return bool(
+        pstate.get("stale")
+        or pstate.get("error")
+        or pstate.get("regionErrors")
+        or pstate.get("accountErrors")
+    )
 DEFAULT_AUTO_ATTACH_BACKOFF_BASE_S = 60.0
 _MAX_AUTO_ATTACH_FAILURES = 256
 DEFAULT_PREEMPT_CUDA_CHECKPOINT_PATH = "/usr/local/bin/cuda-checkpoint"
@@ -5550,10 +5562,7 @@ class CloudSlurmManager:
             def _is_provider_unhealthy(provider_id: str) -> bool:
                 if not isinstance(provider_states, Mapping):
                     return False
-                pstate = provider_states.get(provider_id)
-                if not isinstance(pstate, Mapping):
-                    return False
-                return bool(pstate.get("stale") or pstate.get("error") or pstate.get("regionErrors"))
+                return is_provider_snapshot_unhealthy(provider_states.get(provider_id))
 
             for rec in current:
                 if self._stopping or self._closed:
@@ -5627,7 +5636,7 @@ class CloudSlurmManager:
                 # Missing from cloud_instances: detach ONLY when pstate is explicitly present, configured=True, and healthy
                 if not isinstance(pstate, Mapping):
                     continue
-                if pstate.get("configured") is not True or pstate.get("stale") or pstate.get("error") or pstate.get("regionErrors"):
+                if pstate.get("configured") is not True or is_provider_snapshot_unhealthy(pstate):
                     continue
                 try:
                     res = self.detach(

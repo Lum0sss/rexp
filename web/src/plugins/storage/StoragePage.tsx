@@ -41,6 +41,7 @@ import type { ZoneLabels } from "../../lib/fleet";
 import { formatTime } from "../../lib/format";
 import type { AppRuntimeContext } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
+import { useTelemetryZoneLabels } from "../../lib/telemetry-store";
 import { useZoneLabels } from "../../lib/zone-labels";
 import { loadZoneStorage, refreshZoneStorage, replaceZoneStorageEntry, useZoneStorage } from "../../lib/zone-storage";
 import { sortZoneStorage, zoneHealthMeta, zoneStorageLabel } from "../../lib/zone-storage-model";
@@ -148,7 +149,8 @@ interface Listing {
 
 export function StoragePage({ ctx }: { ctx: AppRuntimeContext }) {
   const { status, data, error, loading } = useZoneStorage();
-  const zoneLabels = useZoneLabels(ctx.snapshot?.zoneLabels);
+  const rawZoneLabels = useTelemetryZoneLabels();
+  const zoneLabels = useZoneLabels(rawZoneLabels ?? ctx.snapshot?.zoneLabels);
   const zones = useMemo(() => sortZoneStorage(data?.zones ?? []), [data]);
   const isAdmin = ctx.user?.role === "admin";
 

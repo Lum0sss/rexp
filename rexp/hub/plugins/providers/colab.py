@@ -1074,8 +1074,14 @@ class ColabProvider:
         }
         if res.get("message"):
             out["message"] = res["message"]
-        if res.get("accountErrors"):
-            out["accountErrors"] = res["accountErrors"]
+        acct_errors = res.get("accountErrors")
+        if acct_errors:
+            out["accountErrors"] = acct_errors
+            if not instances and not out.get("error"):
+                if isinstance(acct_errors, Mapping):
+                    out["error"] = "; ".join(f"{k}: {v}" for k, v in acct_errors.items())
+                else:
+                    out["error"] = str(acct_errors)
         return out
 
     def get_usage(self, *, account: str | None = None) -> dict[str, Any]:

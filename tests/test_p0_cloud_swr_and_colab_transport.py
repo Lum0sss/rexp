@@ -36,6 +36,7 @@ from rexp.hub.slurm_cloud import (
     ProxyCommandTransport,
     build_preempt_container_bundle,
     build_slurm_to_local_gpu_map,
+    is_provider_snapshot_unhealthy,
     parse_remote_gpu_devices,
     parse_remote_gpu_uuid_map,
     render_container_preempt_yaml,
@@ -1241,6 +1242,116 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
                 cloud_mod.stop()
                 mgr.stop()
                 colab_sched.close()
+
+    def test_p1_1_colab_account_errors_unhealthy_and_never_reconcile_missing_detaches(self) -> None:
+        # 1. Shared unhealthy helper checks stale, error, regionErrors, and accountErrors
+        self.assertFalse(is_provider_snapshot_unhealthy(None))
+        self.assertFalse(is_provider_snapshot_unhealthy({"configured": True}))
+        self.assertTrue(is_provider_snapshot_unhealthy({"configured": True, "stale": True}))
+        self.assertTrue(is_provider_snapshot_unhealthy({"configured": True, "error": "timeout"}))
+        self.assertTrue(is_provider_snapshot_unhealthy({"configured": True, "regionErrors": {"r1": "err"}}))
+        self.assertTrue(is_provider_snapshot_unhealthy({"configured": True, "accountErrors": {"acct1": "429"}}))
+
+        # 2. ColabProvider.list_instances sets top-level error when accountErrors is non-empty and instances is empty
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = _make_fake_colab_cli(root)
+            cfg_dir = root / "colab_cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "token.json").write_text('{"access_token":"tok"}', encoding="utf-8")
+            prov = ColabProvider(binary=str(cli), config_dir=cfg_dir)
+
+            with mock.patch.object(
+                prov,
+                "list_sessions",
+                return_value={
+                    "configured": True,
+                    "cliAvailable": True,
+                    "provider": "colab",
+                    "sessions": [],
+                    "accountErrors": {"default": "transient rate limit"},
+                },
+            ):
+                res_empty = prov.list_instances()
+                self.assertEqual(res_empty.get("accountErrors"), {"default": "transient rate limit"})
+                self.assertIn("default: transient rate limit", str(res_empty.get("error") or ""))
+
+            with mock.patch.object(
+                prov,
+                "list_sessions",
+                return_value={
+                    "configured": True,
+                    "cliAvailable": True,
+                    "provider": "colab",
+                    "sessions": [{"account": "a1", "name": "s1", "status": "running", "gpu": "T4"}],
+                    "accountErrors": {"a2": "oauth expired"},
+                },
+            ):
+                res_partial = prov.list_instances()
+                self.assertEqual(len(res_partial["instances"]), 1)
+                self.assertEqual(res_partial.get("accountErrors"), {"a2": "oauth expired"})
+                self.assertNotIn("error", res_partial)
+
+            # 3. Live Colab Slurm attachment MUST NOT be detached by reconcile_missing on accountErrors
+            mgr, _calls = _build_slurm_manager(root, scheduler=_IdleScheduler())
+            try:
+                att = mgr.attach(
+                    provider="colab",
+                    instance_id="default:sess-1",
+                    gpu_name="Tesla T4",
+                    gpu_count=1,
+                    transport=ProxyCommandTransport(
+                        proxy_argv=(str(cli), "ssh", "--proxy-mode", "-s", "sess-1"),
+                        hostname="colab-session",
+                        port=22,
+                        user="root",
+                    ),
+                )
+                self.assertTrue(att["ok"])
+                self.assertEqual(att["attachment"]["status"], "attached")
+
+                # Partial/transient accountErrors WITHOUT top-level error -> MUST NOT detach
+                rec1 = mgr.reconcile_once(
+                    [],
+                    provider_states={
+                        "colab": {
+                            "configured": True,
+                            "accountErrors": {"default": "transient rpc timeout"},
+                        }
+                    },
+                    fetch_started_ms=int(time.time() * 1000) + 60_000,
+                )
+                self.assertEqual(rec1["detached"], [])
+                self.assertEqual(len(mgr.list_attachments(include_detached=False)), 1)
+
+                # Full failure with both accountErrors and error -> MUST NOT detach
+                rec2 = mgr.reconcile_once(
+                    [],
+                    provider_states={
+                        "colab": {
+                            "configured": True,
+                            "accountErrors": {"default": "transient rpc timeout"},
+                            "error": "default: transient rpc timeout",
+                        }
+                    },
+                    fetch_started_ms=int(time.time() * 1000) + 60_000,
+                )
+                self.assertEqual(rec2["detached"], [])
+                self.assertEqual(len(mgr.list_attachments(include_detached=False)), 1)
+
+                # Healthy empty snapshot -> legitimately detaches as reconcile_missing
+                rec3 = mgr.reconcile_once(
+                    [],
+                    provider_states={"colab": {"configured": True}},
+                    fetch_started_ms=int(time.time() * 1000) + 60_000,
+                )
+                self.assertEqual(len(rec3["detached"]), 1)
+                self.assertEqual(len(mgr.list_attachments(include_detached=False)), 0)
+                det0 = rec3["detached"][0]
+                det_reason = det0.get("reason") or (det0.get("attachment") or {}).get("detachReason")
+                self.assertEqual(det_reason, "reconcile_missing")
+            finally:
+                mgr.stop()
 
 
 if __name__ == "__main__":

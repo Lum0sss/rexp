@@ -1438,11 +1438,13 @@ class SingleGpuDrainGuard:
             self.hardware_fault_gpus = fresh_faults
             self.physical_to_slurm_index = fresh_explicit
 
-        # Run standby SSH probes concurrently BEFORE fetching fresh slurm_nodes/slurm_jobs so
-        # Slurm allocation/drain state is NEVER stale relative to slow SSH probes.
+        # Filter standby SSH candidates to known Slurm nodes BEFORE running concurrent standby
+        # probes so non-Slurm on-demand hosts are NEVER SSH-probed; then re-fetch fresh
+        # slurm_nodes/slurm_jobs AFTER probes complete to preserve TOCTOU freshness.
         probed_by_node_id: dict[str, list[dict[str, Any]] | None] = {}
+        pre_slurm_nodes: list[dict[str, Any]] | None = None
         if require_fresh and self.ssh_runner is not None:
-            standby_targets: list[tuple[str, Mapping[str, Any]]] = []
+            candidate_targets: list[tuple[str, str, Mapping[str, Any]]] = []
             for node in snapshot.get("nodes") or []:
                 gpu_ch = (node.get("channels") or {}).get("gpu") or {}
                 gpu_state = str(gpu_ch.get("state") or "").strip().lower()
@@ -1451,7 +1453,21 @@ class SingleGpuDrainGuard:
                     if raw_node_desc and raw_node_desc.get("ssh") and not raw_node_desc.get("noGpu"):
                         accel = str(raw_node_desc.get("accelerator") or "").strip().lower()
                         if accel == "nvidia" or accel in _HYGON_ACCELERATORS:
-                            standby_targets.append((str(node["id"]), raw_node_desc))
+                            sname = str(node.get("slurmNode") or raw_node_desc.get("slurmNode") or node["id"])
+                            candidate_targets.append((str(node["id"]), sname, raw_node_desc))
+            standby_targets: list[tuple[str, Mapping[str, Any]]] = []
+            if candidate_targets:
+                pre_slurm_nodes = self.scheduler.list_nodes()
+                known_slurm_names = {
+                    str(sn.get("name") or "").strip()
+                    for sn in (pre_slurm_nodes or ())
+                    if isinstance(sn, Mapping) and sn.get("name")
+                }
+                standby_targets = [
+                    (nid, desc)
+                    for nid, sname, desc in candidate_targets
+                    if sname in known_slurm_names
+                ]
             if len(standby_targets) == 1:
                 nid_one, desc_one = standby_targets[0]
                 try:
@@ -1476,7 +1492,12 @@ class SingleGpuDrainGuard:
                             probed_by_node_id[nid] = None
 
         # Fetch fresh Slurm state AFTER concurrent standby SSH probes complete
-        slurm_nodes = self.scheduler.list_nodes()
+        # (reuse pre_slurm_nodes only when zero standby probes actually ran).
+        slurm_nodes = (
+            pre_slurm_nodes
+            if (pre_slurm_nodes is not None and not probed_by_node_id)
+            else self.scheduler.list_nodes()
+        )
         slurm_jobs = self.scheduler.list_jobs()
 
         for node in snapshot.get("nodes") or []:

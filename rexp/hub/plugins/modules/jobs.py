@@ -1304,6 +1304,112 @@ def _opportunistic_stage_cleanup(
         pass
 
 
+def _reconcile_stale_stage_pins(
+    ctx: Any,
+    stage_store: JobStageStore,
+    stage_id: str,
+    *,
+    pin_grace_s: float = 30.0,
+    sacct_end_grace_s: float = 30.0,
+) -> int:
+    """Lazily unpin stale non-pending job refs on `stage_id` whose jobs have finished in Slurm.
+
+    Preserves in-flight `pending:*` submit placeholders, currently active `squeue` jobs,
+    and brand-new pins within the short submit/end grace window (while `finalize_wait_result`
+    and `cancel_job` continue to eagerly unpin immediately).
+    """
+    try:
+        pinned_ids = [
+            jid for jid in stage_store.list_pinned_jobs(stage_id)
+            if jid and not jid.startswith("pending:")
+        ]
+    except Exception:
+        return 0
+    if not pinned_ids:
+        return 0
+
+    sched = ctx.get_scheduler() if hasattr(ctx, "get_scheduler") else None
+    if sched is None or not (hasattr(sched, "is_available") and sched.is_available()) or not hasattr(sched, "list_jobs"):
+        return 0
+
+    try:
+        active_jobs = sched.list_jobs() or []
+    except Exception:
+        return 0
+
+    active_ids: set[str] = set()
+    for item in active_jobs:
+        if not isinstance(item, Mapping):
+            continue
+        jid = str(item.get("jobId") or item.get("id") or "").strip()
+        if not jid:
+            continue
+        st = str(item.get("state") or "").strip().lower()
+        if not st or not is_terminal_state(st):
+            active_ids.add(jid)
+
+    missing_ids = [jid for jid in pinned_ids if jid not in active_ids]
+    if not missing_ids:
+        return 0
+
+    pin_created_at: dict[str, float] = {}
+    if hasattr(stage_store, "_lock") and hasattr(stage_store, "_conn"):
+        try:
+            with stage_store._lock:
+                rows = stage_store._conn.execute(
+                    "SELECT job_id, created_at FROM stage_job_refs WHERE stage_id = ?",
+                    (stage_id,),
+                ).fetchall()
+            for r in rows:
+                try:
+                    pin_created_at[str(r["job_id"])] = float(r["created_at"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+        except Exception:
+            pass
+
+    sacct_map = _batch_get_sacct_jobs(sched, missing_ids)
+    now_s = float(time.time())
+    unpinned = 0
+    for jid in missing_ids:
+        pin_ts = pin_created_at.get(jid)
+        if pin_ts is None and hasattr(ctx, "store") and hasattr(ctx.store, "get_job_meta"):
+            try:
+                jmeta = ctx.store.get_job_meta(jid) or {}
+                sub_ms = jmeta.get("submittedAt")
+                if isinstance(sub_ms, (int, float)) and sub_ms > 0:
+                    pin_ts = float(sub_ms) / 1000.0
+            except Exception:
+                pin_ts = None
+
+        sacct_item = sacct_map.get(jid)
+        sacct_state = (
+            str(sacct_item.get("state") or "").strip().lower()
+            if isinstance(sacct_item, Mapping)
+            else ""
+        )
+        if sacct_state and not is_terminal_state(sacct_state):
+            continue
+
+        sacct_terminal = bool(sacct_state and is_terminal_state(sacct_state))
+        sacct_end = sacct_item.get("endTime") if isinstance(sacct_item, Mapping) else None
+        sacct_ended_past_grace = (
+            sacct_terminal
+            and isinstance(sacct_end, (int, float))
+            and float(sacct_end) > 0
+            and (now_s - float(sacct_end)) >= float(sacct_end_grace_s)
+        )
+        pin_past_grace = pin_ts is not None and (now_s - pin_ts) >= float(pin_grace_s)
+
+        if pin_past_grace or sacct_ended_past_grace:
+            try:
+                if stage_store.unpin_job(jid) > 0:
+                    unpinned += 1
+            except Exception:
+                continue
+    return unpinned
+
+
 def _is_auto_generated_workdir_log(
     target_path: str,
     *,
@@ -5302,7 +5408,13 @@ class JobsModulePlugin:
             try:
                 deleted = stage_store.delete_stage(clean_id, owner=owner_filter)
             except JobStageError as exc:
-                raise _translate_stage_error(exc) from exc
+                if exc.code == "STAGE_IN_USE" and _reconcile_stale_stage_pins(ctx, stage_store, clean_id) > 0:
+                    try:
+                        deleted = stage_store.delete_stage(clean_id, owner=owner_filter)
+                    except JobStageError as retry_exc:
+                        raise _translate_stage_error(retry_exc) from retry_exc
+                else:
+                    raise _translate_stage_error(exc) from exc
             if not deleted:
                 raise RouteError(404, f"Stage not found: {clean_id}", code="STAGE_NOT_FOUND")
             return {"ok": True, "stageId": clean_id, "deleted": True}
@@ -5492,6 +5604,7 @@ class JobsModulePlugin:
                                 container_spec,
                                 cmd,
                                 gpu_count=spec.gpu_count,
+                                multi_node=(len(spec.nodelist) > 1),
                                 stage_mount_var="_rexp_work_dir",
                                 default_workdir=post_extract_wd,
                                 hub_state_dirs=hub_state_dirs,
@@ -6953,8 +7066,12 @@ class JobsModulePlugin:
                         "        os.close(fd)\n"
                     )
                     rm_cmd = (
-                        'PY=; for c in /usr/bin/python3 /usr/local/bin/python3 /bin/python3; do '
-                        'if [ -x "$c" ]; then PY=$c; break; fi; done; '
+                        'IS_ROOT=$(id -u 2>/dev/null); '
+                        'PY=; for c in /usr/bin/python3 /usr/local/bin/python3 /bin/python3 '
+                        '/opt/conda/bin/python3 /usr/local/conda/bin/python3 /root/miniconda3/bin/python3 /opt/miniconda3/bin/python3; do '
+                        'if [ -x "$c" ]; then '
+                        'if [ "$IS_ROOT" = "0" ]; then PO=$(stat -Lc %u "$c" 2>/dev/null); if [ "$PO" != "0" ]; then continue; fi; fi; '
+                        'PY=$c; break; fi; done; '
                         '[ -n "$PY" ] || exit 45; '
                         f'exec "$PY" -I -S -c {shlex.quote(py_rm)} {shlex.quote(matched_root)} {shlex.quote("/".join(rel_parts))}'
                     )

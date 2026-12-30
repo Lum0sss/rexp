@@ -292,20 +292,29 @@ class AccountBindingsModulePlugin:
 
     def __init__(self) -> None:
         self._link_rate_lock = threading.Lock()
-        self._link_failures: dict[tuple[str, str], list[float]] = {}
+        self._link_failures_by_legacy: dict[str, list[float]] = {}
+        self._link_failures_by_caller: dict[str, list[float]] = {}
         self._link_sem = threading.Semaphore(4)
 
     def _check_link_rate_limit(self, caller: str, legacy_user: str) -> None:
         now = time.monotonic()
         cutoff = now - 60.0
-        key = (caller.lower(), legacy_user.lower())
+        caller_key = caller.strip().lower()
+        legacy_key = legacy_user.strip().lower()
         with self._link_rate_lock:
-            hits = [ts for ts in self._link_failures.get(key, ()) if ts >= cutoff]
-            if hits:
-                self._link_failures[key] = hits
+            legacy_hits = [ts for ts in self._link_failures_by_legacy.get(legacy_key, ()) if ts >= cutoff]
+            if legacy_hits:
+                self._link_failures_by_legacy[legacy_key] = legacy_hits
             else:
-                self._link_failures.pop(key, None)
-            if len(hits) >= 5:
+                self._link_failures_by_legacy.pop(legacy_key, None)
+
+            caller_hits = [ts for ts in self._link_failures_by_caller.get(caller_key, ()) if ts >= cutoff]
+            if caller_hits:
+                self._link_failures_by_caller[caller_key] = caller_hits
+            else:
+                self._link_failures_by_caller.pop(caller_key, None)
+
+            if len(legacy_hits) >= 5 or len(caller_hits) >= 10:
                 raise RouteError(
                     429,
                     "Too many failed legacy account link attempts; try again in 60 seconds",
@@ -315,21 +324,33 @@ class AccountBindingsModulePlugin:
     def _record_link_failure(self, caller: str, legacy_user: str) -> None:
         now = time.monotonic()
         cutoff = now - 60.0
-        key = (caller.lower(), legacy_user.lower())
+        caller_key = caller.strip().lower()
+        legacy_key = legacy_user.strip().lower()
         with self._link_rate_lock:
-            hits = [ts for ts in self._link_failures.get(key, ()) if ts >= cutoff]
-            hits.append(now)
-            self._link_failures[key] = hits
-            if len(self._link_failures) > 2048:
-                self._link_failures = {
+            legacy_hits = [ts for ts in self._link_failures_by_legacy.get(legacy_key, ()) if ts >= cutoff]
+            legacy_hits.append(now)
+            self._link_failures_by_legacy[legacy_key] = legacy_hits
+            if len(self._link_failures_by_legacy) > 2048:
+                self._link_failures_by_legacy = {
                     k: [t for t in v if t >= cutoff]
-                    for k, v in self._link_failures.items()
+                    for k, v in self._link_failures_by_legacy.items()
+                    if any(t >= cutoff for t in v)
+                }
+
+            caller_hits = [ts for ts in self._link_failures_by_caller.get(caller_key, ()) if ts >= cutoff]
+            caller_hits.append(now)
+            self._link_failures_by_caller[caller_key] = caller_hits
+            if len(self._link_failures_by_caller) > 2048:
+                self._link_failures_by_caller = {
+                    k: [t for t in v if t >= cutoff]
+                    for k, v in self._link_failures_by_caller.items()
                     if any(t >= cutoff for t in v)
                 }
 
     def _clear_link_failures(self, caller: str, legacy_user: str) -> None:
+        legacy_key = legacy_user.strip().lower()
         with self._link_rate_lock:
-            self._link_failures.pop((caller.lower(), legacy_user.lower()), None)
+            self._link_failures_by_legacy.pop(legacy_key, None)
 
     def register_routes(self, router: Any, ctx: Any) -> None:
         def get_my_bindings(req: dict[str, Any]) -> dict[str, Any]:

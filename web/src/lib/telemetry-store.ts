@@ -39,3 +39,8 @@ export function useTelemetryTs(store: TelemetryStore = telemetryStore): number |
   const getTs = useCallback(() => store.getSnapshot()?.ts, [store]);
   return useSyncExternalStore(store.subscribe, getTs, getTs);
 }
+
+export function useTelemetryZoneLabels(store: TelemetryStore = telemetryStore): Record<string, string> | undefined {
+  const getZoneLabels = useCallback(() => store.getSnapshot()?.zoneLabels, [store]);
+  return useSyncExternalStore(store.subscribe, getZoneLabels, getZoneLabels);
+}

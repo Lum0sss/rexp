@@ -4602,7 +4602,10 @@ class PreemptDaemon:
                     ):
                         # Multi-step Slurm job safety: clear exited owner PID & checkpointed bit
                         # so neither BORROWED_FROM_OWNER nor RECLAIMING can ever wedge on a dead PID.
-                        if sm_state_reap == GpuPreemptState.BORROWED_FROM_OWNER and has_active_borr_reap:
+                        if has_active_borr_reap and sm_state_reap in (
+                            GpuPreemptState.BORROWED_FROM_OWNER,
+                            GpuPreemptState.RECLAIMING,
+                        ):
                             if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
                                 try:
                                     write_shm_state(
@@ -4620,6 +4623,33 @@ class PreemptDaemon:
                                 owner_reap.checkpointed = False
                                 owner_reap.vram_mib = 0
                                 self._trackers[g_idx].reset(owner_pid=None)
+                                if g_idx in self._active_borrow_by_gpu:
+                                    owner_reap.lent = True
+                                    if sm.state in (
+                                        GpuPreemptState.BORROWED_FROM_OWNER,
+                                        GpuPreemptState.RECLAIMING,
+                                    ):
+                                        sm.state = GpuPreemptState.BORROWED_FROM_OWNER
+                                else:
+                                    owner_reap.lent = False
+                                    if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
+                                        try:
+                                            write_shm_state(
+                                                owner_reap.shm_path,
+                                                REXP_STATE_ACTIVE,
+                                                checkpointed=False,
+                                                owner_pid=0,
+                                            )
+                                        except OSError:
+                                            pass
+                                    if sm.state in (
+                                        GpuPreemptState.BORROWED_FROM_OWNER,
+                                        GpuPreemptState.RECLAIMING,
+                                    ):
+                                        if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
+                                            sm.transition(GpuPreemptState.OWNER_ACTIVE, reason="owner_pid_exited")
+                                        else:
+                                            sm.state = GpuPreemptState.OWNER_ACTIVE
                                 self.db.upsert_owner(owner_reap)
                         else:
                             if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
@@ -4641,9 +4671,19 @@ class PreemptDaemon:
                                 owner_reap.vram_mib = 0
                                 self._trackers[g_idx].reset(owner_pid=None)
                                 if sm.state in (GpuPreemptState.BORROWED_FROM_OWNER, GpuPreemptState.RECLAIMING):
-                                    if has_active_borr_reap:
+                                    if g_idx in self._active_borrow_by_gpu:
                                         sm.state = GpuPreemptState.BORROWED_FROM_OWNER
                                         owner_reap.lent = True
+                                        if owner_reap.shm_path and os.path.isfile(owner_reap.shm_path):
+                                            try:
+                                                write_shm_state(
+                                                    owner_reap.shm_path,
+                                                    REXP_STATE_LENT_OWNER,
+                                                    checkpointed=False,
+                                                    owner_pid=0,
+                                                )
+                                            except OSError:
+                                                pass
                                     elif sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
                                         sm.transition(GpuPreemptState.OWNER_ACTIVE, reason="owner_pid_exited")
                                     else:

@@ -130,6 +130,22 @@ class UiPluginRegistry {
 
 export const uiRegistry = new UiPluginRegistry();
 
+/**
+ * Render a slot contribution inside a dedicated child component so synchronous throws from
+ * `item.render(...)` happen under `<SlotErrorBoundary>` and are caught instead of escaping.
+ */
+export function SlotRenderBridge<P extends object>({
+  item,
+  props,
+  ctx,
+}: {
+  item: SlotContrib<P>;
+  props: P;
+  ctx: AppRuntimeContext;
+}) {
+  return <>{item.render({ ...props, ctx })}</>;
+}
+
 // `object` (not `Record<string, unknown>`): interface props such as `NodeSlotProps` have no
 // implicit index signature, so a Record constraint rejects `<PluginSlot<NodeSlotProps> …/>` (TS2344).
 export function PluginSlot<P extends object>({
@@ -147,7 +163,7 @@ export function PluginSlot<P extends object>({
     <>
       {items.map((item) => (
         <SlotErrorBoundary key={item.id} scopeLabel={`${name}:${item.id}`}>
-          {item.render({ ...props, ctx })}
+          <SlotRenderBridge item={item} props={props} ctx={ctx} />
         </SlotErrorBoundary>
       ))}
     </>

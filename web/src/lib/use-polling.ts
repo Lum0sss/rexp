@@ -1,8 +1,13 @@
 import { useEffect, useRef } from "react";
-import { createPollingController, type PollingController, type PollingControllerOptions } from "./polling-core";
+import {
+  createPollingController,
+  type PollResult,
+  type PollingController,
+  type PollingControllerOptions,
+} from "./polling-core";
 import { usePageVisible } from "./use-clock";
 
-export { createPollingController, type PollingController, type PollingControllerOptions };
+export { createPollingController, type PollResult, type PollingController, type PollingControllerOptions };
 
 export interface UsePollingOptions {
   /** Poll only while true (default true). */
@@ -22,7 +27,7 @@ export interface UsePollingOptions {
  * and applying bounded exponential backoff on consecutive errors.
  */
 export function usePolling(
-  fn: () => void | Promise<unknown>,
+  fn: () => PollResult | Promise<PollResult>,
   intervalMs: number,
   options: UsePollingOptions = {}
 ): void {

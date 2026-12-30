@@ -13,6 +13,7 @@ export const storageUiPlugin: UiPlugin = {
       shortLabel: "存储",
       icon: HardDrive,
       order: 25,
+      readsSnapshot: false,
       renderPage: (ctx) => <StoragePage ctx={ctx} />,
     },
   ],

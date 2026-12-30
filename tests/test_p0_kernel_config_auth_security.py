@@ -1,6 +1,7 @@
 """Comprehensive regression tests for Kernel, Config, Auth, Security, SSE, and Store hardening."""
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import os
@@ -9,6 +10,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import yaml
@@ -200,15 +202,20 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                 kernel.stop()
 
     def test_3_secret_resolver_env_and_file_without_persisting_plaintext(self) -> None:
-        """env:VAR and file:/path resolve at runtime while registry.save() never writes resolved plaintext."""
+        """env:VAR and file:/path resolve ONLY for secret keys at runtime; non-secret fields like zoneLabels/note never dereference."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sec_file = root / "proxy.secret"
             sec_file.write_text("file-secret-value-999\n", encoding="utf-8")
 
             with mock.patch.dict(os.environ, {"REXP_TEST_SECRET_ENV": "env-secret-value-123"}, clear=False):
-                self.assertEqual(resolve_secret_value("env:REXP_TEST_SECRET_ENV"), "env-secret-value-123")
-                self.assertEqual(resolve_secret_value(f"file:{sec_file}"), "file-secret-value-999")
+                # Strictly key-aware: secret keys resolve; omitted or non-secret keys NEVER dereference
+                self.assertEqual(resolve_secret_value("env:REXP_TEST_SECRET_ENV", key_name="token"), "env-secret-value-123")
+                self.assertEqual(resolve_secret_value(f"file:{sec_file}", key_name="sharedSecret"), "file-secret-value-999")
+                self.assertEqual(resolve_secret_value("env:REXP_TEST_SECRET_ENV"), "env:REXP_TEST_SECRET_ENV")
+                self.assertEqual(resolve_secret_value(f"file:{sec_file}"), f"file:{sec_file}")
+                self.assertEqual(resolve_secret_value(f"file:{sec_file}", key_name="note"), f"file:{sec_file}")
+                self.assertEqual(resolve_secret_value("env:REXP_TEST_SECRET_ENV", key_name="workdir"), "env:REXP_TEST_SECRET_ENV")
 
                 cfg_path = root / "hub.yaml"
                 overlay_path = root / "runtime-overrides.yaml"
@@ -228,6 +235,12 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                                 "providers": {
                                     "autodl": {"enabled": False, "token": "env:REXP_TEST_SECRET_ENV"},
                                 },
+                                "modules": {
+                                    "monitor": {
+                                        "enabled": True,
+                                        "zoneLabels": {"zone-a": f"file:{sec_file}", "zone-b": "env:REXP_TEST_SECRET_ENV"},
+                                    }
+                                },
                             },
                         }
                     ),
@@ -242,6 +255,12 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                     reg.get_plugin_config("providers", "autodl")["token"],
                     "env-secret-value-123",
                 )
+                # Non-secret zoneLabels MUST NOT dereference file: or env: and MUST NEVER leak file contents
+                mon_cfg = reg.get_plugin_config("modules", "monitor")
+                self.assertEqual(mon_cfg["zoneLabels"]["zone-a"], f"file:{sec_file}")
+                self.assertEqual(mon_cfg["zoneLabels"]["zone-b"], "env:REXP_TEST_SECRET_ENV")
+                self.assertNotIn("file-secret-value-999", str(mon_cfg["zoneLabels"]))
+                self.assertNotIn("env-secret-value-123", str(mon_cfg["zoneLabels"]))
 
                 reg.set_plugin_config("modules", "monitor", {"stallThresholdMinutes": 22}, persist=True)
                 overlay_text = overlay_path.read_text(encoding="utf-8")
@@ -276,7 +295,12 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                                 "health-probe": {"enabled": False},
                             },
                             "modules": {
-                                "monitor": {"enabled": True, "stallThresholdMinutes": 30},
+                                "monitor": {
+                                    "enabled": True,
+                                    "stallThresholdMinutes": 30,
+                                    "idleUtilThreshold": 5,
+                                    "idleMemMiBThreshold": 500,
+                                },
                                 "jobs": {"enabled": True, "externalFreeMemMiB": 16384},
                             },
                         },
@@ -289,9 +313,11 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                 self.assertIn("node-a", kernel.store.nodes)
                 self.assertEqual(kernel.plugin_host.on_demand.standby_grace_s, 15.0)
                 self.assertEqual(kernel.store.stall_threshold_ms, 30 * 60 * 1000)
+                self.assertEqual(kernel.store.default_idle_util_threshold, 5.0)
+                self.assertEqual(kernel.store.default_idle_mem_mib_threshold, 500.0)
                 self.assertEqual(kernel.store.external_threshold.free_mem_mib, 16384.0)
 
-                # Update hosts, standbyGraceMs, stallThresholdMinutes, and externalFreeMemMiB
+                # Update hosts, standbyGraceMs, stallThresholdMinutes, idleUtilThreshold, idleMemMiBThreshold, and externalFreeMemMiB
                 cfg_path.write_text(
                     yaml.safe_dump(
                         {
@@ -316,7 +342,12 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                                     "health-probe": {"enabled": False},
                                 },
                                 "modules": {
-                                    "monitor": {"enabled": True, "stallThresholdMinutes": 12},
+                                    "monitor": {
+                                        "enabled": True,
+                                        "stallThresholdMinutes": 12,
+                                        "idleUtilThreshold": 11.5,
+                                        "idleMemMiBThreshold": 1024,
+                                    },
                                     "jobs": {"enabled": True, "externalFreeMemMiB": 24576},
                                 },
                             },
@@ -331,6 +362,8 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                 self.assertNotIn("node-a", kernel.store.nodes)
                 self.assertEqual(kernel.plugin_host.on_demand.standby_grace_s, 45.0)
                 self.assertEqual(kernel.store.stall_threshold_ms, 12 * 60 * 1000)
+                self.assertEqual(kernel.store.default_idle_util_threshold, 11.5)
+                self.assertEqual(kernel.store.default_idle_mem_mib_threshold, 1024.0)
                 self.assertEqual(kernel.store.external_threshold.free_mem_mib, 24576.0)
             finally:
                 kernel.stop()
@@ -768,7 +801,9 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                     mode = stat.S_IMODE(db_path.stat().st_mode)
                     self.assertEqual(mode, 0o600)
 
-                # (b) link-legacy rate-limits after 5 failures -> 429 on 6th attempt
+                # (b) link-legacy dual-bucket rate limiter:
+                #     1) per-legacy_user bucket (5 failures / 60s across callers)
+                #     2) per-caller bucket (10 failures / 60s across all target legacy users -> blocks spraying)
                 hub_store.upsert_user("legacy_alice", "CorrectPass#1234", role="member", server_username="alice_srv")
                 caller = AuthContext(user_id="ext_alice", name="Ext Alice", role="writer", strategy="forward-auth")
                 for attempt in range(5):
@@ -788,6 +823,36 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                         user=caller,
                     )
                 self.assertEqual(getattr(cm429.exception, "status", None), 429)
+                # Even a DIFFERENT caller targeting the same locked legacy_alice is rate-limited (per-legacy bucket)
+                other_caller = AuthContext(user_id="ext_bob", name="Ext Bob", role="writer", strategy="forward-auth")
+                with self.assertRaises(Exception) as cm429_legacy:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/auth/link-legacy",
+                        body={"legacyUsername": "legacy_alice", "password": "CorrectPass#1234"},
+                        user=other_caller,
+                    )
+                self.assertEqual(getattr(cm429_legacy.exception, "status", None), 429)
+
+                # Cross-user password spraying: a single caller hitting 10 distinct legacy targets gets 429 on 11th!
+                sprayer = AuthContext(user_id="ext_sprayer", name="Sprayer", role="writer", strategy="forward-auth")
+                for idx in range(10):
+                    with self.assertRaises(Exception) as cm_spray:
+                        kernel.router.dispatch(
+                            "POST",
+                            "/api/plugins/auth/link-legacy",
+                            body={"legacyUsername": f"spray_target_{idx}", "password": "WrongPassword!"},
+                            user=sprayer,
+                        )
+                    self.assertEqual(getattr(cm_spray.exception, "status", None), 401)
+                with self.assertRaises(Exception) as cm_spray_429:
+                    kernel.router.dispatch(
+                        "POST",
+                        "/api/plugins/auth/link-legacy",
+                        body={"legacyUsername": "spray_target_fresh", "password": "WrongPassword!"},
+                        user=sprayer,
+                    )
+                self.assertEqual(getattr(cm_spray_429.exception, "status", None), 429)
 
                 # (c) upsert_binding blocks non-self binding to Hub OS service user (403)
                 admin = AuthContext(user_id="admin_user", name="Admin", role="admin", strategy="forward-auth")
@@ -806,8 +871,8 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                     self.assertEqual(getattr(cm403.exception, "status", None), 403)
                     self.assertEqual(getattr(cm403.exception, "code", None), "PRIVILEGED_ACCOUNT_FORBIDDEN")
 
-                # (d) HubStore API key quota (20), revoke_user_api_keys, prune_retention
-                created_keys: list[str] = []
+                # (d) HubStore API key quota (20), revoke_user_api_keys (evicts _last_used_mono), indexes, prune_retention
+                created_keys: list[dict] = []
                 for i in range(20):
                     rec = hub_store.create_api_key(
                         auth_subject="quota_user",
@@ -815,7 +880,7 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                         role="writer",
                         auth_provider="forward-auth",
                     )
-                    created_keys.append(rec["apiKey"])
+                    created_keys.append(rec)
                 with self.assertRaises(ValueError) as cm_quota:
                     hub_store.create_api_key(
                         auth_subject="quota_user",
@@ -825,15 +890,39 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                     )
                 self.assertIn("20", str(cm_quota.exception))
 
+                # Verify first key so its id is cached in _last_used_mono, then bulk revoke and check eviction
+                self.assertIsNotNone(hub_store.verify_api_key(created_keys[0]["apiKey"], expected_provider="forward-auth"))
+                self.assertIn(created_keys[0]["id"], hub_store._last_used_mono)
+
                 revoked_n = hub_store.revoke_user_api_keys("quota_user", audit_actor="admin_user")
                 self.assertEqual(revoked_n, 20)
-                self.assertIsNone(hub_store.verify_api_key(created_keys[0], expected_provider="forward-auth"))
+                self.assertNotIn(created_keys[0]["id"], hub_store._last_used_mono)
+                self.assertIsNone(hub_store.verify_api_key(created_keys[0]["apiKey"], expected_provider="forward-auth"))
 
-                # Expired sessions/tokens & old audit rows pruned by prune_retention()
+                # Retention indexes exist in SQLite schema
+                with hub_store._lock:
+                    idx_names = {
+                        r["name"]
+                        for r in hub_store._conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+                    }
+                self.assertIn("idx_sessions_expires_at", idx_names)
+                self.assertIn("idx_join_tokens_expires_at", idx_names)
+                self.assertIn("idx_audit_log_at", idx_names)
+
+                # Expired sessions/tokens, long-revoked keys & old audit rows pruned while active sessions survive
+                now_ts = time.time()
                 with hub_store._lock:
                     hub_store._conn.execute(
                         "INSERT INTO sessions(token_hash, username, role, kind, created_at, expires_at, revoked) VALUES(?, ?, ?, ?, ?, ?, 0)",
-                        ("expired_hash", "quota_user", "writer", "web", "2020-01-01T00:00:00+00:00", "2020-01-02T00:00:00+00:00"),
+                        ("expired_hash", "quota_user", "writer", "web", "2020-01-01T00:00:00+00:00", now_ts - 3600.0),
+                    )
+                    hub_store._conn.execute(
+                        "INSERT INTO sessions(token_hash, username, role, kind, created_at, expires_at, revoked) VALUES(?, ?, ?, ?, ?, ?, 0)",
+                        ("active_hash", "quota_user", "writer", "web", "2026-01-01T00:00:00+00:00", now_ts + 3600.0),
+                    )
+                    hub_store._conn.execute(
+                        "UPDATE user_api_keys SET revoked_at = ? WHERE id = ?",
+                        ("2020-01-01T00:00:00+00:00", created_keys[0]["id"]),
                     )
                     hub_store._conn.execute(
                         "INSERT INTO audit_log(at, actor, role, action, target_node, target_run, detail) VALUES(?, ?, ?, ?, NULL, NULL, ?)",
@@ -842,17 +931,246 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
                     hub_store._conn.commit()
                 hub_store.prune_retention(audit_days=90)
                 with hub_store._lock:
-                    s_cnt = hub_store._conn.execute(
+                    s_exp_cnt = hub_store._conn.execute(
                         "SELECT COUNT(*) AS c FROM sessions WHERE token_hash = 'expired_hash'"
+                    ).fetchone()["c"]
+                    s_act_cnt = hub_store._conn.execute(
+                        "SELECT COUNT(*) AS c FROM sessions WHERE token_hash = 'active_hash'"
+                    ).fetchone()["c"]
+                    old_key_cnt = hub_store._conn.execute(
+                        "SELECT COUNT(*) AS c FROM user_api_keys WHERE id = ?",
+                        (created_keys[0]["id"],),
+                    ).fetchone()["c"]
+                    recent_key_cnt = hub_store._conn.execute(
+                        "SELECT COUNT(*) AS c FROM user_api_keys WHERE id = ?",
+                        (created_keys[1]["id"],),
                     ).fetchone()["c"]
                     a_cnt = hub_store._conn.execute(
                         "SELECT COUNT(*) AS c FROM audit_log WHERE action = 'test.old'"
                     ).fetchone()["c"]
-                self.assertEqual(s_cnt, 0)
+                self.assertEqual(s_exp_cnt, 0)
+                self.assertEqual(s_act_cnt, 1)
+                self.assertEqual(old_key_cnt, 0)
+                self.assertEqual(recent_key_cnt, 1)
                 self.assertEqual(a_cnt, 0)
             finally:
                 kernel.stop()
                 hub_store.close()
+
+    def test_11_dual_config_no_secret_copy_and_sparse_runtime_overrides_non_shadowing(self) -> None:
+        """Case A: --config + --plugins-config save never copies --config secrets; Case B: runtime-overrides never shadows unchanged --config keys."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Case A: --config + explicit --plugins-config
+            base_cfg = root / "hub-base.yaml"
+            plugins_cfg = root / "explicit-plugins.yaml"
+            base_cfg.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {
+                            "auth": {
+                                "forward-auth": {
+                                    "enabled": True,
+                                    "sharedSecret": "super-secret-from-base-config",
+                                    "trustedProxies": ["127.0.0.1/32"],
+                                }
+                            },
+                            "modules": {
+                                "monitor": {"enabled": True, "stallThresholdMinutes": 25, "idleUtilThreshold": 8},
+                                "jobs": {"enabled": True, "externalFreeMemMiB": 20000, "externalMaxSmPct": 7},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plugins_cfg.write_text(yaml.safe_dump({"schemaVersion": 1}), encoding="utf-8")
+
+            reg_a = PluginRegistry(config_path=plugins_cfg, base_config_path=base_cfg)
+            # Patch non-secret fields on forward-auth and jobs, then persist to --plugins-config
+            reg_a.set_plugin_config("auth", "forward-auth", {"trustProxyHeaders": True}, persist=True)
+            reg_a.set_plugin_config("modules", "jobs", {"externalMaxUtil": 12}, persist=True)
+
+            saved_plugins_raw = plugins_cfg.read_text(encoding="utf-8")
+            self.assertNotIn("super-secret-from-base-config", saved_plugins_raw)
+            saved_plugins_doc = yaml.safe_load(saved_plugins_raw) or {}
+            fa_saved = (saved_plugins_doc.get("plugins") or {}).get("auth", {}).get("forward-auth", {})
+            self.assertTrue(fa_saved.get("trustProxyHeaders"))
+            self.assertNotIn("sharedSecret", fa_saved)
+            self.assertNotIn("trustedProxies", fa_saved)
+            # Only patched jobs delta keys (+ synced alias) should be written, NOT base/default keys
+            jobs_saved = (saved_plugins_doc.get("plugins") or {}).get("modules", {}).get("jobs", {})
+            self.assertEqual(jobs_saved, {"externalMaxUtil": 12, "externalMaxSmPct": 12})
+            # Runtime manifest still inherits base sharedSecret
+            self.assertEqual(
+                reg_a.get_plugin_config("auth", "forward-auth")["sharedSecret"],
+                "super-secret-from-base-config",
+            )
+
+            # Case B: --config + runtime-overrides.yaml (sparse delta MUST NOT shadow unchanged --config keys on reload)
+            cfg_b = root / "hub-auth.yaml"
+            overlay_b = root / "runtime-overrides-b.yaml"
+            cfg_b.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "plugins": {
+                            "modules": {
+                                "monitor": {
+                                    "enabled": True,
+                                    "stallThresholdMinutes": 25,
+                                    "idleUtilThreshold": 9,
+                                    "idleMemMiBThreshold": 600,
+                                    "zoneLabels": {"zone-a": "Initial A"},
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reg_b = PluginRegistry(base_config_path=cfg_b, runtime_overrides_path=overlay_b)
+            # Only patch stallThresholdMinutes -> runtime-overrides.yaml MUST ONLY contain stallThresholdMinutes
+            reg_b.set_plugin_config("modules", "monitor", {"stallThresholdMinutes": 40}, persist=True)
+            ov_doc = yaml.safe_load(overlay_b.read_text(encoding="utf-8")) or {}
+            self.assertEqual(
+                ov_doc["plugins"]["modules"]["monitor"],
+                {"stallThresholdMinutes": 40},
+            )
+
+            # Edit unchanged keys in --config and reload -> updated --config keys MUST NOT be shadowed!
+            cfg_b.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "plugins": {
+                            "modules": {
+                                "monitor": {
+                                    "enabled": True,
+                                    "stallThresholdMinutes": 15,
+                                    "idleUtilThreshold": 19,
+                                    "idleMemMiBThreshold": 1200,
+                                    "zoneLabels": {"zone-a": "Edited A"},
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_b = reg_b.reload()
+            self.assertTrue(st_b["valid"])
+            mon_b = reg_b.get_plugin_config("modules", "monitor")
+            self.assertEqual(mon_b["stallThresholdMinutes"], 40)
+            self.assertEqual(mon_b["idleUtilThreshold"], 19)
+            self.assertEqual(mon_b["idleMemMiBThreshold"], 1200)
+            self.assertEqual(mon_b["zoneLabels"], {"zone-a": "Edited A"})
+
+    def test_12_guarded_streaming_response_pre_iteration_cancel_and_invalid_reload_no_emit(self) -> None:
+        """_GuardedStreamingResponse runs idempotent cleanup on pre-iteration cancel; invalid reload returns 422 without emitting manifest:reloaded."""
+        from rexp.hub.asgi import _GuardedStreamingResponse
+
+        # 1. Pre-iteration disconnect / cancel on _GuardedStreamingResponse
+        iterator_entered = False
+        cleanup_calls = 0
+
+        async def _never_started_iter():
+            nonlocal iterator_entered
+            iterator_entered = True
+            yield b"chunk"
+
+        async def _cleanup() -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+        resp = _GuardedStreamingResponse(
+            _never_started_iter(),
+            on_cleanup=_cleanup,
+            media_type="text/event-stream",
+        )
+
+        async def _run_pre_cancel() -> None:
+            scope = {"type": "http", "method": "GET", "path": "/events", "headers": []}
+
+            async def _immediate_disconnect() -> dict:
+                return {"type": "http.disconnect"}
+
+            async def _slow_send(_msg: dict) -> None:
+                await asyncio.sleep(10)
+
+            await resp(scope, _immediate_disconnect, _slow_send)
+
+        asyncio.run(_run_pre_cancel())
+        self.assertEqual(cleanup_calls, 1)
+        self.assertFalse(iterator_entered)
+
+        # Also test direct cancellation of _GuardedStreamingResponse before stream starts
+        sync_cleanup_calls = 0
+
+        def _sync_cleanup() -> None:
+            nonlocal sync_cleanup_calls
+            sync_cleanup_calls += 1
+
+        resp2 = _GuardedStreamingResponse(_never_started_iter(), on_cleanup=_sync_cleanup)
+
+        async def _run_cancelled_task() -> None:
+            scope = {"type": "http", "method": "GET", "path": "/dl", "headers": []}
+            started = asyncio.Event()
+
+            async def _blocking_recv() -> dict:
+                started.set()
+                await asyncio.sleep(10)
+                return {"type": "http.disconnect"}
+
+            async def _blocking_send(_msg: dict) -> None:
+                await asyncio.sleep(10)
+
+            task = asyncio.create_task(resp2(scope, _blocking_recv, _blocking_send))
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_run_cancelled_task())
+        self.assertEqual(sync_cleanup_calls, 1)
+
+        # 2. Invalid reload returns 422, emits plugin:status, does NOT emit manifest:reloaded or refresh providers/schedulers
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "hub.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "schemaVersion": 1,
+                        "auth": {"strategy": "forward-auth"},
+                        "plugins": {"auth": {"forward-auth": {"enabled": True, "trustedProxies": ["127.0.0.1/32"]}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            kernel = create_hub_kernel(config_path=cfg_path, mock_mode=True, monitoring_mode="always")
+            try:
+                emitted: list[str] = []
+                unsub_reload = kernel.event_bus.on("manifest:reloaded", lambda _p: emitted.append("manifest:reloaded"))
+                unsub_status = kernel.event_bus.on("plugin:status", lambda _p: emitted.append("plugin:status"))
+                try:
+                    # Break config with invalid YAML/schema
+                    cfg_path.write_text("schemaVersion: 999\n", encoding="utf-8")
+                    admin = AuthContext(user_id="admin", name="Admin", role="admin")
+                    with mock.patch.object(kernel.plugin_host, "_sync_all_collectors") as spy_sync:
+                        _, reload_resp = kernel.router.dispatch("POST", "/api/plugins/reload", user=admin)
+                    self.assertEqual(reload_resp.status, 422)
+                    self.assertFalse(reload_resp.body["ok"])
+                    self.assertNotIn("manifest:reloaded", emitted)
+                    self.assertIn("plugin:status", emitted)
+                    spy_sync.assert_not_called()
+                finally:
+                    unsub_reload()
+                    unsub_status()
+            finally:
+                kernel.stop()
 
 
 if __name__ == "__main__":

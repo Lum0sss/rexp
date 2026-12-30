@@ -67,14 +67,15 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     };
   }, []);
 
-  /** Never throws: a failed squeue read is shown as a banner over the last good queue. */
-  const loadJobs = useCallback(async () => {
-    if (!availableRef.current) return;
+  /** Never throws: a failed squeue read is shown as a banner over the last good queue. Returns false on error so polling backs off. */
+  const loadJobs = useCallback(async (): Promise<boolean> => {
+    if (!availableRef.current) return true;
     const seq = ++jobsSeqRef.current;
     // sacct history is best-effort: its failure must never hide the running / queued jobs.
     const [list, hist] = await Promise.allSettled([api.listJobs(), api.getJobHistory(30)]);
-    if (!mountedRef.current || seq !== jobsSeqRef.current || !availableRef.current) return;
-    if (list.status === "rejected") {
+    if (!mountedRef.current || seq !== jobsSeqRef.current || !availableRef.current) return true;
+    const listOk = list.status === "fulfilled";
+    if (!listOk) {
       setJobsError(errorText(list.reason));
     } else {
       setActive(list.value.jobs ?? []);
@@ -86,6 +87,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     } else {
       setHistoryWarning(errorText(hist.reason));
     }
+    return listOk;
   }, []);
 
   /**
@@ -119,20 +121,22 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     }
   }, []);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (): Promise<boolean> => {
     const seq = ++reqSeqRef.current;
     const current = () => mountedRef.current && seq === reqSeqRef.current;
     setRefreshing(true);
     try {
       // Status first: an unavailable scheduler must not trigger a burst of failing requests.
       const st = await api.getJobsStatus();
-      if (!current()) return;
+      if (!current()) return true;
       setStatus(st);
       availableRef.current = Boolean(st.available);
+      let ok = true;
       if (st.available) {
-        const [cp] = await Promise.all([api.getJobCapabilities(), loadJobs()]);
-        if (!current()) return;
+        const [cp, jobsOk] = await Promise.all([api.getJobCapabilities(), loadJobs()]);
+        if (!current()) return true;
         setCaps(cp);
+        ok = jobsOk;
       } else {
         // The scheduler went away: drop everything it told us, so the band never shows stale jobs.
         jobsSeqRef.current += 1;
@@ -146,8 +150,10 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         setPreemption(null);
       }
       setError(null);
+      return ok;
     } catch (err) {
       if (current()) setError(errorText(err));
+      return false;
     } finally {
       if (current()) {
         setLoaded(true);
@@ -162,11 +168,11 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     if (!manualPaused) queueTickRef.current = 0;
   }, [manualPaused]);
 
-  const pollQueue = useCallback(async () => {
+  const pollQueue = useCallback(async (): Promise<boolean> => {
     const tick = queueTickRef.current;
     queueTickRef.current = tick + 1;
-    if (tick % CAPS_EVERY === 0) await reload();
-    else await loadJobs();
+    if (tick % CAPS_EVERY === 0) return reload();
+    return loadJobs();
   }, [reload, loadJobs]);
 
   // Shared polling honoring page visibility and manualPaused (no overlapping requests).

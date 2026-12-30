@@ -19,6 +19,7 @@ from rexp.hub.slurm_cloud import (
     CloudSlurmManager,
     DEFAULT_CLOUD_PARTITION,
     ProxyCommandTransport,
+    is_provider_snapshot_unhealthy,
     validate_cloud_instance_id,
     validate_ssh_identity_path,
 )
@@ -395,11 +396,7 @@ class CloudModulePlugin:
             ) -> None:
                 try:
                     res_pid, res_state, res_insts, res_cfg = done_fut.result()
-                    if (
-                        not res_state.get("error")
-                        and not res_state.get("regionErrors")
-                        and not res_state.get("accountErrors")
-                    ):
+                    if not is_provider_snapshot_unhealthy(res_state):
                         with self._fetch_lock:
                             if not self._stopped and self._cache_generation == _gen:
                                 self._provider_cache[res_pid] = {
@@ -534,11 +531,7 @@ class CloudModulePlugin:
                         "error": "Cloud fetch cancelled during shutdown",
                     }
                     continue
-                if (
-                    not state.get("error")
-                    and not state.get("regionErrors")
-                    and not state.get("accountErrors")
-                ):
+                if not is_provider_snapshot_unhealthy(state):
                     with self._fetch_lock:
                         if not self._stopped and self._cache_generation == gen:
                             self._provider_cache[pid] = {

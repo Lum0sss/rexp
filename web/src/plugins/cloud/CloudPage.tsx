@@ -168,8 +168,8 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     opsRef.current.delete(instKey(inst));
   }, []);
 
-  const load = useCallback(async () => {
-    if (!mountedRef.current) return;
+  const load = useCallback(async (): Promise<boolean> => {
+    if (!mountedRef.current) return true;
     const seq = ++reqSeqRef.current;
     const current = () => mountedRef.current && seq === reqSeqRef.current;
     setRefreshing(true);
@@ -183,7 +183,7 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
           () => ({ ok: false as const, r: null })
         ),
       ]);
-      if (!current()) return;
+      if (!current()) return true;
       const list = p.providers ?? [];
       const insts = inst.instances ?? [];
       setProviders(list);
@@ -209,11 +209,13 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
             ])
         )
       );
-      if (!current()) return;
+      if (!current()) return true;
       setWallets(Object.fromEntries(entries));
       setError(null);
+      return true;
     } catch (err) {
       if (current()) setError(errorText(err));
+      return false;
     } finally {
       if (current()) {
         setLoaded(true);

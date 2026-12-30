@@ -371,6 +371,28 @@ class TestP0McpUnifiedParity(unittest.TestCase):
         self.assertEqual(wait_calls[0]["body"]["jobIds"], ["101"])
         self.assertTrue(wait_calls[0]["has_is_disconnected"])
 
+    def test_canonical_strict_signature_builder_deduplicated_in_ai_mcp(self) -> None:
+        """build_strict_signature_for_mcp_tool lives canonically in ai_mcp and is shared by asgi and mcp without duplication."""
+        import inspect
+        from rexp.hub import asgi as asgi_mod
+        from rexp.hub import mcp as mcp_mod
+        from rexp.hub.plugins.modules import ai_mcp as ai_mcp_mod
+
+        self.assertIs(asgi_mod.build_strict_signature_for_mcp_tool, ai_mcp_mod.build_strict_signature_for_mcp_tool)
+        self.assertFalse(hasattr(asgi_mod, "_build_strict_signature_for_tool"))
+        self.assertFalse(hasattr(asgi_mod, "_schema_prop_to_strict_type"))
+        self.assertFalse(hasattr(mcp_mod, "_build_strict_signature_for_tool"))
+        self.assertFalse(hasattr(mcp_mod, "_schema_prop_to_strict_type"))
+
+        kw_sig, kw_anns = ai_mcp_mod.build_strict_signature_for_mcp_tool("slurm_job_logs", dict, keyword_only=True)
+        pos_sig, pos_anns = ai_mcp_mod.build_strict_signature_for_mcp_tool("slurm_job_logs", dict, keyword_only=False)
+        self.assertEqual(list(kw_sig.parameters.keys()), list(pos_sig.parameters.keys()))
+        self.assertEqual(kw_anns, pos_anns)
+        for p in kw_sig.parameters.values():
+            self.assertEqual(p.kind, inspect.Parameter.KEYWORD_ONLY)
+        for p in pos_sig.parameters.values():
+            self.assertEqual(p.kind, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -164,14 +164,14 @@ export function ColabPanel({
     });
   }, []);
 
-  const load = useCallback(async (withUsage: boolean) => {
-    if (!mountedRef.current) return;
+  const load = useCallback(async (withUsage: boolean): Promise<boolean> => {
+    if (!mountedRef.current) return true;
     const seq = ++seqRef.current;
     const current = () => mountedRef.current && seq === seqRef.current;
     setRefreshing(true);
     try {
       const st = await api.getColabStatus({ includeUsage: withUsage });
-      if (!current()) return;
+      if (!current()) return true;
       absentRef.current = st === null;
       // A poll without `includeUsage` keeps the last CCU reading instead of blanking the band.
       setStatus((prev) =>
@@ -184,10 +184,10 @@ export function ColabPanel({
         setJobs([]);
         setSessionsError(null);
         setJobsError(null);
-        return;
+        return true;
       }
       const [ss, js] = await Promise.allSettled([api.getColabSessions(), api.getColabJobs({ limit: JOB_LIMIT })]);
-      if (!current()) return;
+      if (!current()) return true;
       if (ss.status === "fulfilled") {
         setSessions(ss.value);
         setSessionsError(null);
@@ -196,18 +196,20 @@ export function ColabPanel({
         setJobs(js.value);
         setJobsError(null);
       } else setJobsError(colabErrorText(js.reason));
+      return ss.status === "fulfilled" && js.status === "fulfilled";
     } catch (err) {
       if (current()) setStatusError(colabErrorText(err));
+      return false;
     } finally {
       if (current()) setRefreshing(false);
     }
   }, []);
 
-  const pollColab = useCallback(async () => {
-    if (absentRef.current) return;
+  const pollColab = useCallback(async (): Promise<boolean> => {
+    if (absentRef.current) return true;
     const n = pollRef.current;
     pollRef.current = n + 1;
-    await load(n % USAGE_EVERY === 0);
+    return load(n % USAGE_EVERY === 0);
   }, [load]);
 
   // Shared polling honoring page visibility and manualPaused; stops when the colab module is absent.

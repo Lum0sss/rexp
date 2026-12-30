@@ -124,8 +124,8 @@ export function ScnetHpcPanel({
     };
   }, []);
 
-  const load = useCallback(async (withClusters: boolean) => {
-    if (!mountedRef.current) return;
+  const load = useCallback(async (withClusters: boolean): Promise<boolean> => {
+    if (!mountedRef.current) return true;
     const seq = ++seqRef.current;
     const current = () => mountedRef.current && seq === seqRef.current;
     setRefreshing(true);
@@ -136,9 +136,9 @@ export function ScnetHpcPanel({
           cl = await api.getScnetHpcClusters();
         } catch (err) {
           if (current()) setStatusError(hpcErrorText(err));
-          return;
+          return false;
         }
-        if (!current()) return;
+        if (!current()) return true;
         clustersRef.current = cl;
         setClusters(cl);
         setStatusError(null);
@@ -146,14 +146,14 @@ export function ScnetHpcPanel({
       if (!cl || !cl.configured) {
         setQueues(null);
         setJobs(null);
-        return;
+        return true;
       }
       const opts = hpcClusterOptions(cl);
       const pick = opts.find((o) => o.key === selRef.current) ?? opts[0];
       if (!pick) {
         setQueues(null);
         setJobs(null);
-        return;
+        return true;
       }
       if (pick.key !== selRef.current) {
         selRef.current = pick.key;
@@ -161,7 +161,7 @@ export function ScnetHpcPanel({
       }
       const target = { clusterId: pick.clusterId, jobManagerId: pick.jobManagerId || undefined };
       const [q, j] = await Promise.allSettled([api.getScnetHpcQueues(target), api.getScnetHpcJobs({ ...target, limit: JOB_LIMIT })]);
-      if (!current()) return;
+      if (!current()) return true;
       if (q.status === "fulfilled") {
         setQueues(q.value);
         setQueuesError(null);
@@ -170,15 +170,16 @@ export function ScnetHpcPanel({
         setJobs(j.value);
         setJobsError(null);
       } else setJobsError(hpcErrorText(j.reason));
+      return q.status === "fulfilled" && j.status === "fulfilled";
     } finally {
       if (current()) setRefreshing(false);
     }
   }, []);
 
-  const pollHpc = useCallback(async () => {
+  const pollHpc = useCallback(async (): Promise<boolean> => {
     const cl = clustersRef.current;
-    if (cl === null || (cl && !cl.configured)) return;
-    await load(cl === undefined);
+    if (cl === null || (cl && !cl.configured)) return true;
+    return load(cl === undefined);
   }, [load]);
 
   // Shared polling honoring page visibility and manualPaused; stops when absent or unconfigured.

@@ -885,191 +885,19 @@ class PluginHost:
     def reload_manifest(self) -> dict[str, Any]:
         """Hot-reload manifest and atomically synchronize auth, schedulers, monitoring, providers, collectors & modules."""
         modules_to_start: list[tuple[str, Any]] = []
+        invalid_plugin_statuses: dict[str, Any] | None = None
         with self._reload_lock:
             if self._stopping:
                 return self.registry.status()
             manifest_status = self.registry.reload()
-            manifest = self.registry.get_manifest()
+            if not manifest_status.get("valid", True):
+                invalid_plugin_statuses = self.get_plugin_statuses()
+            else:
+                plugin_statuses = self._apply_valid_manifest_reload_locked(modules_to_start)
 
-            # Atomically synchronize auth FIRST before any slow provider stop/start I/O!
-            self._resolve_active_auth(manifest)
-
-            providers_to_stop: list[tuple[str, Any]] = []
-            providers_to_start: list[tuple[str, Any]] = []
-            providers_to_refresh: list[tuple[str, Any]] = []
-            schedulers_to_reconfigure: list[tuple[str, Any, dict[str, Any]]] = []
-            modules_to_stop: list[tuple[str, Any]] = []
-
-            with self._lock:
-                started = self._started
-                mon_active = self.on_demand.monitoring_active
-                for category, store_map in (
-                    ("auth", self.auth_plugins),
-                    ("schedulers", self.schedulers),
-                    ("schedulers", self.preemption_hooks),
-                    ("providers", self.providers),
-                    ("collectors", self.collectors),
-                    ("modules", self.modules),
-                ):
-                    for pid, entry in store_map.items():
-                        was_enabled = entry["enabled"]
-                        now_enabled = self.registry.is_enabled(category, pid, default=was_enabled)
-                        entry["enabled"] = now_enabled
-                        cur_cfg = self.registry.get_plugin_config(category, pid) or {}
-                        new_digest = self._config_digest(cur_cfg)
-                        old_digest = self._plugin_config_digests.get((category, pid))
-                        cfg_changed = old_digest is not None and old_digest != new_digest
-                        self._plugin_config_digests[(category, pid)] = new_digest
-                        if category == "providers":
-                            if was_enabled and not now_enabled:
-                                providers_to_stop.append((pid, entry["plugin"]))
-                                entry["status"] = "disabled"
-                            elif not was_enabled and now_enabled and started:
-                                providers_to_start.append((pid, entry["plugin"]))
-                            elif was_enabled and now_enabled and started and cfg_changed:
-                                providers_to_refresh.append((pid, entry["plugin"]))
-                        elif category == "schedulers" and store_map is self.schedulers:
-                            if not now_enabled:
-                                entry["status"] = "disabled"
-                            elif entry["status"] == "disabled":
-                                entry["status"] = "running"
-                            if now_enabled and hasattr(entry["plugin"], "reconfigure"):
-                                schedulers_to_reconfigure.append((pid, entry["plugin"], cur_cfg))
-                        elif category == "modules":
-                            if was_enabled and not now_enabled:
-                                modules_to_stop.append((pid, entry["plugin"]))
-                                entry["status"] = "disabled"
-                            elif not was_enabled and now_enabled:
-                                entry["status"] = "running"
-                                if started:
-                                    modules_to_start.append((pid, entry["plugin"]))
-                            elif not now_enabled:
-                                entry["status"] = "disabled"
-                            elif entry["status"] == "disabled":
-                                entry["status"] = "running"
-                        elif category == "collectors":
-                            if not now_enabled:
-                                entry["status"] = "disabled"
-                            elif entry["status"] == "disabled":
-                                entry["status"] = "running" if mon_active else "standby"
-                        else:
-                            if not now_enabled:
-                                entry["status"] = "disabled"
-                            elif entry["status"] == "disabled":
-                                entry["status"] = "running"
-
-            # Execute module & provider stop/start/refresh strictly outside self._lock
-            for _mid, plugin in modules_to_stop:
-                try:
-                    if hasattr(plugin, "stop"):
-                        plugin.stop()
-                except Exception:
-                    pass
-
-            for pid, plugin in providers_to_stop:
-                with self._get_provider_lock(pid):
-                    try:
-                        plugin.stop()
-                    except Exception:
-                        pass
-
-            for pid, plugin in providers_to_start:
-                with self._get_provider_lock(pid):
-                    try:
-                        ctx = PluginContext(self, "providers", pid)
-                        plugin.start(ctx)
-                        if hasattr(plugin, "on_monitoring_active"):
-                            plugin.on_monitoring_active(self.on_demand.monitoring_active, ctx)
-                        with self._lock:
-                            if pid in self.providers:
-                                self.providers[pid]["status"] = "running"
-                                self.providers[pid]["error"] = None
-                                self.providers[pid]["startedAt"] = _now_ms()
-                    except Exception as exc:
-                        with self._lock:
-                            if pid in self.providers:
-                                self.providers[pid]["status"] = "error"
-                                self.providers[pid]["error"] = str(exc)
-
-            for pid, plugin in providers_to_refresh:
-                with self._get_provider_lock(pid):
-                    try:
-                        ctx = PluginContext(self, "providers", pid)
-                        if hasattr(plugin, "refresh"):
-                            plugin.refresh(ctx)
-                        else:
-                            plugin.stop()
-                            plugin.start(ctx)
-                        with self._lock:
-                            if pid in self.providers:
-                                self.providers[pid]["status"] = "running"
-                                self.providers[pid]["error"] = None
-                    except Exception as exc:
-                        with self._lock:
-                            if pid in self.providers:
-                                self.providers[pid]["status"] = "error"
-                                self.providers[pid]["error"] = str(exc)
-
-            auth_strategy = str((manifest.get("auth") or {}).get("strategy") or "none").strip().lower()
-            for _sid, sched_plugin, scfg in schedulers_to_reconfigure:
-                try:
-                    sched_plugin.reconfigure(scfg, auth_strategy=auth_strategy)
-                except TypeError:
-                    try:
-                        sched_plugin.reconfigure(scfg)
-                    except Exception as exc:
-                        _LOG.warning("Scheduler reconfigure failed: %s", exc)
-                except Exception as exc:
-                    _LOG.warning("Scheduler reconfigure failed: %s", exc)
-
-            # Re-verify auth after any enablement flip & refresh schedulers
-            self._resolve_active_auth(manifest)
-            self._refresh_schedulers()
-
-            jobs_cfg = self.registry.get_plugin_config("modules", "jobs") or {}
-            self.store.set_external_threshold(
-                parse_external_threshold_policy(jobs_cfg),
-                extract_external_threshold_overrides(jobs_cfg),
-            )
-            mon_mod_cfg = self.registry.get_plugin_config("modules", "monitor") or {}
-            self.store.set_zone_labels(mon_mod_cfg.get("zoneLabels") or manifest.get("zoneLabels"))
-            if hasattr(self.store, "set_monitor_thresholds"):
-                try:
-                    stall_min = mon_mod_cfg.get("stallThresholdMinutes")
-                    self.store.set_monitor_thresholds(
-                        stall_threshold_ms=int(float(stall_min) * 60 * 1000) if stall_min is not None else None,
-                        idle_util_threshold=mon_mod_cfg.get("idleUtilThreshold"),
-                        idle_mem_mib_threshold=mon_mod_cfg.get("idleMemMiBThreshold"),
-                    )
-                except (TypeError, ValueError):
-                    pass
-
-            # Refresh monitoring mode & grace unless explicitly pinned via CLI flags
-            mon_cfg = manifest.get("monitoring") if isinstance(manifest.get("monitoring"), Mapping) else {}
-            new_mode = self._explicit_monitoring_mode or (str(mon_cfg.get("mode")) if mon_cfg.get("mode") else None)
-            new_grace = self._explicit_standby_grace_s
-            if new_grace is None:
-                if mon_cfg.get("standbyGraceMs") is not None:
-                    try:
-                        new_grace = max(0.0, float(mon_cfg["standbyGraceMs"]) / 1000.0)
-                    except (TypeError, ValueError):
-                        new_grace = None
-                elif mon_cfg.get("standbyGraceSeconds") is not None:
-                    try:
-                        new_grace = max(0.0, float(mon_cfg["standbyGraceSeconds"]))
-                    except (TypeError, ValueError):
-                        new_grace = None
-            self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace)
-
-            hook = self._on_manifest_reloaded_hook
-            if callable(hook):
-                try:
-                    hook(manifest)
-                except Exception as exc:
-                    _LOG.warning("Kernel manifest reload hook failed: %s", exc)
-
-            self._sync_all_collectors()
-            plugin_statuses = self.get_plugin_statuses()
+        if invalid_plugin_statuses is not None:
+            self.event_bus.emit("plugin:status", invalid_plugin_statuses)
+            return manifest_status
 
         # Invoke re-enabled module start hooks and emit events strictly outside self._reload_lock
         for mid, plugin in modules_to_start:
@@ -1081,6 +909,189 @@ class PluginHost:
         self.event_bus.emit("manifest:reloaded", manifest_status)
         self.event_bus.emit("plugin:status", plugin_statuses)
         return manifest_status
+
+    def _apply_valid_manifest_reload_locked(self, modules_to_start: list[tuple[str, Any]]) -> dict[str, Any]:
+        manifest = self.registry.get_manifest()
+
+        # Atomically synchronize auth FIRST before any slow provider stop/start I/O!
+        self._resolve_active_auth(manifest)
+
+        providers_to_stop: list[tuple[str, Any]] = []
+        providers_to_start: list[tuple[str, Any]] = []
+        providers_to_refresh: list[tuple[str, Any]] = []
+        schedulers_to_reconfigure: list[tuple[str, Any, dict[str, Any]]] = []
+        modules_to_stop: list[tuple[str, Any]] = []
+
+        with self._lock:
+            started = self._started
+            mon_active = self.on_demand.monitoring_active
+            for category, store_map in (
+                ("auth", self.auth_plugins),
+                ("schedulers", self.schedulers),
+                ("schedulers", self.preemption_hooks),
+                ("providers", self.providers),
+                ("collectors", self.collectors),
+                ("modules", self.modules),
+            ):
+                for pid, entry in store_map.items():
+                    was_enabled = entry["enabled"]
+                    now_enabled = self.registry.is_enabled(category, pid, default=was_enabled)
+                    entry["enabled"] = now_enabled
+                    cur_cfg = self.registry.get_plugin_config(category, pid) or {}
+                    new_digest = self._config_digest(cur_cfg)
+                    old_digest = self._plugin_config_digests.get((category, pid))
+                    cfg_changed = old_digest is not None and old_digest != new_digest
+                    self._plugin_config_digests[(category, pid)] = new_digest
+                    if category == "providers":
+                        if was_enabled and not now_enabled:
+                            providers_to_stop.append((pid, entry["plugin"]))
+                            entry["status"] = "disabled"
+                        elif not was_enabled and now_enabled and started:
+                            providers_to_start.append((pid, entry["plugin"]))
+                        elif was_enabled and now_enabled and started and cfg_changed:
+                            providers_to_refresh.append((pid, entry["plugin"]))
+                    elif category == "schedulers" and store_map is self.schedulers:
+                        if not now_enabled:
+                            entry["status"] = "disabled"
+                        elif entry["status"] == "disabled":
+                            entry["status"] = "running"
+                        if now_enabled and hasattr(entry["plugin"], "reconfigure"):
+                            schedulers_to_reconfigure.append((pid, entry["plugin"], cur_cfg))
+                    elif category == "modules":
+                        if was_enabled and not now_enabled:
+                            modules_to_stop.append((pid, entry["plugin"]))
+                            entry["status"] = "disabled"
+                        elif not was_enabled and now_enabled:
+                            entry["status"] = "running"
+                            if started:
+                                modules_to_start.append((pid, entry["plugin"]))
+                        elif not now_enabled:
+                            entry["status"] = "disabled"
+                        elif entry["status"] == "disabled":
+                            entry["status"] = "running"
+                    elif category == "collectors":
+                        if not now_enabled:
+                            entry["status"] = "disabled"
+                        elif entry["status"] == "disabled":
+                            entry["status"] = "running" if mon_active else "standby"
+                    else:
+                        if not now_enabled:
+                            entry["status"] = "disabled"
+                        elif entry["status"] == "disabled":
+                            entry["status"] = "running"
+
+        # Execute module & provider stop/start/refresh strictly outside self._lock
+        for _mid, plugin in modules_to_stop:
+            try:
+                if hasattr(plugin, "stop"):
+                    plugin.stop()
+            except Exception:
+                pass
+
+        for pid, plugin in providers_to_stop:
+            with self._get_provider_lock(pid):
+                try:
+                    plugin.stop()
+                except Exception:
+                    pass
+
+        for pid, plugin in providers_to_start:
+            with self._get_provider_lock(pid):
+                try:
+                    ctx = PluginContext(self, "providers", pid)
+                    plugin.start(ctx)
+                    if hasattr(plugin, "on_monitoring_active"):
+                        plugin.on_monitoring_active(self.on_demand.monitoring_active, ctx)
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "running"
+                            self.providers[pid]["error"] = None
+                            self.providers[pid]["startedAt"] = _now_ms()
+                except Exception as exc:
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "error"
+                            self.providers[pid]["error"] = str(exc)
+
+        for pid, plugin in providers_to_refresh:
+            with self._get_provider_lock(pid):
+                try:
+                    ctx = PluginContext(self, "providers", pid)
+                    if hasattr(plugin, "refresh"):
+                        plugin.refresh(ctx)
+                    else:
+                        plugin.stop()
+                        plugin.start(ctx)
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "running"
+                            self.providers[pid]["error"] = None
+                except Exception as exc:
+                    with self._lock:
+                        if pid in self.providers:
+                            self.providers[pid]["status"] = "error"
+                            self.providers[pid]["error"] = str(exc)
+
+        auth_strategy = str((manifest.get("auth") or {}).get("strategy") or "none").strip().lower()
+        for _sid, sched_plugin, scfg in schedulers_to_reconfigure:
+            try:
+                sched_plugin.reconfigure(scfg, auth_strategy=auth_strategy)
+            except TypeError:
+                try:
+                    sched_plugin.reconfigure(scfg)
+                except Exception as exc:
+                    _LOG.warning("Scheduler reconfigure failed: %s", exc)
+            except Exception as exc:
+                _LOG.warning("Scheduler reconfigure failed: %s", exc)
+
+        # Re-verify auth after any enablement flip & refresh schedulers
+        self._resolve_active_auth(manifest)
+        self._refresh_schedulers()
+
+        jobs_cfg = self.registry.get_plugin_config("modules", "jobs") or {}
+        self.store.set_external_threshold(
+            parse_external_threshold_policy(jobs_cfg),
+            extract_external_threshold_overrides(jobs_cfg),
+        )
+        mon_mod_cfg = self.registry.get_plugin_config("modules", "monitor") or {}
+        self.store.set_zone_labels(mon_mod_cfg.get("zoneLabels") or manifest.get("zoneLabels"))
+        if hasattr(self.store, "set_monitor_thresholds"):
+            try:
+                stall_min = mon_mod_cfg.get("stallThresholdMinutes")
+                self.store.set_monitor_thresholds(
+                    stall_threshold_ms=int(float(stall_min) * 60 * 1000) if stall_min is not None else None,
+                    idle_util_threshold=mon_mod_cfg.get("idleUtilThreshold"),
+                    idle_mem_mib_threshold=mon_mod_cfg.get("idleMemMiBThreshold"),
+                )
+            except (TypeError, ValueError):
+                pass
+
+        # Refresh monitoring mode & grace unless explicitly pinned via CLI flags
+        mon_cfg = manifest.get("monitoring") if isinstance(manifest.get("monitoring"), Mapping) else {}
+        new_mode = self._explicit_monitoring_mode or (str(mon_cfg.get("mode")) if mon_cfg.get("mode") else None)
+        new_grace = self._explicit_standby_grace_s
+        if new_grace is None:
+            if mon_cfg.get("standbyGraceMs") is not None:
+                try:
+                    new_grace = max(0.0, float(mon_cfg["standbyGraceMs"]) / 1000.0)
+                except (TypeError, ValueError):
+                    new_grace = None
+            elif mon_cfg.get("standbyGraceSeconds") is not None:
+                try:
+                    new_grace = max(0.0, float(mon_cfg["standbyGraceSeconds"]))
+                except (TypeError, ValueError):
+                    new_grace = None
+        self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace)
+
+        hook = self._on_manifest_reloaded_hook
+        if callable(hook):
+            try:
+                hook(manifest)
+            except Exception as exc:
+                _LOG.warning("Kernel manifest reload hook failed: %s", exc)
+
+        self._sync_all_collectors()
+        return self.get_plugin_statuses()
 
     def reload_provider(self, provider_id: str) -> dict[str, Any]:
         with self._lock:

@@ -76,7 +76,7 @@ import {
 } from "../../lib/history";
 import { press, spring } from "../../lib/motion";
 import { gpuColor, MEASURE } from "../../lib/palette";
-import { uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
+import { SlotRenderBridge, uiRegistry, type AppRuntimeContext, type NodeSlotProps } from "../../lib/plugin-registry";
 import { useCoarseClock } from "../../lib/use-clock";
 import { usePolling } from "../../lib/use-polling";
 import { useZoneLabels } from "../../lib/zone-labels";
@@ -241,7 +241,7 @@ export const NodeDrawer: React.FC<NodeDrawerProps> = ({ node, ctx, onClose }) =>
                 <OverviewPanel node={node} ctx={ctx} status={status} frozen={frozen} now={now} zoneLabels={zoneLabels} />
               ) : (
                 <SlotErrorBoundary resetKey={`${node.id}:${activeExtra.id}`} scopeLabel={`node-detail-tabs:${activeExtra.id}`}>
-                  {activeExtra.render({ node, ctx })}
+                  <SlotRenderBridge item={activeExtra} props={{ node }} ctx={ctx} />
                 </SlotErrorBoundary>
               )}
             </motion.div>

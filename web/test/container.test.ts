@@ -467,7 +467,7 @@ test("importContainerImage: POSTs only the non-empty fields and keeps the Hub's 
   await assert.rejects(importContainerImage({ image: "ubuntu:22.04" }), /refused/);
 });
 
-test("deleteContainerImage: DELETEs ?path= and preserves Hub error codes", async () => {
+test("deleteContainerImage: DELETEs ?path=[&node=] and preserves Hub error codes", async () => {
   assert.equal(api.deleteContainerImage, deleteContainerImage);
   mockFetch(200, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
   const res = await deleteContainerImage(" /mnt/zone-shared/images/demo.sqsh ");
@@ -478,6 +478,27 @@ test("deleteContainerImage: DELETEs ?path= and preserves Hub error codes", async
     calls[0].url
   );
   assert.deepEqual(res, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+
+  mockFetch(200, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+  await deleteContainerImage("/mnt/zone-shared/images/demo.sqsh", "   ");
+  assert.ok(
+    calls[0].url.endsWith("/api/plugins/jobs/containers/images?path=%2Fmnt%2Fzone-shared%2Fimages%2Fdemo.sqsh"),
+    calls[0].url
+  );
+
+  mockFetch(200, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+  await deleteContainerImage("/mnt/zone-shared/images/demo.sqsh", " node-gpu-01 ");
+  assert.ok(
+    calls[0].url.endsWith("/api/plugins/jobs/containers/images?path=%2Fmnt%2Fzone-shared%2Fimages%2Fdemo.sqsh&node=node-gpu-01"),
+    calls[0].url
+  );
+
+  mockFetch(200, { ok: true, path: "/mnt/zone-shared/images/demo.sqsh", deleted: true });
+  await deleteContainerImage("/mnt/zone-shared/images/demo.sqsh", "node/a b");
+  assert.ok(
+    calls[0].url.endsWith("/api/plugins/jobs/containers/images?path=%2Fmnt%2Fzone-shared%2Fimages%2Fdemo.sqsh&node=node%2Fa+b"),
+    calls[0].url
+  );
 
   await assert.rejects(
     deleteContainerImage("   "),
