@@ -448,6 +448,49 @@ class SingleGpuDrainGuard:
                 is_local=is_local,
             )
 
+    def _verify_live_slurm_before_drain(
+        self,
+        node_name: str,
+        cache: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Fetch live Slurm node/job state ONCE per reconcile_node call before draining (fail-closed)."""
+        if "result" in cache:
+            return cache["result"]
+        try:
+            fresh_nodes = self.scheduler.list_nodes()
+            fresh_jobs = self.scheduler.list_jobs()
+            fresh_snode = next((n for n in fresh_nodes if n.get("name") == node_name), None)
+            fresh_alloc, fresh_owners = self._collect_slurm_allocated_indices(
+                node_name, fresh_snode, fresh_jobs
+            )
+            fresh_drained_by_uuid: dict[str, dict[str, Any]] = {}
+            fresh_drained_by_idx: dict[int, dict[str, Any]] = {}
+            raw_drained = fresh_snode.get("drainedGpus") if isinstance(fresh_snode, Mapping) else None
+            for d in raw_drained or []:
+                if not isinstance(d, Mapping):
+                    continue
+                d_uuid = str(d.get("uuid") or "").strip()
+                if d_uuid:
+                    fresh_drained_by_uuid[d_uuid] = dict(d)
+                raw_idx = d.get("index")
+                if raw_idx is not None and not isinstance(raw_idx, bool):
+                    try:
+                        fresh_drained_by_idx[int(raw_idx)] = dict(d)
+                    except (TypeError, ValueError):
+                        pass
+            res: dict[str, Any] = {
+                "ok": True,
+                "alloc": fresh_alloc,
+                "owners": fresh_owners,
+                "drained_by_uuid": fresh_drained_by_uuid,
+                "drained_by_idx": fresh_drained_by_idx,
+            }
+        except Exception as exc:
+            _LOG.warning("Pre-drain live Slurm recheck failed on %s (failing closed): %s", node_name, exc)
+            res = {"ok": False, "error": str(exc)}
+        cache["result"] = res
+        return res
+
     def _reconcile_node_locked(
         self,
         node_name: str,
@@ -487,6 +530,7 @@ class SingleGpuDrainGuard:
 
         drained_by_uuid: dict[str, dict[str, Any]] = {}
         drained_by_idx: dict[int, dict[str, Any]] = {}
+        live_recheck_cache: dict[str, Any] = {}
         for d in slurm_node.get("drainedGpus") or []:
             if not isinstance(d, Mapping):
                 continue
@@ -723,34 +767,86 @@ class SingleGpuDrainGuard:
                 pid = int(first_proc.get("pid") or 0)
                 reason = f"{EXTERNAL_PROCESS_PREFIX}{user}_pid{pid}"
                 if drained_entry is None:
-                    # Pre-drain live re-verification: defeat snapshot-vs-probe TOCTOU races where a
-                    # Slurm job started between T=0 snapshot and this node's evaluation.
+                    # Pre-drain live re-verification (cached once per reconcile_node, fail-closed on error):
+                    # defeat snapshot-vs-probe TOCTOU races for both Slurm allocations and fresh drains
+                    # (e.g. hardware_fault:/manual_exclude:/existing external_process:).
                     if hasattr(self.scheduler, "list_nodes") and hasattr(self.scheduler, "list_jobs"):
-                        try:
-                            fresh_nodes = self.scheduler.list_nodes()
-                            fresh_jobs = self.scheduler.list_jobs()
-                            fresh_snode = next((n for n in fresh_nodes if n.get("name") == node_name), None)
-                            fresh_alloc, fresh_owners = self._collect_slurm_allocated_indices(
-                                node_name, fresh_snode, fresh_jobs
+                        live = self._verify_live_slurm_before_drain(node_name, live_recheck_cache)
+                        if not live.get("ok"):
+                            skipped.append(
+                                {
+                                    "gpuIndex": phys_idx,
+                                    "slurmIndex": eff_slurm_idx,
+                                    "reason": "slurm_recheck_failed",
+                                }
                             )
-                            if slurm_idx in fresh_alloc or eff_slurm_idx in fresh_alloc:
-                                self._last_slurm_alloc.setdefault(node_name, set()).add(slurm_idx)
-                                self._last_slurm_alloc[node_name].add(eff_slurm_idx)
-                                self._ext_confirm_ticks.pop(deb_key, None)
-                                f_owner = fresh_owners.get(slurm_idx) or fresh_owners.get(eff_slurm_idx)
-                                gpu_owners[str(phys_idx)] = (
-                                    f_owner if f_owner else {"source": "slurm", "jobId": "", "user": ""}
-                                )
-                                skipped.append(
-                                    {
-                                        "gpuIndex": phys_idx,
-                                        "slurmIndex": eff_slurm_idx,
-                                        "reason": "slurm_alloc_recheck_race",
-                                    }
-                                )
-                                continue
-                        except Exception as exc:
-                            _LOG.debug("Pre-drain live Slurm recheck failed on %s: %s", node_name, exc)
+                            continue
+                        fresh_alloc = live["alloc"]
+                        fresh_owners = live["owners"]
+                        if slurm_idx in fresh_alloc or eff_slurm_idx in fresh_alloc:
+                            self._last_slurm_alloc.setdefault(node_name, set()).add(slurm_idx)
+                            self._last_slurm_alloc[node_name].add(eff_slurm_idx)
+                            self._ext_confirm_ticks.pop(deb_key, None)
+                            f_owner = fresh_owners.get(slurm_idx) or fresh_owners.get(eff_slurm_idx)
+                            gpu_owners[str(phys_idx)] = (
+                                f_owner if f_owner else {"source": "slurm", "jobId": "", "user": ""}
+                            )
+                            skipped.append(
+                                {
+                                    "gpuIndex": phys_idx,
+                                    "slurmIndex": eff_slurm_idx,
+                                    "reason": "slurm_alloc_recheck_race",
+                                }
+                            )
+                            continue
+                        fresh_d_uuid = live["drained_by_uuid"]
+                        fresh_d_idx = live["drained_by_idx"]
+                        fresh_drained_entry = None
+                        if gpu_uuid and gpu_uuid in fresh_d_uuid:
+                            fresh_drained_entry = fresh_d_uuid[gpu_uuid]
+                        else:
+                            for cand_idx in (eff_slurm_idx, slurm_idx):
+                                if cand_idx in fresh_d_idx:
+                                    cand = fresh_d_idx[cand_idx]
+                                    cand_uuid = str(cand.get("uuid") or "").strip()
+                                    if not cand_uuid or not gpu_uuid or cand_uuid == gpu_uuid:
+                                        fresh_drained_entry = cand
+                                        break
+                        if fresh_drained_entry is not None:
+                            f_idx_raw = fresh_drained_entry.get("index")
+                            if f_idx_raw is not None and not isinstance(f_idx_raw, bool):
+                                try:
+                                    f_idx = int(f_idx_raw)
+                                except (TypeError, ValueError):
+                                    f_idx = eff_slurm_idx
+                            else:
+                                f_idx = eff_slurm_idx
+                            synced_entry = dict(fresh_drained_entry)
+                            drained_by_idx[f_idx] = synced_entry
+                            f_uuid = str(synced_entry.get("uuid") or gpu_uuid or "").strip()
+                            if f_uuid:
+                                drained_by_uuid[f_uuid] = synced_entry
+                            f_reason = str(synced_entry.get("reason") or "")
+                            if is_external_managed_reason(f_reason):
+                                gpu_owners[str(phys_idx)] = {
+                                    "source": "external",
+                                    "user": user,
+                                    "pids": [int(p["pid"]) for p in procs if p.get("pid") is not None],
+                                    "processName": str(first_proc.get("name") or ""),
+                                }
+                            skip_reason = (
+                                f"protected_drain_recheck:{f_reason}"
+                                if is_protected_reason(f_reason)
+                                else f"already_drained_recheck:{f_reason}"
+                            )
+                            skipped.append(
+                                {
+                                    "gpuIndex": phys_idx,
+                                    "slurmIndex": f_idx,
+                                    "reason": skip_reason,
+                                }
+                            )
+                            continue
 
                     gpu_owners[str(phys_idx)] = {
                         "source": "external",

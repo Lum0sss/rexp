@@ -166,7 +166,21 @@ const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]/;
 const OCI_RE = /^(?:(?:docker|enroot):\/\/)?[A-Za-z0-9][A-Za-z0-9._:@#\/-]{0,511}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SQSH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.sqsh$/;
-const FORBIDDEN_ROOTS = ["/etc", "/proc", "/sys", "/dev", "/var/spool/slurm", "/run/rexp-preempt", "/root/.ssh"];
+/** Same list as the Hub's `_CONTAINER_FORBIDDEN_ROOTS` (system, boot, MUNGE / Slurm state, rexp preempt, root keys). */
+const FORBIDDEN_ROOTS = [
+  "/etc",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/run/munge",
+  "/var/run/munge",
+  "/var/lib/munge",
+  "/var/lib/slurm",
+  "/var/spool/slurm",
+  "/run/rexp-preempt",
+  "/root/.ssh",
+];
 
 function unsafeChars(s: string): boolean {
   return CONTROL_OR_SPACE.test(s) || SHELL_META.test(s);
@@ -205,6 +219,8 @@ export function imageError(raw: string): string | null {
   if (s.startsWith("-")) return "镜像地址不能以 - 开头";
   if (s.includes("..")) return "镜像地址不能含 ..";
   if (s.startsWith("/")) {
+    // The Hub refuses a trailing "/" before normalising (a directory, never a `.sqsh` file).
+    if (s.endsWith("/")) return "本地镜像路径不能以 / 结尾";
     const pe = pathError(s, "本地镜像路径");
     if (pe) return pe;
     if (!normPath(s).endsWith(".sqsh")) return "本地镜像须为 .sqsh 文件";
@@ -262,7 +278,7 @@ export function containerErrors(d: ContainerDraft): ContainerErrors {
   if (name && !NAME_RE.test(name)) e.name = "容器名：字母数字开头，只含 . _ -，最长 64";
   const save = d.save.trim();
   if (save) {
-    const pe = pathError(save, "保存路径");
+    const pe = save.endsWith("/") ? "保存路径不能以 / 结尾" : pathError(save, "保存路径");
     if (pe) e.save = pe;
     else if (!normPath(save).endsWith(".sqsh")) e.save = "保存路径须以 .sqsh 结尾";
     else if (isForbiddenHostPath(save)) e.save = "保存路径位于受保护的系统目录";
@@ -369,16 +385,30 @@ export function containerCompat(support: ContainerSupport, pin: string | null, c
   }
   const able = pool.filter((n) => supported.has(n));
   const unknown = pool.filter((n) => !supported.has(n) && !unsupported.has(n));
+  // Every unpinned line ends with the same tail, so the dropped candidates are always named.
+  const tail = autoExcluded.length ? `，提交时自动排除 ${autoExcluded.join(", ")}` : "";
   if (able.length === 0 && unknown.length > 0) {
-    return { tone: "warn", text: "候选机器尚未探测容器运行时，提交时由 Hub 校验", blocker: null, autoExcluded };
+    const head = autoExcluded.length ? "候选机器尚未探测容器运行时，由 Hub 校验" : "候选机器尚未探测容器运行时，提交时由 Hub 校验";
+    return { tone: "warn", text: `${head}${tail}`, blocker: null, autoExcluded };
   }
   const head = pool.length ? `${able.length} 台候选机器支持容器运行` : `${support.supported.length} 个节点支持容器运行`;
   return {
     tone: (pool.length ? able.length : support.supported.length) > 0 ? "ok" : "warn",
-    text: autoExcluded.length ? `${head}，提交时自动排除 ${autoExcluded.join(", ")}` : head,
+    text: `${head}${tail}`,
     blocker: null,
     autoExcluded,
   };
+}
+
+/**
+ * Candidates a container job can still land on: the Hub adds `autoExcluded` to `--exclude`, so
+ * the launch summary (立即开始 count, 空闲最多, submit hint) must not count them. No compat = all.
+ */
+export function containerPool<T extends { name: string }>(candidates: ReadonlyArray<T>, compat: ContainerCompat | null): T[] {
+  const excluded = compat?.autoExcluded ?? [];
+  if (excluded.length === 0) return [...candidates];
+  const drop = new Set(excluded);
+  return candidates.filter((c) => !drop.has(c.name));
 }
 
 // ── Hub answers ──────────────────────────────────────────────────────────────

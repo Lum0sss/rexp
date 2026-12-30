@@ -1537,6 +1537,11 @@ _CONTAINER_FORBIDDEN_ROOTS: tuple[str, ...] = (
     "/proc",
     "/sys",
     "/dev",
+    "/boot",
+    "/run/munge",
+    "/var/run/munge",
+    "/var/lib/munge",
+    "/var/lib/slurm",
     "/var/spool/slurm",
     "/run/rexp-preempt",
     "/root/.ssh",
@@ -1629,6 +1634,8 @@ def validate_container_image(
     if ".." in raw.split("/") or ".." in raw:
         raise ValueError(f"container_image must not contain '..': {raw!r}")
     if raw.startswith("/"):
+        if raw.endswith("/"):
+            raise ValueError(f"Local container_image file path must not end with '/': {raw!r}")
         norm = _validate_clean_posix_container_path(raw, label="container_image")
         if not norm.endswith(".sqsh"):
             raise ValueError(f"Local container_image file path must end with '.sqsh': {raw!r}")
@@ -1720,6 +1727,8 @@ def validate_container_save(
 ) -> str | None:
     if raw is None or (isinstance(raw, str) and not raw):
         return None
+    if isinstance(raw, str) and raw.endswith("/"):
+        raise ValueError(f"container_save must not end with '/': {raw!r}")
     norm = _validate_clean_posix_container_path(raw, label="container_save")
     if not norm.endswith(".sqsh"):
         raise ValueError(f"container_save must be an absolute path ending with '.sqsh': {raw!r}")
@@ -2011,15 +2020,17 @@ def build_pyxis_srun_command(
     *,
     extra_mounts: Sequence[str] = (),
     stage_mount_var: str | None = None,
+    default_workdir: str | None = None,
     hub_state_dirs: Sequence[str] = (),
     protected_files: Sequence[str] = (),
 ) -> str:
     """Build an injection-safe NVIDIA Pyxis (`spank_pyxis.so`) `srun` wrapper command.
 
     Runs inside a Slurm `sbatch` allocation (inheriting batch CPUs/GPUs without re-specifying `--gres`)
-    and unsets host `LD_PRELOAD` (`env -u LD_PRELOAD`) before starting `bash -lc <user_command>` so
-    host-compiled preloads (such as `librexp_gpu_gate.so`) never trigger glibc mismatches inside
-    arbitrary OCI / Enroot images.
+    and unsets host `LD_PRELOAD` on BOTH the host `srun` invocation and inside the container
+    (`env -u LD_PRELOAD srun ... -- env -u LD_PRELOAD bash -lc <user_command>`) so host-compiled
+    preloads (such as `librexp_gpu_gate.so`) never enter the container's `ld.so` or trigger glibc
+    mismatches inside arbitrary OCI / Enroot images.
     """
     if not isinstance(user_command, str) or not user_command.strip() or "\x00" in user_command:
         raise ValueError("user_command must be a non-empty string without NUL bytes")
@@ -2041,7 +2052,13 @@ def build_pyxis_srun_command(
             )
         )
 
-    parts: list[str] = ["srun", f"--container-image={shlex.quote(container.container_image)}"]
+    parts: list[str] = [
+        "env",
+        "-u",
+        "LD_PRELOAD",
+        "srun",
+        f"--container-image={shlex.quote(container.container_image)}",
+    ]
 
     if stage_mount_var is not None:
         if not _SAFE_STAGE_VAR_RE.fullmatch(stage_mount_var):
@@ -2056,6 +2073,9 @@ def build_pyxis_srun_command(
 
     if container.container_workdir:
         parts.append(f"--container-workdir={shlex.quote(container.container_workdir)}")
+    elif default_workdir is not None:
+        clean_default_wd = _validate_clean_posix_container_path(default_workdir, label="default_workdir")
+        parts.append(f"--container-workdir={shlex.quote(clean_default_wd)}")
     elif stage_mount_var is not None:
         parts.append(f'--container-workdir="${{{stage_mount_var}}}"')
 

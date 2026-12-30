@@ -4951,6 +4951,14 @@ class CloudSlurmManager:
             current = self.list_attachments(include_detached=False)
             attached_keys: set[tuple[str, str]] = set()
 
+            def _is_provider_unhealthy(provider_id: str) -> bool:
+                if not isinstance(provider_states, Mapping):
+                    return False
+                pstate = provider_states.get(provider_id)
+                if not isinstance(pstate, Mapping):
+                    return False
+                return bool(pstate.get("stale") or pstate.get("error") or pstate.get("regionErrors"))
+
             for rec in current:
                 if self._stopping or self._closed:
                     break
@@ -4965,6 +4973,10 @@ class CloudSlurmManager:
                 # Pre-check TOCTOU guard (re-verified atomically inside detach() under _op_lock!)
                 att_ms = rec.get("attachedAtMs")
                 if fetch_started_ms is not None and att_ms is not None and int(att_ms) >= int(fetch_started_ms):
+                    continue
+
+                # Never act on stale, errored, or partial-region-errored provider snapshots
+                if _is_provider_unhealthy(pid):
                     continue
 
                 live = inst_by_key.get(key)
@@ -5001,11 +5013,11 @@ class CloudSlurmManager:
                             errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
                     continue
 
-                # Missing from cloud_instances: detach ONLY when pstate is explicitly present, configured=True, and error-free
+                # Missing from cloud_instances: detach ONLY when pstate is explicitly present, configured=True, and healthy
                 pstate = provider_states.get(pid) if isinstance(provider_states, Mapping) else None
                 if not isinstance(pstate, Mapping):
                     continue
-                if pstate.get("configured") is not True or pstate.get("error") or pstate.get("regionErrors"):
+                if pstate.get("configured") is not True or pstate.get("stale") or pstate.get("error") or pstate.get("regionErrors"):
                     continue
                 try:
                     res = self.detach(
@@ -5022,8 +5034,11 @@ class CloudSlurmManager:
                     errors.append({"provider": pid, "instanceId": iid, "action": "detach", "error": str(exc)})
 
             # Clear stale auto-attach backoff entries for instances that are no longer running and enforce cap
+            # (skip providers whose current snapshot is stale/errored/partial so backoff is never prematurely reset)
             with self._auto_attach_lock:
                 for fkey in list(self._auto_attach_failures.keys()):
+                    if _is_provider_unhealthy(fkey[0]):
+                        continue
                     live_f = inst_by_key.get(fkey)
                     if live_f is None or str(live_f.get("status") or "").strip().lower() != "running":
                         self._auto_attach_failures.pop(fkey, None)
@@ -5036,6 +5051,8 @@ class CloudSlurmManager:
                     if self._stopping or self._closed:
                         break
                     if pid not in self.auto_attach_providers:
+                        continue
+                    if _is_provider_unhealthy(pid):
                         continue
                     if (pid, iid) in attached_keys:
                         continue

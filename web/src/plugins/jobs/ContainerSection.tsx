@@ -75,6 +75,11 @@ interface ContainerSectionProps {
   note?: string;
   /** An import job was submitted: refresh the queue so it shows up at once. */
   onImported: () => void;
+  /**
+   * 重新探测 succeeded: the Hub's per-node support changed, so the capabilities behind the support
+   * badge, the compat line / submit blocker and the candidates' Enroot tags are re-read at once.
+   */
+  onRefreshed?: () => void;
 }
 
 /**
@@ -82,7 +87,18 @@ interface ContainerSectionProps {
  * image field, the cached `.sqsh` / preset quick picks, where the image can run, an inline import
  * and the advanced Pyxis options. The catalog is read the first time the section opens.
  */
-export function ContainerSection({ draft, onChange, support, compat, errors, canWrite, partition, note, onImported }: ContainerSectionProps) {
+export function ContainerSection({
+  draft,
+  onChange,
+  support,
+  compat,
+  errors,
+  canWrite,
+  partition,
+  note,
+  onImported,
+  onRefreshed,
+}: ContainerSectionProps) {
   const [open, setOpen] = useState(() => draft.image.trim() !== "");
   const [advancedOpen, setAdvancedOpen] = useState(() => hasAdvanced(draft));
   /** undefined = not read yet; null = this Hub has no catalog route. */
@@ -92,7 +108,8 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
   const [showAllLocal, setShowAllLocal] = useState(false);
   const mountedRef = useRef(true);
   const seqRef = useRef(0);
-  const autoLoadedRef = useRef(false);
+  /** A catalog answer arrived (a failed read leaves it false, so the next open reads again). */
+  const loadedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -101,28 +118,36 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
     };
   }, []);
 
-  const load = useCallback(async (refresh: boolean) => {
+  /** Resolves true only when this (still current) read stored an answer. */
+  const load = useCallback(async (refresh: boolean): Promise<boolean> => {
     const seq = ++seqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const res = await api.fetchJobsContainers(refresh);
-      if (!mountedRef.current || seq !== seqRef.current) return;
+      if (!mountedRef.current || seq !== seqRef.current) return false;
       setCatalog(res);
+      loadedRef.current = true;
+      return true;
     } catch (err) {
-      if (!mountedRef.current || seq !== seqRef.current) return;
+      if (!mountedRef.current || seq !== seqRef.current) return false;
       setLoadError(errorText(err));
+      return false;
     } finally {
       if (mountedRef.current && seq === seqRef.current) setLoading(false);
     }
   }, []);
 
-  // Read once, the first time the section opens (never polled); 重新探测 re-probes on demand.
+  // Read the cached catalog when the section opens until one read succeeds (never polled);
+  // 重新探测 is the explicit, expensive live re-probe.
   useEffect(() => {
-    if (!open || autoLoadedRef.current) return;
-    autoLoadedRef.current = true;
+    if (!open || loadedRef.current) return;
     void load(false);
   }, [open, load]);
+
+  const reprobe = async () => {
+    if (await load(true)) onRefreshed?.();
+  };
 
   const set = (patch: Partial<ContainerDraft>) => onChange({ ...draft, ...patch });
   const image = draft.image.trim();
@@ -134,6 +159,9 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
   const shownLocals = showAllLocal ? locals : locals.slice(0, LOCAL_PREVIEW);
   const compatMeta = compat ? COMPAT_META[compat.tone] : null;
   const CompatIcon = compatMeta?.icon ?? CircleCheck;
+  // Errors inside a folded part must stay visible on its header (the submit blocker names them too).
+  const advancedError = errors.workdir ?? errors.mounts ?? errors.name ?? errors.save ?? null;
+  const sectionError = errors.image ?? advancedError;
 
   return (
     <section
@@ -141,13 +169,17 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
       data-testid="container-section"
       data-open={open ? "true" : "false"}
       data-image={image || undefined}
-      className={cn("min-w-0 rounded-lg ring-1 ring-inset transition-colors", active ? "bg-accent/[0.04] ring-accent/30" : "ring-line")}
+      className={cn(
+        "min-w-0 rounded-lg ring-1 ring-inset transition-colors",
+        !open && sectionError ? "bg-crit/[0.03] ring-crit/35" : active ? "bg-accent/[0.04] ring-accent/30" : "ring-line"
+      )}
     >
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         data-testid="container-toggle"
+        data-error={sectionError ? "true" : undefined}
         className="flex w-full min-w-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left"
       >
         <Box className={cn("size-3.5 shrink-0", active ? "text-accent" : "text-ink-4")} />
@@ -167,6 +199,13 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
             )}
           </span>
         </span>
+        {!open && sectionError && (
+          <span data-testid="container-error-flag" className="flex shrink-0">
+            <Pill tone="crit" icon={CircleAlert} title={sectionError}>
+              需修正
+            </Pill>
+          </span>
+        )}
         <span data-testid="container-support" data-tone={badge.tone} className="flex shrink-0">
           <Pill tone={badgeMeta.tone} icon={badgeMeta.icon} title={badge.title}>
             {badge.text}
@@ -244,20 +283,32 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
                     variant="ghost"
                     icon={RefreshCw}
                     iconClassName={loading ? "opacity-40" : undefined}
-                    onClick={() => void load(true)}
+                    onClick={() => void reprobe()}
                     disabled={loading}
                     title="重新探测各节点的 Enroot / Pyxis 与镜像目录（逐台 SSH，可能需要几秒）"
                     data-testid="container-refresh"
-                    className="-my-1 -mr-1.5"
+                    className="-my-1 px-1.5"
                   >
                     重新探测
                   </Button>
                 </div>
                 {loadError && (
-                  <p data-testid="container-catalog-error" className="flex items-start gap-1.5 text-[11px] text-crit">
+                  <div data-testid="container-catalog-error" className="flex min-w-0 items-start gap-1.5 text-[11px] text-crit">
                     <CircleAlert className="mt-px size-3.5 shrink-0" />
-                    <span className="min-w-0 break-words">镜像目录读取失败：{loadError}</span>
-                  </p>
+                    <span className="min-w-0 flex-1 break-words">镜像目录读取失败：{loadError}</span>
+                    {/* Retry reads the Hub's cached catalog again, never the per-node SSH re-probe. */}
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void load(false)}
+                      disabled={loading}
+                      title="重新读取镜像目录（Hub 缓存，不逐台 SSH）"
+                      data-testid="container-catalog-retry"
+                      className="h-5 px-1.5"
+                    >
+                      重试
+                    </Button>
+                  </div>
                 )}
                 {catalog === undefined ? (
                   loading && <p className="text-[11px] text-ink-4">读取镜像目录…</p>
@@ -338,6 +389,7 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
                 icon={Wrench}
                 title="高级选项"
                 aside={active ? advancedSummary(draft) : "选择镜像后生效"}
+                alert={advancedError}
                 testId="container-advanced-toggle"
               >
                 <div className="space-y-2.5" data-testid="container-advanced">
@@ -381,11 +433,7 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
                     onToggle={() => set({ writable: !draft.writable })}
                     icon={PenLine}
                     title="可写层"
-                    subtitle={
-                      <>
-                        容器内可装包、改文件，<span className="whitespace-nowrap font-mono">--container-writable</span>
-                      </>
-                    }
+                    subtitle={<FlagSubtitle text="容器内可装包、改文件" flag="--container-writable" />}
                     testId="container-writable"
                   />
                   <ToggleRow
@@ -393,11 +441,7 @@ export function ContainerSection({ draft, onChange, support, compat, errors, can
                     onToggle={() => set({ remapRoot: !draft.remapRoot })}
                     icon={ShieldAlert}
                     title="容器内 root 映射"
-                    subtitle={
-                      <>
-                        用户命名空间内的 root，不提升宿主权限，<span className="whitespace-nowrap font-mono">--container-remap-root</span>
-                      </>
-                    }
+                    subtitle={<FlagSubtitle text="用户命名空间内的 root，不提升宿主权限" flag="--container-remap-root" />}
                     testId="container-remap-root"
                   />
                   <ToggleRow
@@ -464,6 +508,8 @@ function ImportImage({
   const submit = async () => {
     if (busy || blocked || errs.image || errs.name) return;
     setBusy(true);
+    // A new attempt drops the previous answer: a failed retry must never leave an old success up.
+    setResult(null);
     try {
       const res = await api.importContainerImage({ image, name, partition: partition ?? undefined });
       setResult(res);
@@ -543,7 +589,7 @@ function ImportImage({
                   onClick={() => onUse(result.outputPath)}
                   data-testid="container-import-use"
                   title="导入完成后作业即可使用这个 .sqsh"
-                  className="-my-1 -mr-1.5"
+                  className="-my-1 px-1.5"
                 >
                   使用此路径
                 </Button>
@@ -556,6 +602,16 @@ function ImportImage({
   );
 }
 
+/** A toggle's subtitle: what it does, then the Pyxis flag on its own line (never an orphan wrap). */
+function FlagSubtitle({ text, flag }: { text: string; flag: string }) {
+  return (
+    <>
+      <span className="block text-pretty">{text}</span>
+      <span className="block break-all font-mono">{flag}</span>
+    </>
+  );
+}
+
 /** A named fold inside the section (import / advanced): one-shot height tween on click, nothing idle. */
 function Fold({
   open,
@@ -563,6 +619,7 @@ function Fold({
   icon: Icon,
   title,
   aside,
+  alert = null,
   testId,
   children,
 }: {
@@ -571,23 +628,34 @@ function Fold({
   icon: React.ComponentType<{ className?: string }>;
   title: string;
   aside: string;
+  /** A field inside has an error: while folded, the header shows it in place of the summary. */
+  alert?: string | null;
   testId: string;
   children: React.ReactNode;
 }) {
+  const flagged = !open && Boolean(alert);
   return (
-    <div className="min-w-0 rounded-lg ring-1 ring-inset ring-line">
+    <div className={cn("min-w-0 rounded-lg ring-1 ring-inset transition-colors", flagged ? "ring-crit/35" : "ring-line")}>
       <button
         type="button"
         onClick={onToggle}
         aria-expanded={open}
         data-testid={testId}
+        data-error={alert ? "true" : undefined}
         className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] font-medium text-ink-2 transition-colors hover:text-ink"
       >
-        <Icon className="size-3.5 shrink-0 text-ink-4" />
+        <Icon className={cn("size-3.5 shrink-0", flagged ? "text-crit" : "text-ink-4")} />
         <span className="shrink-0">{title}</span>
-        <span className="min-w-0 flex-1 truncate text-right text-[10.5px] font-normal text-ink-4" title={aside}>
-          {aside}
-        </span>
+        {flagged ? (
+          <span data-testid={`${testId}-error`} className="flex min-w-0 flex-1 items-center justify-end gap-1 text-[10.5px] font-normal text-crit" title={alert ?? undefined}>
+            <CircleAlert className="size-3 shrink-0" />
+            <span className="min-w-0 truncate">{alert}</span>
+          </span>
+        ) : (
+          <span className="min-w-0 flex-1 truncate text-right text-[10.5px] font-normal text-ink-4" title={aside}>
+            {aside}
+          </span>
+        )}
         {open ? <ChevronDown className="size-3.5 shrink-0 text-ink-3" /> : <ChevronRight className="size-3.5 shrink-0 text-ink-3" />}
       </button>
       <AnimatePresence initial={false}>

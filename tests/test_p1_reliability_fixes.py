@@ -16,11 +16,15 @@ Covers:
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from email.message import Message
+import json
 import logging
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ from rexp.hub.http_api import make_hub_server
 from rexp.hub.kernel.app import HubKernel, create_hub_kernel, reclaim_process_memory
 from rexp.hub.kernel.contracts import (
     _SAFE_REMOTE_LOG_TAIL_PY,
+    _SAFE_REMOTE_LOG_TAIL_PY_Z64,
     _is_network_fs_squashed_owner_allowed,
     _is_strict_uid_log_root,
     _resolve_mount_fs_type,
@@ -118,15 +123,79 @@ class TestFix1NfsAllSquashLogReader(unittest.TestCase):
                 self.assertEqual(_resolve_mount_fs_type(tmpfs_dev, mountinfo_path=str(mountinfo)), "tmpfs")
 
                 safe_dir_st = _FakeStat(st_uid=1000, st_mode=stat.S_IFDIR | 0o755, st_dev=nfs_dev)
-                squashed_file_st = _FakeStat(st_uid=1000, st_mode=stat.S_IFREG | 0o644, st_dev=nfs_dev)
+                squashed_file_st = _FakeStat(st_uid=1000, st_mode=stat.S_IFREG | 0o664, st_dev=nfs_dev)
 
-                # 1. NFSv4 all_squash non-root file in 0755 dir under /mnt/shared-disk -> ALLOWED
+                # 1. Non-dropped non-root reader (euid=2000 != st_uid=1000) reading NFSv4 0664 in 0755 dir -> ALLOWED
                 self.assertTrue(
                     _is_network_fs_squashed_owner_allowed(
                         file_st=squashed_file_st,  # type: ignore[arg-type]
                         dir_st=safe_dir_st,  # type: ignore[arg-type]
                         root_norm="/mnt/shared-disk/users/alice/runs",
                         mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
+                    )
+                )
+
+                # 1b. Non-dropped reader MUST NOT disclose its own service-account files (st_uid == reader_euid)
+                self.assertFalse(
+                    _is_network_fs_squashed_owner_allowed(
+                        file_st=squashed_file_st,  # type: ignore[arg-type]
+                        dir_st=safe_dir_st,  # type: ignore[arg-type]
+                        root_norm="/mnt/shared-disk/users/alice/runs",
+                        mountinfo_path=str(mountinfo),
+                        reader_euid=1000,
+                    )
+                )
+
+                # 1c. Root reader (euid == 0) MUST NEVER use non-dropped bypass
+                self.assertFalse(
+                    _is_network_fs_squashed_owner_allowed(
+                        file_st=squashed_file_st,  # type: ignore[arg-type]
+                        dir_st=safe_dir_st,  # type: ignore[arg-type]
+                        root_norm="/mnt/shared-disk/users/alice/runs",
+                        mountinfo_path=str(mountinfo),
+                        reader_euid=0,
+                    )
+                )
+
+                # 1d. Non-dropped reader MUST REJECT non-world-readable victim files (0600 / 0640)
+                for priv_mode in (0o600, 0o640):
+                    priv_file_st = _FakeStat(st_uid=1000, st_mode=stat.S_IFREG | priv_mode, st_dev=nfs_dev)
+                    self.assertFalse(
+                        _is_network_fs_squashed_owner_allowed(
+                            file_st=priv_file_st,  # type: ignore[arg-type]
+                            dir_st=safe_dir_st,  # type: ignore[arg-type]
+                            root_norm="/mnt/shared-disk/users/alice/runs",
+                            mountinfo_path=str(mountinfo),
+                            reader_euid=2000,
+                        )
+                    )
+
+                # 1e. Non-dropped reader MUST REJECT files inside any non-world-traversable dir (0700 / 0750)
+                priv_dir_st = _FakeStat(st_uid=1000, st_mode=stat.S_IFDIR | 0o700, st_dev=nfs_dev)
+                self.assertFalse(
+                    _is_network_fs_squashed_owner_allowed(
+                        file_st=squashed_file_st,  # type: ignore[arg-type]
+                        dir_st=safe_dir_st,  # type: ignore[arg-type]
+                        traversed_dir_stats=[priv_dir_st, safe_dir_st],  # type: ignore[list-item]
+                        root_norm="/mnt/shared-disk/users/alice/runs",
+                        mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
+                    )
+                )
+
+                # 1f. Reader genuinely dropped to expected_uid CAN read 0600 in 0700 on NFS (kernel enforced DAC)
+                priv_file_0600 = _FakeStat(st_uid=65534, st_mode=stat.S_IFREG | 0o600, st_dev=nfs_dev)
+                self.assertTrue(
+                    _is_network_fs_squashed_owner_allowed(
+                        file_st=priv_file_0600,  # type: ignore[arg-type]
+                        dir_st=priv_dir_st,  # type: ignore[arg-type]
+                        traversed_dir_stats=[priv_dir_st],  # type: ignore[list-item]
+                        root_norm="/mnt/shared-disk/users/alice/runs",
+                        mountinfo_path=str(mountinfo),
+                        reader_euid=2002,
+                        expected_uid=2002,
+                        dropped_to_expected=True,
                     )
                 )
 
@@ -138,6 +207,7 @@ class TestFix1NfsAllSquashLogReader(unittest.TestCase):
                         dir_st=safe_dir_st,  # type: ignore[arg-type]
                         root_norm="/mnt/shared-disk/users/alice/runs",
                         mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
                     )
                 )
 
@@ -149,6 +219,7 @@ class TestFix1NfsAllSquashLogReader(unittest.TestCase):
                         dir_st=world_writable_dir,  # type: ignore[arg-type]
                         root_norm="/mnt/shared-disk/users/alice/runs",
                         mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
                     )
                 )
 
@@ -160,24 +231,28 @@ class TestFix1NfsAllSquashLogReader(unittest.TestCase):
                         dir_st=sticky_dir,  # type: ignore[arg-type]
                         root_norm="/mnt/shared-disk/users/alice/runs",
                         mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
                     )
                 )
 
-                # 5. Strict temp/cloud-user roots MUST BE REJECTED even on NFSv4
+                # 5. Strict temp/cloud-user roots (INCLUDING exact /root/autodl-tmp/rexp-users without trailing slash) MUST BE REJECTED
                 for strict_root in (
                     "/tmp",
                     "/tmp/rexp-logs",
                     "/var/tmp/logs",
                     "/scratch/job-1",
+                    "/root/autodl-tmp/rexp-users",
+                    "/root/autodl-tmp/rexp-users/",
                     "/root/autodl-tmp/rexp-users/alice",
                 ):
-                    self.assertTrue(_is_strict_uid_log_root(strict_root))
+                    self.assertTrue(_is_strict_uid_log_root(strict_root), msg=f"Expected strict root: {strict_root}")
                     self.assertFalse(
                         _is_network_fs_squashed_owner_allowed(
                             file_st=squashed_file_st,  # type: ignore[arg-type]
                             dir_st=safe_dir_st,  # type: ignore[arg-type]
                             root_norm=strict_root,
                             mountinfo_path=str(mountinfo),
+                            reader_euid=2000,
                         )
                     )
 
@@ -189,17 +264,226 @@ class TestFix1NfsAllSquashLogReader(unittest.TestCase):
                         dir_st=safe_dir_st,  # type: ignore[arg-type]
                         root_norm="/mnt/shared-disk/users/alice/runs",
                         mountinfo_path=str(mountinfo),
+                        reader_euid=2000,
                     )
                 )
 
-    def test_read_local_log_tail_still_reads_regular_file(self) -> None:
+    def test_decompressed_remote_log_tail_subprocess_nfs_oracle_and_strict_root(self) -> None:
+        """Decompress _SAFE_REMOTE_LOG_TAIL_PY_Z64 and run it in a real Python subprocess."""
+        harness = r"""
+import base64, builtins, io, json, os, stat, sys, zlib
+
+cfg = json.loads(sys.argv[1])
+z64 = sys.argv[2]
+script_argv = sys.argv[3:]
+src = zlib.decompress(base64.b64decode(z64)).decode("utf-8")
+
+nfs_dev = (0 << 8) | 47
+mountinfo_text = "55 22 0:47 / /mnt/shared-disk rw - nfs4 storage.local:/export rw\n"
+payload = b"alpha\nbeta\ngamma\n"
+
+class _S:
+    def __init__(self, uid, mode, dev, size=0):
+        self.st_uid = uid
+        self.st_mode = mode
+        self.st_dev = dev
+        self.st_size = size
+
+fd_map = {}
+next_fd = [1000]
+file_pos = {}
+root_dir = cfg["root"]
+sub_modes = cfg["dir_modes"]
+file_mode = cfg["file_mode"]
+file_uid = cfg["file_uid"]
+euid_val = [cfg["euid"]]
+
+def _fake_open(path, flags, mode=0o777, *, dir_fd=None):
+    fd = next_fd[0]
+    next_fd[0] += 1
+    if dir_fd is None:
+        fd_map[fd] = ("dir", 0, _S(file_uid, stat.S_IFDIR | sub_modes[0], nfs_dev))
+    elif flags & getattr(os, "O_DIRECTORY", 0):
+        _, depth, _ = fd_map[dir_fd]
+        nd = min(depth + 1, len(sub_modes) - 1)
+        fd_map[fd] = ("dir", nd, _S(file_uid, stat.S_IFDIR | sub_modes[nd], nfs_dev))
+    else:
+        fd_map[fd] = ("file", -1, _S(file_uid, stat.S_IFREG | file_mode, nfs_dev, len(payload)))
+        file_pos[fd] = 0
+    return fd
+
+def _fake_fstat(fd):
+    return fd_map[fd][2]
+
+def _fake_read(fd, n):
+    pos = file_pos.get(fd, 0)
+    chunk = payload[pos:pos + n]
+    file_pos[fd] = pos + len(chunk)
+    return chunk
+
+def _fake_lseek(fd, pos, how):
+    file_pos[fd] = pos
+    return pos
+
+def _fake_close(fd):
+    fd_map.pop(fd, None)
+    file_pos.pop(fd, None)
+
+real_open = builtins.open
+def _patched_builtin_open(path, *a, **kw):
+    if str(path) == "/proc/self/mountinfo":
+        return io.StringIO(mountinfo_text)
+    return real_open(path, *a, **kw)
+
+os.open = _fake_open
+os.fstat = _fake_fstat
+os.read = _fake_read
+os.lseek = _fake_lseek
+os.close = _fake_close
+os.O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0x20000)
+os.O_DIRECTORY = getattr(os, "O_DIRECTORY", 0x10000)
+os.supports_dir_fd = {os.open}
+os.geteuid = lambda: euid_val[0]
+os.major = lambda d: d >> 8
+os.minor = lambda d: d & 0xFF
+os.path.realpath = lambda p: p
+os.path.islink = lambda p: False
+os.setgroups = lambda g: None
+os.setgid = lambda g: None
+def _fake_setuid(u):
+    euid_val[0] = u
+os.setuid = _fake_setuid
+builtins.open = _patched_builtin_open
+sys.argv = ["remote_tail.py"] + script_argv
+exec(compile(src, "<_SAFE_REMOTE_LOG_TAIL_PY_Z64>", "exec"), {"__name__": "__main__"})
+"""
+
+        def _run_case(
+            *,
+            root: str,
+            target: str,
+            expected_uid: int,
+            euid: int,
+            file_uid: int,
+            file_mode: int,
+            dir_modes: list[int],
+        ) -> subprocess.CompletedProcess[str]:
+            cfg_json = json.dumps(
+                {
+                    "root": root,
+                    "euid": euid,
+                    "file_uid": file_uid,
+                    "file_mode": file_mode,
+                    "dir_modes": dir_modes,
+                }
+            )
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    harness,
+                    cfg_json,
+                    _SAFE_REMOTE_LOG_TAIL_PY_Z64,
+                    target,
+                    "2",
+                    "4096",
+                    str(expected_uid),
+                    "",
+                    "0",
+                    root,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        # 1. Valid NFSv4 all_squash: non-root reader (euid=2000) reading 0664 file in 0775 dirs owned by 65534 -> PASS
+        ok_res = _run_case(
+            root="/mnt/shared-disk/users",
+            target="/mnt/shared-disk/users/alice/train.log",
+            expected_uid=2002,
+            euid=2000,
+            file_uid=65534,
+            file_mode=0o664,
+            dir_modes=[0o755, 0o775],
+        )
+        self.assertEqual(ok_res.returncode, 0, msg=ok_res.stderr)
+        self.assertEqual(ok_res.stdout, "beta\ngamma\n")
+
+        # 2. Victim 0600 file on NFS -> REJECTED (exit 44)
+        res_0600 = _run_case(
+            root="/mnt/shared-disk/users",
+            target="/mnt/shared-disk/users/victim/secret.log",
+            expected_uid=2002,
+            euid=2000,
+            file_uid=65534,
+            file_mode=0o600,
+            dir_modes=[0o755, 0o775],
+        )
+        self.assertEqual(res_0600.returncode, 44)
+        self.assertIn("REXP_LOG_FORBIDDEN_OWNER", res_0600.stderr)
+
+        # 3. Victim 0700 intermediate directory on NFS -> REJECTED (exit 44)
+        res_0700 = _run_case(
+            root="/mnt/shared-disk/users",
+            target="/mnt/shared-disk/users/victim/sub/train.log",
+            expected_uid=2002,
+            euid=2000,
+            file_uid=65534,
+            file_mode=0o664,
+            dir_modes=[0o755, 0o700, 0o755],
+        )
+        self.assertEqual(res_0700.returncode, 44)
+        self.assertIn("REXP_LOG_FORBIDDEN_OWNER", res_0700.stderr)
+
+        # 4. Reader's own service-account file (st_uid == euid) -> REJECTED (exit 44)
+        res_svc = _run_case(
+            root="/mnt/shared-disk/users",
+            target="/mnt/shared-disk/users/svc/token.log",
+            expected_uid=2002,
+            euid=2000,
+            file_uid=2000,
+            file_mode=0o664,
+            dir_modes=[0o755, 0o775],
+        )
+        self.assertEqual(res_svc.returncode, 44)
+        self.assertIn("REXP_LOG_FORBIDDEN_OWNER", res_svc.stderr)
+
+        # 5. Exact /root/autodl-tmp/rexp-users (no trailing slash) -> STRICTLY REJECTED (exit 44)
+        res_strict = _run_case(
+            root="/root/autodl-tmp/rexp-users",
+            target="/root/autodl-tmp/rexp-users/alice/train.log",
+            expected_uid=2002,
+            euid=2000,
+            file_uid=65534,
+            file_mode=0o664,
+            dir_modes=[0o755, 0o775],
+        )
+        self.assertEqual(res_strict.returncode, 44)
+        self.assertIn("REXP_LOG_FORBIDDEN_OWNER", res_strict.stderr)
+
+    def test_read_local_log_tail_still_reads_regular_file_and_enforces_allowed_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            log_path = Path(tmp_dir) / "train.log"
+            root = Path(tmp_dir) / "logs"
+            sub = root / "alice"
+            sub.mkdir(parents=True)
+            log_path = sub / "train.log"
             log_path.write_text("line1\nline2\nline3\n", encoding="utf-8")
             content, count, truncated = read_local_log_tail(str(log_path), 2)
             self.assertEqual(content, "line2\nline3")
             self.assertEqual(count, 2)
             self.assertTrue(truncated)
+
+            # With allowed_root: nested file succeeds, outside file is rejected
+            c2, n2, t2 = read_local_log_tail(str(log_path), 2, allowed_root=str(root))
+            self.assertEqual(c2, "line2\nline3")
+            self.assertEqual(n2, 2)
+            self.assertTrue(t2)
+
+            outside = Path(tmp_dir) / "outside.log"
+            outside.write_text("secret\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                read_local_log_tail(str(outside), 2, allowed_root=str(root))
 
 
 class _MutableMockScheduler:
@@ -419,6 +703,84 @@ class TestFix2DrainGuardToctouAndSelfHeal(unittest.TestCase):
         finally:
             store.close()
 
+    def test_pre_drain_recheck_protects_fresh_hardware_fault_caches_once_and_fails_closed(self) -> None:
+        stale_nodes = [{"name": "node-b", "gpusTotal": 2, "drainedGpus": [], "allocatedGpuIndices": []}]
+        fresh_nodes = [
+            {
+                "name": "node-b",
+                "gpusTotal": 2,
+                "allocatedGpuIndices": [],
+                "drainedGpus": [
+                    {"index": 0, "uuid": "GPU-B0", "reason": "hardware_fault:ecc_page_retired"},
+                ],
+            }
+        ]
+        sched = _MutableMockScheduler(nodes=fresh_nodes, jobs=[])
+        list_calls = 0
+
+        def _counting_list_nodes() -> list[dict]:
+            nonlocal list_calls
+            list_calls += 1
+            return fresh_nodes
+
+        sched.list_nodes_hook = _counting_list_nodes
+        guard = SingleGpuDrainGuard(sched)
+
+        res = guard.reconcile_node(
+            "node-b",
+            gpus=[
+                {
+                    "index": 0,
+                    "uuid": "GPU-B0",
+                    "memUsedMiB": 20000,
+                    "memTotalMiB": 24576,
+                    "processes": [{"pid": 8001, "user": "alice", "name": "python3", "usedMiB": 20000}],
+                },
+                {
+                    "index": 1,
+                    "uuid": "GPU-B1",
+                    "memUsedMiB": 20000,
+                    "memTotalMiB": 24576,
+                    "processes": [{"pid": 8002, "user": "bob", "name": "python3", "usedMiB": 20000}],
+                },
+            ],
+            slurm_nodes=stale_nodes,
+            slurm_jobs=[],
+        )
+        # Cached ONCE per reconcile_node (not O(N_gpus))!
+        self.assertEqual(list_calls, 1)
+        # GPU 0 fresh hardware_fault MUST NOT be overwritten; GPU 1 drains normally
+        self.assertEqual(len(sched.drained_calls), 1)
+        self.assertEqual(sched.drained_calls[0][1], 1)
+        self.assertTrue(any("protected_drain_recheck:hardware_fault:" in s["reason"] for s in res["skipped"]))
+        drained_by_idx = {int(d["index"]): d for d in res["drainedGpus"]}
+        self.assertEqual(drained_by_idx[0]["reason"], "hardware_fault:ecc_page_retired")
+
+        # Live recheck failure MUST fail closed (never drain blind)
+        sched_err = _MutableMockScheduler(nodes=stale_nodes, jobs=[])
+
+        def _boom() -> list[dict]:
+            raise RuntimeError("scontrol timeout")
+
+        sched_err.list_nodes_hook = _boom
+        guard_err = SingleGpuDrainGuard(sched_err)
+        res_err = guard_err.reconcile_node(
+            "node-b",
+            gpus=[
+                {
+                    "index": 0,
+                    "uuid": "GPU-B0",
+                    "memUsedMiB": 20000,
+                    "memTotalMiB": 24576,
+                    "processes": [{"pid": 8003, "user": "alice", "name": "python3", "usedMiB": 20000}],
+                }
+            ],
+            slurm_nodes=stale_nodes,
+            slurm_jobs=[],
+        )
+        self.assertEqual(sched_err.drained_calls, [])
+        self.assertTrue(any(s.get("reason") == "slurm_recheck_failed" for s in res_err["skipped"]))
+
 
 class _ScriptedPreemptProbe:
     def __init__(self) -> None:
@@ -527,6 +889,75 @@ class TestFix3PreemptDaemonHandoffDeadlock(unittest.TestCase):
             finally:
                 daemon.db.close()
 
+    def test_multi_external_pid_blocks_recovery_idempotent_recovers_and_blocks_state_b_lend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            cfg = PreemptConfig.from_dict(
+                {
+                    "node_id": "preempt-multi",
+                    "slurm_node": "preempt-multi",
+                    "runtime_dir": str(tmp / "rt"),
+                    "state_db_path": str(tmp / "state.db"),
+                    "borrow_log_dir": str(tmp / "logs"),
+                    "enabled_gpus": [0],
+                    "use_systemd_scope": False,
+                    "external_confirm_ticks": 3,
+                }
+            )
+            self.assertEqual(cfg.external_confirm_ticks, 3)
+            daemon = PreemptDaemon(cfg)
+            self.assertEqual(daemon._external_confirm_ticks, 3)
+            try:
+                probe = _ScriptedPreemptProbe()
+                dead_pid_1 = 999_991
+                live_pid_2 = os.getpid()
+                probe.procs = [
+                    {"gpuIndex": 0, "gpuUuid": "GPU-P0", "pid": dead_pid_1, "name": "ext1", "usedMiB": 2000},
+                    {"gpuIndex": 0, "gpuUuid": "GPU-P0", "pid": live_pid_2, "name": "ext2", "usedMiB": 2000},
+                ]
+                daemon.gpu_probe = probe  # type: ignore[assignment]
+
+                with mock.patch("rexp.preempt.daemon._is_slurm_job_pid", return_value=False):
+                    # Needs 3 ticks per config.external_confirm_ticks
+                    daemon.poll_once()
+                    daemon.poll_once()
+                    self.assertEqual(daemon._machines[0].state, GpuPreemptState.IDLE_FREE)
+                    daemon.poll_once()
+                    self.assertEqual(daemon._machines[0].state, GpuPreemptState.DISABLED)
+                    self.assertEqual(daemon._machines[0].disabled_reason, f"external_process:pid={dead_pid_1}")
+
+                    # Even though dead_pid_1 is dead, live_pid_2 is STILL alive in _live_procs -> MUST stay DISABLED!
+                    def _alive_only_pid2(p: int | None) -> bool:
+                        return p == live_pid_2
+
+                    with mock.patch("rexp.preempt.daemon._pid_alive", side_effect=_alive_only_pid2):
+                        reg1 = daemon.register_owner(job_id="job-multi-1", gpu_index=0, uid=2000)
+                        self.assertEqual(reg1["state"], GpuPreemptState.DISABLED.value)
+
+                    # Once live_pid_2 also dies, idempotent register_owner MUST recover DISABLED -> OWNER_ACTIVE!
+                    with mock.patch("rexp.preempt.daemon._pid_alive", return_value=False):
+                        reg2 = daemon.register_owner(job_id="job-multi-1", gpu_index=0, uid=2000)
+                        self.assertEqual(reg2["state"], GpuPreemptState.OWNER_ACTIVE.value)
+
+                    # State B lending MUST NOT trigger when ext_pids is non-empty on OWNER_ACTIVE GPU!
+                    probe.procs = [
+                        {"gpuIndex": 0, "gpuUuid": "GPU-P0", "pid": live_pid_2, "name": "ext2", "usedMiB": 2000},
+                    ]
+                    fake_decision = SimpleNamespace(
+                        should_lend=True,
+                        idle_streak_s=120.0,
+                        effective_threshold_s=60.0,
+                        predicted_idle_s=300.0,
+                    )
+                    with (
+                        mock.patch.object(daemon._trackers[0], "update", return_value=fake_decision),
+                        mock.patch.object(daemon, "_try_lend_owner_gpu_locked") as mock_lend,
+                    ):
+                        daemon.poll_once()
+                    mock_lend.assert_not_called()
+            finally:
+                daemon.db.close()
+
 
 class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
     def test_cloud_provider_timeout_isolation_swr_cache_and_dedup(self) -> None:
@@ -612,7 +1043,7 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
                 time.sleep(0.02)
             self.assertIn("scnet", plugin._provider_cache)
 
-            # 4. Now make SCNet hang again -> SWR cache serves cached sc-1 with stale=True + AutoDL fresh!
+            # 4. Now make SCNet hang again -> SWR cache serves cached sc-1 with stale=True + cachedAgeSeconds + AutoDL fresh!
             release_slow.clear()
             slow_mode["hang"] = True
             slow_mode["version"] = 2
@@ -620,7 +1051,22 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
             ids3 = sorted(i["id"] for i in insts3)
             self.assertEqual(ids3, ["ad-1", "sc-1"])
             self.assertTrue(states3["scnet"].get("stale"))
+            self.assertIn("cachedAgeSeconds", states3["scnet"])
             self.assertIn("showing cached snapshot", states3["scnet"].get("error", ""))
+
+            # 4b. allow_stale=False MUST NOT serve stale cached snapshot (used by CloudSlurmManager reconciler)
+            insts_no_stale, states_no_stale, _ = plugin._fetch_all_cloud_instances(ctx, allow_stale=False)
+            self.assertEqual([i["id"] for i in insts_no_stale], ["ad-1"])
+            self.assertTrue(states_no_stale["scnet"].get("stale"))
+            self.assertNotIn("showing cached snapshot", states_no_stale["scnet"].get("error", ""))
+
+            # 4c. Expired cache TTL (max_stale_s) MUST NOT be served
+            with plugin._fetch_lock:
+                plugin._provider_cache["scnet"]["ts"] = time.monotonic() - 999.0
+            insts_expired, states_expired, _ = plugin._fetch_all_cloud_instances(ctx, allow_stale=True)
+            self.assertEqual([i["id"] for i in insts_expired], ["ad-1"])
+            self.assertTrue(states_expired["scnet"].get("stale"))
+            self.assertNotIn("scnet", plugin._provider_cache)
 
             # 5. Query filter (?provider=autodl) fetches only autodl
             router = Router()
@@ -631,8 +1077,147 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
             filtered = handler({"query": {"provider": "autodl"}})
             self.assertEqual(list(filtered["providers"].keys()), ["autodl"])
             self.assertEqual([i["id"] for i in filtered["instances"]], ["ad-1"])
+
+            # 6. reload_manifest() clears _provider_cache
+            with plugin._fetch_lock:
+                plugin._provider_cache["autodl"] = {"ts": time.monotonic(), "instances": [], "state": {}, "configured": True}
+            plugin.reload_manifest(None)
+            self.assertEqual(plugin._provider_cache, {})
         finally:
             release_slow.set()
+            plugin.stop()
+
+    def test_cloud_region_errors_do_not_poison_cache_and_is_configured_exception_isolated(self) -> None:
+        class _PartialSCNet:
+            id = "scnet"
+
+            def is_configured(self) -> bool:
+                return True
+
+            def list_instances(self) -> dict:
+                return {
+                    "configured": True,
+                    "instances": [{"id": "sc-partial", "provider": "scnet", "status": "running"}],
+                    "regionErrors": {"102": "timeout"},
+                }
+
+        class _BrokenIsConfigured:
+            id = "autodl"
+
+            def is_configured(self) -> bool:
+                raise RuntimeError("corrupt credentials file")
+
+            def list_instances(self) -> dict:
+                return {"configured": False, "instances": []}
+
+        class _FakeCtx:
+            def __init__(self, providers: dict) -> None:
+                self._providers = providers
+
+            def get_provider(self, pid: str):
+                return self._providers.get(pid)
+
+            def get_plugin_config(self) -> dict:
+                return {}
+
+        ctx = _FakeCtx({"scnet": _PartialSCNet(), "autodl": _BrokenIsConfigured()})
+        plugin = CloudModulePlugin(provider_budget_s=1.0)
+        try:
+            insts, states, _ = plugin._fetch_all_cloud_instances(ctx)
+            self.assertEqual([i["id"] for i in insts], ["sc-partial"])
+            self.assertIn("regionErrors", states["scnet"])
+            # Partial result with regionErrors MUST NOT poison _provider_cache!
+            self.assertNotIn("scnet", plugin._provider_cache)
+            # Broken is_configured() MUST be isolated into autodl error state
+            self.assertIn("corrupt credentials", states["autodl"].get("error", ""))
+        finally:
+            plugin.stop()
+
+    def test_cloud_slurm_reconcile_skips_stale_error_and_region_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            mgr = CloudSlurmManager(
+                db_path=str(Path(tmp_dir) / "cloud_slurm.db"),
+                enabled=False,
+                auto_attach_providers=["autodl", "scnet"],
+            )
+            try:
+                now_ms = int(time.time() * 1000)
+                with mgr._db_lock:
+                    mgr._conn.execute(
+                        """
+                        INSERT INTO cloud_slurm_attachments (
+                            provider, instance_id, node_name, partition, local_port,
+                            ssh_host, ssh_port, ssh_user, gpu_type, gpu_count,
+                            status, attached_at_ms, updated_at_ms, created_by
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "autodl",
+                            "ad-attached",
+                            "cloud-autodl-1",
+                            "zone-cloud",
+                            16818,
+                            "cloud.example",
+                            22001,
+                            "root",
+                            "rtx4090",
+                            1,
+                            "attached",
+                            now_ms - 10_000,
+                            now_ms - 10_000,
+                            "test",
+                        ),
+                    )
+                    mgr._conn.commit()
+                with mgr._auto_attach_lock:
+                    mgr._auto_attach_failures[("autodl", "ad-backoff")] = {
+                        "count": 2,
+                        "next_retry_mono": time.monotonic() + 60.0,
+                        "last_error": "transient",
+                    }
+
+                with (
+                    mock.patch.object(mgr, "detach") as mock_detach,
+                    mock.patch.object(mgr, "attach") as mock_attach,
+                ):
+                    # 1. stale=True with stopped live status + running auto-attach candidate -> ALL skipped!
+                    res1 = mgr.reconcile_once(
+                        cloud_instances=[
+                            {"provider": "autodl", "id": "ad-attached", "status": "stopped"},
+                            {
+                                "provider": "autodl",
+                                "id": "ad-new",
+                                "status": "running",
+                                "gpuCount": 1,
+                                "ssh": {"host": "cloud.example", "port": 22002, "user": "root"},
+                            },
+                        ],
+                        provider_states={"autodl": {"configured": True, "stale": True}},
+                    )
+                    self.assertTrue(res1["ok"])
+                    mock_detach.assert_not_called()
+                    mock_attach.assert_not_called()
+                    self.assertIn(("autodl", "ad-backoff"), mgr._auto_attach_failures)
+
+                    # 2. regionErrors truthy with missing attached + running candidate -> ALL skipped!
+                    res2 = mgr.reconcile_once(
+                        cloud_instances=[
+                            {
+                                "provider": "autodl",
+                                "id": "ad-new",
+                                "status": "running",
+                                "gpuCount": 1,
+                                "ssh": {"host": "cloud.example", "port": 22002, "user": "root"},
+                            }
+                        ],
+                        provider_states={"autodl": {"configured": True, "regionErrors": {"r1": "timeout"}}},
+                    )
+                    self.assertTrue(res2["ok"])
+                    mock_detach.assert_not_called()
+                    mock_attach.assert_not_called()
+                    self.assertIn(("autodl", "ad-backoff"), mgr._auto_attach_failures)
+            finally:
+                mgr.stop()
 
     def test_scnet_default_timeout_and_list_instances_budget(self) -> None:
         prov = SCNetProvider(user="u", access_key="ak", secret_key="sk")
@@ -670,6 +1255,55 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
         self.assertIn("regionErrors", res)
         self.assertTrue(any("budget exceeded" in msg for msg in res["regionErrors"].values()))
 
+    def test_scnet_concurrent_regions_hung_cluster_does_not_starve_healthy_clusters(self) -> None:
+        release_hung = threading.Event()
+        seen_token_timeouts: list[float] = []
+
+        def _mixed_http(url: str, *, method: str = "GET", headers=None, body=None, timeout_s: float = 10.0) -> dict:
+            if url.endswith("/tokens"):
+                seen_token_timeouts.append(timeout_s)
+                return {
+                    "code": "0",
+                    "data": [
+                        {"clusterId": "101", "clusterName": "hung-cluster", "token": "tok-hung"},
+                        {"clusterId": "102", "clusterName": "fast-cluster", "token": "tok-fast"},
+                    ],
+                }
+            tok = (headers or {}).get("token", "")
+            if "/center" in url:
+                if tok == "tok-hung":
+                    release_hung.wait(timeout=3.0)
+                    return {"code": "0", "data": {"name": "hung", "aiUrls": [{"url": "https://hung.example", "enable": True}]}}
+                return {"code": "0", "data": {"name": "fast", "aiUrls": [{"url": "https://fast.example", "enable": True}]}}
+            return {
+                "code": "0",
+                "data": {
+                    "total": 1,
+                    "records": [
+                        {"id": "nb-fast-1", "notebookName": "fast-nb", "notebookStatus": "running", "acceleratorNumber": 1}
+                    ],
+                },
+            }
+
+        prov = SCNetProvider(
+            user="u",
+            access_key="ak",
+            secret_key="sk",
+            timeout_s=10.0,
+            http_client=_mixed_http,
+        )
+        try:
+            t0 = time.monotonic()
+            res = prov.list_instances(total_budget_s=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(seen_token_timeouts and seen_token_timeouts[0] <= 0.4)
+            self.assertEqual([i["id"] for i in res["instances"]], ["nb-fast-1"])
+            self.assertIn("101", res.get("regionErrors") or {})
+            self.assertNotIn("102", res.get("regionErrors") or {})
+        finally:
+            release_hung.set()
+
     def test_http_api_broken_pipe_handled_quietly_without_exception_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             kernel = create_hub_kernel(mock_mode=True, monitoring_mode="on-demand", sqlite_path=":memory:")
@@ -680,7 +1314,7 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
                 kernel.router.get("/api/test-broken-pipe", _boom)
                 server = make_hub_server(str(Path(tmp_dir) / "hub"), "127.0.0.1", 0, kernel=kernel)
                 try:
-                    for exc_type in (BrokenPipeError, ConnectionResetError):
+                    for exc_type in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                         called = []
 
                         def _boom(_req: dict, _et=exc_type, _c=called) -> dict:
@@ -714,6 +1348,23 @@ class TestFix4CloudFaultIsolationAndHttpBrokenPipe(unittest.TestCase):
                         mock_exc_log.assert_not_called()
                         fake.respond.assert_not_called()
                         self.assertTrue(fake.close_connection)
+
+                    # respond() itself MUST also catch ConnectionError (e.g., disconnect during error response write)
+                    handler_cls = server.RequestHandlerClass
+                    fake_resp = handler_cls.__new__(handler_cls)
+                    fake_resp.server = server
+                    fake_resp.command = "GET"
+                    fake_resp.path = "/api/healthz"
+                    fake_resp.request_version = "HTTP/1.1"
+                    fake_resp.close_connection = False
+                    fake_resp._headers_sent = False
+                    fake_resp.wfile = mock.MagicMock()
+                    fake_resp.wfile.write.side_effect = ConnectionAbortedError(10053, "aborted")
+                    fake_resp.send_response = mock.MagicMock()
+                    fake_resp.send_header = mock.MagicMock()
+                    fake_resp.end_headers = mock.MagicMock()
+                    fake_resp.respond(500, {"error": "boom"})
+                    self.assertTrue(fake_resp.close_connection)
                 finally:
                     server.server_close()
             finally:
@@ -861,6 +1512,114 @@ class TestFix5MemoryBoundsAndReclaim(unittest.TestCase):
                 # Fallback sequential execution after close does not crash
                 self.assertEqual(svc._map_nodes(lambda n: n["id"] + 1, [{"id": 10}, {"id": 20}]), [11, 21])
                 hub_store.close()
+
+    def test_hub_service_prunes_removed_nodes_and_handles_cancelled_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            hub_store = HubStore(Path(tmp_dir) / "hub.db")
+            svc = HubService(hub_store)
+            try:
+                with svc._cache_lock:
+                    svc._initialized_nodes.add("removed-node")
+                    svc._zero_util_since[("removed-node", 0)] = ("vram", time.monotonic())
+                svc.cluster_overview(force_refresh=True)
+                self.assertNotIn("removed-node", svc._initialized_nodes)
+                self.assertNotIn(("removed-node", 0), svc._zero_util_since)
+
+                # CancelledError from future.result() falls back cleanly to sequential execution
+                fake_fut = mock.MagicMock()
+                fake_fut.result.side_effect = CancelledError()
+                with mock.patch.object(svc._node_pool_executor, "submit", return_value=fake_fut):
+                    out = svc._map_nodes(lambda n: n["id"] * 3, [{"id": 2}, {"id": 4}])
+                self.assertEqual(out, [6, 12])
+            finally:
+                svc.close()
+                hub_store.close()
+
+    def test_kernel_stop_shuts_down_preemption_and_cloud_executors_and_housekeeping_runs(self) -> None:
+        kernel = create_hub_kernel(
+            mock_mode=False,
+            monitoring_mode="on-demand",
+            sqlite_path=":memory:",
+            drain_guard_interval_s=0.0,
+        )
+        try:
+            cloud_mod = kernel.plugin_host.modules["cloud"]["plugin"]
+            preempt_plug = kernel.plugin_host.preemption_hooks["cuda-checkpoint"]["plugin"]
+            cloud_ex = cloud_mod._get_fetch_executor()
+            preempt_ex = preempt_plug._get_remote_executor()
+            self.assertIsNotNone(cloud_ex)
+            self.assertIsNotNone(preempt_ex)
+            # Housekeeping background thread is active even when drain_guard_interval_s == 0
+            self.assertIsNotNone(kernel._bg_thread)
+            self.assertTrue(kernel._bg_thread.is_alive())
+            self.assertEqual(kernel._bg_thread.name, "rexp-housekeeping")
+        finally:
+            kernel.stop()
+
+        self.assertIsNone(cloud_mod._fetch_executor)
+        self.assertTrue(cloud_mod._stopped)
+        self.assertIsNone(preempt_plug._remote_executor)
+        self.assertTrue(preempt_plug._stopped)
+        self.assertTrue(getattr(cloud_ex, "_shutdown", False))
+        self.assertTrue(getattr(preempt_ex, "_shutdown", False))
+
+    def test_preemption_get_cluster_status_handles_concurrent_stop(self) -> None:
+        plugin = CudaCheckpointPreemptionPlugin()
+        store = TelemetryStore(sqlite_path=":memory:")
+        try:
+            store.upsert_node({"id": "n1", "provider": "static", "preemption": {"enabled": True}})
+            store.upsert_node({"id": "n2", "provider": "static", "preemption": {"enabled": True}})
+            ctx = SimpleNamespace(store=store, registry=None)
+            ex = plugin._get_remote_executor()
+            self.assertIsNotNone(ex)
+
+            # Case 1: stop() races during f.result() -> CancelledError handled cleanly
+            fake_fut = mock.MagicMock()
+
+            def _cancel_on_result():
+                plugin.stop()
+                raise CancelledError()
+
+            fake_fut.result.side_effect = _cancel_on_result
+            with mock.patch.object(ex, "submit", return_value=fake_fut):
+                res = plugin.get_cluster_status(ctx, force_refresh=True)
+            self.assertTrue(res["enabled"])
+            self.assertEqual(res["nodes"], [])
+
+            # Case 2: stop() races during pool.submit() -> RuntimeError handled cleanly
+            plugin2 = CudaCheckpointPreemptionPlugin()
+            try:
+                ex2 = plugin2._get_remote_executor()
+                self.assertIsNotNone(ex2)
+
+                def _shutdown_on_submit(*_args, **_kwargs):
+                    plugin2.stop()
+                    raise RuntimeError("cannot schedule new futures after shutdown")
+
+                with mock.patch.object(ex2, "submit", side_effect=_shutdown_on_submit):
+                    res2 = plugin2.get_cluster_status(ctx, force_refresh=True)
+                self.assertTrue(res2["enabled"])
+                self.assertEqual(res2["nodes"], [])
+            finally:
+                plugin2.stop()
+        finally:
+            plugin.stop()
+            store.close()
+
+    def test_task_prolog_skips_ld_preload_in_pyxis_enroot_containers(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "tools" / "slurm-preempt" / "task_prolog.sh"
+        text = script_path.read_text(encoding="utf-8")
+        for var_name in (
+            "PYXIS_CONTAINER_IMAGE",
+            "SLURM_SPANK__SLURM_SPANK_OPTION_pyxis_container_image",
+            "ENROOT_ROOTFS",
+        ):
+            self.assertIn(var_name, text)
+        self.assertIn("export LD_PRELOAD=", text)
+        # Ensure export LD_PRELOAD is guarded by container variable checks
+        guard_idx = text.index("PYXIS_CONTAINER_IMAGE")
+        preload_idx = text.index("export LD_PRELOAD=")
+        self.assertLess(guard_idx, preload_idx)
 
     def test_reclaim_process_memory_and_kernel_interval(self) -> None:
         res = reclaim_process_memory()

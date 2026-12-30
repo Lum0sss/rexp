@@ -227,14 +227,20 @@ function LogsBody({
               {containerFlags(container).length > 0 && (
                 <span className="flex min-w-0 flex-wrap gap-1">
                   {containerFlags(container).map((f) => (
-                    <span key={f} className="max-w-full break-all rounded bg-surface-2 px-1.5 py-px text-[11px] text-ink-2 ring-1 ring-inset ring-line">
+                    <span
+                      key={f}
+                      data-testid="job-log-container-flag"
+                      className="max-w-full break-all rounded bg-surface-2 px-1.5 py-px text-[11px] text-ink-2 ring-1 ring-inset ring-line"
+                    >
                       {f}
                     </span>
                   ))}
                 </span>
               )}
               {container.mounts.length > 0 && (
-                <span className="block min-w-0 break-all font-mono text-[11px] text-ink-3">挂载 {container.mounts.join(", ")}</span>
+                <span data-testid="job-log-container-mounts" className="block min-w-0 break-all font-mono text-[11px] text-ink-3">
+                  挂载 {container.mounts.join(", ")}
+                </span>
               )}
             </div>
           </Detail>

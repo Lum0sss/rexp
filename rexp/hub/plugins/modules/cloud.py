@@ -1,7 +1,7 @@
 """Module 5: Unified Cloud Compute API (AutoDL, SCNet + HPC/efile, MornAI, Cloud-to-Slurm + Mock fallback)."""
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait as futures_wait
 import copy
 import json
 import logging
@@ -25,10 +25,7 @@ _LOG = logging.getLogger("rexp.hub.modules.cloud")
 CLOUD_PROVIDER_IDS = ("autodl", "scnet", "mornai")
 _DETACH_TRIGGER_POWER_ACTIONS = frozenset({"off", "non_gpu", "release"})
 _DEFAULT_PROVIDER_BUDGET_S = 8.0
-_CLOUD_FETCH_EXECUTOR = ThreadPoolExecutor(
-    max_workers=max(6, len(CLOUD_PROVIDER_IDS) * 2),
-    thread_name_prefix="rexp-cloud",
-)
+_DEFAULT_CACHE_MAX_STALE_S = 300.0
 
 
 def _slurm_cloud_config_fingerprint(sc_cfg: Mapping[str, Any], db_path: str) -> str:
@@ -143,6 +140,7 @@ class CloudModulePlugin:
         *,
         slurm_manager: CloudSlurmManager | None = None,
         provider_budget_s: float | None = None,
+        max_stale_s: float = _DEFAULT_CACHE_MAX_STALE_S,
     ) -> None:
         self._explicit_slurm_manager = slurm_manager
         self._slurm_manager: CloudSlurmManager | None = slurm_manager
@@ -152,9 +150,23 @@ class CloudModulePlugin:
         self._ctx: Any = None
         self._manifest_unsub: Any = None
         self._default_provider_budget_s = provider_budget_s
+        self._max_stale_s = max(0.0, float(max_stale_s))
         self._fetch_lock = threading.RLock()
+        self._fetch_executor: ThreadPoolExecutor | None = None
+        self._stopped = False
         self._inflight_futs: dict[str, Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]]] = {}
         self._provider_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_fetch_executor(self) -> ThreadPoolExecutor | None:
+        with self._fetch_lock:
+            if self._stopped:
+                return None
+            if self._fetch_executor is None:
+                self._fetch_executor = ThreadPoolExecutor(
+                    max_workers=max(6, len(CLOUD_PROVIDER_IDS) * 2),
+                    thread_name_prefix="rexp-cloud",
+                )
+            return self._fetch_executor
 
     def _is_module_enabled(self, ctx: Any) -> bool:
         host = getattr(ctx, "host", None)
@@ -193,6 +205,8 @@ class CloudModulePlugin:
 
     def start(self, ctx: Any) -> None:
         """Start/re-enable hook invoked outside PluginHost locks when the cloud module becomes enabled."""
+        with self._fetch_lock:
+            self._stopped = False
         self._ctx = ctx
         self._subscribe_manifest_reload(ctx)
         if self._is_module_enabled(ctx):
@@ -200,6 +214,17 @@ class CloudModulePlugin:
 
     def stop(self) -> None:
         self._unsubscribe_manifest_reload()
+        with self._fetch_lock:
+            self._stopped = True
+            ex = self._fetch_executor
+            self._fetch_executor = None
+            self._inflight_futs.clear()
+            self._provider_cache.clear()
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
         with self._slurm_lock:
             mgr = self._slurm_manager
             if self._explicit_slurm_manager is None:
@@ -232,16 +257,19 @@ class CloudModulePlugin:
         *,
         provider_ids: Sequence[str] | None = None,
         provider_budget_s: float | None = None,
+        allow_stale: bool = True,
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], bool]:
         target_pids = tuple(pid for pid in (provider_ids or CLOUD_PROVIDER_IDS) if pid in CLOUD_PROVIDER_IDS)
         budget_s = self._resolve_provider_budget_s(ctx, override=provider_budget_s)
+        max_stale_s = self._max_stale_s
         all_instances: list[dict[str, Any]] = []
         provider_states: dict[str, dict[str, Any]] = {}
         any_configured = False
 
         def _fetch_one(pid: str, prov: Any) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
-            was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
+            was_cfg = False
             try:
+                was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
                 res = prov.list_instances()
                 is_cfg = bool(res.get("configured"))
                 state: dict[str, Any] = {
@@ -271,7 +299,25 @@ class CloudModulePlugin:
                 if existing is not None and not existing.done():
                     fut = existing
                 else:
-                    fut = _CLOUD_FETCH_EXECUTOR.submit(_fetch_one, pid, prov)
+                    executor = self._get_fetch_executor()
+                    if executor is None:
+                        provider_states[pid] = {
+                            "configured": False,
+                            "enabled": True,
+                            "stale": True,
+                            "error": "Cloud fetch executor stopped",
+                        }
+                        continue
+                    try:
+                        fut = executor.submit(_fetch_one, pid, prov)
+                    except RuntimeError:
+                        provider_states[pid] = {
+                            "configured": False,
+                            "enabled": True,
+                            "stale": True,
+                            "error": "Cloud fetch executor stopped",
+                        }
+                        continue
                     self._inflight_futs[pid] = fut
                     created_fut = fut
             if created_fut is not None:
@@ -282,14 +328,15 @@ class CloudModulePlugin:
                 ) -> None:
                     try:
                         res_pid, res_state, res_insts, res_cfg = done_fut.result()
-                        if not res_state.get("error"):
+                        if not res_state.get("error") and not res_state.get("regionErrors"):
                             with self._fetch_lock:
-                                self._provider_cache[res_pid] = {
-                                    "ts": time.monotonic(),
-                                    "instances": copy.deepcopy(res_insts),
-                                    "state": dict(res_state),
-                                    "configured": bool(res_cfg),
-                                }
+                                if not self._stopped:
+                                    self._provider_cache[res_pid] = {
+                                        "ts": time.monotonic(),
+                                        "instances": copy.deepcopy(res_insts),
+                                        "state": dict(res_state),
+                                        "configured": bool(res_cfg),
+                                    }
                     except Exception:
                         pass
                     finally:
@@ -310,33 +357,57 @@ class CloudModulePlugin:
                 continue
             fut, prov = active_futs[pid]
             if fut in done_set:
-                _, state, insts, is_cfg = fut.result()
-                if not state.get("error"):
+                try:
+                    _, state, insts, is_cfg = fut.result()
+                except (RuntimeError, CancelledError):
+                    provider_states[pid] = {
+                        "configured": False,
+                        "enabled": True,
+                        "stale": True,
+                        "error": "Cloud fetch cancelled during shutdown",
+                    }
+                    continue
+                if not state.get("error") and not state.get("regionErrors"):
                     with self._fetch_lock:
-                        self._provider_cache[pid] = {
-                            "ts": time.monotonic(),
-                            "instances": copy.deepcopy(insts),
-                            "state": dict(state),
-                            "configured": bool(is_cfg),
-                        }
+                        if not self._stopped:
+                            self._provider_cache[pid] = {
+                                "ts": time.monotonic(),
+                                "instances": copy.deepcopy(insts),
+                                "state": dict(state),
+                                "configured": bool(is_cfg),
+                            }
                 provider_states[pid] = dict(state)
                 if is_cfg:
                     any_configured = True
                 all_instances.extend(insts)
             else:
-                with self._fetch_lock:
-                    cached = self._provider_cache.get(pid)
-                    cached_copy = copy.deepcopy(cached) if cached is not None else None
+                cached_copy = None
+                cached_age_s: float | None = None
+                if allow_stale:
+                    now_m = time.monotonic()
+                    with self._fetch_lock:
+                        cached = self._provider_cache.get(pid)
+                        if cached is not None:
+                            age_s = max(0.0, now_m - float(cached.get("ts") or 0.0))
+                            if age_s <= max_stale_s:
+                                cached_copy = copy.deepcopy(cached)
+                                cached_age_s = round(age_s, 1)
+                            else:
+                                self._provider_cache.pop(pid, None)
                 if cached_copy is not None:
                     stale_state = dict(cached_copy["state"])
                     stale_state["stale"] = True
+                    stale_state["cachedAgeSeconds"] = cached_age_s
                     stale_state["error"] = f"Upstream timeout after {budget_s:g}s (showing cached snapshot)"
                     provider_states[pid] = stale_state
                     if cached_copy.get("configured"):
                         any_configured = True
                     all_instances.extend(list(cached_copy.get("instances") or []))
                 else:
-                    was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
+                    try:
+                        was_cfg = bool(prov.is_configured()) if hasattr(prov, "is_configured") else False
+                    except Exception:
+                        was_cfg = False
                     provider_states[pid] = {
                         "configured": was_cfg,
                         "enabled": True,
@@ -413,7 +484,7 @@ class CloudModulePlugin:
                 return None
 
             def _fetcher() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-                insts, states, _any_cfg = self._fetch_all_cloud_instances(ctx)
+                insts, states, _any_cfg = self._fetch_all_cloud_instances(ctx, allow_stale=False)
                 return insts, states
 
             mgr = CloudSlurmManager.from_config(
@@ -431,6 +502,8 @@ class CloudModulePlugin:
 
     def reload_manifest(self, ctx: Any = None) -> None:
         """Hot-reload `slurmCloud` manager config after `PluginHost.reload_manifest()`."""
+        with self._fetch_lock:
+            self._provider_cache.clear()
         eff_ctx = ctx if ctx is not None else self._ctx
         if eff_ctx is None:
             return

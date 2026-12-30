@@ -204,7 +204,7 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             container_mount_home=False,
         )
         cmd = build_pyxis_srun_command(c, "python train.py --lr 1e-4")
-        self.assertTrue(cmd.startswith("srun "))
+        self.assertTrue(cmd.startswith("env -u LD_PRELOAD srun "))
         self.assertIn("--container-image=nvcr.io/nvidia/pytorch:25.01-py3", cmd)
         self.assertIn("--container-mounts=/mnt/zone-shared:/data:ro", cmd)
         self.assertIn("--container-workdir=/workspace", cmd)
@@ -228,10 +228,52 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         argv = build_sbatch_argv(spec, default_log_dir="/tmp")
         self.assertIn("--gres=gpu:rtx4090:2", argv)
         wrap_arg = next(a for a in argv if a.startswith("--wrap="))
-        self.assertIn("srun --container-image=nvcr.io/nvidia/pytorch:25.01-py3", wrap_arg)
+        self.assertIn("env -u LD_PRELOAD srun --container-image=nvcr.io/nvidia/pytorch:25.01-py3", wrap_arg)
         self.assertIn("env -u LD_PRELOAD bash -lc", wrap_arg)
         # Ensure srun wrap does not contain --gres
         self.assertNotIn("--gres", wrap_arg)
+
+    def test_security_hardening_munge_boot_trailing_slash_and_default_workdir(self) -> None:
+        # P1-3: MUNGE / Slurm / Boot mounts must be rejected while /var/lib/rexp/enroot/images stays allowed
+        for bad_host in ("/run/munge", "/var/run/munge", "/var/lib/munge", "/var/lib/slurm", "/boot", "/boot/efi"):
+            with self.subTest(bad_host=bad_host):
+                with self.assertRaises(ValueError):
+                    validate_container_mounts([f"{bad_host}:/mnt/x:ro"])
+        self.assertEqual(
+            validate_container_image("/var/lib/rexp/enroot/images/pytorch.sqsh"),
+            "/var/lib/rexp/enroot/images/pytorch.sqsh",
+        )
+
+        # P2-3: Trailing slash on local .sqsh path must be rejected
+        with self.assertRaises(ValueError):
+            validate_container_image("/mnt/zone-shared/images/pytorch.sqsh/")
+        with self.assertRaises(ValueError):
+            validate_container_save("/mnt/zone-shared/images/out.sqsh/")
+
+        # P1-2: default_workdir sets --container-workdir when container_workdir is omitted
+        c_no_wd = ContainerSpec(container_image="nvcr.io/nvidia/pytorch:25.01-py3").validate()
+        cmd_sub = build_pyxis_srun_command(
+            c_no_wd,
+            "python run.py",
+            stage_mount_var="_rexp_work_dir",
+            default_workdir="/tmp/dlm_stage/sub",
+        )
+        self.assertTrue(cmd_sub.startswith("env -u LD_PRELOAD srun "))
+        self.assertIn("--container-workdir=/tmp/dlm_stage/sub", cmd_sub)
+        self.assertNotIn('--container-workdir="${_rexp_work_dir}"', cmd_sub)
+
+        # Explicit container_workdir still overrides default_workdir
+        c_explicit = ContainerSpec(
+            container_image="nvcr.io/nvidia/pytorch:25.01-py3",
+            container_workdir="/workspace",
+        ).validate()
+        cmd_exp = build_pyxis_srun_command(
+            c_explicit,
+            "python run.py",
+            stage_mount_var="_rexp_work_dir",
+            default_workdir="/tmp/dlm_stage/sub",
+        )
+        self.assertIn("--container-workdir=/workspace", cmd_exp)
 
     def test_staged_workdir_deferred_chdir_and_output_safety(self) -> None:
         stage_id = "a" * 64
@@ -486,6 +528,288 @@ class TestContainerHubApiAndCli(unittest.TestCase):
             self.assertEqual(cm_del_ext.exception.status, 400)
         finally:
             kernel.stop()
+
+    def test_container_review_fixes_shell_injection_posix_stage_interactive_picker_delete_and_attribution(self) -> None:
+        import errno as _errno
+        import os as _os
+        import stat as _stat
+        import tempfile as _tempfile
+        from pathlib import Path as _Path
+        from rexp.hub.plugins.modules.jobs import get_or_create_drain_guard
+
+        with _tempfile.TemporaryDirectory() as tmp:
+            hub_dir = _Path(tmp) / "hub-state"
+            hub_dir.mkdir()
+            local_img_dir = _Path(tmp) / "local-images"
+            local_img_dir.mkdir()
+            sqsh_file = local_img_dir / "local-only.sqsh"
+            sqsh_file.write_bytes(b"sqsh-bytes")
+
+            kernel = create_hub_kernel(hub_dir=hub_dir, mock_mode=True, monitoring_mode="always")
+            writer = AuthContext(user_id="u1", name="alice", role="writer")
+            admin = AuthContext(user_id="u0", name="admin", role="admin")
+            viewer = AuthContext(user_id="u2", name="viewer", role="viewer")
+            try:
+                router = kernel.router
+                sched = kernel.plugin_host.get_active_scheduler()
+                self.assertIsNotNone(sched)
+
+                # P0-1 & P0-2: import_cmd uses pure POSIX sh (no pipefail) + printf quoting,
+                # and targetDir with shell injection / whitespace / quotes is rejected (400)
+                for bad_td in (
+                    "/mnt/zone-shared/images/$(id)",
+                    "/mnt/zone-shared/images/a b",
+                    "/mnt/zone-shared/images/'quoted'",
+                    "/mnt/zone-shared/images/a,b",
+                    "/mnt/zone-shared/images/a:b",
+                ):
+                    with self.subTest(bad_td=bad_td):
+                        with self.assertRaises(RouteError) as cm_td:
+                            router.dispatch(
+                                "POST",
+                                "/api/plugins/jobs/containers/import",
+                                body={"image": "ubuntu:22.04", "targetDir": bad_td, "node": "node-flagship"},
+                                user=writer,
+                            )
+                        self.assertEqual(cm_td.exception.status, 400)
+                        self.assertEqual(cm_td.exception.code, "INVALID_TARGET_DIR")
+
+                captured_specs: list[Any] = []
+                orig_submit = sched.submit_job
+
+                def _spy_submit(spec: Any, **kwargs: Any) -> dict[str, Any]:
+                    captured_specs.append(spec)
+                    return orig_submit(spec, **kwargs)
+
+                with mock.patch.object(sched, "submit_job", side_effect=_spy_submit):
+                    _, imp_ok = router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/containers/import",
+                        body={"image": "ubuntu:22.04", "name": "ubuntu-safe", "node": "node-flagship"},
+                        user=writer,
+                    )
+                self.assertTrue(imp_ok["ok"])
+                imp_cmd = captured_specs[-1].command
+                self.assertNotIn("pipefail", imp_cmd)
+                self.assertTrue(imp_cmd.startswith("set -eu; unset LD_PRELOAD; "))
+                self.assertIn("printf '[rexp-container] imported %s\\n' ", imp_cmd)
+                self.assertNotIn('echo "[rexp-container]', imp_cmd)
+
+                # P0-3: stageTargetDir with ',' / ':' / shell metachars / whitespace (with container) or hub_state_dirs rejected (400)
+                for bad_stage_dir in ("/tmp/a,b", "/tmp/a:b", "/tmp/$(id)", "/tmp/has space", str(hub_dir).replace("\\", "/")):
+                    if not bad_stage_dir.startswith("/"):
+                        continue
+                    with self.subTest(bad_stage_dir=bad_stage_dir):
+                        with self.assertRaises(RouteError) as cm_st:
+                            router.dispatch(
+                                "POST",
+                                "/api/plugins/jobs/submit",
+                                body={
+                                    "name": "bad-stage-dir",
+                                    "command": "echo hi",
+                                    "nodelist": ["node-flagship"],
+                                    "stageTargetDir": bad_stage_dir,
+                                    "inlineFiles": [{"path": "run.sh", "content": "echo hi\n"}],
+                                    "containerImage": "ubuntu:22.04",
+                                },
+                                user=writer,
+                            )
+                        self.assertEqual(cm_st.exception.status, 400)
+                        self.assertIn(cm_st.exception.code, ("INVALID_JOB_SPEC", "INVALID_STAGE_TARGET_DIR"))
+
+                # P0-3: hub_state_dirs explicitly blocked for staging even without containerImage
+                with mock.patch(
+                    "rexp.hub.plugins.modules.jobs._collect_hub_log_guards",
+                    return_value=([], ["/opt/rexp-hub-state"], [], []),
+                ):
+                    with self.assertRaises(RouteError) as cm_hs:
+                        router.dispatch(
+                            "POST",
+                            "/api/plugins/jobs/submit",
+                            body={
+                                "name": "hub-state-stage",
+                                "command": "echo hi",
+                                "nodelist": ["node-flagship"],
+                                "stageTargetDir": "/opt/rexp-hub-state/sub",
+                                "inlineFiles": [{"path": "run.sh", "content": "echo hi\n"}],
+                            },
+                            user=writer,
+                        )
+                    self.assertEqual(cm_hs.exception.status, 400)
+                    self.assertEqual(cm_hs.exception.code, "INVALID_STAGE_TARGET_DIR")
+
+                # P1-2: stageTargetDir + subdir workdir + containerImage sets --container-workdir=/tmp/dlm_stage/sub
+                _, sub_wd_res = router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={
+                        "name": "stage-subdir-ct",
+                        "command": "python run.py",
+                        "nodelist": ["node-flagship"],
+                        "workdir": "/tmp/dlm_stage/sub",
+                        "stageTargetDir": "/tmp/dlm_stage",
+                        "inlineFiles": [{"path": "sub/run.py", "content": "print(1)\n"}],
+                        "containerImage": "ubuntu:22.04",
+                    },
+                    user=writer,
+                )
+                self.assertTrue(sub_wd_res["ok"])
+                wrap_sub = next(a for a in sub_wd_res["details"]["argv"] if a.startswith("--wrap="))
+                self.assertIn("env -u LD_PRELOAD srun --container-image=ubuntu:22.04", wrap_sub)
+                self.assertIn("--container-workdir=/tmp/dlm_stage/sub", wrap_sub)
+
+                # P1-8: interactive + containerImage rejected with 400 CONTAINER_INTERACTIVE_UNSUPPORTED
+                for endpoint, payload in (
+                    (
+                        "/api/plugins/jobs/submit",
+                        {
+                            "name": "int-ct",
+                            "job_kind": "interactive",
+                            "nodelist": ["node-flagship"],
+                            "containerImage": "ubuntu:22.04",
+                        },
+                    ),
+                    (
+                        "/api/plugins/jobs/interactive",
+                        {
+                            "name": "int-ct-2",
+                            "nodelist": ["node-flagship"],
+                            "containerImage": "ubuntu:22.04",
+                        },
+                    ),
+                ):
+                    with self.subTest(endpoint=endpoint):
+                        with self.assertRaises(RouteError) as cm_int:
+                            router.dispatch("POST", endpoint, body=payload, user=writer)
+                        self.assertEqual(cm_int.exception.status, 400)
+                        self.assertEqual(cm_int.exception.code, "CONTAINER_INTERACTIVE_UNSUPPORTED")
+
+                # P1-4: import_container_image auto-node picker skips DRAIN/DOWN nodes and infers non-default partition
+                fake_nodes = [
+                    {"name": "node-drained", "state": ["IDLE", "DRAIN"], "partitions": ["gpu*"]},
+                    {"name": "node-down", "state": ["DOWN"], "partitions": ["gpu*"]},
+                    {"name": "node-zoneb", "state": ["IDLE"], "partitions": ["zone-b"]},
+                ]
+                captured_specs.clear()
+                with (
+                    mock.patch.object(sched, "list_nodes", return_value=fake_nodes),
+                    mock.patch.object(sched, "submit_job", side_effect=_spy_submit),
+                    mock.patch(
+                        "rexp.hub.plugins.modules.jobs.resolve_node_env_profile",
+                        return_value={"containerRuntime": {"supported": True, "engine": "enroot+pyxis"}},
+                    ),
+                ):
+                    _, imp_auto = router.dispatch(
+                        "POST",
+                        "/api/plugins/jobs/containers/import",
+                        body={"image": "ubuntu:22.04"},
+                        user=writer,
+                    )
+                self.assertEqual(imp_auto["node"], "node-zoneb")
+                self.assertEqual(captured_specs[-1].partition, "zone-b")
+
+                # P1-5: DELETE /containers/images uses dir_fd unlink, rejects symlinks -> 400 SYMLINK_REFUSED,
+                # and maps PermissionError -> 403 FORBIDDEN
+                opened_calls: list[tuple[Any, ...]] = []
+                unlinked_calls: list[tuple[Any, ...]] = []
+
+                def _fake_open(path: Any, flags: int, dir_fd: int | None = None) -> int:
+                    opened_calls.append((path, flags, dir_fd))
+                    return 100 + len(opened_calls)
+
+                def _fake_lstat(path: Any, *, dir_fd: int | None = None) -> Any:
+                    if path == "link.sqsh":
+                        return _os.stat_result((_stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                    if path == "denied.sqsh":
+                        raise PermissionError(_errno.EACCES, "Permission denied")
+                    return _os.stat_result((_stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 128, 0, 0, 0))
+
+                def _fake_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+                    unlinked_calls.append((path, dir_fd))
+
+                # Cleanly mock dir_fd support using module-level os wrappers
+                m_open = mock.MagicMock(side_effect=_fake_open)
+                m_lstat = mock.MagicMock(side_effect=_fake_lstat)
+                m_unlink = mock.MagicMock(side_effect=_fake_unlink)
+                with (
+                    mock.patch.object(_os, "open", m_open),
+                    mock.patch.object(_os, "lstat", m_lstat),
+                    mock.patch.object(_os, "unlink", m_unlink),
+                    mock.patch.object(_os, "close", mock.MagicMock()),
+                    mock.patch.object(_os, "O_DIRECTORY", 0x10000, create=True),
+                    mock.patch.object(_os, "O_NOFOLLOW", 0x20000, create=True),
+                    mock.patch.object(_os, "supports_dir_fd", {m_open, m_lstat, m_unlink}),
+                ):
+                    opened_calls.clear()
+                    unlinked_calls.clear()
+                    _, del_ok = router.dispatch(
+                        "DELETE",
+                        "/api/plugins/jobs/containers/images",
+                        query={"path": "/mnt/zone-shared/images/sub/ok.sqsh"},
+                        user=admin,
+                    )
+                    self.assertTrue(del_ok["deleted"])
+                    self.assertEqual(len(opened_calls), 2)
+                    self.assertEqual(opened_calls[0][0], "/mnt/zone-shared/images")
+                    self.assertEqual(opened_calls[1][0], "sub")
+                    self.assertEqual(opened_calls[1][2], 101)
+                    self.assertEqual(unlinked_calls, [("ok.sqsh", 102)])
+
+                    with self.assertRaises(RouteError) as cm_sym:
+                        router.dispatch(
+                            "DELETE",
+                            "/api/plugins/jobs/containers/images",
+                            query={"path": "/mnt/zone-shared/images/link.sqsh"},
+                            user=admin,
+                        )
+                    self.assertEqual(cm_sym.exception.status, 400)
+                    self.assertEqual(cm_sym.exception.code, "SYMLINK_REFUSED")
+
+                    with self.assertRaises(RouteError) as cm_perm:
+                        router.dispatch(
+                            "DELETE",
+                            "/api/plugins/jobs/containers/images",
+                            query={"path": "/mnt/zone-shared/images/denied.sqsh"},
+                            user=admin,
+                        )
+                    self.assertEqual(cm_perm.exception.status, 403)
+                    self.assertEqual(cm_perm.exception.code, "FORBIDDEN")
+
+                # P2-2: GET /containers attributes local-only dir images ONLY to local node, NOT all supported nodes
+                fake_local_dir = "/var/lib/rexp/enroot/images"
+                fake_ent = mock.MagicMock()
+                fake_ent.name = "hub-local.sqsh"
+                fake_ent.stat.return_value = _os.stat_result((_stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 2048, 0, 1700000000, 0))
+                scandir_cm = mock.MagicMock()
+                scandir_cm.__enter__.return_value = iter([fake_ent])
+                scandir_cm.__exit__.return_value = False
+
+                with (
+                    mock.patch(
+                        "rexp.hub.plugins.modules.jobs._configured_container_image_dirs",
+                        return_value=[fake_local_dir],
+                    ),
+                    mock.patch(
+                        "rexp.hub.plugins.modules.jobs._is_local_node_name",
+                        side_effect=lambda name, _sn: name == "node-flagship",
+                    ),
+                    mock.patch.object(_Path, "is_dir", return_value=True),
+                    mock.patch.object(_Path, "is_symlink", return_value=False),
+                    mock.patch("rexp.hub.plugins.modules.jobs.os.scandir", return_value=scandir_cm),
+                ):
+                    _, ct_attr = router.dispatch("GET", "/api/plugins/jobs/containers", user=viewer)
+                local_img = next(i for i in ct_attr["localImages"] if i["name"] == "hub-local.sqsh")
+                self.assertEqual(local_img["nodes"], ["node-flagship"])
+                self.assertGreater(len(ct_attr["supportedNodes"]), 1)
+
+                # P1-7: externalConfirmTicks wired cleanly into drain guard cache
+                g1 = get_or_create_drain_guard(kernel.store, sched, external_confirm_ticks=2)
+                self.assertEqual(g1.external_confirm_ticks, 2)
+                g2 = get_or_create_drain_guard(kernel.store, sched, external_confirm_ticks=3)
+                self.assertIs(g1, g2)
+                self.assertEqual(g2.external_confirm_ticks, 3)
+            finally:
+                kernel.stop()
 
     def test_cli_slurm_container_commands(self) -> None:
         runner = CliRunner()

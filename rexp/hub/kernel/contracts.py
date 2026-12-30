@@ -653,7 +653,7 @@ def is_safe_remote_log_path(
 _REMOTE_LOG_OWNER_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,63}$")
 _REMOTE_LOG_FORBIDDEN_OWNERS = frozenset({"root", "slurm", "munge", "daemon", "bin", "sys", "nobody", "sshd"})
 _NETWORK_LOG_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"})
-_STRICT_UID_LOG_ROOT_EXACT = frozenset({"/tmp", "/var/tmp", "/scratch"})
+_STRICT_UID_LOG_ROOT_EXACT = frozenset({"/tmp", "/var/tmp", "/scratch", "/root/autodl-tmp/rexp-users"})
 _STRICT_UID_LOG_ROOT_PREFIXES = ("/tmp/", "/var/tmp/", "/scratch/", "/root/autodl-tmp/rexp-users/")
 
 
@@ -692,8 +692,25 @@ def _is_network_fs_squashed_owner_allowed(
     root_norm: str,
     real_root: str | None = None,
     mountinfo_path: str = "/proc/self/mountinfo",
+    traversed_dir_stats: Sequence[os.stat_result] | None = None,
+    reader_euid: int | None = None,
+    expected_uid: int | None = None,
+    dropped_to_expected: bool = False,
 ) -> bool:
-    """Allow non-matching non-root st_uid ONLY on verified network FS (e.g. NFSv4 all_squash) in safe dirs."""
+    """Allow non-matching non-root st_uid ONLY on verified network FS (e.g. NFSv4 all_squash) in safe dirs.
+
+    Security invariants against cross-user / service-account read oracles:
+    - Never allows root-owned files (`st_uid == 0`), strict temp/cloud-user roots,
+      world-writable (`0o002`) or sticky (`S_ISVTX`) parent directories, or non-network filesystems.
+    - Either the reader genuinely dropped privileges to `expected_uid` (`dropped_to_expected=True`
+      and `euid == expected_uid`, so kernel DAC enforces `expected_uid`), OR (non-dropped non-root
+      service account reading world-readable NFS `all_squash` logs) ALL of:
+      1. `euid != 0` (root NEVER uses the non-dropped bypass),
+      2. `st.st_uid != euid` (reader NEVER bypasses ownership to disclose its own service-account files),
+      3. leaf file is world-readable `(st_mode & 0o004) != 0`, and
+      4. EVERY traversed directory from `real_root` through `cur_fd` (and `dir_st`) is world-traversable
+         `(d_mode & 0o001) != 0`, non-world-writable `(d_mode & 0o002) == 0`, and non-sticky.
+    """
     if int(file_st.st_uid) == 0:
         return False
     if _is_strict_uid_log_root(root_norm):
@@ -703,7 +720,41 @@ def _is_network_fs_squashed_owner_allowed(
     if (dir_st.st_mode & 0o002) != 0 or (dir_st.st_mode & stat.S_ISVTX) != 0:
         return False
     fs_type = _resolve_mount_fs_type(file_st.st_dev, mountinfo_path=mountinfo_path)
-    return fs_type in _NETWORK_LOG_FS_TYPES
+    if fs_type not in _NETWORK_LOG_FS_TYPES:
+        return False
+
+    eff_euid = reader_euid
+    if eff_euid is None and hasattr(os, "geteuid"):
+        eff_euid = int(os.geteuid())
+    if eff_euid is None:
+        return False
+
+    if (
+        dropped_to_expected
+        and expected_uid is not None
+        and int(eff_euid) != 0
+        and int(eff_euid) == int(expected_uid)
+    ):
+        return True
+
+    if int(eff_euid) == 0:
+        return False
+    if int(file_st.st_uid) == int(eff_euid):
+        return False
+    if (file_st.st_mode & 0o004) == 0:
+        return False
+
+    dirs_to_check = list(traversed_dir_stats) if traversed_dir_stats else [dir_st]
+    if dir_st not in dirs_to_check:
+        dirs_to_check.append(dir_st)
+    for d_st in dirs_to_check:
+        if (
+            (d_st.st_mode & 0o001) == 0
+            or (d_st.st_mode & 0o002) != 0
+            or (d_st.st_mode & stat.S_ISVTX) != 0
+        ):
+            return False
+    return True
 
 
 _SAFE_REMOTE_LOG_TAIL_PY = """
@@ -722,7 +773,7 @@ require_drop = sys.argv[6] == "1"
 roots = sys.argv[7:]
 
 NETWORK_FS_TYPES = frozenset({"nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"})
-STRICT_UID_ROOT_EXACT = ("/tmp", "/var/tmp", "/scratch")
+STRICT_UID_ROOT_EXACT = ("/tmp", "/var/tmp", "/scratch", "/root/autodl-tmp/rexp-users")
 STRICT_UID_ROOT_PREFIXES = ("/tmp/", "/var/tmp/", "/scratch/", "/root/autodl-tmp/rexp-users/")
 
 def die(msg, code):
@@ -748,9 +799,10 @@ def get_mount_fs_type(st_dev):
     return ""
 
 def is_strict_uid_root(rp):
-    if rp in STRICT_UID_ROOT_EXACT:
+    rp_n = "/" + "/".join(p for p in str(rp or "").replace("\\\\", "/").split("/") if p)
+    if rp_n in STRICT_UID_ROOT_EXACT:
         return True
-    return any(rp.startswith(p) for p in STRICT_UID_ROOT_PREFIXES)
+    return any(rp_n.startswith(p) for p in STRICT_UID_ROOT_PREFIXES)
 
 expected_uid = None
 expected_gid = None
@@ -784,7 +836,9 @@ if expected_uid is None and pwd is not None:
 if expected_uid is None and (require_drop or raw_uid or raw_users):
     die("REXP_LOG_FORBIDDEN_OWNER", 44)
 
-if hasattr(os, "geteuid") and os.geteuid() == 0:
+dropped_to_expected = False
+cur_euid = os.geteuid() if hasattr(os, "geteuid") else None
+if cur_euid == 0:
     if expected_uid is None:
         if require_drop or raw_uid or raw_users:
             die("REXP_LOG_FORBIDDEN_OWNER", 44)
@@ -794,8 +848,11 @@ if hasattr(os, "geteuid") and os.geteuid() == 0:
                 os.setgroups([])
             os.setgid(expected_gid if expected_gid is not None else expected_uid)
             os.setuid(expected_uid)
+            dropped_to_expected = (os.geteuid() == expected_uid)
         except OSError:
             die("REXP_LOG_DROP_PRIV_FAILED", 44)
+elif cur_euid is not None and expected_uid is not None and int(cur_euid) == int(expected_uid):
+    dropped_to_expected = True
 
 if not target.startswith("/") or "\\x00" in target:
     die("REXP_LOG_OUTSIDE_ROOTS", 44)
@@ -828,7 +885,7 @@ if matched is None:
 root_norm, rel_parts = matched
 if any(p == ".ssh" for p in rel_parts):
     die("REXP_LOG_FORBIDDEN_TARGET", 44)
-if root_norm.startswith("/root/autodl-tmp/rexp-users/"):
+if root_norm == "/root/autodl-tmp/rexp-users" or root_norm.startswith("/root/autodl-tmp/rexp-users/"):
     try:
         if os.path.islink(root_norm):
             die("REXP_LOG_FORBIDDEN_SYMLINK REXP_LOG_OUTSIDE_ROOTS", 44)
@@ -847,6 +904,7 @@ if not (hasattr(os, "O_NOFOLLOW") and os.open in getattr(os, "supports_dir_fd", 
 dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 cur_fd = -1
 file_fd = -1
+traversed_dir_stats = []
 try:
     try:
         cur_fd = os.open(real_root, dir_flags)
@@ -856,6 +914,7 @@ try:
         die("REXP_LOG_UNREADABLE", 43)
     except OSError:
         die("REXP_LOG_RESOLVE_FAILED", 44)
+    traversed_dir_stats.append(os.fstat(cur_fd))
 
     for comp in rel_parts[:-1]:
         try:
@@ -870,6 +929,7 @@ try:
             die("REXP_LOG_RESOLVE_FAILED", 44)
         os.close(cur_fd)
         cur_fd = nxt
+        traversed_dir_stats.append(os.fstat(cur_fd))
 
     leaf = rel_parts[-1]
     leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
@@ -888,8 +948,9 @@ try:
     if not stat.S_ISREG(st.st_mode):
         die("REXP_LOG_FORBIDDEN_TARGET", 44)
     if expected_uid is not None and int(st.st_uid) != int(expected_uid):
-        dir_st = os.fstat(cur_fd)
-        allow_net_squash = (
+        dir_st = traversed_dir_stats[-1] if traversed_dir_stats else os.fstat(cur_fd)
+        euid_now = os.geteuid() if hasattr(os, "geteuid") else None
+        base_net_ok = (
             int(st.st_uid) != 0
             and (not is_strict_uid_root(root_norm))
             and (not is_strict_uid_root(real_root))
@@ -897,6 +958,23 @@ try:
             and (dir_st.st_mode & stat.S_ISVTX) == 0
             and get_mount_fs_type(st.st_dev) in NETWORK_FS_TYPES
         )
+        if not base_net_ok or euid_now is None:
+            allow_net_squash = False
+        elif dropped_to_expected and int(euid_now) != 0 and int(euid_now) == int(expected_uid):
+            allow_net_squash = True
+        else:
+            allow_net_squash = (
+                int(euid_now) != 0
+                and int(st.st_uid) != int(euid_now)
+                and (st.st_mode & 0o004) != 0
+                and bool(traversed_dir_stats)
+                and all(
+                    (ds.st_mode & 0o001) != 0
+                    and (ds.st_mode & 0o002) == 0
+                    and (ds.st_mode & stat.S_ISVTX) == 0
+                    for ds in traversed_dir_stats
+                )
+            )
         if not allow_net_squash:
             die("REXP_LOG_FORBIDDEN_OWNER", 44)
 
@@ -1037,10 +1115,11 @@ def read_local_log_tail(
 ) -> tuple[str, int, bool]:
     """Read tail lines of a local regular non-symlink log file using O_NOFOLLOW + fstat(fd) + bounded seek.
 
+    When `allowed_root` is provided on POSIX, walks component-by-component from `realpath(allowed_root)`
+    via `dir_fd + O_NOFOLLOW` and records every traversed directory's `os.fstat(dir_fd)` so NFS
+    `all_squash` verification enforces world-traversability and non-writability along the entire path.
     When `expected_uids` is provided on POSIX, verifies `os.fstat(fd).st_uid` belongs to `expected_uids`
-    on the exact open file descriptor (fail-closed if empty or mismatched), allowing non-root squashed
-    ownership ONLY on verified network filesystems (e.g. NFSv4 `all_squash`) inside non-world-writable,
-    non-sticky directories outside strict temp/cloud-user roots.
+    on the exact open file descriptor (fail-closed if empty or mismatched).
     """
     p = Path(path_str)
     if p.is_symlink():
@@ -1048,17 +1127,78 @@ def read_local_log_tail(
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    dir_fd = -1
-    fd = -1
-    use_dir_fd = (
-        expected_uids is not None
-        and hasattr(os, "geteuid")
+    supports_posix_dir_fd = (
+        hasattr(os, "O_NOFOLLOW")
         and hasattr(os, "O_DIRECTORY")
         and os.open in getattr(os, "supports_dir_fd", set())
     )
+    dir_fd = -1
+    fd = -1
+    real_root: str | None = None
+    traversed_dir_stats: list[os.stat_result] = []
     try:
-        if use_dir_fd:
+        if allowed_root is not None:
+            raw_root_s = str(allowed_root or "").strip()
+            raw_path_s = str(path_str or "").strip()
+            if not raw_root_s or not raw_path_s or "\x00" in raw_root_s or "\x00" in raw_path_s:
+                raise PermissionError(f"Log path outside allowed root: {path_str}")
+            root_parts = [c for c in raw_root_s.replace("\\", "/").split("/") if c]
+            target_parts = [c for c in raw_path_s.replace("\\", "/").split("/") if c]
+            if any(c in (".", "..") for c in root_parts) or any(c in (".", "..") for c in target_parts):
+                raise PermissionError(f"Refused relative traversal in log path: {path_str}")
+            if supports_posix_dir_fd:
+                root_norm = posixpath.normpath(raw_root_s.replace("\\", "/"))
+                target_norm = posixpath.normpath(raw_path_s.replace("\\", "/"))
+                if not root_norm.startswith("/") or root_norm == "/" or not target_norm.startswith(root_norm + "/"):
+                    raise PermissionError(f"Log path outside allowed root ({allowed_root}): {path_str}")
+                rel_parts = [c for c in target_norm[len(root_norm) :].split("/") if c]
+                if not rel_parts or any(c in (".", "..") for c in rel_parts):
+                    raise PermissionError(f"Log path outside allowed root ({allowed_root}): {path_str}")
+                real_root = os.path.realpath(root_norm)
+                dir_flags = os.O_RDONLY | os.O_DIRECTORY
+                dir_fd = os.open(real_root, dir_flags)
+                traversed_dir_stats.append(os.fstat(dir_fd))
+                for comp in rel_parts[:-1]:
+                    try:
+                        nxt_fd = os.open(comp, dir_flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise PermissionError(
+                                f"Refused to follow symlink component in log path: {path_str}"
+                            ) from exc
+                        raise
+                    os.close(dir_fd)
+                    dir_fd = nxt_fd
+                    traversed_dir_stats.append(os.fstat(dir_fd))
+                try:
+                    fd = os.open(rel_parts[-1], flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+                    raise
+            else:
+                root_res = Path(raw_root_s).resolve()
+                target_res = Path(raw_path_s).resolve()
+                try:
+                    target_res.relative_to(root_res)
+                except ValueError as exc:
+                    raise PermissionError(f"Log path outside allowed root ({allowed_root}): {path_str}") from exc
+                if target_res == root_res:
+                    raise PermissionError(f"Log path equals allowed root ({allowed_root}): {path_str}")
+                cur_chk = Path(raw_root_s)
+                for comp in target_res.relative_to(root_res).parts:
+                    cur_chk = cur_chk / comp
+                    if cur_chk.is_symlink():
+                        raise PermissionError(f"Refused to follow symlink component in log path: {path_str}")
+                try:
+                    fd = os.open(path_str, flags)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise PermissionError(f"Refused to follow symlink log path: {path_str}") from exc
+                    raise
+        elif expected_uids is not None and hasattr(os, "geteuid") and supports_posix_dir_fd:
             dir_fd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY)
+            traversed_dir_stats.append(os.fstat(dir_fd))
             try:
                 fd = os.open(p.name, flags, dir_fd=dir_fd)
             except OSError as exc:
@@ -1082,18 +1222,25 @@ def read_local_log_tail(
             if int(st.st_uid) not in allowed_uid_set:
                 allow_net_squash = False
                 if allowed_uid_set and dir_fd >= 0:
-                    dir_st = os.fstat(dir_fd)
+                    dir_st = traversed_dir_stats[-1] if traversed_dir_stats else os.fstat(dir_fd)
                     eff_root = allowed_root if allowed_root is not None else str(p.parent)
-                    try:
-                        real_root = os.path.realpath(eff_root)
-                    except OSError:
-                        real_root = None
+                    if real_root is None:
+                        try:
+                            real_root = os.path.realpath(eff_root)
+                        except OSError:
+                            real_root = None
+                    cur_euid = int(os.geteuid())
+                    dropped_match = cur_euid != 0 and cur_euid in allowed_uid_set
                     allow_net_squash = _is_network_fs_squashed_owner_allowed(
                         file_st=st,
                         dir_st=dir_st,
                         root_norm=eff_root,
                         real_root=real_root,
                         mountinfo_path=mountinfo_path,
+                        traversed_dir_stats=traversed_dir_stats or [dir_st],
+                        reader_euid=cur_euid,
+                        expected_uid=cur_euid if dropped_match else None,
+                        dropped_to_expected=dropped_match,
                     )
                 if not allow_net_squash:
                     raise PermissionError(

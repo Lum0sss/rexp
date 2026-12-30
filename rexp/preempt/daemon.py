@@ -2339,6 +2339,107 @@ class PreemptDaemon:
                     return mapped
         return raw
 
+    def _has_live_external_gpu_procs(
+        self,
+        gpu_index: int,
+        *,
+        extra_managed_pids: Sequence[int] | set[int] = (),
+    ) -> bool:
+        """Inspect both `disabled_reason` PID and all live GPU processes outside `self._lock`."""
+        with self._lock:
+            sm = self._machines.get(gpu_index)
+            disabled_reason = sm.disabled_reason if sm is not None else None
+            owner = self._owners.get(gpu_index)
+            owner_pid = owner.pid if owner is not None else None
+            owner_pgid = owner.pgid if owner is not None else None
+            active_bid = self._active_borrow_by_gpu.get(gpu_index)
+            active_borr = self._borrow_jobs.get(active_bid) if active_bid else None
+            frozen_on_gpu = [
+                j
+                for j in self._borrow_jobs.values()
+                if j.state == BorrowJobState.FROZEN and j.gpu_index == gpu_index
+            ]
+            live_proc_pids = [
+                int(p.get("pid") or 0)
+                for p in self._live_procs.get(gpu_index, [])
+                if int(p.get("pid") or 0) > 0
+            ]
+
+        managed_pids: set[int] = set()
+        for ep in extra_managed_pids:
+            if ep is not None and not isinstance(ep, bool) and int(ep) > 0:
+                ep_int = int(ep)
+                managed_pids.add(ep_int)
+                managed_pids.update(_collect_process_tree_pids(ep_int, None))
+        if owner_pid:
+            managed_pids.add(int(owner_pid))
+            managed_pids.update(_collect_process_tree_pids(owner_pid, owner_pgid))
+        if active_borr is not None and active_borr.pid:
+            managed_pids.update(self._borrower_tree_pids(active_borr))
+            managed_pids.add(int(active_borr.pid))
+        for fjob in frozen_on_gpu:
+            if fjob.pid:
+                managed_pids.add(int(fjob.pid))
+            for cpid in fjob.cuda_pids:
+                managed_pids.add(int(cpid))
+
+        candidate_pids: list[int] = []
+        reason_pid = _parse_external_reason_pid(disabled_reason)
+        if reason_pid is not None and reason_pid > 0:
+            candidate_pids.append(reason_pid)
+        for lpid in live_proc_pids:
+            if lpid not in candidate_pids:
+                candidate_pids.append(lpid)
+
+        for cand_pid in candidate_pids:
+            if cand_pid in managed_pids:
+                continue
+            if any(_is_pid_or_descendant(cand_pid, mp) for mp in managed_pids):
+                continue
+            if not _pid_alive(cand_pid):
+                continue
+            if _is_slurm_job_pid(cand_pid):
+                continue
+            return True
+        return False
+
+    def _maybe_recover_external_disabled_for_owner(
+        self,
+        phys_gpu: int,
+        *,
+        job_id: str,
+        extra_managed_pids: Sequence[int] | set[int] = (),
+    ) -> str:
+        """Auto-recover transient `external_process:` DISABLED on allowed GPUs iff zero live external PIDs remain."""
+        with self._lock:
+            sm = self._ensure_gpu_slot_locked(phys_gpu)
+            need_check = (
+                sm.state == GpuPreemptState.DISABLED
+                and self.config.is_gpu_allowed(phys_gpu)
+                and (sm.disabled_reason or "").startswith("external_process:")
+            )
+            cur_state = sm.state.value
+        if not need_check:
+            return cur_state
+        has_live_ext = self._has_live_external_gpu_procs(
+            phys_gpu,
+            extra_managed_pids=extra_managed_pids,
+        )
+        with self._lock:
+            sm = self._ensure_gpu_slot_locked(phys_gpu)
+            if (
+                not has_live_ext
+                and sm.state == GpuPreemptState.DISABLED
+                and self.config.is_gpu_allowed(phys_gpu)
+                and (sm.disabled_reason or "").startswith("external_process:")
+            ):
+                sm.transition(
+                    GpuPreemptState.IDLE_FREE,
+                    reason="external_process_cleared_on_owner_register",
+                )
+                sm.transition(GpuPreemptState.OWNER_ACTIVE, reason=f"register_owner:{job_id}")
+            return sm.state.value
+
     def register_owner(
         self,
         *,
@@ -2370,6 +2471,9 @@ class PreemptDaemon:
 
             # Idempotent on same (job_id, gpu_index): preserve existing shm, pid, flags, lent & checkpointed!
             if prev is not None and prev.job_id == job_id:
+                extra_pids: list[int] = []
+                if pid is not None and int(pid) > 0:
+                    extra_pids.append(int(pid))
                 with self._lock:
                     if pid is not None and prev.pid is None:
                         prev.pid = int(pid)
@@ -2379,13 +2483,19 @@ class PreemptDaemon:
                                 prev.pgid = os.getpgid(prev.pid)
                             except OSError:
                                 prev.pgid = prev.pid
+                    if prev.pid is not None and int(prev.pid) > 0 and int(prev.pid) not in extra_pids:
+                        extra_pids.append(int(prev.pid))
                     if not is_lending_eligible:
                         prev.lending_eligible = False
                         prev.gpu_count = max(prev.gpu_count, eff_gpu_count)
                     self.db.upsert_owner(prev)
-                    cur_state = sm.state.value
                     cur_shm = prev.shm_path
                     cur_elig = prev.lending_eligible
+                cur_state = self._maybe_recover_external_disabled_for_owner(
+                    phys_gpu,
+                    job_id=job_id,
+                    extra_managed_pids=extra_pids,
+                )
                 gate_lib = find_gate_library(self.config.gate_lib_path)
                 return {
                     "gpuIndex": phys_gpu,
@@ -2470,32 +2580,16 @@ class PreemptDaemon:
                 self._owners[phys_gpu] = owner
                 self._trackers[phys_gpu].reset(owner_pid=pid)
                 self._ext_proc_streak.pop(phys_gpu, None)
-                if sm.state == GpuPreemptState.DISABLED:
-                    # Only auto-recover transient `external_process:` DISABLED on allowed GPUs once the
-                    # external PID is gone (or is a Slurm job PID). NEVER clear `excluded_by_config` or faults!
-                    if (
-                        self.config.is_gpu_allowed(phys_gpu)
-                        and (sm.disabled_reason or "").startswith("external_process:")
-                    ):
-                        ext_pid = _parse_external_reason_pid(sm.disabled_reason)
-                        ext_still_live_non_slurm = (
-                            ext_pid is not None
-                            and _pid_alive(ext_pid)
-                            and not _is_slurm_job_pid(ext_pid)
-                            and (pid is None or ext_pid != int(pid))
-                        )
-                        if not ext_still_live_non_slurm:
-                            sm.transition(
-                                GpuPreemptState.IDLE_FREE,
-                                reason="external_process_cleared_on_owner_register",
-                            )
-                            sm.transition(GpuPreemptState.OWNER_ACTIVE, reason=f"register_owner:{job_id}")
-                else:
+                if sm.state != GpuPreemptState.DISABLED:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
                         sm.transition(GpuPreemptState.OWNER_ACTIVE, reason=f"register_owner:{job_id}")
                     else:
                         sm.state = GpuPreemptState.OWNER_ACTIVE
-                cur_state = sm.state.value
+            cur_state = self._maybe_recover_external_disabled_for_owner(
+                phys_gpu,
+                job_id=job_id,
+                extra_managed_pids=([int(pid)] if pid is not None and int(pid) > 0 else ()),
+            )
             self.db.upsert_owner(owner)
 
             gate_lib = find_gate_library(self.config.gate_lib_path)
@@ -4246,44 +4340,52 @@ class PreemptDaemon:
                     if not ext_pids:
                         with self._lock:
                             self._ext_proc_streak.pop(g_idx, None)
-                        if (
-                            sm.state == GpuPreemptState.DISABLED
-                            and (sm.disabled_reason or "").startswith("external_process:")
-                            and self.config.is_gpu_allowed(g_idx)
-                        ):
-                            with self._lock:
+                            if (
+                                sm.state == GpuPreemptState.DISABLED
+                                and (sm.disabled_reason or "").startswith("external_process:")
+                                and self.config.is_gpu_allowed(g_idx)
+                            ):
                                 sm.transition(GpuPreemptState.IDLE_FREE, reason="external_process_exited")
                                 if owner is not None:
                                     sm.transition(
                                         GpuPreemptState.OWNER_ACTIVE,
                                         reason="external_process_exited_owner_active",
                                     )
-                    elif owner is None and active_borr_now is None and sm.state == GpuPreemptState.IDLE_FREE:
+                    else:
                         with self._lock:
-                            streak = self._ext_proc_streak.get(g_idx, 0) + 1
-                            self._ext_proc_streak[g_idx] = streak
-                        if streak >= self._external_confirm_ticks:
-                            with self._lock:
-                                self._ext_proc_streak.pop(g_idx, None)
-                                sm.transition(
-                                    GpuPreemptState.DISABLED,
-                                    reason=f"external_process:pid={ext_pids[0]}",
-                                    disabled_reason=f"external_process:pid={ext_pids[0]}",
-                                )
-                            self._record_event(
-                                gpu_index=g_idx,
-                                event="EXTERNAL_PROCESS_PROTECTED",
-                                trigger="gpu_probe",
-                                detail=f"Detected unenrolled external PID {ext_pids[0]} on GPU {g_idx}; disabled borrowing",
+                            should_confirm_ext = (
+                                owner is None
+                                and active_borr_now is None
+                                and sm.state == GpuPreemptState.IDLE_FREE
                             )
+                            reached_confirm = False
+                            if should_confirm_ext:
+                                streak = self._ext_proc_streak.get(g_idx, 0) + 1
+                                self._ext_proc_streak[g_idx] = streak
+                                if streak >= self._external_confirm_ticks:
+                                    self._ext_proc_streak.pop(g_idx, None)
+                                    sm.transition(
+                                        GpuPreemptState.DISABLED,
+                                        reason=f"external_process:pid={ext_pids[0]}",
+                                        disabled_reason=f"external_process:pid={ext_pids[0]}",
+                                    )
+                                    reached_confirm = True
+                        if should_confirm_ext:
+                            if reached_confirm:
+                                self._record_event(
+                                    gpu_index=g_idx,
+                                    event="EXTERNAL_PROCESS_PROTECTED",
+                                    trigger="gpu_probe",
+                                    detail=f"Detected unenrolled external PID {ext_pids[0]} on GPU {g_idx}; disabled borrowing",
+                                )
+                            # Either disabled now or still within confirmation streak: never dispatch a borrower!
                             continue
-                        # Still within confirmation streak: never dispatch a borrower onto this GPU!
-                        continue
 
                     # 3. Check owner telemetry & State B lending
                     with self._lock:
                         live_g = dict(self._live_gpus.get(g_idx) or {})
-                    if owner is not None and sm.state == GpuPreemptState.OWNER_ACTIVE:
+                        sm_state_now = sm.state
+                    if owner is not None and sm_state_now == GpuPreemptState.OWNER_ACTIVE:
                         if owner.pid is not None and not _pid_matches_starttime(owner.pid, owner.pid_starttime_ticks):
                             # Multi-step Slurm job safety (`python prep.py; python train.py`):
                             # clear exited step PID binding and keep GPU reserved in OWNER_ACTIVE until epilog RELEASE!
@@ -4325,15 +4427,17 @@ class PreemptDaemon:
                                     break
                         vram = int(live_g.get("memUsedMiB") or 0)
                         util = float(live_g.get("util") or 0.0)
-                        owner.vram_mib = vram
-                        decision = self._trackers[g_idx].update(now_mono, util, vram, owner_pid=owner.pid)
                         with self._lock:
+                            owner.vram_mib = vram
+                            decision = self._trackers[g_idx].update(now_mono, util, vram, owner_pid=owner.pid)
                             self._last_decisions[g_idx] = decision
                         if decision.should_lend and not ext_pids:
                             self._try_lend_owner_gpu_locked(g_idx, owner)
 
                     # 4. Dispatch waiting borrowers on IDLE_FREE GPUs (State A)
-                    if not self._stop_event.is_set() and sm.state == GpuPreemptState.IDLE_FREE:
+                    with self._lock:
+                        sm_state_dispatch = sm.state
+                    if not self._stop_event.is_set() and sm_state_dispatch == GpuPreemptState.IDLE_FREE and not ext_pids:
                         self._maybe_dispatch_for_free_gpu_locked(g_idx)
             except Exception:
                 _LOG.exception("Preempt poll_once failed for GPU %d; continuing with remaining GPUs", g_idx)

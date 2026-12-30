@@ -30,6 +30,7 @@ import {
   containerCompat,
   containerErrors,
   containerPayload,
+  containerPool,
   EMPTY_CONTAINER,
   shortImageName,
   type ContainerDraft,
@@ -122,6 +123,8 @@ interface LaunchPanelProps {
    */
   containerSupport?: ContainerSupport | null;
   onSubmitted: () => void;
+  /** Re-read the Slurm capabilities now (after a live Enroot / Pyxis re-probe changed node support). */
+  onRefreshCaps?: () => void;
 }
 
 const BORROW_HINT =
@@ -142,6 +145,7 @@ export function LaunchPanel({
   preemption = null,
   containerSupport = null,
   onSubmitted,
+  onRefreshCaps,
 }: LaunchPanelProps) {
   const [mode, setMode] = useState<JobKind>("command");
   /** User's borrow choice; it only applies while borrowing is offered (command mode, exactly 1 GPU). */
@@ -174,11 +178,9 @@ export function LaunchPanel({
   // Slurm has no free-VRAM flag: machines the 实时显存 condition rules out become `--exclude`.
   const vramExcludes = useMemo(() => freeVramExcludes(pick, result.stash), [pick, result.stash]);
   const flags = slurmFlags(pick, vramExcludes);
+  /** Machines the picker conditions allow at all (a zero here blocks the submit). */
   const eligible = result.hits.length + result.waiting.length;
   const minVram = typeof pick.minFreeVramGiB === "number" && pick.minFreeVramGiB > 0 ? pick.minFreeVramGiB : null;
-  // Honest limit of a node-level exclude: a hit machine may still hand Slurm a light-occupied card
-  // whose free VRAM is below the threshold (Slurm picks the card, not us).
-  const lightRisk = minVram !== null && need > 0 ? result.hits.filter((c) => c.lightBelow > 0) : [];
 
   // Borrowing bypasses Slurm: one card, picked by the node daemon among free / idle-phase GPUs.
   const borrowOffered = mode === "command" && need === 1 && Boolean(preemption?.enabled);
@@ -201,6 +203,15 @@ export function LaunchPanel({
     [containerSupport, ctImage, pick.pin, candidateNames]
   );
   const containerBlocker = containerOffered ? (Object.values(ctErrors)[0] ?? ctCompat?.blocker ?? null) : null;
+  // Where this job can really start: a container job never lands on a candidate the Hub
+  // auto-excludes, so the summary count, 空闲最多 and the submit hint use that pool (the picker's
+  // own result otherwise).
+  const runHits = useMemo(() => (ctImage ? containerPool(result.hits, ctCompat) : result.hits), [ctImage, result.hits, ctCompat]);
+  const runWaiting = useMemo(() => (ctImage ? containerPool(result.waiting, ctCompat) : result.waiting), [ctImage, result.waiting, ctCompat]);
+  const runEligible = runHits.length + runWaiting.length;
+  // Honest limit of a node-level exclude: a hit machine may still hand Slurm a light-occupied card
+  // whose free VRAM is below the threshold (Slurm picks the card, not us).
+  const lightRisk = minVram !== null && need > 0 ? runHits.filter((c) => c.lightBelow > 0) : [];
 
   const autoExpCommand = `rexp exec ${project.trim() || "<project>"} ${version.trim() || "<version>"} --config ${config.trim() || "<config.yaml>"}`;
   const expCommand = expCmdOverride ?? autoExpCommand;
@@ -378,13 +389,16 @@ export function LaunchPanel({
     }
   };
 
-  const best = result.hits[0];
+  const best = runHits[0];
 
   return (
+    // Desktop: sticky beside the picker and never taller than the viewport below the 52px top bar
+    // (68px top + 16px bottom), so 提交 stays reachable while the left column scrolls; a long form
+    // (容器环境 fully open) scrolls inside the panel instead of running off-screen.
     <section
       aria-label="发起作业"
       data-testid="launch-panel"
-      className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-line bg-surface p-4 shadow-card xl:sticky xl:top-[68px] xl:self-start"
+      className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-line bg-surface p-4 shadow-card xl:sticky xl:top-[68px] xl:max-h-[calc(100vh-84px)] xl:self-start xl:overflow-y-auto"
     >
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-[13px] font-semibold text-ink">发起</h2>
@@ -422,12 +436,11 @@ export function LaunchPanel({
                 {minVram !== null && need > 0 && <span className="text-ink-3">，单卡实时剩余 ≥ {gibText(minVram)} GiB</span>}
               </span>
               <span
-                className={cn(
-                  "shrink-0 text-[11.5px] tabular-nums",
-                  result.hits.length ? "text-ok" : eligible ? "text-warn" : "text-crit"
-                )}
+                data-testid="launch-availability"
+                data-hits={runHits.length}
+                className={cn("shrink-0 text-[11.5px] tabular-nums", runHits.length ? "text-ok" : runEligible ? "text-warn" : "text-crit")}
               >
-                {result.hits.length ? `${result.hits.length} 台可立即开始` : eligible ? `${eligible} 台需排队` : "无机器满足"}
+                {runHits.length ? `${runHits.length} 台可立即开始` : runEligible ? `${runEligible} 台需排队` : "无机器满足"}
               </span>
             </div>
             <div className="mt-1 truncate font-mono text-[10.5px] text-ink-3" title={flags.join(" ")}>
@@ -449,7 +462,7 @@ export function LaunchPanel({
           </>
         )}
         {best && !borrowing && (
-          <div className="mt-1 text-[11px] text-ink-3">
+          <div data-testid="launch-best" data-node={best.name} className="mt-1 text-[11px] text-ink-3">
             空闲最多：<span className="text-ink-2">{best.displayName}</span>（{best.available} 张），最终由 Slurm 决定落点
           </div>
         )}
@@ -625,6 +638,7 @@ export function LaunchPanel({
           partition={pick.partition}
           note={mode === "experiment" ? EXPERIMENT_CONTAINER_NOTE : undefined}
           onImported={onSubmitted}
+          onRefreshed={onRefreshCaps}
         />
       )}
 
@@ -653,7 +667,7 @@ export function LaunchPanel({
               ? borrowFree
                 ? "有空闲卡可借，提交后立即开始"
                 : "暂无空闲卡可借，提交后排队，有卡空出自动开始"
-              : result.hits.length
+              : runHits.length
                 ? "满足条件的空闲卡充足，提交后会立即开始"
                 : "当前没有足够空闲卡，提交后排队等待"}
           </p>

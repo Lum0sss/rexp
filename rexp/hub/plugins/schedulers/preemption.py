@@ -509,8 +509,19 @@ class CudaCheckpointPreemptionPlugin:
         else:
             pool = self._get_remote_executor()
             if pool is not None:
-                futs = [pool.submit(self._query_single_node_status, ctx, nd, pc) for nd, pc in entries]
-                results = [f.result() for f in futs]
+                futs: list[concurrent.futures.Future[Any]] = []
+                try:
+                    futs = [pool.submit(self._query_single_node_status, ctx, nd, pc) for nd, pc in entries]
+                    results = [f.result() for f in futs]
+                except (RuntimeError, concurrent.futures.CancelledError):
+                    for fut in futs:
+                        fut.cancel()
+                    with self._lock:
+                        stopped = self._stopped
+                    if stopped:
+                        results = []
+                    else:
+                        results = [self._query_single_node_status(ctx, nd, pc) for nd, pc in entries]
             else:
                 results = [self._query_single_node_status(ctx, nd, pc) for nd, pc in entries]
 

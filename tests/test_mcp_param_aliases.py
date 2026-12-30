@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from typing import Any
 import unittest
+from unittest import mock
 
 from rexp.hub.kernel.app import create_hub_kernel
 from rexp.hub.kernel.contracts import AuthContext
@@ -136,6 +138,41 @@ class TestMcpParameterNormalization(unittest.TestCase):
         )
         self.assertIsNone(err_ok)
         self.assertEqual(norm_ok["stage_id"], "a" * 64)
+
+        # P2-1: Identical inline_files + inlineFiles with content_base64 must NOT false-conflict
+        b64 = base64.b64encode(b"print('same')\n").decode("ascii")
+        norm_files_same, err_files_same = normalize_tool_arguments(
+            spec,
+            {
+                "name": "same-files",
+                "inline_files": [{"path": "a.py", "content_base64": b64}],
+                "inlineFiles": [{"path": "a.py", "content_base64": b64}],
+            },
+        )
+        self.assertIsNone(err_files_same)
+        self.assertEqual(norm_files_same["inline_files"], [{"path": "a.py", "contentBase64": b64}])
+
+        norm_files_mixed, err_files_mixed = normalize_tool_arguments(
+            spec,
+            {
+                "name": "same-files-mixed",
+                "inline_files": [{"path": "a.py", "content_base64": b64}],
+                "inlineFiles": [{"path": "a.py", "contentBase64": b64}],
+            },
+        )
+        self.assertIsNone(err_files_mixed)
+        self.assertEqual(norm_files_mixed["inline_files"], [{"path": "a.py", "contentBase64": b64}])
+
+        _, err_files_diff = normalize_tool_arguments(
+            spec,
+            {
+                "name": "diff-files",
+                "inline_files": [{"path": "a.py", "content_base64": b64}],
+                "inlineFiles": [{"path": "a.py", "contentBase64": base64.b64encode(b"diff").decode("ascii")}],
+            },
+        )
+        self.assertIsNotNone(err_files_diff)
+        self.assertIn("Conflicting duplicate parameters", err_files_diff or "")
 
         # Genuinely unknown parameter still fails validation
         val_err = validate_mcp_tool_arguments(
@@ -409,6 +446,88 @@ class TestMcpParameterNormalization(unittest.TestCase):
             )
             self.assertEqual(r_unk.status_code, 200)
             self.assertEqual(r_unk.json()["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+            # P2-4: JSON-RPC batch errors preserve JSON-RPC batch response array semantics
+            r_batch = client.post(
+                "/mcp",
+                json=[
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {"name": "b1", "command": "echo 1", "bogusOne": 1},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slurm_submit_job",
+                            "arguments": {"name": "b2", "command": "echo 2", "stageId": stage_id, "stage_id": "d" * 64},
+                        },
+                    },
+                ],
+                headers=headers,
+            )
+            self.assertEqual(r_batch.status_code, 200, r_batch.text)
+            batch_resp = r_batch.json()
+            self.assertIsInstance(batch_resp, list)
+            self.assertEqual(len(batch_resp), 2)
+            self.assertEqual([item["id"] for item in batch_resp], [10, 11])
+            self.assertTrue(all(item["error"]["code"] == JSONRPC_INVALID_PARAMS for item in batch_resp))
+
+            # P2-4: Content-Length in forwarded scope matches mutated body length when camelCase alias is rewritten
+            from mcp.server.fastmcp import FastMCP as _FastMCP
+
+            recorded_fwd: list[tuple[int | None, int]] = []
+            orig_streamable_http_app = _FastMCP.streamable_http_app
+
+            def _wrapped_streamable_http_app(self_fmcp: Any) -> Any:
+                inner_app = orig_streamable_http_app(self_fmcp)
+
+                async def _spy_app(scope: Any, receive: Any, send: Any) -> None:
+                    cl_hdr: int | None = None
+                    for hk, hv in scope.get("headers") or []:
+                        if hk.lower() == b"content-length":
+                            cl_hdr = int(hv.decode("ascii"))
+                    chunks: list[bytes] = []
+
+                    async def _spy_receive() -> Any:
+                        msg = await receive()
+                        if msg.get("type") == "http.request" and msg.get("body"):
+                            chunks.append(msg["body"])
+                        return msg
+
+                    await inner_app(scope, _spy_receive, send)
+                    recorded_fwd.append((cl_hdr, len(b"".join(chunks))))
+
+                return _spy_app
+
+            with mock.patch.object(_FastMCP, "streamable_http_app", _wrapped_streamable_http_app):
+                spy_asgi_app = create_hub_asgi_app(mock_mode=True, monitoring_mode="always", enable_legacy_api=False)
+                with TestClient(spy_asgi_app) as spy_client:
+                    # "minFreeVramGb" (13 chars) -> "min_free_vram_gb" (16 chars): body grows by 3 bytes!
+                    r_alias_cl = spy_client.post(
+                        "/mcp",
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "monitor_snapshot",
+                                "arguments": {"minFreeVramGb": 0},
+                            },
+                        },
+                        headers=headers,
+                    )
+                    self.assertEqual(r_alias_cl.status_code, 200, r_alias_cl.text)
+                    self.assertFalse(r_alias_cl.json()["result"]["isError"])
+            self.assertEqual(len(recorded_fwd), 1)
+            fwd_cl, fwd_body_len = recorded_fwd[0]
+            self.assertEqual(fwd_cl, fwd_body_len)
 
     def test_stdio_fastmcp_32_tools_and_unknown_param_guard(self) -> None:
         from mcp.server.fastmcp.exceptions import ToolError

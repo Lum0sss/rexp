@@ -66,6 +66,7 @@ class PreemptConfig:
     allow_root_borrow: bool = False
     slurm_to_physical_gpu: dict[int, int] = field(default_factory=dict)
     skip_gate_maps_check: bool = False
+    external_confirm_ticks: int = 2
 
     @property
     def gate_socket_path(self) -> Path:
@@ -147,6 +148,10 @@ class PreemptConfig:
             allow_root_borrow=bool(raw.get("allow_root_borrow", raw.get("allowRootBorrow", False))),
             slurm_to_physical_gpu=slurm_to_phys,
             skip_gate_maps_check=bool(raw.get("skip_gate_maps_check", raw.get("skipGateMapsCheck", False))),
+            external_confirm_ticks=max(
+                1,
+                int(raw.get("external_confirm_ticks", raw.get("externalConfirmTicks", 2))),
+            ),
         )
 
     @classmethod

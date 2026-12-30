@@ -657,19 +657,29 @@ def make_hub_server(
                 code = 500
                 close_connection = True
                 data = b'{"ok":false,"error":"Hub internal serialization error"}'
-            self.send_response(code)
-            if code not in (204, 304) and not (100 <= code < 200):
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if close_connection or self.close_connection:
-                self.send_header("Connection", "close")
+            try:
+                self.send_response(code)
+                if code not in (204, 304) and not (100 <= code < 200):
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if close_connection or self.close_connection:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                if not self._suppress_body(code) and data:
+                    self.wfile.write(data)
+                self.wfile.flush()
+            except ConnectionError as exc:
+                _LOG.debug(
+                    "Client disconnected while writing JSON response (code=%s, %s: %s)",
+                    code,
+                    type(exc).__name__,
+                    exc,
+                )
                 self.close_connection = True
-            self.end_headers()
-            if not self._suppress_body(code) and data:
-                self.wfile.write(data)
-            self.wfile.flush()
+                return
 
         def respond_bytes(
             self,
@@ -682,20 +692,30 @@ def make_hub_server(
         ):
             if getattr(self, "_headers_sent", False):
                 return
-            self.send_response(code)
-            if code not in (204, 304) and not (100 <= code < 200):
-                if content_type:
-                    self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", cache_control)
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if close_connection or self.close_connection:
-                self.send_header("Connection", "close")
+            try:
+                self.send_response(code)
+                if code not in (204, 304) and not (100 <= code < 200):
+                    if content_type:
+                        self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if close_connection or self.close_connection:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                if not self._suppress_body(code) and payload:
+                    self.wfile.write(payload)
+                self.wfile.flush()
+            except ConnectionError as exc:
+                _LOG.debug(
+                    "Client disconnected while writing byte response (code=%s, %s: %s)",
+                    code,
+                    type(exc).__name__,
+                    exc,
+                )
                 self.close_connection = True
-            self.end_headers()
-            if not self._suppress_body(code) and payload:
-                self.wfile.write(payload)
-            self.wfile.flush()
+                return
 
         def respond_http_response(self, resp: HttpResponse) -> None:
             if getattr(self, "_headers_sent", False):
@@ -718,32 +738,42 @@ def make_hub_server(
             conn_val = custom_headers.get("connection", ("", ""))[1].strip().lower()
             want_close = self.close_connection or conn_val == "close"
 
-            self.send_response(resp.status)
-            no_entity_status = resp.status in (204, 304) or (100 <= resp.status < 200)
-            if not no_entity_status:
-                if "content-type" not in custom_headers:
-                    # Omit Content-Type on empty 202/204 responses or when explicitly empty
-                    if resp.content_type and not (resp.status == 202 and len(data) == 0):
-                        self.send_header("Content-Type", resp.content_type)
-                if "content-length" not in custom_headers:
-                    self.send_header("Content-Length", str(len(data)))
-            if "cache-control" not in custom_headers and resp.cache_control:
-                self.send_header("Cache-Control", resp.cache_control)
-            if "x-content-type-options" not in custom_headers:
-                self.send_header("X-Content-Type-Options", "nosniff")
-            for low_k, (orig_k, orig_v) in custom_headers.items():
-                if low_k == "connection":
-                    continue
-                if no_entity_status and low_k in ("content-type", "content-length"):
-                    continue
-                self.send_header(orig_k, orig_v)
-            if want_close:
-                self.send_header("Connection", "close")
+            try:
+                self.send_response(resp.status)
+                no_entity_status = resp.status in (204, 304) or (100 <= resp.status < 200)
+                if not no_entity_status:
+                    if "content-type" not in custom_headers:
+                        # Omit Content-Type on empty 202/204 responses or when explicitly empty
+                        if resp.content_type and not (resp.status == 202 and len(data) == 0):
+                            self.send_header("Content-Type", resp.content_type)
+                    if "content-length" not in custom_headers:
+                        self.send_header("Content-Length", str(len(data)))
+                if "cache-control" not in custom_headers and resp.cache_control:
+                    self.send_header("Cache-Control", resp.cache_control)
+                if "x-content-type-options" not in custom_headers:
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                for low_k, (orig_k, orig_v) in custom_headers.items():
+                    if low_k == "connection":
+                        continue
+                    if no_entity_status and low_k in ("content-type", "content-length"):
+                        continue
+                    self.send_header(orig_k, orig_v)
+                if want_close:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                if not self._suppress_body(resp.status) and data:
+                    self.wfile.write(data)
+                self.wfile.flush()
+            except ConnectionError as exc:
+                _LOG.debug(
+                    "Client disconnected while writing HttpResponse (status=%s, %s: %s)",
+                    resp.status,
+                    type(exc).__name__,
+                    exc,
+                )
                 self.close_connection = True
-            self.end_headers()
-            if not self._suppress_body(resp.status) and data:
-                self.wfile.write(data)
-            self.wfile.flush()
+                return
 
         def _read_exact(self, size: int) -> bytes:
             """Read exactly `size` bytes from rfile; raise _BadFramingError on short read / EOF."""
@@ -1548,7 +1578,7 @@ def make_hub_server(
                 self._drain_unread_body_or_close()
                 if not self._headers_sent:
                     self.respond(400, {"error": str(exc)}, close_connection=self.close_connection)
-            except (BrokenPipeError, ConnectionResetError) as exc:
+            except ConnectionError as exc:
                 _LOG.debug(
                     "Client disconnected during %s %s (%s: %s)",
                     self.command,

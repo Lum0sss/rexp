@@ -5,6 +5,7 @@ import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
 import math
 import os
 from pathlib import Path
@@ -81,6 +82,7 @@ from rexp.hub.plugins.schedulers.slurm import (
     _dir_is_same_or_inside,
     _expand_slurm_path_tokens,
     _normalize_dir_for_compare,
+    _validate_clean_posix_container_path,
     attach_container_spec,
     build_interactive_session_info,
     build_pyxis_srun_command,
@@ -2604,6 +2606,49 @@ def _configured_container_image_dirs(ctx: Any) -> list[str]:
     return out
 
 
+def _is_shared_container_image_dir(ctx: Any, dir_path: str) -> bool:
+    """Return True if `dir_path` resides inside a shared/zone storage mount rather than a node-local dir."""
+    norm = _normalize_dir_for_compare(dir_path)
+    if not norm:
+        return False
+    shared_roots: list[str] = ["/mnt/zone-shared"]
+    registry = getattr(ctx, "registry", None)
+    if registry is not None and hasattr(registry, "get_plugin_config"):
+        try:
+            zones_cfg = registry.get_plugin_config("modules", "zones") or {}
+        except Exception:
+            zones_cfg = {}
+        if isinstance(zones_cfg, Mapping):
+            def_mp = _normalize_dir_for_compare(zones_cfg.get("defaultMountPath"))
+            if def_mp and def_mp != "/" and def_mp not in shared_roots:
+                shared_roots.append(def_mp)
+            raw_zones = zones_cfg.get("zones")
+            if isinstance(raw_zones, Mapping):
+                for z_val in raw_zones.values():
+                    if isinstance(z_val, Mapping):
+                        z_mp = _normalize_dir_for_compare(z_val.get("mountPath"))
+                        if z_mp and z_mp != "/" and z_mp not in shared_roots:
+                            shared_roots.append(z_mp)
+    return any(_dir_is_same_or_inside(norm, root) for root in shared_roots)
+
+
+def _slurm_node_state_tokens(sn: Mapping[str, Any] | None) -> set[str]:
+    """Return normalized uppercase Slurm node state tokens from list or string `state` fields."""
+    if not isinstance(sn, Mapping):
+        return set()
+    raw = sn.get("state")
+    if isinstance(raw, str):
+        return {tok.strip().upper() for tok in re.split(r"[+,\s]+", raw) if tok.strip()}
+    if isinstance(raw, (list, tuple, set)):
+        tokens: set[str] = set()
+        for item in raw:
+            for tok in re.split(r"[+,\s]+", str(item or "")):
+                if tok.strip():
+                    tokens.add(tok.strip().upper())
+        return tokens
+    return set()
+
+
 def _build_env_probe_shell_cmd(image_dirs: Sequence[str] = DEFAULT_CONTAINER_IMAGE_DIRS) -> str:
     img_parts: list[str] = []
     for raw_d in image_dirs:
@@ -3278,6 +3323,7 @@ def get_or_create_drain_guard(
     busy_mem_mib: float | None = None,
     busy_sm_pct: float | None = None,
     busy_mem_pct: float | None = None,
+    external_confirm_ticks: int | None = None,
 ) -> SingleGpuDrainGuard:
     """Return a persistent SingleGpuDrainGuard per `(store, sched)` so debounce state survives across sweeps."""
     eff_policy = external_threshold
@@ -3320,6 +3366,8 @@ def get_or_create_drain_guard(
     if eff_busy_mem_pct is None:
         eff_busy_mem_pct = 5.0
 
+    eff_confirm_ticks = max(1, int(external_confirm_ticks)) if external_confirm_ticks is not None else None
+
     with _DRAIN_GUARD_CACHE_LOCK:
         cached = _DRAIN_GUARD_CACHE.get(store)
         if cached is not None and cached[0] is sched:
@@ -3333,6 +3381,13 @@ def get_or_create_drain_guard(
                 busy_sm_pct=eff_busy_sm,
                 busy_mem_pct=eff_busy_mem_pct,
             )
+            if eff_confirm_ticks is not None:
+                state_lock = getattr(guard, "_state_lock", None)
+                if state_lock is not None:
+                    with state_lock:
+                        guard.external_confirm_ticks = eff_confirm_ticks
+                else:
+                    guard.external_confirm_ticks = eff_confirm_ticks
             return guard
         guard = SingleGpuDrainGuard(
             sched,
@@ -3342,6 +3397,7 @@ def get_or_create_drain_guard(
             busy_mem_pct=eff_busy_mem_pct,
             external_threshold=eff_policy,
             external_threshold_overrides=eff_overrides,
+            external_confirm_ticks=eff_confirm_ticks if eff_confirm_ticks is not None else 1,
         )
         try:
             _DRAIN_GUARD_CACHE[store] = (sched, guard)
@@ -3364,6 +3420,7 @@ def run_drain_guard_reconcile(
     busy_mem_mib: float | None = None,
     busy_sm_pct: float | None = None,
     busy_mem_pct: float | None = None,
+    external_confirm_ticks: int | None = None,
 ) -> dict[str, Any]:
     """Run one SingleGpuDrainGuard sweep with persistent per-store debounce state."""
     guard = get_or_create_drain_guard(
@@ -3375,6 +3432,7 @@ def run_drain_guard_reconcile(
         busy_mem_mib=busy_mem_mib,
         busy_sm_pct=busy_sm_pct,
         busy_mem_pct=busy_mem_pct,
+        external_confirm_ticks=external_confirm_ticks,
     )
     return guard.reconcile_all(
         store,
@@ -4596,7 +4654,13 @@ class JobsModulePlugin:
                     "warning": f"Remote node {target_node} has no SSH access configured to read {target_path}",
                 }
 
-            if not is_safe_local_log_path(target_path, allowed_roots=allowed_roots):
+            matched_local_root: str | None = None
+            if is_safe_local_log_path(target_path, allowed_roots=allowed_roots):
+                for cand_root in allowed_roots:
+                    if is_safe_local_log_path(target_path, allowed_roots=[cand_root]):
+                        matched_local_root = cand_root
+                        break
+            else:
                 safe_wd = _is_auto_generated_workdir_log(
                     target_path,
                     job_id=job_id,
@@ -4611,6 +4675,7 @@ class JobsModulePlugin:
                         f"Refused to read log path outside allowed roots: {target_path}",
                         code="FORBIDDEN_LOG_PATH",
                     )
+                matched_local_root = safe_wd
 
             # Unplaced PENDING jobs (no compute node assigned yet) cannot have a legitimate output log;
             # never fall through to reading Hub's local filesystem as the Hub service account.
@@ -4672,6 +4737,7 @@ class JobsModulePlugin:
                         target_path,
                         lines,
                         expected_uids=local_expected_uids,
+                        allowed_root=matched_local_root,
                     )
                     return {
                         "ok": True,
@@ -4876,6 +4942,31 @@ class JobsModulePlugin:
                     protected_files=protected_files,
                     allowed_save_dirs=allowed_save_dirs,
                 )
+                if container_spec is not None and spec.job_kind == "interactive":
+                    raise RouteError(
+                        400,
+                        "Interactive jobs do not support Enroot+Pyxis containers; use job_kind='command' instead",
+                        code="CONTAINER_INTERACTIVE_UNSUPPORTED",
+                    )
+                if spec.stage_target_dir:
+                    if is_forbidden_container_host_path(
+                        spec.stage_target_dir,
+                        hub_state_dirs=hub_state_dirs,
+                        protected_files=protected_files,
+                    ):
+                        raise RouteError(
+                            400,
+                            f"Refused stageTargetDir in protected or hub state directory: {spec.stage_target_dir}",
+                            code="INVALID_STAGE_TARGET_DIR",
+                        )
+                    if container_spec is not None:
+                        try:
+                            spec.stage_target_dir = _validate_clean_posix_container_path(
+                                spec.stage_target_dir,
+                                label="stageTargetDir",
+                            )
+                        except ValueError as exc:
+                            raise RouteError(400, str(exc), code="INVALID_STAGE_TARGET_DIR") from exc
                 if container_spec is not None:
                     attach_container_spec(spec, container_spec)
 
@@ -5046,6 +5137,21 @@ class JobsModulePlugin:
                         norm_wd = _normalize_dir_for_compare(spec.workdir)
                         norm_target = _normalize_dir_for_compare(spec.stage_target_dir)
                         if norm_wd and norm_target and _dir_is_same_or_inside(norm_wd, norm_target) and norm_wd != norm_target:
+                            if is_forbidden_container_host_path(
+                                norm_wd,
+                                hub_state_dirs=hub_state_dirs,
+                                protected_files=protected_files,
+                            ):
+                                raise RouteError(
+                                    400,
+                                    f"Refused workdir in protected or hub state directory: {norm_wd}",
+                                    code="INVALID_STAGE_TARGET_DIR",
+                                )
+                            if container_spec is not None:
+                                try:
+                                    norm_wd = _validate_clean_posix_container_path(norm_wd, label="workdir")
+                                except ValueError as exc:
+                                    raise RouteError(400, str(exc), code="INVALID_STAGE_TARGET_DIR") from exc
                             post_extract_wd = norm_wd
                     if container_spec is not None:
                         spec.command = build_staged_job_command(
@@ -5057,6 +5163,7 @@ class JobsModulePlugin:
                                 container_spec,
                                 cmd,
                                 stage_mount_var="_rexp_work_dir",
+                                default_workdir=post_extract_wd,
                                 hub_state_dirs=hub_state_dirs,
                                 protected_files=protected_files,
                             ),
@@ -5473,6 +5580,19 @@ class JobsModulePlugin:
             cfg_busy_mem_pct = parse_finite_float(
                 jobs_cfg.get("busyMemPct", jobs_cfg.get("busy_mem_pct"))
             )
+            cfg_confirm_ticks: int | None = None
+            raw_confirm_ticks = (
+                jobs_cfg.get("externalConfirmTicks")
+                if "externalConfirmTicks" in jobs_cfg
+                else jobs_cfg.get("external_confirm_ticks")
+            )
+            if raw_confirm_ticks is not None:
+                try:
+                    parsed_ct = parse_strict_int(raw_confirm_ticks, "externalConfirmTicks")
+                    if parsed_ct >= 1:
+                        cfg_confirm_ticks = parsed_ct
+                except ValueError:
+                    cfg_confirm_ticks = None
             res = run_drain_guard_reconcile(
                 ctx.store,
                 sched,
@@ -5485,6 +5605,7 @@ class JobsModulePlugin:
                 busy_mem_mib=cfg_busy_mem,
                 busy_sm_pct=cfg_busy_sm,
                 busy_mem_pct=cfg_busy_mem_pct,
+                external_confirm_ticks=cfg_confirm_ticks,
             )
             if res.get("ok") is False:
                 raise RouteError(
@@ -6180,9 +6301,28 @@ class JobsModulePlugin:
                         if int(img.get("mtime") or 0) > existing["mtime"]:
                             existing["mtime"] = int(img["mtime"])
 
-            # Also scan local existing configured dirs if readable on this host (fast, non-blocking)
+            # Also scan local existing configured dirs if readable on this host (fast, non-blocking).
+            # Only attribute all supported nodes for shared/zone storage dirs; local-only dirs
+            # (e.g. /var/lib/rexp/enroot/images) are attributed exclusively to the local node.
+            store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
+            store_nodes_by_slurm: dict[str, Mapping[str, Any]] = {}
+            for sn in ctx.store.list_nodes():
+                if not isinstance(sn, Mapping):
+                    continue
+                sid = str(sn.get("id") or "").strip()
+                ss = str(sn.get("slurmNode") or sid).strip()
+                if sid:
+                    store_nodes_by_id[sid] = sn
+                if ss:
+                    store_nodes_by_slurm[ss] = sn
+            local_supported_nodes = [
+                n for n in supported
+                if _is_local_node_name(n, store_nodes_by_slurm.get(n) or store_nodes_by_id.get(n))
+            ]
             for d in configured_dirs:
                 dp = Path(d)
+                is_shared_dir = _is_shared_container_image_dir(ctx, d)
+                attributed_nodes = list(supported) if is_shared_dir else list(local_supported_nodes)
                 try:
                     if not dp.is_dir() or dp.is_symlink():
                         continue
@@ -6203,8 +6343,12 @@ class JobsModulePlugin:
                                     "path": full_p,
                                     "sizeBytes": int(st.st_size),
                                     "mtime": int(st.st_mtime),
-                                    "nodes": list(supported),
+                                    "nodes": list(attributed_nodes),
                                 }
+                            else:
+                                for attr_n in attributed_nodes:
+                                    if attr_n not in images_by_path[full_p]["nodes"]:
+                                        images_by_path[full_p]["nodes"].append(attr_n)
                 except OSError:
                     continue
 
@@ -6244,13 +6388,18 @@ class JobsModulePlugin:
             configured_dirs = _configured_container_image_dirs(ctx)
             raw_target_dir = body.get("targetDir") if "targetDir" in body else body.get("target_dir")
             if raw_target_dir is None or str(raw_target_dir).strip() == "":
-                target_dir = configured_dirs[0] if configured_dirs else DEFAULT_CONTAINER_IMAGE_DIRS[0]
+                default_td = configured_dirs[0] if configured_dirs else DEFAULT_CONTAINER_IMAGE_DIRS[0]
+                try:
+                    target_dir = _validate_clean_posix_container_path(default_td, label="targetDir")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_TARGET_DIR") from exc
             else:
                 if not isinstance(raw_target_dir, str):
                     raise RouteError(400, "targetDir must be a string", code="INVALID_TARGET_DIR")
-                norm_td = _normalize_dir_for_compare(raw_target_dir.strip())
-                if not norm_td or ".." in raw_target_dir.split("/"):
-                    raise RouteError(400, f"Invalid targetDir: {raw_target_dir!r}", code="INVALID_TARGET_DIR")
+                try:
+                    norm_td = _validate_clean_posix_container_path(raw_target_dir, label="targetDir")
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_TARGET_DIR") from exc
                 if not any(_dir_is_same_or_inside(norm_td, allowed) for allowed in configured_dirs):
                     raise RouteError(
                         400,
@@ -6307,10 +6456,18 @@ class JobsModulePlugin:
                         details={"node": target_node, "supportedNodes": supported_nodes},
                     )
             else:
-                candidates = list(supported_nodes)
+                candidates = [
+                    n_name for n_name in supported_nodes
+                    if n_name in slurm_node_map
+                    and not (_slurm_node_state_tokens(slurm_node_map[n_name]) & _UNAVAILABLE_NODE_STATES)
+                ]
                 if not candidates:
-                    # Fall back to unknown-status bare-metal Linux nodes if not yet probed
-                    candidates = list(unknown_nodes)
+                    # Fall back to online unknown-status bare-metal Linux nodes if not yet probed
+                    candidates = [
+                        n_name for n_name in unknown_nodes
+                        if n_name in slurm_node_map
+                        and not (_slurm_node_state_tokens(slurm_node_map[n_name]) & _UNAVAILABLE_NODE_STATES)
+                    ]
                 if target_partition:
                     filtered: list[str] = []
                     for n_name in candidates:
@@ -6330,18 +6487,27 @@ class JobsModulePlugin:
                     )
                 target_node = candidates[0]
 
+            if target_partition is None:
+                sn_target = slurm_node_map.get(target_node)
+                if sn_target is not None:
+                    node_parts, node_defaults = _node_partitions_normalized(sn_target)
+                    if node_defaults:
+                        target_partition = next(p for p in node_parts if p in node_defaults)
+                    elif node_parts:
+                        target_partition = node_parts[0]
+
             q_dir = shlex.quote(target_dir)
             q_out = shlex.quote(output_path)
             q_uri = shlex.quote(enroot_uri)
             q_tmp_prefix = shlex.quote(f"{target_dir.rstrip('/')}/.import-{filename}")
             import_cmd = (
-                f"set -euo pipefail; mkdir -p {q_dir}; "
+                f"set -eu; unset LD_PRELOAD; mkdir -p {q_dir}; "
                 f'_tmp={q_tmp_prefix}".$$.tmp.sqsh"; '
                 'trap \'rm -f "$_tmp"\' EXIT; '
                 f'enroot import -o "$_tmp" {q_uri}; '
                 f'mv -f "$_tmp" {q_out}; '
                 'trap - EXIT; '
-                f'echo "[rexp-container] imported {output_path}"'
+                f"printf '[rexp-container] imported %s\\n' {q_out}"
             )
             stem = re.sub(r"[^A-Za-z0-9._-]+", "-", filename[:-5]).strip(".-_")[:40] or "image"
             submit_body: dict[str, Any] = {
@@ -6412,80 +6578,142 @@ class JobsModulePlugin:
             if not isinstance(raw_path, str) or not raw_path.strip():
                 raise RouteError(400, "Missing required parameter 'path'", code="INVALID_IMAGE_PATH")
             raw_path_s = raw_path.strip()
-            if (
-                not raw_path_s.startswith("/")
-                or not raw_path_s.endswith(".sqsh")
-                or ".." in raw_path_s.split("/")
-                or any(ch.isspace() or ord(ch) < 32 for ch in raw_path_s)
-            ):
+            if raw_path_s.endswith("/"):
                 raise RouteError(
                     400,
                     f"Image path must be a clean absolute POSIX '.sqsh' path: {raw_path!r}",
                     code="INVALID_IMAGE_PATH",
                 )
-            norm_path = _normalize_dir_for_compare(raw_path_s)
+            try:
+                norm_path = _validate_clean_posix_container_path(raw_path_s, label="path")
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_IMAGE_PATH") from exc
+            if not norm_path.endswith(".sqsh"):
+                raise RouteError(
+                    400,
+                    f"Image path must be a clean absolute POSIX '.sqsh' path: {raw_path!r}",
+                    code="INVALID_IMAGE_PATH",
+                )
             configured_dirs = _configured_container_image_dirs(ctx)
-            if not norm_path or not any(
-                _dir_is_same_or_inside(norm_path, root) and norm_path != root for root in configured_dirs
-            ):
+            matching_roots = [
+                root for root in configured_dirs
+                if _dir_is_same_or_inside(norm_path, root) and norm_path != root
+            ]
+            if not matching_roots:
                 raise RouteError(
                     400,
                     f"Refused to delete image outside configured imageDirs ({', '.join(configured_dirs)}): {raw_path_s}",
                     code="FORBIDDEN_IMAGE_PATH",
                 )
+            matched_root = max(matching_roots, key=len)
+            rel_posix = posixpath.relpath(norm_path, matched_root)
+            rel_parts = [seg for seg in rel_posix.split("/") if seg]
+            if not rel_parts or any(seg in (".", "..") for seg in rel_parts) or not rel_parts[-1].endswith(".sqsh"):
+                raise RouteError(
+                    400,
+                    f"Invalid relative container image path under {matched_root}: {raw_path!r}",
+                    code="INVALID_IMAGE_PATH",
+                )
 
-            # Enforce zero symlink escape on parent directory and target file (O_NOFOLLOW / lstat)
-            p = Path(norm_path)
-            parent = p.parent
-            try:
-                # Reject any symlink in parent or target
-                if parent.is_symlink():
-                    raise RouteError(400, f"Refused symlinked image directory: {parent}", code="SYMLINK_REFUSED")
-                resolved_parent = str(parent.resolve())
-                if os.name != "nt":
-                    if not any(
-                        _dir_is_same_or_inside(resolved_parent, str(Path(r).resolve()))
-                        for r in configured_dirs
-                        if Path(r).exists()
-                    ):
-                        raise RouteError(
-                            400,
-                            f"Resolved parent directory escapes configured imageDirs: {resolved_parent}",
-                            code="FORBIDDEN_IMAGE_PATH",
-                        )
-                st = os.lstat(p)
-            except RouteError:
-                raise
-            except FileNotFoundError as exc:
-                raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
-            except OSError as exc:
-                raise RouteError(500, f"Failed to inspect image {norm_path}: {exc}", code="DELETE_FAILED") from exc
-
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise RouteError(400, f"Refused non-regular or symlinked image path: {norm_path}", code="SYMLINK_REFUSED")
-
-            # Use O_NOFOLLOW verification when available on POSIX before unlink
+            supports_dir_fd = getattr(os, "supports_dir_fd", set())
+            o_directory = getattr(os, "O_DIRECTORY", 0)
             o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-            if o_nofollow:
-                try:
-                    fd = os.open(str(p), os.O_RDONLY | o_nofollow)
-                    try:
-                        fst = os.fstat(fd)
-                        if not stat.S_ISREG(fst.st_mode):
-                            raise RouteError(400, f"Refused non-regular image path: {norm_path}", code="SYMLINK_REFUSED")
-                    finally:
-                        os.close(fd)
-                except RouteError:
-                    raise
-                except OSError as exc:
-                    raise RouteError(400, f"Refused unsafe image path (O_NOFOLLOW): {exc}", code="SYMLINK_REFUSED") from exc
+            use_dir_fd = (
+                bool(o_directory)
+                and bool(o_nofollow)
+                and os.open in supports_dir_fd
+                and os.lstat in supports_dir_fd
+                and os.unlink in supports_dir_fd
+            )
 
-            try:
-                os.unlink(p)
-            except FileNotFoundError as exc:
-                raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
-            except OSError as exc:
-                raise RouteError(500, f"Failed to delete image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+            if use_dir_fd:
+                dir_flags = os.O_RDONLY | o_directory | o_nofollow
+                cur_fd = -1
+                try:
+                    try:
+                        cur_fd = os.open(matched_root, dir_flags)
+                    except FileNotFoundError as exc:
+                        raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                    except PermissionError as exc:
+                        raise RouteError(403, f"Permission denied opening image root: {matched_root}", code="FORBIDDEN") from exc
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                            raise RouteError(400, f"Refused symlinked image root: {matched_root}", code="SYMLINK_REFUSED") from exc
+                        raise RouteError(500, f"Failed to open image root {matched_root}: {exc}", code="DELETE_FAILED") from exc
+
+                    for seg in rel_parts[:-1]:
+                        try:
+                            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                        except FileNotFoundError as exc:
+                            raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                        except PermissionError as exc:
+                            raise RouteError(403, f"Permission denied traversing image directory: {norm_path}", code="FORBIDDEN") from exc
+                        except OSError as exc:
+                            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                                raise RouteError(
+                                    400,
+                                    f"Refused symlinked image directory segment: {seg}",
+                                    code="SYMLINK_REFUSED",
+                                ) from exc
+                            raise RouteError(500, f"Failed to traverse image directory {norm_path}: {exc}", code="DELETE_FAILED") from exc
+                        os.close(cur_fd)
+                        cur_fd = next_fd
+
+                    filename = rel_parts[-1]
+                    try:
+                        st = os.lstat(filename, dir_fd=cur_fd)
+                    except FileNotFoundError as exc:
+                        raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                    except PermissionError as exc:
+                        raise RouteError(403, f"Permission denied inspecting image: {norm_path}", code="FORBIDDEN") from exc
+                    except OSError as exc:
+                        raise RouteError(500, f"Failed to inspect image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        raise RouteError(400, f"Refused non-regular or symlinked image path: {norm_path}", code="SYMLINK_REFUSED")
+
+                    try:
+                        os.unlink(filename, dir_fd=cur_fd)
+                    except FileNotFoundError as exc:
+                        raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                    except PermissionError as exc:
+                        raise RouteError(403, f"Permission denied deleting image: {norm_path}", code="FORBIDDEN") from exc
+                    except OSError as exc:
+                        raise RouteError(500, f"Failed to delete image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+                finally:
+                    if cur_fd >= 0:
+                        try:
+                            os.close(cur_fd)
+                        except OSError:
+                            pass
+            else:
+                # Non-dir_fd fallback (e.g. Windows dev/test environment)
+                cur_p = Path(matched_root)
+                if cur_p.is_symlink():
+                    raise RouteError(400, f"Refused symlinked image root: {matched_root}", code="SYMLINK_REFUSED")
+                for seg in rel_parts[:-1]:
+                    cur_p = cur_p / seg
+                    if cur_p.is_symlink():
+                        raise RouteError(400, f"Refused symlinked image directory: {cur_p}", code="SYMLINK_REFUSED")
+                p = cur_p / rel_parts[-1]
+                try:
+                    st = os.lstat(p)
+                except FileNotFoundError as exc:
+                    raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                except PermissionError as exc:
+                    raise RouteError(403, f"Permission denied inspecting image: {norm_path}", code="FORBIDDEN") from exc
+                except OSError as exc:
+                    raise RouteError(500, f"Failed to inspect image {norm_path}: {exc}", code="DELETE_FAILED") from exc
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    raise RouteError(400, f"Refused non-regular or symlinked image path: {norm_path}", code="SYMLINK_REFUSED")
+                try:
+                    os.unlink(p)
+                except FileNotFoundError as exc:
+                    raise RouteError(404, f"Container image not found: {norm_path}", code="IMAGE_NOT_FOUND") from exc
+                except PermissionError as exc:
+                    raise RouteError(403, f"Permission denied deleting image: {norm_path}", code="FORBIDDEN") from exc
+                except OSError as exc:
+                    raise RouteError(500, f"Failed to delete image {norm_path}: {exc}", code="DELETE_FAILED") from exc
 
             ctx.store.record_event(
                 level="info",

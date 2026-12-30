@@ -65,10 +65,15 @@
 // Enroot tag on exactly the container-capable candidate rows, and the launch panel's 容器环境
 // section (folded by default, hidden in borrow mode; opening it reads `GET /api/plugins/jobs/containers`
 // once without ?refresh=1; cached .sqsh chips with GiB sizes and the preset chips match the Hub; a
-// preset fills the image field; inline errors block submit; auto-excluded unsupported candidates;
-// advanced options; zero overflow / idle GPU / middle dots with every fold open). On the desktop the
-// inline 拉取镜像到共享盘 import runs once (POST …/containers/import, job id shown, 使用此路径) and
-// its job is cancelled again. Review shots desktop-launch-container.png / mobile-launch-container-390.png.
+// preset fills the image field; inline errors block submit and stay flagged on a folded 高级选项;
+// auto-excluded unsupported candidates, which the launch summary's 立即开始 count / 空闲最多 never
+// count; advanced options; zero overflow / idle GPU / middle dots with every fold open). On the
+// desktop the inline 拉取镜像到共享盘 import runs once (POST …/containers/import, job id shown,
+// 使用此路径), its job is cancelled again and 刷新 drops it from the running / queued lanes. Job
+// 102's logs dialog shows its container block (image, option chips, mounts) at both widths
+// (checkContainerLogs). Review shots desktop-launch-container.png / mobile-launch-container-390.png
+// (the 容器环境 section alone, shot clear of the sticky top bar) and desktop-job-logs-container.png /
+// mobile-job-logs-container-390.png.
 // Fails on ANY console.error, page error or 4xx/5xx. Only the
 // hub's own --mock data is used (no request interception; `/api/preemption/status` is read once up
 // front because the mock syncs its GPU overlay into snapshots on that read). Never run a frontend
@@ -300,8 +305,15 @@ async function checkJobExtras(page, tag) {
 
 // ── Enroot + Pyxis container execution (Jobs page) ───────────────────────────
 const CONTAINERS_API = "/api/plugins/jobs/containers";
-/** The --mock queue's containerized job: writable NGC PyTorch, workdir /workspace. */
-const MOCK_CONTAINER_JOB = { id: "102", hostJob: "101", image: "nvcr.io/nvidia/pytorch:25.01-py3", short: "pytorch:25.01-py3" };
+/** The --mock queue's containerized job: writable NGC PyTorch, workdir /workspace, shared folder read-only. */
+const MOCK_CONTAINER_JOB = {
+  id: "102",
+  hostJob: "101",
+  image: "nvcr.io/nvidia/pytorch:25.01-py3",
+  short: "pytorch:25.01-py3",
+  flags: ["工作目录 /workspace", "可写层"],
+  mount: "/mnt/zone-shared:/mnt/zone-shared:ro",
+};
 /** One of the two `.sqsh` images every mock Enroot node reports (6442450944 bytes). */
 const MOCK_SQSH = { path: "/mnt/zone-shared/images/pytorch-25.01-py3.sqsh", name: "pytorch-25.01-py3.sqsh", size: "6.0 GiB" };
 /** The preset the smoke clicks (one of the Hub's CONTAINER_IMAGE_PRESETS). */
@@ -333,6 +345,115 @@ async function clippedTexts(page, selector) {
   );
 }
 
+/** Room kept between a review shot and the sticky top bar / the viewport edges. */
+const SHOT_MARGIN = 24;
+
+/**
+ * Element review shot clear of the sticky top bar. A tall element (容器环境 with every fold open;
+ * on the desktop it sits in the launch panel, which scrolls itself below the bar) would otherwise
+ * be captured beyond the viewport with the bar painted across its middle. The viewport grows just
+ * enough for the element to fit fully below the bar (and inside the panel's own scroll area), the
+ * element is centred, its position is asserted, the shot taken and the viewport restored.
+ */
+async function clearElementShot(page, selector, name, tag) {
+  const el = page.locator(selector).first();
+  const vp = page.viewportSize();
+  const bar = await page.evaluate(() => {
+    const top = [...document.querySelectorAll("header")].find((h) => ["sticky", "fixed"].includes(getComputedStyle(h).position));
+    return top ? Math.ceil(top.getBoundingClientRect().height) : 0;
+  });
+  const box0 = await el.boundingBox();
+  const need = Math.ceil(box0 ? box0.height : 0) + 2 * (bar + SHOT_MARGIN);
+  const grow = Boolean(vp) && need > vp.height;
+  if (grow) {
+    await page.setViewportSize({ width: vp.width, height: need });
+    await page.waitForTimeout(300);
+  }
+  try {
+    await el.evaluate((e) => e.scrollIntoView({ block: "center", inline: "nearest" }));
+    await page.waitForTimeout(300);
+    const box = await el.boundingBox();
+    const viewH = (page.viewportSize() || { height: 0 }).height;
+    check(
+      Boolean(box) && box.y >= bar - 0.5 && box.y + box.height <= viewH + 0.5,
+      `${tag}: ${name} sits fully below the ${bar}px sticky top bar (top=${box ? Math.round(box.y) : "?"}, bottom=${box ? Math.round(box.y + box.height) : "?"} of ${viewH})`
+    );
+    await el.screenshot({ path: path.join(OUT, name) });
+    notes.push(`shot ${name}`);
+  } finally {
+    if (grow) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(300);
+    }
+  }
+}
+
+/**
+ * Job 102's logs dialog at this width: its 容器 detail shows the full image URI (never the short
+ * name), exactly the option chips of the mock job (工作目录 /workspace, 可写层) and its read-only
+ * shared-folder mount, all wrapped inside the block, the dialog and the viewport (zero horizontal
+ * overflow), with zero middle dots and zero idle GPU; a review shot, then Esc closes it and the
+ * body scroll lock is released.
+ */
+async function checkContainerLogs(page, tag, viewport, shotName) {
+  const id = MOCK_CONTAINER_JOB.id;
+  const btn = page.locator(`[data-testid="job-card"][data-job-id="${id}"] [data-testid="job-logs-button"]`);
+  if (!(await btn.waitFor({ timeout: 15_000 }).then(() => true, () => false))) {
+    check(false, `${tag}: container job ${id} offers 日志`);
+    return;
+  }
+  await btn.click();
+  const dlg = page.locator(`[data-testid="job-logs-dialog"][data-job-id="${id}"]`);
+  if (!(await dlg.waitFor({ timeout: 10_000 }).then(() => true, () => false))) {
+    check(false, `${tag}: container job ${id} logs dialog opens`);
+    return;
+  }
+  try {
+    const block = dlg.locator('[data-testid="job-log-container"]');
+    const seen = await block.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+    check(seen, `${tag}: job ${id} logs dialog shows its 容器 block`);
+    if (!seen) return;
+    await page.waitForTimeout(400);
+    const c = await block.evaluate((el) => ({
+      image: el.dataset.image || "",
+      code: ((el.querySelector("code") || {}).textContent || "").trim(),
+      flags: [...el.querySelectorAll('[data-testid="job-log-container-flag"]')].map((s) => (s.textContent || "").trim()),
+      mounts: ((el.querySelector('[data-testid="job-log-container-mounts"]') || {}).textContent || "").replace(/\s+/g, " ").trim(),
+    }));
+    check(
+      c.image === MOCK_CONTAINER_JOB.image && c.code === MOCK_CONTAINER_JOB.image,
+      `${tag}: logs 容器 block shows the full image URI (${c.code || "none"})`
+    );
+    check(
+      JSON.stringify(c.flags) === JSON.stringify(MOCK_CONTAINER_JOB.flags),
+      `${tag}: logs 容器 block shows the job's option chips (${c.flags.join(" | ") || "none"})`
+    );
+    check(c.mounts === `挂载 ${MOCK_CONTAINER_JOB.mount}`, `${tag}: logs 容器 block lists its mount (${c.mounts || "none"})`);
+    await noHorizontalOverflow(page, `${tag} container logs dialog`);
+    await overlayFits(page, '[role="dialog"]', `${tag} container logs dialog`);
+    await noInnerOverflow(
+      page,
+      '[data-testid="job-log-container"], [data-testid="job-log-container"] > span, [data-testid="job-log-container-flag"], [data-testid="job-log-container-mounts"]',
+      `${tag} logs 容器 block`
+    );
+    const escapes = await boxEscapes(
+      page,
+      '[data-testid="job-log-container"] code, [data-testid="job-log-container-flag"], [data-testid="job-log-container-mounts"]',
+      '[data-testid="job-log-container"]',
+      viewport
+    );
+    check(escapes.length === 0, `${tag}: logs 容器 image / chips / mounts inside the block and ${viewport}px (${escapes.join(", ") || "all inside"})`);
+    // zeroIdleGpu also scans the whole page (dialog included) for U+00B7 middle dots.
+    await zeroIdleGpu(page, `${tag} container logs dialog`);
+    if (shotName) await shot(page, shotName);
+  } finally {
+    await page.keyboard.press("Escape");
+    const gone = await dlg.waitFor({ state: "detached", timeout: 5_000 }).then(() => true, () => false);
+    check(gone, `${tag}: Esc closes the container job's logs dialog`);
+    await scrollUnlocked(page, `${tag} container logs dialog closed`);
+  }
+}
+
 /**
  * Enroot + Pyxis container execution on the Jobs page against the --mock Hub (3 Enroot nodes,
  * node-win-b without, 2 cached `.sqsh`, 5 presets, job 102 in a writable NGC PyTorch container).
@@ -342,15 +463,17 @@ async function clippedTexts(page, selector) {
  * badge matching the live capabilities; opening it reads `GET /api/plugins/jobs/containers` once
  * (never ?refresh=1, which would SSH-probe every node); the cached `.sqsh` chips (name + GiB) and
  * the preset chips are exactly the Hub's; a preset click fills the image field (pressed chip,
- * folded summary, launch summary, compat line auto-excluding the unsupported candidates, submit
- * unchanged); an unsafe image or workdir shows its inline error and blocks submit; the cached
- * `.sqsh` chip; the advanced fold (Hub defaults, 可写层 → RW). With `roundTrip` the inline import:
- * the POST carries only the non-empty fields, the result names the job id, 使用此路径 fills the
- * image field, the import job shows on the board and is then cancelled through
- * `POST /api/plugins/jobs/:id/cancel` (the mock is left as found). With every fold open: zero
- * horizontal overflow, every control inside the section and the viewport, chip labels untruncated,
- * zero idle GPU + zero middle dots, an element review shot. Ends with the image cleared, the
- * switches back to their defaults and the section folded.
+ * folded summary, launch summary, compat line auto-excluding the unsupported candidates, the
+ * 立即开始 count / 空闲最多 counting only the remaining capable hits, submit unchanged); an unsafe
+ * image or workdir shows its inline error and blocks submit; a folded 高级选项 / 容器环境 keeps
+ * that error flagged on its header; the cached `.sqsh` chip; the advanced fold (Hub defaults,
+ * 可写层 → RW). With `roundTrip` the inline import: the POST carries only the non-empty fields, the
+ * result names the job id, 使用此路径 fills the image field, the import job shows on the board and
+ * is then cancelled through `POST /api/plugins/jobs/:id/cancel` and 刷新 drops it from the running /
+ * queued lanes (the mock is left as found). With every fold open: zero horizontal overflow, every
+ * control inside the section and the viewport, chip labels untruncated, zero idle GPU + zero middle
+ * dots, a review shot of the section alone, fully below the sticky top bar. Ends with the image
+ * cleared, the switches back to their defaults and the section folded.
  */
 async function checkContainers(page, tag, viewport, { roundTrip = false, shotName = "" } = {}) {
   // ── Job card badge ──
@@ -508,6 +631,25 @@ async function checkContainers(page, tag, viewport, { roundTrip = false, shotNam
     unsupportedRows.every((n) => excluded.includes(n)) && excluded.every((n) => !capable.includes(n)) && (excluded.length === 0 || compatText.includes(`提交时自动排除 ${excluded.join(", ")}`)),
     `${tag}: unsupported candidates are auto-excluded (${excluded.join(", ") || "none"}; rows without Enroot ${unsupportedRows.join(", ") || "none"})`
   );
+  // The launch summary counts the container job's real pool: the auto-excluded hits are never
+  // "可立即开始" and never 空闲最多 (rows and summary read in one go, so a poll cannot split them).
+  const pool = await page.evaluate(() => {
+    const avail = document.querySelector('[data-testid="launch-availability"]');
+    const best = document.querySelector('[data-testid="launch-best"]');
+    return {
+      fits: [...document.querySelectorAll('[data-testid="candidate-row"][data-fits="true"]')].map((el) => el.dataset.node || ""),
+      hits: avail ? Number(avail.dataset.hits) : -1,
+      text: avail ? (avail.textContent || "").trim() : "",
+      best: best ? best.dataset.node || "" : null,
+    };
+  });
+  const runnable = pool.fits.filter((n) => !excluded.includes(n));
+  check(
+    pool.hits === runnable.length &&
+      (runnable.length === 0 || pool.text === `${runnable.length} 台可立即开始`) &&
+      (pool.best === null ? runnable.length === 0 : runnable.includes(pool.best)),
+    `${tag}: launch summary counts only container-capable hits (${pool.text || "none"}; 空闲最多 ${pool.best || "none"}; hits ${pool.fits.join(", ") || "none"} minus ${excluded.join(", ") || "none"})`
+  );
   check((await submit.isEnabled()) === submitBefore, `${tag}: a valid image adds no submit blocker`);
 
   // ── Unsafe image → inline error, submit blocked ──
@@ -530,7 +672,8 @@ async function checkContainers(page, tag, viewport, { roundTrip = false, shotNam
   );
 
   // ── Advanced fold ──
-  await page.locator('[data-testid="container-advanced-toggle"]').click();
+  const advToggle = page.locator('[data-testid="container-advanced-toggle"]');
+  await advToggle.click();
   await page.locator('[data-testid="container-advanced"]').waitFor({ timeout: 5_000 }).catch(() => {});
   await page.waitForTimeout(300);
   const advIds = ["container-workdir", "container-name", "container-mounts", "container-writable", "container-remap-root", "container-mount-home", "container-save"];
@@ -554,6 +697,31 @@ async function checkContainers(page, tag, viewport, { roundTrip = false, shotNam
     (await section.innerText()).includes("容器工作目录须为绝对路径") && (await submit.isDisabled()),
     `${tag}: a relative container workdir shows its inline error and blocks submit`
   );
+  // Folded, the error stays on the header: 高级选项 shows it in place of its summary, and a folded
+  // 容器环境 carries a 需修正 pill naming it (the body re-opens with the catalog already read).
+  await advToggle.click();
+  await page.locator('[data-testid="container-advanced"]').waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+  const advFlag = page.locator('[data-testid="container-advanced-toggle-error"]');
+  check(
+    (await advToggle.getAttribute("data-error")) === "true" && (await advFlag.count()) === 1 && (await advFlag.innerText()).includes("容器工作目录须为绝对路径"),
+    `${tag}: a folded 高级选项 flags its workdir error on the header (${(await advFlag.count()) ? (await advFlag.innerText()).trim() : "no flag"})`
+  );
+  await toggle.click();
+  await page.locator('[data-testid="container-body"]').waitFor({ state: "detached", timeout: 5_000 }).catch(() => {});
+  const sectionFlag = page.locator('[data-testid="container-error-flag"]');
+  check(
+    (await toggle.getAttribute("data-error")) === "true" &&
+      (await sectionFlag.count()) === 1 &&
+      (await sectionFlag.innerText()).includes("需修正") &&
+      ((await sectionFlag.locator("[title]").first().getAttribute("title")) || "").includes("容器工作目录须为绝对路径"),
+    `${tag}: a folded 容器环境 shows a 需修正 pill naming the error`
+  );
+  await toggle.click();
+  await page.locator('[data-testid="container-body"]').waitFor({ timeout: 5_000 }).catch(() => {});
+  await advToggle.click();
+  await page.locator('[data-testid="container-advanced"]').waitFor({ timeout: 5_000 }).catch(() => {});
+  await page.waitForTimeout(300);
+  check((await sectionFlag.count()) === 0 && (await advFlag.count()) === 0, `${tag}: open folds show the error inline only, no header flag`);
   await workdir.fill("/workspace");
   await page.waitForTimeout(250);
   check((await submit.isEnabled()) === submitBefore, `${tag}: an absolute workdir clears the blocker`);
@@ -606,6 +774,20 @@ async function checkContainers(page, tag, viewport, { roundTrip = false, shotNam
       } finally {
         const cancel = await page.request.post(`${BASE}/api/plugins/jobs/${encodeURIComponent(jobId)}/cancel`, { data: {} }).catch(() => null);
         check(Boolean(cancel) && cancel.status() === 200, `${tag}: import job #${jobId} cancelled again (HTTP ${cancel ? cancel.status() : 0})`);
+        // The cancel went around the UI: 刷新 re-reads the queue at once, so the job leaves the
+        // running / queued lanes (sacct history keeps it as cancelled) before any later shot,
+        // instead of lingering there until the next poll.
+        if (cancel && cancel.status() === 200) {
+          await page.locator('[data-testid="jobs-refresh"]').click({ timeout: 10_000 }).catch(() => {});
+          const left = await page
+            .waitForFunction(
+              (id) => !document.querySelector(`[data-testid="job-board"] :is([data-lane="running"], [data-lane="queued"]) [data-testid="job-card"][data-job-id="${id}"]`),
+              jobId,
+              { timeout: 15_000 }
+            )
+            .then(() => true, () => false);
+          check(left, `${tag}: after 刷新 the cancelled import job #${jobId} has left the running / queued lanes`);
+        }
       }
     }
   }
@@ -629,7 +811,7 @@ async function checkContainers(page, tag, viewport, { roundTrip = false, shotNam
   const clipped = await clippedTexts(page, '[data-testid="container-local-image"] .truncate, [data-testid="container-preset"] .truncate');
   check(clipped.length === 0, `${tag}: image chip labels fit untruncated (${clipped.join(", ") || "all fit"})`);
   await zeroIdleGpu(page, `${tag} 容器环境`);
-  if (shotName) await elementShot(page, '[data-testid="launch-panel"]', shotName);
+  if (shotName) await clearElementShot(page, '[data-testid="container-section"]', shotName, tag);
 
   // ── Leave the panel as found ──
   await workdir.fill("");
@@ -2561,6 +2743,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   // 容器环境 (Enroot / Pyxis): job 102's badge, the Enroot candidate tags, the launch panel section
   // and the inline import round trip (its job is cancelled again right away).
   await checkContainers(page, "desktop jobs", 1440, { roundTrip: true, shotName: "desktop-launch-container.png" });
+  await checkContainerLogs(page, "desktop jobs", 1440, "desktop-job-logs-container.png");
 
   await page.mouse.move(5, 5);
   // Dismiss all transient toasts and wait until the exit animation fully removes them from the DOM.
@@ -2815,6 +2998,7 @@ async function waitBorrowState(page, id, state, timeout = 15_000) {
   await noHorizontalOverflow(m, "mobile jobs (borrow off)");
   // 容器环境 at 390: badge, Enroot tags, section open with every fold, nothing clips or scrolls sideways.
   await checkContainers(m, "mobile jobs", 390, { shotName: "mobile-launch-container-390.png" });
+  await checkContainerLogs(m, "mobile jobs", 390, "mobile-job-logs-container-390.png");
 
   await toTop(m);
   await shot(m, "mobile-jobs-390.png", true);

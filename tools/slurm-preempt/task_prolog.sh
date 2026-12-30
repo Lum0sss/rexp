@@ -79,5 +79,10 @@ printf 'export REXP_GATE_SHM=%s\n' "$SHM_PATH"
 printf 'export REXP_GATE_SOCK=%s\n' "$GATE_SOCK"
 printf 'export PYTORCH_CUDA_ALLOC_CONF=%s\n' "$NEW_CUDA_ALLOC"
 printf 'export PYTORCH_ALLOC_CONF=%s\n' "$NEW_PYTORCH_ALLOC"
-printf 'export LD_PRELOAD=%s\n' "$NEW_PRELOAD"
+# Skip host-side LD_PRELOAD inside Pyxis/Enroot containers where host GATE_LIB may not exist or match container glibc
+if [ -z "${PYXIS_CONTAINER_IMAGE:-}" ] \
+    && [ -z "${SLURM_SPANK__SLURM_SPANK_OPTION_pyxis_container_image:-}" ] \
+    && [ -z "${ENROOT_ROOTFS:-}" ]; then
+    printf 'export LD_PRELOAD=%s\n' "$NEW_PRELOAD"
+fi
 exit 0

@@ -65,6 +65,7 @@ _MAX_RELPATH_DEPTH = 64
 _MAX_TARGET_DIR_LEN = 512
 _MAX_LABEL_LEN = 128
 _WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_STAGE_TARGET_FORBIDDEN_CHARS = frozenset(",:;|&$`()<>\n\r'\"\\!*?{}[]~")
 
 _FORBIDDEN_EXACT_TARGET_DIRS: tuple[str, ...] = ("/", "/home", "/root")
 _FORBIDDEN_SYSTEM_ROOTS: tuple[str, ...] = (
@@ -219,6 +220,11 @@ def validate_stage_target_dir(raw_dir: Any) -> str | None:
         raise JobStageError(f"stageTargetDir exceeds maximum length ({_MAX_TARGET_DIR_LEN})", code="INVALID_STAGE_TARGET_DIR")
     if "\x00" in text or _has_control_or_bidi(text):
         raise JobStageError("stageTargetDir contains invalid control/bidi characters", code="INVALID_STAGE_TARGET_DIR")
+    if any(ch in _STAGE_TARGET_FORBIDDEN_CHARS for ch in text):
+        raise JobStageError(
+            f"stageTargetDir contains forbidden punctuation or shell metacharacters: {raw_dir!r}",
+            code="INVALID_STAGE_TARGET_DIR",
+        )
     if "\\" in text or not text.startswith("/"):
         raise JobStageError(f"stageTargetDir must be a clean absolute POSIX path: {raw_dir!r}", code="INVALID_STAGE_TARGET_DIR")
     if ".." in text.split("/"):

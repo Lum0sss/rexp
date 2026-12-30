@@ -165,6 +165,7 @@ class HubKernel:
         sse_hub: SseHub,
         router: Router,
         drain_guard_interval_s: float = 0.0,
+        mem_reclaim_interval_s: float = _DEFAULT_MEM_RECLAIM_INTERVAL_S,
     ) -> None:
         self.registry = registry
         self.event_bus = event_bus
@@ -180,7 +181,7 @@ class HubKernel:
         self.runtime_base_url: str | None = None
         self.runtime_insecure_tls: bool = False
         self.drain_guard_interval_s = max(0.0, float(drain_guard_interval_s))
-        self._mem_reclaim_interval_s = _DEFAULT_MEM_RECLAIM_INTERVAL_S
+        self._mem_reclaim_interval_s = max(0.05, float(mem_reclaim_interval_s))
         self._last_mem_reclaim_mono = time.monotonic()
         self._bg_stop = threading.Event()
         self._bg_thread: threading.Thread | None = None
@@ -188,6 +189,13 @@ class HubKernel:
             self._bg_thread = threading.Thread(
                 target=self._drain_guard_loop,
                 name="rexp-drain-guard",
+                daemon=True,
+            )
+            self._bg_thread.start()
+        else:
+            self._bg_thread = threading.Thread(
+                target=self._housekeeping_loop,
+                name="rexp-housekeeping",
                 daemon=True,
             )
             self._bg_thread.start()
@@ -262,6 +270,13 @@ class HubKernel:
                 self._maybe_reclaim_memory()
             except Exception as exc:
                 _LOG.debug("Periodic memory reclaim failed: %s", exc)
+
+    def _housekeeping_loop(self) -> None:
+        while not self._bg_stop.wait(self._mem_reclaim_interval_s):
+            try:
+                self._maybe_reclaim_memory()
+            except Exception as exc:
+                _LOG.debug("Periodic housekeeping memory reclaim failed: %s", exc)
 
     @property
     def hub_store(self) -> HubStore:

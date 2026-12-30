@@ -7,6 +7,7 @@ import {
   containerErrors,
   containerFlags,
   containerPayload,
+  containerPool,
   containerSupportFromCaps,
   containerTitle,
   deriveSqshFilename,
@@ -126,6 +127,10 @@ test("imageError: OCI URIs and absolute .sqsh paths pass, unsafe values are refu
     ["a/../b", /\.\./],
     ["/mnt/x/image.tar", /\.sqsh/],
     ["/etc/images/a.sqsh", /受保护/],
+    ["/mnt/zone-shared/images/a.sqsh/", /不能以 \/ 结尾/],
+    ["/mnt/zone-shared/images/a.sqsh//", /不能以 \/ 结尾/],
+    ["/boot/a.sqsh", /受保护/],
+    ["/var/lib/slurm/a.sqsh", /受保护/],
     ["a//b", /registry/],
     ["a/", /registry/],
     ["_bad", /registry/],
@@ -146,6 +151,8 @@ test("mountError: host:ctr[:ro|rw] with clean absolute paths, protected host pat
   assert.match(mountError("/etc/slurm:/slurm") ?? "", /受保护/);
   assert.match(mountError("/home/u/.ssh:/k:ro") ?? "", /受保护/);
   assert.match(mountError("/var:/v") ?? "", /受保护/, "a parent of a protected root is refused too");
+  assert.match(mountError("/run/munge:/run/munge:ro") ?? "", /受保护/, "the MUNGE socket never enters a container");
+  assert.match(mountError("/var/lib/munge:/m") ?? "", /受保护/);
   assert.match(mountError("/a/../etc:/x") ?? "", /\.\./);
 });
 
@@ -157,6 +164,25 @@ test("isForbiddenHostPath: system roots, their parents and any .ssh segment", ()
   assert.equal(isForbiddenHostPath("/root/.SSH/id"), true);
   assert.equal(isForbiddenHostPath("/etcetera"), false);
   assert.equal(isForbiddenHostPath("/mnt/zone-shared"), false);
+});
+
+test("isForbiddenHostPath: same roots as the Hub's _CONTAINER_FORBIDDEN_ROOTS (boot, MUNGE, Slurm state)", () => {
+  for (const p of [
+    "/boot",
+    "/boot/efi",
+    "/run/munge",
+    "/run/munge/munge.socket.2",
+    "/var/run/munge",
+    "/var/lib/munge/munge.seed",
+    "/var/lib/slurm",
+    "/var/lib/slurm/slurmd/job00102",
+    "/var/lib",
+  ]) {
+    assert.equal(isForbiddenHostPath(p), true, p);
+  }
+  for (const p of ["/bootstrap", "/var/lib/docker", "/run/user/1000", "/var/lib/slurm-backup"]) {
+    assert.equal(isForbiddenHostPath(p), false, p);
+  }
 });
 
 test("containerErrors: inline errors only once an image is set", () => {
@@ -182,6 +208,8 @@ test("containerErrors: inline errors only once an image is set", () => {
   const many = Array.from({ length: 33 }, (_, i) => `/d${i}:/c${i}`).join("\n");
   assert.match(containerErrors(draft({ image: "python:3.12-slim", mounts: many })).mounts ?? "", /32/);
   assert.match(containerErrors(draft({ image: "python:3.12-slim", save: "/proc/x.sqsh" })).save ?? "", /受保护/);
+  assert.match(containerErrors(draft({ image: "python:3.12-slim", save: "/mnt/zone-shared/images/env.sqsh/" })).save ?? "", /不能以 \/ 结尾/);
+  assert.match(containerErrors(draft({ image: "/mnt/zone-shared/images/a.sqsh/" })).image ?? "", /不能以 \/ 结尾/);
   for (const msg of Object.values(e)) assert.ok(!String(msg).includes(DOT), "no middle dot");
 });
 
@@ -240,9 +268,28 @@ test("containerCompat: pinned node must support it; otherwise unsupported candid
   const unknownPool = containerCompat({ supported: [], unsupported: [], unknown: ["n1"] }, null, ["n1"]);
   assert.equal(unknownPool.tone, "warn");
   assert.equal(unknownPool.blocker, null);
-  for (const c of [pinnedBad, pinnedOk, pinnedUnknown, free, onlyWin, unknownPool]) {
+  assert.equal(unknownPool.text, "候选机器尚未探测容器运行时，提交时由 Hub 校验");
+  // No capable candidate yet, some unprobed, some known-unsupported: the dropped ones are still named.
+  const unknownAndWin = containerCompat({ supported: [], unsupported: ["node-win-b"], unknown: ["n1"] }, null, ["n1", "node-win-b"]);
+  assert.equal(unknownAndWin.tone, "warn");
+  assert.equal(unknownAndWin.blocker, null);
+  assert.deepEqual(unknownAndWin.autoExcluded, ["node-win-b"]);
+  assert.equal(unknownAndWin.text, "候选机器尚未探测容器运行时，由 Hub 校验，提交时自动排除 node-win-b");
+  for (const c of [pinnedBad, pinnedOk, pinnedUnknown, free, onlyWin, unknownPool, unknownAndWin]) {
     assert.ok(!c.text.includes(DOT) && !(c.blocker ?? "").includes(DOT), "no middle dot");
   }
+});
+
+test("containerPool: the launch summary counts only candidates a container job can land on", () => {
+  const hits = [{ name: "node-win-b", available: 4 }, { name: "node-main", available: 2 }, { name: "node-flagship", available: 1 }];
+  const free = containerCompat(SUPPORT, null, hits.map((c) => c.name));
+  const pool = containerPool(hits, free);
+  assert.deepEqual(pool.map((c) => c.name), ["node-main", "node-flagship"], "the unsupported top hit is dropped, order kept");
+  assert.equal(pool[0].name, "node-main", "空闲最多 is the best capable machine");
+  assert.deepEqual(containerPool(hits, null), hits, "no image: the picker's own result");
+  assert.notEqual(containerPool(hits, null), hits, "always a new array (the caller memoises)");
+  assert.deepEqual(containerPool(hits, containerCompat(SUPPORT, "node-main", ["node-main"])), hits, "a pin auto-excludes nothing");
+  assert.deepEqual(containerPool([{ name: "node-win-b" }], containerCompat(SUPPORT, null, ["node-win-b"])), [], "all unsupported: nothing left to start on");
 });
 
 // ── Hub answers ──────────────────────────────────────────────────────────────

@@ -194,6 +194,12 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     void loadPreemption(true);
   }, [reload, loadPreemption]);
 
+  // A live Enroot / Pyxis re-probe changed node support: re-read the capabilities now (support
+  // badge, compat line / blocker, Enroot tags) instead of waiting for the next caps poll.
+  const refreshCaps = useCallback(() => {
+    void reload();
+  }, [reload]);
+
   const afterChange = useCallback(() => {
     // A write (submit / cancel, borrow included) must show its effect at once, back-off or not.
     preemptRetryAtRef.current = 0;
@@ -248,6 +254,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               onClick={refreshNow}
               disabled={refreshing}
               title="立即刷新调度器状态与队列"
+              data-testid="jobs-refresh"
               className="-my-1 -mr-1.5"
             >
               刷新
@@ -302,6 +309,7 @@ export const JobsPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
               preemption={preemption}
               containerSupport={containerSupport}
               onSubmitted={afterChange}
+              onRefreshCaps={refreshCaps}
             />
           </div>
           {historyWarning && (

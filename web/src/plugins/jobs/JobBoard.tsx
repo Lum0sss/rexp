@@ -354,7 +354,7 @@ const JobCard = memo(function JobCard({
             title={containerTitle(container)}
             className="inline-flex h-4 min-w-0 max-w-full items-center gap-1 rounded bg-surface-2 px-1 font-mono text-[10.5px] leading-4 text-ink-2 ring-1 ring-inset ring-line"
           >
-            <Box className="size-3 shrink-0 text-ink-4" aria-label="容器" />
+            <Box className="size-3 shrink-0 text-ink-4" aria-hidden="true" />
             <span className="min-w-0 max-w-[22ch] truncate">{shortImageName(container.image)}</span>
             {container.writable && <span className="shrink-0 font-sans text-[9.5px] font-semibold text-accent">RW</span>}
           </span>

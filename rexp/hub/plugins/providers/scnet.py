@@ -7,6 +7,7 @@ and Notebook list/detail/start/stop/release. Never hardcodes or logs AK/SK/token
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 import hashlib
 import hmac
 import json
@@ -303,6 +304,7 @@ class SCNetProvider:
         headers: Mapping[str, str] | None = None,
         idempotent: bool | None = None,
         timeout_s: float | None = None,
+        retries: int | None = None,
     ) -> Any:
         req_headers: dict[str, str] = {}
         if token:
@@ -310,6 +312,7 @@ class SCNetProvider:
         if headers:
             req_headers.update(headers)
         eff_timeout = float(self.timeout_s) if timeout_s is None else min(float(self.timeout_s), max(0.05, float(timeout_s)))
+        eff_retries = self.get_retries if retries is None else max(0, int(retries))
         if self._custom_http:
             res = self._http(url, method=method, headers=req_headers, body=body, timeout_s=eff_timeout)
         else:
@@ -319,7 +322,7 @@ class SCNetProvider:
                 headers=req_headers,
                 body=body,
                 timeout_s=eff_timeout,
-                get_retries=self.get_retries,
+                get_retries=eff_retries,
                 retry_backoff_s=self.retry_backoff_s,
                 idempotent=idempotent,
             )
@@ -327,7 +330,12 @@ class SCNetProvider:
             raise RuntimeError(f"SCNet {_strip_url_query(url)}: {res.get('code')} {res.get('msg')}")
         return res.get("data")
 
-    def _get_tokens(self) -> list[dict[str, Any]]:
+    def _get_tokens(
+        self,
+        *,
+        timeout_s: float | None = None,
+        retries: int | None = None,
+    ) -> list[dict[str, Any]]:
         now_ms = int(time.time() * 1000)
         with self._lock:
             has_usable_token = any(bool(c.get("token")) for c in self._tokens_cache)
@@ -357,6 +365,8 @@ class SCNetProvider:
                 method="POST",
                 headers={"user": user, "accessKey": ak, "signature": sig, "timestamp": ts},
                 idempotent=True,
+                timeout_s=timeout_s,
+                retries=retries,
             )
             fresh = [item for item in data if isinstance(item, Mapping)] if isinstance(data, list) else []
             with self._lock:
@@ -382,22 +392,37 @@ class SCNetProvider:
             regions.append({"clusterId": cid, "clusterName": cname})
         return regions
 
-    def _region_token(self, cluster_id: str) -> str:
-        for item in self._get_tokens():
+    def _region_token(
+        self,
+        cluster_id: str,
+        *,
+        timeout_s: float | None = None,
+        retries: int | None = None,
+    ) -> str:
+        for item in self._get_tokens(timeout_s=timeout_s, retries=retries):
             if str(item.get("clusterId")) == str(cluster_id) and item.get("token"):
                 return str(item["token"])
         raise RuntimeError(f"SCNet region token unavailable for cluster {cluster_id}")
 
-    def _get_center(self, cluster_id: str, *, timeout_s: float | None = None) -> dict[str, Any]:
+    def _get_center(
+        self,
+        cluster_id: str,
+        *,
+        timeout_s: float | None = None,
+        token: str | None = None,
+        retries: int | None = None,
+    ) -> dict[str, Any]:
         cid = str(cluster_id)
         with self._lock:
             cached = self._centers_cache.get(cid)
             if cached and (time.time() - cached.get("_at", 0)) < 3600:
                 return dict(cached)
+        eff_token = token or self._region_token(cid, timeout_s=timeout_s, retries=retries)
         data = self._call(
             f"{self._www_base}/ac/openapi/v2/center",
-            token=self._region_token(cid),
+            token=eff_token,
             timeout_s=timeout_s,
+            retries=retries,
         ) or {}
 
         def _pick(items: Any) -> str:
@@ -424,8 +449,15 @@ class SCNetProvider:
             self._centers_cache[cid] = center
         return dict(center)
 
-    def _ai_base(self, cluster_id: str, *, timeout_s: float | None = None) -> str:
-        raw = self._get_center(cluster_id, timeout_s=timeout_s).get("aiUrl", "").rstrip("/")
+    def _ai_base(
+        self,
+        cluster_id: str,
+        *,
+        timeout_s: float | None = None,
+        token: str | None = None,
+        retries: int | None = None,
+    ) -> str:
+        raw = self._get_center(cluster_id, timeout_s=timeout_s, token=token, retries=retries).get("aiUrl", "").rstrip("/")
         if not raw:
             raise RuntimeError(f"SCNet region {cluster_id} does not expose an enabled aiUrl")
         _validate_http_url(raw)
@@ -483,31 +515,48 @@ class SCNetProvider:
             else min(25.0, max(5.0, float(self.timeout_s) * 2.5))
         )
         deadline = time.monotonic() + eff_budget_s
-        regions = [t for t in self._get_tokens() if str(t.get("clusterId")) != "0" and t.get("token")]
+
+        def _budget_retries(rem_s: float) -> int:
+            if rem_s < (float(self.timeout_s) + float(self.retry_backoff_s) + 1.0):
+                return 0
+            return self.get_retries
+
+        tok_rem = max(0.05, deadline - time.monotonic())
+        regions = [
+            t
+            for t in self._get_tokens(
+                timeout_s=min(float(self.timeout_s), tok_rem),
+                retries=_budget_retries(tok_rem),
+            )
+            if str(t.get("clusterId")) != "0" and t.get("token")
+        ]
         instances: list[dict[str, Any]] = []
         region_errors: dict[str, str] = {}
-        for r in regions:
+
+        def _probe_region(r: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
             cid = str(r["clusterId"])
             rem = deadline - time.monotonic()
             if rem <= 0.0:
-                region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
-                continue
+                return [], f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
+            r_insts: list[dict[str, Any]] = []
+            r_err: str | None = None
             try:
-                req_timeout = min(float(self.timeout_s), max(0.05, rem))
-                base = self._ai_base(cid, timeout_s=req_timeout)
                 token = str(r["token"])
+                req_timeout = min(float(self.timeout_s), max(0.05, rem))
+                base = self._ai_base(cid, timeout_s=req_timeout, token=token, retries=_budget_retries(rem))
                 page = 1
                 seen: set[str] = set()
                 while page <= _MAX_PAGES:
                     page_rem = deadline - time.monotonic()
                     if page_rem <= 0.0:
-                        region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
+                        r_err = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
                         break
                     data = (
                         self._call(
                             f"{base}/notebook/list?size=100&page={page}",
                             token=token,
                             timeout_s=min(float(self.timeout_s), max(0.05, page_rem)),
+                            retries=_budget_retries(page_rem),
                         )
                         or {}
                     )
@@ -519,7 +568,7 @@ class SCNetProvider:
                         if not nid or nid in seen:
                             continue
                         seen.add(nid)
-                        instances.append(
+                        r_insts.append(
                             {
                                 "id": nid,
                                 "provider": self.id,
@@ -537,8 +586,44 @@ class SCNetProvider:
                         break
                     page += 1
             except Exception as exc:
-                region_errors[cid] = str(exc)
-                continue
+                r_err = str(exc)
+            return r_insts, r_err
+
+        if len(regions) <= 1:
+            for r in regions:
+                cid = str(r["clusterId"])
+                r_insts, r_err = _probe_region(r)
+                instances.extend(r_insts)
+                if r_err:
+                    region_errors[cid] = r_err
+        else:
+            pool = ThreadPoolExecutor(
+                max_workers=min(4, len(regions)),
+                thread_name_prefix="rexp-scnet-region",
+            )
+            try:
+                fut_to_cid = {pool.submit(_probe_region, r): str(r["clusterId"]) for r in regions}
+                rem_wait = max(0.0, deadline - time.monotonic())
+                done_set, not_done = futures_wait(list(fut_to_cid.keys()), timeout=rem_wait)
+                for fut in done_set:
+                    cid = fut_to_cid[fut]
+                    try:
+                        r_insts, r_err = fut.result()
+                        instances.extend(r_insts)
+                        if r_err:
+                            region_errors[cid] = r_err
+                    except Exception as exc:
+                        region_errors[cid] = str(exc)
+                for fut in not_done:
+                    cid = fut_to_cid[fut]
+                    fut.cancel()
+                    region_errors[cid] = f"SCNet list_instances budget exceeded ({eff_budget_s:g}s)"
+            finally:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
+
         result: dict[str, Any] = {"configured": True, "provider": self.id, "instances": instances}
         if region_errors:
             result["regionErrors"] = region_errors

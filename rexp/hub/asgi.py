@@ -1306,6 +1306,8 @@ def create_hub_asgi_app(
                 return
 
             eff_receive: Receive = receive
+            updated_content_length: int | None = None
+            batch_errors: list[dict[str, Any]] = []
             if method == "POST":
                 raw_cl = (headers.get("content-length") or "").strip()
                 if raw_cl.isdigit() and int(raw_cl) > _MAX_JSON_BODY_BYTES:
@@ -1365,17 +1367,26 @@ def create_hub_asgi_app(
                         return
                     # Normalize camelCase <-> snake_case tool arguments before FastMCP Pydantic validation,
                     # returning JSON-RPC -32602 on conflicting duplicates or unknown parameters (1:1 with stdlib /mcp).
-                    rpc_items = parsed_rpc if isinstance(parsed_rpc, list) else ([parsed_rpc] if isinstance(parsed_rpc, dict) else [])
+                    is_batch_rpc = isinstance(parsed_rpc, list)
+                    rpc_items = parsed_rpc if is_batch_rpc else ([parsed_rpc] if isinstance(parsed_rpc, dict) else [])
                     mutated_rpc = False
+                    batch_errors: list[dict[str, Any]] = []
+                    remaining_batch_items: list[Any] = []
                     for rpc_item in rpc_items:
                         if not isinstance(rpc_item, dict) or rpc_item.get("method") != "tools/call":
+                            if is_batch_rpc:
+                                remaining_batch_items.append(rpc_item)
                             continue
                         rpc_params = rpc_item.get("params")
                         if not isinstance(rpc_params, dict):
+                            if is_batch_rpc:
+                                remaining_batch_items.append(rpc_item)
                             continue
                         rpc_tname = rpc_params.get("name")
                         rpc_args = rpc_params.get("arguments")
                         if not isinstance(rpc_tname, str) or rpc_tname not in _TOOLS_BY_NAME or not isinstance(rpc_args, dict):
+                            if is_batch_rpc:
+                                remaining_batch_items.append(rpc_item)
                             continue
                         norm_args, norm_err = normalize_mcp_tool_arguments(rpc_tname, rpc_args)
                         if norm_err is None:
@@ -1393,14 +1404,27 @@ def create_hub_asgi_app(
                                     "message": norm_err,
                                 },
                             }
-                            resp = _json_resp(200, err_payload)
-                            await resp(scope, receive, send)
-                            return
+                            if not is_batch_rpc:
+                                resp = _json_resp(200, err_payload)
+                                await resp(scope, receive, send)
+                                return
+                            if "id" in rpc_item:
+                                batch_errors.append(err_payload)
+                            mutated_rpc = True
+                            continue
                         if norm_args != rpc_args:
                             rpc_params["arguments"] = norm_args
                             mutated_rpc = True
+                        if is_batch_rpc:
+                            remaining_batch_items.append(rpc_item)
+                    if is_batch_rpc and batch_errors and not remaining_batch_items:
+                        resp = _json_resp(200, batch_errors)
+                        await resp(scope, receive, send)
+                        return
                     if mutated_rpc:
-                        buffered_body = json.dumps(parsed_rpc, ensure_ascii=False).encode("utf-8")
+                        outbound_rpc = remaining_batch_items if is_batch_rpc else parsed_rpc
+                        buffered_body = json.dumps(outbound_rpc, ensure_ascii=False).encode("utf-8")
+                        updated_content_length = len(buffered_body)
                 sent_body = False
 
                 async def _capped_receive() -> dict[str, Any]:
@@ -1417,6 +1441,44 @@ def create_hub_asgi_app(
                 forward_scope = dict(scope)
                 forward_scope["path"] = "/mcp"
                 forward_scope["raw_path"] = b"/mcp"
+                if updated_content_length is not None:
+                    rewritten_headers = [
+                        (hk, hv)
+                        for (hk, hv) in (scope.get("headers") or [])
+                        if hk.lower() != b"content-length"
+                    ]
+                    rewritten_headers.append((b"content-length", str(updated_content_length).encode("ascii")))
+                    forward_scope["headers"] = rewritten_headers
+                if batch_errors:
+                    captured_status = 200
+                    captured_chunks: list[bytes] = []
+
+                    async def _capture_send(message: dict[str, Any]) -> None:
+                        nonlocal captured_status
+                        mtype = message.get("type")
+                        if mtype == "http.response.start":
+                            captured_status = int(message.get("status", 200))
+                        elif mtype == "http.response.body":
+                            chunk = message.get("body") or b""
+                            if chunk:
+                                captured_chunks.append(chunk)
+
+                    await mcp_starlette_app(forward_scope, eff_receive, _capture_send)
+                    merged_batch: list[Any] = []
+                    raw_downstream = b"".join(captured_chunks)
+                    if captured_status == 200 and raw_downstream:
+                        try:
+                            ds_parsed = json.loads(raw_downstream.decode("utf-8"))
+                            if isinstance(ds_parsed, list):
+                                merged_batch.extend(ds_parsed)
+                            elif isinstance(ds_parsed, dict):
+                                merged_batch.append(ds_parsed)
+                        except (UnicodeDecodeError, ValueError):
+                            pass
+                    merged_batch.extend(batch_errors)
+                    resp = _json_resp(200, merged_batch)
+                    await resp(scope, receive, send)
+                    return
                 await mcp_starlette_app(forward_scope, eff_receive, send)
             finally:
                 auth_context_var.reset(token)

@@ -1389,18 +1389,8 @@ def normalize_tool_arguments(
     for raw_key, raw_val in arguments.items():
         key_str = str(raw_key)
         canonical = alias_map.get(key_str, key_str)
-        if canonical in normalized:
-            prev_val = normalized[canonical]
-            if _values_conflict(prev_val, raw_val):
-                prev_key = sources[canonical]
-                return (
-                    normalized,
-                    f"Conflicting duplicate parameters for {tool_name}: '{prev_key}' and '{key_str}' "
-                    f"both map to '{canonical}'",
-                )
-            continue
         val = raw_val
-        # Normalize nested inline file dicts (`content_base64` <-> `contentBase64`)
+        # Normalize nested inline file dicts (`content_base64` <-> `contentBase64`) BEFORE duplicate checks
         if canonical in ("files", "inline_files") and isinstance(raw_val, list):
             clean_files: list[Any] = []
             for idx, item in enumerate(raw_val):
@@ -1418,6 +1408,16 @@ def normalize_tool_arguments(
                 else:
                     clean_files.append(item)
             val = clean_files
+        if canonical in normalized:
+            prev_val = normalized[canonical]
+            if _values_conflict(prev_val, val):
+                prev_key = sources[canonical]
+                return (
+                    normalized,
+                    f"Conflicting duplicate parameters for {tool_name}: '{prev_key}' and '{key_str}' "
+                    f"both map to '{canonical}'",
+                )
+            continue
         normalized[canonical] = val
         sources[canonical] = key_str
     return normalized, None

@@ -1,7 +1,7 @@
 """Business logic for the Central Hub (node onboarding, aggregation, auth, scoped routing)."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 import logging
 import re
@@ -110,7 +110,7 @@ class HubService:
         try:
             futs = [self._node_pool_executor.submit(fn, n) for n in nodes]
             return [f.result() for f in futs]
-        except RuntimeError:
+        except (RuntimeError, CancelledError):
             return [fn(n) for n in nodes]
 
     def close(self) -> None:
@@ -1035,6 +1035,12 @@ class HubService:
         try:
             actor = f"{session['role']}:{session['username']}" if session else "central-hub"
             nodes = self.store.list_nodes(include_secret=True)
+            active_node_ids = {str(n["node_id"]) for n in nodes if n.get("node_id")}
+            with self._cache_lock:
+                for stale_nid in [nid for nid in self._initialized_nodes if nid not in active_node_ids]:
+                    self._initialized_nodes.discard(stale_nid)
+                for stale_key in [k for k in self._zero_util_since if k[0] not in active_node_ids]:
+                    self._zero_util_since.pop(stale_key, None)
             if not nodes:
                 empty = {
                     "nodes": [],

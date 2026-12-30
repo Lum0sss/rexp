@@ -417,7 +417,7 @@ class LiveClusterRunner:
         return "chunked JSON, partial-body 400, duplicate headers 400, CSRF/Host 403/415, SPA/404 verified"
 
     # ------------------------------------------------------------------
-    # 2. Streamable HTTP `/mcp` Full Lifecycle (30 tools)
+    # 2. Streamable HTTP `/mcp` Full Lifecycle (32 tools)
     # ------------------------------------------------------------------
 
     def check_mcp_full_lifecycle(self) -> str:
@@ -476,7 +476,7 @@ class LiveClusterRunner:
             if st != 400 or data.get("error", {}).get("code") != -32600:
                 raise BlackBoxFailure(f"MCP id:null expected 400/-32600, got {st} {data!r}")
 
-            # 5) Trailing slash `/mcp/` -> tools/list with 30 tools + annotations
+            # 5) Trailing slash `/mcp/` -> tools/list with 32 tools + annotations
             st, _, data, _ = _json_req(
                 conn,
                 "POST",
@@ -489,8 +489,10 @@ class LiveClusterRunner:
             tools = data.get("result", {}).get("tools") or []
             tool_names = {t["name"] for t in tools}
             if (
-                len(tools) != 30
+                len(tools) != 32
                 or "slurm_job_logs" not in tool_names
+                or "slurm_container_images" not in tool_names
+                or "slurm_import_container_image" not in tool_names
                 or "slurm_stage_files" not in tool_names
                 or "slurm_wait_jobs" not in tool_names
                 or "slurm_update_job" not in tool_names
@@ -508,12 +510,12 @@ class LiveClusterRunner:
                 or "cloud_slurm_detach" not in tool_names
             ):
                 raise BlackBoxFailure(
-                    f"Expected 30 MCP tools including slurm_job_logs, slurm_stage_files, slurm_wait_jobs, slurm_update_job, slurm_reserve_node, preemption_status, zone_storage_*, scnet_*, and cloud_slurm_*, got {len(tools)}: {sorted(tool_names)}"
+                    f"Expected 32 MCP tools including slurm_job_logs, slurm_container_images, slurm_import_container_image, slurm_stage_files, slurm_wait_jobs, slurm_update_job, slurm_reserve_node, preemption_status, zone_storage_*, scnet_*, and cloud_slurm_*, got {len(tools)}: {sorted(tool_names)}"
                 )
             if not all(isinstance(t.get("annotations"), dict) for t in tools):
                 raise BlackBoxFailure("Every MCP tool must include annotations")
 
-            # 6) slurm_history with {"limit": null}
+            # 6) slurm_history with {"limit": null} + camelCase alias & slurm_container_images check
             st, _, data, _ = _json_req(
                 conn,
                 "POST",
@@ -523,6 +525,24 @@ class LiveClusterRunner:
             )
             if st != 200 or data.get("result", {}).get("isError"):
                 raise BlackBoxFailure(f"slurm_history(limit=null) failed: {st} {data!r}")
+            st, _, data, _ = _json_req(
+                conn,
+                "POST",
+                "/mcp",
+                body={"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "monitor_snapshot", "arguments": {"minFreeVramGb": 0}}},
+                extra_headers=s_hdrs,
+            )
+            if st != 200 or data.get("result", {}).get("isError"):
+                raise BlackBoxFailure(f"monitor_snapshot(minFreeVramGb=0) camelCase alias failed: {st} {data!r}")
+            st, _, data, _ = _json_req(
+                conn,
+                "POST",
+                "/mcp",
+                body={"jsonrpc": "2.0", "id": 32, "method": "tools/call", "params": {"name": "slurm_container_images", "arguments": {"refresh": False}}},
+                extra_headers=s_hdrs,
+            )
+            if st != 200 or data.get("result", {}).get("isError"):
+                raise BlackBoxFailure(f"slurm_container_images(refresh=False) failed: {st} {data!r}")
 
             # 7) slurm_submit_job + slurm_job_logs + cancel confirm guard
             marker = f"REXP_BLACKBOX_MARKER_{uuid.uuid4().hex[:10]}"
@@ -1058,7 +1078,7 @@ class LiveClusterRunner:
                 body={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                 base_headers=self.base_headers,
             )
-            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 30:
+            if st != 200 or len((data.get("result") or {}).get("tools") or []) != 32:
                 raise BlackBoxFailure(f"TLS POST /mcp tools/list failed: {st} {data!r}")
         finally:
             conn.close()

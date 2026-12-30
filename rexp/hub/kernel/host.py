@@ -1316,16 +1316,25 @@ class PluginHost:
         self.on_demand.cancel_timers()
         self._detach_all_collectors()
         with self._lock:
+            preemption_list = [(hid, entry["plugin"]) for hid, entry in self.preemption_hooks.items()]
+            schedulers_list = [(sid, entry["plugin"]) for sid, entry in self.schedulers.items()]
             modules_list = [(mid, entry["plugin"]) for mid, entry in self.modules.items()]
             providers_list = [(pid, entry["plugin"]) for pid, entry in self.providers.items()]
             self._started = False
-        for _mid, plugin in modules_list:
+        stopped_ids: set[int] = set()
+        for _group_id, plugin in (*preemption_list, *schedulers_list, *modules_list):
+            if id(plugin) in stopped_ids:
+                continue
+            stopped_ids.add(id(plugin))
             try:
                 if hasattr(plugin, "stop"):
                     plugin.stop()
             except Exception:
                 pass
         for pid, plugin in providers_list:
+            if id(plugin) in stopped_ids:
+                continue
+            stopped_ids.add(id(plugin))
             with self._get_provider_lock(pid):
                 try:
                     if hasattr(plugin, "stop"):
