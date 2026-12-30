@@ -719,6 +719,122 @@ class TestP1WaitBrokerAndEnvCache(unittest.TestCase):
         finally:
             kernel.stop()
 
+    def test_p1_10c_cross_zone_shared_dir_not_misattributed_and_capabilities_cold_probe(self) -> None:
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
+        try:
+            ctx = PluginContext(kernel.plugin_host, "modules", "jobs")
+            admin = AuthContext(user_id="admin", name="admin", role="admin")
+            sched = ctx.get_scheduler()
+
+            # Simulate zone-a (hub local + remote GPU node with shared image) and zone-b (edge node with own /mnt/zone-shared, NO images/)
+            sched._nodes = {
+                "node-za-hub": {
+                    "name": "node-za-hub",
+                    "hostname": "node-za-hub",
+                    "partitions": ["zone-a*"],
+                    "state": ["IDLE"],
+                    "cpusTotal": 32,
+                    "memTotalMb": 480000,
+                    "gpusTotal": 1,
+                    "gpusAlloc": 0,
+                    "gpuType": "rtx4080s",
+                },
+                "node-za-gpu": {
+                    "name": "node-za-gpu",
+                    "hostname": "node-za-gpu",
+                    "partitions": ["zone-a*"],
+                    "state": ["IDLE"],
+                    "cpusTotal": 96,
+                    "memTotalMb": 240000,
+                    "gpusTotal": 8,
+                    "gpusAlloc": 0,
+                    "gpuType": "v100",
+                },
+                "node-zb-edge": {
+                    "name": "node-zb-edge",
+                    "hostname": "node-zb-edge",
+                    "partitions": ["zone-b"],
+                    "state": ["IDLE"],
+                    "cpusTotal": 16,
+                    "memTotalMb": 65536,
+                    "gpusTotal": 1,
+                    "gpusAlloc": 0,
+                    "gpuType": "rtx4070s",
+                },
+            }
+            for nid, zone, host_ip in (
+                ("node-za-hub", "zone-a", "198.51.100.1"),
+                ("node-za-gpu", "zone-a", "198.51.100.2"),
+                ("node-zb-edge", "zone-b", "198.51.100.88"),
+            ):
+                kernel.store.upsert_node(
+                    {
+                        "id": nid,
+                        "slurmNode": nid,
+                        "provider": "static-ssh",
+                        "zone": zone,
+                        "ssh": {"host": host_ip, "user": "ops", "port": 22},
+                    }
+                )
+            invalidate_env_probe_cache(ctx)
+
+            def _zone_ssh_exec(ssh: Any, cmd: str, timeout_s: float = 10.0) -> dict[str, Any]:
+                host = str(ssh.get("host") or "")
+                if host == "198.51.100.88":
+                    # zone-b edge node has Enroot+Pyxis, but NO /mnt/zone-shared/images/*.sqsh!
+                    return {"ok": True, "returncode": 0, "stdout": "ENROOT_VER:4.2.1\nPYXIS:1\n", "stderr": ""}
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": (
+                        "ENROOT_VER:4.2.1\n"
+                        "PYXIS:1\n"
+                        "IMGDIR:/mnt/zone-shared/images\n"
+                        "SQSH:/mnt/zone-shared/images/python-3.12-slim.sqsh\t39108608\t1700000001\n"
+                    ),
+                    "stderr": "",
+                }
+
+            fake_ent = mock.MagicMock()
+            fake_ent.name = "python-3.12-slim.sqsh"
+            fake_ent.stat.return_value = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 39108608, 0, 1700000001, 0))
+            scandir_cm = mock.MagicMock()
+            scandir_cm.__enter__.return_value = iter([fake_ent])
+            scandir_cm.__exit__.return_value = False
+
+            with (
+                mock.patch.object(kernel.plugin_host.ssh_runner, "exec", side_effect=_zone_ssh_exec),
+                mock.patch("rexp.hub.plugins.modules.jobs._configured_container_image_dirs", return_value=["/mnt/zone-shared/images"]),
+                mock.patch("rexp.hub.plugins.modules.jobs._is_local_node_name", side_effect=lambda name, _sn: name == "node-za-hub"),
+                mock.patch.object(Path, "is_dir", return_value=True),
+                mock.patch.object(Path, "is_symlink", return_value=False),
+                mock.patch("rexp.hub.plugins.modules.jobs.os.scandir", return_value=scandir_cm),
+            ):
+                # 1. Cross-zone shared dir scan on zone-a hub MUST NOT attribute python-3.12-slim.sqsh to zone-b!
+                _, ct_res = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", query={"refresh": "1"}, user=admin)
+                self.assertEqual(ct_res["supportedNodes"], ["node-za-gpu", "node-za-hub", "node-zb-edge"])
+                img = next(i for i in ct_res["localImages"] if i["name"] == "python-3.12-slim.sqsh")
+                self.assertEqual(sorted(img["nodes"]), ["node-za-gpu", "node-za-hub"])
+                self.assertNotIn("node-zb-edge", img["nodes"])
+
+                # 2. On live hubs (warmup enabled), cold-cache GET /capabilities without includeEnv
+                #    MUST auto-probe bare-metal nodes so containerSupported is True (never None)!
+                invalidate_env_probe_cache(ctx)
+                from rexp.hub.plugins.modules.jobs import _ENV_PROBE_WARMUP_ENABLED
+
+                _ENV_PROBE_WARMUP_ENABLED.add(kernel.store)
+                try:
+                    _, cap_res = kernel.router.dispatch("GET", "/api/plugins/jobs/capabilities", user=admin)
+                finally:
+                    _ENV_PROBE_WARMUP_ENABLED.discard(kernel.store)
+                cap_by_name = {n["name"]: n for n in cap_res["nodes"]}
+                for nid in ("node-za-hub", "node-za-gpu", "node-zb-edge"):
+                    self.assertTrue(cap_by_name[nid]["containerSupported"], f"{nid} containerSupported should not be None")
+                    self.assertEqual(cap_by_name[nid]["containerRuntime"]["enrootVersion"], "4.2.1")
+                self.assertEqual(cap_by_name["node-zb-edge"]["containerRuntime"]["localImages"], [])
+        finally:
+            kernel.stop()
+
 
 class TestP1ContainerPlacementStagingAndClient(unittest.TestCase):
     def test_p1_11_pyxis_non_bash_multinode_and_deferred_log_rejection(self) -> None:

@@ -2672,6 +2672,7 @@ _ENV_PROBE_CACHE: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 _ENV_PROBE_INFLIGHT: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
 _ENV_PROBE_STOPPED: weakref.WeakSet[Any] = weakref.WeakSet()
+_ENV_PROBE_WARMUP_ENABLED: weakref.WeakSet[Any] = weakref.WeakSet()
 _MAX_ENV_PROBE_CACHE = 256
 _DEFAULT_ENV_PROBE_TTL_S = 300.0
 _DEFAULT_ENV_PROBE_STALE_MAX_S = 86400.0
@@ -4721,6 +4722,55 @@ class JobsModulePlugin:
     def __init__(self) -> None:
         self._bound_host: Any = None
         self._bound_env_scope: Any = None
+        self._warmup_stop = threading.Event()
+
+    def _start_env_probe_warmup(self, ctx: Any) -> None:
+        sched = ctx.get_scheduler()
+        if sched is None or type(sched).__name__ == "MockSlurmSchedulerPlugin":
+            return
+        if getattr(ctx, "ssh_runner", None) is None:
+            return
+        jobs_cfg = _jobs_module_config(ctx)
+        if jobs_cfg.get("envWarmupOnStart") is False or jobs_cfg.get("env_warmup_on_start") is False:
+            return
+        scope_owner = _env_probe_scope_owner(ctx)
+        with _ENV_PROBE_CACHE_LOCK:
+            try:
+                _ENV_PROBE_WARMUP_ENABLED.add(scope_owner)
+            except TypeError:
+                pass
+        stop_ev = self._warmup_stop
+
+        def _warmup_worker() -> None:
+            for delay_s in (0.3, 4.0):
+                if stop_ev.wait(delay_s):
+                    return
+                with _ENV_PROBE_CACHE_LOCK:
+                    try:
+                        if scope_owner in _ENV_PROBE_STOPPED:
+                            return
+                    except TypeError:
+                        pass
+                try:
+                    cur_sched = ctx.get_scheduler()
+                    if cur_sched is None or not cur_sched.is_available():
+                        continue
+                    slurm_nodes = list(cur_sched.list_nodes() or [])
+                    if not slurm_nodes:
+                        continue
+                    _, _, unknown, _ = _collect_container_node_support(
+                        ctx,
+                        slurm_nodes=slurm_nodes,
+                        probe_live=False,
+                        force_refresh=False,
+                        probe_cold_unknown=True,
+                    )
+                    if not unknown:
+                        return
+                except Exception:
+                    continue
+
+        threading.Thread(target=_warmup_worker, name="rexp-env-warmup", daemon=True).start()
 
     def start(self, ctx: Any) -> None:
         host_ref, _ = _extract_host_and_registry(ctx)
@@ -4728,6 +4778,7 @@ class JobsModulePlugin:
             self._bound_host = host_ref
         scope_owner = _env_probe_scope_owner(ctx)
         self._bound_env_scope = scope_owner
+        self._warmup_stop.clear()
         with _ENV_PROBE_CACHE_LOCK:
             try:
                 _ENV_PROBE_STOPPED.discard(scope_owner)
@@ -4735,12 +4786,15 @@ class JobsModulePlugin:
                 pass
         get_job_wait_broker(ctx).reset_stop()
         ensure_stage_download_server(ctx)
+        self._start_env_probe_warmup(ctx)
 
     def stop(self) -> None:
+        self._warmup_stop.set()
         if self._bound_env_scope is not None:
             with _ENV_PROBE_CACHE_LOCK:
                 try:
                     _ENV_PROBE_STOPPED.add(self._bound_env_scope)
+                    _ENV_PROBE_WARMUP_ENABLED.discard(self._bound_env_scope)
                 except TypeError:
                     pass
         if self._bound_host is not None:
@@ -4948,16 +5002,50 @@ class JobsModulePlugin:
                 )
 
             env_profiles_by_name: dict[str, dict[str, Any]] = {}
-            if include_env and prepared_nodes:
+            if prepared_nodes:
                 now_probe_mono = time.monotonic()
                 probe_targets: list[dict[str, Any]] = []
-                for item in prepared_nodes:
-                    t_name = item["name"]
-                    if item["node_unavailable"] or _is_windows_env_node(item["env_node_ctx"]):
-                        continue
-                    c_hit, _ = _get_env_probe_cache_entry(ctx, t_name, now_probe_mono)
-                    if not c_hit:
-                        probe_targets.append(item)
+                if include_env:
+                    for item in prepared_nodes:
+                        t_name = item["name"]
+                        if item["node_unavailable"] or _is_windows_env_node(item["env_node_ctx"]):
+                            continue
+                        c_hit, _ = _get_env_probe_cache_entry(ctx, t_name, now_probe_mono)
+                        if not c_hit:
+                            probe_targets.append(item)
+                else:
+                    # On live (non-mock) hubs, auto-probe cold-miss bare-metal Linux nodes once so
+                    # `containerSupported` / `containerRuntime` are never `null` on first call or
+                    # immediately after cache invalidation.
+                    scope_owner = _env_probe_scope_owner(ctx)
+                    with _ENV_PROBE_CACHE_LOCK:
+                        try:
+                            warmup_enabled = scope_owner in _ENV_PROBE_WARMUP_ENABLED
+                        except TypeError:
+                            warmup_enabled = False
+                    if warmup_enabled and getattr(ctx, "ssh_runner", None) is not None:
+                        for item in prepared_nodes:
+                            t_name = item["name"]
+                            t_ctx = item["env_node_ctx"]
+                            if item["node_unavailable"] or _is_windows_env_node(t_ctx) or _is_cloud_env_node(t_name, t_ctx):
+                                continue
+                            c_state, _ = _lookup_env_probe_cache_entry(ctx, t_name, now_probe_mono)
+                            if c_state != "miss":
+                                continue
+                            if _resolve_env_probe_ssh_target(ctx, t_name, t_ctx) is None:
+                                continue
+                            # Skip nodes whose containerRuntime is already provided statically
+                            base_prof = resolve_node_env_profile(
+                                ctx,
+                                t_name,
+                                t_ctx,
+                                probe_live=False,
+                                node_unavailable=False,
+                            )
+                            if isinstance(base_prof.get("containerRuntime"), Mapping):
+                                env_profiles_by_name[t_name] = base_prof
+                                continue
+                            probe_targets.append(item)
 
                 if len(probe_targets) > 1:
                     with ThreadPoolExecutor(max_workers=min(6, len(probe_targets))) as pool:
@@ -6848,10 +6936,17 @@ class JobsModulePlugin:
                             existing["mtime"] = int(img["mtime"])
 
             # Also scan local existing configured dirs if readable on this host (fast, non-blocking).
-            # Only attribute all supported nodes for shared/zone storage dirs; local-only dirs
-            # (e.g. /var/lib/rexp/enroot/images) are attributed exclusively to the local node.
+            # Strictly scope shared/zone storage dir attribution to the Hub host's own zone(s), and
+            # never overwrite an authoritative live per-node probe result that did not observe the file
+            # (prevents cross-zone misattribution when e.g. zone-b mounts its own `/mnt/zone-shared`).
             store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
             store_nodes_by_slurm: dict[str, Mapping[str, Any]] = {}
+            slurm_nodes_by_name: dict[str, Mapping[str, Any]] = {}
+            for raw_sn in slurm_nodes:
+                if isinstance(raw_sn, Mapping):
+                    sn_n = str(raw_sn.get("name") or "").strip()
+                    if sn_n:
+                        slurm_nodes_by_name[sn_n] = raw_sn
             for sn in ctx.store.list_nodes():
                 if not isinstance(sn, Mapping):
                     continue
@@ -6861,14 +6956,70 @@ class JobsModulePlugin:
                     store_nodes_by_id[sid] = sn
                 if ss:
                     store_nodes_by_slurm[ss] = sn
+
+            def _node_zone_for_attr(n_name: str) -> str:
+                merged: dict[str, Any] = {}
+                st_n = store_nodes_by_slurm.get(n_name) or store_nodes_by_id.get(n_name)
+                if isinstance(st_n, Mapping):
+                    merged.update(st_n)
+                sl_n = slurm_nodes_by_name.get(n_name)
+                if isinstance(sl_n, Mapping):
+                    if not merged.get("partitions"):
+                        merged["partitions"] = list(sl_n.get("partitions") or [])
+                    if not merged.get("features"):
+                        merged["features"] = list(sl_n.get("features") or [])
+                return _extract_node_zone(merged)
+
             local_supported_nodes = [
                 n for n in supported
                 if _is_local_node_name(n, store_nodes_by_slurm.get(n) or store_nodes_by_id.get(n))
             ]
+            local_zones: set[str] = set()
+            for n in local_supported_nodes:
+                z = _node_zone_for_attr(n)
+                if z:
+                    local_zones.add(z)
+            if not local_zones:
+                for sn in ctx.store.list_nodes():
+                    if not isinstance(sn, Mapping):
+                        continue
+                    sn_name = str(sn.get("slurmNode") or sn.get("id") or "").strip()
+                    if sn_name and _is_local_node_name(sn_name, sn):
+                        z = _node_zone_for_attr(sn_name)
+                        if z:
+                            local_zones.add(z)
+
+            now_attr_mono = time.monotonic()
+            live_probed_nodes: set[str] = set()
+            for n in supported:
+                p_state, p_payload = _lookup_env_probe_cache_entry(ctx, n, now_attr_mono)
+                if (
+                    p_state in ("fresh", "stale")
+                    and isinstance(p_payload, Mapping)
+                    and isinstance(p_payload.get("containerRuntime"), Mapping)
+                ):
+                    live_probed_nodes.add(n)
+
             for d in configured_dirs:
                 dp = Path(d)
                 is_shared_dir = _is_shared_container_image_dir(ctx, d)
-                attributed_nodes = list(supported) if is_shared_dir else list(local_supported_nodes)
+                if is_shared_dir:
+                    attributed_nodes = []
+                    for n in supported:
+                        if n in local_supported_nodes:
+                            attributed_nodes.append(n)
+                            continue
+                        if n in live_probed_nodes:
+                            # Live per-node probe already reported the exact .sqsh files visible on `n`.
+                            continue
+                        n_zone = _node_zone_for_attr(n)
+                        if local_zones:
+                            if n_zone in local_zones:
+                                attributed_nodes.append(n)
+                        elif not n_zone:
+                            attributed_nodes.append(n)
+                else:
+                    attributed_nodes = list(local_supported_nodes)
                 try:
                     if not dp.is_dir() or dp.is_symlink():
                         continue
