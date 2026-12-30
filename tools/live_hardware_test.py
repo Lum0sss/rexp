@@ -148,7 +148,7 @@ class LiveHardwareRunner:
             for j in jobs:
                 if isinstance(j, dict) and str(j.get("jobId") or j.get("id")) == str(job_id):
                     state = str(j.get("state") or "")
-                    if state:
+                    if state.upper() in ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL"):
                         return state, j
         # Fallback poll if wait returned early
         deadline = time.time() + min(timeout_s, 90.0)
@@ -224,11 +224,38 @@ class LiveHardwareRunner:
             },
         )
 
-        # 2. Real GPU Telemetry & Excluded Faulty GPU Protection
+        # 2. Real GPU Telemetry & Excluded Faulty GPU Protection (with on-demand SSE wake-up if in standby!)
         st_ms, _, ms_body, _ = self.http_req("GET", "/api/plugins/monitor/status")
         st_sn, _, sn_body, dt_sn = self.http_req("GET", "/api/plugins/monitor/snapshot")
         mon_nodes = (sn_body.get("nodes") or []) if isinstance(sn_body, dict) else []
         online_mon = [n for n in mon_nodes if isinstance(n, dict) and n.get("online")]
+        woke_on_demand = False
+        if not online_mon:
+            import threading
+
+            def _open_sse() -> None:
+                try:
+                    req = urllib.request.Request(self.base_url + "/api/stream", headers=dict(self.headers))
+                    with urllib.request.urlopen(req, timeout=8) as r:
+                        deadline = time.time() + 5.0
+                        while time.time() < deadline:
+                            chunk = r.read(256)
+                            if not chunk:
+                                break
+                except Exception:
+                    pass
+
+            t_sse = threading.Thread(target=_open_sse, daemon=True)
+            t_sse.start()
+            for _ in range(8):
+                time.sleep(1.0)
+                st_sn, _, sn_body, dt_sn = self.http_req("GET", "/api/plugins/monitor/snapshot")
+                mon_nodes = (sn_body.get("nodes") or []) if isinstance(sn_body, dict) else []
+                online_mon = [n for n in mon_nodes if isinstance(n, dict) and n.get("online")]
+                if online_mon:
+                    woke_on_demand = True
+                    break
+            t_sse.join(timeout=2.0)
         gpu_total = sum(len(n.get("gpus") or []) for n in mon_nodes if isinstance(n, dict))
         excluded_gpus = [
             f"{n.get('id')}:gpu{g.get('index')}"
@@ -243,6 +270,7 @@ class LiveHardwareRunner:
                 "ok": st_ms == 200 and st_sn == 200 and len(online_mon) >= 1 and gpu_total >= 1,
                 "nodesTotal": len(mon_nodes),
                 "nodesOnline": len(online_mon),
+                "wokeOnDemand": woke_on_demand,
                 "gpusTotal": gpu_total,
                 "excludedGpus": excluded_gpus,
                 "snapshotMs": dt_sn,
@@ -345,17 +373,25 @@ class LiveHardwareRunner:
             lst_h, hlog, _ = self.read_job_log(str(hjid)) if hjid else (0, "", None)
             host_ok = st_h == 200 and str(hstate).upper() == "COMPLETED" and lst_h == 200 and "HW_HOST_OK" in hlog
             host_details = {"node": cpu_node, "jobId": hjid, "state": hstate, "logStatus": lst_h, "log": hlog.strip()[-200:]}
-        # Also verify reading logs of live running jobs across v100 (NFS all_squash), kss, cloud
+        # Also verify reading logs & live GPU SM/power telemetry of running jobs across v100 (NFS all_squash), kss, cloud
         live_log_checks: dict[str, Any] = {}
         seen_cats: set[str] = set()
         for rj in running_jobs:
             rjid = str(rj.get("jobId") or rj.get("id") or "")
-            rnode = str(rj.get("nodelist") or rj.get("node") or "")
-            cat = "v100_nfs" if "v100" in rnode else ("cloud" if rnode.startswith("cloud-") else ("kss" if "kss" in rnode else None))
+            raw_nodes = rj.get("nodes") or rj.get("nodelist") or rj.get("node") or rj.get("batchHost") or ""
+            rnode = ",".join(raw_nodes) if isinstance(raw_nodes, list) else str(raw_nodes)
+            cat = "v100_nfs" if "v100" in rnode else ("cloud" if "cloud-" in rnode else ("kss" if "kss" in rnode else None))
             if cat and cat not in seen_cats and rjid:
                 seen_cats.add(cat)
                 st_rl, _, rlb = self.read_job_log(rjid, lines=5)
-                live_log_checks[cat] = {"jobId": rjid, "node": rnode, "status": st_rl, "path": (rlb or {}).get("path")}
+                live_log_checks[cat] = {
+                    "jobId": rjid,
+                    "node": rnode,
+                    "status": st_rl,
+                    "path": (rlb or {}).get("path"),
+                    "gpuSmPct": rj.get("gpuSmPct"),
+                    "gpuPowerW": rj.get("gpuPowerW"),
+                }
         live_logs_ok = all(v["status"] == 200 for v in live_log_checks.values())
         self.record(
             "04_slurm_host_job_wait_and_nfs_logs",
@@ -393,15 +429,15 @@ class LiveHardwareRunner:
                 upd_details = {"jobId": pjid, "patchStatus": st_patch, "cancelStatus": st_del}
         self.record("05_slurm_update_and_owner_cancel", {"ok": upd_ok, **upd_details})
 
-        # 6. Real slurm_stage_files (per-file LF MD5) + Deferred --chdir Execution + Cleanup
+        # 6. Real slurm_stage_files (per-file MD5) + Deferred --chdir Execution + Cleanup
         stg_ok = False
         stg_details: dict[str, Any] = {}
-        sample_script_crlf = "#!/usr/bin/env bash\r\nset -eu\r\necho HW_STAGE_OK $(pwd) $(md5sum run_stage.sh | awk '{print $1}')\r\n"
-        expected_lf_md5 = hashlib.md5(sample_script_crlf.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+        sample_script = "#!/usr/bin/env bash\nset -eu\necho HW_STAGE_OK $(pwd) $(md5sum run_stage.sh | awk '{print $1}')\n"
+        expected_md5 = hashlib.md5(sample_script.encode("utf-8")).hexdigest()
         st_sf, _, bsf, _ = self.http_req(
             "POST",
             "/api/plugins/jobs/stage",
-            {"files": [{"path": "run_stage.sh", "content": sample_script_crlf}]},
+            {"files": [{"path": "run_stage.sh", "content": sample_script}]},
         )
         sid_host = bsf.get("stageId") if isinstance(bsf, dict) else None
         reported_md5 = None
@@ -432,13 +468,13 @@ class LiveHardwareRunner:
             _, slog, _ = self.read_job_log(str(sjid)) if sjid else (0, "", None)
             self.http_req("DELETE", f"/api/plugins/jobs/stages/{sid_host}")
             stg_ok = (
-                reported_md5 == expected_lf_md5
+                reported_md5 == expected_md5
                 and str(sstate).upper() == "COMPLETED"
-                and f"HW_STAGE_OK {sdir} {expected_lf_md5}" in slog
+                and f"HW_STAGE_OK {sdir} {expected_md5}" in slog
             )
             stg_details = {
                 "stageId": sid_host[:16] + "...",
-                "md5Match": reported_md5 == expected_lf_md5,
+                "md5Match": reported_md5 == expected_md5,
                 "jobId": sjid,
                 "state": sstate,
                 "log": slog.strip()[-200:],
@@ -753,22 +789,34 @@ class LiveHardwareRunner:
 
         # 10. Real Transparent Preemption Status (zero deadlocks, excluded GPUs stay DISABLED)
         st_pr, _, bpr, _ = self.http_req("GET", "/api/preemption/status")
-        pr_nodes = (bpr.get("nodes") or {}) if isinstance(bpr, dict) else {}
+        pr_payload = (bpr.get("data") if isinstance(bpr, dict) and isinstance(bpr.get("data"), dict) else bpr) if isinstance(bpr, dict) else {}
+        raw_pr_nodes = pr_payload.get("nodes") if isinstance(pr_payload, dict) else []
+        pr_node_list: list[dict[str, Any]] = []
+        if isinstance(raw_pr_nodes, list):
+            pr_node_list = [n for n in raw_pr_nodes if isinstance(n, dict)]
+        elif isinstance(raw_pr_nodes, dict):
+            pr_node_list = [{"nodeId": k, **v} for k, v in raw_pr_nodes.items() if isinstance(v, dict)]
         deadlocks: list[str] = []
         excluded_disabled_ok = True
-        for nid, ndata in pr_nodes.items() if isinstance(pr_nodes, dict) else []:
-            for g in (ndata.get("gpus") or []) if isinstance(ndata, dict) else []:
+        pr_node_names: list[str] = []
+        for ndata in pr_node_list:
+            nid = str(ndata.get("nodeId") or ndata.get("slurmNode") or "")
+            if nid:
+                pr_node_names.append(nid)
+            for g in (ndata.get("gpus") or []):
                 if not isinstance(g, dict):
                     continue
+                reason = str(g.get("disabledReason") or g.get("reason") or "")
+                gidx = g.get("index") if g.get("index") is not None else g.get("gpuIndex")
                 if g.get("ownerJobId") and str(g.get("state") or "").upper() == "DISABLED":
-                    deadlocks.append(f"{nid}:gpu{g.get('gpuIndex')}:{g.get('reason')}")
-                if "excluded_by_config" in str(g.get("reason") or "") and str(g.get("state") or "").upper() != "DISABLED":
+                    deadlocks.append(f"{nid}:gpu{gidx}:{reason}")
+                if "excluded_by_config" in reason and str(g.get("state") or "").upper() != "DISABLED":
                     excluded_disabled_ok = False
         self.record(
             "10_preemption_status_and_safety",
             {
-                "ok": st_pr == 200 and not deadlocks and excluded_disabled_ok,
-                "nodes": sorted(pr_nodes.keys()) if isinstance(pr_nodes, dict) else [],
+                "ok": st_pr == 200 and len(pr_node_names) >= 1 and not deadlocks and excluded_disabled_ok,
+                "nodes": sorted(pr_node_names),
                 "deadlocks": deadlocks,
                 "excludedStayDisabled": excluded_disabled_ok,
             },

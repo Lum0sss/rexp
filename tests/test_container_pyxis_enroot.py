@@ -906,6 +906,57 @@ class TestContainerHubApiAndCli(unittest.TestCase):
                 partition=None,
             )
 
+    def test_import_invalidates_wait_broker_and_wait_forces_refresh_on_miss(self) -> None:
+        from types import SimpleNamespace
+        from rexp.hub.plugins.modules.jobs import (
+            _WAIT_BROKERS_BY_HOST,
+            JobWaitBroker,
+            validate_wait_request,
+        )
+
+        class _FakeSched:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.jobs: list[dict[str, Any]] = []
+
+            def is_available(self) -> bool:
+                return True
+
+            def list_jobs(self) -> list[dict[str, Any]]:
+                self.calls += 1
+                return [dict(j) for j in self.jobs]
+
+        broker = JobWaitBroker(cache_ttl_s=30.0)
+        sched = _FakeSched()
+        self.assertEqual(broker.list_active_jobs(sched), {})
+        self.assertEqual(sched.calls, 1)
+
+        sched.jobs = [{"jobId": "999", "state": "queued", "user": "rexp_arc"}]
+        self.assertEqual(broker.list_active_jobs(sched), {})
+        fresh = broker.list_active_jobs(sched, force_refresh=True)
+        self.assertIn("999", fresh)
+        self.assertEqual(sched.calls, 2)
+
+        sched.jobs = [{"jobId": "1000", "state": "running", "user": "rexp_arc"}]
+        broker.invalidate_cache()
+        after_inv = broker.list_active_jobs(sched)
+        self.assertIn("1000", after_inv)
+        self.assertEqual(sched.calls, 3)
+
+        class _DummyStore:
+            pass
+
+        dummy_store = _DummyStore()
+        dummy_ctx = SimpleNamespace(store=dummy_store, registry=None)
+        _WAIT_BROKERS_BY_HOST[dummy_store] = broker
+        sched.jobs = [{"jobId": "1000", "state": "running"}, {"jobId": "1001", "state": "queued"}]
+        val = validate_wait_request(
+            dummy_ctx,
+            sched,
+            {"user": {"id": "arc", "role": "admin", "authenticated": True}, "body": {"jobIds": ["1001"], "mode": "all"}},
+        )
+        self.assertIn("1001", val["active_map"])
+
 
 if __name__ == "__main__":
     unittest.main()

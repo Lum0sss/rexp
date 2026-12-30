@@ -3530,6 +3530,7 @@ class JobWaitBroker:
         self._cached_at = 0.0
         self._cached_sched_id = 0
         self._cached_map: dict[str, dict[str, Any]] = {}
+        self._cache_gen = 0
         self._inflight: _InFlightWaitPoll | None = None
 
     def signal_stop(self) -> None:
@@ -3543,6 +3544,7 @@ class JobWaitBroker:
             self._cached_at = 0.0
             self._cached_sched_id = 0
             self._cached_map = {}
+            self._cache_gen += 1
 
     def acquire_slot(self, caller_id: str) -> None:
         user_key = str(caller_id or "").strip() or "local-admin"
@@ -3574,17 +3576,25 @@ class JobWaitBroker:
             else:
                 self._active_by_user[user_key] = user_cur - 1
 
-    def list_active_jobs(self, sched: Any) -> dict[str, dict[str, Any]]:
-        """Single-flight cached `sched.list_jobs()` returning `{jobId: job_dict}`."""
+    def list_active_jobs(self, sched: Any, *, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+        """Single-flight cached `sched.list_jobs()` returning `{jobId: job_dict}`.
+
+        When `force_refresh=True`, bypasses any warm cache entry and ensures the returned
+        snapshot comes from a poll that started after this call (preventing stale pre-submit
+        cache entries from falsely declaring a freshly submitted job completed).
+        """
         sched_id = id(sched)
+        need_fresh = bool(force_refresh)
         while True:
             now = time.monotonic()
             flight_to_wait: _InFlightWaitPoll | None = None
             own_flight: _InFlightWaitPoll | None = None
+            start_gen = 0
 
             with self._poll_lock:
                 if (
-                    self.cache_ttl_s > 0.0
+                    not need_fresh
+                    and self.cache_ttl_s > 0.0
                     and self._cached_sched_id == sched_id
                     and self._cached_at > 0.0
                     and (now - self._cached_at) < self.cache_ttl_s
@@ -3595,9 +3605,13 @@ class JobWaitBroker:
                 else:
                     own_flight = _InFlightWaitPoll(sched_id)
                     self._inflight = own_flight
+                    start_gen = self._cache_gen
 
             if flight_to_wait is not None:
                 flight_to_wait.event.wait()
+                if need_fresh:
+                    # Pre-existing flight may have started before our job was submitted; loop to start a fresh poll.
+                    continue
                 if flight_to_wait.error is not None:
                     if isinstance(flight_to_wait.error, _SingleFlightRetry):
                         # Async leader was cancelled; loop back to re-elect a fresh leader or read cache.
@@ -3614,9 +3628,10 @@ class JobWaitBroker:
                     if isinstance(j, Mapping) and str(j.get("jobId") or "")
                 }
                 with self._poll_lock:
-                    self._cached_at = time.monotonic()
-                    self._cached_sched_id = sched_id
-                    self._cached_map = dict(active_map)
+                    if self._cache_gen == start_gen:
+                        self._cached_at = time.monotonic()
+                        self._cached_sched_id = sched_id
+                        self._cached_map = dict(active_map)
                     if self._inflight is own_flight:
                         self._inflight = None
                 own_flight.finish(result=active_map)
@@ -3634,20 +3649,23 @@ class JobWaitBroker:
                 own_flight.finish(error=RuntimeError(f"Wait poll aborted: {exc}"))
                 raise
 
-    async def list_active_jobs_async(self, sched: Any) -> dict[str, dict[str, Any]]:
+    async def list_active_jobs_async(self, sched: Any, *, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
         """Async single-flight cached `sched.list_jobs()` -- followers await on the event loop (0 worker threads)."""
         import asyncio
         import anyio
 
         sched_id = id(sched)
+        need_fresh = bool(force_refresh)
         while True:
             now = time.monotonic()
             flight_to_wait: _InFlightWaitPoll | None = None
             own_flight: _InFlightWaitPoll | None = None
+            start_gen = 0
 
             with self._poll_lock:
                 if (
-                    self.cache_ttl_s > 0.0
+                    not need_fresh
+                    and self.cache_ttl_s > 0.0
                     and self._cached_sched_id == sched_id
                     and self._cached_at > 0.0
                     and (now - self._cached_at) < self.cache_ttl_s
@@ -3658,16 +3676,20 @@ class JobWaitBroker:
                 else:
                     own_flight = _InFlightWaitPoll(sched_id)
                     self._inflight = own_flight
+                    start_gen = self._cache_gen
 
             if flight_to_wait is not None:
                 loop = asyncio.get_running_loop()
                 fut = loop.create_future()
                 flight_to_wait.add_async_waiter(loop, fut)
                 try:
-                    return await fut
+                    res = await fut
                 except _SingleFlightRetry:
                     # Leader was cancelled; loop back to re-elect a fresh leader without failing followers.
                     continue
+                if need_fresh:
+                    continue
+                return res
 
             assert own_flight is not None
             try:
@@ -3678,9 +3700,10 @@ class JobWaitBroker:
                     if isinstance(j, Mapping) and str(j.get("jobId") or "")
                 }
                 with self._poll_lock:
-                    self._cached_at = time.monotonic()
-                    self._cached_sched_id = sched_id
-                    self._cached_map = dict(active_map)
+                    if self._cache_gen == start_gen:
+                        self._cached_at = time.monotonic()
+                        self._cached_sched_id = sched_id
+                        self._cached_map = dict(active_map)
                     if self._inflight is own_flight:
                         self._inflight = None
                 own_flight.finish(result=active_map)
@@ -3826,6 +3849,11 @@ def validate_wait_request(ctx: Any, sched: Any, req: Mapping[str, Any]) -> dict[
     broker = get_job_wait_broker(ctx)
     try:
         active_map = broker.list_active_jobs(eff_sched)
+        # If any requested job is missing from a warm cache snapshot (e.g. submitted milliseconds ago
+        # via another endpoint or out-of-band CLI sbatch), force one fresh squeue poll before concluding
+        # it has already left the queue.
+        if any(jid not in active_map for jid in job_ids):
+            active_map = broker.list_active_jobs(eff_sched, force_refresh=True)
     except Exception as exc:
         raise RouteError(503, f"Slurm list_jobs failed: {exc}", code="SCHEDULER_ERROR") from exc
 
@@ -6567,6 +6595,7 @@ class JobsModulePlugin:
                 meta={"jobId": job_id, "node": target_node, "image": clean_image, "outputPath": output_path},
             )
             _sync_slurm_overlay(ctx)
+            get_job_wait_broker(ctx).invalidate_cache()
             return {
                 "ok": True,
                 "jobId": job_id,
