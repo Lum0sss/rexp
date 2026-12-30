@@ -2804,9 +2804,9 @@ class TestCloudSlurmHardeningAndRealSubprocess(unittest.TestCase):
             if pid is not None:
                 reconnect_event.set()
 
-        # Child stays alive 0.3s (passes initial settle), exits, and handle respawns with a fresh PID!
+        # Child stays alive 0.6s (strictly past the 0.35s initial settle), exits, and handle respawns with a fresh PID!
         h_reconn = SshTunnelHandle(
-            [sys.executable, "-c", "import time; time.sleep(0.3)"],
+            [sys.executable, "-c", "import time; time.sleep(0.6)"],
             reconnect_delay_s=0.05,
             ready_timeout_s=1.0,
             on_pid_change=_on_pid,

@@ -78,6 +78,7 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}, clear=False):
                 os.environ.pop("REXP_PLUGINS_CONFIG", None)
+                os.environ.pop("XDG_CONFIG_HOME", None)
                 reg = PluginRegistry(base_config_path=cfg_path, runtime_overrides_path=overlay_path)
 
                 # Must NOT be shadowed by ~/.config/rexp/plugins.yaml
@@ -161,6 +162,7 @@ class TestP0KernelConfigAuthSecurity(unittest.TestCase):
             )
             with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}, clear=False):
                 os.environ.pop("REXP_PLUGINS_CONFIG", None)
+                os.environ.pop("XDG_CONFIG_HOME", None)
                 kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
                 try:
                     self.assertEqual(kernel.plugin_host.get_auth_snapshot()[0], "forward-auth")

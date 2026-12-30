@@ -171,28 +171,37 @@ jobs:
             bash -euxo pipefail -c '
               apt-get update
               shopt -s nullglob
-              install_debs=()
+              slurm_debs=()
+              pyxis_debs=()
               for pattern in \
                 "/debs/slurm-smd_"*".deb" \
                 "/debs/slurm-smd-client_"*".deb" \
                 "/debs/slurm-smd-slurmd_"*".deb" \
-                "/debs/slurm-smd-slurmctld_"*".deb" \
-                "/debs/"*"pyxis"*".deb"; do
+                "/debs/slurm-smd-slurmctld_"*".deb"; do
                 for f in $pattern; do
                   case "$f" in
                     *-dbgsym* ) continue ;;
                   esac
-                  install_debs+=("$f")
+                  slurm_debs+=("$f")
                 done
               done
-              if [ "${#install_debs[@]}" -eq 0 ]; then
-                echo "ERROR: No runtime .deb packages found in /debs" >&2
+              for f in "/debs/"*"pyxis"*".deb"; do
+                case "$f" in
+                  *-dbgsym* ) continue ;;
+                esac
+                pyxis_debs+=("$f")
+              done
+              if [ "${#slurm_debs[@]}" -eq 0 ] || [ "${#pyxis_debs[@]}" -eq 0 ]; then
+                echo "ERROR: Missing Slurm or Pyxis runtime .deb packages in /debs" >&2
                 ls -la /debs
                 exit 1
               fi
-              printf "Installing clean-room .debs:\n"
-              printf "  %s\n" "${install_debs[@]}"
-              apt-get install -y --no-install-recommends "${install_debs[@]}"
+              printf "Installing clean-room Slurm .debs via apt:\n"
+              printf "  %s\n" "${slurm_debs[@]}"
+              apt-get install -y --no-install-recommends "${slurm_debs[@]}"
+              printf "Installing Pyxis .deb (enroot is supplied separately from NVIDIA releases):\n"
+              printf "  %s\n" "${pyxis_debs[@]}"
+              dpkg -i --force-depends "${pyxis_debs[@]}"
 
               slurmd -V
               slurmctld -V

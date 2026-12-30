@@ -428,11 +428,17 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
     onDetachSlurm: (inst: CloudInstance, att: CloudSlurmAttachment) => setDetachTarget({ inst, att }),
   };
 
+  // Google Colab has its own dedicated ColabPanel below; keep the 3-column grid focused on VM billing providers.
+  const billingProviders = useMemo(
+    () => providers.filter((p) => String(p.id).toLowerCase() !== "colab"),
+    [providers]
+  );
+
   return (
     <div className="space-y-5" data-testid="cloud-page">
       {/* ── Providers ────────────────────────────────────────── */}
       <section aria-label="云厂商" className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {(providers.length ? providers : loaded ? [] : PLACEHOLDER).map((p) => (
+        {(billingProviders.length ? billingProviders : loaded ? [] : PLACEHOLDER).map((p) => (
           <ProviderCard
             key={String(p.id)}
             p={p}

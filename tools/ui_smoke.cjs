@@ -1562,6 +1562,8 @@ async function checkFaultInjection(browser) {
         if (
           pathname === "/api/plugins/monitor/snapshot" ||
           pathname === "/api/plugins" ||
+          pathname === "/api/stream" ||
+          pathname === "/events" ||
           pathname === "/api/plugins/monitor/stream"
         ) {
           await route.fulfill({ status: sc.status, contentType: "application/json", body: JSON.stringify(sc.body) });

@@ -255,6 +255,7 @@ export const AppShell: React.FC = () => {
   const [authStrategy, setAuthStrategy] = useState<string>("none");
   const [sseState, setSseState] = useState<SseState>("connecting");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   /** The stream was refused for auth (401/403 on /api/me): stop auto-retrying until something changes. */
   const [authBlocked, setAuthBlocked] = useState(false);
@@ -293,11 +294,11 @@ export const AppShell: React.FC = () => {
       telemetryStore.applySnapshot(snap);
       if (current()) {
         setPlugins(plg);
-        setAuthError(null);
+        setSnapshotError(null);
         setAuthBlocked(false);
       }
     } catch (err) {
-      if (current()) setAuthError(err instanceof Error ? err.message : String(err));
+      if (current()) setSnapshotError(err instanceof Error ? err.message : String(err));
     } finally {
       if (current()) setRefreshing(false);
     }
@@ -448,6 +449,7 @@ export const AppShell: React.FC = () => {
         telemetryStore.applySnapshot(next);
         setSseState("live");
         setAuthError(null);
+        setSnapshotError(null);
       } catch {
         /* ignore malformed frame */
       }
@@ -599,7 +601,7 @@ export const AppShell: React.FC = () => {
         {/* ── Page ────────────────────────────────────────────────── */}
         <main className="mx-auto w-full max-w-[1680px] flex-1 px-4 pb-12 pt-5 sm:px-6">
           <AnimatePresence initial={false}>
-            {authError && (
+            {(authError ?? snapshotError) && (
               <motion.div
                 key="auth-error"
                 initial={{ opacity: 0, height: 0 }}
@@ -615,7 +617,7 @@ export const AppShell: React.FC = () => {
                 >
                   <TriangleAlert className="mt-px size-4 shrink-0 text-crit" />
                   <span className="min-w-0 break-words">
-                    接口访问受限或服务不可达：<span className="font-mono text-[11.5px]">{authError}</span>
+                    接口访问受限或服务不可达：<span className="font-mono text-[11.5px]">{authError ?? snapshotError}</span>
                   </span>
                 </div>
               </motion.div>
