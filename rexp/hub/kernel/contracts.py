@@ -876,9 +876,8 @@ for r in roots:
     r_norm = "/" + "/".join(r_parts)
     if t_norm.startswith(r_norm + "/"):
         rel = t_parts[len(r_parts):]
-        if rel:
+        if rel and (matched is None or len(r_norm) > len(matched[0])):
             matched = (r_norm, rel)
-            break
 if matched is None:
     die("REXP_LOG_OUTSIDE_ROOTS", 44)
 

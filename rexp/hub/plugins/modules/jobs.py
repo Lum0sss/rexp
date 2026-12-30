@@ -4656,7 +4656,15 @@ class JobsModulePlugin:
 
             matched_local_root: str | None = None
             if is_safe_local_log_path(target_path, allowed_roots=allowed_roots):
-                for cand_root in allowed_roots:
+                # Prefer the most-specific (longest) matching configured root so an explicitly
+                # allowed symlinked extraLogRoot (e.g. `/tmp/.../scratch_link` or `/mnt/zone-shared`)
+                # is resolved at the root boundary rather than being shadowed by a broader root like `/tmp`.
+                ranked_roots = sorted(
+                    allowed_roots,
+                    key=lambda r: len(posixpath.normpath(str(r or "").replace("\\", "/"))),
+                    reverse=True,
+                )
+                for cand_root in ranked_roots:
                     if is_safe_local_log_path(target_path, allowed_roots=[cand_root]):
                         matched_local_root = cand_root
                         break
