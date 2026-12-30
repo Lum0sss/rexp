@@ -2666,12 +2666,15 @@ def _enforce_node_reservations(
 
 _ENV_PROBE_CACHE_LOCK = threading.RLock()
 # WeakKeyDictionary keyed by scope_owner (e.g., TelemetryStore or HubHost) to eliminate id() reuse collisions.
-# Inner dict maps `clean_name -> (cached_mono, entry_ttl_s, probed_dict_or_None)`.
-_ENV_PROBE_CACHE: weakref.WeakKeyDictionary[Any, dict[str, tuple[float, float, dict[str, Any] | None]]] = (
-    weakref.WeakKeyDictionary()
-)
+# Inner dict maps `clean_name -> (cached_mono, fresh_ttl_s, probed_dict_or_None, stale_until_mono)`.
+_ENV_PROBE_CACHE: weakref.WeakKeyDictionary[
+    Any, dict[str, tuple[float, float, dict[str, Any] | None, float]]
+] = weakref.WeakKeyDictionary()
+_ENV_PROBE_INFLIGHT: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
+_ENV_PROBE_STOPPED: weakref.WeakSet[Any] = weakref.WeakSet()
 _MAX_ENV_PROBE_CACHE = 256
 _DEFAULT_ENV_PROBE_TTL_S = 300.0
+_DEFAULT_ENV_PROBE_STALE_MAX_S = 86400.0
 _MAX_ENV_PROBE_NEG_TTL_S = 30.0
 _CLOUD_PROVIDER_NAMES = frozenset({"autodl", "scnet", "mornai", "cloud-slurm"})
 
@@ -3187,29 +3190,62 @@ def _is_windows_env_node(store_node: Mapping[str, Any] | None) -> bool:
     return False
 
 
-def _get_env_probe_cache_entry(
+def _env_probe_scope_owner(ctx: Any) -> Any:
+    host_obj, _ = _extract_host_and_registry(ctx)
+    return getattr(ctx, "store", None) or host_obj or ctx
+
+
+def _resolve_env_probe_ssh_target(
+    ctx: Any,
+    clean_name: str,
+    store_node: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if isinstance(store_node, Mapping) and isinstance(store_node.get("ssh"), Mapping) and store_node["ssh"]:
+        return store_node["ssh"]
+    fallback_ssh = _resolve_cloud_slurm_ssh_fallback(ctx, clean_name)
+    if fallback_ssh:
+        return fallback_ssh
+    if _is_local_node_name(clean_name, store_node):
+        return {"local": True}
+    return None
+
+
+def _lookup_env_probe_cache_entry(
     ctx: Any,
     clean_name: str,
     now_mono: float,
-) -> tuple[bool, dict[str, Any] | None]:
-    """Return `(cache_hit, probed_layer_or_none)` for `clean_name` in `ctx`'s WeakKeyDictionary bucket."""
+) -> tuple[str, dict[str, Any] | None]:
+    """Return `(state, payload_or_none)` where state is `'fresh'`, `'stale'`, or `'miss'`."""
     if not clean_name:
-        return False, None
-    host_obj, _ = _extract_host_and_registry(ctx)
-    scope_owner = getattr(ctx, "store", None) or host_obj or ctx
+        return "miss", None
+    scope_owner = _env_probe_scope_owner(ctx)
     with _ENV_PROBE_CACHE_LOCK:
         try:
             bucket = _ENV_PROBE_CACHE.get(scope_owner)
         except TypeError:
             bucket = None
         if not bucket:
-            return False, None
+            return "miss", None
         entry = bucket.get(clean_name)
         if entry is None:
-            return False, None
-        ts_mono, ttl_s, payload = entry
+            return "miss", None
+        ts_mono, ttl_s, payload, stale_until_mono = entry
         if (now_mono - ts_mono) < ttl_s:
-            return True, (dict(payload) if payload is not None else None)
+            return "fresh", (dict(payload) if payload is not None else None)
+        if payload is not None and now_mono < stale_until_mono:
+            return "stale", dict(payload)
+    return "miss", None
+
+
+def _get_env_probe_cache_entry(
+    ctx: Any,
+    clean_name: str,
+    now_mono: float,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return `(fresh_hit, probed_layer_or_none)` for `clean_name` in `ctx`'s WeakKeyDictionary bucket."""
+    state, payload = _lookup_env_probe_cache_entry(ctx, clean_name, now_mono)
+    if state == "fresh":
+        return True, payload
     return False, None
 
 
@@ -3219,11 +3255,12 @@ def _set_env_probe_cache_entry(
     *,
     ttl_s: float,
     payload: dict[str, Any] | None,
+    stale_max_s: float = _DEFAULT_ENV_PROBE_STALE_MAX_S,
 ) -> None:
     if not clean_name:
         return
-    host_obj, _ = _extract_host_and_registry(ctx)
-    scope_owner = getattr(ctx, "store", None) or host_obj or ctx
+    scope_owner = _env_probe_scope_owner(ctx)
+    now_mono = time.monotonic()
     with _ENV_PROBE_CACHE_LOCK:
         try:
             bucket = _ENV_PROBE_CACHE.get(scope_owner)
@@ -3232,15 +3269,88 @@ def _set_env_probe_cache_entry(
                 _ENV_PROBE_CACHE[scope_owner] = bucket
         except TypeError:
             return
+        if payload is None:
+            prev = bucket.get(clean_name)
+            if prev is not None and prev[2] is not None and now_mono < prev[3]:
+                # Preserve last-known-good positive probe during transient SSH errors while backing off retries.
+                bucket[clean_name] = (now_mono, float(ttl_s), dict(prev[2]), prev[3])
+                return
+            stale_until = 0.0
+            stored_payload: dict[str, Any] | None = None
+        else:
+            stale_until = now_mono + max(float(ttl_s), float(stale_max_s))
+            stored_payload = dict(payload)
         if clean_name not in bucket and len(bucket) >= _MAX_ENV_PROBE_CACHE:
             bucket.pop(next(iter(bucket)), None)
-        bucket[clean_name] = (time.monotonic(), float(ttl_s), dict(payload) if payload is not None else None)
+        bucket[clean_name] = (now_mono, float(ttl_s), stored_payload, stale_until)
+
+
+def _schedule_env_probe_background_refresh(
+    ctx: Any,
+    clean_name: str,
+    store_node: Mapping[str, Any] | None,
+) -> bool:
+    """Trigger a deduplicated single-flight background refresh for a stale env-probe entry."""
+    if not clean_name or getattr(ctx, "ssh_runner", None) is None:
+        return False
+    if _resolve_env_probe_ssh_target(ctx, clean_name, store_node) is None:
+        return False
+    scope_owner = _env_probe_scope_owner(ctx)
+    with _ENV_PROBE_CACHE_LOCK:
+        try:
+            if scope_owner in _ENV_PROBE_STOPPED:
+                return False
+            inflight = _ENV_PROBE_INFLIGHT.get(scope_owner)
+            if inflight is None:
+                inflight = set()
+                _ENV_PROBE_INFLIGHT[scope_owner] = inflight
+        except TypeError:
+            return False
+        if clean_name in inflight:
+            return False
+        inflight.add(clean_name)
+
+    node_copy = dict(store_node) if isinstance(store_node, Mapping) else None
+
+    def _bg_worker() -> None:
+        try:
+            with _ENV_PROBE_CACHE_LOCK:
+                try:
+                    if scope_owner in _ENV_PROBE_STOPPED:
+                        return
+                except TypeError:
+                    pass
+            resolve_node_env_profile(
+                ctx,
+                clean_name,
+                node_copy,
+                probe_live=True,
+                node_unavailable=False,
+                force_refresh=True,
+            )
+        except Exception:
+            pass
+        finally:
+            with _ENV_PROBE_CACHE_LOCK:
+                try:
+                    cur = _ENV_PROBE_INFLIGHT.get(scope_owner)
+                    if cur is not None:
+                        cur.discard(clean_name)
+                except TypeError:
+                    pass
+
+    t = threading.Thread(
+        target=_bg_worker,
+        name=f"rexp-env-swr-{clean_name[:24]}",
+        daemon=True,
+    )
+    t.start()
+    return True
 
 
 def invalidate_env_probe_cache(ctx: Any, node_name: str | None = None) -> None:
     """Evict one node or all nodes from the per-host `_ENV_PROBE_CACHE`."""
-    host_obj, _ = _extract_host_and_registry(ctx)
-    scope_owner = getattr(ctx, "store", None) or host_obj or ctx
+    scope_owner = _env_probe_scope_owner(ctx)
     clean_name = str(node_name or "").strip() if node_name is not None else ""
     with _ENV_PROBE_CACHE_LOCK:
         try:
@@ -3370,30 +3480,26 @@ def resolve_node_env_profile(
         if zone_layer:
             _merge_layer(zone_layer, "zone")
 
-    # (d) Cached live probe via SshRunner (or local), skipping unavailable & Windows nodes
+    # (d) Cached live probe via SshRunner (or local) with SWR retention, skipping unavailable & Windows nodes
     now_mono = time.monotonic()
+    stale_fallback_layer: dict[str, Any] | None = None
     if force_refresh and probe_live:
-        cache_hit, probed_layer = False, None
+        _, stale_fallback_layer = _lookup_env_probe_cache_entry(ctx, clean_name, now_mono)
+        cache_state, probed_layer = "miss", None
     else:
-        cache_hit, probed_layer = _get_env_probe_cache_entry(ctx, clean_name, now_mono)
+        cache_state, probed_layer = _lookup_env_probe_cache_entry(ctx, clean_name, now_mono)
+        if cache_state == "stale":
+            stale_fallback_layer = probed_layer
 
     if (
-        not cache_hit
+        cache_state != "fresh"
         and probe_live
         and clean_name
         and not node_unavailable
         and not _is_windows_env_node(store_node)
     ):
         ssh_runner = getattr(ctx, "ssh_runner", None)
-        ssh_target: Mapping[str, Any] | None = None
-        if isinstance(store_node, Mapping) and isinstance(store_node.get("ssh"), Mapping) and store_node["ssh"]:
-            ssh_target = store_node["ssh"]
-        else:
-            fallback_ssh = _resolve_cloud_slurm_ssh_fallback(ctx, clean_name)
-            if fallback_ssh:
-                ssh_target = fallback_ssh
-            elif _is_local_node_name(clean_name, store_node):
-                ssh_target = {"local": True}
+        ssh_target = _resolve_env_probe_ssh_target(ctx, clean_name, store_node)
         if ssh_runner is not None and ssh_target is not None:
             try:
                 probe_cmd = _build_env_probe_shell_cmd(_configured_container_image_dirs(ctx))
@@ -3403,11 +3509,20 @@ def resolve_node_env_profile(
                     probed_layer = parsed
                     _set_env_probe_cache_entry(ctx, clean_name, ttl_s=probe_ttl_s, payload=parsed)
                 else:
-                    probed_layer = None
+                    probed_layer = stale_fallback_layer
                     _set_env_probe_cache_entry(ctx, clean_name, ttl_s=neg_ttl_s, payload=None)
             except Exception:
-                probed_layer = None
+                probed_layer = stale_fallback_layer
                 _set_env_probe_cache_entry(ctx, clean_name, ttl_s=neg_ttl_s, payload=None)
+    elif (
+        cache_state == "stale"
+        and not probe_live
+        and clean_name
+        and not node_unavailable
+        and not _is_windows_env_node(store_node)
+    ):
+        # Serve last-known-good SWR payload immediately and refresh asynchronously in the background.
+        _schedule_env_probe_background_refresh(ctx, clean_name, store_node)
 
     if probed_layer:
         _merge_layer(probed_layer, "probed")
@@ -3616,6 +3731,7 @@ def _collect_container_node_support(
     slurm_nodes: Sequence[Mapping[str, Any]],
     probe_live: bool = False,
     force_refresh: bool = False,
+    probe_cold_unknown: bool = False,
 ) -> tuple[list[str], list[str], list[str], dict[str, dict[str, Any] | None]]:
     """Collect Enroot+Pyxis container support status across Slurm nodes."""
     store_nodes_by_id: dict[str, Mapping[str, Any]] = {}
@@ -3671,30 +3787,87 @@ def _collect_container_node_support(
                 for pname, fut in futs:
                     profiles[pname] = fut.result()
 
-    supported: list[str] = []
-    unsupported: list[str] = []
-    unknown: list[str] = []
-    rt_by_node: dict[str, dict[str, Any] | None] = {}
-    for n_name, env_node_ctx, node_unavail in prepared:
-        prof = profiles.get(n_name)
-        if prof is None:
-            prof = resolve_node_env_profile(
-                _ctx,
-                n_name,
-                env_node_ctx,
-                probe_live=probe_live and not node_unavail,
-                node_unavailable=node_unavail,
-                force_refresh=force_refresh,
-            )
-        ct_rt = prof.get("containerRuntime") if isinstance(prof, Mapping) else None
-        rt_by_node[n_name] = dict(ct_rt) if isinstance(ct_rt, Mapping) else None
-        if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is True:
-            supported.append(n_name)
-        elif isinstance(ct_rt, Mapping) and ct_rt.get("supported") is False:
-            unsupported.append(n_name)
-        else:
-            unknown.append(n_name)
-    return sorted(supported), sorted(unsupported), sorted(unknown), rt_by_node
+    def _classify() -> tuple[list[str], list[str], list[str], dict[str, dict[str, Any] | None]]:
+        sup: list[str] = []
+        unsup: list[str] = []
+        unk: list[str] = []
+        rt_map: dict[str, dict[str, Any] | None] = {}
+        for n_name, env_node_ctx, node_unavail in prepared:
+            prof = profiles.get(n_name)
+            if prof is None:
+                prof = resolve_node_env_profile(
+                    _ctx,
+                    n_name,
+                    env_node_ctx,
+                    probe_live=probe_live and not node_unavail,
+                    node_unavailable=node_unavail,
+                    force_refresh=force_refresh,
+                )
+                profiles[n_name] = prof
+            ct_rt = prof.get("containerRuntime") if isinstance(prof, Mapping) else None
+            rt_map[n_name] = dict(ct_rt) if isinstance(ct_rt, Mapping) else None
+            if isinstance(ct_rt, Mapping) and ct_rt.get("supported") is True:
+                sup.append(n_name)
+            elif isinstance(ct_rt, Mapping) and ct_rt.get("supported") is False:
+                unsup.append(n_name)
+            else:
+                unk.append(n_name)
+        return sorted(sup), sorted(unsup), sorted(unk), rt_map
+
+    supported, unsupported, unknown, rt_by_node = _classify()
+
+    # Cold-cache auto-fill: when non-refresh container discovery encounters unprobed online bare-metal
+    # Linux nodes (e.g. right after Hub startup or cache invalidation), probe only those cold misses once
+    # so default GET /api/plugins/jobs/containers never degrades to available=False / supportedNodes=[].
+    if probe_cold_unknown and not probe_live and unknown and getattr(_ctx, "ssh_runner", None) is not None:
+        now_mono = time.monotonic()
+        unknown_set = set(unknown)
+        cold_targets: list[tuple[str, dict[str, Any]]] = []
+        for n_name, env_node_ctx, node_unavail in prepared:
+            if n_name not in unknown_set or node_unavail:
+                continue
+            if _is_windows_env_node(env_node_ctx) or _is_cloud_env_node(n_name, env_node_ctx):
+                continue
+            c_state, _ = _lookup_env_probe_cache_entry(_ctx, n_name, now_mono)
+            if c_state != "miss":
+                continue
+            if _resolve_env_probe_ssh_target(_ctx, n_name, env_node_ctx) is None:
+                continue
+            cold_targets.append((n_name, env_node_ctx))
+
+        if cold_targets:
+            if len(cold_targets) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(cold_targets))) as pool:
+                    futs = [
+                        (
+                            pname,
+                            pool.submit(
+                                resolve_node_env_profile,
+                                _ctx,
+                                pname,
+                                pctx,
+                                probe_live=True,
+                                node_unavailable=False,
+                                force_refresh=False,
+                            ),
+                        )
+                        for pname, pctx in cold_targets
+                    ]
+                    for pname, fut in futs:
+                        profiles[pname] = fut.result()
+            else:
+                pname, pctx = cold_targets[0]
+                profiles[pname] = resolve_node_env_profile(
+                    _ctx,
+                    pname,
+                    pctx,
+                    probe_live=True,
+                    node_unavailable=False,
+                    force_refresh=False,
+                )
+            supported, unsupported, unknown, rt_by_node = _classify()
+
+    return supported, unsupported, unknown, rt_by_node
 
 
 def _validate_job_placement(
@@ -4547,15 +4720,29 @@ class JobsModulePlugin:
 
     def __init__(self) -> None:
         self._bound_host: Any = None
+        self._bound_env_scope: Any = None
 
     def start(self, ctx: Any) -> None:
         host_ref, _ = _extract_host_and_registry(ctx)
         if host_ref is not None:
             self._bound_host = host_ref
+        scope_owner = _env_probe_scope_owner(ctx)
+        self._bound_env_scope = scope_owner
+        with _ENV_PROBE_CACHE_LOCK:
+            try:
+                _ENV_PROBE_STOPPED.discard(scope_owner)
+            except TypeError:
+                pass
         get_job_wait_broker(ctx).reset_stop()
         ensure_stage_download_server(ctx)
 
     def stop(self) -> None:
+        if self._bound_env_scope is not None:
+            with _ENV_PROBE_CACHE_LOCK:
+                try:
+                    _ENV_PROBE_STOPPED.add(self._bound_env_scope)
+                except TypeError:
+                    pass
         if self._bound_host is not None:
             with _WAIT_BROKERS_LOCK:
                 broker = _WAIT_BROKERS_BY_HOST.get(self._bound_host)
@@ -4568,6 +4755,13 @@ class JobsModulePlugin:
         host_ref, _ = _extract_host_and_registry(ctx)
         if host_ref is not None:
             self._bound_host = host_ref
+        scope_owner = _env_probe_scope_owner(ctx)
+        self._bound_env_scope = scope_owner
+        with _ENV_PROBE_CACHE_LOCK:
+            try:
+                _ENV_PROBE_STOPPED.discard(scope_owner)
+            except TypeError:
+                pass
 
         def get_status(_req: dict[str, Any]) -> dict[str, Any]:
             sched = ctx.get_scheduler()
@@ -6619,6 +6813,7 @@ class JobsModulePlugin:
                 slurm_nodes=slurm_nodes,
                 probe_live=probe_live,
                 force_refresh=probe_live,
+                probe_cold_unknown=not probe_live,
             )
             image_dirs = list(configured_dirs)
             images_by_path: dict[str, dict[str, Any]] = {}

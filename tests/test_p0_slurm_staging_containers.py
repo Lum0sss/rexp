@@ -618,6 +618,107 @@ class TestP1WaitBrokerAndEnvCache(unittest.TestCase):
         finally:
             kernel.stop()
 
+    def test_p1_10b_containers_cold_auto_probe_and_swr_ttl_retention(self) -> None:
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
+        try:
+            ctx = PluginContext(kernel.plugin_host, "modules", "jobs")
+            admin = AuthContext(user_id="admin", name="admin", role="admin")
+            sched = ctx.get_scheduler()
+            # Replace mock nodes with a single bare-metal Linux node WITHOUT static containerRuntime
+            sched._nodes = {
+                "node-bare-swr": {
+                    "name": "node-bare-swr",
+                    "hostname": "node-bare-swr",
+                    "partitions": ["zone-a"],
+                    "state": ["IDLE"],
+                    "cpusTotal": 16,
+                    "memTotalMb": 65536,
+                    "gpusTotal": 1,
+                    "gpusAlloc": 0,
+                    "gpuType": "rtx4080s",
+                }
+            }
+            kernel.store.upsert_node(
+                {
+                    "id": "node-bare-swr",
+                    "slurmNode": "node-bare-swr",
+                    "provider": "static-ssh",
+                    "zone": "zone-a",
+                    "ssh": {"host": "198.51.100.77", "user": "ops", "port": 22},
+                }
+            )
+            invalidate_env_probe_cache(ctx)
+
+            probe_calls = 0
+            probe_mode = {"fail": False}
+            bg_done = threading.Event()
+
+            def _fake_ssh_exec(ssh: Any, cmd: str, timeout_s: float = 10.0) -> dict[str, Any]:
+                nonlocal probe_calls
+                probe_calls += 1
+                if probe_calls >= 2:
+                    bg_done.set()
+                if probe_mode["fail"]:
+                    return {"ok": False, "returncode": 255, "stdout": "", "stderr": "ssh blip"}
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": (
+                        f"ENROOT_VER:4.2.{probe_calls}\n"
+                        "PYXIS:1\n"
+                        "IMGDIR:/mnt/zone-shared/images\n"
+                        f"SQSH:/mnt/zone-shared/images/swr{probe_calls}.sqsh\t256\t170000000{probe_calls}\n"
+                    ),
+                    "stderr": "",
+                }
+
+            with mock.patch.object(kernel.plugin_host.ssh_runner, "exec", side_effect=_fake_ssh_exec):
+                # 1. Cold cache WITHOUT ?refresh=1 auto-probes online bare-metal Linux node once
+                _, r_cold = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", user=admin)
+                self.assertTrue(r_cold["ok"])
+                self.assertTrue(r_cold["available"])
+                self.assertEqual(r_cold["supportedNodes"], ["node-bare-swr"])
+                self.assertEqual(r_cold["unknownNodes"], [])
+                self.assertEqual(probe_calls, 1)
+
+                # 2. Immediate repeat hits fresh cache with ZERO SSH probes
+                _, r_warm = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", user=admin)
+                self.assertEqual(r_warm["supportedNodes"], ["node-bare-swr"])
+                self.assertEqual(probe_calls, 1)
+
+                # 3. Expire soft fresh TTL (simulate >5 min elapsed, still inside 24h SWR window):
+                #    Non-refresh GET MUST still return available=True immediately AND trigger async refresh!
+                bucket = _ENV_PROBE_CACHE.get(kernel.store)
+                self.assertIsNotNone(bucket)
+                ts0, ttl0, pay0, stale0 = bucket["node-bare-swr"]
+                bucket["node-bare-swr"] = (ts0 - ttl0 - 5.0, ttl0, pay0, stale0)
+
+                _, r_stale = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", user=admin)
+                self.assertTrue(r_stale["available"])
+                self.assertEqual(r_stale["supportedNodes"], ["node-bare-swr"])
+                self.assertEqual(r_stale["unknownNodes"], [])
+                self.assertTrue(bg_done.wait(timeout=3.0), "Background SWR refresh did not run")
+                # Wait briefly for cache write completion after bg thread returns
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    cur = _ENV_PROBE_CACHE.get(kernel.store, {}).get("node-bare-swr")
+                    if cur and cur[2] and cur[2].get("containerRuntime", {}).get("enrootVersion") == "4.2.2":
+                        break
+                    time.sleep(0.02)
+                _, r_after_swr = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", user=admin)
+                self.assertTrue(r_after_swr["available"])
+                self.assertEqual(r_after_swr["supportedNodes"], ["node-bare-swr"])
+                self.assertTrue(any(img["name"] == "swr2.sqsh" for img in r_after_swr["localImages"]))
+
+                # 4. Transient SSH failure on refresh=1 preserves last-known-good positive probe!
+                probe_mode["fail"] = True
+                _, r_blip = kernel.router.dispatch("GET", "/api/plugins/jobs/containers", query={"refresh": "1"}, user=admin)
+                self.assertTrue(r_blip["available"])
+                self.assertEqual(r_blip["supportedNodes"], ["node-bare-swr"])
+                self.assertEqual(r_blip["unknownNodes"], [])
+        finally:
+            kernel.stop()
+
 
 class TestP1ContainerPlacementStagingAndClient(unittest.TestCase):
     def test_p1_11_pyxis_non_bash_multinode_and_deferred_log_rejection(self) -> None:
