@@ -1202,21 +1202,29 @@ def build_safe_remote_log_tail_cmd(
     ]
     q_path = shlex.quote(target_path)
     q_drop_uid = shlex.quote(clean_uid_str)
-    # Only use absolute system Python paths and always pass -I -S (isolated, no site.py/.pth).
+    # Only use trusted absolute Python paths (verified root-owned when running as root;
+    # NEVER untrusted PATH `command -v` lookup) and always pass -I -S (isolated, no site.py/.pth).
+    # Includes standard container conda paths (`/root/miniconda3/bin/python3`, `/opt/conda/bin/python3`)
+    # used on AutoDL/cloud containers that omit `/usr/bin/python3`.
     # When running as root (uid=0) with a known numeric owner_uid>=1000 and /usr/bin/setpriv,
     # drop privileges BEFORE even starting Python!
     return (
         f"p={q_path}; "
         f"B={_SAFE_REMOTE_LOG_TAIL_PY_Z64}; "
         f"DU={q_drop_uid}; "
+        'IS_ROOT=$(id -u 2>/dev/null); '
         'PY=; '
-        'for cpath in /usr/bin/python3 /usr/local/bin/python3 /bin/python3; do '
-        'if [ -x "$cpath" ] && "$cpath" -I -S -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
+        'for cpath in /usr/bin/python3 /usr/local/bin/python3 /bin/python3 '
+        '/opt/conda/bin/python3 /usr/local/conda/bin/python3 /root/miniconda3/bin/python3 /opt/miniconda3/bin/python3; do '
+        'if [ -x "$cpath" ]; then '
+        'if [ "$IS_ROOT" = "0" ]; then PO=$(stat -Lc %u "$cpath" 2>/dev/null); if [ "$PO" != "0" ]; then continue; fi; fi; '
+        'if "$cpath" -I -S -c \'import sys;sys.exit(0 if sys.version_info[0]>=3 else 1)\' >/dev/null 2>&1; then '
         'PY=$cpath; break; fi; '
+        'fi; '
         'done; '
         'if [ -z "$PY" ]; then echo REXP_LOG_SAFE_READER_UNAVAILABLE >&2; exit 44; fi; '
         'RUN_PRE=; '
-        'if [ $(id -u 2>/dev/null || echo 1) = 0 ] && [ -n "$DU" ] && [ -x /usr/bin/setpriv ]; then '
+        'if [ "$IS_ROOT" = "0" ] && [ -n "$DU" ] && [ -x /usr/bin/setpriv ]; then '
         'DG=$(getent passwd "$DU" 2>/dev/null | head -n1 | cut -d: -f4); '
         'case "$DG" in "") DG=$DU ;; *[!0-9]*) echo REXP_LOG_FORBIDDEN_OWNER >&2; exit 44 ;; esac; '
         'if [ "$DG" -eq 0 ] 2>/dev/null; then echo REXP_LOG_FORBIDDEN_OWNER >&2; exit 44; fi; '

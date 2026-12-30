@@ -235,11 +235,12 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         self.assertIn("--gres=gpu:rtx4090:2", argv)
         wrap_arg = next(a for a in argv if a.startswith("--wrap="))
         self.assertIn(
-            'env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}" '
+            'NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs" '
             'NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}" '
             "srun --ntasks=1 --container-image=nvcr.io/nvidia/pytorch:25.01-py3",
             wrap_arg,
         )
+        self.assertIn("--query-gpu=uuid --format=csv,noheader", wrap_arg)
         self.assertIn("env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c", wrap_arg)
         # Ensure srun wrap does not contain --gres
         self.assertNotIn("--gres", wrap_arg)

@@ -354,6 +354,21 @@ class LiveHardwareRunner:
         supported_nodes = list((body_ct.get("supportedNodes") or []) if isinstance(body_ct, dict) else [])
         unsupported_nodes = list((body_ct.get("unsupportedNodes") or []) if isinstance(body_ct, dict) else [])
         unknown_nodes = list((body_ct.get("unknownNodes") or []) if isinstance(body_ct, dict) else [])
+        sqsh_expected = f"{self.import_dir.rstrip('/')}/{self.import_name}.sqsh"
+        nodes_with_sqsh: list[str] = []
+        if isinstance(body_ct, dict):
+            for img in (body_ct.get("localImages") or []):
+                if isinstance(img, dict) and img.get("path") == sqsh_expected:
+                    for n_img in (img.get("nodes") or []):
+                        if str(n_img) in supported_nodes and str(n_img) not in nodes_with_sqsh:
+                            nodes_with_sqsh.append(str(n_img))
+            for n_rec in (body_ct.get("nodes") or []):
+                if isinstance(n_rec, dict) and n_rec.get("node") in supported_nodes:
+                    n_imgs = [
+                        i.get("path") for i in (n_rec.get("localImages") or []) if isinstance(i, dict)
+                    ]
+                    if sqsh_expected in n_imgs and str(n_rec["node"]) not in nodes_with_sqsh:
+                        nodes_with_sqsh.append(str(n_rec["node"]))
 
         # Helper to find node's partition
         node_part_map: dict[str, str] = {}
@@ -369,15 +384,23 @@ class LiveHardwareRunner:
                     node_part_map[name] = str(n["partition"]).rstrip("*")
 
         slurm_node_names = list(node_info_map.keys())
+        # Prefer a supported node that already sees the target shared .sqsh (or is in zone-a where import_dir lives)
+        preferred_ct_nodes = list(nodes_with_sqsh)
+        for n_sup in supported_nodes:
+            if n_sup not in preferred_ct_nodes and node_part_map.get(n_sup) == "zone-a":
+                preferred_ct_nodes.append(n_sup)
+        for n_sup in supported_nodes:
+            if n_sup not in preferred_ct_nodes:
+                preferred_ct_nodes.append(n_sup)
         cpu_node = self.cpu_node or (
-            supported_nodes[0] if supported_nodes else (slurm_node_names[0] if slurm_node_names else None)
+            preferred_ct_nodes[0] if preferred_ct_nodes else (slurm_node_names[0] if slurm_node_names else None)
         )
         gpu_node = self.gpu_node
         gpu_type = self.gpu_type
         if not gpu_node:
-            # Prefer a container-supported node with free non-faulty GPUs (preferring a second node for cross-node NFS coverage)
-            ordered_gpu_cands = [n for n in supported_nodes if n != cpu_node] + (
-                [cpu_node] if cpu_node and cpu_node in supported_nodes else []
+            # Prefer a container-supported node that has the image and free non-faulty GPUs
+            ordered_gpu_cands = [n for n in preferred_ct_nodes if n != cpu_node] + (
+                [cpu_node] if cpu_node and cpu_node in preferred_ct_nodes else []
             )
             for cand in ordered_gpu_cands:
                 info = node_info_map.get(cand) or {}

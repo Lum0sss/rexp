@@ -2056,13 +2056,30 @@ def build_pyxis_srun_command(
             )
         )
 
+    preamble: list[str] = []
+    if container.container_image.startswith("/"):
+        q_img = shlex.quote(container.container_image)
+        preamble.append(
+            f'[ -r {q_img} ] || {{ echo "Container image not found on $(hostname): "{q_img} >&2; exit 127; }}'
+        )
+
     parts: list[str] = [
         "env",
         "-u",
         "LD_PRELOAD",
     ]
     if int(gpu_count or 0) > 0:
-        parts.append('NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}"')
+        # Resolve authoritative GPU UUID(s) inside the Slurm allocation (works identically on
+        # ConstrainDevices=yes remapped cgroups, faulty-GPU-excluded hosts, and multi-GPU allocations)
+        # so nvidia-container-cli never fails with `device error: N: unknown device`.
+        preamble.append(
+            '_rexp_nv_devs="$(nvidia-smi -i "${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-}}}" '
+            '--query-gpu=uuid --format=csv,noheader 2>/dev/null | paste -sd, -)"'
+        )
+        preamble.append(
+            '_rexp_nv_devs="${_rexp_nv_devs:-${CUDA_VISIBLE_DEVICES:-${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}}}"'
+        )
+        parts.append('NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs"')
         parts.append('NVIDIA_DRIVER_CAPABILITIES="${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}"')
     else:
         parts.append("NVIDIA_VISIBLE_DEVICES=void")
@@ -2122,7 +2139,10 @@ def build_pyxis_srun_command(
             shlex.quote(user_command),
         ]
     )
-    return " ".join(parts)
+    srun_cmd = " ".join(parts)
+    if preamble:
+        return "; ".join([*preamble, srun_cmd])
+    return srun_cmd
 
 
 def is_staged_workdir_deferred(spec: SubmitJobSpec) -> bool:

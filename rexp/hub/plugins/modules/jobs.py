@@ -4388,6 +4388,19 @@ def finalize_wait_result(
             }
         )
 
+    terminal_done_ids = [
+        str(item["jobId"])
+        for item in completed_out
+        if is_terminal_state(str(item.get("state") or "").strip().lower())
+    ]
+    if terminal_done_ids:
+        try:
+            st_store = get_stage_store(ctx)
+            for tjid in terminal_done_ids:
+                st_store.unpin_job(tjid)
+        except Exception:
+            pass
+
     remaining_out: list[dict[str, Any]] = []
     for jid in remaining_ids:
         aj = active_map.get(jid) or {}

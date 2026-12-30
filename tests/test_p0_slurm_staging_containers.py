@@ -325,9 +325,9 @@ class TestP1LogTailAndSquashedRoots(unittest.TestCase):
             require_owner_drop=True,
             squashed_log_roots=[{"path": "/mnt/shared", "anonUid": 65534}],
         )
-        self.assertIn("for cpath in /usr/bin/python3 /usr/local/bin/python3 /bin/python3; do", cmd)
-        self.assertNotIn("miniconda3", cmd)
-        self.assertNotIn("opt/conda", cmd)
+        self.assertIn("/usr/bin/python3 /usr/local/bin/python3 /bin/python3", cmd)
+        self.assertIn("/root/miniconda3/bin/python3", cmd)
+        self.assertIn("stat -Lc %u", cmd)
         self.assertNotIn("command -v", cmd)
         self.assertIn('getent passwd "$DU" 2>/dev/null | head -n1 | cut -d: -f4', cmd)
         self.assertIn('if [ "$DG" -eq 0 ]', cmd)
@@ -623,10 +623,14 @@ class TestP1ContainerPlacementStagingAndClient(unittest.TestCase):
     def test_p1_11_pyxis_non_bash_multinode_and_deferred_log_rejection(self) -> None:
         c = ContainerSpec(container_image="alpine:3.20").validate()
         cmd_gpu = build_pyxis_srun_command(c, "echo hi", gpu_count=1)
-        self.assertIn('NVIDIA_VISIBLE_DEVICES="${SLURM_JOB_GPUS:-${SLURM_STEP_GPUS:-void}}"', cmd_gpu)
-        self.assertNotIn("CUDA_VISIBLE_DEVICES:-void", cmd_gpu)
+        self.assertIn("--query-gpu=uuid --format=csv,noheader", cmd_gpu)
+        self.assertIn('NVIDIA_VISIBLE_DEVICES="$_rexp_nv_devs"', cmd_gpu)
         self.assertIn("-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c", cmd_gpu)
         self.assertIn("command -v bash", cmd_gpu)
+        # Local .sqsh path emits fail-fast readability guard before srun
+        c_sqsh = ContainerSpec(container_image="/mnt/zone-shared/images/demo.sqsh").validate()
+        cmd_sqsh = build_pyxis_srun_command(c_sqsh, "echo hi", gpu_count=0)
+        self.assertIn("[ -r /mnt/zone-shared/images/demo.sqsh ] ||", cmd_sqsh)
 
         # Multi-node nodelist emits --nodes and --ntasks
         multi_spec = SubmitJobSpec(name="multi", command="echo hi", nodelist=["n1", "n2"]).validate()
