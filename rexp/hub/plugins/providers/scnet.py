@@ -12,6 +12,7 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import threading
@@ -54,6 +55,36 @@ def _first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
             val = mapping[key]
             if val is not None and val != "":
                 return val
+    return None
+
+
+def _non_neg(raw_val: Any) -> Any:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            return None
+        val_for_num: Any = stripped
+    else:
+        val_for_num = raw_val
+    try:
+        iv = int(val_for_num)
+    except (TypeError, ValueError):
+        try:
+            fv = float(val_for_num)
+        except (TypeError, ValueError):
+            return val_for_num if isinstance(raw_val, str) else raw_val
+        return raw_val if (math.isfinite(fv) and fv >= 0) else None
+    return raw_val if iv >= 0 else None
+
+
+def _first_non_neg(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            candidate = _non_neg(mapping[key])
+            if candidate is not None:
+                return candidate
     return None
 
 
@@ -869,36 +900,19 @@ class SCNetProvider:
                 ).strip()
                 if not qname:
                     continue
-                def _non_neg(raw_val: Any) -> Any:
-                    if raw_val is None or isinstance(raw_val, bool):
-                        return None
-                    try:
-                        iv = int(raw_val)
-                    except (TypeError, ValueError):
-                        try:
-                            fv = float(raw_val)
-                        except (TypeError, ValueError):
-                            return raw_val
-                        return None if fv < 0 else raw_val
-                    return None if iv < 0 else raw_val
-
                 queues.append(
                     {
                         "name": qname,
-                        "freeNodes": _non_neg(_first_present(item, ("queFreeNodes", "freeNodes"))),
-                        "totalNodes": _non_neg(_first_present(item, ("queNodes", "totalNodes"))),
-                        "maxCpus": _non_neg(_first_present(item, ("queMaxNcpus", "maxCpus"))),
-                        "maxDcu": _non_neg(
-                            _first_present(
-                                item,
-                                ("queMaxDcuPN", "queMaxNdcus", "queMaxDcu", "queMaxGpu", "maxDcu"),
-                            )
+                        "freeNodes": _first_non_neg(item, ("queFreeNodes", "freeNodes")),
+                        "totalNodes": _first_non_neg(item, ("queNodes", "totalNodes")),
+                        "maxCpus": _first_non_neg(item, ("queMaxNcpus", "maxCpus")),
+                        "maxDcu": _first_non_neg(
+                            item,
+                            ("queMaxDcuPN", "queMaxNdcus", "queMaxDcu", "queMaxGpu", "maxDcu"),
                         ),
-                        "maxWallTime": _non_neg(
-                            _first_present(
-                                item,
-                                ("queMaxWalltime", "queMaxWallTime", "maxWallTime"),
-                            )
+                        "maxWallTime": _first_non_neg(
+                            item,
+                            ("queMaxWalltime", "queMaxWallTime", "maxWallTime"),
                         ),
                         "raw": dict(item),
                     }

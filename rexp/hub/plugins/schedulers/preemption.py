@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 from pathlib import Path
+import re
 import shlex
 import threading
 import time
@@ -19,7 +20,7 @@ from rexp.hub.kernel.contracts import (
     validate_log_path,
     validate_workdir,
 )
-from rexp.preempt.daemon import control_request, sanitize_borrow_env
+from rexp.preempt.daemon import GpuDisabledError, control_request, sanitize_borrow_env
 from rexp.preempt.models import BorrowJobState, GpuPreemptState
 
 _LOG = logging.getLogger("rexp.hub.preemption")
@@ -185,6 +186,31 @@ class CudaCheckpointPreemptionPlugin:
             return True
         return False
 
+    @staticmethod
+    def _build_gpu_disabled_error(
+        err_msg: str,
+        resp_obj: Mapping[str, Any],
+        payload: Mapping[str, Any],
+    ) -> GpuDisabledError:
+        raw_gpu_idx = resp_obj.get("gpuIndex")
+        if raw_gpu_idx is None:
+            raw_gpu_idx = resp_obj.get("gpu_index")
+        if raw_gpu_idx is None:
+            raw_gpu_idx = payload.get("gpu_index", payload.get("gpuIndex"))
+        gpu_idx: int | None = None
+        if raw_gpu_idx is not None and raw_gpu_idx != "" and not isinstance(raw_gpu_idx, bool):
+            try:
+                gpu_idx = int(raw_gpu_idx)
+            except (TypeError, ValueError):
+                gpu_idx = None
+        raw_reason = resp_obj.get("disabledReason") or resp_obj.get("disabled_reason")
+        reason = str(raw_reason).strip() if raw_reason else None
+        if not reason or reason == "disabled":
+            m = re.search(r"(external_process:[^\s)]+|excluded_by_config|hardware_fault)", err_msg)
+            if m:
+                reason = m.group(1)
+        return GpuDisabledError(err_msg, gpu_index=gpu_idx, disabled_reason=reason)
+
     def _call_node_control(
         self,
         ctx: Any,
@@ -206,6 +232,8 @@ class CudaCheckpointPreemptionPlugin:
                     raise PermissionError(err)
                 if code == "INVALID_ARGS":
                     raise ValueError(err)
+                if code == "GPU_DISABLED":
+                    raise self._build_gpu_disabled_error(err, resp, payload)
                 if code == "OWNER_RESTORE_FAILED":
                     raise OwnerRestoreFailedError(err)
                 raise RuntimeError(err)
@@ -263,6 +291,11 @@ class CudaCheckpointPreemptionPlugin:
                     "log_path": payload.get("log_path"),
                     "user": payload.get("user"),
                     "auto_requeue": parse_strict_bool(payload.get("auto_requeue", True), "auto_requeue", default=True),
+                    "allow_queue_if_disabled": parse_strict_bool(
+                        payload.get("allow_queue_if_disabled", False),
+                        "allow_queue_if_disabled",
+                        default=False,
+                    ),
                     "env": dict(payload.get("env") or {}),
                 },
                 ensure_ascii=False,
@@ -313,6 +346,8 @@ class CudaCheckpointPreemptionPlugin:
                     raise KeyError(err_msg)
                 if code == "FORBIDDEN":
                     raise PermissionError(err_msg)
+                if code == "GPU_DISABLED":
+                    raise self._build_gpu_disabled_error(err_msg, parsed_err, payload)
                 if code == "OWNER_RESTORE_FAILED":
                     raise OwnerRestoreFailedError(err_msg)
                 raise RuntimeError(f"Remote preemption call on {node.get('id')} failed: {err_msg}")
@@ -671,6 +706,16 @@ class CudaCheckpointPreemptionPlugin:
         log_path = validate_log_path(payload.get("logPath", payload.get("log_path")), label="logPath")
         raw_auto_requeue = payload["autoRequeue"] if "autoRequeue" in payload else payload.get("auto_requeue", True)
         auto_requeue = parse_strict_bool(raw_auto_requeue, "autoRequeue", default=True)
+        raw_allow_disabled = (
+            payload["allowQueueIfDisabled"]
+            if "allowQueueIfDisabled" in payload
+            else payload.get("allow_queue_if_disabled", False)
+        )
+        allow_queue_if_disabled = parse_strict_bool(
+            raw_allow_disabled,
+            "allowQueueIfDisabled",
+            default=False,
+        )
         clean_env = sanitize_borrow_env(payload.get("env"))
 
         node_desc, pcfg = self._pick_target_node(ctx, req_node, req_gpu)
@@ -688,6 +733,7 @@ class CudaCheckpointPreemptionPlugin:
                 "workdir": workdir,
                 "log_path": log_path,
                 "auto_requeue": auto_requeue,
+                "allow_queue_if_disabled": allow_queue_if_disabled,
                 "user": user or "rexp",
                 "env": clean_env,
             },
@@ -1169,6 +1215,16 @@ class MockPreemptionPlugin:
         sanitize_borrow_env(payload.get("env"))
         raw_auto_requeue = payload["autoRequeue"] if "autoRequeue" in payload else payload.get("auto_requeue", True)
         auto_requeue = parse_strict_bool(raw_auto_requeue, "autoRequeue", default=True)
+        raw_allow_disabled = (
+            payload["allowQueueIfDisabled"]
+            if "allowQueueIfDisabled" in payload
+            else payload.get("allow_queue_if_disabled", False)
+        )
+        allow_queue_if_disabled = parse_strict_bool(
+            raw_allow_disabled,
+            "allowQueueIfDisabled",
+            default=False,
+        )
 
         with self._lock:
             target_node_id = req_node
@@ -1181,8 +1237,19 @@ class MockPreemptionPlugin:
                     target_gpu_obj = next((g for g in gpus if g["index"] == req_gpu), None)
                     if target_gpu_obj is None:
                         raise ValueError(f"GPU {req_gpu} not found on {target_node_id}")
-                    if not target_gpu_obj["eligible"]:
-                        raise ValueError(f"GPU {req_gpu} is ineligible ({target_gpu_obj.get('disabledReason')})")
+                    if (
+                        target_gpu_obj.get("state") == GpuPreemptState.DISABLED.value
+                        or not target_gpu_obj["eligible"]
+                    ):
+                        disabled_reason = str(target_gpu_obj.get("disabledReason") or "disabled")
+                        if disabled_reason in ("excluded_by_config", "hardware_fault"):
+                            raise ValueError(f"GPU {req_gpu} is ineligible ({disabled_reason})")
+                        if not allow_queue_if_disabled:
+                            raise GpuDisabledError(
+                                f"GPU_DISABLED: GPU {req_gpu} on {target_node_id} is currently disabled ({disabled_reason})",
+                                gpu_index=req_gpu,
+                                disabled_reason=disabled_reason,
+                            )
                 else:
                     target_gpu_obj = next(
                         (g for g in gpus if g["eligible"] and g["state"] == GpuPreemptState.IDLE_FREE.value), None

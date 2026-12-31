@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 from rexp.hub.kernel.contracts import (
     AuthContext,
+    evaluate_node_free_vram,
     extract_external_threshold_overrides,
     normalize_capabilities,
     parse_external_threshold_policy,
@@ -260,9 +261,10 @@ class OnDemandController:
         *,
         mode: str = "on-demand",
         standby_grace_s: float = 15.0,
-        on_wake: Callable[[], None],
-        on_standby: Callable[[], None],
+        on_wake: Callable[[], Any],
+        on_standby: Callable[[], Any],
         on_state_change: Callable[[dict[str, Any]], None] | None = None,
+        on_status_changed: Callable[[], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._callback_lock = threading.Lock()
@@ -272,6 +274,7 @@ class OnDemandController:
         self._on_wake = on_wake
         self._on_standby = on_standby
         self._on_state_change = on_state_change
+        self._on_status_changed = on_status_changed
 
         self.active_viewers = 0
         self.monitoring_active = self.mode == "always"
@@ -294,21 +297,27 @@ class OnDemandController:
             state = self.get_state()
             self._on_state_change(state)
 
-    def _apply_desired_state(self) -> None:
-        """Serialize wake/standby callbacks so concurrent transitions never execute out of order."""
+    def _apply_desired_state(self) -> bool:
+        """Serialize wake/standby callbacks so concurrent transitions never execute out of order.
+
+        Returns True iff any wake/standby callback reported a collector status change.
+        """
+        any_changed = False
         with self._callback_lock:
             while True:
                 with self._lock:
                     if self._shutdown:
-                        return
+                        return any_changed
                     desired = self.monitoring_active
                     if desired == self._applied_active:
-                        return
+                        return any_changed
                     self._applied_active = desired
                 if desired:
-                    self._on_wake()
+                    res = self._on_wake()
                 else:
-                    self._on_standby()
+                    res = self._on_standby()
+                if res:
+                    any_changed = True
 
     def get_state(self, *, active_ssh_processes: int = 0) -> dict[str, Any]:
         with self._lock:
@@ -321,7 +330,13 @@ class OnDemandController:
                 "activeSshProcesses": int(active_ssh_processes),
             }
 
-    def configure(self, *, mode: str | None = None, standby_grace_s: float | None = None) -> None:
+    def configure(
+        self,
+        *,
+        mode: str | None = None,
+        standby_grace_s: float | None = None,
+        emit_status_change: bool = True,
+    ) -> None:
         transition_needed = False
         changed = False
         with self._lock:
@@ -374,10 +389,13 @@ class OnDemandController:
                     timer.daemon = True
                     self._timer = timer
                     timer.start()
+        status_changed = False
         if transition_needed:
-            self._apply_desired_state()
+            status_changed = self._apply_desired_state()
         if changed:
             self._publish_latest_state()
+        if emit_status_change and status_changed and self._on_status_changed:
+            self._on_status_changed()
 
     def set_viewer_count(self, count: int) -> None:
         next_count = max(0, int(count))
@@ -418,10 +436,13 @@ class OnDemandController:
                         timer.start()
                         should_publish = True
 
+        status_changed = False
         if transition_needed:
-            self._apply_desired_state()
+            status_changed = self._apply_desired_state()
         if should_publish:
             self._publish_latest_state()
+        if status_changed and self._on_status_changed:
+            self._on_status_changed()
 
     def _timer_enter_standby(self, expected_gen: int) -> None:
         transition_needed = False
@@ -435,10 +456,13 @@ class OnDemandController:
                 self.standby_at_ms = None
                 transition_needed = True
                 should_publish = True
+        status_changed = False
         if transition_needed:
-            self._apply_desired_state()
+            status_changed = self._apply_desired_state()
         if should_publish:
             self._publish_latest_state()
+        if status_changed and self._on_status_changed:
+            self._on_status_changed()
 
     def cancel_timers(self) -> None:
         with self._lock:
@@ -560,6 +584,10 @@ class PluginHost:
         self._on_manifest_reloaded_hook: Callable[[Mapping[str, Any]], None] | None = None
         self._explicit_monitoring_mode = monitoring_mode
         self._explicit_standby_grace_s = standby_grace_s
+        self._standby_refresh_lock = threading.Lock()
+        self._standby_refresh_inflight: threading.Event | None = None
+        self._standby_refresh_last_mono: float = 0.0
+        self._standby_refresh_last_ok: bool = False
 
         manifest = registry.get_manifest()
         mon_cfg = manifest.get("monitoring") or {}
@@ -577,6 +605,7 @@ class PluginHost:
             on_wake=self._on_monitoring_wake,
             on_standby=self._on_monitoring_standby,
             on_state_change=self._publish_monitoring_state,
+            on_status_changed=self._emit_plugin_status_outside_locks,
         )
         self._publish_monitoring_state(self.get_monitoring_state())
 
@@ -618,8 +647,12 @@ class PluginHost:
     def set_viewer_count(self, count: int) -> None:
         self.on_demand.set_viewer_count(count)
 
-    def _on_monitoring_wake(self) -> None:
-        self._sync_all_collectors()
+    def _emit_plugin_status_outside_locks(self) -> None:
+        if not self._stopping:
+            self.event_bus.emit("plugin:status", self.get_plugin_statuses())
+
+    def _on_monitoring_wake(self) -> bool:
+        status_changed = self._sync_all_collectors(emit_status=False)
         with self._lock:
             prov_items = [(pid, entry["plugin"]) for pid, entry in self.providers.items() if entry["enabled"]]
         for pid, plugin in prov_items:
@@ -633,9 +666,10 @@ class PluginHost:
             source="core:monitoring",
             message=f"Active viewer online ({self.on_demand.active_viewers}); woke on-demand collectors",
         )
+        return status_changed
 
-    def _on_monitoring_standby(self) -> None:
-        self._detach_all_collectors()
+    def _on_monitoring_standby(self) -> bool:
+        status_changed = self._detach_all_collectors(emit_status=False)
         # Only stop persistent streams — NEVER abort in-flight one-shot `exec()` health checks / log tails!
         self.ssh_runner.stop_streams()
         with self._lock:
@@ -651,6 +685,7 @@ class PluginHost:
             source="core:monitoring",
             message="Zero active viewers; released all SSH collectors and entered standby",
         )
+        return status_changed
 
     # ------------------------------------------------------------------
     # Plugin registration (5 categories + entry_points auto-discovery)
@@ -1097,7 +1132,7 @@ class PluginHost:
                     new_grace = max(0.0, float(mon_cfg["standbyGraceSeconds"]))
                 except (TypeError, ValueError):
                     new_grace = None
-        self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace)
+        self.on_demand.configure(mode=new_mode, standby_grace_s=new_grace, emit_status_change=False)
 
         hook = self._on_manifest_reloaded_hook
         if callable(hook):
@@ -1106,7 +1141,7 @@ class PluginHost:
             except Exception as exc:
                 _LOG.warning("Kernel manifest reload hook failed: %s", exc)
 
-        self._sync_all_collectors()
+        self._sync_all_collectors(emit_status=False)
         return self.get_plugin_statuses()
 
     def reload_provider(self, provider_id: str) -> dict[str, Any]:
@@ -1313,10 +1348,223 @@ class PluginHost:
                     except Exception:
                         pass
 
-    def _sync_all_collectors(self) -> None:
+    def _read_store_node_channels(self, node_id: str) -> dict[str, dict[str, Any]]:
+        store_lock = getattr(self.store, "_lock", None)
+        store_runtime = getattr(self.store, "runtime", None)
+        if store_lock is not None and isinstance(store_runtime, Mapping):
+            with store_lock:
+                rt = store_runtime.get(node_id)
+                if isinstance(rt, Mapping) and isinstance(rt.get("channels"), Mapping):
+                    return {
+                        str(k): dict(v)
+                        for k, v in rt["channels"].items()
+                        if isinstance(v, Mapping)
+                    }
+        return {}
+
+    def _transition_node_channels_to_idle_if_active(
+        self,
+        node_id: str,
+        *,
+        channels: tuple[str, ...] = ("gpu", "cpu"),
+    ) -> None:
+        channels_snapshot = self._read_store_node_channels(node_id)
+        for ch in channels:
+            cur_state = str((channels_snapshot.get(ch) or {}).get("state") or "").strip().lower()
+            if cur_state in ("connected", "connecting"):
+                self.store.set_channel_status(node_id, ch, {"state": "idle", "error": "", "at": _now_ms()})
+
+    def _read_store_node_gpu_state(self, node_id: str) -> tuple[str, int, bool]:
+        store_lock = getattr(self.store, "_lock", None)
+        store_runtime = getattr(self.store, "runtime", None)
+        if store_lock is not None and isinstance(store_runtime, Mapping):
+            with store_lock:
+                rt = store_runtime.get(node_id)
+                if isinstance(rt, Mapping):
+                    gpu_ch = (rt.get("channels") or {}).get("gpu") if isinstance(rt.get("channels"), Mapping) else None
+                    ch_state = str((gpu_ch or {}).get("state") or "").strip().lower() if isinstance(gpu_ch, Mapping) else ""
+                    gpu_ts = int(rt.get("gpuUpdatedAt") or 0)
+                    has_gpus = bool(rt.get("gpus"))
+                    return ch_state, gpu_ts, has_gpus
+        return "", 0, False
+
+    def refresh_standby_telemetry(
+        self,
+        *,
+        timeout_s: float = 3.0,
+        cooldown_s: float = 15.0,
+    ) -> bool:
+        """Bounded, coalesced one-shot GPU telemetry refresh for running nodes lacking fresh standby cache.
+
+        Runs temporary GPU collector probes strictly outside `_reload_lock` and `on_demand._callback_lock`,
+        detaches all temporary handles before returning, and never leaves monitoring permanently active or
+        overwrites `error`/`disconnected` channel states.
+        """
+        bounded_timeout = max(0.1, min(30.0, float(timeout_s)))
+        bounded_cooldown = max(0.0, float(cooldown_s))
+
+        with self._standby_refresh_lock:
+            if self._stopping or self.on_demand.monitoring_active:
+                return False
+            existing_ev = self._standby_refresh_inflight
+            if existing_ev is not None:
+                wait_ev = existing_ev
+                is_leader = False
+            else:
+                now_mono = time.monotonic()
+                if (
+                    bounded_cooldown > 0.0
+                    and self._standby_refresh_last_mono > 0.0
+                    and (now_mono - self._standby_refresh_last_mono) < bounded_cooldown
+                ):
+                    return False
+                wait_ev = threading.Event()
+                self._standby_refresh_inflight = wait_ev
+                is_leader = True
+
+        if not is_leader:
+            wait_ev.wait(timeout=bounded_timeout)
+            return bool(self._standby_refresh_last_ok)
+
+        refreshed = False
+        temp_handles: list[Any] = []
+        poll_threads: list[threading.Thread] = []
+        target_baselines: dict[str, tuple[int, bool]] = {}
+        try:
+            snap = self.store.build_snapshot()
+            snap_ts = snap.get("ts")
+            with self._lock:
+                gpu_collectors = [
+                    (cid, entry["plugin"])
+                    for cid, entry in self.collectors.items()
+                    if entry["enabled"] and str(getattr(entry["plugin"], "channel", "gpu") or "gpu").strip().lower() == "gpu"
+                ]
+            if not gpu_collectors:
+                return False
+
+            targets: list[tuple[dict[str, Any], str, Any, int, bool]] = []
+            for sn in snap.get("nodes") or []:
+                if not isinstance(sn, Mapping):
+                    continue
+                if str(sn.get("status") or "").strip().lower() != "running" or sn.get("noGpu"):
+                    continue
+                channels = sn.get("channels")
+                if isinstance(channels, Mapping):
+                    gpu_ch = channels.get("gpu")
+                    if isinstance(gpu_ch, Mapping):
+                        gpu_state = str(gpu_ch.get("state") or "").strip().lower()
+                        if gpu_state in ("error", "disconnected", "disabled"):
+                            continue
+                ev = evaluate_node_free_vram(
+                    sn,
+                    min_free_mib=0.0,
+                    allow_standby_cache=True,
+                    now_ms=snap_ts,
+                )
+                if ev["telemetryAvailable"]:
+                    continue
+                nid = str(sn.get("id") or "")
+                if not nid:
+                    continue
+                desc = self.store.get_node(nid)
+                if not desc:
+                    continue
+                for cid, plugin in gpu_collectors:
+                    try:
+                        if bool(plugin.supports(desc)):
+                            targets.append((desc, cid, plugin, int(sn.get("gpuUpdatedAt") or 0), bool(sn.get("gpus"))))
+                            break
+                    except Exception:
+                        continue
+
+            if not targets:
+                return False
+
+            for desc, cid, plugin, prev_ts, prev_has_gpus in targets:
+                if self._stopping or self.on_demand.monitoring_active:
+                    break
+                nid = str(desc["id"])
+                target_baselines[nid] = (prev_ts, prev_has_gpus)
+                ctx = PluginContext(self, "collectors", cid)
+                if callable(getattr(plugin, "poll_once", None)):
+                    def _run_poll_once(
+                        _plugin: Any = plugin,
+                        _desc: dict[str, Any] = desc,
+                        _ctx: Any = ctx,
+                        _nid: str = nid,
+                    ) -> None:
+                        try:
+                            _plugin.poll_once(_desc, _ctx, timeout_s=min(bounded_timeout, 10.0))
+                        except Exception:
+                            pass
+                        finally:
+                            if not self.on_demand.monitoring_active:
+                                self._transition_node_channels_to_idle_if_active(_nid, channels=("gpu",))
+
+                    t = threading.Thread(
+                        target=_run_poll_once,
+                        name=f"rexp-standby-refresh-{nid}",
+                        daemon=True,
+                    )
+                    t.start()
+                    poll_threads.append(t)
+                else:
+                    try:
+                        handle = plugin.attach(desc, ctx)
+                        if handle is not None:
+                            temp_handles.append(handle)
+                    except Exception:
+                        continue
+
+            deadline = time.monotonic() + bounded_timeout
+            while time.monotonic() < deadline:
+                if self._stopping or self.on_demand.monitoring_active:
+                    break
+                all_settled = True
+                for nid, (prev_ts, prev_has_gpus) in target_baselines.items():
+                    ch_state, cur_ts, cur_has_gpus = self._read_store_node_gpu_state(nid)
+                    if ch_state in ("error", "disconnected", "disabled"):
+                        continue
+                    if cur_has_gpus and cur_ts > 0 and (cur_ts > prev_ts or not prev_has_gpus):
+                        continue
+                    all_settled = False
+                    break
+                if all_settled:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+
+            for nid, (prev_ts, prev_has_gpus) in target_baselines.items():
+                ch_state, cur_ts, cur_has_gpus = self._read_store_node_gpu_state(nid)
+                if ch_state not in ("error", "disconnected", "disabled") and cur_has_gpus and cur_ts > 0 and (
+                    cur_ts > prev_ts or not prev_has_gpus
+                ):
+                    refreshed = True
+                    break
+            return refreshed
+        finally:
+            for handle in temp_handles:
+                try:
+                    handle.stop()
+                except Exception:
+                    pass
+            for t in poll_threads:
+                if t.is_alive():
+                    t.join(timeout=0.05)
+            if not self.on_demand.monitoring_active:
+                for nid in target_baselines:
+                    self._transition_node_channels_to_idle_if_active(nid, channels=("gpu",))
+            with self._standby_refresh_lock:
+                self._standby_refresh_last_mono = time.monotonic()
+                self._standby_refresh_last_ok = refreshed
+                self._standby_refresh_inflight = None
+                wait_ev.set()
+
+    def _sync_all_collectors(self, *, emit_status: bool = False) -> bool:
         if not self.on_demand.monitoring_active:
-            self._detach_all_collectors()
-            return
+            return self._detach_all_collectors(emit_status=emit_status)
         status_changed = False
         with self._lock:
             for entry in self.collectors.values():
@@ -1326,8 +1574,9 @@ class PluginHost:
         for node in self.store.list_nodes():
             self._sync_collectors_for_node(node)
         self._publish_monitoring_state(self.get_monitoring_state())
-        if status_changed and not self._stopping:
+        if emit_status and status_changed and not self._stopping:
             self.event_bus.emit("plugin:status", self.get_plugin_statuses())
+        return status_changed
 
     def _detach_collectors_for_node(self, node_id: str) -> None:
         prefix = f"{node_id}:"
@@ -1343,7 +1592,7 @@ class PluginHost:
             except Exception:
                 pass
 
-    def _detach_all_collectors(self) -> None:
+    def _detach_all_collectors(self, *, emit_status: bool = False) -> bool:
         to_stop: list[Any] = []
         status_changed = False
         with self._lock:
@@ -1363,10 +1612,10 @@ class PluginHost:
         for node in self.store.list_nodes():
             node_id = node["id"]
             if node.get("ssh"):
-                for ch in ("gpu", "cpu"):
-                    self.store.set_channel_status(node_id, ch, {"state": "idle", "error": "", "at": _now_ms()})
-        if status_changed and not self._stopping:
+                self._transition_node_channels_to_idle_if_active(node_id, channels=("gpu", "cpu"))
+        if emit_status and status_changed and not self._stopping:
             self.event_bus.emit("plugin:status", self.get_plugin_statuses())
+        return status_changed
 
     # ------------------------------------------------------------------
     # Introspection & Shutdown
@@ -1412,9 +1661,20 @@ class PluginHost:
         with self._reload_lock:
             if self._stopping:
                 return False
-            return self._set_enabled_locked(category, plugin_id, enabled)
+            target_enabled, manifest_payload, plugin_statuses = self._set_enabled_locked(
+                category, plugin_id, enabled
+            )
+        if manifest_payload is not None:
+            self.event_bus.emit("manifest:reloaded", manifest_payload)
+        self.event_bus.emit("plugin:status", plugin_statuses)
+        return target_enabled
 
-    def _set_enabled_locked(self, category: str, plugin_id: str, enabled: bool) -> bool:
+    def _set_enabled_locked(
+        self,
+        category: str,
+        plugin_id: str,
+        enabled: bool,
+    ) -> tuple[bool, dict[str, Any] | None, dict[str, Any]]:
         cat = str(category or "").strip().lower()
         pid = str(plugin_id or "").strip()
         target_enabled = bool(enabled)
@@ -1521,18 +1781,20 @@ class PluginHost:
                             self.providers[p_id]["status"] = "error"
                             self.providers[p_id]["error"] = str(exc)
         if sync_collectors:
-            self._sync_all_collectors()
+            self._sync_all_collectors(emit_status=False)
         if refresh_schedulers:
             self._refresh_schedulers()
         if resolve_auth:
             self._resolve_active_auth(self.registry.get_manifest())
+        manifest_payload: dict[str, Any] | None = None
         if cat == "modules":
-            self.event_bus.emit(
-                "manifest:reloaded",
-                {"source": "set_enabled", "category": cat, "pluginId": pid, "enabled": target_enabled},
-            )
-        self.event_bus.emit("plugin:status", self.get_plugin_statuses())
-        return target_enabled
+            manifest_payload = {
+                "source": "set_enabled",
+                "category": cat,
+                "pluginId": pid,
+                "enabled": target_enabled,
+            }
+        return target_enabled, manifest_payload, self.get_plugin_statuses()
 
     def stop_all(self) -> None:
         """Stop Hub plugins in strict producer-before-consumer order with a `_stopping` barrier."""

@@ -45,6 +45,7 @@ def _write_fake_proc(
     pid: int,
     *,
     uid: int,
+    euid: int | None = None,
     ppid: int,
     comm: str = "python3",
     cmdline: bytes = b"python3\x00train.py\x00",
@@ -54,8 +55,9 @@ def _write_fake_proc(
 ) -> None:
     pdir = proc_root / str(pid)
     pdir.mkdir(parents=True, exist_ok=True)
+    eff_uid = uid if euid is None else euid
     (pdir / "status").write_text(
-        f"Name:\t{comm}\nState:\tS (sleeping)\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+        f"Name:\t{comm}\nState:\tS (sleeping)\nPid:\t{pid}\nPPid:\t{ppid}\nUid:\t{uid}\t{eff_uid}\t{eff_uid}\t{eff_uid}\n",
         encoding="utf-8",
     )
     (pdir / "comm").write_text(f"{comm}\n", encoding="utf-8")
@@ -292,6 +294,122 @@ class TestSlurm2611CgroupJobResolution(unittest.TestCase):
                 self.assertEqual(daemon.get_status()["gpus"][0]["ownerPid"], 5002)
             finally:
                 daemon.db.close()
+
+    def test_spoofed_user_slice_cgroups_rejected_everywhere(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            proc_root = Path(tmp_s) / "proc"
+            cg_root = Path(tmp_s) / "cgroup"
+            # Root-owned fake slurmstepd should still NOT rescue a process outside root Slurm cgroups
+            _write_fake_proc(
+                proc_root,
+                9100,
+                uid=0,
+                ppid=1,
+                comm="slurmstepd",
+                cmdline=b"slurmstepd: [999.batch]\x00",
+            )
+            spoofed_cgroups = [
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/job_999/step_0\n",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/slurmstepd.scope/sCSXMB43059Z00/step_batch/user/task_0\n",
+                "0::/user.slice/user-1000.slice/slurm/job_999\n",
+                "0::/system.slice/slurmstepd.scope/../../user.slice/job_999\n",
+            ]
+            for i, cg in enumerate(spoofed_cgroups):
+                pid = 9110 + i
+                _write_fake_proc(proc_root, pid, uid=1000, ppid=9100, comm="python3", cgroup=cg)
+                self.assertFalse(daemon_mod._is_slurm_cgroup_text(cg), f"must reject {cg!r}")
+                self.assertFalse(daemon_mod._is_slurm_job_pid(pid, proc_root=proc_root), f"must reject {cg!r}")
+                with mock.patch.object(daemon_mod.subprocess, "run") as mock_run:
+                    jid = _read_proc_slurm_cgroup_job_id(pid, proc_root=proc_root, cgroup_root=cg_root)
+                self.assertIsNone(jid, f"must reject {cg!r}")
+                mock_run.assert_not_called()
+
+            # Legitimate root-owned /slurm/ hierarchy still resolves cleanly
+            _write_fake_proc(
+                proc_root,
+                9200,
+                uid=1000,
+                ppid=1,
+                comm="python3",
+                cgroup="5:freezer:/slurm/uid_1000/job_777/step_0\n",
+            )
+            self.assertTrue(daemon_mod._is_slurm_job_pid(9200, proc_root=proc_root))
+            self.assertEqual(_read_proc_slurm_cgroup_job_id(9200, proc_root=proc_root, cgroup_root=cg_root), "777")
+
+    def test_dropped_euid_slurmstepd_ancestor_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            proc_root = Path(tmp_s) / "proc"
+            cg_root = Path(tmp_s) / "cgroup"
+            opaque_cg = "0::/system.slice/slurmstepd.scope/sCSXMB43059Z00/step_0/user/task_0\n"
+            # Dropped effective UID (ruid=0, euid=1000) and setuid (ruid=1000, euid=0) must BOTH be rejected
+            _write_fake_proc(
+                proc_root,
+                9301,
+                uid=0,
+                euid=1000,
+                ppid=1,
+                comm="slurmstepd",
+                cmdline=b"slurmstepd: [9999.0]\x00",
+                cgroup=opaque_cg,
+            )
+            _write_fake_proc(
+                proc_root,
+                9302,
+                uid=1000,
+                euid=0,
+                ppid=9301,
+                comm="slurmstepd",
+                cmdline=b"slurmstepd: [8888.0]\x00",
+                cgroup=opaque_cg,
+            )
+            _write_fake_proc(proc_root, 9303, uid=1000, ppid=9302, comm="python3", cgroup=opaque_cg)
+
+            self.assertIsNone(daemon_mod._parse_slurmstepd_job_id_from_pid(9301, proc_root=proc_root))
+            self.assertIsNone(daemon_mod._parse_slurmstepd_job_id_from_pid(9302, proc_root=proc_root))
+            fail_res = subprocess.CompletedProcess(args=["scontrol", "pidinfo", "9303"], returncode=1, stdout="", stderr="err")
+            with mock.patch.object(daemon_mod.subprocess, "run", return_value=fail_res):
+                self.assertIsNone(_read_proc_slurm_cgroup_job_id(9303, proc_root=proc_root, cgroup_root=cg_root))
+
+    def test_scontrol_pidinfo_negative_cache_prevents_dos_and_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_s:
+            proc_root = Path(tmp_s) / "proc"
+            cg_root = Path(tmp_s) / "cgroup"
+            opaque_cg = "0::/system.slice/slurmstepd.scope/sCSXMB43059Z00/step_batch/user/task_0\n"
+            _write_fake_proc(proc_root, 9401, uid=1000, ppid=1, comm="python3", cgroup=opaque_cg, starttime=44444)
+
+            fail_res = subprocess.CompletedProcess(
+                args=["scontrol", "pidinfo", "9401"],
+                returncode=1,
+                stdout="",
+                stderr="slurm_pid2jobid failed",
+            )
+            ok_res = subprocess.CompletedProcess(
+                args=["scontrol", "pidinfo", "9401"],
+                returncode=0,
+                stdout="9401 is part of Slurm JobId=4141\n",
+                stderr="",
+            )
+            clock = [1000.0]
+            with (
+                mock.patch.object(daemon_mod.time, "monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(daemon_mod.subprocess, "run", side_effect=[fail_res, ok_res]) as mock_run,
+            ):
+                # First failed lookup runs scontrol once and populates short-TTL negative cache
+                self.assertIsNone(_read_proc_slurm_cgroup_job_id(9401, proc_root=proc_root, cgroup_root=cg_root))
+                self.assertEqual(mock_run.call_count, 1)
+
+                # Repeated lookups within negative TTL hit cache without spawning scontrol
+                clock[0] = 1004.0
+                self.assertIsNone(_read_proc_slurm_cgroup_job_id(9401, proc_root=proc_root, cgroup_root=cg_root))
+                self.assertIsNone(_read_proc_slurm_cgroup_job_id(9401, proc_root=proc_root, cgroup_root=cg_root))
+                self.assertEqual(mock_run.call_count, 1)
+
+                # Once negative TTL (> 8.0s) expires, lookup retries scontrol and caches positive result
+                clock[0] = 1009.5
+                self.assertEqual(_read_proc_slurm_cgroup_job_id(9401, proc_root=proc_root, cgroup_root=cg_root), "4141")
+                self.assertEqual(mock_run.call_count, 2)
+                self.assertEqual(_read_proc_slurm_cgroup_job_id(9401, proc_root=proc_root, cgroup_root=cg_root), "4141")
+                self.assertEqual(mock_run.call_count, 2)
 
 
 class TestReclaimDisabledAndTelemetryFixes(unittest.TestCase):
@@ -638,6 +756,214 @@ class TestReclaimDisabledAndTelemetryFixes(unittest.TestCase):
                 self.assertEqual(job.cuda_pids, [])
             finally:
                 daemon.db.close()
+
+    def test_hub_router_post_preemption_borrow_gpu_disabled_409_and_allow_queue_e2e(self) -> None:
+        import json
+        from rexp.hub.kernel.app import create_hub_kernel
+        from rexp.hub.kernel.contracts import AuthContext
+        from rexp.hub.kernel.host import RouteError
+        from rexp.hub.plugins.schedulers.preemption import CudaCheckpointPreemptionPlugin
+
+        admin_user = AuthContext(user_id="admin", name="Admin", role="admin", strategy="none")
+
+        # 1. End-to-end Hub router with MockPreemptionPlugin (node-main GPU 5 = DISABLED external_process)
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="on-demand", sqlite_path=":memory:")
+        try:
+            with self.assertRaises(RouteError) as cm409:
+                kernel.router.dispatch(
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={"name": "mock-pin-ext", "command": "echo hi", "node": "node-main", "gpuIndex": 5},
+                    user=admin_user,
+                )
+            self.assertEqual(cm409.exception.status, 409)
+            self.assertEqual(cm409.exception.code, "GPU_DISABLED")
+            self.assertEqual(cm409.exception.details.get("gpuIndex"), 5)
+            self.assertEqual(cm409.exception.details.get("disabledReason"), "external_process:alice_pid18204")
+
+            ok_q, res_q = kernel.router.dispatch(
+                "POST",
+                "/api/preemption/borrow",
+                body={
+                    "name": "mock-pin-ext-q",
+                    "command": "echo hi",
+                    "node": "node-main",
+                    "gpuIndex": 5,
+                    "allowQueueIfDisabled": True,
+                },
+                user=admin_user,
+            )
+            self.assertTrue(ok_q)
+            self.assertEqual(res_q["data"]["state"], BorrowJobState.QUEUED.value)
+            self.assertEqual(res_q["data"]["gpuIndex"], 5)
+
+            # Static hardware_fault GPU still returns HTTP 400 INVALID_PREEMPTION_ARGS
+            with self.assertRaises(RouteError) as cm400:
+                kernel.router.dispatch(
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "mock-pin-fault",
+                        "command": "echo hi",
+                        "node": "node-mixed-a",
+                        "gpuIndex": 0,
+                        "allowQueueIfDisabled": True,
+                    },
+                    user=admin_user,
+                )
+            self.assertEqual(cm400.exception.status, 400)
+            self.assertEqual(cm400.exception.code, "INVALID_PREEMPTION_ARGS")
+        finally:
+            kernel.stop()
+
+        # 2. End-to-end Hub router with live PreemptionSchedulerPlugin over BOTH local socket & remote SSH
+        kernel2 = create_hub_kernel(mock_mode=False, monitoring_mode="on-demand", sqlite_path=":memory:")
+        try:
+            sched_hook = CudaCheckpointPreemptionPlugin()
+            with kernel2.plugin_host._lock:
+                kernel2.plugin_host.preemption_hooks = {
+                    sched_hook.id: kernel2.plugin_host._make_entry("preemption", sched_hook, enabled=True)
+                }
+
+            # Local socket node
+            kernel2.store.upsert_node(
+                {
+                    "id": "node-local-p",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-local-p",
+                    "status": "running",
+                    "preemption": {"enabled": True, "local": True, "controlSocket": "/tmp/fake.sock"},
+                }
+            )
+            # Remote SSH node
+            kernel2.store.upsert_node(
+                {
+                    "id": "node-remote-p",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-remote-p",
+                    "status": "running",
+                    "ssh": {"host": "127.0.0.1", "user": "tester"},
+                    "preemption": {"enabled": True, "controlSocket": "/run/rexp-preempt/control.sock"},
+                }
+            )
+
+            seen_local_payloads: list[dict] = []
+
+            def _fake_control_req(_sock: str, payload: dict, timeout_s: float = 30.0) -> dict:
+                _ = timeout_s
+                seen_local_payloads.append(dict(payload))
+                if payload.get("action") == "STATUS":
+                    return {"ok": True, "data": {"nodeId": "node-local-p", "gpus": [], "borrowJobs": [], "recentEvents": []}}
+                if not payload.get("allow_queue_if_disabled"):
+                    return {
+                        "ok": False,
+                        "code": "GPU_DISABLED",
+                        "error": "GPU_DISABLED: GPU 2 on node-local-p is currently disabled (external_process:pid=7777)",
+                        "gpuIndex": 2,
+                        "disabledReason": "external_process:pid=7777",
+                    }
+                return {
+                    "ok": True,
+                    "data": {"borrowId": "brw-local-1", "name": payload["name"], "state": "QUEUED", "gpuIndex": 2},
+                }
+
+            with mock.patch("rexp.hub.plugins.schedulers.preemption.control_request", side_effect=_fake_control_req):
+                with self.assertRaises(RouteError) as loc409:
+                    kernel2.router.dispatch(
+                        "POST",
+                        "/api/preemption/borrow",
+                        body={"name": "loc-pin", "command": "echo hi", "node": "node-local-p", "gpuIndex": 2},
+                        user=admin_user,
+                    )
+                self.assertEqual(loc409.exception.status, 409)
+                self.assertEqual(loc409.exception.code, "GPU_DISABLED")
+                self.assertEqual(loc409.exception.details.get("gpuIndex"), 2)
+                self.assertEqual(loc409.exception.details.get("disabledReason"), "external_process:pid=7777")
+
+                ok_loc, res_loc = kernel2.router.dispatch(
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "loc-pin-q",
+                        "command": "echo hi",
+                        "node": "node-local-p",
+                        "gpuIndex": 2,
+                        "allowQueueIfDisabled": True,
+                    },
+                    user=admin_user,
+                )
+                self.assertTrue(ok_loc)
+                self.assertEqual(res_loc["data"]["state"], "QUEUED")
+                submit_local = [p for p in seen_local_payloads if p.get("action") == "SUBMIT_BORROW"]
+                self.assertEqual(submit_local[0]["allow_queue_if_disabled"], False)
+                self.assertEqual(submit_local[1]["allow_queue_if_disabled"], True)
+
+            seen_remote_stdin: list[dict] = []
+
+            def _fake_ssh_exec(_ssh: dict, cmd: str, timeout_s: float = 30.0, stdin_data: str | None = None) -> dict:
+                _ = timeout_s
+                if "status" in cmd:
+                    return {
+                        "ok": True,
+                        "returncode": 0,
+                        "stdout": json.dumps({"nodeId": "node-remote-p", "gpus": [], "borrowJobs": [], "recentEvents": []}),
+                        "stderr": "",
+                    }
+                parsed_in = json.loads(stdin_data or "{}")
+                seen_remote_stdin.append(parsed_in)
+                if not parsed_in.get("allow_queue_if_disabled"):
+                    return {
+                        "ok": False,
+                        "returncode": 1,
+                        "stdout": json.dumps(
+                            {
+                                "ok": False,
+                                "code": "GPU_DISABLED",
+                                "error": "GPU_DISABLED: GPU 3 on node-remote-p is currently disabled (external_process:pid=9001)",
+                                "gpuIndex": 3,
+                                "disabledReason": "external_process:pid=9001",
+                            }
+                        ),
+                        "stderr": "",
+                    }
+                return {
+                    "ok": True,
+                    "returncode": 0,
+                    "stdout": json.dumps({"borrowId": "brw-rem-1", "name": parsed_in["name"], "state": "QUEUED", "gpuIndex": 3}),
+                    "stderr": "",
+                }
+
+            with mock.patch.object(kernel2.ssh_runner, "exec", side_effect=_fake_ssh_exec):
+                with self.assertRaises(RouteError) as rem409:
+                    kernel2.router.dispatch(
+                        "POST",
+                        "/api/preemption/borrow",
+                        body={"name": "rem-pin", "command": "echo hi", "node": "node-remote-p", "gpuIndex": 3},
+                        user=admin_user,
+                    )
+                self.assertEqual(rem409.exception.status, 409)
+                self.assertEqual(rem409.exception.code, "GPU_DISABLED")
+                self.assertEqual(rem409.exception.details.get("gpuIndex"), 3)
+                self.assertEqual(rem409.exception.details.get("disabledReason"), "external_process:pid=9001")
+
+                ok_rem, res_rem = kernel2.router.dispatch(
+                    "POST",
+                    "/api/preemption/borrow",
+                    body={
+                        "name": "rem-pin-q",
+                        "command": "echo hi",
+                        "node": "node-remote-p",
+                        "gpuIndex": 3,
+                        "allowQueueIfDisabled": True,
+                    },
+                    user=admin_user,
+                )
+                self.assertTrue(ok_rem)
+                self.assertEqual(res_rem["data"]["state"], "QUEUED")
+                self.assertEqual(seen_remote_stdin[0]["allow_queue_if_disabled"], False)
+                self.assertEqual(seen_remote_stdin[1]["allow_queue_if_disabled"], True)
+        finally:
+            kernel2.stop()
 
 
 if __name__ == "__main__":

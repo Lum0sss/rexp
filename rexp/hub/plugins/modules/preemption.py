@@ -73,7 +73,7 @@ def _map_preempt_error(exc: Exception, *, default_permission_code: str = "FORBID
     ):
         msg = str(exc)
         disabled_reason = getattr(exc, "disabled_reason", None)
-        if not disabled_reason:
+        if not disabled_reason or str(disabled_reason).strip() == "disabled":
             m = re.search(r"(external_process:[^\s)]+|excluded_by_config)", msg)
             if m:
                 disabled_reason = m.group(1)
@@ -81,6 +81,10 @@ def _map_preempt_error(exc: Exception, *, default_permission_code: str = "FORBID
         if disabled_reason:
             details["disabledReason"] = str(disabled_reason)
         gpu_idx = getattr(exc, "gpu_index", None)
+        if gpu_idx is None:
+            m_gpu = re.search(r"\bGPU\s+(\d+)\b", msg)
+            if m_gpu:
+                gpu_idx = int(m_gpu.group(1))
         if gpu_idx is not None:
             details["gpuIndex"] = int(gpu_idx)
         return RouteError(409, msg, code="GPU_DISABLED", details=details or None)

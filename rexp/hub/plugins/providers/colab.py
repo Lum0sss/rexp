@@ -40,7 +40,29 @@ _HOST_POSIX_PATH_RE = re.compile(
 )
 _HOST_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\(?:[^\s'\"\)\],;:]+\\)+[^\s'\"\)\],;:]*")
 _INLINE_PROXY_CRED_RE = re.compile(r"((?:https?|socks[45][ah]?)://)([^:@/\s]+):([^@/\s]+)@")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
+_GOOGLE_ACCESS_TOKEN_RE = re.compile(r"\bya29\.[A-Za-z0-9._~+/=-]+")
+_GOOGLE_REFRESH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])1//[A-Za-z0-9._~+/=-]+")
+_JSON_SECRET_KV_RE = re.compile(
+    r"(?i)(['\"]?(?:access_token|refresh_token|client_secret)['\"]?\s*:\s*)"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s,}\]\)]+)"
+)
+_ASSIGN_SECRET_KV_RE = re.compile(
+    r"(?i)\b(access_token|refresh_token|client_secret)(\s*=\s*)"
+    r"(?:'[^']*'|\"[^\"]*\"|[^\s&,'\"\)\];]+)"
+)
 _EXC_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning)\s*:\s*.+")
+
+
+def _scrub_colab_secrets(text: str) -> str:
+    """Redact proxy credentials, Bearer headers, Google OAuth tokens, and secret key-value fields."""
+    out = _INLINE_PROXY_CRED_RE.sub(r"\1<redacted>@", text)
+    out = _BEARER_TOKEN_RE.sub(r"\1 <redacted>", out)
+    out = _JSON_SECRET_KV_RE.sub(r'\1"<redacted>"', out)
+    out = _ASSIGN_SECRET_KV_RE.sub(r"\1\2<redacted>", out)
+    out = _GOOGLE_ACCESS_TOKEN_RE.sub("<redacted>", out)
+    out = _GOOGLE_REFRESH_TOKEN_RE.sub("<redacted>", out)
+    return out
 
 
 def sanitize_colab_error(
@@ -50,19 +72,16 @@ def sanitize_colab_error(
     returncode: int | None = None,
     context: str = "",
 ) -> str:
-    """Extract a safe single-line root error summary without ANSI escapes, Rich tracebacks, or host paths."""
+    """Extract a safe single-line root error summary without ANSI escapes, Rich tracebacks, secrets, or host paths."""
     combined = (raw_stderr or "").strip() or (raw_stdout or "").strip()
-    if combined:
-        redacted_for_log = _INLINE_PROXY_CRED_RE.sub(r"\1<redacted>@", combined)
+    cleaned = _scrub_colab_secrets(_ANSI_ESCAPE_RE.sub("", combined))
+    if cleaned:
         _LOG.warning(
             "Colab CLI error (%s, rc=%s): %s",
             context or "cli",
             returncode,
-            redacted_for_log[:2000],
+            cleaned[:2000],
         )
-
-    cleaned = _ANSI_ESCAPE_RE.sub("", combined)
-    cleaned = _INLINE_PROXY_CRED_RE.sub(r"\1<redacted>@", cleaned)
 
     non_frame_lines: list[str] = []
     fallback_lines: list[str] = []
@@ -1178,15 +1197,20 @@ class ColabProvider:
         }
         if account_errors:
             out["accountErrors"] = account_errors
-        if self._sessions_cache_ttl_s > 0.0:
+        if self._sessions_cache_ttl_s > 0.0 and not account_errors and not out.get("error"):
             with self._lock:
                 self._sessions_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
         return out
 
-    def list_instances(self, *, total_budget_s: float | None = None) -> dict[str, Any]:
+    def list_instances(
+        self,
+        *,
+        total_budget_s: float | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
         """ProviderPlugin cloud-compatible alias returning normalized sessions as instances."""
         _ = total_budget_s
-        res = self.list_sessions()
+        res = self.list_sessions(force_refresh=force_refresh)
         instances = [
             {
                 "id": f"{s['account']}:{s['name']}",
@@ -1348,7 +1372,7 @@ class ColabProvider:
             out["accountErrors"] = account_errors
             if not account_wallets:
                 out["error"] = "; ".join(f"{k}: {v}" for k, v in account_errors.items())
-        if self._wallet_cache_ttl_s > 0.0:
+        if self._wallet_cache_ttl_s > 0.0 and not account_errors and not out.get("error"):
             with self._lock:
                 self._wallet_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
         return out
@@ -1465,9 +1489,19 @@ class ColabProvider:
     def list_active_sessions_for_account(self, account: str | None = None) -> list[dict[str, Any]]:
         """Query live non-stopped sessions for a single account (fail-closed on CLI errors)."""
         _, acct = self._require_ready(account)
-        res = self.run_cli(["sessions", "--json"], account=acct["name"], allow_json_fallback=True)
+        res = self.run_cli(
+            ["sessions", "--json"],
+            account=acct["name"],
+            timeout_s=self.read_timeout_s,
+            allow_json_fallback=True,
+        )
         if not res["ok"]:
-            err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+            err = sanitize_colab_error(
+                res["stderr"],
+                res["stdout"],
+                returncode=res["returncode"],
+                context=f"sessions:{acct['name']}",
+            )
             raise RuntimeError(f"colab sessions failed for account '{acct['name']}': {err}")
         parsed = parse_colab_sessions_output(res["stdout"], account=acct["name"])
         return [s for s in parsed if str(s.get("status") or "").strip().lower() != "stopped"]

@@ -257,6 +257,7 @@ def build_hub_mcp(
         exclude_nodes: Optional[list[str]] = None,
         partition: Optional[str] = None,
         time_limit: Optional[str] = None,
+        comment: Optional[str] = None,
     ) -> dict:
         return _client().slurm_update_job(
             job_id,
@@ -265,6 +266,7 @@ def build_hub_mcp(
             exclude_nodes=exclude_nodes,
             partition=partition,
             time_limit=time_limit,
+            comment=comment,
         )
 
     @_unified_tool("slurm_reserve_node")

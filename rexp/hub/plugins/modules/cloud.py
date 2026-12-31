@@ -182,6 +182,7 @@ class CloudModulePlugin:
             str,
             tuple[Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]], int, int],
         ] = {}
+        self._inflight_force: dict[str, bool] = {}
         self._provider_cache: dict[str, dict[str, Any]] = {}
 
     def _discover_cloud_provider_ids(self, ctx: Any) -> tuple[str, ...]:
@@ -296,6 +297,7 @@ class CloudModulePlugin:
             ex = self._fetch_executor
             self._fetch_executor = None
             self._inflight_futs.clear()
+            self._inflight_force.clear()
             self._provider_cache.clear()
         if ex is not None:
             try:
@@ -333,6 +335,8 @@ class CloudModulePlugin:
         pid: str,
         prov: Any,
         budget_s: float,
+        *,
+        force_refresh: bool = False,
     ) -> tuple[
         Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None,
         int,
@@ -344,15 +348,18 @@ class CloudModulePlugin:
             _pid: str,
             _prov: Any,
             _budget_s: float,
+            _force_refresh: bool,
         ) -> tuple[str, dict[str, Any], list[dict[str, Any]], bool]:
             was_cfg = False
             try:
                 was_cfg = bool(_prov.is_configured()) if hasattr(_prov, "is_configured") else False
                 list_fn = _prov.list_instances
+                list_kwargs: dict[str, Any] = {}
                 if _supports_kwarg(list_fn, "total_budget_s"):
-                    res = list_fn(total_budget_s=_budget_s)
-                else:
-                    res = list_fn()
+                    list_kwargs["total_budget_s"] = _budget_s
+                if _force_refresh and _supports_kwarg(list_fn, "force_refresh"):
+                    list_kwargs["force_refresh"] = True
+                res = list_fn(**list_kwargs)
                 is_cfg = bool(res.get("configured"))
                 state: dict[str, Any] = {
                     "configured": is_cfg,
@@ -372,7 +379,12 @@ class CloudModulePlugin:
         created_fut: Future[tuple[str, dict[str, Any], list[dict[str, Any]], bool]] | None = None
         with self._fetch_lock:
             existing = self._inflight_futs.get(pid)
-            if existing is not None and not existing[0].done() and existing[2] == self._cache_generation:
+            if (
+                existing is not None
+                and not existing[0].done()
+                and existing[2] == self._cache_generation
+                and (not force_refresh or self._inflight_force.get(pid, False))
+            ):
                 return existing
             executor = self._get_fetch_executor()
             if executor is None:
@@ -380,10 +392,11 @@ class CloudModulePlugin:
             started_at_ms = int(time.time() * 1000)
             gen = self._cache_generation
             try:
-                fut = executor.submit(_fetch_one, pid, prov, budget_s)
+                fut = executor.submit(_fetch_one, pid, prov, budget_s, force_refresh)
             except RuntimeError:
                 return None, started_at_ms, gen
             self._inflight_futs[pid] = (fut, started_at_ms, gen)
+            self._inflight_force[pid] = bool(force_refresh)
             created_fut = fut
 
         if created_fut is not None:
@@ -413,6 +426,7 @@ class CloudModulePlugin:
                         cur_entry = self._inflight_futs.get(_pid)
                         if cur_entry is not None and cur_entry[0] is done_fut:
                             self._inflight_futs.pop(_pid, None)
+                            self._inflight_force.pop(_pid, None)
 
             created_fut.add_done_callback(_on_done)
         return created_fut, started_at_ms, gen
@@ -499,7 +513,9 @@ class CloudModulePlugin:
                         all_instances.extend(list(cached_copy.get("instances") or []))
                         continue
 
-            fut, started_at_ms, gen = self._submit_or_join_inflight(pid, prov, budget_s)
+            fut, started_at_ms, gen = self._submit_or_join_inflight(
+                pid, prov, budget_s, force_refresh=not allow_fresh
+            )
             if fut is None:
                 provider_states[pid] = {
                     "configured": False,
@@ -678,6 +694,7 @@ class CloudModulePlugin:
             self._cache_generation += 1
             self._provider_cache.clear()
             self._inflight_futs.clear()
+            self._inflight_force.clear()
         eff_ctx = ctx if ctx is not None else self._ctx
         if eff_ctx is None:
             return
@@ -1206,11 +1223,30 @@ class CloudModulePlugin:
                                             None,
                                         )
                                         if isinstance(cached_match, Mapping):
-                                            found = copy.deepcopy(dict(cached_match))
-                                            used_fresh_cache = True
+                                            c_status = str(cached_match.get("status") or "").strip().lower()
+                                            c_status_ready = (c_status == "running") or allow_non_running
+                                            c_is_non_gpu = (
+                                                bool(cached_match.get("nonGpuMode"))
+                                                or str(cached_match.get("startMode") or "").strip().lower() == "non_gpu"
+                                            )
+                                            c_gpu_ready = (not c_is_non_gpu) or allow_non_gpu
+                                            c_ssh = (
+                                                cached_match.get("ssh")
+                                                if isinstance(cached_match.get("ssh"), Mapping)
+                                                else {}
+                                            )
+                                            c_ssh_host = str(c_ssh.get("host") or "").strip()
+                                            c_ssh_ready = bool(ssh_host) or pid == "colab" or bool(c_ssh_host)
+                                            if c_status_ready and c_gpu_ready and c_ssh_ready:
+                                                found = copy.deepcopy(dict(cached_match))
+                                                used_fresh_cache = True
                         if not used_fresh_cache:
                             try:
-                                listed = prov.list_instances()
+                                list_fn = prov.list_instances
+                                if _supports_kwarg(list_fn, "force_refresh"):
+                                    listed = list_fn(force_refresh=True)
+                                else:
+                                    listed = list_fn()
                             except Exception as list_exc:
                                 if not (allow_non_running and allow_non_gpu):
                                     raise RuntimeError(

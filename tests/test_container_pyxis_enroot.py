@@ -205,7 +205,9 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         )
         cmd = build_pyxis_srun_command(c, "python train.py --lr 1e-4")
         self.assertIn("_rexp_host_root_id=", cmd)
-        self.assertIn('export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"', cmd)
+        self.assertNotIn("_REXP_HOST_ROOT_ID", cmd)
+        self.assertIn('print $3":"$4', cmd)
+        self.assertNotIn('print $1":"$3', cmd)
         self.assertIn("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 ", cmd)
         self.assertIn("--container-image=nvcr.io/nvidia/pytorch:25.01-py3", cmd)
         self.assertIn("--container-mounts=/mnt/zone-shared:/data:ro", cmd)
@@ -215,14 +217,13 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         self.assertIn("--container-name=train-env", cmd)
         self.assertIn("--container-save=/mnt/zone-shared/images/snap.sqsh", cmd)
         self.assertIn("--no-container-mount-home", cmd)
-        # Must isolate host LD_PRELOAD + CUDA_VISIBLE_DEVICES, guard against silent bare-metal fallback,
-        # unset _REXP_HOST_ROOT_ID before user command, and support non-bash images; NEVER re-specify --gres on srun
+        # Must isolate host LD_PRELOAD + CUDA_VISIBLE_DEVICES, guard against silent bare-metal fallback
+        # via positional arg $2 (never exported into env), and support non-bash images; NEVER re-specify --gres on srun
         self.assertIn("-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c ", cmd)
         self.assertIn("FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)", cmd)
         self.assertIn("exit 125", cmd)
-        self.assertIn("unset _REXP_HOST_ROOT_ID", cmd)
         self.assertIn('if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi', cmd)
-        self.assertTrue(cmd.endswith("_ 'python train.py --lr 1e-4'"))
+        self.assertTrue(cmd.endswith("_ 'python train.py --lr 1e-4' \"$_rexp_host_root_id\""))
         self.assertNotIn("--gres", cmd)
 
         spec = SubmitJobSpec(
@@ -1004,30 +1005,33 @@ class TestContainerHubApiAndCli(unittest.TestCase):
         self.assertIn('Container image not found on ${SLURMD_NODENAME:-$(hostname)}: ', cmd)
         self.assertNotIn('Container image not found on $(hostname): ', cmd)
 
-        # 2. Host preamble captures rootfs stat + mountinfo identity and exports _REXP_HOST_ROOT_ID before srun
-        idx_export = cmd.index('export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"')
+        # 2. Host preamble captures mount-namespace-invariant rootfs identity ($3:$4, NOT $1:$3)
+        #    in a local shell variable (NEVER exported into env) before srun
+        idx_capture = cmd.index('_rexp_host_root_id="')
         idx_srun = cmd.index("srun --ntasks=1")
-        self.assertLess(idx_export, idx_srun)
+        self.assertLess(idx_capture, idx_srun)
+        self.assertNotIn("_REXP_HOST_ROOT_ID", cmd)
+        self.assertIn('print $3":"$4', cmd)
+        self.assertNotIn('print $1":"$3', cmd)
 
-        # 3. Neither host env nor inner env unsets _REXP_HOST_ROOT_ID before the rootfs comparison
-        self.assertNotIn("-u _REXP_HOST_ROOT_ID", cmd)
-
-        # 4. Inner shell_dispatch is cleanly shlex-quoted, checks _rexp_cur_root_id vs _REXP_HOST_ROOT_ID,
-        #    refuses bare-metal fallback with exit 125, and unsets _REXP_HOST_ROOT_ID before exec
+        # 3. Inner shell_dispatch is cleanly shlex-quoted, receives host root id as positional $2,
+        #    checks _rexp_cur_root_id vs $2, and refuses bare-metal fallback with exit 125 before exec
         inner_part = cmd.split("-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c ", 1)[1]
         inner_tokens = shlex.split(inner_part)
-        self.assertEqual(len(inner_tokens), 3)
-        dispatch_script, arg0, user_cmd = inner_tokens
+        self.assertEqual(len(inner_tokens), 4)
+        dispatch_script, arg0, user_cmd, host_root_arg = inner_tokens
         self.assertEqual(arg0, "_")
         self.assertEqual(user_cmd, "python -c 'print(123)'")
+        self.assertEqual(host_root_arg, "$_rexp_host_root_id")
         self.assertIn("stat -c '%d:%i' /", dispatch_script)
         self.assertIn("/proc/self/mountinfo", dispatch_script)
-        self.assertIn('$_REXP_HOST_ROOT_ID" != "|"', dispatch_script)
-        self.assertIn('$_rexp_cur_root_id" = "$_REXP_HOST_ROOT_ID"', dispatch_script)
+        self.assertIn('print $3":"$4', dispatch_script)
+        self.assertNotIn('print $1":"$3', dispatch_script)
+        self.assertIn('[ -n "${2:-}" ] && [ "$2" != "|" ]', dispatch_script)
+        self.assertIn('[ "$_rexp_cur_root_id" = "$2" ]', dispatch_script)
         self.assertIn("FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)", dispatch_script)
         self.assertIn("exit 125", dispatch_script)
-        self.assertLess(dispatch_script.index("exit 125"), dispatch_script.index("unset _REXP_HOST_ROOT_ID"))
-        self.assertLess(dispatch_script.index("unset _REXP_HOST_ROOT_ID"), dispatch_script.index('exec bash -lc "$1"'))
+        self.assertLess(dispatch_script.index("exit 125"), dispatch_script.index('exec bash -lc "$1"'))
 
 
 if __name__ == "__main__":

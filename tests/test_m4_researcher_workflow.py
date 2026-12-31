@@ -2719,6 +2719,38 @@ class TestRealHardwareBugFixes(unittest.TestCase):
         self.assertFalse(ev_stale["telemetryAvailable"])
         self.assertEqual(ev_stale["reason"], "monitoring_standby")
 
+        # Idle channel with truthy error -> rejected (no_live_telemetry)
+        idle_with_err = {**idle_fresh, "channels": {"gpu": {"state": "idle", "error": "ssh timeout"}}}
+        ev_err = evaluate_node_free_vram(
+            idle_with_err, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_err["telemetryAvailable"])
+        self.assertEqual(ev_err["reason"], "no_live_telemetry")
+
+        # gpuUpdatedAt == 0 MUST NOT fall back to updatedAt (fail closed -> monitoring_standby)
+        idle_zero_gpu_ts = {**idle_fresh, "gpuUpdatedAt": 0, "updatedAt": now_ms}
+        ev_zero = evaluate_node_free_vram(
+            idle_zero_gpu_ts, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_zero["telemetryAvailable"])
+        self.assertEqual(ev_zero["reason"], "monitoring_standby")
+
+        # Missing all timestamps -> fail closed -> monitoring_standby
+        idle_no_ts = {k: v for k, v in idle_fresh.items() if k not in ("gpuUpdatedAt", "updatedAt", "ts")}
+        ev_no_ts = evaluate_node_free_vram(
+            idle_no_ts, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_no_ts["telemetryAvailable"])
+        self.assertEqual(ev_no_ts["reason"], "monitoring_standby")
+
+        # Omitted gpuUpdatedAt with valid fresh updatedAt -> allowed
+        idle_fallback_updated = {**idle_no_ts, "updatedAt": now_ms - 5_000}
+        ev_fallback = evaluate_node_free_vram(
+            idle_fallback_updated, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertTrue(ev_fallback["telemetryAvailable"])
+        self.assertEqual(ev_fallback["matchingGpus"], 1)
+
         # Empty idle GPUs -> telemetryAvailable=False, reason="monitoring_standby"
         idle_empty = {**idle_fresh, "gpus": []}
         ev_empty = evaluate_node_free_vram(
@@ -2828,6 +2860,97 @@ class TestRealHardwareBugFixes(unittest.TestCase):
             self.assertIn("node-flagship", cap_names)
             excl_map = {e["name"]: e for e in caps["excludedByFreeVram"]}
             self.assertEqual(excl_map["node-empty-stby"]["reason"], "monitoring_standby")
+
+            # 3. _detach_all_collectors preserves error/disconnected while transitioning connected/connecting -> idle
+            kernel.store.upsert_node(
+                {
+                    "id": "node-ssh-err",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-ssh-err",
+                    "status": "running",
+                    "ssh": {"host": "127.0.0.1", "user": "tester"},
+                }
+            )
+            kernel.store.upsert_node(
+                {
+                    "id": "node-ssh-conn",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-ssh-conn",
+                    "status": "running",
+                    "ssh": {"host": "127.0.0.1", "user": "tester"},
+                }
+            )
+            kernel.store.set_channel_status("node-ssh-err", "gpu", {"state": "error", "error": "nvml failed"})
+            kernel.store.set_channel_status("node-ssh-err", "cpu", {"state": "disconnected", "error": "eof"})
+            kernel.store.set_channel_status("node-ssh-conn", "gpu", {"state": "connected", "error": ""})
+            kernel.store.set_channel_status("node-ssh-conn", "cpu", {"state": "connecting", "error": ""})
+            kernel.plugin_host._detach_all_collectors()
+            snap_after_detach = {n["id"]: n for n in kernel.store.build_snapshot()["nodes"]}
+            self.assertEqual(snap_after_detach["node-ssh-err"]["channels"]["gpu"]["state"], "error")
+            self.assertEqual(snap_after_detach["node-ssh-err"]["channels"]["gpu"]["error"], "nvml failed")
+            self.assertEqual(snap_after_detach["node-ssh-err"]["channels"]["cpu"]["state"], "disconnected")
+            self.assertEqual(snap_after_detach["node-ssh-conn"]["channels"]["gpu"]["state"], "idle")
+            self.assertEqual(snap_after_detach["node-ssh-conn"]["channels"]["cpu"]["state"], "idle")
+
+            # 4. Partial-cache standby refresh: even when node-flagship ALREADY has fresh cached telemetry,
+            #    a running node lacking fresh standby telemetry triggers refresh_standby_telemetry()!
+            probed_ids: list[str] = []
+
+            class _OneShotGpuCollector:
+                id = "test-oneshot-gpu"
+                name = "Test One-Shot GPU"
+                version = "0.1.0"
+                channel = "gpu"
+                description = "Test standby refresh collector"
+
+                def supports(self, node: dict) -> bool:
+                    return node.get("id") == "node-cold-standby"
+
+                def poll_once(self, node: dict, ctx: object, *, timeout_s: float = 3.0) -> None:
+                    _ = timeout_s
+                    nid = str(node["id"])
+                    probed_ids.append(nid)
+                    ctx.store.set_channel_status(nid, "gpu", {"state": "connected", "error": ""})  # type: ignore[attr-defined]
+                    ctx.store.update_gpus(  # type: ignore[attr-defined]
+                        nid,
+                        [
+                            {
+                                "index": 0,
+                                "uuid": "GPU-COLD-0",
+                                "name": "RTX 5090",
+                                "util": 0,
+                                "memUsedMiB": 512,
+                                "memTotalMiB": 32768,
+                            }
+                        ],
+                    )
+
+            kernel.plugin_host.register_collector(_OneShotGpuCollector(), enabled=True)
+            kernel.store.upsert_node(
+                {
+                    "id": "node-cold-standby",
+                    "provider": "static-ssh",
+                    "slurmNode": "node-cold-standby",
+                    "status": "running",
+                    "accelerator": "custom-test-gpu",
+                    "ssh": {"host": "127.0.0.1", "user": "tester"},
+                }
+            )
+            kernel.store.set_channel_status("node-cold-standby", "gpu", {"state": "idle", "error": ""})
+            # Reset standby refresh cooldown from any earlier dispatch
+            kernel.plugin_host._standby_refresh_last_mono = 0.0
+
+            ok_snap2, snap2 = kernel.router.dispatch(
+                "GET", "/api/plugins/monitor/snapshot", query={"min_free_vram_gb": "24"}, user=ADMIN_USER
+            )
+            self.assertTrue(ok_snap2)
+            self.assertEqual(probed_ids, ["node-cold-standby"])
+            snap2_by_id = {n["id"]: n for n in snap2["nodes"]}
+            self.assertIn("node-cold-standby", snap2_by_id)
+            self.assertIn("node-flagship", snap2_by_id)
+            # Monitoring remains in standby and temporary connected channel was transitioned back to idle
+            self.assertFalse(kernel.plugin_host.get_monitoring_state()["active"])
+            self.assertEqual(snap2_by_id["node-cold-standby"]["channels"]["gpu"]["state"], "idle")
         finally:
             kernel.stop()
 

@@ -44,16 +44,28 @@ class MonitorModulePlugin:
                 and hasattr(ctx, "host")
                 and hasattr(ctx.host, "refresh_standby_telemetry")
             ):
-                has_cached = any(
-                    evaluate_node_free_vram(
+                needs_refresh = False
+                for n in snap.get("nodes") or []:
+                    if not isinstance(n, Mapping):
+                        continue
+                    if str(n.get("status") or "").strip().lower() != "running" or n.get("noGpu"):
+                        continue
+                    n_channels = n.get("channels")
+                    if isinstance(n_channels, Mapping):
+                        gpu_ch = n_channels.get("gpu")
+                        if isinstance(gpu_ch, Mapping):
+                            g_state = str(gpu_ch.get("state") or "").strip().lower()
+                            if g_state in ("error", "disconnected", "disabled"):
+                                continue
+                    if not evaluate_node_free_vram(
                         n,
                         min_free_mib=0.0,
                         allow_standby_cache=True,
                         now_ms=snap_ts,
-                    )["telemetryAvailable"]
-                    for n in (snap.get("nodes") or [])
-                )
-                if not has_cached:
+                    )["telemetryAvailable"]:
+                        needs_refresh = True
+                        break
+                if needs_refresh:
                     try:
                         ctx.host.refresh_standby_telemetry()
                         snap = ctx.store.build_snapshot()

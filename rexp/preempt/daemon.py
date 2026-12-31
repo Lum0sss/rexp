@@ -92,16 +92,20 @@ _MAX_TERMINAL_BORROW_JOBS = 100
 _GATE_MAX_CONCURRENT = 64
 _GATE_REJECT_LOG_INTERVAL_S = 5.0
 _SAFE_SHM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SLURM_CGROUP_JOB_RE = re.compile(r"/job_([A-Za-z0-9_.-]+)(?:/|$)")
+_SLURM_ROOT_CGROUP_PREFIX_RE = re.compile(r"^/(?:system\.slice/slurmstepd[^/]*(?:/|$)|slurm/)")
+_SLURM_CGROUP_JOB_RE = re.compile(
+    r"^/(?:system\.slice/slurmstepd[^/]*|slurm)(?:/[^/\s]+)*/job_([A-Za-z0-9_.-]+)(?:/|$)"
+)
 _SLURMSTEPD_CMDLINE_JOB_RE = re.compile(r"^slurmstepd:\s*\[([A-Za-z0-9_+-]+)(?:\.[^\]]+)?\]")
 _SCONTROL_PIDINFO_JOB_RE = re.compile(r"\b(?:Slurm\s+)?JobId=([A-Za-z0-9_+-]+)")
 _SCONTROL_PIDINFO_CACHE_LOCK = threading.Lock()
-_SCONTROL_PIDINFO_CACHE: dict[tuple[int, int], str] = {}
+_SCONTROL_PIDINFO_CACHE: dict[tuple[int, int], tuple[str | None, float]] = {}
 _SCONTROL_PIDINFO_CACHE_MAX = 512
+_SCONTROL_PIDINFO_NEG_TTL_S = 8.0
 _SHELL_COMMS = frozenset({"sh", "bash", "dash", "zsh", "systemd-run", "setpriv"})
 
 
-class GpuDisabledError(RuntimeError):
+class GpuDisabledError(ValueError):
     """Raised when a pinned borrow submission targets a GPU currently in DISABLED state."""
 
     def __init__(self, message: str, *, gpu_index: int | None = None, disabled_reason: str | None = None) -> None:
@@ -132,9 +136,26 @@ def _is_allowed_borrow_uid(uid: int) -> bool:
     )
 
 
+def _extract_slurm_cgroup_paths(text: str) -> list[str]:
+    """Extract cgroup paths strictly anchored to root-owned Slurm hierarchies (`/system.slice/slurmstepd*` or `/slurm/`)."""
+    paths: list[str] = []
+    for raw_line in text.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        cg_path = parts[2].strip()
+        if not cg_path or not cg_path.startswith("/"):
+            continue
+        if ".." in cg_path.split("/"):
+            continue
+        if _SLURM_ROOT_CGROUP_PREFIX_RE.match(cg_path):
+            paths.append(cg_path)
+    return paths
+
+
 def _is_slurm_cgroup_text(text: str) -> bool:
-    """Return True if `/proc/<pid>/cgroup` text indicates membership in a Slurm job cgroup."""
-    return bool(_SLURM_CGROUP_JOB_RE.search(text) or "slurmstepd" in text)
+    """Return True iff `/proc/<pid>/cgroup` indicates membership in a root-owned Slurm job cgroup."""
+    return bool(_extract_slurm_cgroup_paths(text))
 
 
 def _now_ms() -> int:
@@ -247,24 +268,30 @@ def _read_proc_uid(pid: int) -> int | None:
     return None
 
 
-def _read_proc_status_uid_ppid(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[int | None, int | None]:
-    """Read `(real_uid, ppid)` from `/proc/<pid>/status`."""
+def _read_proc_status_uid_ppid(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> tuple[int | None, int | None, int | None]:
+    """Read `(real_uid, effective_uid, ppid)` from `/proc/<pid>/status`."""
     if pid <= 0:
-        return None, None
+        return None, None, None
     if proc_root == Path("/proc") and sys.platform != "linux":
-        return None, None
-    uid: int | None = None
+        return None, None, None
+    ruid: int | None = None
+    euid: int | None = None
     ppid: int | None = None
     try:
         text = (proc_root / str(int(pid)) / "status").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None, None
+        return None, None, None
     for line in text.splitlines():
         if line.startswith("Uid:"):
             parts = line.split(":", 1)[1].split()
-            if parts:
+            if len(parts) >= 2:
                 try:
-                    uid = int(parts[0])
+                    ruid = int(parts[0])
+                    euid = int(parts[1])
                 except ValueError:
                     pass
         elif line.startswith("PPid:"):
@@ -272,19 +299,19 @@ def _read_proc_status_uid_ppid(pid: int, *, proc_root: Path = Path("/proc")) -> 
                 ppid = int(line.split(":", 1)[1].strip())
             except ValueError:
                 pass
-        if uid is not None and ppid is not None:
+        if ruid is not None and euid is not None and ppid is not None:
             break
-    return uid, ppid
+    return ruid, euid, ppid
 
 
 def _parse_slurmstepd_job_id_from_pid(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
-    """Return Slurm Job ID iff `pid` is a root (`Uid: 0`) `slurmstepd` process with `[<job_id>...]` cmdline."""
+    """Return Slurm Job ID iff `pid` is a root (`ruid == 0 and euid == 0`) `slurmstepd` process with `[<job_id>...]` cmdline."""
     if pid <= 0:
         return None
     if proc_root == Path("/proc") and sys.platform != "linux":
         return None
-    uid, _ppid = _read_proc_status_uid_ppid(pid, proc_root=proc_root)
-    if uid != 0:
+    ruid, euid, _ppid = _read_proc_status_uid_ppid(pid, proc_root=proc_root)
+    if ruid != 0 or euid != 0:
         return None
     pdir = proc_root / str(int(pid))
     comm = ""
@@ -325,7 +352,7 @@ def _resolve_slurm_job_id_via_ancestors(
         jid = _parse_slurmstepd_job_id_from_pid(cur, proc_root=proc_root)
         if jid:
             return jid
-        _uid, ppid = _read_proc_status_uid_ppid(cur, proc_root=proc_root)
+        _ruid, _euid, ppid = _read_proc_status_uid_ppid(cur, proc_root=proc_root)
         if ppid is None or ppid <= 1 or ppid == cur:
             break
         cur = ppid
@@ -338,22 +365,20 @@ def _resolve_slurm_job_id_via_step_cgroup(
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> str | None:
-    """Resolve Slurm Job ID for a reparented task via `<step_dir>/slurm/cgroup.procs` root `slurmstepd`."""
+    """Resolve Slurm Job ID for a reparented task via root-owned `<step_dir>/slurm/cgroup.procs` root `slurmstepd`."""
     cg_rel = ""
     for line in cgroup_text.splitlines():
         if line.startswith("0::"):
             cg_rel = line[3:].strip()
             break
-    if not cg_rel:
+    if not cg_rel or not cg_rel.startswith("/system.slice/slurmstepd"):
+        return None
+    if ".." in cg_rel.split("/"):
         return None
     parts = [seg for seg in cg_rel.split("/") if seg and seg not in (".", "..")]
-    scope_idx: int | None = None
-    for i, seg in enumerate(parts):
-        if seg.startswith("slurmstepd"):
-            scope_idx = i
-            break
-    if scope_idx is None:
+    if len(parts) < 2 or parts[0] != "system.slice" or not parts[1].startswith("slurmstepd"):
         return None
+    scope_idx = 1
     for depth in range(len(parts), scope_idx + 1, -1):
         procs_file = cgroup_root.joinpath(*parts[:depth], "slurm", "cgroup.procs")
         try:
@@ -392,20 +417,27 @@ def _read_proc_starttime_at(pid: int | None, *, proc_root: Path = Path("/proc"))
 
 
 def _query_scontrol_pidinfo_job_id(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
-    """Authoritative fallback via `scontrol pidinfo <pid>`, cached by `(pid, proc_starttime_ticks)`."""
+    """Authoritative fallback via `scontrol pidinfo <pid>`, with positive + short-TTL negative cache by `(pid, starttime)`."""
     if pid <= 0:
         return None
     st_ticks = _read_proc_starttime_at(pid, proc_root=proc_root)
     cache_key = (int(pid), st_ticks) if st_ticks is not None else None
+    now_mono = time.monotonic()
     if cache_key is not None:
         with _SCONTROL_PIDINFO_CACHE_LOCK:
             cached = _SCONTROL_PIDINFO_CACHE.get(cache_key)
             if cached is not None:
-                return cached
+                cached_jid, expires_mono = cached
+                if cached_jid is not None:
+                    return cached_jid
+                if now_mono < expires_mono:
+                    return None
+                _SCONTROL_PIDINFO_CACHE.pop(cache_key, None)
             stale_same_pid = [k for k in _SCONTROL_PIDINFO_CACHE if k[0] == int(pid) and k[1] != st_ticks]
             for k in stale_same_pid:
                 _SCONTROL_PIDINFO_CACHE.pop(k, None)
 
+    job_id: str | None = None
     try:
         proc = subprocess.run(
             ["scontrol", "pidinfo", str(int(pid))],
@@ -414,28 +446,32 @@ def _query_scontrol_pidinfo_job_id(pid: int, *, proc_root: Path = Path("/proc"))
             timeout=3.0,
             check=False,
         )
+        if proc.returncode == 0:
+            out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            m = _SCONTROL_PIDINFO_JOB_RE.search(out)
+            if m:
+                job_id = m.group(1).strip() or None
     except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    m = _SCONTROL_PIDINFO_JOB_RE.search(out)
-    if not m:
-        return None
-    job_id = m.group(1).strip() or None
-    if job_id and cache_key is not None:
+        job_id = None
+
+    if cache_key is not None:
+        now_store = time.monotonic()
+        entry_val: tuple[str | None, float] = (
+            (job_id, float("inf")) if job_id is not None else (None, now_store + _SCONTROL_PIDINFO_NEG_TTL_S)
+        )
         with _SCONTROL_PIDINFO_CACHE_LOCK:
             if len(_SCONTROL_PIDINFO_CACHE) >= _SCONTROL_PIDINFO_CACHE_MAX:
-                dead_keys = [
+                evict_keys = [
                     k
-                    for k in list(_SCONTROL_PIDINFO_CACHE.keys())
-                    if _read_proc_starttime_at(k[0], proc_root=proc_root) != k[1]
+                    for k, (v_jid, v_exp) in list(_SCONTROL_PIDINFO_CACHE.items())
+                    if (v_jid is None and v_exp <= now_store)
+                    or _read_proc_starttime_at(k[0], proc_root=proc_root) != k[1]
                 ]
-                for k in dead_keys:
+                for k in evict_keys:
                     _SCONTROL_PIDINFO_CACHE.pop(k, None)
                 if len(_SCONTROL_PIDINFO_CACHE) >= _SCONTROL_PIDINFO_CACHE_MAX:
                     _SCONTROL_PIDINFO_CACHE.clear()
-            _SCONTROL_PIDINFO_CACHE[cache_key] = job_id
+            _SCONTROL_PIDINFO_CACHE[cache_key] = entry_val
     return job_id
 
 
@@ -445,11 +481,11 @@ def _read_proc_slurm_cgroup_job_id(
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> str | None:
-    """Resolve authoritative Slurm Job ID from kernel-enforced Slurm cgroup membership.
+    """Resolve authoritative Slurm Job ID from kernel-enforced root-owned Slurm cgroup membership.
 
     Supports both legacy `/job_<id>` cgroup paths and Slurm 26.11 opaque cgroup/v2 paths
     (e.g. `0::/system.slice/slurmstepd.scope/sCSXMB43059Z00/step_batch/user/task_0`)
-    without ever trusting spoofable `/proc/<pid>/environ`.
+    without ever trusting spoofable `/proc/<pid>/environ` or `/user.slice/...` paths.
     """
     if pid <= 0:
         return None
@@ -459,10 +495,14 @@ def _read_proc_slurm_cgroup_job_id(
         text = (proc_root / str(int(pid)) / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    m = _SLURM_CGROUP_JOB_RE.search(text)
-    if m:
-        return m.group(1).strip() or None
-    if "slurmstepd" not in text:
+    slurm_paths = _extract_slurm_cgroup_paths(text)
+    if not slurm_paths:
+        return None
+    for cg_path in slurm_paths:
+        m = _SLURM_CGROUP_JOB_RE.match(cg_path)
+        if m:
+            return m.group(1).strip() or None
+    if not any(p.startswith("/system.slice/slurmstepd") for p in slurm_paths):
         return None
     jid = _resolve_slurm_job_id_via_ancestors(pid, proc_root=proc_root)
     if jid:
@@ -473,20 +513,17 @@ def _read_proc_slurm_cgroup_job_id(
     return _query_scontrol_pidinfo_job_id(pid, proc_root=proc_root)
 
 
-def _is_slurm_job_pid(pid: int) -> bool:
-    """Return True if `pid` belongs to a Slurm step/job cgroup (`/proc/<pid>/cgroup`)."""
-    if sys.platform != "linux" or pid <= 0:
+def _is_slurm_job_pid(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    """Return True if `pid` belongs to a root-owned Slurm step/job cgroup (`/proc/<pid>/cgroup`)."""
+    if pid <= 0:
+        return False
+    if proc_root == Path("/proc") and sys.platform != "linux":
         return False
     try:
-        text = Path(f"/proc/{int(pid)}/cgroup").read_text(encoding="utf-8", errors="replace")
+        text = (proc_root / str(int(pid)) / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return (
-        "slurmstepd.scope" in text
-        or "/slurm/uid_" in text
-        or "/slurm/job_" in text
-        or "slurmstepd" in text
-    )
+    return _is_slurm_cgroup_text(text)
 
 
 def _parse_external_reason_pid(reason: str | None) -> int | None:

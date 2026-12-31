@@ -328,15 +328,15 @@ def _parse_nfs_export_paths(exports_file: str) -> list[str]:
                 continue
             token = parts[0]
         unescaped = _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), token).strip()
-        if not unescaped:
+        if not unescaped or not (os.path.isabs(unescaped) or unescaped.startswith("/")):
             continue
         norm = os.path.normpath(unescaped)
-        if norm and norm != "/":
+        if norm and norm.rstrip("/\\") != "":
             paths.append(norm)
             try:
                 resolved = os.path.realpath(unescaped)
                 resolved_norm = os.path.normpath(resolved)
-                if resolved_norm and resolved_norm != "/" and resolved_norm != norm:
+                if resolved_norm and resolved_norm.rstrip("/\\") != "" and resolved_norm != norm:
                     paths.append(resolved_norm)
             except OSError:
                 pass
@@ -355,7 +355,7 @@ def _is_active_nfs_export(
     for raw in (clean_path, root_real):
         if raw:
             norm = os.path.normpath(raw)
-            if norm and norm != "/":
+            if norm and norm.rstrip("/\\") != "":
                 candidates.add(norm)
     if not candidates:
         return False

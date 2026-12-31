@@ -801,6 +801,7 @@ def slurm_update_cmd(
     exclude_nodes: Optional[list[str]] = typer.Option(None, "--exclude-nodes", help="Excluded Slurm node(s) (comma-separated or repeatable)."),
     partition: Optional[str] = typer.Option(None, "--partition", help="Replacement target Slurm partition."),
     time_limit: Optional[str] = typer.Option(None, "--time-limit", help="Replacement wall-time limit (e.g. 04:00:00)."),
+    comment: Optional[str] = typer.Option(None, "--comment", help="Optional user note/comment to attach or clear on the job (preserves internal REXP tags)."),
     hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
     json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
 ):
@@ -815,6 +816,7 @@ def slurm_update_cmd(
             exclude_nodes=_parse_node_list_option(exclude_nodes),
             partition=partition,
             time_limit=time_limit,
+            comment=comment,
         )
     except (HubClientError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
@@ -1005,8 +1007,12 @@ def slurm_capabilities_cmd(
     for n in nodes:
         name = str(n.get("name") or n.get("id") or "")
         avail = n.get("availableGpus", 0)
-        total = n.get("totalGpus", 0)
-        state = str(n.get("state") or "-")
+        total = n.get("gpusTotal") if n.get("gpusTotal") is not None else n.get("totalGpus", 0)
+        raw_state = n.get("state")
+        if isinstance(raw_state, list):
+            state = ",".join(str(x) for x in raw_state if str(x).strip()) or "-"
+        else:
+            state = str(raw_state or "-")
         gtypes = ",".join(str(k) for k in (n.get("gpuTypes") or {}).keys()) or "-"
         typer.echo(f"  {name}  state={state}  gpus={avail}/{total}  types={gtypes}")
 
@@ -1094,7 +1100,7 @@ def slurm_logs_cmd(
     if content:
         typer.echo(str(content), nl=str(content).endswith("\n") is False)
     else:
-        typer.echo(str(res.get("message") or "(empty log)"))
+        typer.echo(str(res.get("warning") or res.get("message") or "(empty log)"))
 
 
 @slurm_app.command("cancel")

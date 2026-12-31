@@ -2063,7 +2063,7 @@ def build_pyxis_srun_command(
 
     _root_id_expr = (
         "$(stat -c '%d:%i' / 2>/dev/null || true)|"
-        "$(awk '$5==\"/\"{print $1\":\"$3; exit}' /proc/self/mountinfo 2>/dev/null || true)"
+        "$(awk '$5==\"/\"{print $3\":\"$4; exit}' /proc/self/mountinfo 2>/dev/null || true)"
     )
 
     preamble: list[str] = []
@@ -2074,9 +2074,9 @@ def build_pyxis_srun_command(
         )
     # Fail-closed guard against silent bare-metal fallback when spank_pyxis.so is marked `optional`
     # in /etc/slurm/plugstack.conf (e.g. enroot import timeout or runtime Pyxis error).
-    preamble.append(
-        f'_rexp_host_root_id="{_root_id_expr}"; export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"'
-    )
+    # Keep host root identity in a local shell variable and pass via positional argv ($2) so
+    # SLURM_EXPORT_ENV cannot strip it and it never leaks into the container environment.
+    preamble.append(f'_rexp_host_root_id="{_root_id_expr}"')
 
     parts: list[str] = [
         "env",
@@ -2152,10 +2152,10 @@ def build_pyxis_srun_command(
 
     shell_dispatch = (
         f'_rexp_cur_root_id="{_root_id_expr}"; '
-        'if [ -n "${_REXP_HOST_ROOT_ID:-}" ] && [ "$_REXP_HOST_ROOT_ID" != "|" ] '
-        '&& [ "$_rexp_cur_root_id" = "$_REXP_HOST_ROOT_ID" ]; then '
+        'if [ -n "${2:-}" ] && [ "$2" != "|" ] '
+        '&& [ "$_rexp_cur_root_id" = "$2" ]; then '
         'echo "FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)" >&2; exit 125; '
-        "fi; unset _REXP_HOST_ROOT_ID; "
+        "fi; "
         'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi'
     )
     parts.extend(
@@ -2171,6 +2171,7 @@ def build_pyxis_srun_command(
             shlex.quote(shell_dispatch),
             "_",
             shlex.quote(user_command),
+            '"$_rexp_host_root_id"',
         ]
     )
     srun_cmd = " ".join(parts)

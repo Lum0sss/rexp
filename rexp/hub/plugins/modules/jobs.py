@@ -4874,16 +4874,28 @@ class JobsModulePlugin:
                 and hasattr(ctx, "host")
                 and hasattr(ctx.host, "refresh_standby_telemetry")
             ):
-                has_cached = any(
-                    evaluate_node_free_vram(
+                needs_refresh = False
+                for sn in snapshot.get("nodes") or []:
+                    if not isinstance(sn, Mapping):
+                        continue
+                    if str(sn.get("status") or "").strip().lower() != "running" or sn.get("noGpu"):
+                        continue
+                    sn_channels = sn.get("channels")
+                    if isinstance(sn_channels, Mapping):
+                        gpu_ch = sn_channels.get("gpu")
+                        if isinstance(gpu_ch, Mapping):
+                            g_state = str(gpu_ch.get("state") or "").strip().lower()
+                            if g_state in ("error", "disconnected", "disabled"):
+                                continue
+                    if not evaluate_node_free_vram(
                         sn,
                         min_free_mib=0.0,
                         allow_standby_cache=True,
                         now_ms=snap_ts,
-                    )["telemetryAvailable"]
-                    for sn in (snapshot.get("nodes") or [])
-                )
-                if not has_cached:
+                    )["telemetryAvailable"]:
+                        needs_refresh = True
+                        break
+                if needs_refresh:
                     try:
                         ctx.host.refresh_standby_telemetry()
                         snapshot = ctx.store.build_snapshot()

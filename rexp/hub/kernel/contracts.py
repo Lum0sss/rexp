@@ -2481,13 +2481,15 @@ def evaluate_node_free_vram(
             "reason": "no_live_telemetry",
         }
     gpu_state = ""
+    gpu_error = ""
     channels = node.get("channels")
     if isinstance(channels, Mapping):
         gpu_ch = channels.get("gpu")
         if isinstance(gpu_ch, Mapping):
             gpu_state = str(gpu_ch.get("state") or "").strip().lower()
+            gpu_error = str(gpu_ch.get("error") or "").strip()
 
-    is_standby_idle = allow_standby_cache and gpu_state == "idle"
+    is_standby_idle = allow_standby_cache and gpu_state == "idle" and not gpu_error
     if gpu_state and gpu_state != "connected" and not is_standby_idle:
         return {
             "telemetryAvailable": False,
@@ -2498,24 +2500,32 @@ def evaluate_node_free_vram(
         }
 
     if is_standby_idle:
-        raw_ts = node.get("gpuUpdatedAt")
-        if raw_ts is None or raw_ts == 0:
+        if "gpuUpdatedAt" in node:
+            raw_ts = node.get("gpuUpdatedAt")
+        else:
             raw_ts = node.get("updatedAt")
-        if raw_ts is None or raw_ts == 0:
-            raw_ts = node.get("ts")
+            if raw_ts is None:
+                raw_ts = node.get("ts")
         ts_val = parse_finite_float(raw_ts)
-        if ts_val is not None and ts_val > 0.0:
-            ts_ms = ts_val if ts_val >= 1e11 else ts_val * 1000.0
-            ref_now_ms = float(now_ms) if now_ms is not None else time.time() * 1000.0
-            age_s = (ref_now_ms - ts_ms) / 1000.0
-            if max_standby_age_s >= 0.0 and age_s > max_standby_age_s:
-                return {
-                    "telemetryAvailable": False,
-                    "usableGpus": 0,
-                    "matchingGpus": 0,
-                    "maxFreeVramMiB": None,
-                    "reason": "monitoring_standby",
-                }
+        if ts_val is None or ts_val <= 0.0:
+            return {
+                "telemetryAvailable": False,
+                "usableGpus": 0,
+                "matchingGpus": 0,
+                "maxFreeVramMiB": None,
+                "reason": "monitoring_standby",
+            }
+        ts_ms = ts_val if ts_val >= 1e11 else ts_val * 1000.0
+        ref_now_ms = float(now_ms) if now_ms is not None else time.time() * 1000.0
+        age_s = (ref_now_ms - ts_ms) / 1000.0
+        if max_standby_age_s >= 0.0 and age_s > max_standby_age_s:
+            return {
+                "telemetryAvailable": False,
+                "usableGpus": 0,
+                "matchingGpus": 0,
+                "maxFreeVramMiB": None,
+                "reason": "monitoring_standby",
+            }
 
     raw_gpus = node.get("gpus")
     if not isinstance(raw_gpus, Sequence) or not raw_gpus:

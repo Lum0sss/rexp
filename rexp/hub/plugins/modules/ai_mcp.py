@@ -765,10 +765,10 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "write",
         "requiredRole": "writer",
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-        "summary": "原地修改排队中（PENDING）Slurm 作业的节点池、排除节点、分区或时间限制（scontrol update job）。",
+        "summary": "原地修改排队中（PENDING）Slurm 作业的节点池、排除节点、分区、时间限制或备注（scontrol update job）。",
         "description": (
             "Modify a PENDING Slurm job in place via scontrol update job (nodelist, candidate_nodes, "
-            "exclude_nodes, partition, or time_limit) without losing queue priority."
+            "exclude_nodes, partition, time_limit, or comment) without losing queue priority."
         ),
         "inputSchema": {
             "type": "object",
@@ -1871,7 +1871,7 @@ def _render_dynamic_skill_markdown(
         "   - **Parameter Casing**: All MCP tools accept both canonical `snake_case` and `camelCase` parameter names (for example `stageId`/`stage_id`, `stageTargetDir`/`stage_target_dir`, `containerImage`/`container_image`).",
         "3. Monitor, modify, and wait cleanly without wasteful polling loops:",
         "   - Call `slurm_jobs` to inspect active jobs alongside per-job live GPU telemetry (`gpuSmPct`, `gpuPowerW`) and self-reported progress/metrics.",
-        "   - Call `slurm_update_job(job_id, ...)` to adjust `nodelist`, `candidate_nodes`, `exclude_nodes`, `partition`, or `time_limit` on a `PENDING` job in place without losing queue priority.",
+        "   - Call `slurm_update_job(job_id, ...)` to adjust `nodelist`, `candidate_nodes`, `exclude_nodes`, `partition`, `time_limit`, or `comment` on a `PENDING` job in place without losing queue priority.",
         "   - Call `slurm_wait_jobs(job_ids, timeout_seconds?, poll_interval_seconds?, mode='any'|'all')` to block server-side until a job completes instead of sleeping and polling.",
         "   - Use `slurm_job_logs(job_id, lines=200, stream='stdout')` to inspect live or post-completion output without SSHing manually.",
         "",

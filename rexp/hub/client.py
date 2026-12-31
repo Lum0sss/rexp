@@ -258,14 +258,16 @@ class HubClient:
         try:
             return self.request("GET", "/api/v1/hub/auth/me")
         except HubClientError as orig_exc:
-            if orig_exc.status not in (401, 404):
-                raise
-            try:
-                res = self.request("GET", "/api/me")
-            except HubClientError:
-                raise orig_exc
-            if isinstance(res, dict) and res.get("user") is not None:
-                return res
+            # Never swallow a 401 for a presented legacy session/MCP token into `/api/me`
+            # (which returns 200 on a `no-auth` Hub). Only fall back to `/api/me` when the
+            # legacy endpoint is unmounted (404), or when completely unauthenticated (`not self.token`).
+            if orig_exc.status == 404 or (orig_exc.status == 401 and not self.token):
+                try:
+                    res = self.request("GET", "/api/me")
+                except HubClientError:
+                    raise orig_exc
+                if isinstance(res, dict) and res.get("user") is not None:
+                    return res
             raise orig_exc
 
     def overview(self, *, include_resources: bool = True) -> dict:
@@ -279,12 +281,12 @@ class HubClient:
         try:
             return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
         except HubClientError as orig_exc:
-            if orig_exc.status not in (401, 404):
-                raise
-            try:
-                return self.request("GET", "/api/plugins/monitor/snapshot")
-            except HubClientError:
-                raise orig_exc
+            if orig_exc.status == 404 or (orig_exc.status == 401 and not self.token):
+                try:
+                    return self.request("GET", "/api/plugins/monitor/snapshot")
+                except HubClientError:
+                    raise orig_exc
+            raise orig_exc
 
     def cluster_runs(self, *, status: str = "all", search: str = "", limit_per_node: int = 20, mine: bool = False) -> dict:
         query: dict = {"status": status, "search": search, "limit_per_node": limit_per_node}
@@ -889,6 +891,7 @@ class HubClient:
         exclude_nodes: list[str] | None = None,
         partition: str | None = None,
         time_limit: str | None = None,
+        comment: str | None = None,
     ) -> dict:
         body: dict = {}
         if nodelist is not None:
@@ -901,6 +904,8 @@ class HubClient:
             body["partition"] = partition
         if time_limit is not None:
             body["timeLimit"] = time_limit
+        if comment is not None:
+            body["comment"] = str(comment)
         return self.request("PATCH", f"/api/plugins/jobs/{_seg(job_id)}", body=body)
 
     def slurm_wait_jobs(
