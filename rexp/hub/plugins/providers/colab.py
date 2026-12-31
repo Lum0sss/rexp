@@ -1067,6 +1067,7 @@ class ColabProvider:
         *,
         account: str | None = None,
         ssh_key: str | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Return structured ProxyCommand transport spec (real env for 0600/0700 wrapper, never CLI argv)."""
         acct_name, clean_session = self.parse_instance_id(session_name, account=account)
@@ -1092,6 +1093,8 @@ class ColabProvider:
                     wrapper_env[env_key] = val
 
         ssh_args = ["ssh", "--proxy-mode"]
+        if force:
+            ssh_args.append("--force")
         clean_key = str(ssh_key or "").strip()
         if clean_key:
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_key):

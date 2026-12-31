@@ -988,6 +988,13 @@ def render_container_slurm_conf(
     return "\n".join(lines)
 
 
+def proxy_control_socket_path(wrapper_path: str | Path, node_name: str) -> Path:
+    """Deterministic owner-dir OpenSSH ControlPath socket for single-WebSocket ProxyCommand multiplexing."""
+    clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
+    digest = hashlib.sha256(clean_node.encode("utf-8")).hexdigest()[:12]
+    return Path(str(wrapper_path)).expanduser().parent / f"cm-{digest}.sock"
+
+
 def render_ssh_config_block(
     *,
     node_name: str,
@@ -1028,6 +1035,20 @@ def render_ssh_config_block(
                 f"    ProxyCommand {shlex.quote(clean_wrapper)}",
                 "    StrictHostKeyChecking no",
                 "    UserKnownHostsFile /dev/null",
+            ]
+        )
+        ctrl_sock = proxy_control_socket_path(clean_wrapper, clean_node)
+        ctrl_sock_str = str(ctrl_sock).replace("\\", "/")
+        if len(ctrl_sock_str) <= 95:
+            lines.extend(
+                [
+                    "    ControlMaster auto",
+                    f'    ControlPath "{ctrl_sock_str}"',
+                    "    ControlPersist no",
+                ]
+            )
+        lines.extend(
+            [
                 "    ServerAliveInterval 15",
                 "    ServerAliveCountMax 3",
             ]
@@ -1321,6 +1342,7 @@ def build_ssh_tunnel_argv(
     hub_stage_forward_port: int = 0,
     hub_local_host: str = "127.0.0.1",
     hub_local_port: int = 0,
+    control_master: bool = False,
 ) -> list[str]:
     """Build strict `shell=False` argv for the bidirectional Hub <-> cloud Slurm SSH tunnel."""
     clean_bin = validate_executable_bin(ssh_bin or "ssh", "sshBin")
@@ -1348,6 +1370,7 @@ def build_ssh_tunnel_argv(
         "-F",
         clean_cfg,
         "-N",
+        *(["-M", "-o", "ControlPersist=no"] if control_master else []),
         "-o",
         "ExitOnForwardFailure=yes",
         "-o",
@@ -3217,7 +3240,34 @@ class CloudSlurmManager:
         clean_node = sanitize_cloud_node_name("cloud", node_name, custom_name=node_name)
         return self._proxy_wrapper_dir() / f"{clean_node}.sh"
 
+    def _close_proxy_control_master(self, node_name: str) -> None:
+        """Best-effort exit & cleanup of an OpenSSH ControlMaster socket for a ProxyCommand node."""
+        try:
+            wrapper_path = self._proxy_wrapper_path(node_name)
+            sock_path = proxy_control_socket_path(wrapper_path, node_name)
+            if sock_path.exists():
+                try:
+                    self._cmd_runner(
+                        [
+                            self.ssh_bin,
+                            "-F",
+                            str(self.ssh_config_path),
+                            "-o",
+                            "BatchMode=yes",
+                            "-O",
+                            "exit",
+                            node_name,
+                        ],
+                        timeout_s=5.0,
+                    )
+                except Exception:
+                    pass
+                sock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
     def _remove_proxy_wrapper(self, node_name: str) -> None:
+        self._close_proxy_control_master(node_name)
         try:
             path = self._proxy_wrapper_path(node_name)
             path.unlink(missing_ok=True)
@@ -3225,6 +3275,8 @@ class CloudSlurmManager:
             pass
 
     def _restore_proxy_wrapper_snapshot(self, node_name: str, existed: bool, original_bytes: bytes) -> None:
+        if not existed:
+            self._close_proxy_control_master(node_name)
         try:
             path = self._proxy_wrapper_path(node_name)
             if existed:
@@ -3776,10 +3828,11 @@ class CloudSlurmManager:
             features=feat_list,
         )
         no_gpu = int(gpu_count or 0) <= 0
-        eff_jump = str(jump_host or "").strip()
-        if self.force_jump_host and not eff_jump:
+        is_proxy_node = str(provider or "").strip().lower() == "colab" or str(ssh_host or "").strip() == "colab-session"
+        eff_jump = "" if is_proxy_node else str(jump_host or "").strip()
+        if not is_proxy_node and self.force_jump_host and not eff_jump:
             eff_jump = self.jump_host
-        if self.force_jump_host and not eff_jump:
+        if not is_proxy_node and self.force_jump_host and not eff_jump:
             raise ValueError("forceJumpHost=True requires a non-empty jumpHost")
 
         if use_ssh_config_alias:
@@ -3790,6 +3843,8 @@ class CloudSlurmManager:
             }
             if eff_jump:
                 ssh_desc["jumpHost"] = eff_jump
+            if is_proxy_node:
+                ssh_desc["useControlMaster"] = True
         elif ssh_host:
             ssh_desc = {
                 "host": ssh_host,
@@ -3855,6 +3910,8 @@ class CloudSlurmManager:
             "note": f"Cloud Slurm ({provider}/{instance_id})",
             "enabled": True,
         }
+        if is_proxy_node:
+            host_entry["useControlMaster"] = True
         if preemption_enabled and not no_gpu:
             preempt_cfg: dict[str, Any] = {
                 "enabled": True,
@@ -4905,7 +4962,51 @@ class CloudSlurmManager:
 
                     # A3. Verify SSH reachability, ensure slurmd binary, and inspect container topology
                     is_proxy_transport = isinstance(eff_transport, ProxyCommandTransport)
-                    ssh_connect_timeout = 30 if is_proxy_transport else 15
+                    ssh_connect_timeout = 45 if is_proxy_transport else 15
+                    early_proxy_tunnel: Any = None
+                    early_local_port: int | None = None
+                    early_argv: list[str] = []
+                    if (
+                        is_proxy_transport
+                        and self._custom_tunnel_starter is None
+                        and not had_active_existing
+                    ):
+                        # Open ONE foreground ControlMaster SSH tunnel (ControlPersist=no) up front so
+                        # single-session WebSocket backends (e.g. Google Colab HTTP 429 limit=1) multiplex
+                        # all preflight/bootstrap/telemetry/log channels over this exact 1 WebSocket with
+                        # zero background-fork pipe FD hangs and zero second connections!
+                        early_local_port = self._allocate_free_port(preferred_port=None, exclude_key=key)
+                        early_stage_host, early_stage_port = self._resolve_stage_tunnel_target(ensure_listener=True)
+                        early_argv = build_ssh_tunnel_argv(
+                            ssh_bin=self.ssh_bin,
+                            ssh_config_path=self.ssh_config_path,
+                            controller_ip=clean_ctrl_ip,
+                            local_port=early_local_port,
+                            node_name=clean_node,
+                            slurmctld_port=self.slurmctld_port,
+                            slurmd_port=self.slurmd_port,
+                            hub_stage_forward_port=self.hub_stage_forward_port if early_stage_port > 0 else 0,
+                            hub_local_host=early_stage_host or self.hub_local_host,
+                            hub_local_port=early_stage_port,
+                            control_master=True,
+                        )
+                        early_proxy_tunnel = self._start_tunnel(
+                            early_argv,
+                            ready_host=clean_ctrl_ip,
+                            ready_port=early_local_port,
+                            attachment_key=key,
+                            ready_timeout_s=max(self.tunnel_ready_timeout_s, 45.0),
+                        )
+                        preflight_tx.register_undo(
+                            "early_proxy_tunnel",
+                            lambda h=early_proxy_tunnel, n=clean_node: (h.stop(), self._close_proxy_control_master(n)),
+                        )
+                        if proxy_wrapper_path is not None:
+                            ctrl_sock = proxy_control_socket_path(proxy_wrapper_path, clean_node)
+                            sock_deadline = time.monotonic() + 3.0
+                            while not ctrl_sock.exists() and time.monotonic() < sock_deadline:
+                                time.sleep(0.05)
+
                     self._ensure_remote_slurmd(clean_node, connect_timeout_s=ssh_connect_timeout)
                     topo_cmd = "/usr/sbin/slurmd -C"
                     if clean_gpu_count > 0 and not _is_dcu_gpu_type(clean_gpu_type) and clean_provider != "scnet":
@@ -5021,8 +5122,17 @@ class CloudSlurmManager:
                     tx.register_undo("ssh_config", lambda: self._remove_ssh_config_entry(clean_node))
 
                     # Allocate local_port BEFORE tearing down any existing live tunnel or Hub node artifacts!
-                    preferred_port: int | None = int(existing_row["local_port"]) if had_active_existing else None
-                    local_port = self._allocate_free_port(preferred_port=preferred_port, exclude_key=key)
+                    if early_proxy_tunnel is not None and early_local_port is not None:
+                        local_port = early_local_port
+                        with self._tunnels_lock:
+                            self._tunnels[key] = early_proxy_tunnel
+                        tx.register_undo(
+                            "ssh_tunnel",
+                            lambda: self._stop_tunnel_for(key, expected_node_name=clean_node),
+                        )
+                    else:
+                        preferred_port: int | None = int(existing_row["local_port"]) if had_active_existing else None
+                        local_port = self._allocate_free_port(preferred_port=preferred_port, exclude_key=key)
 
                     if had_active_existing:
                         torn_down_existing = True
@@ -5164,32 +5274,37 @@ class CloudSlurmManager:
                             )
 
                     # 4. Start bidirectional SSH tunnel supervisor and verify readiness before touching slurm.conf
-                    stage_target_host, stage_target_port = self._resolve_stage_tunnel_target(ensure_listener=True)
-                    tunnel_argv = build_ssh_tunnel_argv(
-                        ssh_bin=self.ssh_bin,
-                        ssh_config_path=self.ssh_config_path,
-                        controller_ip=clean_ctrl_ip,
-                        local_port=local_port,
-                        node_name=clean_node,
-                        slurmctld_port=self.slurmctld_port,
-                        slurmd_port=self.slurmd_port,
-                        hub_stage_forward_port=self.hub_stage_forward_port if stage_target_port > 0 else 0,
-                        hub_local_host=stage_target_host or self.hub_local_host,
-                        hub_local_port=stage_target_port,
-                    )
-                    started_tunnel = self._start_tunnel(
-                        tunnel_argv,
-                        ready_host=clean_ctrl_ip,
-                        ready_port=local_port,
-                        attachment_key=key,
-                        ready_timeout_s=max(self.tunnel_ready_timeout_s, 30.0) if isinstance(eff_transport, ProxyCommandTransport) else None,
-                    )
-                    with self._tunnels_lock:
-                        self._tunnels[key] = started_tunnel
-                    tx.register_undo(
-                        "ssh_tunnel",
-                        lambda: self._stop_tunnel_for(key, expected_node_name=clean_node),
-                    )
+                    if early_proxy_tunnel is not None:
+                        started_tunnel = early_proxy_tunnel
+                        tunnel_argv = early_argv
+                    else:
+                        stage_target_host, stage_target_port = self._resolve_stage_tunnel_target(ensure_listener=True)
+                        tunnel_argv = build_ssh_tunnel_argv(
+                            ssh_bin=self.ssh_bin,
+                            ssh_config_path=self.ssh_config_path,
+                            controller_ip=clean_ctrl_ip,
+                            local_port=local_port,
+                            node_name=clean_node,
+                            slurmctld_port=self.slurmctld_port,
+                            slurmd_port=self.slurmd_port,
+                            hub_stage_forward_port=self.hub_stage_forward_port if stage_target_port > 0 else 0,
+                            hub_local_host=stage_target_host or self.hub_local_host,
+                            hub_local_port=stage_target_port,
+                            control_master=is_proxy_transport,
+                        )
+                        started_tunnel = self._start_tunnel(
+                            tunnel_argv,
+                            ready_host=clean_ctrl_ip,
+                            ready_port=local_port,
+                            attachment_key=key,
+                            ready_timeout_s=max(self.tunnel_ready_timeout_s, 45.0) if is_proxy_transport else None,
+                        )
+                        with self._tunnels_lock:
+                            self._tunnels[key] = started_tunnel
+                        tx.register_undo(
+                            "ssh_tunnel",
+                            lambda: self._stop_tunnel_for(key, expected_node_name=clean_node),
+                        )
                     tunnel_pid = getattr(started_tunnel, "pid", None)
 
                     # 5. Register node in Hub slurm.conf (fail-closed read + atomic write)
@@ -5574,13 +5689,14 @@ class CloudSlurmManager:
                             hub_stage_forward_port=self.hub_stage_forward_port if stage_target_port > 0 else 0,
                             hub_local_host=stage_target_host or self.hub_local_host,
                             hub_local_port=stage_target_port,
+                            control_master=(pid_str == "colab"),
                         )
                         handle = self._start_tunnel(
                             tunnel_argv,
                             ready_host=self.controller_ip,
                             ready_port=local_port,
                             attachment_key=key,
-                            ready_timeout_s=max(self.tunnel_ready_timeout_s, 30.0) if pid_str == "colab" else None,
+                            ready_timeout_s=max(self.tunnel_ready_timeout_s, 45.0) if pid_str == "colab" else None,
                         )
                         new_pid = getattr(handle, "pid", None)
                         with self._tunnels_lock:

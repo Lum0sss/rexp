@@ -1390,7 +1390,8 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
             cfg_dir.mkdir()
             (cfg_dir / "token.json").write_text('{"access_token":"ok"}', encoding="utf-8")
             prov = ColabProvider(binary=str(cli), config_dir=cfg_dir, proxy_url="http://127.0.0.1:10808")
-            spec_with_key = prov.build_ssh_proxy_spec("colab-a100-1", ssh_key="/etc/rexp/gpuhub_ed25519")
+            spec_with_key = prov.build_ssh_proxy_spec("colab-a100-1", ssh_key="/etc/rexp/gpuhub_ed25519", force=True)
+            self.assertIn("--force", spec_with_key["proxyArgv"])
             self.assertIn("-i", spec_with_key["proxyArgv"])
             idx_i = spec_with_key["proxyArgv"].index("-i")
             self.assertEqual(spec_with_key["proxyArgv"][idx_i + 1], "/etc/rexp/gpuhub_ed25519")
@@ -1412,6 +1413,31 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
             )
             self.assertIn("StrictHostKeyChecking no", stanza)
             self.assertIn("UserKnownHostsFile /dev/null", stanza)
+            short_stanza = render_ssh_config_block(
+                node_name="colab-a100-1",
+                transport=transport,
+                proxy_wrapper_path="/srv/rexp/proxy/colab-a100-1.sh",
+            )
+            self.assertIn("ControlMaster auto", short_stanza)
+            self.assertIn("ControlPersist no", short_stanza)
+            self.assertIn('ControlPath "/srv/rexp/proxy/cm-', short_stanza)
+
+            # SshRunner honors useControlMaster (omits ControlMaster=no and disables host-key pinning)
+            from rexp.hub.kernel.ssh_runner import SshRunner
+            runner = SshRunner(binary="ssh")
+            mux_argv = runner.build_ssh_argv(
+                {"alias": "colab-a100-1", "configFile": "/srv/config.hub", "useControlMaster": True},
+                "nvidia-smi",
+            )
+            self.assertNotIn("ControlMaster=no", mux_argv)
+            self.assertNotIn("ControlPath=none", mux_argv)
+            self.assertIn("StrictHostKeyChecking=no", mux_argv)
+            self.assertIn("UserKnownHostsFile=/dev/null", mux_argv)
+            self.assertIn("ConnectTimeout=30", mux_argv)
+
+            plain_argv = runner.build_ssh_argv({"alias": "kss"}, "nvidia-smi")
+            self.assertIn("ControlMaster=no", plain_argv)
+            self.assertIn("StrictHostKeyChecking=accept-new", plain_argv)
 
             # 3. Sibling slurm-compat-libs.tar.gz auto-uploaded & installed for Ubuntu 24.04 containers
             bundle = root / "slurm-cloud-debs.tar.gz"

@@ -51,6 +51,8 @@ class StaticSshProvider:
                 out["configFile"] = str(h["configFile"])
             if h.get("keyFile"):
                 out["keyFile"] = str(h["keyFile"])
+            if h.get("useControlMaster"):
+                out["useControlMaster"] = True
             return out
         host = str(h.get("host") or "").strip()
         if not host:

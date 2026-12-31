@@ -2102,8 +2102,9 @@ class ColabModulePlugin:
                 }
             q = req.get("query") or {}
             acct = str(q.get("account") or "").strip() or None
+            refresh = str(q.get("refresh") or q.get("forceRefresh") or "").strip().lower() in ("1", "true", "yes")
             try:
-                live = prov.list_sessions(account=acct)
+                live = prov.list_sessions(account=acct, force_refresh=refresh)
                 sched = self._get_scheduler(ctx)
                 live["pooledSessions"] = sched.list_pooled_sessions(account=acct, include_stopped=True)
                 return live

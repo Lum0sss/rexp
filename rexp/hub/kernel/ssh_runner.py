@@ -252,16 +252,28 @@ class SshRunner:
 
     def build_ssh_argv(self, target: Mapping[str, Any], remote_command: str) -> list[str]:
         """Build a safe argv list for `ssh` (`shell=False`, option-injection hardened)."""
+        use_ctrl_master = bool(target.get("useControlMaster"))
+        eff_connect_timeout = max(self.connect_timeout_s, 30) if use_ctrl_master else self.connect_timeout_s
         args = [
             self.binary,
             "-o", "BatchMode=yes",
-            "-o", "ControlMaster=no",
-            "-o", "ControlPath=none",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", f"ConnectTimeout={self.connect_timeout_s}",
+        ]
+        if use_ctrl_master:
+            args.extend([
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+            ])
+        else:
+            args.extend([
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+                "-o", "StrictHostKeyChecking=accept-new",
+            ])
+        args.extend([
+            "-o", f"ConnectTimeout={eff_connect_timeout}",
             "-o", f"ServerAliveInterval={self.server_alive_interval_s}",
             "-o", f"ServerAliveCountMax={self.server_alive_count_max}",
-        ]
+        ])
         if target.get("configFile"):
             args.extend(["-F", validate_ssh_path(target["configFile"], "configFile")])
         if target.get("keyFile"):
