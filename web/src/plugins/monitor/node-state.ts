@@ -60,12 +60,22 @@ export function slurmAlert(node: Pick<NodeSnapshot, "slurmState">): SlurmAlert |
   return { level: bad.some((s) => SLURM_DOWN_STATES.has(s)) ? "down" : "drain", states: bad };
 }
 
-function withSlurm(status: NodeStatus, s: SlurmAlert | null): NodeStatus {
+/** Normalised Slurm node reason (`""` when absent or Slurm's literal `"none"`). */
+export function cleanSlurmReason(reason: string | null | undefined): string {
+  const s = String(reason ?? "").trim();
+  if (!s || s.toLowerCase() === "none") return "";
+  return s;
+}
+
+function withSlurm(status: NodeStatus, s: SlurmAlert | null, slurmReason?: string): NodeStatus {
   if (!s) return status;
+  const reason = cleanSlurmReason(slurmReason);
+  const baseDetail =
+    s.level === "down" ? "Slurm 判定节点不可用（DOWN / FAIL / 无响应），不会调度新作业" : "Slurm 已将整机撤出调度（DRAIN）";
   return {
     ...status,
     label: `Slurm ${s.states.join("+")}`,
-    detail: s.level === "down" ? "Slurm 判定节点不可用（DOWN / FAIL / 无响应），不会调度新作业" : "Slurm 已将整机撤出调度（DRAIN）",
+    detail: reason ? `${baseDetail}：${reason}` : baseDetail,
     tone: s.level === "down" ? "crit" : "warn",
     alert: true,
   };
@@ -89,14 +99,17 @@ export function deriveNodeStatus(node: NodeSnapshot, now: number, streamFrozen: 
   // No collector at all and no SSH target: a host Slurm knows about but nobody polls. Never
   // "连接中" forever — say where the state comes from, and surface Slurm's own verdict.
   if (channels.length === 0 && !node.ssh) {
+    const reason = cleanSlurmReason(node.slurmReason);
     const base: NodeStatus = {
       state: "slurm",
       label: "仅 Slurm",
-      detail: "未配置 SSH 采集：状态取自 Slurm（scontrol），无逐卡遥测",
+      detail: reason
+        ? `未配置 SSH 采集：状态取自 Slurm（scontrol），无逐卡遥测（${reason}）`
+        : "未配置 SSH 采集：状态取自 Slurm（scontrol），无逐卡遥测",
       tone: "standby",
       alert: false,
     };
-    return slurm ? { ...withSlurm(base, slurm), state: "slurm" } : base;
+    return slurm ? { ...withSlurm(base, slurm, node.slurmReason), state: "slurm" } : base;
   }
 
   if (errored) {
@@ -150,7 +163,7 @@ export function deriveNodeStatus(node: NodeSnapshot, now: number, streamFrozen: 
     };
   }
 
-  return withSlurm({ state: "live", label: "在线", detail: "", tone: "ok", alert: false }, slurm);
+  return withSlurm({ state: "live", label: "在线", detail: "", tone: "ok", alert: false }, slurm, node.slurmReason);
 }
 
 /** Readings shown but not current (render muted). */
@@ -426,6 +439,146 @@ export function modelSummary(gpus: GpuMetric[]): string {
     counts.set(m, (counts.get(m) ?? 0) + 1);
   }
   return [...counts.entries()].map(([m, n]) => (n > 1 ? `${n}× ${m}` : m)).join(" + ");
+}
+
+const SLURM_GPU_LABELS: Readonly<Record<string, string>> = {
+  bw1000: "Hygon BW1000",
+  k100: "Hygon K100",
+  z100: "Hygon Z100",
+  rtx4090: "RTX 4090",
+  rtx4080s: "RTX 4080 SUPER",
+  rtx4070s: "RTX 4070 SUPER",
+  rtx3090: "RTX 3090",
+  rtx_pro_6000: "RTX PRO 6000",
+  v100: "V100",
+  a100: "A100",
+  h100: "H100",
+  t4: "T4",
+};
+
+function formatSlurmGpuType(rawKey: string): string {
+  const base = rawKey.trim().toLowerCase().replace(/_faulty$/, "");
+  if (!base) return "";
+  if (SLURM_GPU_LABELS[base]) return SLURM_GPU_LABELS[base];
+  const rtx = /^rtx[_-]?(\d+[a-z]*)$/.exec(base);
+  if (rtx) return `RTX ${rtx[1].toUpperCase()}`;
+  return base.replace(/[_-]+/g, " ").toUpperCase();
+}
+
+function vramFeatureSuffix(features: readonly string[] | undefined): string {
+  if (!Array.isArray(features)) return "";
+  for (const raw of features) {
+    const m = /^vram(\d+)g$/i.exec(String(raw ?? "").trim());
+    if (m) return ` ${m[1]}G`;
+  }
+  return "";
+}
+
+/**
+ * Human-readable GPU / DCU summary derived from Slurm metadata (`slurmGpuTypes`, `features`,
+ * `slurmGpusTotal`) when per-card telemetry (`node.gpus`) is empty. Skips `*_faulty` entries
+ * unless all entries are faulty; appends VRAM size from `vram<N>g` when only 1 model entry exists.
+ */
+export function slurmModelSummary(
+  node: Pick<NodeSnapshot, "slurmGpuTypes" | "slurmGpusTotal" | "features"> & { gpus?: GpuMetric[] }
+): string {
+  const vram = vramFeatureSuffix(node.features);
+  const rawTypes = node.slurmGpuTypes;
+  if (rawTypes && typeof rawTypes === "object") {
+    const healthy: Array<[string, number]> = [];
+    const faulty: Array<[string, number]> = [];
+    for (const [k, v] of Object.entries(rawTypes)) {
+      const count = typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : 0;
+      if (count <= 0) continue;
+      const lower = k.trim().toLowerCase();
+      if (!lower) continue;
+      if (lower.endsWith("_faulty")) faulty.push([k, count]);
+      else healthy.push([k, count]);
+    }
+    const selected = healthy.length > 0 ? healthy : faulty;
+    if (selected.length > 0) {
+      const merged = new Map<string, number>();
+      for (const [k, count] of selected) {
+        const label = formatSlurmGpuType(k);
+        if (!label) continue;
+        merged.set(label, (merged.get(label) ?? 0) + count);
+      }
+      const entries = [...merged.entries()];
+      if (entries.length === 1) {
+        const [label, count] = entries[0];
+        const suffix = vram && !/\b\d+GB?$/i.test(label) ? vram : "";
+        return `${count}× ${label}${suffix}`;
+      }
+      if (entries.length > 1) {
+        return entries.map(([label, count]) => `${count}× ${label}`).join(" + ");
+      }
+    }
+  }
+
+  const featSet = new Set((node.features ?? []).map((f) => String(f ?? "").trim().toLowerCase()));
+  let fallbackModel = "";
+  if (featSet.has("bw1000") || featSet.has("gfx936")) fallbackModel = "Hygon BW1000";
+  else if (featSet.has("k100")) fallbackModel = "Hygon K100";
+  else if (featSet.has("z100")) fallbackModel = "Hygon Z100";
+  else if (featSet.has("dcu")) fallbackModel = "Hygon DCU";
+
+  if (!fallbackModel) return "";
+  const suffix = vram && !/\b\d+GB?$/i.test(fallbackModel) ? vram : "";
+  const total =
+    typeof node.slurmGpusTotal === "number" && Number.isFinite(node.slurmGpusTotal) && node.slurmGpusTotal > 0
+      ? Math.floor(node.slurmGpusTotal)
+      : 0;
+  return total > 0 ? `${total}× ${fallbackModel}${suffix}` : `${fallbackModel}${suffix}`;
+}
+
+/** True when SSH CPU telemetry is configured (so `cpu == null` means waiting for a reading). */
+export function hasSshCpuTelemetry(node: Pick<NodeSnapshot, "ssh" | "capabilities">): boolean {
+  return Boolean(node.ssh) && node.capabilities?.telemetryCpu !== false;
+}
+
+/** Static host CPU / RAM capacity advertised by Slurm (`scontrol`), e.g. `"Slurm 64 核 / 256 GiB"`. */
+export function slurmHostCapacityText(node: Pick<NodeSnapshot, "slurmCpusTotal" | "slurmMemTotalMiB">): string {
+  const cpus =
+    typeof node.slurmCpusTotal === "number" && Number.isFinite(node.slurmCpusTotal) && node.slurmCpusTotal > 0
+      ? Math.round(node.slurmCpusTotal)
+      : null;
+  const memMiB =
+    typeof node.slurmMemTotalMiB === "number" && Number.isFinite(node.slurmMemTotalMiB) && node.slurmMemTotalMiB > 0
+      ? node.slurmMemTotalMiB
+      : null;
+  const memText =
+    memMiB !== null ? (memMiB >= 1024 ? `${Math.round(memMiB / 1024)} GiB` : `${Math.round(memMiB)} MiB`) : null;
+  if (cpus !== null && memText !== null) return `Slurm ${cpus} 核 / ${memText}`;
+  if (cpus !== null) return `Slurm ${cpus} 核`;
+  if (memText !== null) return `Slurm ${memText} 内存`;
+  return "";
+}
+
+/** Card footer fallback when `node.cpu` is null: never "主机指标等待中" without SSH CPU telemetry. */
+export function hostMetricsFallback(
+  node: Pick<NodeSnapshot, "ssh" | "capabilities" | "channels" | "slurmCpusTotal" | "slurmMemTotalMiB">
+): { text: string; title?: string } {
+  if (node.channels?.cpu?.error) {
+    return { text: "主机指标异常", title: node.channels.cpu.error };
+  }
+  if (!hasSshCpuTelemetry(node)) {
+    const cap = slurmHostCapacityText(node);
+    if (cap) return { text: cap, title: "未配置 SSH 主机遥测，显示 Slurm 上报的静态容量" };
+    return { text: "无 SSH 主机遥测", title: "未配置 SSH 主机采集通道" };
+  }
+  return { text: "主机指标等待中" };
+}
+
+/** Empty GPU strip copy for a Slurm-only node (`status.state === "slurm"`). */
+export function slurmEmptyGpuText(
+  node: Pick<NodeSnapshot, "slurmReason">,
+  status: Pick<NodeStatus, "alert" | "label">
+): string {
+  if (status.alert) {
+    const reason = cleanSlurmReason(node.slurmReason);
+    return reason ? `${status.label}（${reason}），未配置 SSH 遥测` : `${status.label}，未配置 SSH 遥测`;
+  }
+  return "仅 Slurm 调度（未配置 SSH 逐卡遥测）";
 }
 
 export interface NodeAgg {

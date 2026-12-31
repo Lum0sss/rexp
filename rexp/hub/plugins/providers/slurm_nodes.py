@@ -3,12 +3,58 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from rexp.hub.plugins.schedulers.slurm import _UNAVAILABLE_NODE_STATES
 
 _LOG = logging.getLogger("rexp.hub.providers.slurm_nodes")
 _SLURM_ZONE_RE = re.compile(r"^zone-[a-z0-9][a-z0-9_-]{0,31}$")
+_ACCEL_DCU_RE = re.compile(
+    r"(?:dcu|bw[-_]?1000|rocm|(?:^|[^a-z0-9])(?:k100|z100|gfx9|mi[23]|amd(?:gpu)?(?:$|[^a-z0-9])))",
+    re.IGNORECASE,
+)
+_ACCEL_ASCEND_RE = re.compile(
+    r"(?:ascend|910[ab]|(?:^|[^a-z0-9])npu(?:$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
+_ACCEL_MUSA_RE = re.compile(
+    r"(?:musa|(?:^|[^a-z0-9])mtt(?:s?\d|$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
+
+
+def _infer_accelerator_from_slurm(
+    features: Sequence[str] | None,
+    gpu_types: Mapping[str, Any] | None,
+    gpus_total: int | None,
+) -> str:
+    """Infer canonical accelerator family from Slurm features, gpuTypes keys, and GPU count."""
+    tokens: list[str] = []
+    if isinstance(gpu_types, Mapping):
+        for k in gpu_types.keys():
+            s = str(k or "").strip().lower()
+            if s:
+                tokens.append(s)
+    if features:
+        for f in features:
+            s = str(f or "").strip().lower()
+            if s:
+                tokens.append(s)
+
+    for tok in tokens:
+        if _ACCEL_DCU_RE.search(tok):
+            return "dcu"
+    for tok in tokens:
+        if _ACCEL_ASCEND_RE.search(tok):
+            return "ascend"
+    for tok in tokens:
+        if _ACCEL_MUSA_RE.search(tok):
+            return "musa"
+
+    total = int(gpus_total or 0) if gpus_total is not None and not isinstance(gpus_total, bool) else 0
+    if total > 0:
+        return "nvidia"
+    return "none"
 
 
 def _node_status_from_slurm_states(states: list[str]) -> str:
@@ -65,10 +111,18 @@ class SlurmNodesProvider:
             _LOG.warning("SlurmNodesProvider._sync failed: %s", exc)
             return
 
-        existing_by_slurm: dict[str, dict[str, Any]] = {}
+        owner_by_slurm: dict[str, dict[str, Any]] = {}
+        placeholders_by_slurm: dict[str, list[dict[str, Any]]] = {}
         for node in ctx.store.list_nodes():
-            s_name = node.get("slurmNode") or node["id"]
-            existing_by_slurm[str(s_name)] = node
+            s_name = str(node.get("slurmNode") or node["id"]).strip()
+            if not s_name:
+                continue
+            if node.get("provider") == self.id:
+                placeholders_by_slurm.setdefault(s_name, []).append(node)
+            else:
+                prev_owner = owner_by_slurm.get(s_name)
+                if prev_owner is None or (node.get("ssh") and not prev_owner.get("ssh")):
+                    owner_by_slurm[s_name] = node
 
         seen_slurm_names: set[str] = set()
         for snode in slurm_nodes:
@@ -82,10 +136,24 @@ class SlurmNodesProvider:
             partitions = [str(p) for p in (snode.get("partitions") or [])]
             sfeatures = [str(f) for f in (snode.get("features") or [])]
             auth_zone = _resolve_slurm_zone(partitions, sfeatures)
+            gpu_types = snode.get("gpuTypes") if isinstance(snode.get("gpuTypes"), Mapping) else {}
+            gpus_total = snode.get("gpusTotal")
+            gpus_total_int = int(gpus_total or 0) if gpus_total is not None and not isinstance(gpus_total, bool) else 0
 
-            existing = existing_by_slurm.get(sname)
-            if existing is None or existing.get("provider") == self.id:
+            owner = owner_by_slurm.get(sname)
+            if owner is not None:
+                target_node_id = str(owner["id"])
+                # Yield ownership cleanly: prune any stale slurm-nodes placeholder(s) for this Slurm node
+                for ph in placeholders_by_slurm.get(sname, ()):
+                    ph_id = str(ph.get("id") or "")
+                    if ph_id and ph_id != target_node_id:
+                        ctx.remove_node(ph_id)
+                        self._added_ids.discard(ph_id)
+                self._added_ids.discard(sname)
+                self._added_ids.discard(target_node_id)
+            else:
                 zone = auth_zone or (partitions[0].rstrip("*") if partitions else "zone-a")
+                accel = _infer_accelerator_from_slurm(sfeatures, gpu_types, gpus_total_int)
                 ctx.upsert_node(
                     {
                         "id": sname,
@@ -96,8 +164,8 @@ class SlurmNodesProvider:
                         "zone": zone,
                         "status": derived_status,
                         "os": "linux",
-                        "accelerator": "nvidia" if (snode.get("gpusTotal") or 0) > 0 else "none",
-                        "noGpu": (snode.get("gpusTotal") or 0) <= 0,
+                        "accelerator": accel,
+                        "noGpu": gpus_total_int <= 0,
                         "ssh": None,
                         "features": list(sfeatures),
                         "slurmNode": sname,
@@ -106,8 +174,6 @@ class SlurmNodesProvider:
                 )
                 target_node_id = sname
                 self._added_ids.add(sname)
-            else:
-                target_node_id = str(existing["id"])
 
             ctx.store.update_slurm_node_state(
                 target_node_id,
@@ -116,10 +182,20 @@ class SlurmNodesProvider:
                 drained_gpus=snode.get("drainedGpus") or [],
                 gpus_total=snode.get("gpusTotal"),
                 slurm_zone=auth_zone,
+                gpu_types=gpu_types,
+                cpus_total=snode.get("cpus"),
+                cpus_alloc=snode.get("allocCpus"),
+                mem_total_mib=snode.get("realMemoryMb"),
+                mem_free_mib=snode.get("freeMemoryMb"),
+                slurm_reason=snode.get("reason"),
             )
 
-        # Prune Slurm-only nodes that disappeared from scontrol
+        # Prune Slurm-only nodes that disappeared from scontrol (never delete nodes taken over by another provider)
         for old_id in list(self._added_ids):
+            cur = ctx.store.get_node(old_id) if hasattr(ctx.store, "get_node") else None
+            if cur is not None and cur.get("provider") != self.id:
+                self._added_ids.discard(old_id)
+                continue
             if old_id not in seen_slurm_names:
                 ctx.remove_node(old_id)
                 self._added_ids.discard(old_id)
@@ -135,6 +211,9 @@ class SlurmNodesProvider:
         for old_id in list(self._added_ids):
             if ctx is not None:
                 try:
+                    cur = ctx.store.get_node(old_id) if hasattr(ctx.store, "get_node") else None
+                    if cur is not None and cur.get("provider") != self.id:
+                        continue
                     ctx.remove_node(old_id)
                 except Exception:
                     pass

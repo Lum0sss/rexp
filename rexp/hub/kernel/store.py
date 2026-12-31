@@ -487,6 +487,12 @@ class TelemetryStore:
                     "baseZone": str(node.get("zone") or ""),
                     "baseFeatures": base_features,
                     "slurmGpusTotal": None,
+                    "slurmGpuTypes": {},
+                    "slurmCpusTotal": None,
+                    "slurmCpusAlloc": None,
+                    "slurmMemTotalMiB": None,
+                    "slurmMemFreeMiB": None,
+                    "slurmReason": "",
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "gpuPreemption": {},
@@ -506,6 +512,8 @@ class TelemetryStore:
                     filtered_base = base_features
                 merged_feats = list(dict.fromkeys([*filtered_base, *(prev_rt.get("slurmFeatures") or [])]))
                 node["features"] = merged_feats
+                if prev_rt.get("slurmGpuTypes"):
+                    node["slurmGpuTypes"] = dict(prev_rt["slurmGpuTypes"])
             self.nodes[node_id] = node
             # Re-apply excluded flag & placeholders if GPUs already exist
             self._redecorate_gpus_locked(node_id)
@@ -1448,6 +1456,12 @@ class TelemetryStore:
         gpu_owners: Mapping[str, Mapping[str, Any]] | None = None,
         gpus_total: int | None = None,
         slurm_zone: Any = _UNSET,
+        gpu_types: Mapping[str, Any] | None = None,
+        cpus_total: int | None = None,
+        cpus_alloc: int | None = None,
+        mem_total_mib: int | None = None,
+        mem_free_mib: int | None = None,
+        slurm_reason: str | None = None,
     ) -> None:
         with self._lock:
             rt = self.runtime.get(node_id)
@@ -1482,6 +1496,30 @@ class TelemetryStore:
                 rt["gpuOwners"] = {str(k): dict(v) for k, v in gpu_owners.items()}
             if gpus_total is not None and not isinstance(gpus_total, bool):
                 rt["slurmGpusTotal"] = int(gpus_total)
+            if gpu_types is not None:
+                clean_gpu_types: dict[str, int] = {}
+                for k, v in gpu_types.items():
+                    key = str(k or "").strip()
+                    if not key or isinstance(v, bool):
+                        continue
+                    try:
+                        cnt = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if cnt >= 0:
+                        clean_gpu_types[key] = cnt
+                rt["slurmGpuTypes"] = clean_gpu_types
+                node["slurmGpuTypes"] = dict(clean_gpu_types)
+            if cpus_total is not None and not isinstance(cpus_total, bool):
+                rt["slurmCpusTotal"] = int(cpus_total)
+            if cpus_alloc is not None and not isinstance(cpus_alloc, bool):
+                rt["slurmCpusAlloc"] = int(cpus_alloc)
+            if mem_total_mib is not None and not isinstance(mem_total_mib, bool):
+                rt["slurmMemTotalMiB"] = int(mem_total_mib)
+            if mem_free_mib is not None and not isinstance(mem_free_mib, bool):
+                rt["slurmMemFreeMiB"] = int(mem_free_mib)
+            if slurm_reason is not None:
+                rt["slurmReason"] = str(slurm_reason).strip()
             self._redecorate_gpus_locked(node_id)
         if self.event_bus:
             self.event_bus.emit("slurm:update", {"nodeId": node_id})
@@ -1991,6 +2029,13 @@ class TelemetryStore:
                     "health": None,
                     "slurmState": [],
                     "slurmFeatures": [],
+                    "slurmGpusTotal": None,
+                    "slurmGpuTypes": {},
+                    "slurmCpusTotal": None,
+                    "slurmCpusAlloc": None,
+                    "slurmMemTotalMiB": None,
+                    "slurmMemFreeMiB": None,
+                    "slurmReason": "",
                     "drainedGpus": [],
                     "gpuOwners": {},
                     "gpuPreemption": {},
@@ -2013,6 +2058,13 @@ class TelemetryStore:
                         "channels": copy.deepcopy(rt.get("channels") or {}),
                         "health": copy.deepcopy(rt["health"]) if rt.get("health") else None,
                         "slurmState": list(rt.get("slurmState") or []),
+                        "slurmGpuTypes": dict(rt.get("slurmGpuTypes") or {}),
+                        "slurmGpusTotal": rt.get("slurmGpusTotal"),
+                        "slurmCpusTotal": rt.get("slurmCpusTotal"),
+                        "slurmCpusAlloc": rt.get("slurmCpusAlloc"),
+                        "slurmMemTotalMiB": rt.get("slurmMemTotalMiB"),
+                        "slurmMemFreeMiB": rt.get("slurmMemFreeMiB"),
+                        "slurmReason": str(rt.get("slurmReason") or ""),
                         "drainedGpus": copy.deepcopy(rt.get("drainedGpus") or []),
                         "gpuOwners": copy.deepcopy(rt.get("gpuOwners") or {}),
                         "updatedAt": rt.get("updatedAt", 0),

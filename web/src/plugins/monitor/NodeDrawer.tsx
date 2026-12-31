@@ -87,14 +87,19 @@ import { GpuVramBar } from "./GpuMatrix";
 import { IdleChip, TempReadout, TONE_TEXT } from "./NodeCard";
 import {
   canCopySsh,
+  cleanSlurmReason,
   deriveNodeStatus,
   externalThresholdText,
   gpuView,
+  hasSshCpuTelemetry,
   isStreamFrozen,
   LEVEL_LABEL,
   modelSummary,
   nodeAgg,
   nodeTarget,
+  slurmEmptyGpuText,
+  slurmHostCapacityText,
+  slurmModelSummary,
   sortedGpus,
   VRAM_CRIT_PCT,
   VRAM_FULL_PCT,
@@ -283,13 +288,24 @@ function DrawerHeader({
         : { key: "target", icon: Server, text: target.label, mono: true },
       { key: "os", icon: OsIcon, text: node.os === "windows" ? "Windows" : "Linux" },
     ];
-  if (gpus.length) meta.push({ key: "gpus", icon: Grid2x2, text: modelSummary(gpus) });
+  const models = modelSummary(gpus) || slurmModelSummary(node);
+  if (models) meta.push({ key: "gpus", icon: Grid2x2, text: models });
   if (node.cpu) {
     meta.push({
       key: "cpu",
       icon: Cpu,
       text: `${Number(node.cpu.cores.toFixed(1))} 核 / ${formatBytesGiB(node.cpu.memTotalBytes)} GiB`,
     });
+  } else {
+    const slurmCap = slurmHostCapacityText(node);
+    if (slurmCap) {
+      meta.push({
+        key: "cpu",
+        icon: Cpu,
+        text: slurmCap,
+        title: "未配置 SSH 主机遥测，显示 Slurm 上报的静态容量",
+      });
+    }
   }
   if (node.group) meta.push({ key: "group", icon: Users, text: node.group });
 
@@ -362,7 +378,7 @@ function NodeTags({ node, zoneLabels }: { node: NodeSnapshot; zoneLabels?: ZoneL
           icon={Workflow}
           tone={slurmBad ? "crit" : slurmPartial ? "warn" : "neutral"}
           mono
-          title={`Slurm 节点 ${slurmNodeName(node)}${slurmState.length ? `，状态 ${slurmState.join("+")}` : ""}`}
+          title={`Slurm 节点 ${slurmNodeName(node)}${slurmState.length ? `，状态 ${slurmState.join("+")}` : ""}${cleanSlurmReason(node.slurmReason) ? `（${cleanSlurmReason(node.slurmReason)}）` : ""}`}
         >
           {slurmNodeName(node)}
           {slurmState.length > 0 && ` / ${slurmState.join("+")}`}
@@ -480,7 +496,7 @@ function OverviewPanel({
     <>
       {frozen && <FrozenBanner ctx={ctx} at={node.updatedAt} />}
 
-      {status.alert && status.detail && (
+      {status.alert && (status.detail || cleanSlurmReason(node.slurmReason)) && (
         <div
           className={cn(
             "flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[12px]",
@@ -490,7 +506,12 @@ function OverviewPanel({
           <StatusIcon className={cn("mt-px size-4 shrink-0", TONE_TEXT[status.tone])} />
           <div className="min-w-0">
             <div className={cn("font-medium", TONE_TEXT[status.tone])}>{status.label}</div>
-            <div className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{status.detail}</div>
+            {status.detail && <div className="mt-0.5 break-all font-mono text-[11px] text-ink-2">{status.detail}</div>}
+            {(() => {
+              const reason = cleanSlurmReason(node.slurmReason);
+              if (!reason || status.detail.includes(reason)) return null;
+              return <div className="mt-0.5 break-all font-mono text-[11px] text-ink-2">Slurm 原因：{reason}</div>;
+            })()}
           </div>
         </div>
       )}
@@ -499,7 +520,14 @@ function OverviewPanel({
       <section className="rounded-xl border border-line">
         <header className="flex items-center justify-between gap-3 border-b border-line px-3.5 py-2.5">
           <h3 className="text-[12.5px] font-semibold text-ink">
-            GPU <span className="ml-1 font-normal tabular-nums text-ink-3">{gpus.length} 张</span>
+            GPU{" "}
+            <span className="ml-1 font-normal tabular-nums text-ink-3">
+              {gpus.length > 0
+                ? `${gpus.length} 张`
+                : typeof node.slurmGpusTotal === "number" && node.slurmGpusTotal > 0
+                  ? `Slurm 上报 ${Math.round(node.slurmGpusTotal)} 张`
+                  : "0 张"}
+            </span>
           </h3>
           <div className="flex items-center gap-3 text-[11.5px]">
             {agg.hasPower && (
@@ -514,7 +542,8 @@ function OverviewPanel({
           <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">无 GPU 节点，仅采集 CPU / 内存</div>
         ) : gpus.length === 0 ? (
           <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">
-            {node.channels?.gpu?.error || "等待 GPU 遥测数据接入…"}
+            {node.channels?.gpu?.error ||
+              (status.state === "slurm" ? slurmEmptyGpuText(node, status) : "等待 GPU 遥测数据接入…")}
           </div>
         ) : (
           <div className="px-3.5">
@@ -555,7 +584,7 @@ function OverviewPanel({
       </section>
 
       {/* Host */}
-      {node.cpu && (
+      {node.cpu ? (
         <section className="rounded-xl border border-line px-3.5 py-3">
           <h3 className="mb-2.5 text-[12.5px] font-semibold text-ink">主机资源</h3>
           <div className="grid grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-4">
@@ -577,7 +606,55 @@ function OverviewPanel({
             <HostReadout label="运行环境">{node.cpu.isContainer ? "容器 (cgroup)" : "宿主机"}</HostReadout>
           </div>
         </section>
-      )}
+      ) : !hasSshCpuTelemetry(node) && slurmHostCapacityText(node) ? (
+        <section className="rounded-xl border border-line px-3.5 py-3" data-testid="drawer-slurm-host">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <h3 className="text-[12.5px] font-semibold text-ink">主机资源</h3>
+            <span className="text-[11px] text-ink-4">Slurm 静态上报（未配置 SSH 遥测）</span>
+          </div>
+          <div className="grid grid-cols-2 gap-x-5 gap-y-3 sm:grid-cols-4">
+            {typeof node.slurmCpusTotal === "number" && node.slurmCpusTotal > 0 && (
+              <HostReadout label="CPU（Slurm）">
+                {typeof node.slurmCpusAlloc === "number" && Number.isFinite(node.slurmCpusAlloc) ? (
+                  <>
+                    {Math.round(node.slurmCpusAlloc)}
+                    <span className="text-ink-3"> / {Math.round(node.slurmCpusTotal)} 核</span>
+                    <MetricBar
+                      percent={percentOf(node.slurmCpusAlloc, node.slurmCpusTotal)}
+                      className="mt-1.5"
+                      label="Slurm CPU 分配"
+                    />
+                  </>
+                ) : (
+                  <>{Math.round(node.slurmCpusTotal)} 核</>
+                )}
+              </HostReadout>
+            )}
+            {typeof node.slurmMemTotalMiB === "number" && node.slurmMemTotalMiB > 0 && (
+              <HostReadout label="物理内存（Slurm）">
+                {typeof node.slurmMemFreeMiB === "number" &&
+                Number.isFinite(node.slurmMemFreeMiB) &&
+                node.slurmMemFreeMiB >= 0 ? (
+                  <>
+                    {formatMiB(Math.max(0, node.slurmMemTotalMiB - node.slurmMemFreeMiB), 0)}
+                    <span className="text-ink-3"> / {Math.round(node.slurmMemTotalMiB / 1024)} GiB</span>
+                    <MetricBar
+                      percent={percentOf(
+                        Math.max(0, node.slurmMemTotalMiB - node.slurmMemFreeMiB),
+                        node.slurmMemTotalMiB
+                      )}
+                      className="mt-1.5"
+                      label="Slurm 内存占用"
+                    />
+                  </>
+                ) : (
+                  <>{Math.round(node.slurmMemTotalMiB / 1024)} GiB</>
+                )}
+              </HostReadout>
+            )}
+          </div>
+        </section>
+      ) : null}
 
       {/* Zone shared folder (models / datasets for offline loading) */}
       <NodeZoneStorage node={node} zoneLabels={zoneLabels} />
@@ -593,7 +670,9 @@ function OverviewPanel({
           <span className="text-[11px] text-ink-4">约每 10 秒刷新</span>
         </header>
         {allProcesses.length === 0 ? (
-          <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">当前没有运行中的 GPU 计算进程</div>
+          <div className="px-3.5 py-6 text-center text-[12px] text-ink-3">
+            {status.state === "slurm" ? "未配置 SSH 逐卡遥测，无实时进程列表" : "当前没有运行中的 GPU 计算进程"}
+          </div>
         ) : (
           <ul className="divide-y divide-line px-3.5">
             {allProcesses.map((p) => (

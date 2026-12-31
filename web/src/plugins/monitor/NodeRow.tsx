@@ -7,7 +7,17 @@ import { PluginSlot, type NodeSlotProps } from "../../lib/plugin-registry";
 import { cn } from "../../lib/utils";
 import { GpuStrip } from "./GpuMatrix";
 import { IdleChip, sameNodeItemProps, TempReadout, TONE_TEXT, type NodeItemProps } from "./NodeCard";
-import { gpuView, isMuted, isOffline, modelSummary, nodeAgg, sortedGpus } from "./node-state";
+import {
+  gpuView,
+  hasSshCpuTelemetry,
+  isMuted,
+  isOffline,
+  modelSummary,
+  nodeAgg,
+  slurmEmptyGpuText,
+  slurmModelSummary,
+  sortedGpus,
+} from "./node-state";
 
 /** Column template shared by the header and every row (md and up). */
 const LIST_GRID =
@@ -66,6 +76,7 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
   const muted = isMuted(status);
   const offline = isOffline(status);
   const cpu = node.cpu;
+  const models = modelSummary(gpus) || slurmModelSummary(node);
 
   return (
     <li
@@ -114,7 +125,9 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
           </span>
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1.5 pl-4 text-[11.5px] text-ink-3">
-          <span className="min-w-0 truncate">{modelSummary(gpus) || (node.noGpu ? "无 GPU" : "GPU 型号待识别")}</span>
+          <span className="min-w-0 truncate" title={models || undefined}>
+            {models || (node.noGpu ? "无 GPU" : "GPU 型号待识别")}
+          </span>
           <span className="flex shrink-0 items-center gap-1">
             <PluginSlot<NodeSlotProps> name="node-card-badges" ctx={ctx} props={{ node }} />
           </span>
@@ -126,13 +139,18 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
         {views.length > 0 ? (
           <GpuStrip nodeId={node.id} gpus={views} offline={offline} muted={muted} />
         ) : (
-          <span className={cn("truncate text-[11.5px]", status.state === "error" ? "text-crit" : "text-ink-4")}>
+          <span
+            className={cn(
+              "truncate text-[11.5px]",
+              status.state === "error" || (status.state === "slurm" && status.tone === "crit") ? "text-crit" : "text-ink-4"
+            )}
+          >
             {node.noGpu
               ? "无 GPU"
               : status.state === "error"
                 ? status.detail
                 : status.state === "slurm"
-                  ? "仅 Slurm 纳管，无逐卡遥测"
+                  ? slurmEmptyGpuText(node, status)
                   : status.state === "standby" || status.state === "frozen"
                     ? "待机中"
                     : "等待数据…"}
@@ -149,11 +167,25 @@ export const NodeRow = memo(function NodeRow({ node, status, ctx, onSelect, clas
       </div>
       <div className="hidden tabular-nums text-ink-2 md:block">{agg.hasPower ? formatWatts(agg.powerW) : "-"}</div>
       <div className="hidden min-w-0 md:block">
-        {cpu ? <RowMeter pct={percentOf(cpu.usedCores, cpu.cores)} label="CPU 占用" muted={muted} /> : <span className="text-ink-4">-</span>}
+        {cpu ? (
+          <RowMeter pct={percentOf(cpu.usedCores, cpu.cores)} label="CPU 占用" muted={muted} />
+        ) : !hasSshCpuTelemetry(node) && typeof node.slurmCpusTotal === "number" && node.slurmCpusTotal > 0 ? (
+          <span className="tabular-nums text-ink-3" title="Slurm 静态上报 CPU 核数（未配置 SSH 遥测）">
+            {typeof node.slurmCpusAlloc === "number" && Number.isFinite(node.slurmCpusAlloc)
+              ? `${Math.round(node.slurmCpusAlloc)}/${Math.round(node.slurmCpusTotal)} 核`
+              : `${Math.round(node.slurmCpusTotal)} 核`}
+          </span>
+        ) : (
+          <span className="text-ink-4">-</span>
+        )}
       </div>
       <div className="hidden min-w-0 md:block">
         {cpu ? (
           <RowMeter pct={percentOf(cpu.memUsedBytes, cpu.memTotalBytes)} label="内存占用" muted={muted} />
+        ) : !hasSshCpuTelemetry(node) && typeof node.slurmMemTotalMiB === "number" && node.slurmMemTotalMiB > 0 ? (
+          <span className="tabular-nums text-ink-3" title="Slurm 静态上报物理内存（未配置 SSH 遥测）">
+            {Math.round(node.slurmMemTotalMiB / 1024)} GiB
+          </span>
         ) : (
           <span className="text-ink-4">-</span>
         )}

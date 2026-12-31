@@ -403,7 +403,9 @@ def _extract_temp(card: Mapping[str, Any]) -> float | None:
         (
             "Temperature (Sensor edge) (C)",
             "Temperature (Sensor junction) (C)",
+            "Temperature (Sensor core) (C)",
             "Temperature (Sensor memory) (C)",
+            "Temperature (Sensor mem) (C)",
             "Temperature (Sensor HBM 0) (C)",
             "Temperature (Sensor 1) (C)",
             "Temperature (C)",
@@ -429,10 +431,10 @@ def _extract_power(card: Mapping[str, Any]) -> tuple[float | None, float | None]
     pwr_hit = _lookup_first(
         card,
         (
-            "Average GFX Core Power (W)",
             "Average Graphics Package Power (W)",
             "Current Socket Graphics Package Power (W)",
             "Socket Graphics Package Power (W)",
+            "Average GFX Core Power (W)",
             "Average Power (W)",
             "Power (W)",
             "powerW",
@@ -968,6 +970,42 @@ def _resolve_healthy_dcu_indices(
     return healthy, False
 
 
+def _infer_default_dcu_name(
+    node: Mapping[str, Any],
+    live_node: Mapping[str, Any] | None = None,
+    *,
+    accel: str = "dcu",
+) -> str:
+    """Infer a friendly DCU model name from Slurm gpuTypes/features when hy-smi omits Card model."""
+    tokens: list[str] = []
+    for src in (live_node, node):
+        if not isinstance(src, Mapping):
+            continue
+        gpu_types = src.get("slurmGpuTypes")
+        if isinstance(gpu_types, Mapping):
+            for k in gpu_types.keys():
+                s = str(k or "").strip().lower()
+                if s:
+                    tokens.append(s)
+        feats = src.get("features")
+        if isinstance(feats, (list, tuple, set)):
+            for f in feats:
+                s = str(f or "").strip().lower()
+                if s:
+                    tokens.append(s)
+
+    for tok in tokens:
+        if "gfx936" in tok or "bw1000" in tok or "bw-1000" in tok or "bw_1000" in tok:
+            return _ARCH_FRIENDLY_NAMES["gfx936"]
+    for tok in tokens:
+        if "gfx928" in tok or re.search(r"(?:^|[^a-z0-9])k100(?:$|[^a-z0-9]|[a-z])", tok):
+            return _ARCH_FRIENDLY_NAMES["gfx928"]
+    for tok in tokens:
+        if "gfx926" in tok or re.search(r"(?:^|[^a-z0-9])z100(?:$|[^a-z0-9]|[a-z])", tok):
+            return _ARCH_FRIENDLY_NAMES["gfx926"]
+    return "Hygon DCU" if accel == "dcu" else "AMD ROCm GPU"
+
+
 def _synthesize_shielded_dcu(idx: int, excl_reasons: Mapping[str, str], default_name: str) -> dict[str, Any]:
     return {
         "index": idx,
@@ -1039,7 +1077,7 @@ class HygonDcuCollector:
         )
         excl_reason_map = dict(excluded_reasons or {})
         accel = str(node.get("accelerator") or "dcu").strip().lower()
-        default_name = "Hygon DCU" if accel == "dcu" else "AMD ROCm GPU"
+        default_name = _infer_default_dcu_name(node, live_node, accel=accel)
         gpu_filter = str(node["gpuFilter"]) if node.get("gpuFilter") else None
 
         healthy_idxs: list[int] | None = None

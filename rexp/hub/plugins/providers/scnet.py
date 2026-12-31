@@ -153,6 +153,25 @@ def _extra_has_positive_gap_dcu(extra_job_info: Mapping[str, Any] | None) -> boo
     return False
 
 
+def _infer_scnet_gpu_info(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Derive canonical `(gpuName, gpuType)` for an SCNet notebook record (never None)."""
+    rg = str(row.get("resourceGroupCode") or "").strip()
+    mode = str(row.get("acceleratorMode") or "").strip()
+    atype = str(row.get("acceleratorType") or "").strip()
+    rg_low = rg.lower()
+    mode_low = mode.lower()
+    atype_low = atype.lower()
+    bw_mode_tokens = ("bw1000", "bw-1000", "bw_1000", "bw-1", "bw1", "gfx936")
+    is_bw1000 = (
+        "bw" in rg_low
+        or any(tok in mode_low for tok in bw_mode_tokens)
+        or any(tok in atype_low for tok in bw_mode_tokens)
+    )
+    if is_bw1000:
+        return "Hygon BW1000", "bw1000"
+    return (mode or atype or "Hygon DCU"), "dcu"
+
+
 def _is_bw1000_target(
     queue: str,
     accelerator_type: str | None,
@@ -652,6 +671,7 @@ class SCNetProvider:
                         if not nid or nid in seen:
                             continue
                         seen.add(nid)
+                        gpu_name, gpu_type = _infer_scnet_gpu_info(row)
                         r_insts.append(
                             {
                                 "id": nid,
@@ -660,7 +680,8 @@ class SCNetProvider:
                                 "name": str(row.get("notebookName") or nid),
                                 "region": str(r.get("clusterName") or cid),
                                 "status": _normalize_status(row.get("notebookStatus")),
-                                "gpuName": str(row.get("acceleratorMode") or row.get("acceleratorType") or "DCU"),
+                                "gpuName": gpu_name,
+                                "gpuType": gpu_type,
                                 "gpuCount": max(0, _int_or_default(row.get("acceleratorNumber"), 0)),
                                 "resourceGroupCode": str(row.get("resourceGroupCode") or ""),
                                 "currency": "CNY",

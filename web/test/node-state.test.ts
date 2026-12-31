@@ -2,16 +2,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   attentionReasons,
+  cleanSlurmReason,
   deriveNodeStatus,
   effectiveGpuUtil,
   externalThresholdText,
   gpuStateWord,
   gpuView,
   hasLiveVramTelemetry,
+  hasSshCpuTelemetry,
+  hostMetricsFallback,
   isGpuBusy,
   isMuted,
   nodeAgg,
   slurmAlert,
+  slurmEmptyGpuText,
+  slurmHostCapacityText,
+  slurmModelSummary,
   sortedGpus,
 } from "../src/plugins/monitor/node-state.ts";
 
@@ -334,4 +340,151 @@ test("pmon activity drives busy and the compute colour; device util is the fallb
   const agg = nodeAgg([pro6000Idle(0), working, legacyIdle]);
   assert.equal(agg.busy, 1);
   assert.equal(agg.avgUtil, (0 + 45 + 100) / 3, "a legacy card without pmon keeps its device util");
+});
+
+// ── Slurm-only & heterogeneous DCU monitor cards ─────────────────────────────
+
+test("slurmModelSummary maps canonical Slurm GRES names, skips *_faulty unless all faulty, and appends VRAM", () => {
+  // Hygon BW1000 + vram64g feature
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: { bw1000: 1 }, features: ["zone-c", "dcu", "gfx936", "vram64g"] })),
+    "1× Hygon BW1000 64G"
+  );
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: { bw1000: 1 }, features: [] })),
+    "1× Hygon BW1000"
+  );
+
+  // Canonical NVIDIA + Hygon mappings
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx4090: 4 }, features: [] })), "4× RTX 4090");
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx4090: 4 }, features: ["vram24g"] })),
+    "4× RTX 4090 24G"
+  );
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx4080s: 2 } })), "2× RTX 4080 SUPER");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx4070s: 1 } })), "1× RTX 4070 SUPER");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx3090: 8 } })), "8× RTX 3090");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { rtx_pro_6000: 4 } })), "4× RTX PRO 6000");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { k100: 4, z100: 2 }, features: ["vram64g"] })), "4× Hygon K100 + 2× Hygon Z100");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { a100: 8 } })), "8× A100");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { h100: 8 } })), "8× H100");
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: { t4: 2 } })), "2× T4");
+
+  // Skip *_faulty when healthy GRES entries exist; retain when all entries are faulty
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: { v100: 6, v100_faulty: 2 } })),
+    "6× V100"
+  );
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: { v100_faulty: 2 } })),
+    "2× V100"
+  );
+
+  // Fallback to features + slurmGpusTotal when slurmGpuTypes is empty/absent
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], slurmGpuTypes: {}, features: ["bw1000", "vram64g"], slurmGpusTotal: 1 })),
+    "1× Hygon BW1000 64G"
+  );
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], features: ["gfx936"], slurmGpusTotal: 1 })),
+    "1× Hygon BW1000"
+  );
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], features: ["dcu"], slurmGpusTotal: 2 })),
+    "2× Hygon DCU"
+  );
+  assert.equal(
+    slurmModelSummary(node({ gpus: [], features: ["dcu"], slurmGpusTotal: null })),
+    "Hygon DCU"
+  );
+
+  // Genuinely unknown: empty string
+  assert.equal(slurmModelSummary(node({ gpus: [], slurmGpuTypes: {}, features: ["zone-a", "fp16"], slurmGpusTotal: null })), "");
+  assert.equal(slurmModelSummary(node({ gpus: [], features: [] })), "");
+});
+
+test("deriveNodeStatus and slurmEmptyGpuText surface slurmReason cleanly", () => {
+  assert.equal(cleanSlurmReason("Not responding"), "Not responding");
+  assert.equal(cleanSlurmReason("none"), "");
+  assert.equal(cleanSlurmReason("  NONE  "), "");
+  assert.equal(cleanSlurmReason(undefined), "");
+
+  const down = node({
+    ssh: null,
+    channels: {},
+    gpus: [],
+    slurmState: ["idle*"],
+    slurmReason: "Not responding",
+  });
+  const downStatus = deriveNodeStatus(down, NOW, false);
+  assert.equal(downStatus.state, "slurm");
+  assert.equal(downStatus.label, "Slurm NOT_RESPONDING");
+  assert.equal(downStatus.alert, true);
+  assert.ok(downStatus.detail.includes("Not responding"), `expected detail to include slurmReason, got: ${downStatus.detail}`);
+  assert.equal(slurmEmptyGpuText(down, downStatus), "Slurm NOT_RESPONDING（Not responding），未配置 SSH 遥测");
+
+  const downNoReason = node({ ssh: null, channels: {}, gpus: [], slurmState: ["DOWN"], slurmReason: "none" });
+  const downNoReasonStatus = deriveNodeStatus(downNoReason, NOW, false);
+  assert.equal(slurmEmptyGpuText(downNoReason, downNoReasonStatus), "Slurm DOWN，未配置 SSH 遥测");
+
+  const healthySlurm = node({ ssh: null, channels: {}, gpus: [], slurmState: ["IDLE"] });
+  const healthyStatus = deriveNodeStatus(healthySlurm, NOW, false);
+  assert.equal(healthyStatus.state, "slurm");
+  assert.equal(healthyStatus.alert, false);
+  assert.equal(slurmEmptyGpuText(healthySlurm, healthyStatus), "仅 Slurm 调度（未配置 SSH 逐卡遥测）");
+
+  const liveDrained = node({ slurmState: ["MIXED+DRAIN"], slurmReason: "ECC fault on GPU 0" });
+  const liveDrainedStatus = deriveNodeStatus(liveDrained, NOW, false);
+  assert.equal(liveDrainedStatus.state, "live");
+  assert.equal(liveDrainedStatus.alert, true);
+  assert.ok(liveDrainedStatus.detail.includes("ECC fault on GPU 0"));
+});
+
+test("zero-ssh and disabled-CPU-telemetry nodes never render 主机指标等待中 in the card footer", () => {
+  const slurmWithCap = node({
+    ssh: null,
+    channels: {},
+    gpus: [],
+    cpu: null,
+    slurmCpusTotal: 64,
+    slurmMemTotalMiB: 262144,
+  });
+  assert.equal(hasSshCpuTelemetry(slurmWithCap), false);
+  assert.equal(slurmHostCapacityText(slurmWithCap), "Slurm 64 核 / 256 GiB");
+  assert.equal(hostMetricsFallback(slurmWithCap).text, "Slurm 64 核 / 256 GiB");
+
+  const slurmCpuOnly = node({ ssh: null, channels: {}, gpus: [], cpu: null, slurmCpusTotal: 32, slurmMemTotalMiB: null });
+  assert.equal(hostMetricsFallback(slurmCpuOnly).text, "Slurm 32 核");
+
+  const slurmNoCap = node({ ssh: null, channels: {}, gpus: [], cpu: null });
+  assert.equal(hostMetricsFallback(slurmNoCap).text, "无 SSH 主机遥测");
+  assert.notEqual(hostMetricsFallback(slurmNoCap).text, "主机指标等待中");
+
+  const sshNoCpuCap = node({
+    ssh: { alias: "dcu-01" },
+    capabilities: { telemetryCpu: false },
+    cpu: null,
+    slurmCpusTotal: 16,
+    slurmMemTotalMiB: 65536,
+  });
+  assert.equal(hasSshCpuTelemetry(sshNoCpuCap), false);
+  assert.equal(hostMetricsFallback(sshNoCpuCap).text, "Slurm 16 核 / 64 GiB");
+
+  const sshNoCpuCapNoSlurm = node({
+    ssh: { alias: "dcu-01" },
+    capabilities: { telemetryCpu: false },
+    cpu: null,
+  });
+  assert.equal(hostMetricsFallback(sshNoCpuCapNoSlurm).text, "无 SSH 主机遥测");
+
+  const sshWaiting = node({ ssh: { alias: "node-a" }, capabilities: { telemetryCpu: true }, cpu: null });
+  assert.equal(hasSshCpuTelemetry(sshWaiting), true);
+  assert.equal(hostMetricsFallback(sshWaiting).text, "主机指标等待中");
+
+  const sshCpuErr = node({
+    ssh: { alias: "node-a" },
+    cpu: null,
+    channels: { cpu: { state: "error", error: "ssh timeout", at: NOW } },
+  });
+  assert.equal(hostMetricsFallback(sshCpuErr).text, "主机指标异常");
 });

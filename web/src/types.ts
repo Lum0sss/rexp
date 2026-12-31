@@ -242,6 +242,20 @@ export interface NodeSnapshot {
   /** Slurm node name; null / absent = the node is not managed by Slurm. */
   slurmNode?: string | null;
   slurmState?: string[];
+  /** Static Slurm GRES GPU/DCU counts by canonical GRES name (e.g. `{ bw1000: 1 }`). */
+  slurmGpuTypes?: Record<string, number>;
+  /** Total GPUs/DCUs advertised by Slurm GRES. */
+  slurmGpusTotal?: number | null;
+  /** Total CPU cores reported by Slurm (`scontrol`). */
+  slurmCpusTotal?: number | null;
+  /** Allocated CPU cores reported by Slurm (`scontrol`). */
+  slurmCpusAlloc?: number | null;
+  /** Total physical memory in MiB reported by Slurm (`RealMemory`). */
+  slurmMemTotalMiB?: number | null;
+  /** Free physical memory in MiB reported by Slurm (`FreeMem`). */
+  slurmMemFreeMiB?: number | null;
+  /** Slurm node reason string (e.g. `"Not responding"`, drain reason). */
+  slurmReason?: string;
   drainedGpus?: SlurmDrainedGpu[];
   excludedGpus?: number[];
   excludedGpuReasons?: Record<string, string>;

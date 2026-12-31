@@ -22,11 +22,14 @@ import type { NodeSnapshot } from "../../types";
 import { GpuMatrix } from "./GpuMatrix";
 import {
   gpuView,
+  hostMetricsFallback,
   isMuted,
   isOffline,
   modelSummary,
   nodeAgg,
   sameStatus,
+  slurmEmptyGpuText,
+  slurmModelSummary,
   sortedGpus,
   type NodeAgg,
   type NodeStatus,
@@ -49,6 +52,27 @@ export interface NodeItemProps {
   style?: React.CSSProperties;
 }
 
+function sameStringArray(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameNumberRecord(a: Record<string, number> | undefined, b: Record<string, number> | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
 /**
  * True when two `NodeSnapshot` objects render identically on a `NodeCard` / `NodeRow`.
  * `snapshot-merge` reuses the whole `NodeSnapshot` when identical, and reuses `gpus` / `cpu` /
@@ -68,7 +92,17 @@ export function sameNodeCardPayload(a: NodeSnapshot, b: NodeSnapshot): boolean {
     a.gpus === b.gpus &&
     a.cpu === b.cpu &&
     a.health === b.health &&
+    Boolean(a.ssh) === Boolean(b.ssh) &&
     a.ssh?.local === b.ssh?.local &&
+    a.capabilities?.telemetryCpu === b.capabilities?.telemetryCpu &&
+    a.slurmReason === b.slurmReason &&
+    a.slurmGpusTotal === b.slurmGpusTotal &&
+    a.slurmCpusTotal === b.slurmCpusTotal &&
+    a.slurmCpusAlloc === b.slurmCpusAlloc &&
+    a.slurmMemTotalMiB === b.slurmMemTotalMiB &&
+    a.slurmMemFreeMiB === b.slurmMemFreeMiB &&
+    sameStringArray(a.features, b.features) &&
+    sameNumberRecord(a.slurmGpuTypes, b.slurmGpuTypes) &&
     a.channels?.gpu?.error === b.channels?.gpu?.error &&
     a.channels?.cpu?.error === b.channels?.cpu?.error
   );
@@ -102,7 +136,7 @@ export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, cl
   const muted = isMuted(status);
   const offline = isOffline(status);
   const OsIcon = node.os === "windows" ? Monitor : Server;
-  const models = modelSummary(gpus);
+  const models = modelSummary(gpus) || slurmModelSummary(node);
 
   return (
     <article
@@ -322,7 +356,14 @@ function CardVitals({ node, agg, muted }: { node: NodeSnapshot; agg: NodeAgg; mu
             />
           </>
         ) : (
-          <span className="text-ink-4">{node.channels?.cpu?.error ? "主机指标异常" : "主机指标等待中"}</span>
+          (() => {
+            const fb = hostMetricsFallback(node);
+            return (
+              <span className="truncate text-ink-4" title={fb.title}>
+                {fb.text}
+              </span>
+            );
+          })()
         )}
       </span>
     </footer>
@@ -346,7 +387,7 @@ function MatrixPlaceholder({ node, status }: { node: NodeSnapshot; status: NodeS
     text = "待机中，恢复采集后自动刷新 GPU 读数";
   } else if (status.state === "slurm") {
     icon = Server;
-    text = status.alert ? `${status.label}，未配置 SSH 遥测` : "仅 Slurm 纳管，未配置 SSH 遥测，无逐卡读数";
+    text = slurmEmptyGpuText(node, status);
     tone = status.tone === "crit" ? "crit" : "plain";
   }
   const Icon = icon;

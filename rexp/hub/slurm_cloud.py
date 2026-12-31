@@ -804,6 +804,29 @@ def render_container_cgroup_conf() -> str:
     )
 
 
+def _is_dcu_gpu_type(gpu_type: str) -> bool:
+    gt_low = str(gpu_type or "").strip().lower()
+    return any(tok in gt_low for tok in ("bw1000", "dcu", "gfx9", "k100", "z100", "rocm"))
+
+
+def _infer_cloud_accelerator(
+    *,
+    provider: str = "",
+    gpu_type: str = "",
+    gpu_count: int = 0,
+    features: Sequence[str] = (),
+) -> str:
+    """Infer node accelerator family (`dcu`/`nvidia`/`none`) for cloud-attached Slurm nodes."""
+    prov_low = str(provider or "").strip().lower()
+    if _is_dcu_gpu_type(gpu_type) or any(_is_dcu_gpu_type(str(f or "")) for f in (features or ())):
+        return "dcu"
+    if int(gpu_count or 0) > 0:
+        if prov_low == "scnet":
+            return "dcu"
+        return "nvidia"
+    return "none"
+
+
 def render_container_gres_conf(
     node_name: str,
     gpu_type: str,
@@ -819,7 +842,7 @@ def render_container_gres_conf(
     if count == 0:
         return f"# No GPUs configured for {clean_node}\n"
     clean_type = validate_slurm_gpu_type(gpu_type)
-    if clean_type == "bw1000":
+    if _is_dcu_gpu_type(clean_type):
         if count == 1:
             return f"NodeName={clean_node} Name=gpu Type={clean_type} File=/dev/kfd\n"
         return f"NodeName={clean_node} AutoDetect=rsmi\n"
@@ -3731,7 +3754,12 @@ class CloudSlurmManager:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build `(telemetry_node_descriptor, static_ssh_host_entry)` from canonical attachment metadata."""
         feat_list = list(dict.fromkeys([*(features or ()), partition, "cloud", provider, *([gpu_type] if gpu_type else [])]))
-        accel = "dcu" if gpu_type == "bw1000" else ("nvidia" if int(gpu_count or 0) > 0 else "none")
+        accel = _infer_cloud_accelerator(
+            provider=provider,
+            gpu_type=gpu_type,
+            gpu_count=gpu_count,
+            features=feat_list,
+        )
         no_gpu = int(gpu_count or 0) <= 0
         eff_jump = str(jump_host or "").strip()
         if self.force_jump_host and not eff_jump:
@@ -4802,7 +4830,7 @@ class CloudSlurmManager:
                     # A3. Verify SSH reachability, ensure slurmd binary, and inspect container topology
                     self._ensure_remote_slurmd(clean_node)
                     topo_cmd = "/usr/sbin/slurmd -C"
-                    if clean_gpu_count > 0 and clean_gpu_type != "bw1000":
+                    if clean_gpu_count > 0 and not _is_dcu_gpu_type(clean_gpu_type) and clean_provider != "scnet":
                         topo_cmd = (
                             f"/usr/sbin/slurmd -C && printf '\\n{_GPU_DEV_MARKER}\\n' "
                             "&& (ls -1 /dev/nvidia[0-9]* 2>/dev/null || true) "
@@ -4828,7 +4856,8 @@ class CloudSlurmManager:
                     discovered_gpu_uuid_map = parse_remote_gpu_uuid_map(topo_res.stdout)
                     if (
                         clean_gpu_count > 0
-                        and clean_gpu_type != "bw1000"
+                        and not _is_dcu_gpu_type(clean_gpu_type)
+                        and clean_provider != "scnet"
                         and _GPU_DEV_MARKER in topo_res.stdout
                         and len(discovered_gpu_devices) < clean_gpu_count
                     ):
@@ -5713,6 +5742,7 @@ class CloudSlurmManager:
                             ssh_port=ssh_port,
                             ssh_user=ssh_user,
                             gpu_name=str(live.get("gpuName") or ""),
+                            gpu_type=(str(live.get("gpuType")).strip() or None) if live.get("gpuType") else None,
                             gpu_count=gpu_count,
                             region=str(live.get("region") or ""),
                             created_by="auto-reconciler",
