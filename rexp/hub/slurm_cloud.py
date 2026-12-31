@@ -1026,7 +1026,8 @@ def render_ssh_config_block(
         lines.extend(
             [
                 f"    ProxyCommand {shlex.quote(clean_wrapper)}",
-                "    StrictHostKeyChecking accept-new",
+                "    StrictHostKeyChecking no",
+                "    UserKnownHostsFile /dev/null",
                 "    ServerAliveInterval 15",
                 "    ServerAliveCountMax 3",
             ]
@@ -1186,6 +1187,17 @@ def upsert_slurm_conf_node(
         features=features,
     )
     updated = upsert_managed_block(content, clean_node, node_line, prefix="REXP_CLOUD")
+
+    if int(gpu_count or 0) > 0 and str(gpu_type or "").strip():
+        tres_gpu_tok = f"gres/gpu:{validate_slurm_gpu_type(gpu_type)}"
+        tres_re = re.compile(r"(?m)^(AccountingStorageTRES=)([^\r\n#]+)(.*)$")
+        tres_m = tres_re.search(updated)
+        if tres_m is not None:
+            raw_vals = tres_m.group(2).strip()
+            existing_tres = [t.strip() for t in raw_vals.split(",") if t.strip()]
+            if tres_gpu_tok not in existing_tres:
+                new_tres_line = f"{tres_m.group(1)}{raw_vals},{tres_gpu_tok}{tres_m.group(3)}"
+                updated = updated[: tres_m.start()] + new_tres_line + updated[tres_m.end() :]
 
     part_re = re.compile(rf"(?m)^PartitionName={re.escape(clean_part)}(?:\s+.*)?$")
     match = part_re.search(updated)
@@ -1457,6 +1469,9 @@ def render_remote_bootstrap_script(
         "set -eu",
         "_REXP_KEY_OK=0",
         "trap 'if [ \"$_REXP_KEY_OK\" != \"1\" ]; then rm -f /etc/slurm/slurm.key; fi' EXIT",
+        "chmod 1777 /tmp 2>/dev/null || true",
+        "if [ -x /opt/bin/nvidia-smi ] && [ ! -e /usr/local/bin/nvidia-smi ]; then ln -sf /opt/bin/nvidia-smi /usr/local/bin/nvidia-smi; fi",
+        "if [ -d /usr/lib64-nvidia ]; then echo /usr/lib64-nvidia > /etc/ld.so.conf.d/rexp-colab-nvidia.conf && ldconfig 2>/dev/null || true; fi",
         "if ! id -u slurm >/dev/null 2>&1; then",
         "    useradd -r -M -g slurm -s /usr/sbin/nologin slurm 2>/dev/null || useradd -r -M -s /usr/sbin/nologin slurm || true",
         "fi",
@@ -4081,7 +4096,7 @@ class CloudSlurmManager:
             except Exception as exc:
                 _LOG.warning("Failed to refresh slurm-nodes provider: %s", exc)
 
-    def _ssh_base_argv(self, node_name: str) -> list[str]:
+    def _ssh_base_argv(self, node_name: str, *, connect_timeout_s: int = 15) -> list[str]:
         return [
             self.ssh_bin,
             "-F",
@@ -4089,14 +4104,25 @@ class CloudSlurmManager:
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=15",
+            f"ConnectTimeout={max(5, int(connect_timeout_s))}",
             node_name,
         ]
 
-    def _ensure_remote_slurmd(self, node_name: str) -> None:
+    def _find_compat_libs_tarball(self) -> Path | None:
+        if self.deb_bundle_path is None:
+            return None
+        base_dir = self.deb_bundle_path if self.deb_bundle_path.is_dir() else self.deb_bundle_path.parent
+        candidate = base_dir / "slurm-compat-libs.tar.gz"
+        return candidate if candidate.is_file() else None
+
+    def _ensure_remote_slurmd(self, node_name: str, *, connect_timeout_s: int = 15) -> None:
+        ssh_timeout_s = max(30.0, float(connect_timeout_s) + 20.0)
         check = self._cmd_runner(
-            [*self._ssh_base_argv(node_name), "test -x /usr/sbin/slurmd && echo INSTALLED || echo MISSING"],
-            timeout_s=30.0,
+            [
+                *self._ssh_base_argv(node_name, connect_timeout_s=connect_timeout_s),
+                "test -x /usr/sbin/slurmd && /usr/sbin/slurmd -V >/dev/null 2>&1 && echo INSTALLED || echo MISSING",
+            ],
+            timeout_s=ssh_timeout_s,
         )
         if check.returncode != 0:
             raise RuntimeError(
@@ -4110,10 +4136,10 @@ class CloudSlurmManager:
             )
         mk = self._cmd_runner(
             [
-                *self._ssh_base_argv(node_name),
+                *self._ssh_base_argv(node_name, connect_timeout_s=connect_timeout_s),
                 "d=$(mktemp -d -t rexp-slurm-debs.XXXXXX) && chmod 0700 \"$d\" && printf '%s\\n' \"$d\"",
             ],
-            timeout_s=30.0,
+            timeout_s=ssh_timeout_s,
         )
         if mk.returncode != 0:
             raise RuntimeError(f"Failed to create remote deb staging dir on {node_name}: {mk.stderr.strip()}")
@@ -4134,38 +4160,76 @@ class CloudSlurmManager:
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=15",
+            f"ConnectTimeout={max(15, int(connect_timeout_s))}",
             "--",
         ]
+        compat_tar = self._find_compat_libs_tarball()
+        compat_install_snip = (
+            "if [ -f slurm-compat-libs.tar.gz ]; then "
+            "mkdir -p _compat /usr/local/lib/rexp-slurm-compat && "
+            "tar -xzf slurm-compat-libs.tar.gz -C _compat && "
+            "for f in _compat/*.so*; do [ -f \"$f\" ] || continue; bn=$(basename \"$f\"); "
+            "if [ ! -e \"/usr/lib/x86_64-linux-gnu/$bn\" ] && [ ! -e \"/lib/x86_64-linux-gnu/$bn\" ]; then "
+            "install -m 0644 \"$f\" \"/usr/local/lib/rexp-slurm-compat/$bn\"; fi; done && "
+            "echo /usr/local/lib/rexp-slurm-compat > /etc/ld.so.conf.d/rexp-slurm-compat.conf && ldconfig; "
+            "fi"
+        )
+        dpkg_fallback_snip = (
+            "((dpkg -i *.deb || "
+            "(DEBIAN_FRONTEND=noninteractive apt-get update && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -f -y)) && "
+            "test -x /usr/sbin/slurmd && /usr/sbin/slurmd -V >/dev/null 2>&1) || "
+            "(DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libmunge2 libyaml-0-2 libmariadb3 libdbus-1-3 libhttp-parser2.9 libjson-c5 2>/dev/null || true; "
+            "(dpkg --force-depends -i slurm-smd_*.deb slurm-smd-client_*.deb slurm-smd-slurmd_*.deb 2>/dev/null || dpkg --force-depends -i *.deb) && "
+            "(ldconfig 2>/dev/null || true))"
+        )
         if self.deb_bundle_path.is_dir():
             deb_files = sorted(str(p) for p in self.deb_bundle_path.glob("*.deb"))
             if not deb_files:
                 raise RuntimeError(f"No .deb packages found in debBundlePath: {self.deb_bundle_path}")
-            scp_argv = [*scp_opts, *deb_files, f"{node_name}:{remote_deb_dir}/"]
-            install_cmd = (
-                f"(dpkg -i {q_deb_dir}/*.deb || "
+            upload_files = list(deb_files)
+            if compat_tar is not None:
+                upload_files.append(str(compat_tar))
+            scp_argv = [*scp_opts, *upload_files, f"{node_name}:{remote_deb_dir}/"]
+            dir_dpkg_snip = (
+                f"((dpkg -i {q_deb_dir}/*.deb || "
                 "(DEBIAN_FRONTEND=noninteractive apt-get update && "
-                "DEBIAN_FRONTEND=noninteractive apt-get install -f -y)); "
-                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+                "DEBIAN_FRONTEND=noninteractive apt-get install -f -y)) && "
+                "test -x /usr/sbin/slurmd && /usr/sbin/slurmd -V >/dev/null 2>&1) || "
+                "(DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libmunge2 libyaml-0-2 libmariadb3 libdbus-1-3 libhttp-parser2.9 libjson-c5 2>/dev/null || true; "
+                f"(dpkg --force-depends -i {q_deb_dir}/slurm-smd_*.deb {q_deb_dir}/slurm-smd-client_*.deb {q_deb_dir}/slurm-smd-slurmd_*.deb 2>/dev/null || dpkg --force-depends -i {q_deb_dir}/*.deb) && "
+                "(ldconfig 2>/dev/null || true))"
+            )
+            install_cmd = (
+                f"(cd {q_deb_dir} && ({compat_install_snip}) && ({dir_dpkg_snip})); "
+                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd && /usr/sbin/slurmd -V >/dev/null 2>&1'
             )
         else:
-            scp_argv = [*scp_opts, str(self.deb_bundle_path), f"{node_name}:{remote_deb_dir}/bundle"]
+            if compat_tar is not None:
+                bundle_name = shlex.quote(self.deb_bundle_path.name)
+                scp_argv = [*scp_opts, str(self.deb_bundle_path), str(compat_tar), f"{node_name}:{remote_deb_dir}/"]
+                unpack_snip = f"(tar -xf {bundle_name} 2>/dev/null || mv {bundle_name} bundle.deb)"
+            else:
+                scp_argv = [*scp_opts, str(self.deb_bundle_path), f"{node_name}:{remote_deb_dir}/bundle"]
+                unpack_snip = "(tar -xf bundle 2>/dev/null || mv bundle bundle.deb)"
             install_cmd = (
-                f"(cd {q_deb_dir} && "
-                "(tar -xf bundle 2>/dev/null || mv bundle bundle.deb) && "
-                "(dpkg -i *.deb || "
-                "(DEBIAN_FRONTEND=noninteractive apt-get update && "
-                "DEBIAN_FRONTEND=noninteractive apt-get install -f -y))); "
-                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd'
+                f"(cd {q_deb_dir} && {unpack_snip} && ({compat_install_snip}) && ({dpkg_fallback_snip})); "
+                f'rc=$?; rm -rf {q_deb_dir}; [ "$rc" -eq 0 ] && test -x /usr/sbin/slurmd && /usr/sbin/slurmd -V >/dev/null 2>&1'
             )
         scp_res = self._cmd_runner(scp_argv, timeout_s=180.0)
         if scp_res.returncode != 0:
             try:
-                self._cmd_runner([*self._ssh_base_argv(node_name), f"rm -rf {q_deb_dir}"], timeout_s=15.0)
+                self._cmd_runner(
+                    [*self._ssh_base_argv(node_name, connect_timeout_s=connect_timeout_s), f"rm -rf {q_deb_dir}"],
+                    timeout_s=15.0,
+                )
             except Exception:
                 pass
             raise RuntimeError(f"Failed to upload Slurm deb bundle to {node_name}: {scp_res.stderr.strip()}")
-        inst_res = self._cmd_runner([*self._ssh_base_argv(node_name), install_cmd], timeout_s=300.0)
+        inst_res = self._cmd_runner(
+            [*self._ssh_base_argv(node_name, connect_timeout_s=connect_timeout_s), install_cmd],
+            timeout_s=300.0,
+        )
         if inst_res.returncode != 0:
             raise RuntimeError(
                 f"Failed to install Slurm debs on {node_name}: {inst_res.stderr.strip() or inst_res.stdout.strip()}"
@@ -4196,7 +4260,11 @@ class CloudSlurmManager:
         ready_host: str,
         ready_port: int,
         attachment_key: tuple[str, str] | None = None,
+        ready_timeout_s: float | None = None,
     ) -> Any:
+        eff_ready_timeout_s = (
+            max(1.0, float(ready_timeout_s)) if ready_timeout_s is not None else self.tunnel_ready_timeout_s
+        )
         if self._custom_tunnel_starter is None:
             pid_cb = (
                 (lambda new_pid, k=attachment_key: self._update_persisted_tunnel_pid(k, new_pid))
@@ -4207,7 +4275,7 @@ class CloudSlurmManager:
                 tunnel_argv,
                 ready_host=ready_host,
                 ready_port=ready_port,
-                ready_timeout_s=self.tunnel_ready_timeout_s,
+                ready_timeout_s=eff_ready_timeout_s,
                 ready_prober=self._tunnel_ready_prober,
                 on_pid_change=pid_cb,
             )
@@ -4232,7 +4300,7 @@ class CloudSlurmManager:
             raise RuntimeError(f"Failed to start SSH tunnel: tunnel handle reported is_ready=False")
 
         if self._explicit_tunnel_ready_prober is not None:
-            deadline = time.monotonic() + self.tunnel_ready_timeout_s
+            deadline = time.monotonic() + eff_ready_timeout_s
             ready = False
             while time.monotonic() < deadline and not self._stop_event.is_set():
                 if getattr(handle, "start_error", None):
@@ -4253,7 +4321,7 @@ class CloudSlurmManager:
                     handle.stop()
                 except Exception:
                     pass
-                msg = f"SSH tunnel {ready_host}:{ready_port} did not become ready within {self.tunnel_ready_timeout_s:.1f}s"
+                msg = f"SSH tunnel {ready_host}:{ready_port} did not become ready within {eff_ready_timeout_s:.1f}s"
                 if err_detail:
                     msg = f"{msg}: {err_detail}"
                 raise RuntimeError(msg)
@@ -4611,20 +4679,28 @@ class CloudSlurmManager:
         clean_part = validate_slurm_ident(partition or self.partition, label="partition")
 
         eff_transport: SshTransportSpec | None = transport
+        eff_proxy_key = str(ssh_key if ssh_key is not None else self.ssh_key or "").strip()
         if eff_transport is None and (
             clean_provider == "colab" or not str(ssh_host or "").strip()
         ):
             prov_plugin = self._get_cloud_provider_plugin(clean_provider)
             if prov_plugin is not None and hasattr(prov_plugin, "build_ssh_proxy_spec"):
                 if not str(ssh_host or "").strip() or str(ssh_host).strip() == "colab-session":
-                    pspec = prov_plugin.build_ssh_proxy_spec(clean_inst_id)
+                    try:
+                        pspec = (
+                            prov_plugin.build_ssh_proxy_spec(clean_inst_id, ssh_key=eff_proxy_key)
+                            if eff_proxy_key
+                            else prov_plugin.build_ssh_proxy_spec(clean_inst_id)
+                        )
+                    except TypeError:
+                        pspec = prov_plugin.build_ssh_proxy_spec(clean_inst_id)
                     eff_transport = ProxyCommandTransport(
                         proxy_argv=tuple(pspec["proxyArgv"]),
                         env=dict(pspec.get("env") or {}),
                         hostname=str(pspec.get("hostname") or "colab-session"),
                         port=parse_strict_int(pspec.get("port"), "sshPort", default=22),
                         user=str(ssh_user or pspec.get("user") or "root"),
-                        ssh_key=str(ssh_key if ssh_key is not None else self.ssh_key or "").strip(),
+                        ssh_key=eff_proxy_key,
                     )
 
         clean_gpu_count = parse_strict_int(gpu_count, "gpuCount", default=0)
@@ -4828,14 +4904,16 @@ class CloudSlurmManager:
                     )
 
                     # A3. Verify SSH reachability, ensure slurmd binary, and inspect container topology
-                    self._ensure_remote_slurmd(clean_node)
+                    is_proxy_transport = isinstance(eff_transport, ProxyCommandTransport)
+                    ssh_connect_timeout = 30 if is_proxy_transport else 15
+                    self._ensure_remote_slurmd(clean_node, connect_timeout_s=ssh_connect_timeout)
                     topo_cmd = "/usr/sbin/slurmd -C"
                     if clean_gpu_count > 0 and not _is_dcu_gpu_type(clean_gpu_type) and clean_provider != "scnet":
                         topo_cmd = (
                             f"/usr/sbin/slurmd -C && printf '\\n{_GPU_DEV_MARKER}\\n' "
                             "&& (ls -1 /dev/nvidia[0-9]* 2>/dev/null || true) "
                             f"&& printf '\\n{_GPU_SMI_MARKER}\\n' "
-                            "&& (nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits 2>/dev/null || true) "
+                            "&& (PATH=\"/opt/bin:/usr/local/bin:$PATH\" nvidia-smi --query-gpu=index,uuid,pci.bus_id --format=csv,noheader,nounits 2>/dev/null || true) "
                             f"&& printf '\\n{_GPU_PROC_MARKER}\\n' "
                             "&& (for f in /proc/driver/nvidia/gpus/*/information; do "
                             "[ -r \"$f\" ] || continue; "
@@ -4843,8 +4921,8 @@ class CloudSlurmManager:
                             "done)"
                         )
                     topo_res = self._cmd_runner(
-                        [*self._ssh_base_argv(clean_node), topo_cmd],
-                        timeout_s=20.0,
+                        [*self._ssh_base_argv(clean_node, connect_timeout_s=ssh_connect_timeout), topo_cmd],
+                        timeout_s=45.0 if is_proxy_transport else 20.0,
                     )
                     if topo_res.returncode != 0:
                         raise RuntimeError(
@@ -5104,6 +5182,7 @@ class CloudSlurmManager:
                         ready_host=clean_ctrl_ip,
                         ready_port=local_port,
                         attachment_key=key,
+                        ready_timeout_s=max(self.tunnel_ready_timeout_s, 30.0) if isinstance(eff_transport, ProxyCommandTransport) else None,
                     )
                     with self._tunnels_lock:
                         self._tunnels[key] = started_tunnel
@@ -5501,6 +5580,7 @@ class CloudSlurmManager:
                             ready_host=self.controller_ip,
                             ready_port=local_port,
                             attachment_key=key,
+                            ready_timeout_s=max(self.tunnel_ready_timeout_s, 30.0) if pid_str == "colab" else None,
                         )
                         new_pid = getattr(handle, "pid", None)
                         with self._tunnels_lock:

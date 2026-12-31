@@ -1353,6 +1353,138 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
             finally:
                 mgr.stop()
 
+    def test_real_colab_cli_sessions_parser_proxy_identity_compat_libs_and_mcp_enum(self) -> None:
+        from rexp.hub.plugins.modules.ai_mcp import MCP_TOOL_SPECS, _ALLOWED_CLOUD_PROVIDERS
+        from rexp.hub.plugins.providers.colab import parse_colab_sessions_output
+        from rexp.hub.slurm_cloud import render_remote_bootstrap_script, upsert_slurm_conf_node
+
+        # 1. Real google-colab-cli `[name] endpoint | Hardware: X | Shape: Y | Variant: Z` format
+        raw_out = (
+            "[colab] Syncing sessions...\n"
+            "[colab-a100-1] m-s-abc123def | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"
+            "[colab-t4-probe] m-s-t4xyz | Hardware: T4 | Shape: Standard | Variant: GPU | Status: IDLE\n"
+            "[colab-tpu-1] m-s-tpu9 | Hardware: v2-8 | Shape: Standard | Variant: TPU\n"
+            "[?] m-s-orphan1 | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+        )
+        parsed = parse_colab_sessions_output(raw_out, account="default")
+        self.assertEqual([s["name"] for s in parsed], ["colab-a100-1", "colab-t4-probe", "colab-tpu-1", "m-s-orphan1"])
+        self.assertEqual(parsed[0]["gpu"], "A100")
+        self.assertTrue(parsed[0]["highMem"])
+        self.assertEqual(parsed[0]["runtimeId"], "m-s-abc123def")
+        self.assertEqual(parsed[0]["status"], "running")
+        self.assertEqual(parsed[1]["gpu"], "T4")
+        self.assertFalse(parsed[1]["highMem"])
+        self.assertEqual(parsed[1]["status"], "running")
+        self.assertEqual(parsed[2]["tpu"], "v2-8")
+        self.assertIsNone(parsed[2]["gpu"])
+        self.assertEqual(parsed[3]["gpu"], "L4")
+
+        empty_out = "[colab] No active sessions found on server.\n"
+        self.assertEqual(parse_colab_sessions_output(empty_out, account="default"), [])
+
+        # 2. build_ssh_proxy_spec forwards -i <ssh_key> when supplied; render_ssh_config_block disables known_hosts pinning
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = _make_fake_colab_cli(root)
+            cfg_dir = root / "colab_cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "token.json").write_text('{"access_token":"ok"}', encoding="utf-8")
+            prov = ColabProvider(binary=str(cli), config_dir=cfg_dir, proxy_url="http://127.0.0.1:10808")
+            spec_with_key = prov.build_ssh_proxy_spec("colab-a100-1", ssh_key="/etc/rexp/gpuhub_ed25519")
+            self.assertIn("-i", spec_with_key["proxyArgv"])
+            idx_i = spec_with_key["proxyArgv"].index("-i")
+            self.assertEqual(spec_with_key["proxyArgv"][idx_i + 1], "/etc/rexp/gpuhub_ed25519")
+            self.assertEqual(prov.read_timeout_s, 30.0)
+
+            transport = ProxyCommandTransport(
+                proxy_argv=tuple(spec_with_key["proxyArgv"]),
+                env=dict(spec_with_key["env"]),
+                hostname="colab-session",
+                port=22,
+                user="root",
+                ssh_key="/etc/rexp/gpuhub_ed25519",
+            )
+            wrapper = write_proxy_wrapper_script("colab-a100-1", transport, wrapper_dir=root / "proxy")
+            stanza = render_ssh_config_block(
+                node_name="colab-a100-1",
+                transport=transport,
+                proxy_wrapper_path=wrapper,
+            )
+            self.assertIn("StrictHostKeyChecking no", stanza)
+            self.assertIn("UserKnownHostsFile /dev/null", stanza)
+
+            # 3. Sibling slurm-compat-libs.tar.gz auto-uploaded & installed for Ubuntu 24.04 containers
+            bundle = root / "slurm-cloud-debs.tar.gz"
+            bundle.write_bytes(b"fake-deb-tar")
+            compat = root / "slurm-compat-libs.tar.gz"
+            compat.write_bytes(b"fake-compat-tar")
+            seen_cmds: list[list[str]] = []
+
+            def _compat_runner(argv, *, input_text=None, input_bytes=None, timeout_s=60.0):
+                seen_cmds.append(list(argv))
+                joined = " ".join(str(x) for x in argv)
+                if "echo MISSING" in joined:
+                    return CommandResult(returncode=0, stdout="MISSING\n")
+                if "mktemp -d" in joined:
+                    return CommandResult(returncode=0, stdout="/tmp/rexp-slurm-debs.abc123\n")
+                return CommandResult(returncode=0, stdout="ok\n")
+
+            mgr = CloudSlurmManager(
+                db_path=root / "compat.db",
+                controller_host="ctrl",
+                controller_ip="10.0.0.2",
+                ssh_config_path=root / "config.hub",
+                slurm_conf_path=root / "slurm.conf",
+                gres_conf_path=root / "gres.conf",
+                slurm_key_path=None,
+                deb_bundle_path=bundle,
+                use_sudo=False,
+                cmd_runner=_compat_runner,
+            )
+            try:
+                mgr._ensure_remote_slurmd("colab-t4-1", connect_timeout_s=30)
+            finally:
+                mgr.stop()
+            scp_calls = [c for c in seen_cmds if c and c[0] == "scp"]
+            self.assertEqual(len(scp_calls), 1)
+            self.assertIn(str(compat), scp_calls[0])
+            install_calls = [c for c in seen_cmds if any("dpkg --force-depends" in str(x) for x in c)]
+            self.assertEqual(len(install_calls), 1)
+            self.assertIn("rexp-slurm-compat", " ".join(install_calls[0]))
+
+        # 4. AccountingStorageTRES auto-append & bootstrap /opt/bin/nvidia-smi + /tmp 1777
+        slurm_in = (
+            "AccountingStorageTRES=gres/gpu,gres/gpu:a100\n"
+            "PartitionName=zone-cloud Nodes=n1 Default=NO State=UP\n"
+        )
+        slurm_out = upsert_slurm_conf_node(
+            slurm_in,
+            node_name="colab-l4-1",
+            controller_ip="10.0.0.2",
+            local_port=16895,
+            topology={"cpus": 8, "sockets": 1, "cores_per_socket": 4, "threads_per_core": 2, "real_memory": 32000},
+            partition="zone-cloud",
+            gpu_type="l4",
+            gpu_count=1,
+        )
+        self.assertIn("AccountingStorageTRES=gres/gpu,gres/gpu:a100,gres/gpu:l4", slurm_out)
+        boot = render_remote_bootstrap_script(
+            node_name="colab-l4-1",
+            container_cgroup_conf="CgroupPlugin=disabled\n",
+            container_slurm_conf="NodeName=colab-l4-1\n",
+            container_gres_conf="",
+        )
+        self.assertIn("chmod 1777 /tmp", boot)
+        self.assertIn("/opt/bin/nvidia-smi", boot)
+        self.assertIn("/usr/lib64-nvidia", boot)
+
+        # 5. MCP cloud tools include colab
+        self.assertIn("colab", _ALLOWED_CLOUD_PROVIDERS)
+        by_name = {s["name"]: s for s in MCP_TOOL_SPECS}
+        for tname in ("cloud_wallet", "cloud_slurm_attach", "cloud_slurm_detach"):
+            enum_vals = by_name[tname]["inputSchema"]["properties"]["provider"]["enum"]
+            self.assertIn("colab", enum_vals, f"{tname} missing colab in provider enum")
+
 
 if __name__ == "__main__":
     unittest.main()

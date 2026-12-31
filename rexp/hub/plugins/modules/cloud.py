@@ -1353,14 +1353,22 @@ class CloudModulePlugin:
                     if prov is not None and hasattr(prov, "build_ssh_proxy_spec") and (
                         not ssh_host or ssh_host == "colab-session"
                     ):
-                        pspec = prov.build_ssh_proxy_spec(inst_id)
+                        eff_proxy_key = str(ssh_key or getattr(backend, "ssh_key", "") or "").strip()
+                        try:
+                            pspec = (
+                                prov.build_ssh_proxy_spec(inst_id, ssh_key=eff_proxy_key)
+                                if eff_proxy_key
+                                else prov.build_ssh_proxy_spec(inst_id)
+                            )
+                        except TypeError:
+                            pspec = prov.build_ssh_proxy_spec(inst_id)
                         proxy_transport = ProxyCommandTransport(
                             proxy_argv=tuple(pspec["proxyArgv"]),
                             env=dict(pspec.get("env") or {}),
                             hostname=str(pspec.get("hostname") or "colab-session"),
                             port=parse_strict_int(pspec.get("port"), "port", default=22),
                             user=str(ssh_user or pspec.get("user") or "root"),
-                            ssh_key=str(ssh_key or ""),
+                            ssh_key=eff_proxy_key,
                         )
                         if not ssh_host:
                             ssh_host = proxy_transport.hostname

@@ -375,7 +375,8 @@ def parse_colab_sessions_output(stdout: str, *, account: str) -> list[dict[str, 
             )
         return sessions
 
-    # Plain-text / table fallback
+    # Plain-text / table fallback (supports both real `colab-cli` `[name] endpoint | Hardware: X | Shape: Y | Variant: Z`
+    # format and legacy tabular outputs)
     sessions = []
     for raw_line in str(stdout or "").splitlines():
         line = raw_line.strip()
@@ -385,6 +386,7 @@ def parse_colab_sessions_output(stdout: str, *, account: str) -> list[dict[str, 
         if (
             low.startswith("no active")
             or low.startswith("no sessions")
+            or re.match(r"^\[colab\](?:\s|$)", low)
             or set(line) <= set("-=+|: ")
             or (low.startswith("name") and ("status" in low or "gpu" in low or "runtime" in low))
         ):
@@ -397,22 +399,82 @@ def parse_colab_sessions_output(stdout: str, *, account: str) -> list[dict[str, 
                 cols = line.split()
         if not cols:
             continue
-        name = cols[0].strip()
+
+        runtime_id: str | None = None
+        m_bracket = re.match(r"^\[([^\]]+)\]\s*(.*)$", cols[0])
+        if m_bracket:
+            raw_name = m_bracket.group(1).strip()
+            ep_rest = m_bracket.group(2).strip()
+            ep_tok = ep_rest.split()[0] if ep_rest else ""
+            if ep_tok:
+                runtime_id = ep_tok
+            if raw_name == "?":
+                name = ep_tok if _SAFE_IDENT_RE.fullmatch(ep_tok) else ""
+            else:
+                name = raw_name
+        else:
+            name = cols[0].strip()
+
         if not _SAFE_IDENT_RE.fullmatch(name):
             continue
         gpu_val: str | None = None
         tpu_val: str | None = None
+        hardware_raw: str | None = None
+        variant_raw: str | None = None
         status_val = "running"
-        high_mem = "high-mem" in low or "high_mem" in low or "highmem" in low
+        high_mem = (
+            "high-mem" in low
+            or "high_mem" in low
+            or "highmem" in low
+            or "high-ram" in low
+            or "high_ram" in low
+            or "highram" in low
+        )
         for token in cols[1:]:
-            t_up = token.strip().upper()
-            t_low = token.strip().lower()
+            tok = token.strip()
+            if not tok:
+                continue
+            m_kv = re.match(r"^([A-Za-z][A-Za-z0-9 _-]{0,24})\s*:\s*(.+)$", tok)
+            if m_kv:
+                k_low = m_kv.group(1).strip().lower()
+                v_str = m_kv.group(2).strip()
+                v_up = v_str.upper()
+                v_low = v_str.lower()
+                if k_low in ("hardware", "accelerator", "gpu"):
+                    if v_up not in ("", "NONE", "CPU", "-", "N/A"):
+                        hardware_raw = v_str
+                elif k_low == "tpu":
+                    if v_up not in ("", "NONE", "-", "N/A"):
+                        tpu_val = v_str
+                elif k_low == "variant":
+                    variant_raw = v_up
+                elif k_low == "shape":
+                    if v_low in ("high-mem", "high_mem", "highmem", "high-ram", "high_ram", "highram", "hm"):
+                        high_mem = True
+                elif k_low == "status":
+                    if v_low.startswith("busy") or v_low in ("idle", "running", "connected", "active"):
+                        status_val = "running"
+                    elif v_low in ("stopped", "starting", "stopping"):
+                        status_val = v_low
+                elif k_low in ("endpoint", "runtime", "runtime_id", "runtimeid") and not runtime_id:
+                    runtime_id = v_str
+                continue
+            t_up = tok.upper()
+            t_low = tok.lower()
             if t_low in ("running", "connected", "active", "idle", "stopped", "starting", "stopping"):
                 status_val = t_low
-            elif re.fullmatch(r"(?:T4|L4|V100|A100|H100|P100|K80)", t_up):
+            elif re.fullmatch(r"(?:T4|L4|V100|A100|H100|P100|K80|G4)", t_up):
                 gpu_val = t_up
-            elif re.fullmatch(r"V\d+E?\d*", t_up) or "TPU" in t_up:
-                tpu_val = token.strip()
+            elif re.fullmatch(r"V\d+(?:E\d*|-\d+)", t_up) or "TPU" in t_up:
+                tpu_val = tok
+
+        if hardware_raw and not gpu_val and not tpu_val:
+            hw_up = hardware_raw.upper()
+            if variant_raw == "TPU" or "TPU" in hw_up or re.fullmatch(r"V\d+(?:E\d*|-\d+)", hw_up):
+                tpu_val = hardware_raw
+            else:
+                gpu_val = hardware_raw
+
         sessions.append(
             {
                 "name": name,
@@ -421,7 +483,7 @@ def parse_colab_sessions_output(stdout: str, *, account: str) -> list[dict[str, 
                 "gpu": gpu_val,
                 "tpu": tpu_val,
                 "highMem": high_mem,
-                "runtimeId": None,
+                "runtimeId": runtime_id,
                 "createdAt": None,
             }
         )
@@ -623,9 +685,11 @@ class ColabProvider:
         self._explicit_max_burn = validate_optional_positive_rate(max_burn_rate, "maxBurnRate")
         self._explicit_max_concurrency = max(1, int(max_concurrency_per_account))
         self.timeout_s = max(1.0, float(timeout_s))
-        self.read_timeout_s = max(
-            1.0,
-            float(read_timeout_s) if read_timeout_s is not None else min(self.timeout_s, 20.0),
+        self._explicit_read_timeout_s = max(1.0, float(read_timeout_s)) if read_timeout_s is not None else None
+        self.read_timeout_s = (
+            self._explicit_read_timeout_s
+            if self._explicit_read_timeout_s is not None
+            else max(1.0, min(self.timeout_s, 30.0 if self._explicit_proxy else 20.0))
         )
         self._sessions_cache_ttl_s = max(0.0, float(sessions_cache_ttl_s))
         self._wallet_cache_ttl_s = max(0.0, float(wallet_cache_ttl_s))
@@ -978,11 +1042,31 @@ class ColabProvider:
         acct_info = self.resolve_account(account)
         return acct_info["name"], validate_colab_ident(raw, "session")
 
+    def _effective_read_timeout_s(self, settings: Mapping[str, Any] | None = None) -> float:
+        if self._explicit_read_timeout_s is not None:
+            return self._explicit_read_timeout_s
+        with self._lock:
+            cfg = dict(self._cfg)
+        raw_rt = cfg.get("readTimeoutSeconds")
+        if raw_rt is not None and not isinstance(raw_rt, bool):
+            try:
+                rt = float(raw_rt)
+                if math.isfinite(rt) and rt >= 1.0:
+                    return min(rt, max(self.timeout_s, rt))
+            except (TypeError, ValueError):
+                pass
+        eff = settings if settings is not None else self._effective_settings()
+        has_proxy = bool(eff.get("proxyUrl")) or any(
+            bool(a.get("proxyUrl")) for a in (eff.get("accounts") or {}).values() if isinstance(a, Mapping)
+        )
+        return max(1.0, min(self.timeout_s, 30.0 if has_proxy else 20.0))
+
     def build_ssh_proxy_spec(
         self,
         session_name: str,
         *,
         account: str | None = None,
+        ssh_key: str | None = None,
     ) -> dict[str, Any]:
         """Return structured ProxyCommand transport spec (real env for 0600/0700 wrapper, never CLI argv)."""
         acct_name, clean_session = self.parse_instance_id(session_name, account=account)
@@ -1007,7 +1091,14 @@ class ColabProvider:
                 if val:
                     wrapper_env[env_key] = val
 
-        proxy_argv = tuple(self._cli_argv(binary, ["ssh", "--proxy-mode", "-s", clean_session]))
+        ssh_args = ["ssh", "--proxy-mode"]
+        clean_key = str(ssh_key or "").strip()
+        if clean_key:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_key):
+                raise ValueError("Invalid control characters in ssh_key")
+            ssh_args.extend(["-i", clean_key])
+        ssh_args.extend(["-s", clean_session])
+        proxy_argv = tuple(self._cli_argv(binary, ssh_args))
         return {
             "hostname": "colab-session",
             "port": 22,
@@ -1168,7 +1259,7 @@ class ColabProvider:
                 res = self.run_cli(
                     ["sessions", "--json"],
                     account=acct_name,
-                    timeout_s=self.read_timeout_s,
+                    timeout_s=self._effective_read_timeout_s(settings),
                     allow_json_fallback=True,
                 )
                 if not res["ok"]:
@@ -1269,7 +1360,7 @@ class ColabProvider:
         res = self.run_cli(
             ["usage", "--json"],
             account=acct["name"],
-            timeout_s=self.read_timeout_s,
+            timeout_s=self._effective_read_timeout_s(),
             allow_json_fallback=True,
         )
         if not res["ok"]:
@@ -1492,7 +1583,7 @@ class ColabProvider:
         res = self.run_cli(
             ["sessions", "--json"],
             account=acct["name"],
-            timeout_s=self.read_timeout_s,
+            timeout_s=self._effective_read_timeout_s(),
             allow_json_fallback=True,
         )
         if not res["ok"]:

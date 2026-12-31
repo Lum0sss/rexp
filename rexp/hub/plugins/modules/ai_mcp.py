@@ -51,7 +51,7 @@ JSONRPC_INTERNAL_ERROR = -32603
 _MAX_SESSIONS = 1024
 _SESSION_TTL_S = 3600.0
 _MAX_BATCH_SIZE = 64
-_ALLOWED_CLOUD_PROVIDERS = ("autodl", "scnet", "mornai")
+_ALLOWED_CLOUD_PROVIDERS = ("autodl", "scnet", "mornai", "colab")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -328,9 +328,9 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "access": "read",
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-        "summary": "只读列出已配置的云算力实例（AutoDL / SCNet / MornAI）。",
+        "summary": "只读列出已配置的云算力实例（AutoDL / SCNet / MornAI / Colab）。",
         "description": (
-            "List read-only cloud compute instances across configured AutoDL, SCNet, and MornAI providers. "
+            "List read-only cloud compute instances across configured AutoDL, SCNet, MornAI, and Colab providers. "
             "Destructive cloud power/release actions are intentionally NOT exposed to MCP."
         ),
         "inputSchema": {
@@ -346,13 +346,13 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "requiredRole": "viewer",
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
         "summary": "只读查询指定云算力提供商账户余额。",
-        "description": "Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai).",
+        "description": "Query read-only balance and billing currency for a configured cloud provider (autodl | scnet | mornai | colab).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "provider": {
                     "type": "string",
-                    "enum": ["autodl", "scnet", "mornai"],
+                    "enum": ["autodl", "scnet", "mornai", "colab"],
                     "description": "Cloud provider identifier.",
                 },
             },
@@ -1200,7 +1200,7 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
         "summary": "管理员：将运行中的云算力实例一键接入 Slurm（默认 zone-cloud）并注册仪表盘遥测。",
         "description": (
-            "Admin-only: attach a running cloud compute instance (AutoDL / SCNet / MornAI) to Slurm "
+            "Admin-only: attach a running cloud compute instance (AutoDL / SCNet / MornAI / Colab) to Slurm "
             "(default partition zone-cloud) via a bidirectional SSH tunnel, sync container Slurm 26.11 "
             "configs and execution accounts, and register live dashboard telemetry."
         ),
@@ -1209,7 +1209,7 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "provider": {
                     "type": "string",
-                    "enum": ["autodl", "scnet", "mornai"],
+                    "enum": ["autodl", "scnet", "mornai", "colab"],
                     "description": "Cloud provider identifier.",
                 },
                 "instance_id": {
@@ -1293,7 +1293,7 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "provider": {
                     "type": "string",
-                    "enum": ["autodl", "scnet", "mornai"],
+                    "enum": ["autodl", "scnet", "mornai", "colab"],
                     "description": "Cloud provider identifier.",
                 },
                 "instance_id": {
