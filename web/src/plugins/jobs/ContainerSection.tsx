@@ -29,7 +29,7 @@ import { ConfirmDialog } from "../../components/ui/Dialog";
 import { Pill, type PillTone } from "../../components/ui/Pill";
 import { toast } from "../../components/ui/Toast";
 import { api, errorText } from "../../lib/api";
-import { formatBytesGiB } from "../../lib/format";
+import { formatBytes } from "../../lib/format";
 import { collapse } from "../../lib/motion";
 import { cn } from "../../lib/utils";
 import type { ContainerImageItem, ImportContainerResponse, JobsContainersResponse, SlurmJob } from "../../types";
@@ -91,6 +91,8 @@ interface ContainerSectionProps {
    * badge, the compat line / submit blocker and the candidates' Enroot tags are re-read at once.
    */
   onRefreshed?: () => void;
+  /** Called when the local `.sqsh` catalog loads or updates so the launch panel knows per-node availability. */
+  onCatalogChange?: (localImages: ReadonlyArray<ContainerImageItem>) => void;
 }
 
 /**
@@ -112,6 +114,7 @@ export function ContainerSection({
   note,
   onImported,
   onRefreshed,
+  onCatalogChange,
 }: ContainerSectionProps) {
   const [open, setOpen] = useState(() => draft.image.trim() !== "");
   const [advancedOpen, setAdvancedOpen] = useState(() => hasAdvanced(draft));
@@ -160,6 +163,10 @@ export function ContainerSection({
     if (!open || loadedRef.current) return;
     void load(false);
   }, [open, load]);
+
+  useEffect(() => {
+    onCatalogChange?.(catalog?.localImages ?? []);
+  }, [catalog, onCatalogChange]);
 
   const reprobe = async () => {
     if (await load(true)) onRefreshed?.();
@@ -363,40 +370,56 @@ export function ContainerSection({
                   </p>
                 ) : (
                   <div className="flex min-w-0 flex-wrap gap-1.5">
-                    {shownLocals.map((img) => (
-                      <span key={img.path} className="inline-flex max-w-full items-center gap-0.5">
-                        <PickChip
-                          active={image === img.path}
-                          onClick={() => set({ image: img.path })}
-                          icon={HardDrive}
-                          testId="container-local-image"
-                          dataPath={img.path}
-                          title={[img.path, img.sizeBytes > 0 ? `${formatBytesGiB(img.sizeBytes)} GiB` : "", img.nodes?.length ? `节点 ${img.nodes.join(", ")}` : ""]
-                            .filter(Boolean)
-                            .join("\n")}
-                        >
-                          <span className="min-w-0 truncate font-mono">{img.name}</span>
-                          {img.sizeBytes > 0 && (
-                            <span data-testid="container-local-size" className={cn("shrink-0 tabular-nums", image === img.path ? "text-accent/75" : "text-ink-4")}>
-                              {formatBytesGiB(img.sizeBytes)} GiB
-                            </span>
-                          )}
-                        </PickChip>
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(img)}
-                            aria-label={`删除镜像 ${img.name}`}
-                            title={`删除缓存镜像 ${img.path}（仅管理员）`}
-                            data-testid="container-local-delete"
-                            data-path={img.path}
-                            className="grid size-7 shrink-0 place-items-center rounded-md text-ink-4 transition-colors hover:bg-crit/10 hover:text-crit"
+                    {shownLocals.map((img) => {
+                      const imgNodes = img.nodes ?? [];
+                      const totalSupported = catalog?.supportedNodes?.length || support.supported.length;
+                      const showNodeScope = imgNodes.length > 0 && totalSupported > 0 && imgNodes.length < totalSupported;
+                      return (
+                        <span key={img.path} className="inline-flex max-w-full items-center gap-0.5">
+                          <PickChip
+                            active={image === img.path}
+                            onClick={() => set({ image: img.path })}
+                            icon={HardDrive}
+                            testId="container-local-image"
+                            dataPath={img.path}
+                            title={[img.path, img.sizeBytes > 0 ? formatBytes(img.sizeBytes) : "", imgNodes.length ? `节点 ${imgNodes.join(", ")}` : ""]
+                              .filter(Boolean)
+                              .join("\n")}
                           >
-                            <Trash2 className="size-3.5" />
-                          </button>
-                        )}
-                      </span>
-                    ))}
+                            <span className="min-w-0 truncate font-mono">{img.name}</span>
+                            {img.sizeBytes > 0 && (
+                              <span data-testid="container-local-size" className={cn("shrink-0 tabular-nums", image === img.path ? "text-accent/75" : "text-ink-4")}>
+                                {formatBytes(img.sizeBytes)}
+                              </span>
+                            )}
+                            {showNodeScope && (
+                              <span
+                                data-testid="container-local-nodes"
+                                className={cn(
+                                  "shrink-0 rounded px-1 py-px font-mono text-[10px] leading-tight",
+                                  image === img.path ? "bg-accent/15 text-accent" : "bg-surface-3 text-ink-3"
+                                )}
+                              >
+                                {imgNodes.join(", ")}
+                              </span>
+                            )}
+                          </PickChip>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(img)}
+                              aria-label={`删除镜像 ${img.name}`}
+                              title={`删除缓存镜像 ${img.path}（仅管理员）`}
+                              data-testid="container-local-delete"
+                              data-path={img.path}
+                              className="grid size-7 shrink-0 place-items-center rounded-md text-ink-4 transition-colors hover:bg-crit/10 hover:text-crit"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
                     {locals.length > LOCAL_PREVIEW && (
                       <button
                         type="button"

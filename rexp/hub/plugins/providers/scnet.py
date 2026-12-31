@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+import copy
 import hashlib
 import hmac
 import json
@@ -45,6 +46,15 @@ _STATUS_ALIASES = {
 def _int_or_default(value: Any, default: int = 0) -> int:
     num = num_or_null(value)
     return int(num) if num is not None else default
+
+
+def _first_present(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in mapping:
+            val = mapping[key]
+            if val is not None and val != "":
+                return val
+    return None
 
 
 def _normalize_status(raw: Any) -> str:
@@ -279,6 +289,8 @@ class SCNetProvider:
         timeout_s: float = 10.0,
         get_retries: int = 1,
         retry_backoff_s: float = 0.35,
+        hpc_clusters_cache_ttl_s: float = 60.0,
+        hpc_queues_cache_ttl_s: float = 30.0,
         http_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._explicit_user = user
@@ -289,6 +301,8 @@ class SCNetProvider:
         self.timeout_s = timeout_s
         self.get_retries = max(0, int(get_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._hpc_clusters_cache_ttl_s = max(0.0, float(hpc_clusters_cache_ttl_s))
+        self._hpc_queues_cache_ttl_s = max(0.0, float(hpc_queues_cache_ttl_s))
         self._custom_http = http_client is not None
         self._http = http_client or _default_http_json
         self._lock = threading.RLock()
@@ -296,6 +310,8 @@ class SCNetProvider:
         self._cfg: dict[str, Any] = {}
         self._tokens_cache: list[dict[str, Any]] = []
         self._centers_cache: dict[str, dict[str, Any]] = {}
+        self._hpc_clusters_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._hpc_queues_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._region_pool: ThreadPoolExecutor | None = None
 
     def _get_region_pool(self) -> ThreadPoolExecutor:
@@ -745,7 +761,7 @@ class SCNetProvider:
     # HPC / Slurm OpenAPI v2 & efile extensions
     # ------------------------------------------------------------------
 
-    def list_hpc_clusters(self, cluster_id: str) -> dict[str, Any]:
+    def list_hpc_clusters(self, cluster_id: str, *, force_refresh: bool = False) -> dict[str, Any]:
         cid = str(cluster_id).strip()
         if not cid:
             raise ValueError("cluster_id is required")
@@ -757,6 +773,12 @@ class SCNetProvider:
                 "clusters": [],
                 "message": "SCNet credentials not configured",
             }
+        if not force_refresh and self._hpc_clusters_cache_ttl_s > 0.0:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._hpc_clusters_cache.get(cid)
+                if cached is not None and (now_m - cached[0]) < self._hpc_clusters_cache_ttl_s:
+                    return copy.deepcopy(cached[1])
         base = self._hpc_base(cid)
         data = self._call(f"{base}/cluster", token=self._region_token(cid))
         raw_items: list[Mapping[str, Any]] = []
@@ -778,12 +800,16 @@ class SCNetProvider:
             }
             for item in raw_items
         ]
-        return {
+        result = {
             "configured": True,
             "provider": self.id,
             "clusterId": cid,
             "clusters": clusters,
         }
+        if self._hpc_clusters_cache_ttl_s > 0.0:
+            with self._lock:
+                self._hpc_clusters_cache[cid] = (time.monotonic(), copy.deepcopy(result))
+        return result
 
     def list_hpc_queues(
         self,
@@ -791,6 +817,7 @@ class SCNetProvider:
         job_manager_id: str,
         *,
         username: str | None = None,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         cid = str(cluster_id).strip()
         jm_id = _validate_hpc_ident(job_manager_id, "job_manager_id")
@@ -804,6 +831,13 @@ class SCNetProvider:
                 "message": "SCNet credentials not configured",
             }
         user = str(username or "").strip() or self._cluster_username(cid)
+        cache_key = (cid, jm_id, user)
+        if not force_refresh and self._hpc_queues_cache_ttl_s > 0.0:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._hpc_queues_cache.get(cache_key)
+                if cached is not None and (now_m - cached[0]) < self._hpc_queues_cache_ttl_s:
+                    return copy.deepcopy(cached[1])
         base = self._hpc_base(cid)
         qs = urlencode({"strJobManagerID": jm_id})
         url = f"{base}/queuenames/users/{quote(user, safe='')}?{qs}"
@@ -835,18 +869,41 @@ class SCNetProvider:
                 ).strip()
                 if not qname:
                     continue
+                def _non_neg(raw_val: Any) -> Any:
+                    if raw_val is None or isinstance(raw_val, bool):
+                        return None
+                    try:
+                        iv = int(raw_val)
+                    except (TypeError, ValueError):
+                        try:
+                            fv = float(raw_val)
+                        except (TypeError, ValueError):
+                            return raw_val
+                        return None if fv < 0 else raw_val
+                    return None if iv < 0 else raw_val
+
                 queues.append(
                     {
                         "name": qname,
-                        "freeNodes": item.get("queFreeNodes", item.get("freeNodes")),
-                        "totalNodes": item.get("queNodes", item.get("totalNodes")),
-                        "maxCpus": item.get("queMaxNcpus", item.get("maxCpus")),
-                        "maxDcu": item.get("queMaxDcu", item.get("queMaxGpu", item.get("maxDcu"))),
-                        "maxWallTime": item.get("queMaxWallTime", item.get("maxWallTime")),
+                        "freeNodes": _non_neg(_first_present(item, ("queFreeNodes", "freeNodes"))),
+                        "totalNodes": _non_neg(_first_present(item, ("queNodes", "totalNodes"))),
+                        "maxCpus": _non_neg(_first_present(item, ("queMaxNcpus", "maxCpus"))),
+                        "maxDcu": _non_neg(
+                            _first_present(
+                                item,
+                                ("queMaxDcuPN", "queMaxNdcus", "queMaxDcu", "queMaxGpu", "maxDcu"),
+                            )
+                        ),
+                        "maxWallTime": _non_neg(
+                            _first_present(
+                                item,
+                                ("queMaxWalltime", "queMaxWallTime", "maxWallTime"),
+                            )
+                        ),
                         "raw": dict(item),
                     }
                 )
-        return {
+        result = {
             "configured": True,
             "provider": self.id,
             "clusterId": cid,
@@ -854,6 +911,10 @@ class SCNetProvider:
             "username": user,
             "queues": queues,
         }
+        if self._hpc_queues_cache_ttl_s > 0.0:
+            with self._lock:
+                self._hpc_queues_cache[cache_key] = (time.monotonic(), copy.deepcopy(result))
+        return result
 
     def list_hpc_jobs(
         self,
@@ -1248,12 +1309,16 @@ class SCNetProvider:
             self._cfg = ctx.get_plugin_config() or {}
             self._tokens_cache = []
             self._centers_cache = {}
+            self._hpc_clusters_cache.clear()
+            self._hpc_queues_cache.clear()
 
     def refresh(self, ctx: Any) -> None:
         with self._lock:
             self._cfg = ctx.get_plugin_config() or {}
             self._tokens_cache = []
             self._centers_cache = {}
+            self._hpc_clusters_cache.clear()
+            self._hpc_queues_cache.clear()
 
     def stop(self) -> None:
         with self._lock:

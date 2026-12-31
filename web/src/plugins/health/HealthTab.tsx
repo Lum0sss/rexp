@@ -92,6 +92,16 @@ function throttleText(bits: number | null): string {
   return names.length ? names.join(" / ") : "无降频";
 }
 
+/** Concise human label for the primary throttle pill (full hex mask stays in tooltip / subtext). */
+export function throttleLabel(bits: number | null, hex?: string | null): string {
+  if (bits === null) return hex?.trim() || "-";
+  if ((bits & THROTTLE_WARN_MASK) !== 0) return "降频告警";
+  if (bits === 0) return "无降频";
+  if (bits === 0x01) return "空载正常";
+  const nonIdle = THROTTLE_BITS.filter(([b]) => b !== 0x01 && (bits & b) !== 0).map(([, n]) => n);
+  return nonIdle.length ? nonIdle.join(" / ") : "运行正常";
+}
+
 /** PCIe link drawn as filled / total segments: degradation is visible without reading numbers. */
 function LinkGauge({
   label,
@@ -207,11 +217,16 @@ function GpuHealthRow({ g }: { g: HealthGpuInfo }) {
             <Pill
               tone={throttled ? "warn" : "neutral"}
               icon={throttled ? TriangleAlert : CircleCheck}
-              mono
-              title={`${throttled ? "存在硬件 / 温控降频标记" : "无需关注"}：${throttleText(bits)}`}
+              mono={bits === null}
+              title={`${throttled ? "存在硬件 / 温控降频标记" : "无需关注"}：${throttleText(bits)}${g.throttleHex ? ` (${g.throttleHex})` : ""}`}
             >
-              {g.throttleHex || "-"}
+              {throttleLabel(bits, g.throttleHex)}
             </Pill>
+            {throttled && g.throttleHex && (
+              <span className="max-w-full truncate font-mono text-[10px] text-ink-4" title={g.throttleHex}>
+                {g.throttleHex}
+              </span>
+            )}
           </div>
         </>
       )}

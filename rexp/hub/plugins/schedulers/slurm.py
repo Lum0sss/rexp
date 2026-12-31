@@ -41,6 +41,7 @@ from rexp.hub.kernel.contracts import (
     parse_strict_bool,
     read_local_log_tail,
     validate_gpu_index,
+    validate_job_comment,
     validate_job_id,
     validate_log_path,
     validate_node_list,
@@ -2060,12 +2061,22 @@ def build_pyxis_srun_command(
             )
         )
 
+    _root_id_expr = (
+        "$(stat -c '%d:%i' / 2>/dev/null || true)|"
+        "$(awk '$5==\"/\"{print $1\":\"$3; exit}' /proc/self/mountinfo 2>/dev/null || true)"
+    )
+
     preamble: list[str] = []
     if container.container_image.startswith("/"):
         q_img = shlex.quote(container.container_image)
         preamble.append(
-            f'[ -r {q_img} ] || {{ echo "Container image not found on $(hostname): "{q_img} >&2; exit 127; }}'
+            f'[ -r {q_img} ] || {{ echo "Container image not found on ${{SLURMD_NODENAME:-$(hostname)}}: "{q_img} >&2; exit 127; }}'
         )
+    # Fail-closed guard against silent bare-metal fallback when spank_pyxis.so is marked `optional`
+    # in /etc/slurm/plugstack.conf (e.g. enroot import timeout or runtime Pyxis error).
+    preamble.append(
+        f'_rexp_host_root_id="{_root_id_expr}"; export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"'
+    )
 
     parts: list[str] = [
         "env",
@@ -2140,6 +2151,11 @@ def build_pyxis_srun_command(
         parts.append("--no-container-mount-home")
 
     shell_dispatch = (
+        f'_rexp_cur_root_id="{_root_id_expr}"; '
+        'if [ -n "${_REXP_HOST_ROOT_ID:-}" ] && [ "$_REXP_HOST_ROOT_ID" != "|" ] '
+        '&& [ "$_rexp_cur_root_id" = "$_REXP_HOST_ROOT_ID" ]; then '
+        'echo "FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)" >&2; exit 125; '
+        "fi; unset _REXP_HOST_ROOT_ID; "
         'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi'
     )
     parts.extend(
@@ -2325,6 +2341,7 @@ def build_update_job_argv(
     exclude_nodes: Sequence[str] | None = None,
     partition: str | None = None,
     time_limit: str | None = None,
+    comment: str | None = None,
 ) -> list[str]:
     """Build strict, injection-safe `scontrol update JobId=<id> ...` argv (`shell=False`)."""
     clean_id = validate_job_id(job_id)
@@ -2349,8 +2366,13 @@ def build_update_job_argv(
         if clean_tl is None:
             raise ValueError("time_limit must be a valid Slurm duration string")
         updates.append(f"TimeLimit={clean_tl}")
+    if comment is not None:
+        clean_comment = validate_job_comment(comment)
+        updates.append(f"Comment={clean_comment}")
     if not updates:
-        raise ValueError("At least one updatable field (nodelist, exclude_nodes, partition, time_limit) is required")
+        raise ValueError(
+            "At least one updatable field (nodelist, exclude_nodes, partition, time_limit, comment) is required"
+        )
     return ["scontrol", "update", f"JobId={clean_id}", *updates]
 
 
@@ -2367,7 +2389,7 @@ def build_interactive_session_info(
     if clean_user.lower() == "local-admin":
         clean_user = ""
     eff_user = clean_user or resolve_local_os_user()
-    target_dir = workdir or "/scratch"
+    target_dir = (str(workdir).strip() if workdir is not None else "") or "/tmp"
     srun_cmd = f"srun --jobid={job_id} --overlap --pty bash -l"
 
     if not node:
@@ -2886,10 +2908,11 @@ class SlurmSchedulerPlugin:
                     resolved_stderr = polled["stderr"]
                     details["stderr"] = resolved_stderr
             details["assignedNode"] = assigned_node
+            resolved_workdir = spec.workdir or (polled or {}).get("workdir") or self.log_dir
             session_info = build_interactive_session_info(
                 job_id,
                 node=assigned_node,
-                workdir=spec.workdir,
+                workdir=resolved_workdir,
                 user=spec.user,
                 time_limit=spec.time_limit,
             )
@@ -2986,6 +3009,7 @@ class SlurmSchedulerPlugin:
         exclude_nodes: Sequence[str] | None = None,
         partition: str | None = None,
         time_limit: str | None = None,
+        comment: str | None = None,
         user: str | None = None,
         detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -2997,6 +3021,7 @@ class SlurmSchedulerPlugin:
             exclude_nodes=exclude_nodes,
             partition=partition,
             time_limit=time_limit,
+            comment=comment,
         )
         if not self.is_available():
             raise RuntimeError("Slurm CLI (scontrol) is not available on this host")
@@ -3021,6 +3046,8 @@ class SlurmSchedulerPlugin:
             updated["partition"] = validate_slurm_ident(partition, label="partition")
         if time_limit is not None:
             updated["timeLimit"] = validate_time_limit(time_limit)
+        if comment is not None:
+            updated["comment"] = validate_job_comment(comment)
         return ok_envelope(
             job_id=clean_id,
             message=f"Updated Slurm job {clean_id}",
@@ -3773,7 +3800,7 @@ class MockSlurmSchedulerPlugin:
                 "endTime": None,
                 "command": spec.command or "sleep 14400",
                 "submitLine": " ".join(argv),
-                "workdir": spec.workdir or "/scratch",
+                "workdir": spec.workdir or "/tmp",
                 "stdout": stdout_path,
                 "stderr": spec.error_path.replace("%j", job_id) if spec.error_path else None,
                 "comment": format_rexp_comment(
@@ -3799,7 +3826,7 @@ class MockSlurmSchedulerPlugin:
                 session_info = build_interactive_session_info(
                     job_id,
                     node=matched_node,
-                    workdir=spec.workdir,
+                    workdir=record["workdir"],
                     user=spec.user,
                     time_limit=spec.time_limit,
                 )
@@ -3826,6 +3853,7 @@ class MockSlurmSchedulerPlugin:
         exclude_nodes: Sequence[str] | None = None,
         partition: str | None = None,
         time_limit: str | None = None,
+        comment: str | None = None,
         user: str | None = None,
         detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -3837,6 +3865,7 @@ class MockSlurmSchedulerPlugin:
             exclude_nodes=exclude_nodes,
             partition=partition,
             time_limit=time_limit,
+            comment=comment,
         )
         updated: dict[str, Any] = {}
         with self._lock:
@@ -3861,6 +3890,10 @@ class MockSlurmSchedulerPlugin:
                     raise ValueError("time_limit must be a valid Slurm duration string")
                 job["timeLimitMin"] = _time_limit_to_sleep_seconds(clean_tl) // 60
                 updated["timeLimit"] = clean_tl
+            if comment is not None:
+                clean_comment = validate_job_comment(comment)
+                job["comment"] = clean_comment
+                updated["comment"] = clean_comment
             state = str(job.get("state") or "queued")
         return ok_envelope(
             job_id=clean_id,

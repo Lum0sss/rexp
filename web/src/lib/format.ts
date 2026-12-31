@@ -10,6 +10,25 @@ export function formatBytesGiB(bytes: number): string {
   return gib >= 100 ? gib.toFixed(0) : gib.toFixed(1);
 }
 
+/** Adaptive binary byte size: B / KiB (< 1 MiB) / MiB (< 1 GiB) / GiB (>= 1 GiB). */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const KiB = 1024;
+  const MiB = 1024 ** 2;
+  const GiB = 1024 ** 3;
+  if (bytes < KiB) return `${Math.round(bytes)} B`;
+  if (bytes < MiB) {
+    const kib = bytes / KiB;
+    return `${kib >= 10 ? Math.round(kib) : kib.toFixed(1)} KiB`;
+  }
+  if (bytes < GiB) {
+    const mib = bytes / MiB;
+    return `${mib >= 10 ? Math.round(mib) : mib.toFixed(1)} MiB`;
+  }
+  const gib = bytes / GiB;
+  return `${gib >= 100 ? gib.toFixed(0) : gib.toFixed(1)} GiB`;
+}
+
 /** "1h 5m"; non-finite input (NaN / ±Infinity from a missing timestamp) renders as "-". */
 export function formatDuration(ms: number): string {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "-";

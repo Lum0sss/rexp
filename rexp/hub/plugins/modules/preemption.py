@@ -1,6 +1,7 @@
 """Module 7: Event-Driven Transparent GPU Borrowing & Preemption REST API (`/api/preemption/*`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from rexp.hub.kernel.contracts import ok_envelope, parse_strict_int
@@ -65,6 +66,24 @@ def _map_preempt_error(exc: Exception, *, default_permission_code: str = "FORBID
         return RouteError(403, msg, code=code)
     if isinstance(exc, KeyError):
         return RouteError(404, str(exc.args[0] if exc.args else exc), code="NOT_FOUND")
+    if (
+        exc.__class__.__name__ == "GpuDisabledError"
+        or "gpu_disabled" in str(exc).lower()
+        or (isinstance(exc, ValueError) and "external_process:" in str(exc).lower())
+    ):
+        msg = str(exc)
+        disabled_reason = getattr(exc, "disabled_reason", None)
+        if not disabled_reason:
+            m = re.search(r"(external_process:[^\s)]+|excluded_by_config)", msg)
+            if m:
+                disabled_reason = m.group(1)
+        details: dict[str, Any] = {}
+        if disabled_reason:
+            details["disabledReason"] = str(disabled_reason)
+        gpu_idx = getattr(exc, "gpu_index", None)
+        if gpu_idx is not None:
+            details["gpuIndex"] = int(gpu_idx)
+        return RouteError(409, msg, code="GPU_DISABLED", details=details or None)
     if isinstance(exc, ValueError):
         return RouteError(400, str(exc), code="INVALID_PREEMPTION_ARGS")
     if exc.__class__.__name__ == "OwnerRestoreFailedError" or "owner_restore_failed" in str(exc).lower():

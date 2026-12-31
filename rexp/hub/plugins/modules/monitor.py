@@ -1,7 +1,7 @@
 """Module 1: Real-time GPU/CPU Resource Monitor REST API (web/src/lib/api.ts compatible)."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 from rexp.hub.kernel.contracts import evaluate_node_free_vram, parse_min_free_vram_gb
 from rexp.hub.kernel.host import RouteError
@@ -28,10 +28,48 @@ class MonitorModulePlugin:
             if min_free_gb is None:
                 return snap
 
+            mon_state = snap.get("monitoring") if isinstance(snap.get("monitoring"), Mapping) else {}
+            if not mon_state and hasattr(ctx, "host") and hasattr(ctx.host, "get_monitoring_state"):
+                try:
+                    mon_state = ctx.host.get_monitoring_state() or {}
+                except Exception:
+                    mon_state = {}
+            monitoring_active = bool(mon_state.get("active", True))
+            allow_standby_cache = not monitoring_active
+            snap_ts = snap.get("ts")
+
+            if (
+                allow_standby_cache
+                and min_free_gb > 0.0
+                and hasattr(ctx, "host")
+                and hasattr(ctx.host, "refresh_standby_telemetry")
+            ):
+                has_cached = any(
+                    evaluate_node_free_vram(
+                        n,
+                        min_free_mib=0.0,
+                        allow_standby_cache=True,
+                        now_ms=snap_ts,
+                    )["telemetryAvailable"]
+                    for n in (snap.get("nodes") or [])
+                )
+                if not has_cached:
+                    try:
+                        ctx.host.refresh_standby_telemetry()
+                        snap = ctx.store.build_snapshot()
+                        snap_ts = snap.get("ts")
+                    except Exception:
+                        pass
+
             min_free_mib = min_free_gb * 1024.0
             filtered_nodes: list[dict[str, Any]] = []
             for node in snap.get("nodes") or []:
-                ev = evaluate_node_free_vram(node, min_free_mib=min_free_mib)
+                ev = evaluate_node_free_vram(
+                    node,
+                    min_free_mib=min_free_mib,
+                    allow_standby_cache=allow_standby_cache,
+                    now_ms=snap_ts,
+                )
                 if min_free_gb > 0.0 and (not ev["telemetryAvailable"] or ev["matchingGpus"] <= 0):
                     continue
                 enriched = dict(node)

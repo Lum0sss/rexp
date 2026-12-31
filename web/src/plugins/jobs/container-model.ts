@@ -359,23 +359,53 @@ export interface ContainerCompat {
 }
 
 /**
- * Where a container job can land. A pinned node must support Enroot + Pyxis; without a pin the
- * Hub excludes the unsupported candidates itself, and refuses when none is left.
+ * Where a container job can land. A pinned node must support Enroot + Pyxis (and have the local
+ * `.sqsh` when `imageNodes` scopes it to a subset of nodes); without a pin unsupported nodes and
+ * nodes missing the selected `.sqsh` are auto-excluded, refusing when none is left.
  */
-export function containerCompat(support: ContainerSupport, pin: string | null, candidates: ReadonlyArray<string>): ContainerCompat {
+export function containerCompat(
+  support: ContainerSupport,
+  pin: string | null,
+  candidates: ReadonlyArray<string>,
+  imageNodes?: ReadonlyArray<string> | null
+): ContainerCompat {
   const unsupported = new Set(support.unsupported);
   const supported = new Set(support.supported);
+  const scopedNodes = imageNodes && imageNodes.length > 0 ? new Set(imageNodes) : null;
+  const scopedLabel = scopedNodes ? [...scopedNodes].sort().join(", ") : "";
   if (pin) {
     if (unsupported.has(pin)) {
       const text = `${pin} 不支持 Enroot + Pyxis 容器，取消固定节点或清空镜像`;
       return { tone: "crit", text, blocker: `所选节点 ${pin} 不支持容器运行`, autoExcluded: [] };
     }
+    if (scopedNodes && !scopedNodes.has(pin)) {
+      const text = `${pin} 缺少该镜像（仅位于 ${scopedLabel}），请切换节点或换选镜像`;
+      return { tone: "crit", text, blocker: `所选节点 ${pin} 缺少该镜像`, autoExcluded: [] };
+    }
     if (supported.has(pin)) return { tone: "ok", text: `固定节点 ${pin} 支持容器运行`, blocker: null, autoExcluded: [] };
     return { tone: "warn", text: `固定节点 ${pin} 尚未探测容器运行时，提交时由 Hub 校验`, blocker: null, autoExcluded: [] };
   }
   const pool = [...new Set(candidates)];
-  const autoExcluded = pool.filter((n) => unsupported.has(n)).sort();
+  const unsupportedPool = pool.filter((n) => unsupported.has(n)).sort();
+  const missingImagePool = scopedNodes ? pool.filter((n) => !unsupported.has(n) && !scopedNodes.has(n)).sort() : [];
+  const autoExcluded = [...new Set([...unsupportedPool, ...missingImagePool])].sort();
   if (pool.length > 0 && autoExcluded.length === pool.length) {
+    if (missingImagePool.length > 0 && unsupportedPool.length === 0) {
+      return {
+        tone: "crit",
+        text: `满足条件的机器（${pool.join(", ")}）均缺少该镜像（仅位于 ${scopedLabel}）`,
+        blocker: "满足条件的机器均缺少该镜像",
+        autoExcluded,
+      };
+    }
+    if (missingImagePool.length > 0) {
+      return {
+        tone: "crit",
+        text: `满足条件的机器（${pool.join(", ")}）不支持容器或缺少该镜像（仅位于 ${scopedLabel}）`,
+        blocker: "满足条件的机器不支持容器或缺少该镜像",
+        autoExcluded,
+      };
+    }
     return {
       tone: "crit",
       text: `满足条件的机器（${pool.join(", ")}）都不支持 Enroot + Pyxis 容器`,
@@ -383,17 +413,26 @@ export function containerCompat(support: ContainerSupport, pin: string | null, c
       autoExcluded,
     };
   }
-  const able = pool.filter((n) => supported.has(n));
-  const unknown = pool.filter((n) => !supported.has(n) && !unsupported.has(n));
+  const excludedSet = new Set(autoExcluded);
+  const able = pool.filter((n) => !excludedSet.has(n) && supported.has(n));
+  const unknown = pool.filter((n) => !excludedSet.has(n) && !supported.has(n) && !unsupported.has(n));
   // Every unpinned line ends with the same tail, so the dropped candidates are always named.
-  const tail = autoExcluded.length ? `，提交时自动排除 ${autoExcluded.join(", ")}` : "";
+  let tail = "";
+  if (unsupportedPool.length > 0 && missingImagePool.length > 0) {
+    tail = `，提交时自动排除 ${unsupportedPool.join(", ")}（不支持容器）、${missingImagePool.join(", ")}（缺少该镜像）`;
+  } else if (unsupportedPool.length > 0) {
+    tail = `，提交时自动排除 ${unsupportedPool.join(", ")}`;
+  } else if (missingImagePool.length > 0) {
+    tail = `，提交时自动排除 ${missingImagePool.join(", ")}（缺少该镜像）`;
+  }
   if (able.length === 0 && unknown.length > 0) {
     const head = autoExcluded.length ? "候选机器尚未探测容器运行时，由 Hub 校验" : "候选机器尚未探测容器运行时，提交时由 Hub 校验";
     return { tone: "warn", text: `${head}${tail}`, blocker: null, autoExcluded };
   }
-  const head = pool.length ? `${able.length} 台候选机器支持容器运行` : `${support.supported.length} 个节点支持容器运行`;
+  const availableSupported = scopedNodes ? support.supported.filter((n) => scopedNodes.has(n)) : support.supported;
+  const head = pool.length ? `${able.length} 台候选机器支持容器运行` : `${availableSupported.length} 个节点支持容器运行`;
   return {
-    tone: (pool.length ? able.length : support.supported.length) > 0 ? "ok" : "warn",
+    tone: (pool.length ? able.length : availableSupported.length) > 0 ? "ok" : "warn",
     text: `${head}${tail}`,
     blocker: null,
     autoExcluded,

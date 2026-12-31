@@ -49,6 +49,7 @@ from rexp.hub.kernel.contracts import (
     is_safe_remote_log_path,
     is_strictly_pending_slurm_job,
     is_terminal_state,
+    merge_rexp_user_comment,
     ok_envelope,
     parse_external_threshold_policy,
     parse_finite_float,
@@ -58,6 +59,7 @@ from rexp.hub.kernel.contracts import (
     parse_strict_int,
     read_local_log_tail,
     validate_gpu_index,
+    validate_job_comment,
     validate_job_id,
     validate_node_list,
     validate_slurm_ident,
@@ -4855,6 +4857,40 @@ class JobsModulePlugin:
                 raise RouteError(503, f"Slurm list_nodes failed: {exc}", code="SCHEDULER_ERROR") from exc
 
             snapshot = ctx.store.build_snapshot()
+            mon_state = snapshot.get("monitoring") if isinstance(snapshot.get("monitoring"), Mapping) else {}
+            if not mon_state and hasattr(ctx, "host") and hasattr(ctx.host, "get_monitoring_state"):
+                try:
+                    mon_state = ctx.host.get_monitoring_state() or {}
+                except Exception:
+                    mon_state = {}
+            monitoring_active = bool(mon_state.get("active", True))
+            allow_standby_cache = not monitoring_active
+            snap_ts = snapshot.get("ts")
+
+            if (
+                allow_standby_cache
+                and min_free_gb is not None
+                and min_free_gb > 0.0
+                and hasattr(ctx, "host")
+                and hasattr(ctx.host, "refresh_standby_telemetry")
+            ):
+                has_cached = any(
+                    evaluate_node_free_vram(
+                        sn,
+                        min_free_mib=0.0,
+                        allow_standby_cache=True,
+                        now_ms=snap_ts,
+                    )["telemetryAvailable"]
+                    for sn in (snapshot.get("nodes") or [])
+                )
+                if not has_cached:
+                    try:
+                        ctx.host.refresh_standby_telemetry()
+                        snapshot = ctx.store.build_snapshot()
+                        snap_ts = snapshot.get("ts")
+                    except Exception:
+                        pass
+
             store_by_slurm: dict[str, dict[str, Any]] = {}
             store_by_id: dict[str, dict[str, Any]] = {}
             for sn in snapshot.get("nodes") or []:
@@ -4926,6 +4962,8 @@ class JobsModulePlugin:
                     allocated_slurm_indices=alloc_slurm_idxs,
                     drained_slurm_indices=drain_slurm_idxs,
                     exclude_heavy_external=True,
+                    allow_standby_cache=allow_standby_cache,
+                    now_ms=snap_ts,
                 )
                 telemetry_avail = bool(vram_eval["telemetryAvailable"])
                 max_free_mib = vram_eval["maxFreeVramMiB"]
@@ -4949,7 +4987,7 @@ class JobsModulePlugin:
                         excluded_by_free_vram.append(
                             {
                                 "name": n_name,
-                                "reason": "no_live_telemetry",
+                                "reason": str(vram_eval.get("reason") or "no_live_telemetry"),
                                 "maxFreeVramMiB": None,
                             }
                         )
@@ -6155,6 +6193,7 @@ class JobsModulePlugin:
                 raise RouteError(503, "Scheduler backend is unavailable", code="SCHEDULER_UNAVAILABLE")
             body = req.get("body") if isinstance(req.get("body"), dict) else {}
             try:
+                force = parse_strict_bool(body.get("force"), "force", default=False)
                 raw_node = validate_slurm_ident(req["params"]["node"], label="node")
                 req_idx = validate_gpu_index(parse_strict_int(req["params"]["gpuIndex"], "gpuIndex"))
                 index_space = str(body.get("indexSpace") or "physical").strip().lower()
@@ -6168,7 +6207,7 @@ class JobsModulePlugin:
                     index_space=index_space,
                     slurm_nodes=slurm_nodes,
                 )
-                _check_slurm_node_registered_for_gpu_op(slurm_node, slurm_nodes)
+                matched = _check_slurm_node_registered_for_gpu_op(slurm_node, slurm_nodes)
                 raw_reason = str(body.get("reason") or "operator_excluded").strip()
                 kind = str(body.get("kind") or "manual").strip().lower()
                 low_reason = raw_reason.lower()
@@ -6178,6 +6217,25 @@ class JobsModulePlugin:
                     reason = f"{HARDWARE_FAULT_PREFIX}{raw_reason}"
                 else:
                     reason = f"{MANUAL_EXCLUDE_PREFIX}{raw_reason}"
+                # Refuse overwriting an existing hardware_fault drain reason with non-hardware_fault unless forced
+                incoming_is_hw_fault = reason.lower().startswith(HARDWARE_FAULT_PREFIX)
+                for d in matched.get("drainedGpus") or []:
+                    if not isinstance(d, Mapping):
+                        continue
+                    raw_idx = d.get("index")
+                    if raw_idx is None or isinstance(raw_idx, bool):
+                        continue
+                    try:
+                        d_idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        continue
+                    if d_idx == slurm_idx and str(d.get("reason") or "").strip().lower().startswith(HARDWARE_FAULT_PREFIX):
+                        if not incoming_is_hw_fault and not force:
+                            raise RouteError(
+                                409,
+                                f"GPU {slurm_idx} on {slurm_node} is marked hardware_fault; pass force=true or kind='hardware_fault' to override",
+                                code="HARDWARE_FAULT_PROTECTED",
+                            )
                 result = sched.drain_gpu(slurm_node, slurm_idx, reason)
             except RouteError:
                 raise
@@ -6477,11 +6535,12 @@ class JobsModulePlugin:
             has_ex, raw_ex = _pick_present("excludeNodes", "exclude_nodes")
             has_part, raw_part = _pick_present("partition")
             has_tl, raw_tl = _pick_present("timeLimit", "time_limit")
+            has_comment, raw_comment = _pick_present("comment")
 
-            if not (has_nl or has_cand or has_ex or has_part or has_tl):
+            if not (has_nl or has_cand or has_ex or has_part or has_tl or has_comment):
                 raise RouteError(
                     400,
-                    "Provide at least one updatable field: nodelist, candidateNodes, excludeNodes, partition, timeLimit",
+                    "Provide at least one updatable field: nodelist, candidateNodes, excludeNodes, partition, timeLimit, comment",
                     code="INVALID_UPDATE_SPEC",
                 )
 
@@ -6515,6 +6574,9 @@ class JobsModulePlugin:
                     req_tl = validate_time_limit(raw_tl)
                     if req_tl is None:
                         raise ValueError("timeLimit must be a valid Slurm duration string")
+                req_comment: str | None = None
+                if has_comment:
+                    req_comment = validate_job_comment(raw_comment)
                 if req_nl and req_cand:
                     raise ValueError("Cannot specify both nodelist and candidateNodes in the same update")
                 if req_nl and req_ex and (set(req_nl) & set(req_ex)):
@@ -6753,18 +6815,30 @@ class JobsModulePlugin:
                 if not effective_nl and (has_ex or merged_ex != cur_ex):
                     eff_ex = merged_ex
 
+            eff_comment: str | None = None
+            if has_comment and req_comment is not None:
+                try:
+                    eff_comment = merge_rexp_user_comment(job_info.get("comment"), req_comment)
+                except ValueError as exc:
+                    raise RouteError(400, str(exc), code="INVALID_UPDATE_SPEC") from exc
+
             # Admin executes scontrol update directly as Hub Slurm operator (user=None);
             # non-admin executes as verified target_user with detail for rexp_u<uid> resolution.
             exec_update_user = None if is_admin else target_user
             exec_update_detail = None if is_admin else job_info
+            base_update_kwargs: dict[str, Any] = {
+                "nodelist": eff_nl,
+                "exclude_nodes": eff_ex,
+                "partition": eff_part,
+                "time_limit": req_tl,
+            }
+            if eff_comment is not None:
+                base_update_kwargs["comment"] = eff_comment
             try:
                 try:
                     sched.update_job(
                         job_id,
-                        nodelist=eff_nl,
-                        exclude_nodes=eff_ex,
-                        partition=eff_part,
-                        time_limit=req_tl,
+                        **base_update_kwargs,
                         user=exec_update_user,
                         detail=exec_update_detail,
                     )
@@ -6772,19 +6846,13 @@ class JobsModulePlugin:
                     try:
                         sched.update_job(
                             job_id,
-                            nodelist=eff_nl,
-                            exclude_nodes=eff_ex,
-                            partition=eff_part,
-                            time_limit=req_tl,
+                            **base_update_kwargs,
                             user=exec_update_user,
                         )
                     except TypeError:
                         sched.update_job(
                             job_id,
-                            nodelist=eff_nl,
-                            exclude_nodes=eff_ex,
-                            partition=eff_part,
-                            time_limit=req_tl,
+                            **base_update_kwargs,
                         )
             except KeyError as exc:
                 raise RouteError(404, str(exc), code="JOB_NOT_FOUND") from exc
@@ -6804,6 +6872,8 @@ class JobsModulePlugin:
                 updated_out["partition"] = eff_part
             if req_tl is not None:
                 updated_out["timeLimit"] = req_tl
+            if eff_comment is not None:
+                updated_out["comment"] = eff_comment
 
             ctx.store.record_event(
                 level="info",

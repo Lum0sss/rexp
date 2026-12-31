@@ -204,7 +204,9 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             container_mount_home=False,
         )
         cmd = build_pyxis_srun_command(c, "python train.py --lr 1e-4")
-        self.assertTrue(cmd.startswith("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 "))
+        self.assertIn("_rexp_host_root_id=", cmd)
+        self.assertIn('export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"', cmd)
+        self.assertIn("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 ", cmd)
         self.assertIn("--container-image=nvcr.io/nvidia/pytorch:25.01-py3", cmd)
         self.assertIn("--container-mounts=/mnt/zone-shared:/data:ro", cmd)
         self.assertIn("--container-workdir=/workspace", cmd)
@@ -213,13 +215,14 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
         self.assertIn("--container-name=train-env", cmd)
         self.assertIn("--container-save=/mnt/zone-shared/images/snap.sqsh", cmd)
         self.assertIn("--no-container-mount-home", cmd)
-        # Must isolate host LD_PRELOAD + CUDA_VISIBLE_DEVICES and support non-bash images; NEVER re-specify --gres on srun
-        self.assertIn(
-            "-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c "
-            '\'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi\' '
-            "_ 'python train.py --lr 1e-4'",
-            cmd,
-        )
+        # Must isolate host LD_PRELOAD + CUDA_VISIBLE_DEVICES, guard against silent bare-metal fallback,
+        # unset _REXP_HOST_ROOT_ID before user command, and support non-bash images; NEVER re-specify --gres on srun
+        self.assertIn("-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c ", cmd)
+        self.assertIn("FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)", cmd)
+        self.assertIn("exit 125", cmd)
+        self.assertIn("unset _REXP_HOST_ROOT_ID", cmd)
+        self.assertIn('if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -c "$1"; fi', cmd)
+        self.assertTrue(cmd.endswith("_ 'python train.py --lr 1e-4'"))
         self.assertNotIn("--gres", cmd)
 
         spec = SubmitJobSpec(
@@ -288,7 +291,7 @@ class TestContainerValidationAndPyxisBuilder(unittest.TestCase):
             stage_mount_var="_rexp_work_dir",
             default_workdir="/tmp/dlm_stage/sub",
         )
-        self.assertTrue(cmd_sub.startswith("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 "))
+        self.assertIn("env -u LD_PRELOAD NVIDIA_VISIBLE_DEVICES=void srun --ntasks=1 ", cmd_sub)
         self.assertIn("--container-workdir=/tmp/dlm_stage/sub", cmd_sub)
         self.assertNotIn('--container-workdir="${_rexp_work_dir}"', cmd_sub)
 
@@ -990,6 +993,41 @@ class TestContainerHubApiAndCli(unittest.TestCase):
             jobs_src,
         )
         self.assertIn('PO=$(stat -Lc %u "$c" 2>/dev/null)', jobs_src)
+
+    def test_p0_pyxis_fail_closed_rootfs_guard_and_slurmd_nodename(self) -> None:
+        import shlex
+
+        c_sqsh = ContainerSpec(container_image="/mnt/zone-shared/images/pytorch.sqsh").validate()
+        cmd = build_pyxis_srun_command(c_sqsh, "python -c 'print(123)'", gpu_count=0)
+
+        # 1. Missing .sqsh error must print SLURMD_NODENAME (REXP Slurm node name) with hostname fallback
+        self.assertIn('Container image not found on ${SLURMD_NODENAME:-$(hostname)}: ', cmd)
+        self.assertNotIn('Container image not found on $(hostname): ', cmd)
+
+        # 2. Host preamble captures rootfs stat + mountinfo identity and exports _REXP_HOST_ROOT_ID before srun
+        idx_export = cmd.index('export _REXP_HOST_ROOT_ID="$_rexp_host_root_id"')
+        idx_srun = cmd.index("srun --ntasks=1")
+        self.assertLess(idx_export, idx_srun)
+
+        # 3. Neither host env nor inner env unsets _REXP_HOST_ROOT_ID before the rootfs comparison
+        self.assertNotIn("-u _REXP_HOST_ROOT_ID", cmd)
+
+        # 4. Inner shell_dispatch is cleanly shlex-quoted, checks _rexp_cur_root_id vs _REXP_HOST_ROOT_ID,
+        #    refuses bare-metal fallback with exit 125, and unsets _REXP_HOST_ROOT_ID before exec
+        inner_part = cmd.split("-- env -u LD_PRELOAD -u CUDA_VISIBLE_DEVICES sh -c ", 1)[1]
+        inner_tokens = shlex.split(inner_part)
+        self.assertEqual(len(inner_tokens), 3)
+        dispatch_script, arg0, user_cmd = inner_tokens
+        self.assertEqual(arg0, "_")
+        self.assertEqual(user_cmd, "python -c 'print(123)'")
+        self.assertIn("stat -c '%d:%i' /", dispatch_script)
+        self.assertIn("/proc/self/mountinfo", dispatch_script)
+        self.assertIn('$_REXP_HOST_ROOT_ID" != "|"', dispatch_script)
+        self.assertIn('$_rexp_cur_root_id" = "$_REXP_HOST_ROOT_ID"', dispatch_script)
+        self.assertIn("FATAL: Pyxis failed to enter container rootfs (refusing bare-metal fallback)", dispatch_script)
+        self.assertIn("exit 125", dispatch_script)
+        self.assertLess(dispatch_script.index("exit 125"), dispatch_script.index("unset _REXP_HOST_ROOT_ID"))
+        self.assertLess(dispatch_script.index("unset _REXP_HOST_ROOT_ID"), dispatch_script.index('exec bash -lc "$1"'))
 
 
 if __name__ == "__main__":

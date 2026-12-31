@@ -17,6 +17,7 @@ import posixpath
 import re
 import shlex
 import stat
+import time
 from typing import Any, Literal, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -342,7 +343,8 @@ def is_container_rexp_comment(comment: str | None) -> bool:
     text = str(comment or "").strip()
     if not text.startswith("rexp:"):
         return False
-    parts = text[len("rexp:"):].split(":")
+    head = text.split(":note=", 1)[0]
+    parts = head[len("rexp:"):].split(":")
     return any(part.strip() == "container=1" for part in parts[1:])
 
 
@@ -351,7 +353,8 @@ def parse_rexp_comment(comment: str | None) -> tuple[str | None, str | None]:
     text = str(comment or "").strip()
     if not text.startswith("rexp:"):
         return None, None
-    rest = text[len("rexp:"):]
+    head = text.split(":note=", 1)[0]
+    rest = head[len("rexp:"):]
     parts = rest.split(":")
     raw_kind = parts[0].strip() if parts else ""
     job_kind = raw_kind if raw_kind in VALID_JOB_KINDS else None
@@ -363,6 +366,39 @@ def parse_rexp_comment(comment: str | None) -> tuple[str | None, str | None]:
             if cand and _SLURM_IDENT_RE.fullmatch(cand):
                 project = cand
     return job_kind, project
+
+
+def validate_job_comment(value: Any, *, max_len: int = 512) -> str:
+    """Validate a Slurm job Comment string (no control chars, newlines, or NUL bytes)."""
+    if not isinstance(value, str):
+        raise ValueError("comment must be a string")
+    clean = value.strip()
+    if len(clean) > max_len:
+        raise ValueError(f"comment exceeds maximum length ({max_len} chars)")
+    for ch in clean:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValueError("comment must not contain control characters or newlines")
+    return clean
+
+
+def merge_rexp_user_comment(existing_comment: str | None, user_comment: str) -> str:
+    """Merge a user-provided comment into Slurm `Comment` without clobbering canonical `rexp:` tags.
+
+    - If `existing_comment` starts with `rexp:`, preserves its canonical metadata prefix
+      (`rexp:<kind>[:proj=...][:container=1]`) and appends `:note=<user_comment>` (or strips
+      any previous `:note=...` when `user_comment` is empty).
+    - Otherwise returns `user_comment` directly (rejecting spoofed `rexp:` prefixes).
+    """
+    clean_user = validate_job_comment(user_comment)
+    existing = str(existing_comment or "").strip()
+    if existing.startswith("rexp:"):
+        base = existing.split(":note=", 1)[0].rstrip(":")
+        if not clean_user:
+            return base
+        return f"{base}:note={clean_user}"
+    if clean_user.lower().startswith("rexp:"):
+        raise ValueError("User comment cannot start with reserved prefix 'rexp:'")
+    return clean_user
 
 
 def validate_slurm_ident(value: str, label: str = "identifier") -> str:
@@ -2398,6 +2434,9 @@ def parse_min_free_vram_gb(query: Mapping[str, Any] | None) -> float | None:
     return val
 
 
+DEFAULT_STANDBY_CACHE_MAX_AGE_S = 1800.0
+
+
 def evaluate_node_free_vram(
     node: Mapping[str, Any] | None,
     *,
@@ -2406,11 +2445,16 @@ def evaluate_node_free_vram(
     allocated_slurm_indices: set[int] | None = None,
     drained_slurm_indices: set[int] | None = None,
     exclude_heavy_external: bool = False,
+    allow_standby_cache: bool = False,
+    max_standby_age_s: float = DEFAULT_STANDBY_CACHE_MAX_AGE_S,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate real-time GPU free VRAM availability for a snapshot node.
 
-    Offline, standby, disconnected, or zero-telemetry nodes conservatively return
-    `telemetryAvailable=False`.
+    Offline, disconnected, error, or zero-telemetry nodes conservatively return
+    `telemetryAvailable=False`. When `allow_standby_cache=True`, healthy on-demand
+    standby nodes (`status == "running"` and `channels.gpu.state == "idle"`) with
+    fresh cached GPU telemetry are evaluated instead of being rejected.
     """
     if not isinstance(node, Mapping):
         return {
@@ -2418,6 +2462,7 @@ def evaluate_node_free_vram(
             "usableGpus": 0,
             "matchingGpus": 0,
             "maxFreeVramMiB": None,
+            "reason": "no_live_telemetry",
         }
     if str(node.get("status") or "").strip().lower() != "running":
         return {
@@ -2425,6 +2470,7 @@ def evaluate_node_free_vram(
             "usableGpus": 0,
             "matchingGpus": 0,
             "maxFreeVramMiB": None,
+            "reason": "no_live_telemetry",
         }
     if node.get("noGpu"):
         return {
@@ -2432,19 +2478,45 @@ def evaluate_node_free_vram(
             "usableGpus": 0,
             "matchingGpus": 0,
             "maxFreeVramMiB": None,
+            "reason": "no_live_telemetry",
         }
+    gpu_state = ""
     channels = node.get("channels")
     if isinstance(channels, Mapping):
         gpu_ch = channels.get("gpu")
         if isinstance(gpu_ch, Mapping):
             gpu_state = str(gpu_ch.get("state") or "").strip().lower()
-            if gpu_state and gpu_state != "connected":
+
+    is_standby_idle = allow_standby_cache and gpu_state == "idle"
+    if gpu_state and gpu_state != "connected" and not is_standby_idle:
+        return {
+            "telemetryAvailable": False,
+            "usableGpus": 0,
+            "matchingGpus": 0,
+            "maxFreeVramMiB": None,
+            "reason": "no_live_telemetry",
+        }
+
+    if is_standby_idle:
+        raw_ts = node.get("gpuUpdatedAt")
+        if raw_ts is None or raw_ts == 0:
+            raw_ts = node.get("updatedAt")
+        if raw_ts is None or raw_ts == 0:
+            raw_ts = node.get("ts")
+        ts_val = parse_finite_float(raw_ts)
+        if ts_val is not None and ts_val > 0.0:
+            ts_ms = ts_val if ts_val >= 1e11 else ts_val * 1000.0
+            ref_now_ms = float(now_ms) if now_ms is not None else time.time() * 1000.0
+            age_s = (ref_now_ms - ts_ms) / 1000.0
+            if max_standby_age_s >= 0.0 and age_s > max_standby_age_s:
                 return {
                     "telemetryAvailable": False,
                     "usableGpus": 0,
                     "matchingGpus": 0,
                     "maxFreeVramMiB": None,
+                    "reason": "monitoring_standby",
                 }
+
     raw_gpus = node.get("gpus")
     if not isinstance(raw_gpus, Sequence) or not raw_gpus:
         return {
@@ -2452,6 +2524,7 @@ def evaluate_node_free_vram(
             "usableGpus": 0,
             "matchingGpus": 0,
             "maxFreeVramMiB": None,
+            "reason": "monitoring_standby" if is_standby_idle else "no_live_telemetry",
         }
     has_live_vram = False
     for g in raw_gpus:
@@ -2467,6 +2540,7 @@ def evaluate_node_free_vram(
             "usableGpus": 0,
             "matchingGpus": 0,
             "maxFreeVramMiB": None,
+            "reason": "monitoring_standby" if is_standby_idle else "no_live_telemetry",
         }
 
     alloc_set = allocated_slurm_indices or set()

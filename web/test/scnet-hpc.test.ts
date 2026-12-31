@@ -121,6 +121,27 @@ test("normalisers: queues, jobs, clusters and efile listings get safe defaults",
   assert.equal(queueLoad({ freeNodes: 2, totalNodes: 64 }), "tight");
   assert.equal(queueLoad({ freeNodes: null, totalNodes: 8 }), "unknown");
 
+  // Negative sentinels from SCNet (e.g. -1 = unlimited/unspecified) become null so UI renders "—",
+  // while 0 remains intact (0 DCU = CPU-only queue, 0 freeNodes = full queue).
+  const qNeg = normalizeHpcQueues({
+    configured: true,
+    queues: [
+      { name: "xahdnormal", freeNodes: 0, totalNodes: 32, maxCpus: -1, maxDcu: 0, maxWallTime: "-1" },
+      { name: "unbounded", freeNodes: -1, totalNodes: "-1", maxCpus: "-1", maxDcu: -2, maxWallTime: -1 },
+    ],
+  });
+  assert.equal(qNeg.queues.length, 2);
+  assert.equal(qNeg.queues[0].freeNodes, 0);
+  assert.equal(qNeg.queues[0].totalNodes, 32);
+  assert.equal(qNeg.queues[0].maxCpus, null);
+  assert.equal(qNeg.queues[0].maxDcu, 0);
+  assert.equal(qNeg.queues[0].maxWallTime, null);
+  assert.equal(qNeg.queues[1].freeNodes, null);
+  assert.equal(qNeg.queues[1].totalNodes, null);
+  assert.equal(qNeg.queues[1].maxCpus, null);
+  assert.equal(qNeg.queues[1].maxDcu, null);
+  assert.equal(qNeg.queues[1].maxWallTime, null);
+
   const j = normalizeHpcJobs({ jobs: [{ jobId: "900101", name: "sft", state: "RUNNING", nodes: 1, ppn: 16, dcu: 4, startTime: "2026-04-01 09:01:12" }, { name: "no id" }] });
   assert.equal(j.jobs.length, 1);
   assert.equal(j.total, 1);

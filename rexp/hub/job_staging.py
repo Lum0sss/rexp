@@ -365,7 +365,14 @@ def build_deterministic_tar_gz(
                 code="STAGE_UNPACKED_TOO_LARGE",
                 http_status=413,
             )
-        mode = _parse_safe_file_mode(entry.get("mode"))
+        raw_executable = entry.get("executable")
+        if raw_executable is not None and not isinstance(raw_executable, bool):
+            raise ValueError(f"File {rel!r} 'executable' must be a boolean")
+        raw_mode = entry.get("mode")
+        if raw_mode is None or raw_mode == "":
+            mode = 0o755 if raw_executable is True else 0o644
+        else:
+            mode = _parse_safe_file_mode(raw_mode)
         prepared.append((rel, data, mode))
 
     return _write_deterministic_tar_gz_entries(prepared)

@@ -235,11 +235,56 @@ class HubClient:
     def logout(self) -> dict:
         return self.request("POST", "/api/v1/hub/auth/logout", body={})
 
+    def _prefer_unified_api(self) -> bool:
+        if self.token.startswith("rexp_"):
+            return True
+        for key in self.extra_headers:
+            low = key.strip().lower()
+            if low.startswith("x-forwarded-") or low.startswith("x-auth-request-") or low == "remote-user":
+                return True
+        return False
+
     def me(self) -> dict:
-        return self.request("GET", "/api/v1/hub/auth/me")
+        if self._prefer_unified_api():
+            try:
+                res = self.request("GET", "/api/me")
+                if isinstance(res, dict) and res.get("user") is None and self.token:
+                    raise HubClientError(401, "Invalid or expired API key", code="UNAUTHORIZED")
+                return res
+            except HubClientError as exc:
+                if exc.status != 404:
+                    raise
+                return self.request("GET", "/api/v1/hub/auth/me")
+        try:
+            return self.request("GET", "/api/v1/hub/auth/me")
+        except HubClientError as orig_exc:
+            if orig_exc.status not in (401, 404):
+                raise
+            try:
+                res = self.request("GET", "/api/me")
+            except HubClientError:
+                raise orig_exc
+            if isinstance(res, dict) and res.get("user") is not None:
+                return res
+            raise orig_exc
 
     def overview(self, *, include_resources: bool = True) -> dict:
-        return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
+        if self._prefer_unified_api():
+            try:
+                return self.request("GET", "/api/plugins/monitor/snapshot")
+            except HubClientError as exc:
+                if exc.status != 404:
+                    raise
+                return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
+        try:
+            return self.request("GET", "/api/v1/hub/overview", query={"resources": "1" if include_resources else "0"})
+        except HubClientError as orig_exc:
+            if orig_exc.status not in (401, 404):
+                raise
+            try:
+                return self.request("GET", "/api/plugins/monitor/snapshot")
+            except HubClientError:
+                raise orig_exc
 
     def cluster_runs(self, *, status: str = "all", search: str = "", limit_per_node: int = 20, mine: bool = False) -> dict:
         query: dict = {"status": status, "search": search, "limit_per_node": limit_per_node}

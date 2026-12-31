@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronDown,
+  ChevronUp,
   CircleDashed,
   CloudCog,
   Cpu,
@@ -196,21 +198,32 @@ export const CloudPage: React.FC<{ ctx: AppRuntimeContext }> = ({ ctx }) => {
         const kept = Object.entries(prev).filter(([k]) => live.has(k));
         return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
       });
-      // Wallets only for configured accounts that expose billing — an unconfigured provider has nothing to ask.
-      const withWallet = list.filter((x) => x.configured && x.capabilities?.billing !== false);
-      const entries = await Promise.all(
-        withWallet.map((x) =>
-          api
-            .getCloudWallet(String(x.id))
-            .then((w): [string, CloudWallet] => [String(x.id), w])
-            .catch((err): [string, CloudWallet] => [
-              String(x.id),
-              { configured: true, provider: String(x.id), balance: null, error: errorText(err) },
-            ])
-        )
+      // Wallets only for configured VM billing providers (Colab renders its own CCU balance in ColabPanel).
+      const withWallet = list.filter(
+        (x) => String(x.id).toLowerCase() !== "colab" && x.configured && x.capabilities?.billing !== false
       );
-      if (!current()) return true;
-      setWallets(Object.fromEntries(entries));
+      const activeWalletIds = new Set(withWallet.map((x) => String(x.id)));
+      setWallets((prev) => {
+        const kept = Object.entries(prev).filter(([k]) => activeWalletIds.has(k));
+        return kept.length === Object.keys(prev).length ? prev : Object.fromEntries(kept);
+      });
+      // Update each provider wallet independently so one slow/hung upstream never blocks the rest.
+      for (const x of withWallet) {
+        const id = String(x.id);
+        void api
+          .getCloudWallet(id)
+          .then((w) => {
+            if (!current()) return;
+            setWallets((prev) => ({ ...prev, [id]: w }));
+          })
+          .catch((err) => {
+            if (!current()) return;
+            setWallets((prev) => ({
+              ...prev,
+              [id]: { configured: true, provider: id, balance: null, error: errorText(err) },
+            }));
+          });
+      }
       setError(null);
       return true;
     } catch (err) {
@@ -857,6 +870,9 @@ interface LaneSharedProps {
   onDetachSlurm: (inst: CloudInstance, att: CloudSlurmAttachment) => void;
 }
 
+const OFF_COLLAPSE_THRESHOLD = 6;
+const OFF_PREVIEW_COUNT = 5;
+
 function InstanceLane({
   title,
   hint,
@@ -883,6 +899,11 @@ function InstanceLane({
   items: CloudInstance[];
   empty: string;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const collapsible = tone === "off" && items.length > OFF_COLLAPSE_THRESHOLD;
+  const visibleItems = collapsible && !expanded ? items.slice(0, OFF_PREVIEW_COUNT) : items;
+  const hiddenCount = items.length - visibleItems.length;
+
   return (
     <section aria-label={title} data-lane={tone} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
       {/* "Not billing" = a small hatched swatch beside the title — never a pattern under the hint text. */}
@@ -903,34 +924,58 @@ function InstanceLane({
       {items.length === 0 ? (
         <div className="m-3 rounded-lg border border-dashed border-line-strong py-6 text-center text-[12px] text-ink-4">{empty}</div>
       ) : (
-        <ul className="divide-y divide-line">
-          {items.map((inst) => {
-            const key = instKey(inst);
-            const pid = String(inst.provider);
-            const att = slurm ? slurmAttachmentOf(slurmIndex, inst) : null;
-            return (
-              <InstanceRow
-                key={key}
-                inst={inst}
-                busy={busyIds.has(key)}
-                isAdmin={isAdmin}
-                caps={capsById[pid]}
-                configured={configuredById[pid] !== false}
-                lookup={sshLookups[key]}
-                onPower={onPower}
-                onRelease={onRelease}
-                onLookupSsh={onLookupSsh}
-                slurmAtt={att}
-                slurmPartition={slurm?.partition}
-                canAttachSlurm={isAdmin && canAttachToSlurm(inst, att, slurm)}
-                canDetachSlurm={isAdmin && canDetachFromSlurm(att)}
-                slurmBusy={slurmBusyIds.has(key)}
-                onAttachSlurm={onAttachSlurm}
-                onDetachSlurm={onDetachSlurm}
-              />
-            );
-          })}
-        </ul>
+        <>
+          <ul className="divide-y divide-line">
+            {visibleItems.map((inst) => {
+              const key = instKey(inst);
+              const pid = String(inst.provider);
+              const att = slurm ? slurmAttachmentOf(slurmIndex, inst) : null;
+              return (
+                <InstanceRow
+                  key={key}
+                  inst={inst}
+                  busy={busyIds.has(key)}
+                  isAdmin={isAdmin}
+                  caps={capsById[pid]}
+                  configured={configuredById[pid] !== false}
+                  lookup={sshLookups[key]}
+                  onPower={onPower}
+                  onRelease={onRelease}
+                  onLookupSsh={onLookupSsh}
+                  slurmAtt={att}
+                  slurmPartition={slurm?.partition}
+                  canAttachSlurm={isAdmin && canAttachToSlurm(inst, att, slurm)}
+                  canDetachSlurm={isAdmin && canDetachFromSlurm(att)}
+                  slurmBusy={slurmBusyIds.has(key)}
+                  onAttachSlurm={onAttachSlurm}
+                  onDetachSlurm={onDetachSlurm}
+                />
+              );
+            })}
+          </ul>
+          {collapsible && (
+            <div className="border-t border-line bg-surface-2/40 px-4 py-2 text-center">
+              <button
+                type="button"
+                data-testid="lane-off-toggle"
+                onClick={() => setExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-medium text-ink-2 transition-colors hover:bg-surface-3 hover:text-ink"
+              >
+                {expanded ? (
+                  <>
+                    <ChevronUp className="size-3.5" />
+                    收起
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="size-3.5" />
+                    展开其余 {hiddenCount} 台
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   );

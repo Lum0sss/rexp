@@ -24,7 +24,7 @@ import { api, ApiError, errorText } from "../../lib/api";
 import { featureLabel, gibText, gpuTypeLabel } from "../../lib/fleet";
 import { spring } from "../../lib/motion";
 import { cn } from "../../lib/utils";
-import type { InteractiveSession, JobKind, PreemptionClusterStatus, SlurmJob, SubmitJobPayload } from "../../types";
+import type { ContainerImageItem, InteractiveSession, JobKind, PreemptionClusterStatus, SlurmJob, SubmitJobPayload } from "../../types";
 import type { PickResult } from "./CandidateChart";
 import {
   containerCompat,
@@ -32,6 +32,7 @@ import {
   containerPayload,
   containerPool,
   EMPTY_CONTAINER,
+  isLocalImage,
   shortImageName,
   type ContainerDraft,
   type ContainerErrors,
@@ -179,11 +180,12 @@ export function LaunchPanel({
   const [sessionSeen, setSessionSeen] = useState(false);
   /** Enroot + Pyxis options; kept across modes, sent only where a container is offered. */
   const [ct, setCt] = useState<ContainerDraft>(EMPTY_CONTAINER);
+  /** Cached local `.sqsh` entries reported by ContainerSection so per-node availability scopes scheduling. */
+  const [localImages, setLocalImages] = useState<ReadonlyArray<ContainerImageItem>>([]);
 
   const need = effectiveGpuCount(pick);
   // Slurm has no free-VRAM flag: machines the 实时显存 condition rules out become `--exclude`.
   const vramExcludes = useMemo(() => freeVramExcludes(pick, result.stash), [pick, result.stash]);
-  const flags = slurmFlags(pick, vramExcludes);
   /** Machines the picker conditions allow at all (a zero here blocks the submit). */
   const eligible = result.hits.length + result.waiting.length;
   const minVram = typeof pick.minFreeVramGiB === "number" && pick.minFreeVramGiB > 0 ? pick.minFreeVramGiB : null;
@@ -203,11 +205,30 @@ export function LaunchPanel({
   const ctImage = containerOffered ? ct.image.trim() : "";
   const ctErrors = useMemo<ContainerErrors>(() => (containerOffered ? containerErrors(ct) : {}), [containerOffered, ct]);
   const candidateNames = useMemo(() => [...result.hits, ...result.waiting].map((c) => c.name), [result.hits, result.waiting]);
-  // Where the image can run: a pinned node must support it; otherwise the Hub drops unsupported candidates.
+  const selectedImageNodes = useMemo(() => {
+    if (!ctImage || !isLocalImage(ctImage)) return null;
+    const match = localImages.find((img) => img.path === ctImage);
+    return match?.nodes?.length ? match.nodes : null;
+  }, [ctImage, localImages]);
+  // Where the image can run: a pinned node must support it (and have the local `.sqsh`);
+  // otherwise unsupported candidates and Enroot nodes missing the `.sqsh` are auto-excluded.
   const ctCompat = useMemo(
-    () => (containerSupport && ctImage ? containerCompat(containerSupport, pick.pin, candidateNames) : null),
-    [containerSupport, ctImage, pick.pin, candidateNames]
+    () => (containerSupport && ctImage ? containerCompat(containerSupport, pick.pin, candidateNames, selectedImageNodes) : null),
+    [containerSupport, ctImage, pick.pin, candidateNames, selectedImageNodes]
   );
+  // Enroot-capable candidates that lack the selected local `.sqsh` must be passed in `--exclude`
+  // on submit (the Hub auto-excludes Enroot-unsupported nodes, not per-zone `.sqsh` absence).
+  const imageExcludes = useMemo(() => {
+    if (!containerOffered || !ctImage || pick.pin || !selectedImageNodes) return [];
+    const allowed = new Set(selectedImageNodes);
+    const unsupported = new Set(containerSupport?.unsupported ?? []);
+    return [...new Set(candidateNames.filter((n) => !unsupported.has(n) && !allowed.has(n)))].sort();
+  }, [containerOffered, ctImage, pick.pin, selectedImageNodes, containerSupport, candidateNames]);
+  const submitExcludes = useMemo(
+    () => (imageExcludes.length ? [...vramExcludes, ...imageExcludes] : vramExcludes),
+    [vramExcludes, imageExcludes]
+  );
+  const flags = slurmFlags(pick, submitExcludes);
   const containerBlocker = containerOffered ? (Object.values(ctErrors)[0] ?? ctCompat?.blocker ?? null) : null;
   // Where this job can really start: a container job never lands on a candidate the Hub
   // auto-excludes, so the summary count, 空闲最多 and the submit hint use that pool (the picker's
@@ -324,7 +345,7 @@ export function LaunchPanel({
     const base: Omit<SubmitJobPayload, "jobKind" | "name"> = {
       partition: pick.partition,
       nodelist: pick.pin ? [pick.pin] : [],
-      excludeNodes: effectiveExcludeNodes(pick, vramExcludes),
+      excludeNodes: effectiveExcludeNodes(pick, submitExcludes),
       gpuType: pick.gpuType,
       gpuCount: need,
       features: pick.features,
@@ -648,6 +669,7 @@ export function LaunchPanel({
           note={mode === "experiment" ? EXPERIMENT_CONTAINER_NOTE : undefined}
           onImported={onSubmitted}
           onRefreshed={onRefreshCaps}
+          onCatalogChange={setLocalImages}
         />
       )}
 

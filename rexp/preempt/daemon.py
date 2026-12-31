@@ -93,7 +93,21 @@ _GATE_MAX_CONCURRENT = 64
 _GATE_REJECT_LOG_INTERVAL_S = 5.0
 _SAFE_SHM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SLURM_CGROUP_JOB_RE = re.compile(r"/job_([A-Za-z0-9_.-]+)(?:/|$)")
+_SLURMSTEPD_CMDLINE_JOB_RE = re.compile(r"^slurmstepd:\s*\[([A-Za-z0-9_+-]+)(?:\.[^\]]+)?\]")
+_SCONTROL_PIDINFO_JOB_RE = re.compile(r"\b(?:Slurm\s+)?JobId=([A-Za-z0-9_+-]+)")
+_SCONTROL_PIDINFO_CACHE_LOCK = threading.Lock()
+_SCONTROL_PIDINFO_CACHE: dict[tuple[int, int], str] = {}
+_SCONTROL_PIDINFO_CACHE_MAX = 512
 _SHELL_COMMS = frozenset({"sh", "bash", "dash", "zsh", "systemd-run", "setpriv"})
+
+
+class GpuDisabledError(RuntimeError):
+    """Raised when a pinned borrow submission targets a GPU currently in DISABLED state."""
+
+    def __init__(self, message: str, *, gpu_index: int | None = None, disabled_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.gpu_index = gpu_index
+        self.disabled_reason = disabled_reason or "disabled"
 _TRANSIENT_ACCEPT_ERRNOS = frozenset(
     e
     for e in (
@@ -233,18 +247,230 @@ def _read_proc_uid(pid: int) -> int | None:
     return None
 
 
-def _read_proc_slurm_cgroup_job_id(pid: int) -> str | None:
-    """Extract Slurm `job_<id>` from `/proc/<pid>/cgroup` if the process runs inside a Slurm cgroup."""
-    if sys.platform != "linux" or pid <= 0:
+def _read_proc_status_uid_ppid(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[int | None, int | None]:
+    """Read `(real_uid, ppid)` from `/proc/<pid>/status`."""
+    if pid <= 0:
+        return None, None
+    if proc_root == Path("/proc") and sys.platform != "linux":
+        return None, None
+    uid: int | None = None
+    ppid: int | None = None
+    try:
+        text = (proc_root / str(int(pid)) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split(":", 1)[1].split()
+            if parts:
+                try:
+                    uid = int(parts[0])
+                except ValueError:
+                    pass
+        elif line.startswith("PPid:"):
+            try:
+                ppid = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        if uid is not None and ppid is not None:
+            break
+    return uid, ppid
+
+
+def _parse_slurmstepd_job_id_from_pid(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    """Return Slurm Job ID iff `pid` is a root (`Uid: 0`) `slurmstepd` process with `[<job_id>...]` cmdline."""
+    if pid <= 0:
+        return None
+    if proc_root == Path("/proc") and sys.platform != "linux":
+        return None
+    uid, _ppid = _read_proc_status_uid_ppid(pid, proc_root=proc_root)
+    if uid != 0:
+        return None
+    pdir = proc_root / str(int(pid))
+    comm = ""
+    try:
+        comm = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    try:
+        raw_cmdline = (pdir / "cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw_cmdline:
+        return None
+    argv0 = raw_cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+    full_cmd = raw_cmdline.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    if comm != "slurmstepd" and not argv0.startswith("slurmstepd:") and not full_cmd.startswith("slurmstepd:"):
+        return None
+    for cand in (argv0, full_cmd):
+        m = _SLURMSTEPD_CMDLINE_JOB_RE.match(cand)
+        if m:
+            return m.group(1).strip() or None
+    return None
+
+
+def _resolve_slurm_job_id_via_ancestors(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    max_depth: int = 64,
+) -> str | None:
+    """Walk `/proc/<pid>/status` `PPid` upward to a root `slurmstepd` ancestor and parse `[<job_id>...]`."""
+    cur = int(pid)
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if cur <= 1 or cur in seen:
+            break
+        seen.add(cur)
+        jid = _parse_slurmstepd_job_id_from_pid(cur, proc_root=proc_root)
+        if jid:
+            return jid
+        _uid, ppid = _read_proc_status_uid_ppid(cur, proc_root=proc_root)
+        if ppid is None or ppid <= 1 or ppid == cur:
+            break
+        cur = ppid
+    return None
+
+
+def _resolve_slurm_job_id_via_step_cgroup(
+    cgroup_text: str,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> str | None:
+    """Resolve Slurm Job ID for a reparented task via `<step_dir>/slurm/cgroup.procs` root `slurmstepd`."""
+    cg_rel = ""
+    for line in cgroup_text.splitlines():
+        if line.startswith("0::"):
+            cg_rel = line[3:].strip()
+            break
+    if not cg_rel:
+        return None
+    parts = [seg for seg in cg_rel.split("/") if seg and seg not in (".", "..")]
+    scope_idx: int | None = None
+    for i, seg in enumerate(parts):
+        if seg.startswith("slurmstepd"):
+            scope_idx = i
+            break
+    if scope_idx is None:
+        return None
+    for depth in range(len(parts), scope_idx + 1, -1):
+        procs_file = cgroup_root.joinpath(*parts[:depth], "slurm", "cgroup.procs")
+        try:
+            raw = procs_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for tok in raw.splitlines():
+            tok = tok.strip()
+            if not tok.isdigit():
+                continue
+            jid = _parse_slurmstepd_job_id_from_pid(int(tok), proc_root=proc_root)
+            if jid:
+                return jid
+    return None
+
+
+def _read_proc_starttime_at(pid: int | None, *, proc_root: Path = Path("/proc")) -> int | None:
+    if pid is None or pid <= 0:
+        return None
+    if proc_root == Path("/proc"):
+        return _read_proc_starttime(pid)
+    try:
+        text = (proc_root / str(int(pid)) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = text.rfind(")")
+    if rparen == -1:
+        return None
+    fields = text[rparen + 2 :].split()
+    if not fields or fields[0] == "Z" or len(fields) <= 19:
         return None
     try:
-        text = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace")
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _query_scontrol_pidinfo_job_id(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    """Authoritative fallback via `scontrol pidinfo <pid>`, cached by `(pid, proc_starttime_ticks)`."""
+    if pid <= 0:
+        return None
+    st_ticks = _read_proc_starttime_at(pid, proc_root=proc_root)
+    cache_key = (int(pid), st_ticks) if st_ticks is not None else None
+    if cache_key is not None:
+        with _SCONTROL_PIDINFO_CACHE_LOCK:
+            cached = _SCONTROL_PIDINFO_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            stale_same_pid = [k for k in _SCONTROL_PIDINFO_CACHE if k[0] == int(pid) and k[1] != st_ticks]
+            for k in stale_same_pid:
+                _SCONTROL_PIDINFO_CACHE.pop(k, None)
+
+    try:
+        proc = subprocess.run(
+            ["scontrol", "pidinfo", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    m = _SCONTROL_PIDINFO_JOB_RE.search(out)
+    if not m:
+        return None
+    job_id = m.group(1).strip() or None
+    if job_id and cache_key is not None:
+        with _SCONTROL_PIDINFO_CACHE_LOCK:
+            if len(_SCONTROL_PIDINFO_CACHE) >= _SCONTROL_PIDINFO_CACHE_MAX:
+                dead_keys = [
+                    k
+                    for k in list(_SCONTROL_PIDINFO_CACHE.keys())
+                    if _read_proc_starttime_at(k[0], proc_root=proc_root) != k[1]
+                ]
+                for k in dead_keys:
+                    _SCONTROL_PIDINFO_CACHE.pop(k, None)
+                if len(_SCONTROL_PIDINFO_CACHE) >= _SCONTROL_PIDINFO_CACHE_MAX:
+                    _SCONTROL_PIDINFO_CACHE.clear()
+            _SCONTROL_PIDINFO_CACHE[cache_key] = job_id
+    return job_id
+
+
+def _read_proc_slurm_cgroup_job_id(
+    pid: int,
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> str | None:
+    """Resolve authoritative Slurm Job ID from kernel-enforced Slurm cgroup membership.
+
+    Supports both legacy `/job_<id>` cgroup paths and Slurm 26.11 opaque cgroup/v2 paths
+    (e.g. `0::/system.slice/slurmstepd.scope/sCSXMB43059Z00/step_batch/user/task_0`)
+    without ever trusting spoofable `/proc/<pid>/environ`.
+    """
+    if pid <= 0:
+        return None
+    if proc_root == Path("/proc") and sys.platform != "linux":
+        return None
+    try:
+        text = (proc_root / str(int(pid)) / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     m = _SLURM_CGROUP_JOB_RE.search(text)
-    if not m:
+    if m:
+        return m.group(1).strip() or None
+    if "slurmstepd" not in text:
         return None
-    return m.group(1).strip() or None
+    jid = _resolve_slurm_job_id_via_ancestors(pid, proc_root=proc_root)
+    if jid:
+        return jid
+    jid = _resolve_slurm_job_id_via_step_cgroup(text, proc_root=proc_root, cgroup_root=cgroup_root)
+    if jid:
+        return jid
+    return _query_scontrol_pidinfo_job_id(pid, proc_root=proc_root)
 
 
 def _is_slurm_job_pid(pid: int) -> bool:
@@ -328,9 +554,13 @@ def _select_verified_slurm_job_id(
 def _verify_proc_slurm_job_id(pid: int, *, expected_job_id: str | None = None) -> str | None:
     """Verify a process's Slurm job ID via cgroup; refuse `/proc/<pid>/environ` fallback when Slurm cgroups exist."""
     cg_jid = _read_proc_slurm_cgroup_job_id(pid)
-    has_slurm = _host_has_slurm_cgroup(expected_job_id) if cg_jid is None else True
-    env_jid = _read_proc_slurm_job_id(pid) if (cg_jid is None and not has_slurm) else None
-    return _select_verified_slurm_job_id(cg_jid, env_jid, host_has_slurm_cgroup=has_slurm)
+    if cg_jid is not None:
+        return cg_jid
+    has_slurm = _host_has_slurm_cgroup(expected_job_id)
+    if has_slurm:
+        return None
+    env_jid = _read_proc_slurm_job_id(pid)
+    return _select_verified_slurm_job_id(None, env_jid, host_has_slurm_cgroup=False)
 
 
 def _proc_has_gate_loaded(pid: int | None) -> bool:
@@ -2238,10 +2468,17 @@ class PreemptDaemon:
                     raise ValueError("gpu_index is required")
                 gpu_idx = parse_strict_int(raw_gpu, "gpu_index")
                 trigger_val = str(req.get("trigger") or "control_api")
+                raw_term = (
+                    req["terminate_borrower"]
+                    if "terminate_borrower" in req
+                    else req.get("terminateBorrower")
+                )
+                term_val = parse_strict_bool(raw_term, "terminate_borrower") if raw_term is not None else None
                 res = self.reclaim_gpu(
                     gpu_idx,
                     reason=str(req.get("reason") or "control_reclaim"),
                     trigger=trigger_val,
+                    terminate_borrower=term_val,
                 )
                 return {"ok": True, "data": res}
             if action == "PROLOG_CLAIM":
@@ -2318,6 +2555,14 @@ class PreemptDaemon:
             return {"ok": False, "error": str(exc), "code": "NOT_FOUND"}
         except PermissionError as exc:
             return {"ok": False, "error": str(exc), "code": "FORBIDDEN"}
+        except GpuDisabledError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "code": "GPU_DISABLED",
+                "disabledReason": exc.disabled_reason,
+                "gpuIndex": exc.gpu_index,
+            }
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "code": "INVALID_ARGS"}
         except Exception as exc:
@@ -2370,6 +2615,7 @@ class PreemptDaemon:
                 owner.lent = False
                 owner.checkpointed = False
                 self.db.upsert_owner(owner)
+                self._last_decisions.pop(gpu_index, None)
                 sm = self._ensure_gpu_slot_locked(gpu_index)
                 if sm.state != GpuPreemptState.DISABLED:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
@@ -2395,6 +2641,7 @@ class PreemptDaemon:
                 owner.checkpointed = False
                 owner.vram_mib = 0
                 self._trackers[gpu_index].reset(owner_pid=None)
+                self._last_decisions.pop(gpu_index, None)
                 sm = self._ensure_gpu_slot_locked(gpu_index)
                 if sm.state != GpuPreemptState.DISABLED:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
@@ -2437,6 +2684,7 @@ class PreemptDaemon:
                 owner.lent = False
                 owner.checkpointed = False
                 self.db.upsert_owner(owner)
+                self._last_decisions.pop(gpu_index, None)
                 sm = self._ensure_gpu_slot_locked(gpu_index)
                 if sm.state != GpuPreemptState.DISABLED:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
@@ -2740,6 +2988,7 @@ class PreemptDaemon:
             with self._lock:
                 self._owners[phys_gpu] = owner
                 self._trackers[phys_gpu].reset(owner_pid=pid)
+                self._last_decisions.pop(phys_gpu, None)
                 self._ext_proc_streak.pop(phys_gpu, None)
                 if sm.state != GpuPreemptState.DISABLED:
                     if sm.can_transition(GpuPreemptState.OWNER_ACTIVE):
@@ -2959,6 +3208,7 @@ class PreemptDaemon:
                     owner_was_checkpointed = bool(owner.checkpointed)
                     self._owners.pop(gpu_index, None)
                     self._trackers[gpu_index].reset(owner_pid=None)
+                    self._last_decisions.pop(gpu_index, None)
                     if sm.state == GpuPreemptState.BORROWED_FROM_OWNER:
                         if gpu_index in self._active_borrow_by_gpu:
                             sm.state = GpuPreemptState.BORROWED_FROM_FREE
@@ -2998,8 +3248,8 @@ class PreemptDaemon:
         gpu_index: int,
         *,
         reason: str = "manual_reclaim",
-        trigger: str = "admin_api",
-        terminate_borrower: bool = False,
+        trigger: str = "manual",
+        terminate_borrower: bool | None = None,
         _gpu_resolved: bool = False,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -3041,14 +3291,21 @@ class PreemptDaemon:
                 if sm.can_transition(GpuPreemptState.RECLAIMING):
                     sm.transition(GpuPreemptState.RECLAIMING, reason=reason)
 
-            should_terminate = bool(terminate_borrower or trigger == "daemon_shutdown")
-            # Step 1: Freeze (or terminate on daemon_shutdown / freeze fallback) active borrower strictly under glock (NO self._lock held!)
+            admin_reclaim_free = trigger == "admin_api" and owner is None
+            should_terminate = bool(
+                terminate_borrower is True
+                or trigger == "daemon_shutdown"
+                or (borr is not None and not borr.auto_requeue)
+                or admin_reclaim_free
+            )
+            # Step 1: Freeze (or terminate on daemon_shutdown / autoRequeue=false / admin reclaim on free GPU) active borrower strictly under glock (NO self._lock held!)
             if borr is not None and borr.state == BorrowJobState.RUNNING:
                 if should_terminate:
                     self._terminate_borrower_locked(borr, suspend_before_kill=True, gpu_index=gpu_index)
                     now = _now_ms()
+                    requeue_after_terminate = bool(borr.auto_requeue and not admin_reclaim_free)
                     with self._lock:
-                        borr.state = BorrowJobState.QUEUED if borr.auto_requeue else BorrowJobState.CANCELLED
+                        borr.state = BorrowJobState.QUEUED if requeue_after_terminate else BorrowJobState.CANCELLED
                         borr.pid = None
                         borr.pgid = None
                         borr.pid_starttime_ticks = None
@@ -3291,11 +3548,30 @@ class PreemptDaemon:
 
         raw_ar = raw["auto_requeue"] if "auto_requeue" in raw else raw.get("autoRequeue", True)
         auto_requeue = parse_strict_bool(raw_ar, "autoRequeue", default=True)
+        raw_allow_disabled = (
+            raw["allow_queue_if_disabled"]
+            if "allow_queue_if_disabled" in raw
+            else raw.get("allowQueueIfDisabled", False)
+        )
+        allow_queue_if_disabled = parse_strict_bool(raw_allow_disabled, "allowQueueIfDisabled", default=False)
         user = str(raw.get("user") or os.environ.get("USER") or "rexp").strip()[:64]
         clean_env = sanitize_borrow_env(raw.get("env"))
 
         # Fail closed upfront if root daemon cannot drop privilege to a valid non-root POSIX user
         self._resolve_borrow_posix_account(user)
+
+        # Reject pinned submission to a currently DISABLED GPU (e.g. external_process) unless explicitly allowed
+        if gpu_index is not None and not allow_queue_if_disabled:
+            self._probe_once_if_needed()
+            with self._lock:
+                sm_check = self._ensure_gpu_slot_locked(gpu_index)
+                if sm_check.state == GpuPreemptState.DISABLED:
+                    disabled_reason = sm_check.disabled_reason or "disabled"
+                    raise GpuDisabledError(
+                        f"GPU_DISABLED: GPU {gpu_index} on {self.node_id} is currently disabled ({disabled_reason})",
+                        gpu_index=gpu_index,
+                        disabled_reason=disabled_reason,
+                    )
 
         now = _now_ms()
         job = BorrowJobRecord(
@@ -4087,6 +4363,7 @@ class PreemptDaemon:
                 if (
                     job.borrow_id not in claimed_ids
                     and job.state == BorrowJobState.FROZEN
+                    and job.auto_requeue
                     and job.gpu_index == gpu_index
                     and _pid_matches_starttime(job.pid, job.pid_starttime_ticks)
                 ):
@@ -4111,6 +4388,7 @@ class PreemptDaemon:
                     continue
                 if (
                     job.state == BorrowJobState.FROZEN
+                    and job.auto_requeue
                     and job.gpu_index == gpu_index
                     and _pid_matches_starttime(job.pid, job.pid_starttime_ticks)
                 ):
@@ -4623,6 +4901,7 @@ class PreemptDaemon:
                                 owner_reap.checkpointed = False
                                 owner_reap.vram_mib = 0
                                 self._trackers[g_idx].reset(owner_pid=None)
+                                self._last_decisions.pop(g_idx, None)
                                 if g_idx in self._active_borrow_by_gpu:
                                     owner_reap.lent = True
                                     if sm.state in (
@@ -4670,6 +4949,7 @@ class PreemptDaemon:
                                 owner_reap.checkpointed = False
                                 owner_reap.vram_mib = 0
                                 self._trackers[g_idx].reset(owner_pid=None)
+                                self._last_decisions.pop(g_idx, None)
                                 if sm.state in (GpuPreemptState.BORROWED_FROM_OWNER, GpuPreemptState.RECLAIMING):
                                     if g_idx in self._active_borrow_by_gpu:
                                         sm.state = GpuPreemptState.BORROWED_FROM_OWNER
@@ -4710,14 +4990,46 @@ class PreemptDaemon:
                     if owner is not None and owner.pid:
                         managed_pids.add(int(owner.pid))
                         managed_pids.update(_collect_process_tree_pids(owner.pid, owner.pgid))
+                    borr_tree_pids: set[int] = set()
                     if active_borr_now is not None and active_borr_now.pid:
-                        managed_pids.update(self._borrower_tree_pids(active_borr_now))
-                        managed_pids.add(int(active_borr_now.pid))
+                        borr_tree_pids.update(self._borrower_tree_pids(active_borr_now))
+                        borr_tree_pids.add(int(active_borr_now.pid))
+                        managed_pids.update(borr_tree_pids)
                     for fjob in frozen_on_gpu:
                         if fjob.pid:
                             managed_pids.add(int(fjob.pid))
                         for cpid in fjob.cuda_pids:
                             managed_pids.add(int(cpid))
+
+                    if active_borr_now is not None and active_borr_now.state == BorrowJobState.RUNNING and active_borr_now.pid:
+                        live_borr_cuda: list[int] = []
+                        for p in procs_by_gpu.get(g_idx, []):
+                            cand_pid = int(p.get("pid") or 0)
+                            if cand_pid <= 0:
+                                continue
+                            if cand_pid in borr_tree_pids or any(
+                                _is_pid_or_descendant(cand_pid, bp) for bp in borr_tree_pids
+                            ):
+                                live_borr_cuda.append(cand_pid)
+                        live_borr_cuda = sorted(set(live_borr_cuda))
+                        live_borr_sts: dict[int, int] = {}
+                        for cp in live_borr_cuda:
+                            st_ticks = _read_proc_starttime(cp)
+                            if st_ticks is not None:
+                                live_borr_sts[cp] = st_ticks
+                        with self._lock:
+                            if (
+                                active_borr_now.state == BorrowJobState.RUNNING
+                                and self._active_borrow_by_gpu.get(g_idx) == active_borr_now.borrow_id
+                                and (
+                                    active_borr_now.cuda_pids != live_borr_cuda
+                                    or active_borr_now.cuda_pid_starttimes != live_borr_sts
+                                )
+                            ):
+                                active_borr_now.cuda_pids = live_borr_cuda
+                                active_borr_now.cuda_pid_starttimes = live_borr_sts
+                                active_borr_now.updated_at_ms = _now_ms()
+                                self.db.upsert_borrow_job(active_borr_now)
 
                     ext_pids: list[int] = []
                     for p in procs_by_gpu.get(g_idx, []):
@@ -4951,9 +5263,9 @@ class PreemptDaemon:
                         "ownerJobId": owner.job_id if owner else None,
                         "ownerPid": owner.pid if owner else None,
                         "ownerVramMiB": owner.vram_mib if owner else 0,
-                        "ownerIdleStreakSec": dec.idle_streak_s if dec else 0.0,
-                        "effectiveMinIdleSec": dec.effective_threshold_s if dec else self.config.min_idle_s,
-                        "predictedIdleSec": dec.predicted_idle_s if dec else None,
+                        "ownerIdleStreakSec": dec.idle_streak_s if (owner is not None and dec is not None) else 0.0,
+                        "effectiveMinIdleSec": dec.effective_threshold_s if (owner is not None and dec is not None) else self.config.min_idle_s,
+                        "predictedIdleSec": dec.predicted_idle_s if (owner is not None and dec is not None) else None,
                         "borrowerJobId": borr.borrow_id if borr else None,
                         "borrowerName": borr.name if borr else None,
                         "borrowerPid": borr.pid if borr else None,

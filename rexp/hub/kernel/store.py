@@ -361,6 +361,61 @@ class TelemetryStore:
             except sqlite3.Error:
                 pass
 
+    def _load_health_report(self, node_id: str) -> dict[str, Any] | None:
+        with self._db_lock:
+            if self._closed:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT value_json FROM plugin_kv WHERE plugin_id = 'health' AND key = ?",
+                    (f"health:report:{node_id}",),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+        if not row or row["value_json"] is None:
+            return None
+        try:
+            parsed = json.loads(row["value_json"])
+        except (TypeError, ValueError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _persist_health_report(self, node_id: str, report: Mapping[str, Any]) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                payload = json.dumps(dict(report))
+            except (TypeError, ValueError):
+                return
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at)
+                        VALUES ('health', ?, ?, ?)
+                        ON CONFLICT(plugin_id, key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (f"health:report:{node_id}", payload, _now_ms()),
+                    )
+            except sqlite3.Error:
+                pass
+
+    def _delete_health_report(self, node_id: str) -> None:
+        with self._db_lock:
+            if self._closed:
+                return
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        "DELETE FROM plugin_kv WHERE plugin_id = 'health' AND key = ?",
+                        (f"health:report:{node_id}",),
+                    )
+            except sqlite3.Error:
+                pass
+
     def start_rollup(self) -> None:
         with self._lock:
             if self._rollup_thread and self._rollup_thread.is_alive():
@@ -403,6 +458,7 @@ class TelemetryStore:
         node_id = node["id"]
         base_features = list(node.get("features") or [])
         replaced_identity = False
+        should_hydrate_health = False
         with self._lock:
             prev_node = self.nodes.get(node_id)
             prev_rt = self.runtime.get(node_id)
@@ -418,6 +474,7 @@ class TelemetryStore:
                     replaced_identity = True
                     self._clear_node_trackers_locked(node_id)
             if prev_rt is None or replaced_identity:
+                should_hydrate_health = prev_rt is None and not replaced_identity
                 self.runtime[node_id] = {
                     "gpus": [],
                     "processes": [],
@@ -455,6 +512,14 @@ class TelemetryStore:
             out_copy = copy.deepcopy(node)
         if replaced_identity:
             self._delete_seen_real_gpu_indices(node_id)
+            self._delete_health_report(node_id)
+        elif should_hydrate_health:
+            persisted_health = self._load_health_report(node_id)
+            if persisted_health is not None:
+                with self._lock:
+                    rt = self.runtime.get(node_id)
+                    if rt is not None and rt.get("health") is None:
+                        rt["health"] = persisted_health
         if self.event_bus:
             self.event_bus.emit("node:upsert", out_copy)
         return out_copy
@@ -501,6 +566,7 @@ class TelemetryStore:
             self.history.pop(node_id, None)
             self._clear_node_trackers_locked(node_id)
         self._delete_seen_real_gpu_indices(node_id)
+        self._delete_health_report(node_id)
         if was_present and self.event_bus:
             self.event_bus.emit("node:remove", {"nodeId": node_id})
 
@@ -1366,6 +1432,7 @@ class TelemetryStore:
                 return
             rt["health"] = copy.deepcopy(dict(report))
             rep_copy = copy.deepcopy(rt["health"])
+        self._persist_health_report(node_id, rep_copy)
         if self.event_bus:
             self.event_bus.emit("health:update", {"nodeId": node_id, "report": rep_copy})
 

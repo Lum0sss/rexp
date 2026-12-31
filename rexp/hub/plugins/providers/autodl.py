@@ -8,6 +8,7 @@ normalizes bill currencies, and enforces strict `http(s)://` URL validation.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
+import copy
 import os
 from pathlib import Path
 import shlex
@@ -188,7 +189,7 @@ def _default_http_json(
     method: str = "GET",
     headers: Mapping[str, str] | None = None,
     body: Any = None,
-    timeout_s: float = 25.0,
+    timeout_s: float = 12.0,
     idempotent: bool = False,
     retries: int = DEFAULT_IDEMPOTENT_RETRIES,
     retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
@@ -233,10 +234,11 @@ class AutoDLProvider:
         app_version: str = "0.0.0",
         www_base: str | None = None,
         dev_base: str | None = None,
-        timeout_s: float = 25.0,
+        timeout_s: float = 12.0,
         non_gpu_price: float = 0.1,
         retries: int = DEFAULT_IDEMPOTENT_RETRIES,
         retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
+        wallet_cache_ttl_s: float = 30.0,
         http_client: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self._explicit_web_token = web_token
@@ -248,11 +250,13 @@ class AutoDLProvider:
         self.default_non_gpu_price = max(0.0, float(non_gpu_price))
         self.retries = max(0, int(retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._wallet_cache_ttl_s = max(0.0, float(wallet_cache_ttl_s))
         self._custom_http = http_client is not None
         self._http = http_client or _default_http_json
         self._cfg: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._tier_by_id: dict[str, str] = {}
+        self._wallet_cache: tuple[float, dict[str, Any]] | None = None
         self._tier_pool: ThreadPoolExecutor | None = None
 
     def _get_tier_pool(self) -> ThreadPoolExecutor:
@@ -615,10 +619,16 @@ class AutoDLProvider:
         )
         return {"configured": True, "provider": self.id, "instanceUuid": instance_uuid, "status": data}
 
-    def get_wallet(self) -> dict[str, Any]:
+    def get_wallet(self, *, force_refresh: bool = False) -> dict[str, Any]:
         web_tok = self._web_token()
         if not web_tok:
             return {"configured": False, "provider": self.id, "balance": None, "currency": "CNY"}
+        if not force_refresh and self._wallet_cache_ttl_s > 0.0:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._wallet_cache
+                if cached is not None and (now_m - cached[0]) < self._wallet_cache_ttl_s:
+                    return copy.deepcopy(cached[1])
         data = self._call(
             self._www_base,
             "/api/v1/wallet",
@@ -629,12 +639,16 @@ class AutoDLProvider:
         )
         raw_assets = (data or {}).get("assets") if isinstance(data, Mapping) else 0
         assets_milli = _float_or_default(raw_assets, 0.0)
-        return {
+        result = {
             "configured": True,
             "provider": self.id,
             "balance": round(assets_milli / 1000.0, 2),
             "currency": "CNY",
         }
+        if self._wallet_cache_ttl_s > 0.0:
+            with self._lock:
+                self._wallet_cache = (time.monotonic(), copy.deepcopy(result))
+        return result
 
     def list_bills(self, *, date_from: str = "", date_to: str = "", page_index: int = 1, page_size: int = 20) -> dict[str, Any]:
         web_tok = self._web_token()
@@ -707,6 +721,8 @@ class AutoDLProvider:
             if act not in pro_paths:
                 raise ValueError(f"Unsupported AutoDL Pro power action: {action!r}")
             data = self._call(self._dev_base, pro_paths[act], method="POST", body={"instance_uuid": instance_uuid}, token=dev_tok)
+            with self._lock:
+                self._wallet_cache = None
             return {"configured": True, "ok": True, "provider": self.id, "tier": "pro", "instanceId": instance_uuid, "action": act, "data": data}
 
         if not web_tok:
@@ -722,13 +738,19 @@ class AutoDLProvider:
             data = self._call(self._www_base, "/api/v1/instance/release", method="POST", body={"instance_uuid": instance_uuid}, token=web_tok, extra_headers=hdrs)
         else:
             raise ValueError(f"Unsupported AutoDL power action: {action!r}")
+        with self._lock:
+            self._wallet_cache = None
         return {"configured": True, "ok": True, "provider": self.id, "tier": "standard", "instanceId": instance_uuid, "action": act, "data": data}
 
     def start(self, ctx: Any) -> None:
         self._cfg = ctx.get_plugin_config() or {}
+        with self._lock:
+            self._wallet_cache = None
 
     def refresh(self, ctx: Any) -> None:
         self._cfg = ctx.get_plugin_config() or {}
+        with self._lock:
+            self._wallet_cache = None
 
     def stop(self) -> None:
         with self._lock:

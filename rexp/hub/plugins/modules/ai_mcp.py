@@ -3,7 +3,7 @@
 Implements:
 - `POST /mcp`, `GET /mcp` (405), `DELETE /mcp` (204) using pure Python stdlib JSON-RPC 2.0
   (and shared `execute_mcp_tool` helper reused by the FastAPI + official `FastMCP` ASGI server)
-- 30 unified in-process MCP tools (including `slurm_stage_files`, `slurm_job_logs`, `slurm_wait_jobs`, `slurm_update_job`, `slurm_reserve_node`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
+- 32 unified in-process MCP tools (including `slurm_stage_files`, `slurm_job_logs`, `slurm_wait_jobs`, `slurm_update_job`, `slurm_reserve_node`, `preemption_*`, `zone_storage_*`, `scnet_*`, and `cloud_slurm_*`) with strict
   viewer/writer/admin role boundaries, MCP tool annotations, own-PENDING direct cancellation, and mandatory `confirm=true` on destructive cancellations and cloud detachment
 - `GET /api/ai/skill` dynamically rendered from live `slurm_capabilities` and `zone_storage` (zero private IPs)
 - `GET /api/ai/config` with hardened Host / X-Forwarded-Proto validation & shell-quoted snippets
@@ -805,6 +805,11 @@ MCP_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                     "minLength": 1,
                     "maxLength": 32,
                     "description": "Optional replacement wall-time limit (e.g. 04:00:00).",
+                },
+                "comment": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "description": "Optional user note/comment to attach or clear on the job (preserves internal REXP tags).",
                 },
             },
             "required": ["job_id"],
@@ -2254,6 +2259,8 @@ def execute_mcp_tool(
                 patch_body["partition"] = str(args_dict["partition"]).strip()
             if args_dict.get("time_limit") is not None:
                 patch_body["timeLimit"] = str(args_dict["time_limit"]).strip()
+            if args_dict.get("comment") is not None:
+                patch_body["comment"] = str(args_dict["comment"])
             data = _dispatch_internal("PATCH", f"/api/plugins/jobs/{job_id}", body=patch_body)
             return _tool_result(data, is_error=False)
 

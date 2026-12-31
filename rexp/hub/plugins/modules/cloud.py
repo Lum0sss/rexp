@@ -875,11 +875,17 @@ class CloudModulePlugin:
         job_manager_id: str | None,
         require_cluster: bool = False,
         resolve_jm: bool = True,
+        force_refresh: bool = False,
     ) -> tuple[str, str]:
         raw_cid = str(cluster_id or "").strip()
         raw_jm = str(job_manager_id or "").strip()
         cid = _validate_hpc_ident(raw_cid, "clusterId") if raw_cid else ""
         jm_id = _validate_hpc_ident(raw_jm, "jobManagerId") if raw_jm else ""
+
+        def _list_clusters(target_cid: str) -> dict[str, Any]:
+            if _supports_kwarg(prov.list_hpc_clusters, "force_refresh"):
+                return prov.list_hpc_clusters(target_cid, force_refresh=force_refresh)
+            return prov.list_hpc_clusters(target_cid)
 
         if not cid:
             if require_cluster:
@@ -896,7 +902,7 @@ class CloudModulePlugin:
                     if not cand_cid:
                         continue
                     try:
-                        cl_res = prov.list_hpc_clusters(cand_cid)
+                        cl_res = _list_clusters(cand_cid)
                         clusters = list(cl_res.get("clusters") or [])
                         for item in clusters:
                             cand_jm = str(item.get("jobManagerId") or "").strip()
@@ -909,7 +915,7 @@ class CloudModulePlugin:
                 raise RouteError(404, "No authorized SCNet HPC cluster found", code="SCNET_CLUSTER_NOT_FOUND")
 
         if resolve_jm and not jm_id:
-            cl_res = prov.list_hpc_clusters(cid)
+            cl_res = _list_clusters(cid)
             clusters = list(cl_res.get("clusters") or [])
             for item in clusters:
                 cand_jm = str(item.get("jobManagerId") or "").strip()
@@ -1172,25 +1178,94 @@ class CloudModulePlugin:
                     prov = ctx.get_provider(pid)
                     found: Mapping[str, Any] | None = None
                     if prov is not None and hasattr(prov, "is_configured") and prov.is_configured():
-                        try:
-                            listed = prov.list_instances()
-                        except Exception as list_exc:
-                            if not (allow_non_running and allow_non_gpu):
-                                raise RuntimeError(
-                                    f"Failed to verify instance running state from {pid} provider: {list_exc}"
-                                ) from list_exc
-                            listed = {}
-                        if isinstance(listed, Mapping) and listed.get("error"):
-                            if not (allow_non_running and allow_non_gpu):
-                                raise RuntimeError(
-                                    f"Failed to verify instance running state from {pid} provider: {listed['error']}"
+                        match_ids = {inst_id}
+                        if pid == "colab" and hasattr(prov, "parse_instance_id"):
+                            try:
+                                c_acct, c_sess = prov.parse_instance_id(inst_id)
+                                match_ids.add(f"{c_acct}:{c_sess}")
+                            except Exception:
+                                pass
+
+                        listed: Mapping[str, Any] = {}
+                        used_fresh_cache = False
+                        fresh_ttl_s = self._resolve_fresh_ttl_s(ctx)
+                        if fresh_ttl_s > 0.0:
+                            now_m = time.monotonic()
+                            with self._fetch_lock:
+                                cached_entry = self._provider_cache.get(pid)
+                                if cached_entry is not None:
+                                    age_s = max(0.0, now_m - float(cached_entry.get("ts") or 0.0))
+                                    cached_state = cached_entry.get("state") or {}
+                                    if age_s <= fresh_ttl_s and not is_provider_snapshot_unhealthy(cached_state):
+                                        cached_match = next(
+                                            (
+                                                i
+                                                for i in (cached_entry.get("instances") or [])
+                                                if isinstance(i, Mapping) and str(i.get("id") or "") in match_ids
+                                            ),
+                                            None,
+                                        )
+                                        if isinstance(cached_match, Mapping):
+                                            found = copy.deepcopy(dict(cached_match))
+                                            used_fresh_cache = True
+                        if not used_fresh_cache:
+                            try:
+                                listed = prov.list_instances()
+                            except Exception as list_exc:
+                                if not (allow_non_running and allow_non_gpu):
+                                    raise RuntimeError(
+                                        f"Failed to verify instance running state from {pid} provider: {list_exc}"
+                                    ) from list_exc
+                                listed = {}
+                            if isinstance(listed, Mapping) and listed.get("error"):
+                                if not (allow_non_running and allow_non_gpu):
+                                    raise RuntimeError(
+                                        f"Failed to verify instance running state from {pid} provider: {listed['error']}"
+                                    )
+                            elif isinstance(listed, Mapping) and listed.get("configured"):
+                                snap_state: dict[str, Any] = {
+                                    "configured": True,
+                                    "enabled": True,
+                                    "message": listed.get("message", ""),
+                                }
+                                if listed.get("regionErrors"):
+                                    snap_state["regionErrors"] = dict(listed["regionErrors"])
+                                if listed.get("accountErrors"):
+                                    snap_state["accountErrors"] = dict(listed["accountErrors"])
+                                if not is_provider_snapshot_unhealthy(snap_state):
+                                    with self._fetch_lock:
+                                        if not self._stopped:
+                                            self._provider_cache[pid] = {
+                                                "ts": time.monotonic(),
+                                                "snapshotStartedAtMs": int(time.time() * 1000),
+                                                "instances": copy.deepcopy(list(listed.get("instances") or [])),
+                                                "state": snap_state,
+                                                "configured": True,
+                                            }
+                            candidate = next(
+                                (
+                                    i
+                                    for i in ((listed.get("instances") or []) if isinstance(listed, Mapping) else [])
+                                    if str(i.get("id") or "") in match_ids
+                                ),
+                                None,
+                            )
+                            if isinstance(candidate, Mapping):
+                                found = candidate
+
+                            list_authoritative = (
+                                isinstance(listed, Mapping)
+                                and bool(listed.get("configured"))
+                                and not listed.get("error")
+                                and not listed.get("regionErrors")
+                                and not listed.get("accountErrors")
+                            )
+                            if list_authoritative and found is None and not ssh_host:
+                                raise RouteError(
+                                    404,
+                                    f"Cloud instance {pid}/{inst_id} not found",
+                                    code="INSTANCE_NOT_FOUND",
                                 )
-                        candidate = next(
-                            (i for i in ((listed.get("instances") or []) if isinstance(listed, Mapping) else []) if str(i.get("id") or "") == inst_id),
-                            None,
-                        )
-                        if isinstance(candidate, Mapping):
-                            found = candidate
 
                         if found is not None:
                             inst_status = str(found.get("status") or "").strip().lower()
@@ -1479,7 +1554,19 @@ class CloudModulePlugin:
             prov = self._get_cloud_provider(ctx, pid)
             if not hasattr(prov, "get_wallet"):
                 return {"configured": prov.is_configured(), "provider": pid, "balance": None, "message": "Wallet API not supported by provider"}
+            q = req.get("query") or {}
+            raw_refresh = q.get("refresh") if "refresh" in q else q.get("force")
             try:
+                force_refresh = (
+                    parse_strict_bool(raw_refresh, "refresh", default=False)
+                    if raw_refresh is not None
+                    else False
+                )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PARAMETER") from exc
+            try:
+                if _supports_kwarg(prov.get_wallet, "force_refresh"):
+                    return prov.get_wallet(force_refresh=force_refresh)
                 return prov.get_wallet()
             except Exception as exc:
                 raise RouteError(502, str(exc)) from exc
@@ -1607,6 +1694,21 @@ class CloudModulePlugin:
             prov, is_mock = self._resolve_scnet_backend(ctx)
             q = req.get("query") or {}
             raw_cid = str(q.get("clusterId") or q.get("cluster_id") or "").strip() or None
+            raw_refresh = q.get("refresh") if "refresh" in q else q.get("force")
+            try:
+                force_refresh = (
+                    parse_strict_bool(raw_refresh, "refresh", default=False)
+                    if raw_refresh is not None
+                    else False
+                )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PARAMETER") from exc
+
+            def _call_list_clusters(target_cid: str) -> dict[str, Any]:
+                if _supports_kwarg(prov.list_hpc_clusters, "force_refresh"):
+                    return prov.list_hpc_clusters(target_cid, force_refresh=force_refresh)
+                return prov.list_hpc_clusters(target_cid)
+
             try:
                 if is_mock:
                     return prov.get_mock_scnet_hpc_clusters(cluster_id=raw_cid)
@@ -1621,7 +1723,7 @@ class CloudModulePlugin:
                             "clusters": [],
                             "message": "SCNet credentials not configured",
                         }
-                    res = prov.list_hpc_clusters(cid)
+                    res = _call_list_clusters(cid)
                     regions = prov.list_regions()
                     res["regions"] = regions or [{"clusterId": cid, "clusterName": cid}]
                     return res
@@ -1642,7 +1744,7 @@ class CloudModulePlugin:
                     if not cid:
                         continue
                     try:
-                        cl_res = prov.list_hpc_clusters(cid)
+                        cl_res = _call_list_clusters(cid)
                         for cl in list(cl_res.get("clusters") or []):
                             entry = dict(cl)
                             entry.setdefault("clusterName", reg.get("clusterName") or cid)
@@ -1667,6 +1769,15 @@ class CloudModulePlugin:
             q = req.get("query") or {}
             raw_cid = str(q.get("clusterId") or q.get("cluster_id") or "").strip() or None
             raw_jm = str(q.get("jobManagerId") or q.get("job_manager_id") or "").strip() or None
+            raw_refresh = q.get("refresh") if "refresh" in q else q.get("force")
+            try:
+                force_refresh = (
+                    parse_strict_bool(raw_refresh, "refresh", default=False)
+                    if raw_refresh is not None
+                    else False
+                )
+            except ValueError as exc:
+                raise RouteError(400, str(exc), code="INVALID_PARAMETER") from exc
             try:
                 if is_mock:
                     return prov.get_mock_scnet_hpc_queues(cluster_id=raw_cid, job_manager_id=raw_jm)
@@ -1687,7 +1798,10 @@ class CloudModulePlugin:
                     job_manager_id=raw_jm,
                     require_cluster=False,
                     resolve_jm=True,
+                    force_refresh=force_refresh,
                 )
+                if _supports_kwarg(prov.list_hpc_queues, "force_refresh"):
+                    return prov.list_hpc_queues(cid, jm_id, force_refresh=force_refresh)
                 return prov.list_hpc_queues(cid, jm_id)
             except Exception as exc:
                 raise _translate_scnet_error(exc) from exc

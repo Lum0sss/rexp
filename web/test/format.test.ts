@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatAgo, formatDuration, formatTick, formatTime, formatWatts, isNodeStale, percentOf, serverNow } from "../src/lib/format.ts";
+import { formatAgo, formatBytes, formatDuration, formatTick, formatTime, formatWatts, isNodeStale, percentOf, serverNow } from "../src/lib/format.ts";
 
 test("formatDuration never renders NaN / Infinity", () => {
   assert.equal(formatDuration(Number.NaN), "-");
@@ -42,4 +42,17 @@ test("staleness is judged on the hub clock: a skewed laptop clock flags nothing"
   assert.equal(isNodeStale(hubNow - 30_000, serverNow(offset, browserAhead)), true, "really old stays stale");
   assert.equal(isNodeStale(Number.NaN, hubNow), false);
   assert.equal(isNodeStale(0, hubNow), false, "never reported ≠ stale");
+});
+
+test("formatBytes adapts across B, KiB, MiB, and GiB without collapsing small images to 0.0 GiB", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(-42), "0 B");
+  assert.equal(formatBytes(Number.NaN), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1024), "1.0 KiB");
+  assert.equal(formatBytes(512 * 1024), "512 KiB");
+  assert.equal(formatBytes(Math.round(4.2 * 1024 ** 2)), "4.2 MiB");
+  assert.equal(formatBytes(45 * 1024 ** 2), "45 MiB");
+  assert.equal(formatBytes(6442450944), "6.0 GiB");
+  assert.equal(formatBytes(120 * 1024 ** 3), "120 GiB");
 });

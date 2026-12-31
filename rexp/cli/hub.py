@@ -1,6 +1,7 @@
 """Central Hub management and foreground service CLI (`rexp hub`)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,17 @@ import typer
 hub_app = typer.Typer(help="Unified Central Hub control plane (Web UI, REST/SSE API, MCP, and CLI).", no_args_is_help=True)
 slurm_app = typer.Typer(help="Submit and stage files for Slurm jobs via Central Hub.", no_args_is_help=True)
 hub_app.add_typer(slurm_app, name="slurm")
+
+
+@contextlib.contextmanager
+def _cli_error_guard():
+    from rexp.hub.client import HubClientError
+
+    try:
+        yield
+    except (HubClientError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
 
 def _hub_dir(directory: str | None) -> str:
@@ -199,7 +211,8 @@ def user_add(
     if not hub_dir and _has_remote_hub_target(url):
         from rexp.hub.client import HubClient
 
-        _out(HubClient(base_url=url).create_user(username, password, role=role, server_username=server_user, server_uid=server_uid))
+        with _cli_error_guard():
+            _out(HubClient(base_url=url).create_user(username, password, role=role, server_username=server_user, server_uid=server_uid))
         return
     from rexp.hub.store import HubStore
 
@@ -219,7 +232,8 @@ def user_list(
     if not hub_dir and _has_remote_hub_target(url):
         from rexp.hub.client import HubClient
 
-        _out(HubClient(base_url=url).list_users())
+        with _cli_error_guard():
+            _out(HubClient(base_url=url).list_users())
         return
     from rexp.hub.store import HubStore
 
@@ -240,7 +254,8 @@ def overview(
     if not hub_dir and _has_remote_hub_target(url):
         from rexp.hub.client import HubClient
 
-        _out(HubClient(base_url=url).overview())
+        with _cli_error_guard():
+            _out(HubClient(base_url=url).overview())
         return
     from rexp.hub.service import HubService
     from rexp.hub.store import HubStore
@@ -262,16 +277,17 @@ def login(
     """Authenticate against a remote Central Hub and save the session locally."""
     from rexp.hub.client import HubClient, save_hub_client_config
 
-    client = HubClient(base_url=url, token="", verify_tls=not insecure_tls)
-    session = client.login(username, password)
-    save_hub_client_config({
-        "url": client.base_url,
-        "token": session["token"],
-        "username": session["username"],
-        "role": session["role"],
-        "verify_tls": not insecure_tls,
-    })
-    _out({k: v for k, v in session.items() if k != "token"})
+    with _cli_error_guard():
+        client = HubClient(base_url=url, token="", verify_tls=not insecure_tls)
+        session = client.login(username, password)
+        save_hub_client_config({
+            "url": client.base_url,
+            "token": session["token"],
+            "username": session["username"],
+            "role": session["role"],
+            "verify_tls": not insecure_tls,
+        })
+        _out({k: v for k, v in session.items() if k != "token"})
 
 
 @hub_app.command("logout")
@@ -299,7 +315,8 @@ def me(url: str = typer.Option(None, "--url")):
     """Verify current remote Hub session identity and expiration."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).me())
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).me())
 
 
 @hub_app.command("runs")
@@ -315,7 +332,8 @@ def remote_runs(
     """List runs on a registered node via the remote Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_runs(node_id, page=page, page_size=page_size, status=status, search=search, mine=mine))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_runs(node_id, page=page, page_size=page_size, status=status, search=search, mine=mine))
 
 
 @hub_app.command("queue")
@@ -329,7 +347,8 @@ def remote_queue(
     """Inspect a node's dispatch queue via the remote Central Hub (full queue by default)."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_queue(node_id, page=page, page_size=page_size, mine=mine))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_queue(node_id, page=page, page_size=page_size, mine=mine))
 
 
 @hub_app.command("resources")
@@ -337,7 +356,8 @@ def remote_resources(node_id: str, url: str = typer.Option(None, "--url")):
     """Inspect live GPU/NPU utilization and process owners on a node via the Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_resources(node_id))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_resources(node_id))
 
 
 @hub_app.command("assets")
@@ -345,7 +365,8 @@ def remote_assets(node_id: str, url: str = typer.Option(None, "--url")):
     """List platform-managed models, datasets, and NAS shared roots on a node via the Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_assets(node_id))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_assets(node_id))
 
 
 @hub_app.command("placement-preview")
@@ -360,13 +381,14 @@ def placement_preview(
     """Preview which lab compute node the Central Hub would select for an experiment."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).preview_placement(
-        config_file=config,
-        gpu_count=gpu_count,
-        gpu_model=gpu_model,
-        min_vram_gb=min_vram_gb,
-        environment=environment,
-    ))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).preview_placement(
+            config_file=config,
+            gpu_count=gpu_count,
+            gpu_model=gpu_model,
+            min_vram_gb=min_vram_gb,
+            environment=environment,
+        ))
 
 
 @hub_app.command("submit")
@@ -380,7 +402,8 @@ def remote_submit(
     """Submit an experiment to a specific node or 'auto' (Hub selects the best matching node)."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).submit(node_id, project_dir, config, version=version))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).submit(node_id, project_dir, config, version=version))
 
 
 @hub_app.command("run")
@@ -394,13 +417,14 @@ def remote_run(
     """Inspect or manage a run on a node via the Central Hub."""
     from rexp.hub.client import HubClient
 
-    client = HubClient(base_url=url)
-    if not action:
-        _out(client.node_run(node_id, run_id))
-        return
     if action in ("cancel", "clean") and not yes:
         typer.confirm(f"{action} {node_id}/{run_id}?", abort=True)
-    _out(client.node_run_action(node_id, run_id, action, confirm=action in ("cancel", "clean")))
+    with _cli_error_guard():
+        client = HubClient(base_url=url)
+        if not action:
+            _out(client.node_run(node_id, run_id))
+            return
+        _out(client.node_run_action(node_id, run_id, action, confirm=action in ("cancel", "clean")))
 
 
 @hub_app.command("logs")
@@ -413,7 +437,8 @@ def remote_logs(
     """Read tail logs of a run on a node via the Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_logs(node_id, run_id, lines=lines))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_logs(node_id, run_id, lines=lines))
 
 
 @hub_app.command("results")
@@ -421,7 +446,8 @@ def remote_results(node_id: str, run_id: str, url: str = typer.Option(None, "--u
     """Read evaluation metrics, analysis summaries, and output file listing for a run via Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_run_results(node_id, run_id))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_run_results(node_id, run_id))
 
 
 @hub_app.command("read-file")
@@ -435,7 +461,8 @@ def remote_read_file(
     """Read a text/JSON output file inside a run directory via Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_read_file(node_id, run_id, path, max_bytes=max_bytes))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_read_file(node_id, run_id, path, max_bytes=max_bytes))
 
 
 @hub_app.command("evaluate")
@@ -448,7 +475,8 @@ def remote_evaluate(
     """Trigger evaluation script(s) for a run on a node via Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_evaluate(node_id, run_id, script=script))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_evaluate(node_id, run_id, script=script))
 
 
 @hub_app.command("analyze")
@@ -461,7 +489,8 @@ def remote_analyze(
     """Trigger analysis script(s) for a run on a node via Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).node_analyze(node_id, run_id, script=script))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).node_analyze(node_id, run_id, script=script))
 
 
 @hub_app.command("tune")
@@ -475,19 +504,20 @@ def remote_tune(
     """Inspect Ray Tune parameter searches or toggle yield-to-normal policy via Hub."""
     from rexp.hub.client import HubClient
 
-    client = HubClient(base_url=url)
-    if yield_to_normal is not None:
-        if not run_id or node_id == "all":
-            raise typer.BadParameter("Specify both <node_id> and <run_id> when changing Tune policy.")
-        _out(client.node_tune_policy(node_id, run_id, yield_to_normal))
-        return
-    if run_id:
-        _out(client.node_tune_summary(node_id, run_id))
-        return
-    if node_id == "all":
-        _out(client.cluster_tune(mine=mine))
-        return
-    _out(client.node_tune_list(node_id, mine=mine))
+    if yield_to_normal is not None and (not run_id or node_id == "all"):
+        raise typer.BadParameter("Specify both <node_id> and <run_id> when changing Tune policy.")
+    with _cli_error_guard():
+        client = HubClient(base_url=url)
+        if yield_to_normal is not None:
+            _out(client.node_tune_policy(node_id, run_id, yield_to_normal))
+            return
+        if run_id:
+            _out(client.node_tune_summary(node_id, run_id))
+            return
+        if node_id == "all":
+            _out(client.cluster_tune(mine=mine))
+            return
+        _out(client.node_tune_list(node_id, mine=mine))
 
 
 @hub_app.command("priority")
@@ -500,7 +530,8 @@ def remote_priority(
     """Adjust a run's scheduling priority on a node (Hub admin session required)."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).set_priority(node_id, run_id, priority))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).set_priority(node_id, run_id, priority))
 
 
 @hub_app.command("scheduler")
@@ -513,7 +544,8 @@ def remote_scheduler(
     """Inspect or start/stop a node's embedded scheduler via the Central Hub."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).scheduler(node_id, action, confirm_node_id=confirm_node_id))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).scheduler(node_id, action, confirm_node_id=confirm_node_id))
 
 
 @hub_app.command("join-token")
@@ -528,7 +560,8 @@ def join_token(
     if not hub_dir and _has_remote_hub_target(url):
         from rexp.hub.client import HubClient
 
-        _out(HubClient(base_url=url).create_join_token(node_id=node_id, description=description, ttl_seconds=ttl))
+        with _cli_error_guard():
+            _out(HubClient(base_url=url).create_join_token(node_id=node_id, description=description, ttl_seconds=ttl))
         return
     from rexp.hub.service import HubService
     from rexp.hub.store import HubStore
@@ -551,7 +584,8 @@ def cluster_runs_cmd(
     """Aggregate experiments across every registered lab node."""
     from rexp.hub.client import HubClient
 
-    _out(HubClient(base_url=url).cluster_runs(status=status, search=search, limit_per_node=limit_per_node, mine=mine))
+    with _cli_error_guard():
+        _out(HubClient(base_url=url).cluster_runs(status=status, search=search, limit_per_node=limit_per_node, mine=mine))
 
 
 @hub_app.command("expedite")
@@ -564,23 +598,33 @@ def expedite_cmd(
     """Admin-only: preview (or confirm with --confirm) a safe checkpoint preemption plan for a queued GPU run."""
     from rexp.hub.client import HubClient
 
-    client = HubClient(base_url=url)
-    plan = client.priority_plan(node_id, run_id)
-    if not confirm:
-        _out({"preview": plan, "confirmed": False, "hint": f"Re-run with --confirm to execute this plan for {node_id}/{run_id}"})
-        return
-    _out({"confirmed": True, "plan": client.expedite(node_id, run_id, plan)})
+    with _cli_error_guard():
+        client = HubClient(base_url=url)
+        plan = client.priority_plan(node_id, run_id)
+        if not confirm:
+            _out({"preview": plan, "confirmed": False, "hint": f"Re-run with --confirm to execute this plan for {node_id}/{run_id}"})
+            return
+        _out({"confirmed": True, "plan": client.expedite(node_id, run_id, plan)})
 
 
 @hub_app.command("mcp")
 def hub_mcp_cmd(
     url: str = typer.Option(None, "--url", help="Optional override for the Central Hub URL."),
     insecure_tls: bool = typer.Option(False, "--insecure-tls"),
+    include_legacy: bool = typer.Option(
+        False,
+        "--include-legacy",
+        help="Also expose deprecated legacy Node-Agent MCP tools alongside the 32 unified tools.",
+    ),
 ):
-    """Run the single-entry Central Hub stdio MCP server for AI Agents."""
+    """Run the single-entry Central Hub stdio MCP server for AI Agents (32 unified tools by default)."""
     from rexp.hub.mcp import run_hub_mcp
 
-    run_hub_mcp(base_url=url, verify_tls=False if insecure_tls else None)
+    run_hub_mcp(
+        base_url=url,
+        verify_tls=False if insecure_tls else None,
+        include_legacy=include_legacy,
+    )
 
 
 @slurm_app.command("stage")
@@ -934,3 +978,152 @@ def slurm_import_image_cmd(
     typer.echo(f"node:       {res.get('node', '')}")
     typer.echo(f"image:      {res.get('image', image)}")
     typer.echo(f"outputPath: {res.get('outputPath', '')}")
+
+
+@slurm_app.command("capabilities")
+def slurm_capabilities_cmd(
+    min_free_vram_gb: Optional[float] = typer.Option(None, "--min-free-vram-gb", help="Filter nodes with at least one GPU having >= N GiB free VRAM."),
+    include_env: bool = typer.Option(False, "--include-env", help="Include cached environment details per node."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Inspect Slurm partitions, nodes, GPU types, hardware features, and free VRAM availability."""
+    from rexp.hub.client import HubClient
+
+    with _cli_error_guard():
+        res = HubClient(base_url=hub_url).slurm_capabilities(
+            min_free_vram_gb=min_free_vram_gb,
+            include_env=include_env,
+        )
+
+    if json_output:
+        _out(res)
+        return
+    nodes = res.get("nodes") or []
+    parts = res.get("partitions") or []
+    typer.echo(f"partitions: {len(parts)}  nodes: {len(nodes)}")
+    for n in nodes:
+        name = str(n.get("name") or n.get("id") or "")
+        avail = n.get("availableGpus", 0)
+        total = n.get("totalGpus", 0)
+        state = str(n.get("state") or "-")
+        gtypes = ",".join(str(k) for k in (n.get("gpuTypes") or {}).keys()) or "-"
+        typer.echo(f"  {name}  state={state}  gpus={avail}/{total}  types={gtypes}")
+
+
+@slurm_app.command("jobs")
+def slurm_jobs_cmd(
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """List active (RUNNING/PENDING) Slurm jobs via Central Hub."""
+    from rexp.hub.client import HubClient
+
+    with _cli_error_guard():
+        res = HubClient(base_url=hub_url).slurm_jobs()
+
+    if json_output:
+        _out(res)
+        return
+    jobs = res.get("jobs") or []
+    if not jobs:
+        typer.echo("No active Slurm jobs.")
+        return
+    for j in jobs:
+        jid = str(j.get("jobId") or j.get("job_id") or j.get("id") or "")
+        st = str(j.get("state") or "-")
+        user = str(j.get("user") or j.get("userName") or "-")
+        part = str(j.get("partition") or "-")
+        nodes = str(j.get("nodes") or j.get("nodelist") or "-")
+        name = str(j.get("name") or "-")
+        typer.echo(f"{jid}  {st}  user={user}  part={part}  nodes={nodes}  name={name}")
+
+
+@slurm_app.command("history")
+def slurm_history_cmd(
+    limit: int = typer.Option(50, "--limit", help="Maximum number of historical Slurm jobs to return."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Query recent completed/cancelled/failed Slurm job history (`sacct`) via Central Hub."""
+    from rexp.hub.client import HubClient
+
+    with _cli_error_guard():
+        res = HubClient(base_url=hub_url).slurm_history(limit=limit)
+
+    if json_output:
+        _out(res)
+        return
+    jobs = res.get("jobs") or res.get("history") or []
+    if not jobs:
+        msg = res.get("warning") or res.get("message") or "No Slurm job history."
+        typer.echo(str(msg))
+        return
+    for j in jobs:
+        jid = str(j.get("jobId") or j.get("job_id") or j.get("id") or "")
+        st = str(j.get("state") or "-")
+        user = str(j.get("user") or j.get("userName") or "-")
+        exit_code = str(j.get("exitCode") or j.get("exit_code") or "-")
+        name = str(j.get("name") or "-")
+        typer.echo(f"{jid}  {st}  user={user}  exit={exit_code}  name={name}")
+
+
+@slurm_app.command("logs")
+def slurm_logs_cmd(
+    job_id: str = typer.Argument(..., help="Slurm job ID to fetch logs for."),
+    lines: int = typer.Option(200, "--lines", help="Number of tail lines to read."),
+    stream: str = typer.Option("stdout", "--stream", help="Log stream: stdout | stderr."),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Read tail stdout/stderr logs for a running or historical Slurm job via Central Hub."""
+    from rexp.hub.client import HubClient
+
+    clean_stream = stream.strip().lower()
+    if clean_stream not in ("stdout", "stderr"):
+        raise typer.BadParameter("--stream must be 'stdout' or 'stderr'.")
+    with _cli_error_guard():
+        res = HubClient(base_url=hub_url).slurm_job_logs(job_id, lines=lines, stream=clean_stream)
+
+    if json_output:
+        _out(res)
+        return
+    content = res.get("content")
+    if content is None:
+        content = res.get("logs", "")
+    if content:
+        typer.echo(str(content), nl=str(content).endswith("\n") is False)
+    else:
+        typer.echo(str(res.get("message") or "(empty log)"))
+
+
+@slurm_app.command("cancel")
+def slurm_cancel_cmd(
+    job_id: str = typer.Argument(..., help="Slurm job ID to cancel."),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "--confirm",
+        help="Confirm cancellation of running or non-PENDING jobs.",
+    ),
+    only_if_own_pending: bool = typer.Option(
+        False,
+        "--only-if-own-pending",
+        help="Only cancel if the job belongs to you and is still PENDING.",
+    ),
+    hub_url: Optional[str] = typer.Option(None, "--hub-url", help="Central Hub URL override."),
+    json_output: bool = typer.Option(False, "--json", help="Emit raw JSON response."),
+):
+    """Cancel a Slurm job via Central Hub (own PENDING jobs cancel directly; pass --yes for running jobs)."""
+    from rexp.hub.client import HubClient
+
+    if yes and only_if_own_pending:
+        raise typer.BadParameter("Cannot combine --yes/--confirm with --only-if-own-pending.")
+    eff_only_own_pending = True if only_if_own_pending else (not yes)
+    with _cli_error_guard():
+        res = HubClient(base_url=hub_url).slurm_cancel(job_id, only_if_own_pending=eff_only_own_pending)
+
+    if json_output:
+        _out(res)
+        return
+    typer.echo(f"jobId={res.get('jobId', job_id)}  cancelled={bool(res.get('ok', True))}")

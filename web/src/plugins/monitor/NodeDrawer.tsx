@@ -389,7 +389,7 @@ function NodeTags({ node, zoneLabels }: { node: NodeSnapshot; zoneLabels?: ZoneL
 
 /** GPU (identity, index, owner) | 算力 | 显存 | 温度 | 功耗 (+ clock / fan) | 调度 */
 const DETAIL_GRID =
-  "grid-cols-2 sm:grid-cols-[minmax(12rem,1.7fr)_minmax(4.5rem,0.7fr)_minmax(7rem,1fr)_3.75rem_minmax(5.5rem,0.8fr)_6.75rem]";
+  "grid-cols-2 sm:grid-cols-[minmax(10.5rem,1.4fr)_minmax(4rem,0.6fr)_minmax(6.5rem,0.9fr)_3.5rem_minmax(8.5rem,1.2fr)_6.75rem]";
 
 /**
  * A scheduler is registered and running. Unknown (plugin list not loaded yet) counts as "maybe":
@@ -733,9 +733,9 @@ function GpuDetailRow({ g, node, ctx, slot, now, jobs, isAdmin }: GpuRowProps) {
                 <span className="text-ink-4">{g.powerLimitW ? ` / ${Math.round(g.powerLimitW)} W` : " W"}</span>
               </div>
               <div className="mt-0.5 truncate text-[10.5px] text-ink-4" title="核心频率 / P-State / 风扇">
-                {g.clockGrMHz !== null ? `${Math.round(g.clockGrMHz)} MHz` : "- MHz"}
+                {g.clockGrMHz !== null ? `${Math.round(g.clockGrMHz)}MHz` : "-"}
                 {g.pstate ? ` / ${g.pstate}` : ""}
-                {g.fanPct !== null ? ` / 风扇 ${Math.round(g.fanPct)}%` : ""}
+                {g.fanPct !== null ? ` / 风扇${Math.round(g.fanPct)}%` : ""}
               </div>
             </div>
           </div>

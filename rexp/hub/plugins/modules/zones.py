@@ -300,6 +300,80 @@ def _inode_exhausted_warning(
     return f"Inode quota exhausted ({pct_text} used, {avail_i} free inodes); writes will fail with ENOSPC"
 
 
+_PROC_NFSD_EXPORTS_PATH = "/proc/fs/nfsd/exports"
+_ETC_EXPORTS_PATH = "/etc/exports"
+_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def _parse_nfs_export_paths(exports_file: str) -> list[str]:
+    """Safely parse exported directory paths from `/proc/fs/nfsd/exports` or `/etc/exports`."""
+    try:
+        with open(exports_file, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return []
+    paths: list[str] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith('"'):
+            end_q = line.find('"', 1)
+            if end_q <= 1:
+                continue
+            token = line[1:end_q]
+        else:
+            parts = line.split()
+            if not parts:
+                continue
+            token = parts[0]
+        unescaped = _OCTAL_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), token).strip()
+        if not unescaped:
+            continue
+        norm = os.path.normpath(unescaped)
+        if norm and norm != "/":
+            paths.append(norm)
+            try:
+                resolved = os.path.realpath(unescaped)
+                resolved_norm = os.path.normpath(resolved)
+                if resolved_norm and resolved_norm != "/" and resolved_norm != norm:
+                    paths.append(resolved_norm)
+            except OSError:
+                pass
+    return paths
+
+
+def _is_active_nfs_export(
+    clean_path: str,
+    root_real: str,
+    *,
+    proc_exports_path: str | None = None,
+    etc_exports_path: str | None = None,
+) -> bool:
+    """Return True if `clean_path` or `root_real` (or a non-root parent) is exported via local NFS."""
+    candidates: set[str] = set()
+    for raw in (clean_path, root_real):
+        if raw:
+            norm = os.path.normpath(raw)
+            if norm and norm != "/":
+                candidates.add(norm)
+    if not candidates:
+        return False
+
+    proc_path = _PROC_NFSD_EXPORTS_PATH if proc_exports_path is None else proc_exports_path
+    etc_path = _ETC_EXPORTS_PATH if etc_exports_path is None else etc_exports_path
+    for exports_file in (proc_path, etc_path):
+        if not exports_file:
+            continue
+        for exp in _parse_nfs_export_paths(exports_file):
+            exp_prefix = exp.rstrip("/") + "/"
+            exp_win_prefix = exp.rstrip("\\") + "\\"
+            for cand in candidates:
+                if cand == exp or cand.startswith(exp_prefix) or cand.startswith(exp_win_prefix):
+                    return True
+    return False
+
+
 def _probe_local_mount(
     mount_path: str,
     *,
@@ -400,6 +474,10 @@ def _probe_local_mount(
             "checkedAt": checked_at,
             "error": f"Resolved mount path is forbidden: {exc}",
         }
+
+    if not is_mount and _is_active_nfs_export(clean_path, root_real):
+        is_mount = True
+        check_method = "nfs_export"
 
     disk_usage: dict[str, int] | None = None
     try:
@@ -1570,6 +1648,13 @@ class ZonesModulePlugin:
                 zone_id = fallback_id
 
             had_override = zone_id in zones_map
+            if not had_override:
+                return {
+                    "ok": True,
+                    "zone": zone_id,
+                    "reset": False,
+                    "persisted": False,
+                }
             before = copy.deepcopy(zones_map.get(zone_id))
             zones_map.pop(zone_id, None)
             new_cfg = dict(cur_cfg)

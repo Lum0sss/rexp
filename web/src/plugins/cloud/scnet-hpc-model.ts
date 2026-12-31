@@ -116,6 +116,18 @@ function num(v: unknown): number | null {
   return null;
 }
 
+/** SCNet uses negative sentinels (e.g. `-1`) when a numeric queue/resource limit is unspecified or unlimited. */
+function nonNegNum(v: unknown): number | null {
+  const n = num(v);
+  return n !== null && n >= 0 ? n : null;
+}
+
+function wallTimeOrNull(v: unknown): string | null {
+  const s = str(v);
+  if (!s || /^-\d+(\.\d+)?$/.test(s)) return null;
+  return s;
+}
+
 function head(r: Raw) {
   return { configured: r.configured !== false, mock: r.mock === true, message: strOrNull(r.message) };
 }
@@ -153,11 +165,11 @@ export function normalizeHpcQueues(raw: unknown): HpcQueuesResponse {
   const queues = list(r.queues)
     .map((q) => ({
       name: str(q.name),
-      freeNodes: num(q.freeNodes),
-      totalNodes: num(q.totalNodes),
-      maxCpus: num(q.maxCpus),
-      maxDcu: num(q.maxDcu),
-      maxWallTime: strOrNull(q.maxWallTime),
+      freeNodes: nonNegNum(q.freeNodes),
+      totalNodes: nonNegNum(q.totalNodes),
+      maxCpus: nonNegNum(q.maxCpus),
+      maxDcu: nonNegNum(q.maxDcu),
+      maxWallTime: wallTimeOrNull(q.maxWallTime),
     }))
     .filter((q) => q.name);
   return {

@@ -142,7 +142,7 @@ export const NodeCard = memo(function NodeCard({ node, status, ctx, onSelect, cl
         {(status.state !== "live" || status.alert) && (
           <span
             data-testid="node-state-label"
-            className={cn("min-w-0 shrink truncate text-[11px] font-medium", TONE_TEXT[status.tone])}
+            className={cn("shrink-0 whitespace-nowrap text-[11px] font-medium", TONE_TEXT[status.tone])}
             title={status.detail}
           >
             {status.label}

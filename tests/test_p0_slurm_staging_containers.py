@@ -1292,6 +1292,88 @@ class TestP2LiveHardwareScriptHygiene(unittest.TestCase):
         finally:
             kernel.stop()
 
+    def test_p1_inline_staging_executable_flag_and_validation(self) -> None:
+        from rexp.hub.job_staging import build_deterministic_tar_gz
+
+        # 1. Direct build_deterministic_tar_gz: executable=True defaults mode to 0o755; False/omitted -> 0o644; explicit mode wins
+        blob, _manifest = build_deterministic_tar_gz(
+            [
+                {"path": "run.sh", "content": "#!/bin/sh\necho hi\n", "executable": True},
+                {"path": "helper.py", "content": "print(1)\n", "executable": False},
+                {"path": "data.txt", "content": "plain\n"},
+                {"path": "custom.sh", "content": "#!/bin/sh\n", "executable": True, "mode": "0750"},
+            ]
+        )
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+            modes = {m.name: (m.mode & 0o777) for m in tf.getmembers()}
+        self.assertEqual(modes["run.sh"], 0o755)
+        self.assertEqual(modes["helper.py"], 0o644)
+        self.assertEqual(modes["data.txt"], 0o644)
+        self.assertEqual(modes["custom.sh"], 0o750)
+
+        # Executable bit changes deterministic archive hash (no silent cache collision between 0o644 and 0o755)
+        blob_non_exec, _ = build_deterministic_tar_gz([{"path": "run.sh", "content": "#!/bin/sh\necho hi\n"}])
+        blob_exec, _ = build_deterministic_tar_gz(
+            [{"path": "run.sh", "content": "#!/bin/sh\necho hi\n", "executable": True}]
+        )
+        self.assertNotEqual(blob_non_exec, blob_exec)
+
+        # 2. Non-boolean executable raises ValueError
+        for bad_exec in ("true", "yes", 1, 0, ["x"]):
+            with self.subTest(bad_exec=bad_exec):
+                with self.assertRaises(ValueError):
+                    build_deterministic_tar_gz(
+                        [{"path": "run.sh", "content": "#!/bin/sh\n", "executable": bad_exec}]
+                    )
+
+        # 3. End-to-end HTTP router: POST /api/plugins/jobs/stages & inline stageFiles on submit
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="always")
+        try:
+            admin = AuthContext(user_id="admin", name="admin", role="admin")
+            ok_st, st_doc = kernel.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/stage",
+                body={
+                    "files": [{"path": "entry.sh", "content": "#!/bin/sh\necho ok\n", "executable": True}],
+                    "label": "exec-flag-test",
+                },
+                user=admin,
+            )
+            self.assertTrue(ok_st)
+            stage_id = st_doc["stageId"]
+            stage_store = get_stage_store(kernel)
+            blob_path = stage_store.get_stage_blob_path(stage_id)
+            self.assertIsNotNone(blob_path)
+            with tarfile.open(blob_path, mode="r:gz") as tf:
+                self.assertEqual(tf.getmember("entry.sh").mode & 0o777, 0o755)
+
+            # Non-bool executable via stage endpoint -> HTTP 400
+            with self.assertRaises(RouteError) as cm_stage:
+                kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/stage",
+                    body={"files": [{"path": "bad.sh", "content": "echo x\n", "executable": "yes"}]},
+                    user=admin,
+                )
+            self.assertEqual(cm_stage.exception.status, 400)
+
+            # Non-bool executable via inlineFiles on submit -> HTTP 400
+            with self.assertRaises(RouteError) as cm_sub:
+                kernel.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/submit",
+                    body={
+                        "name": "bad-exec-inline",
+                        "command": "./bad.sh",
+                        "cpus": 1,
+                        "inlineFiles": [{"path": "bad.sh", "content": "echo x\n", "executable": 1}],
+                    },
+                    user=admin,
+                )
+            self.assertEqual(cm_sub.exception.status, 400)
+        finally:
+            kernel.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

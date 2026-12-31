@@ -9,7 +9,9 @@ OpenSSH `ProxyCommand` generation. Gracefully degrades (`configured: False`,
 """
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -26,7 +28,103 @@ from urllib.parse import urlsplit, urlunsplit
 
 from rexp.hub.kernel.contracts import _is_secret_key_name, num_or_null
 
+_LOG = logging.getLogger("rexp.hub.providers.colab")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+_RICH_BOX_BORDER_CHARS = frozenset("╭╮╰╯─━═─┤├┬┴┼┌┐└┘│┃║❱ ")
+_RICH_FRAME_PREFIX_RE = re.compile(r"^\s*[│┃║❱]")
+_HOST_POSIX_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s'\"(\[:=]))"
+    r"(?:/(?:mnt|home|usr|opt|var|root|tmp|etc|Users|Library|srv|data)(?:/[^\s'\"\)\],;:]+)+|"
+    r"[^\s'\"\(\[,;:]*(?:site-packages|\.venv|venv)[/\\][^\s'\"\)\],;:]+)"
+)
+_HOST_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\(?:[^\s'\"\)\],;:]+\\)+[^\s'\"\)\],;:]*")
+_INLINE_PROXY_CRED_RE = re.compile(r"((?:https?|socks[45][ah]?)://)([^:@/\s]+):([^@/\s]+)@")
+_EXC_LINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning)\s*:\s*.+")
+
+
+def sanitize_colab_error(
+    raw_stderr: str,
+    raw_stdout: str = "",
+    *,
+    returncode: int | None = None,
+    context: str = "",
+) -> str:
+    """Extract a safe single-line root error summary without ANSI escapes, Rich tracebacks, or host paths."""
+    combined = (raw_stderr or "").strip() or (raw_stdout or "").strip()
+    if combined:
+        redacted_for_log = _INLINE_PROXY_CRED_RE.sub(r"\1<redacted>@", combined)
+        _LOG.warning(
+            "Colab CLI error (%s, rc=%s): %s",
+            context or "cli",
+            returncode,
+            redacted_for_log[:2000],
+        )
+
+    cleaned = _ANSI_ESCAPE_RE.sub("", combined)
+    cleaned = _INLINE_PROXY_CRED_RE.sub(r"\1<redacted>@", cleaned)
+
+    non_frame_lines: list[str] = []
+    fallback_lines: list[str] = []
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if set(line) <= _RICH_BOX_BORDER_CHARS:
+            continue
+        if _RICH_FRAME_PREFIX_RE.match(line):
+            inner = line.strip("│┃║❱╭╮╰╯─━═ ").strip()
+            if (
+                inner
+                and not inner.startswith("Traceback (most recent call last)")
+                and not re.match(r"^\d+\s+", inner)
+                and not re.match(r"^[^\s]+:\d+\s+in\s+", inner)
+                and not set(inner) <= set("^~- ")
+            ):
+                fallback_lines.append(inner)
+            continue
+        if (
+            line.startswith("Traceback (most recent call last)")
+            or line.startswith('File "')
+            or line.startswith("During handling of the above exception")
+            or line.startswith("The above exception was the direct cause")
+            or set(line) <= set("^~- ")
+        ):
+            continue
+        non_frame_lines.append(line)
+
+    def _scrub(text: str) -> str:
+        text = text.strip("╭╮╰╯─━═│┃║❱ ")
+        text = _HOST_POSIX_PATH_RE.sub("<path>", text)
+        text = _HOST_WIN_PATH_RE.sub("<path>", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > 240:
+            text = text[:237].rstrip() + "..."
+        return text
+
+    chosen = ""
+    for candidate_list in (non_frame_lines, fallback_lines):
+        for line in reversed(candidate_list):
+            if _EXC_LINE_RE.match(line):
+                chosen = _scrub(line)
+                break
+        if chosen:
+            break
+    if not chosen:
+        for candidate_list in (non_frame_lines, fallback_lines):
+            for line in reversed(candidate_list):
+                scrubbed = _scrub(line)
+                if scrubbed and scrubbed not in ("<path>", "Error", "Error:"):
+                    chosen = scrubbed
+                    break
+            if chosen:
+                break
+
+    if chosen:
+        return chosen
+    if returncode is not None:
+        return f"colab CLI exited with status {returncode}"
+    return "colab CLI request failed"
 _SAFE_ACCEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
 _SECRET_ENV_PREFIXES = ("AUTODL_", "SCNET_", "MORNAI_")
@@ -493,6 +591,9 @@ class ColabProvider:
         max_burn_rate: float | None = None,
         max_concurrency_per_account: int = 1,
         timeout_s: float = 60.0,
+        read_timeout_s: float | None = None,
+        sessions_cache_ttl_s: float = 20.0,
+        wallet_cache_ttl_s: float = 30.0,
     ) -> None:
         self._explicit_binary = _validate_binary_path(binary) if binary else None
         self._explicit_proxy = validate_proxy_url(proxy_url) if proxy_url else None
@@ -503,9 +604,22 @@ class ColabProvider:
         self._explicit_max_burn = validate_optional_positive_rate(max_burn_rate, "maxBurnRate")
         self._explicit_max_concurrency = max(1, int(max_concurrency_per_account))
         self.timeout_s = max(1.0, float(timeout_s))
+        self.read_timeout_s = max(
+            1.0,
+            float(read_timeout_s) if read_timeout_s is not None else min(self.timeout_s, 20.0),
+        )
+        self._sessions_cache_ttl_s = max(0.0, float(sessions_cache_ttl_s))
+        self._wallet_cache_ttl_s = max(0.0, float(wallet_cache_ttl_s))
         self._lock = threading.RLock()
         self._account_locks: dict[str, threading.Lock] = {}
         self._cfg: dict[str, Any] = {}
+        self._sessions_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._wallet_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    def _invalidate_read_caches(self) -> None:
+        with self._lock:
+            self._sessions_cache.clear()
+            self._wallet_cache.clear()
 
     def _get_account_lock(self, account: str) -> threading.Lock:
         with self._lock:
@@ -986,7 +1100,12 @@ class ColabProvider:
             },
         }
 
-    def list_sessions(self, *, account: str | None = None) -> dict[str, Any]:
+    def list_sessions(
+        self,
+        *,
+        account: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
         cli_ok = self.is_cli_available()
         if not cli_ok:
             return {
@@ -999,8 +1118,10 @@ class ColabProvider:
         settings = self._effective_settings()
         if account is not None:
             targets = [self.resolve_account(account)]
+            cache_key = targets[0]["name"]
         else:
             targets = [a for a in settings["accounts"].values() if self._account_has_token(a)]
+            cache_key = "__all__"
 
         if not targets or not any(self._account_has_token(a) for a in targets):
             return {
@@ -1011,6 +1132,13 @@ class ColabProvider:
                 "message": "Colab OAuth token not configured",
             }
 
+        if not force_refresh and self._sessions_cache_ttl_s > 0.0:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._sessions_cache.get(cache_key)
+                if cached is not None and (now_m - cached[0]) < self._sessions_cache_ttl_s:
+                    return copy.deepcopy(cached[1])
+
         sessions: list[dict[str, Any]] = []
         account_errors: dict[str, str] = {}
         for acct in targets:
@@ -1018,17 +1146,29 @@ class ColabProvider:
             if not self._account_has_token(acct):
                 continue
             try:
-                res = self.run_cli(["sessions", "--json"], account=acct_name, allow_json_fallback=True)
+                res = self.run_cli(
+                    ["sessions", "--json"],
+                    account=acct_name,
+                    timeout_s=self.read_timeout_s,
+                    allow_json_fallback=True,
+                )
                 if not res["ok"]:
-                    err_msg = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
-                    account_errors[acct_name] = err_msg
+                    account_errors[acct_name] = sanitize_colab_error(
+                        res["stderr"],
+                        res["stdout"],
+                        returncode=res["returncode"],
+                        context=f"sessions:{acct_name}",
+                    )
                     continue
                 parsed = parse_colab_sessions_output(res["stdout"], account=acct_name)
                 for sess in parsed:
                     sess["sshProxyCommand"] = self.ssh_proxy_command(sess["name"], account=acct_name)
                     sessions.append(sess)
             except Exception as exc:
-                account_errors[acct_name] = str(exc)
+                account_errors[acct_name] = sanitize_colab_error(
+                    str(exc),
+                    context=f"sessions:{acct_name}",
+                )
 
         out: dict[str, Any] = {
             "configured": True,
@@ -1038,6 +1178,9 @@ class ColabProvider:
         }
         if account_errors:
             out["accountErrors"] = account_errors
+        if self._sessions_cache_ttl_s > 0.0:
+            with self._lock:
+                self._sessions_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
         return out
 
     def list_instances(self, *, total_budget_s: float | None = None) -> dict[str, Any]:
@@ -1099,13 +1242,116 @@ class ColabProvider:
                 "tier": None,
                 "message": "google-colab-cli unavailable" if not cli_ok else "Colab OAuth token not configured",
             }
-        res = self.run_cli(["usage", "--json"], account=acct["name"], allow_json_fallback=True)
+        res = self.run_cli(
+            ["usage", "--json"],
+            account=acct["name"],
+            timeout_s=self.read_timeout_s,
+            allow_json_fallback=True,
+        )
         if not res["ok"]:
-            err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+            err = sanitize_colab_error(
+                res["stderr"],
+                res["stdout"],
+                returncode=res["returncode"],
+                context=f"usage:{acct['name']}",
+            )
             raise RuntimeError(f"colab usage failed for account '{acct['name']}': {err}")
         usage = parse_colab_usage_output(res["stdout"], account=acct["name"])
         usage["provider"] = self.id
         return usage
+
+    def get_wallet(
+        self,
+        *,
+        account: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return CCU wallet balance backed by `get_usage()`, aligned with `capabilities['billing'] = True`."""
+        cli_ok = self.is_cli_available()
+        if not cli_ok:
+            return {
+                "configured": False,
+                "cliAvailable": False,
+                "provider": self.id,
+                "balance": None,
+                "currency": "CCU",
+                "message": "google-colab-cli (`colab`) binary is not available",
+            }
+        settings = self._effective_settings()
+        if account is not None:
+            targets = [self.resolve_account(account)]
+            cache_key = targets[0]["name"]
+        else:
+            targets = [a for a in settings["accounts"].values() if self._account_has_token(a)]
+            cache_key = "__all__"
+
+        if not targets or not any(self._account_has_token(a) for a in targets):
+            return {
+                "configured": False,
+                "cliAvailable": True,
+                "provider": self.id,
+                "balance": None,
+                "currency": "CCU",
+                "message": "Colab OAuth token not configured",
+            }
+
+        if not force_refresh and self._wallet_cache_ttl_s > 0.0:
+            now_m = time.monotonic()
+            with self._lock:
+                cached = self._wallet_cache.get(cache_key)
+                if cached is not None and (now_m - cached[0]) < self._wallet_cache_ttl_s:
+                    return copy.deepcopy(cached[1])
+
+        account_wallets: list[dict[str, Any]] = []
+        account_errors: dict[str, str] = {}
+        balances: list[float] = []
+        for acct in targets:
+            acct_name = acct["name"]
+            if not self._account_has_token(acct):
+                continue
+            try:
+                usage = self.get_usage(account=acct_name)
+                bal = num_or_null(usage.get("ccuBalance"))
+                if bal is not None:
+                    balances.append(float(bal))
+                account_wallets.append(
+                    {
+                        "account": acct_name,
+                        "balance": round(float(bal), 3) if bal is not None else None,
+                        "burnRatePerHour": usage.get("burnRatePerHour"),
+                        "estimatedHoursRemaining": usage.get("estimatedHoursRemaining"),
+                        "tier": usage.get("tier"),
+                    }
+                )
+            except Exception as exc:
+                account_errors[acct_name] = sanitize_colab_error(
+                    str(exc),
+                    context=f"wallet:{acct_name}",
+                )
+
+        total_balance = round(sum(balances), 3) if balances else None
+        out: dict[str, Any] = {
+            "configured": True,
+            "cliAvailable": True,
+            "provider": self.id,
+            "balance": total_balance,
+            "currency": "CCU",
+            "accounts": account_wallets,
+        }
+        if len(account_wallets) == 1:
+            single = account_wallets[0]
+            out["account"] = single["account"]
+            out["burnRatePerHour"] = single["burnRatePerHour"]
+            out["estimatedHoursRemaining"] = single["estimatedHoursRemaining"]
+            out["tier"] = single["tier"]
+        if account_errors:
+            out["accountErrors"] = account_errors
+            if not account_wallets:
+                out["error"] = "; ".join(f"{k}: {v}" for k, v in account_errors.items())
+        if self._wallet_cache_ttl_s > 0.0:
+            with self._lock:
+                self._wallet_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
+        return out
 
     def check_ccu_guard(
         self,
@@ -1275,8 +1521,15 @@ class ColabProvider:
 
             res = self.run_cli(cli_args, account=acct_name, timeout_s=max(self.timeout_s, 210.0))
             if not res["ok"]:
-                err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+                err = sanitize_colab_error(
+                    res["stderr"],
+                    res["stdout"],
+                    returncode=res["returncode"],
+                    context=f"new:{acct_name}",
+                )
                 raise RuntimeError(f"colab new failed for account '{acct_name}': {err}")
+
+        self._invalidate_read_caches()
 
         parsed = _extract_json(res["stdout"])
         resolved_name = clean_name
@@ -1310,8 +1563,14 @@ class ColabProvider:
         _, acct = self._require_ready(account)
         res = self.run_cli(["stop", "-s", clean_name], account=acct["name"])
         if not res["ok"]:
-            err = (res["stderr"] or res["stdout"] or f"exit code {res['returncode']}").strip()
+            err = sanitize_colab_error(
+                res["stderr"],
+                res["stdout"],
+                returncode=res["returncode"],
+                context=f"stop:{acct['name']}",
+            )
             raise RuntimeError(f"colab stop failed for session '{clean_name}': {err}")
+        self._invalidate_read_caches()
         parsed = _extract_json(res["stdout"])
         return {
             "ok": True,
@@ -1382,6 +1641,8 @@ class ColabProvider:
         cfg = ctx.get_plugin_config() if ctx is not None else {}
         with self._lock:
             self._cfg = dict(cfg or {})
+            self._sessions_cache.clear()
+            self._wallet_cache.clear()
 
     def refresh(self, ctx: Any) -> None:
         self.start(ctx)

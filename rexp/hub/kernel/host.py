@@ -1317,13 +1317,17 @@ class PluginHost:
         if not self.on_demand.monitoring_active:
             self._detach_all_collectors()
             return
+        status_changed = False
         with self._lock:
             for entry in self.collectors.values():
-                if entry["enabled"]:
+                if entry["enabled"] and entry["status"] != "running":
                     entry["status"] = "running"
+                    status_changed = True
         for node in self.store.list_nodes():
             self._sync_collectors_for_node(node)
         self._publish_monitoring_state(self.get_monitoring_state())
+        if status_changed and not self._stopping:
+            self.event_bus.emit("plugin:status", self.get_plugin_statuses())
 
     def _detach_collectors_for_node(self, node_id: str) -> None:
         prefix = f"{node_id}:"
@@ -1341,6 +1345,7 @@ class PluginHost:
 
     def _detach_all_collectors(self) -> None:
         to_stop: list[Any] = []
+        status_changed = False
         with self._lock:
             for key in list(self._collector_handles.keys()):
                 handle = self._collector_handles.pop(key, None)
@@ -1349,6 +1354,7 @@ class PluginHost:
             for entry in self.collectors.values():
                 if entry["enabled"] and entry["status"] == "running":
                     entry["status"] = "standby"
+                    status_changed = True
         for handle in to_stop:
             try:
                 handle.stop()
@@ -1359,6 +1365,8 @@ class PluginHost:
             if node.get("ssh"):
                 for ch in ("gpu", "cpu"):
                     self.store.set_channel_status(node_id, ch, {"state": "idle", "error": "", "at": _now_ms()})
+        if status_changed and not self._stopping:
+            self.event_bus.emit("plugin:status", self.get_plugin_statuses())
 
     # ------------------------------------------------------------------
     # Introspection & Shutdown

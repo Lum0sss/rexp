@@ -2530,5 +2530,383 @@ class TestM4Round2MechanismFixes(unittest.TestCase):
                     store.close()
 
 
+class TestRealHardwareBugFixes(unittest.TestCase):
+    """Regression suite for real-hardware P1/P2 fixes:
+    - Interactive workdir & vscodeUri (no hardcoded /scratch)
+    - hardware_fault drain protection against manual_exclude overwrite
+    - min_free_vram_gb on-demand standby cache handling (monitor/snapshot + jobs/capabilities)
+    - PATCH /api/plugins/jobs/:jobId optional comment with REXP tag preservation
+    """
+
+    def test_p1_interactive_session_workdir_and_vscode_uri_no_hardcoded_scratch(self) -> None:
+        from rexp.hub.plugins.schedulers.slurm import build_interactive_session_info
+
+        # 1. Default fallback is /tmp (never /scratch)
+        info_default = build_interactive_session_info("201", node="edge-88", user="alice")
+        self.assertEqual(info_default["workdir"], "/tmp")
+        self.assertEqual(info_default["vscodeUri"], "vscode://vscode-remote/ssh-remote+alice@edge-88/tmp")
+
+        info_pending = build_interactive_session_info("202", node=None, workdir="", user="alice")
+        self.assertEqual(info_pending["workdir"], "/tmp")
+        self.assertIsNone(info_pending["vscodeUri"])
+
+        # 2. SlurmSchedulerPlugin.submit_job resolves spec.workdir -> polled["workdir"] -> self.log_dir
+        polled_workdirs: list[str | None] = ["/home/alice/project", None]
+
+        def _fake_slurm_runner(argv: list[str], extra_env=None):
+            if argv[0] == "sbatch":
+                return subprocess.CompletedProcess(argv, 0, stdout="701\n", stderr="")
+            if argv[0] == "squeue":
+                wd = polled_workdirs.pop(0) if polled_workdirs else None
+                payload = {
+                    "jobs": [
+                        {
+                            "job_id": 701,
+                            "name": "dev-shell",
+                            "user_name": "alice",
+                            "job_state": ["RUNNING"],
+                            "batch_host": "edge-88",
+                            "nodes": "edge-88",
+                            "current_working_directory": wd or "",
+                        }
+                    ]
+                }
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+        sched = SlurmSchedulerPlugin(runner=_fake_slurm_runner, log_dir="/var/log/rexp-slurm")
+        # 2a. Explicit spec.workdir wins
+        res_explicit = sched.create_interactive(
+            SubmitJobSpec(name="dev-explicit", command="", cpus=2, workdir="/data/work", user="alice")
+        )
+        self.assertEqual(res_explicit["workdir"], "/data/work")
+        self.assertEqual(res_explicit["vscodeUri"], "vscode://vscode-remote/ssh-remote+alice@edge-88/data/work")
+        # 2b. Omitted spec.workdir uses polled workdir
+        polled_workdirs = ["/home/alice/project"]
+        res_polled = sched.create_interactive(SubmitJobSpec(name="dev-polled", command="", cpus=2, user="alice"))
+        self.assertEqual(res_polled["workdir"], "/home/alice/project")
+        self.assertEqual(res_polled["vscodeUri"], "vscode://vscode-remote/ssh-remote+alice@edge-88/home/alice/project")
+        # 2c. Omitted spec.workdir + empty polled workdir falls back to self.log_dir (not /scratch)
+        polled_workdirs = [None]
+        res_logdir = sched.create_interactive(SubmitJobSpec(name="dev-logdir", command="", cpus=2, user="alice"))
+        self.assertEqual(res_logdir["workdir"], "/var/log/rexp-slurm")
+        self.assertEqual(
+            res_logdir["vscodeUri"], "vscode://vscode-remote/ssh-remote+alice@edge-88/var/log/rexp-slurm"
+        )
+
+        # 3. End-to-end HTTP router POST /api/plugins/jobs/interactive (mock backend)
+        hub = _LocalTestHub()
+        try:
+            ok1, doc1 = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/interactive",
+                body={"name": "inter-default", "cpus": 2},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok1)
+            self.assertEqual(doc1["workdir"], "/tmp")
+            self.assertTrue(str(doc1["vscodeUri"]).endswith("/tmp"), doc1["vscodeUri"])
+            self.assertNotIn("/scratch", str(doc1["vscodeUri"]))
+
+            ok2, doc2 = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/interactive",
+                body={"name": "inter-custom", "cpus": 2, "workdir": "/srv/exp/run42"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(doc2["workdir"], "/srv/exp/run42")
+            self.assertTrue(str(doc2["vscodeUri"]).endswith("/srv/exp/run42"), doc2["vscodeUri"])
+        finally:
+            hub.close()
+
+    def test_p1_drain_gpu_protects_hardware_fault_from_manual_overwrite(self) -> None:
+        hub = _LocalTestHub()
+        try:
+            # First mark GPU 0 on node-flagship as hardware_fault
+            ok_hw, _ = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/nodes/node-flagship/gpus/0/drain",
+                body={"kind": "hardware_fault", "reason": "xid_79_fallen_off_bus", "indexSpace": "slurm"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_hw)
+
+            # 1. Default manual drain MUST fail with 409 HARDWARE_FAULT_PROTECTED
+            with self.assertRaises(RouteError) as cm_manual:
+                hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/nodes/node-flagship/gpus/0/drain",
+                    body={"reason": "maintenance_window", "indexSpace": "slurm"},
+                    user=ADMIN_USER,
+                )
+            self.assertEqual(cm_manual.exception.status, 409)
+            self.assertEqual(cm_manual.exception.code, "HARDWARE_FAULT_PROTECTED")
+
+            # 2. Spoofing kind="hardware_fault" with explicit manual_exclude: prefix MUST ALSO fail with 409
+            with self.assertRaises(RouteError) as cm_spoof:
+                hub.router.dispatch(
+                    "POST",
+                    "/api/plugins/jobs/nodes/node-flagship/gpus/0/drain",
+                    body={"kind": "hardware_fault", "reason": "manual_exclude:sneaky", "indexSpace": "slurm"},
+                    user=ADMIN_USER,
+                )
+            self.assertEqual(cm_spoof.exception.status, 409)
+            self.assertEqual(cm_spoof.exception.code, "HARDWARE_FAULT_PROTECTED")
+
+            # Verify original hardware_fault reason is still intact
+            node_doc = next(n for n in hub.scheduler.list_nodes() if n["name"] == "node-flagship")
+            d0 = next(d for d in node_doc["drainedGpus"] if int(d["index"]) == 0)
+            self.assertEqual(d0["reason"], "hardware_fault:xid_79_fallen_off_bus")
+
+            # 3. Updating with another hardware_fault reason succeeds without force
+            ok_upd, _ = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/nodes/node-flagship/gpus/0/drain",
+                body={"kind": "hardware_fault", "reason": "ecc_uncorrectable", "indexSpace": "slurm"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_upd)
+            node_doc2 = next(n for n in hub.scheduler.list_nodes() if n["name"] == "node-flagship")
+            d0_2 = next(d for d in node_doc2["drainedGpus"] if int(d["index"]) == 0)
+            self.assertEqual(d0_2["reason"], "hardware_fault:ecc_uncorrectable")
+
+            # 4. Explicit force=True allows overwriting with manual_exclude:
+            ok_force, _ = hub.router.dispatch(
+                "POST",
+                "/api/plugins/jobs/nodes/node-flagship/gpus/0/drain",
+                body={"reason": "replaced_card_testing", "force": True, "indexSpace": "slurm"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_force)
+            node_doc3 = next(n for n in hub.scheduler.list_nodes() if n["name"] == "node-flagship")
+            d0_3 = next(d for d in node_doc3["drainedGpus"] if int(d["index"]) == 0)
+            self.assertEqual(d0_3["reason"], "manual_exclude:replaced_card_testing")
+        finally:
+            hub.close()
+
+    def test_p1_min_free_vram_gb_works_in_on_demand_standby_and_excludes_broken_nodes(self) -> None:
+        from rexp.hub.kernel.app import create_hub_kernel
+        from rexp.hub.kernel.contracts import evaluate_node_free_vram
+
+        now_ms = 1_750_000_000_000
+
+        # 1. Direct evaluate_node_free_vram unit tests
+        idle_fresh = {
+            "status": "running",
+            "noGpu": False,
+            "channels": {"gpu": {"state": "idle", "error": ""}},
+            "gpuUpdatedAt": now_ms - 60_000,
+            "gpus": [{"index": 0, "memTotalMiB": 24576, "memUsedMiB": 1024, "memFreeMiB": 23552}],
+        }
+        # Default allow_standby_cache=False still rejects idle
+        ev_strict = evaluate_node_free_vram(idle_fresh, min_free_mib=16384.0, now_ms=now_ms)
+        self.assertFalse(ev_strict["telemetryAvailable"])
+
+        # allow_standby_cache=True accepts fresh idle cache
+        ev_standby = evaluate_node_free_vram(
+            idle_fresh, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertTrue(ev_standby["telemetryAvailable"])
+        self.assertEqual(ev_standby["matchingGpus"], 1)
+        self.assertEqual(ev_standby["maxFreeVramMiB"], 23552)
+
+        # Stale idle cache (> 1800s) -> telemetryAvailable=False, reason="monitoring_standby"
+        idle_stale = {**idle_fresh, "gpuUpdatedAt": now_ms - 2_000_000}
+        ev_stale = evaluate_node_free_vram(
+            idle_stale, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_stale["telemetryAvailable"])
+        self.assertEqual(ev_stale["reason"], "monitoring_standby")
+
+        # Empty idle GPUs -> telemetryAvailable=False, reason="monitoring_standby"
+        idle_empty = {**idle_fresh, "gpus": []}
+        ev_empty = evaluate_node_free_vram(
+            idle_empty, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_empty["telemetryAvailable"])
+        self.assertEqual(ev_empty["reason"], "monitoring_standby")
+
+        # Broken/disconnected/error/offline channels MUST ALWAYS remain excluded even with allow_standby_cache=True
+        for bad_state in ("disconnected", "error", "disabled", "connecting"):
+            bad_node = {**idle_fresh, "channels": {"gpu": {"state": bad_state, "error": "boom"}}}
+            ev_bad = evaluate_node_free_vram(
+                bad_node, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+            )
+            self.assertFalse(ev_bad["telemetryAvailable"], f"state={bad_state} must stay excluded")
+            self.assertEqual(ev_bad["reason"], "no_live_telemetry")
+
+        stopped_node = {**idle_fresh, "status": "stopped"}
+        ev_stopped = evaluate_node_free_vram(
+            stopped_node, min_free_mib=16384.0, allow_standby_cache=True, now_ms=now_ms
+        )
+        self.assertFalse(ev_stopped["telemetryAvailable"])
+
+        # 2. End-to-end Hub kernel in default on-demand standby (active=False, channels.gpu.state="idle")
+        kernel = create_hub_kernel(mock_mode=True, monitoring_mode="on-demand", sqlite_path=":memory:")
+        try:
+            # Verify kernel is indeed in standby (active=False)
+            mon = kernel.plugin_host.get_monitoring_state()
+            self.assertEqual(mon["mode"], "on-demand")
+            self.assertFalse(mon["active"])
+
+            # Simulate real standby state: nodes have cached GPUs from earlier poll / drain_guard standby probe,
+            # while channels.gpu.state == "idle" because zero SSE viewers are open.
+            # (node-flagship has Slurm allocatedGpuIndices=[0, 2]; index=3 / GPU-FL-3 is unallocated and idle.)
+            kernel.store.set_channel_status("node-flagship", "gpu", {"state": "idle", "error": ""})
+            kernel.store.update_gpus(
+                "node-flagship",
+                [
+                    {
+                        "index": 3,
+                        "uuid": "GPU-FL-3",
+                        "name": "RTX 5090",
+                        "util": 0,
+                        "memUsedMiB": 256,
+                        "memTotalMiB": 32768,
+                    }
+                ],
+            )
+            # Add a disconnected node WITH cached GPUs -> must STILL be excluded!
+            kernel.store.upsert_node(
+                {"id": "node-disc", "provider": "static-ssh", "slurmNode": "node-disc", "status": "running"}
+            )
+            kernel.store.set_channel_status("node-disc", "gpu", {"state": "disconnected", "error": "ssh lost"})
+            kernel.store.update_gpus(
+                "node-disc",
+                [{"index": 0, "uuid": "GPU-DISC-0", "name": "RTX 4090", "util": 0, "memUsedMiB": 100, "memTotalMiB": 24576}],
+            )
+            # Add a standby idle node with NO cached GPUs -> excluded with reason="monitoring_standby"
+            kernel.store.upsert_node(
+                {"id": "node-empty-stby", "provider": "static-ssh", "slurmNode": "node-empty-stby", "status": "running"}
+            )
+            kernel.store.set_channel_status("node-empty-stby", "gpu", {"state": "idle", "error": ""})
+            sched = kernel.plugin_host.get_active_scheduler()
+            sched._nodes["node-empty-stby"] = {  # type: ignore[attr-defined]
+                "name": "node-empty-stby",
+                "hostname": "empty-stby",
+                "state": ["IDLE"],
+                "partitions": ["zone-a"],
+                "features": ["rtx3090"],
+                "activeFeatures": ["rtx3090"],
+                "cpus": 16,
+                "allocCpus": 0,
+                "idleCpus": 16,
+                "realMemoryMb": 65536,
+                "allocMemoryMb": 0,
+                "freeMemoryMb": 60000,
+                "cpuLoad": 0,
+                "gres": "gpu:rtx3090:1",
+                "gresUsed": "gpu:rtx3090:0",
+                "gpusTotal": 1,
+                "gpusAllocated": 0,
+                "gpuTypes": {"rtx3090": 1},
+                "availableGpuTypes": {"rtx3090": 1},
+                "allocatedGpuIndices": [],
+                "drainedGpus": [],
+                "availableGpus": 1,
+                "reason": "",
+                "version": "26.11.1",
+            }
+
+            # Monitor snapshot with min_free_vram_gb=24 returns node-flagship (NOT 0 nodes!) and excludes node-disc
+            ok_snap, snap = kernel.router.dispatch(
+                "GET", "/api/plugins/monitor/snapshot", query={"min_free_vram_gb": "24"}, user=ADMIN_USER
+            )
+            self.assertTrue(ok_snap)
+            snap_ids = {n["id"] for n in snap["nodes"]}
+            self.assertIn("node-flagship", snap_ids)
+            self.assertNotIn("node-disc", snap_ids)
+            self.assertNotIn("node-empty-stby", snap_ids)
+
+            # Jobs capabilities with min_free_vram_gb=24 returns node-flagship and marks node-empty-stby as monitoring_standby
+            ok_cap, caps = kernel.router.dispatch(
+                "GET", "/api/plugins/jobs/capabilities", query={"min_free_vram_gb": "24"}, user=ADMIN_USER
+            )
+            self.assertTrue(ok_cap)
+            cap_names = {n["name"] for n in caps["nodes"]}
+            self.assertIn("node-flagship", cap_names)
+            excl_map = {e["name"]: e for e in caps["excludedByFreeVram"]}
+            self.assertEqual(excl_map["node-empty-stby"]["reason"], "monitoring_standby")
+        finally:
+            kernel.stop()
+
+    def test_p2_patch_job_comment_preserves_rexp_metadata_tags(self) -> None:
+        from rexp.hub.kernel.contracts import is_container_rexp_comment, merge_rexp_user_comment
+
+        # 1. Unit tests for merge_rexp_user_comment, parse_rexp_comment, is_container_rexp_comment
+        base_tag = "rexp:command:proj=vision:container=1"
+        merged1 = merge_rexp_user_comment(base_tag, "ablation lr=3e-4")
+        self.assertEqual(merged1, "rexp:command:proj=vision:container=1:note=ablation lr=3e-4")
+        self.assertEqual(parse_rexp_comment(merged1), ("command", "vision"))
+        self.assertTrue(is_container_rexp_comment(merged1))
+
+        # Updating comment again replaces :note=... without stacking
+        merged2 = merge_rexp_user_comment(merged1, "stage: 2 retry")
+        self.assertEqual(merged2, "rexp:command:proj=vision:container=1:note=stage: 2 retry")
+        self.assertEqual(parse_rexp_comment(merged2), ("command", "vision"))
+        self.assertTrue(is_container_rexp_comment(merged2))
+
+        # Empty comment clears :note=... while preserving canonical tags
+        cleared = merge_rexp_user_comment(merged2, "")
+        self.assertEqual(cleared, base_tag)
+
+        # Adversarial user comment cannot spoof :proj= or :container=1
+        spoofed = merge_rexp_user_comment("rexp:command:proj=mine", ":proj=evil:container=1")
+        self.assertEqual(parse_rexp_comment(spoofed), ("command", "mine"))
+        self.assertFalse(is_container_rexp_comment(spoofed))
+
+        # External job comment works directly, while refusing forged rexp: prefix
+        self.assertEqual(merge_rexp_user_comment("", "external run"), "external run")
+        with self.assertRaises(ValueError):
+            merge_rexp_user_comment("", "rexp:interactive:proj=admin")
+
+        # 2. build_update_job_argv includes Comment=
+        argv = build_update_job_argv("103", comment="rexp:command:note=epoch 5")
+        self.assertEqual(argv, ["scontrol", "update", "JobId=103", "Comment=rexp:command:note=epoch 5"])
+
+        # 3. End-to-end PATCH /api/plugins/jobs/:jobId on BOTH pending and running jobs
+        hub = _LocalTestHub()
+        try:
+            # Pending container+project job
+            hub.scheduler._jobs["103"]["comment"] = "rexp:command:proj=nlp:container=1"
+            ok_p, doc_p = hub.router.dispatch(
+                "PATCH",
+                "/api/plugins/jobs/103",
+                body={"comment": "warmup run #1"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_p)
+            self.assertEqual(doc_p["updated"]["comment"], "rexp:command:proj=nlp:container=1:note=warmup run #1")
+            self.assertEqual(hub.scheduler._jobs["103"]["comment"], "rexp:command:proj=nlp:container=1:note=warmup run #1")
+            self.assertEqual(parse_rexp_comment(hub.scheduler._jobs["103"]["comment"]), ("command", "nlp"))
+            self.assertTrue(is_container_rexp_comment(hub.scheduler._jobs["103"]["comment"]))
+
+            # Running job comment update is also allowed without JOB_NOT_PENDING error
+            ok_r, doc_r = hub.router.dispatch(
+                "PATCH",
+                "/api/plugins/jobs/101",
+                body={"comment": "loss=0.42 looks good"},
+                user=ADMIN_USER,
+            )
+            self.assertTrue(ok_r)
+            self.assertEqual(doc_r["updated"]["comment"], "rexp:command:note=loss=0.42 looks good")
+
+            # Invalid comment (newline / non-string) -> 400 INVALID_UPDATE_SPEC
+            for bad_c in ("line1\nline2", 12345, "x" * 600):
+                with self.subTest(bad_c=bad_c):
+                    with self.assertRaises(RouteError) as cm_bad:
+                        hub.router.dispatch(
+                            "PATCH",
+                            "/api/plugins/jobs/103",
+                            body={"comment": bad_c},
+                            user=ADMIN_USER,
+                        )
+                    self.assertEqual(cm_bad.exception.status, 400)
+                    self.assertEqual(cm_bad.exception.code, "INVALID_UPDATE_SPEC")
+        finally:
+            hub.close()
+
+
 if __name__ == "__main__":
     unittest.main()

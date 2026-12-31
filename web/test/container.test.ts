@@ -292,6 +292,64 @@ test("containerPool: the launch summary counts only candidates a container job c
   assert.deepEqual(containerPool([{ name: "node-win-b" }], containerCompat(SUPPORT, null, ["node-win-b"])), [], "all unsupported: nothing left to start on");
 });
 
+test("containerCompat: local .sqsh imageNodes scopes per-node availability for pinned and multi-candidate pools", () => {
+  const support = { supported: ["kss", "v100", "edge-88"], unsupported: ["win-box"], unknown: [] };
+  const zoneANodes = ["kss", "v100"];
+
+  // Pinned to an Enroot node in Zone B that lacks the Zone A .sqsh -> blocked
+  const pinnedMissing = containerCompat(support, "edge-88", ["edge-88"], zoneANodes);
+  assert.equal(pinnedMissing.tone, "crit");
+  assert.match(pinnedMissing.blocker ?? "", /edge-88.*缺少该镜像/);
+  assert.match(pinnedMissing.text, /缺少该镜像/);
+  assert.match(pinnedMissing.text, /kss, v100/);
+
+  // Pinned to a Zone A node that has the .sqsh -> ok
+  const pinnedHas = containerCompat(support, "kss", ["kss"], zoneANodes);
+  assert.equal(pinnedHas.tone, "ok");
+  assert.equal(pinnedHas.blocker, null);
+
+  // Unpinned across Zone A + Zone B -> edge-88 auto-excluded with missing-image reason
+  const multi = containerCompat(support, null, ["kss", "v100", "edge-88"], zoneANodes);
+  assert.equal(multi.tone, "ok");
+  assert.equal(multi.blocker, null);
+  assert.deepEqual(multi.autoExcluded, ["edge-88"]);
+  assert.match(multi.text, /2 台候选机器/);
+  assert.match(multi.text, /edge-88（缺少该镜像）/);
+  assert.deepEqual(
+    containerPool([{ name: "edge-88" }, { name: "kss" }, { name: "v100" }], multi).map((c) => c.name),
+    ["kss", "v100"]
+  );
+
+  // Unpinned with both Enroot-unsupported and image-missing nodes -> both excluded and clearly explained
+  const mixed = containerCompat(support, null, ["kss", "edge-88", "win-box"], zoneANodes);
+  assert.equal(mixed.tone, "ok");
+  assert.equal(mixed.blocker, null);
+  assert.deepEqual(mixed.autoExcluded, ["edge-88", "win-box"]);
+  assert.match(mixed.text, /win-box（不支持容器）/);
+  assert.match(mixed.text, /edge-88（缺少该镜像）/);
+
+  // Unpinned where every candidate lacks the .sqsh -> blocked
+  const allMissing = containerCompat(support, null, ["edge-88"], zoneANodes);
+  assert.equal(allMissing.tone, "crit");
+  assert.match(allMissing.blocker ?? "", /缺少该镜像/);
+  assert.deepEqual(allMissing.autoExcluded, ["edge-88"]);
+
+  // Unpinned where candidates are a mix of unsupported and image-missing (none runnable) -> blocked
+  const noneRunnable = containerCompat(support, null, ["edge-88", "win-box"], zoneANodes);
+  assert.equal(noneRunnable.tone, "crit");
+  assert.ok(noneRunnable.blocker);
+  assert.deepEqual(noneRunnable.autoExcluded, ["edge-88", "win-box"]);
+
+  // Null / empty imageNodes keeps unrestricted behavior
+  const unrestricted = containerCompat(support, null, ["kss", "edge-88"], null);
+  assert.deepEqual(unrestricted.autoExcluded, []);
+  assert.equal(unrestricted.tone, "ok");
+
+  for (const c of [pinnedMissing, pinnedHas, multi, mixed, allMissing, noneRunnable, unrestricted]) {
+    assert.ok(!c.text.includes(DOT) && !(c.blocker ?? "").includes(DOT), "no middle dot");
+  }
+});
+
 // ── Hub answers ──────────────────────────────────────────────────────────────
 
 test("normalizeContainers: safe defaults, de-duplicated nodes / images / presets, junk dropped", () => {

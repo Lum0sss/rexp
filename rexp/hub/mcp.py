@@ -698,6 +698,25 @@ def build_hub_mcp(
     return mcp
 
 
-def run_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None, include_legacy: bool = True) -> None:
+def run_hub_mcp(*, base_url: str | None = None, verify_tls: bool | None = None, include_legacy: bool = False) -> None:
     mcp = build_hub_mcp(base_url=base_url, verify_tls=verify_tls, include_legacy=include_legacy)
     mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    _parser = argparse.ArgumentParser(description="Run the REXP Central Hub stdio MCP server.")
+    _parser.add_argument("--url", dest="base_url", default=None, help="Optional Central Hub base URL override.")
+    _parser.add_argument("--insecure-tls", action="store_true", help="Disable TLS certificate verification.")
+    _parser.add_argument(
+        "--include-legacy",
+        action="store_true",
+        help="Also expose deprecated legacy Node-Agent MCP tools alongside the 32 unified tools.",
+    )
+    _args = _parser.parse_args()
+    run_hub_mcp(
+        base_url=_args.base_url,
+        verify_tls=False if _args.insecure_tls else None,
+        include_legacy=bool(_args.include_legacy),
+    )
