@@ -1432,7 +1432,7 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
             mgr = CloudSlurmManager(
                 db_path=root / "compat.db",
                 controller_host="ctrl",
-                controller_ip="10.0.0.2",
+                controller_ip="198.51.100.2",
                 ssh_config_path=root / "config.hub",
                 slurm_conf_path=root / "slurm.conf",
                 gres_conf_path=root / "gres.conf",
@@ -1460,7 +1460,7 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
         slurm_out = upsert_slurm_conf_node(
             slurm_in,
             node_name="colab-l4-1",
-            controller_ip="10.0.0.2",
+            controller_ip="198.51.100.2",
             local_port=16895,
             topology={"cpus": 8, "sockets": 1, "cores_per_socket": 4, "threads_per_core": 2, "real_memory": 32000},
             partition="zone-cloud",
