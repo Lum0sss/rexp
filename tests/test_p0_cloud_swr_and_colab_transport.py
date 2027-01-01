@@ -1439,6 +1439,32 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
             self.assertIn("ControlMaster=no", plain_argv)
             self.assertIn("StrictHostKeyChecking=accept-new", plain_argv)
 
+        # 6. ColabScheduler idle reaper marks already-gone sessions stopped instead of infinite retry loop
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli = _make_fake_colab_cli(root)
+            cfg_dir = root / "colab_cfg"
+            cfg_dir.mkdir()
+            (cfg_dir / "token.json").write_text('{"access_token":"ok"}', encoding="utf-8")
+            prov = ColabProvider(binary=str(cli), config_dir=cfg_dir)
+            stop_calls: list[str] = []
+
+            def _missing_stop(name: str, *, account: str | None = None):
+                stop_calls.append(name)
+                raise RuntimeError(f"colab stop failed: [colab] Session '{name}' not found.")
+
+            prov.stop_session = _missing_stop  # type: ignore[method-assign]
+            sched = ColabScheduler(prov, db_path=root / "reap_gone.db", auto_start=False)
+            try:
+                sched.register_pooled_session("ghost-t4", account="default", gpu="T4", idle_timeout_s=1.0)
+                reaped1 = sched.reap_idle_sessions(now_ms=int(time.time() * 1000) + 60_000)
+                reaped2 = sched.reap_idle_sessions(now_ms=int(time.time() * 1000) + 120_000)
+                self.assertEqual(reaped1, ["ghost-t4"])
+                self.assertEqual(reaped2, [])
+                self.assertEqual(stop_calls, ["ghost-t4"])
+            finally:
+                sched.close()
+
             # 3. Sibling slurm-compat-libs.tar.gz auto-uploaded & installed for Ubuntu 24.04 containers
             bundle = root / "slurm-cloud-debs.tar.gz"
             bundle.write_bytes(b"fake-deb-tar")

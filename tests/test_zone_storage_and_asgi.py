@@ -2787,5 +2787,51 @@ class TestAsgiFastApiAndOfficialFastMcp(unittest.TestCase):
             srv.stop()
 
 
+class WindowsWslZoneProbeTests(unittest.TestCase):
+    def test_windows_node_uses_wsl_base64_wrapper_and_strips_utf16_nuls(self) -> None:
+        from rexp.hub.plugins.modules.zones import _probe_remote_mount
+
+        captured_cmds: list[str] = []
+
+        class _FakeRunner:
+            def exec(self, target, cmd, timeout_s=10.0):
+                captured_cmds.append(cmd)
+                self.assert_target = target
+                # Decode the base64 payload from `wsl -- sh -c "printf %s <b64> | base64 -d | sh"`
+                import base64 as _b64, re as _re
+                m = _re.search(r"printf %s ([A-Za-z0-9+/=]+)", cmd)
+                assert m is not None, f"Expected base64 WSL wrapper, got: {cmd!r}"
+                inner = _b64.b64decode(m.group(1)).decode("utf-8")
+                m_pfx = _re.search(r"(REXP_ZM_[0-9a-f]+_)", inner)
+                assert m_pfx is not None
+                pfx = m_pfx.group(1)
+                # Simulate wsl.exe UTF-16LE warning preamble with NUL bytes followed by clean markers
+                utf16_banner = "w\x00s\x00l\x00:\x00 warning\x00\n"
+                stdout = (
+                    utf16_banner
+                    + f"{pfx}EXISTS=1\n"
+                    + f"{pfx}MOUNTED=0\n"
+                    + f"{pfx}REALROOT=/mnt/zone-shared\n"
+                    + f"{pfx}FORBIDDEN_ROOT=0\n"
+                    + f"{pfx}TOTAL=2\n"
+                    + "wsl_models/\n"
+                    + "hf_hub/\n"
+                )
+                return {"ok": True, "returncode": 0, "stdout": stdout, "stderr": ""}
+
+        res = _probe_remote_mount(
+            _FakeRunner(),
+            {"alias": "et-99"},
+            "/mnt/zone-shared",
+            is_windows=True,
+        )
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertTrue(captured_cmds[0].startswith("wsl -- sh -c "))
+        self.assertTrue(res["exists"])
+        self.assertEqual(res["health"], "directory_only")
+        self.assertEqual([e["name"] for e in res["entries"]], ["hf_hub", "wsl_models"])
+        self.assertEqual(res["error"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

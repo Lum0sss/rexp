@@ -11,6 +11,7 @@ Exposes:
 """
 from __future__ import annotations
 
+import base64
 import copy
 import logging
 import os
@@ -796,6 +797,12 @@ def _build_remote_probe_command(
     )
 
 
+def _wrap_windows_wsl_probe_command(posix_cmd: str) -> str:
+    """Wrap a POSIX probe script for Windows SSH targets (cmd.exe -> WSL2) without shell/GBK corruption."""
+    b64 = base64.b64encode(posix_cmd.encode("utf-8")).decode("ascii")
+    return f'wsl -- sh -c "printf %s {b64} | base64 -d | sh"'
+
+
 def _probe_remote_mount(
     ssh_runner: Any,
     ssh_target: Mapping[str, Any],
@@ -803,6 +810,7 @@ def _probe_remote_mount(
     *,
     max_entries: int = DEFAULT_MAX_ENTRIES,
     subpath: str = "",
+    is_windows: bool = False,
 ) -> dict[str, Any]:
     checked_at = int(time.time() * 1000)
     try:
@@ -824,19 +832,20 @@ def _probe_remote_mount(
         }
 
     marker_prefix = f"REXP_ZM_{secrets.token_hex(6)}_"
-    cmd = _build_remote_probe_command(
+    posix_cmd = _build_remote_probe_command(
         clean_path,
         max_entries=max_entries,
         subpath=clean_subpath,
         marker_prefix=marker_prefix,
     )
+    cmd = _wrap_windows_wsl_probe_command(posix_cmd) if is_windows else posix_cmd
     try:
         res = ssh_runner.exec(ssh_target, cmd, timeout_s=_PROBE_TIMEOUT_S)
     except Exception as exc:
         return {
             "exists": False,
             "mounted": False,
-            "mountCheckMethod": "ssh:mountpoint",
+            "mountCheckMethod": "ssh:wsl_mountpoint" if is_windows else "ssh:mountpoint",
             "health": "error",
             "entries": [],
             "entryCount": 0,
@@ -847,7 +856,7 @@ def _probe_remote_mount(
             "error": str(exc),
         }
 
-    stdout = str(res.get("stdout") or "")
+    stdout = str(res.get("stdout") or "").replace("\x00", "")
     lines = stdout.splitlines()
     mounted_marker: str | None = None
     exists_marker: str | None = None
@@ -905,11 +914,14 @@ def _probe_remote_mount(
                 raw_entries.append(parsed)
 
     if exists_marker is None:
-        err_text = str(res.get("stderr") or "").strip() or f"Remote mount probe exited with code {res.get('returncode')}"
+        err_text = (
+            str(res.get("stderr") or "").replace("\x00", "").strip()
+            or f"Remote mount probe exited with code {res.get('returncode')}"
+        )
         return {
             "exists": False,
             "mounted": False,
-            "mountCheckMethod": "ssh:mountpoint",
+            "mountCheckMethod": "ssh:wsl_mountpoint" if is_windows else "ssh:mountpoint",
             "health": "error",
             "entries": [],
             "entryCount": 0,
@@ -1305,17 +1317,23 @@ class ZonesModulePlugin:
             if isinstance(ssh_cfg, Mapping) and ssh_cfg.get("local"):
                 return "local", str(node.get("id") or ""), None
 
-        # Next prefer a running node with SSH configured
-        running_ssh = [
-            n for n in zone_nodes
-            if n.get("status") == "running" and isinstance(n.get("ssh"), Mapping) and not n["ssh"].get("local")
-        ]
+        # Next prefer a running node with SSH configured (Linux nodes before Windows/WSL2 nodes)
+        running_ssh = sorted(
+            (
+                n for n in zone_nodes
+                if n.get("status") == "running" and isinstance(n.get("ssh"), Mapping) and not n["ssh"].get("local")
+            ),
+            key=lambda n: 1 if str(n.get("os") or "").strip().lower() == "windows" else 0,
+        )
         if running_ssh:
             chosen = running_ssh[0]
             return "ssh", str(chosen.get("id") or ""), chosen["ssh"]
 
-        # Any node with SSH configured
-        any_ssh = [n for n in zone_nodes if isinstance(n.get("ssh"), Mapping) and not n["ssh"].get("local")]
+        # Any node with SSH configured (Linux before Windows)
+        any_ssh = sorted(
+            (n for n in zone_nodes if isinstance(n.get("ssh"), Mapping) and not n["ssh"].get("local")),
+            key=lambda n: 1 if str(n.get("os") or "").strip().lower() == "windows" else 0,
+        )
         if any_ssh:
             chosen = any_ssh[0]
             return "ssh", str(chosen.get("id") or ""), chosen["ssh"]
@@ -1384,12 +1402,23 @@ class ZonesModulePlugin:
                 "error": f"Configured probeNode has no SSH or local execution config: {probe_node_id}",
             }
         elif probe_mode == "ssh" and ssh_target is not None and getattr(ctx, "ssh_runner", None) is not None:
+            probe_node_obj = ctx.store.get_node(probe_node_id) if (probe_node_id and hasattr(ctx.store, "get_node")) else None
+            if not isinstance(probe_node_obj, Mapping):
+                probe_node_obj = next(
+                    (n for n in zone_nodes if str(n.get("id") or "") == str(probe_node_id or "")),
+                    None,
+                )
+            is_win_probe = (
+                isinstance(probe_node_obj, Mapping)
+                and str(probe_node_obj.get("os") or "").strip().lower() == "windows"
+            )
             probe_result = _probe_remote_mount(
                 ctx.ssh_runner,
                 ssh_target,
                 mount_path,
                 max_entries=max_entries,
                 subpath=subpath,
+                is_windows=is_win_probe,
             )
         else:
             probe_result = _probe_local_mount(mount_path, max_entries=max_entries, subpath=subpath)

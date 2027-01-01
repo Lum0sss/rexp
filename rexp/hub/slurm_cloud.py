@@ -5144,6 +5144,10 @@ class CloudSlurmManager:
                         if old_preempt_enabled and not eff_preemption_active:
                             self._teardown_remote_preemptd(old_node)
                         self._stop_tunnel_for(key, existing_row["tunnel_pid"], expected_node_name=old_node)
+                        if is_proxy_transport and self._custom_tunnel_starter is None:
+                            # Allow single-session WebSocket backends (e.g. Google Colab HTTP 429 limit=1)
+                            # to release the closed ControlMaster session before opening the replacement tunnel.
+                            time.sleep(2.5)
                         if preferred_port is not None and local_port == preferred_port:
                             self._wait_port_free(clean_ctrl_ip, preferred_port, timeout_s=2.0)
                         if old_node != clean_node:

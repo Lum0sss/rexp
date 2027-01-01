@@ -52,6 +52,20 @@ class ColabForbiddenError(PermissionError):
     """Raised when a non-admin caller attempts to access or mutate another user's Colab job or session."""
 
 
+def _is_colab_session_already_gone_error(exc: BaseException) -> bool:
+    """Return True when `colab stop` reports the session no longer exists on the server."""
+    msg = str(exc or "").strip().lower()
+    return any(
+        needle in msg
+        for needle in (
+            "not found",
+            "no active session",
+            "does not exist",
+            "already stopped",
+        )
+    )
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -793,6 +807,10 @@ class ColabScheduler:
             try:
                 self.provider.stop_session(sess_name, account=account)
             except Exception as exc:
+                if _is_colab_session_already_gone_error(exc):
+                    self.mark_session_stopped(sess_name, account=account, dispatch=False)
+                    stopped.append(sess_name)
+                    continue
                 self.restore_session_ready(sess_name, account=account)
                 failed.append((sess_name, str(exc)))
                 continue
@@ -1830,9 +1848,13 @@ class ColabScheduler:
                     try:
                         self.provider.stop_session(s_name, account=s_acct)
                     except Exception as exc:
-                        self.restore_session_ready(s_name, account=s_acct)
-                        session_stopped = False
-                        session_stop_error = str(exc)
+                        if _is_colab_session_already_gone_error(exc):
+                            self.mark_session_stopped(s_name, account=s_acct)
+                            session_stopped = True
+                        else:
+                            self.restore_session_ready(s_name, account=s_acct)
+                            session_stopped = False
+                            session_stop_error = str(exc)
                     else:
                         self.mark_session_stopped(s_name, account=s_acct)
                         session_stopped = True
@@ -1892,7 +1914,11 @@ class ColabScheduler:
                     continue
                 try:
                     self.provider.stop_session(sess_name, account=acct)
-                except Exception:
+                except Exception as exc:
+                    if _is_colab_session_already_gone_error(exc):
+                        self.mark_session_stopped(sess_name, account=acct)
+                        stopped.append(sess_name)
+                        continue
                     self.restore_session_ready(sess_name, account=acct)
                     continue
                 self.mark_session_stopped(sess_name, account=acct)
