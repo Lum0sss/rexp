@@ -397,6 +397,33 @@ def render_proxy_wrapper_script(transport: ProxyCommandTransport) -> str:
         if "\x00" in v_str:
             raise ValueError(f"Invalid NUL byte in ProxyCommandTransport env value for {k_str!r}")
         lines.append(f"export {k_str}={shlex.quote(v_str)}")
+
+    # Prevent `colab ssh --proxy-mode -s <sess>` from silently auto-creating a default CPU runtime
+    # when the original GPU session expired and was pruned from `sessions.json`.
+    colab_sess_name = ""
+    if "--proxy-mode" in clean_argv:
+        for i, tok in enumerate(clean_argv):
+            if tok in ("-s", "--session") and i + 1 < len(clean_argv):
+                colab_sess_name = str(clean_argv[i + 1]).strip()
+                break
+    if colab_sess_name:
+        quoted_key = shlex.quote(f'"{colab_sess_name}"')
+        err_prefix = shlex.quote(f"[rexp] Refusing colab ssh auto-create: session {colab_sess_name} absent from")
+        lines.extend(
+            [
+                '_REXP_SESS_FILE=""',
+                'if [ -n "${COLAB_CONFIG_DIR:-}" ] && [ -f "${COLAB_CONFIG_DIR}/sessions.json" ]; then',
+                '  _REXP_SESS_FILE="${COLAB_CONFIG_DIR}/sessions.json"',
+                'elif [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/colab-cli/sessions.json" ]; then',
+                '  _REXP_SESS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/colab-cli/sessions.json"',
+                "fi",
+                f'if [ -n "$_REXP_SESS_FILE" ] && ! grep -qF {quoted_key} "$_REXP_SESS_FILE"; then',
+                f'  printf "%s %s\\n" {err_prefix} "$_REXP_SESS_FILE" >&2',
+                "  exit 1",
+                "fi",
+            ]
+        )
+
     lines.append("exec " + " ".join(shlex.quote(tok) for tok in clean_argv))
     return "\n".join(lines) + "\n"
 

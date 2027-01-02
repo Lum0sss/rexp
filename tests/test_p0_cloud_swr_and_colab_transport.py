@@ -1406,6 +1406,28 @@ class TestP1RollbackGpuUuidAdoptAndCancelRace(unittest.TestCase):
                 ssh_key="/etc/rexp/gpuhub_ed25519",
             )
             wrapper = write_proxy_wrapper_script("colab-a100-1", transport, wrapper_dir=root / "proxy")
+            wrapper_txt = wrapper.read_text(encoding="utf-8")
+            self.assertIn("sessions.json", wrapper_txt)
+            self.assertIn("Refusing colab ssh auto-create", wrapper_txt)
+            # Verify ColabProvider.list_instances marks CPU sessions with nonGpuMode=True
+            with mock.patch.object(
+                prov,
+                "list_sessions",
+                return_value={
+                    "configured": True,
+                    "cliAvailable": True,
+                    "provider": "colab",
+                    "sessions": [
+                        {"name": "cpu-1", "account": "default", "status": "running", "gpu": None, "tpu": None, "highMem": False},
+                        {"name": "a100-1", "account": "default", "status": "running", "gpu": "A100", "tpu": None, "highMem": False},
+                    ],
+                },
+            ):
+                listed_insts = {i["name"]: i for i in prov.list_instances()["instances"]}
+                self.assertTrue(listed_insts["cpu-1"]["nonGpuMode"])
+                self.assertEqual(listed_insts["cpu-1"]["gpuCount"], 0)
+                self.assertFalse(listed_insts["a100-1"]["nonGpuMode"])
+                self.assertEqual(listed_insts["a100-1"]["gpuCount"], 1)
             stanza = render_ssh_config_block(
                 node_name="colab-a100-1",
                 transport=transport,

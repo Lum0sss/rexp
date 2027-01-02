@@ -1315,6 +1315,7 @@ class ColabProvider:
                 "status": str(s.get("status") or "running").strip().lower() or "running",
                 "gpuName": s.get("gpu") or s.get("tpu") or "CPU",
                 "gpuCount": 1 if (s.get("gpu") or s.get("tpu")) else 0,
+                "nonGpuMode": not bool(s.get("gpu") or s.get("tpu")),
                 "highMem": bool(s.get("highMem")),
                 "sshProxyCommand": s.get("sshProxyCommand"),
                 "ssh": {
